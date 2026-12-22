@@ -7,7 +7,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
-load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_codec")
+load("./lib/mimi.poem", "MIMI_24KHZ", "mimi_codec", "mimi_frame_samples")
 load("./lib/sizes.poem", "sized")
 
 # Llama 3's pre-tokenizer split: Qwen 2's, but digits in runs of up to three.
@@ -31,6 +31,11 @@ TOKENIZER = tokenizer.byte_bpe(
         "<|eot_id|>": 128009,
     },
 )
+
+# The most frames a clip speaks, 12.5 a second: the release's
+# `generation_config.json` `max_new_tokens` (unsloth/csm-1b@39e8c756b's,
+# unverified vs sesame's).
+MAX_FRAMES = 125
 
 # Submodules: Llama-3.2 GQA stack for backbone & depth decoder. The bundled
 # Mimi codec is the one `lib/mimi.poem` builds.
@@ -167,7 +172,31 @@ def csm(c, kv_dt = None):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # What a guest that speaks through it reads: the audio's rate and a
+    # frame's samples, the codec's books, the turn the backbone reads (the
+    # release's chat template: `<|begin_of_text|>[speaker]text<|end_of_text|>`),
+    # a frame's row's text token (the text table's zero row), the speaker a
+    # voice names none of (0), the most frames a clip speaks, the frame that
+    # ends speech (Transformers' `CsmGenerationMixin`: every book but the
+    # last at `codebook_eos_token_id`, 0), and how its codes are drawn.
+    meta = {
+        "rate": 24000,
+        "frame_samples": mimi_frame_samples(c.codec),
+        "codebooks": {
+            "size": c.codec.codebook_size,
+            "groups": [c.codec.semantic_books, c.codec.acoustic_books],
+        },
+        "turn": {"open": "<|begin_of_text|>", "close": "<|end_of_text|>"},
+        "frame_token": c.text_vocab,
+        "default_speaker": 0,
+        "max_frames": MAX_FRAMES,
+        "end": {"code": 0, "books": c.num_codebooks - 1},
+        # The release's `generation_config.json`: `temperature`, `top_k`;
+        # `depth_decoder_temperature`, `depth_decoder_top_k`.
+        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
+        "depth": {"sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0}},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

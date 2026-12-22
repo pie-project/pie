@@ -353,6 +353,7 @@ pub(super) fn matched_with(
     let mut found = None;
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
+            && writes_its_dtypes(trace, shape, binding)
             && keeps_order(trace, binding)
             && mixed_guard_refusal(trace, uses, binding).is_none()
             && admits(&Match {
@@ -586,6 +587,45 @@ pub(super) fn mixed_guard_refusal(
         }
     }
     None
+}
+
+fn tensor_dtype(ty: &poem_ir::Ty) -> Option<poem_ir::Dtype> {
+    match ty {
+        poem_ir::Ty::Tensor { dtype, .. } => Some(*dtype),
+        poem_ir::Ty::Struct(_) => None,
+    }
+}
+
+/// Whether each value the match writes (each export) binds the dtype the
+/// template gives it: a kernel writes the plane at its pattern's dtype. The
+/// template states its holes' dtypes and a kernel takes others where it has
+/// a variant for them, so a stated dtype renames: an export at the dtype of
+/// a hole binds one its holes bind (`x` and `y` at F32, `y_out` at F32), and
+/// one at a dtype no hole states binds exactly it.
+fn writes_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
+    let p = &shape.template.trace;
+    let bound = |pv: usize| {
+        let tv = b.values[pv]?;
+        Some((
+            tensor_dtype(&p.values[pv].ty)?,
+            tensor_dtype(&trace.values[tv.0 as usize].ty)?,
+        ))
+    };
+    shape.template.exports.iter().all(|export| {
+        let Some((stated, have)) = bound(export.0 as usize) else {
+            return true;
+        };
+        let mut holes = (0..p.values.len())
+            .filter(|&pv| shape.kinds[pv] == Kind::Any)
+            .filter_map(bound)
+            .filter(|(hole, _)| *hole == stated)
+            .peekable();
+        if holes.peek().is_none() {
+            have == stated
+        } else {
+            holes.any(|(_, bound)| bound == have)
+        }
+    })
 }
 
 /// A value the pattern computes but does not export is gone once fused, so

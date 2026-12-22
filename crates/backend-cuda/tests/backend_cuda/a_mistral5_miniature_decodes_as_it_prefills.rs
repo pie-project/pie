@@ -40,6 +40,39 @@ const PAGE: u32 = 16;
 /// Bf16 compute over picks (experts, keys) a rounding can turn.
 const TOLERANCE: f32 = 0.1;
 
+/// On the bare defaults (no branches, skinny products anchored) the
+/// miniature answers as its ops do with no kernel of the catalog: its
+/// shared expert's anchor once left a bf16 + bf16 residual sum written to
+/// the F32 stream bare, and a bf16 kernel took it.
+#[test]
+fn a_mistral5_miniature_on_the_defaults_answers_as_its_ops_do() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let trace = miniature::traced(
+        "mistral5.poem",
+        ENTRY,
+        &[],
+        poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
+    );
+    let answer = |tag: &str, no_kernels: bool| {
+        let knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile("")),
+            no_kernels,
+            ..backend_cuda::Knobs::default()
+        };
+        let (mut shell, _scratch) = miniature::load_with(&trace, tag, 1, knobs);
+        shell.open(0).expect("the slot opens");
+        let prompt: Vec<u32> = (0..13).map(|t| (t * 11 + 5) % 1000).collect();
+        miniature::fire(&mut shell, &trace, &[(0, &prompt)]).remove(0)
+    };
+    let fused = answer("mistral5-defaults", false);
+    let ops = answer("mistral5-ops", true);
+    let d = drift(&fused, &ops);
+    eprintln!("defaults against its ops: drift {d}");
+    assert!(d <= TOLERANCE, "the defaults answer {d} away from the ops");
+}
+
 #[test]
 fn a_mistral5_miniature_decodes_as_it_prefills() {
     if !crate::common::require_device() {

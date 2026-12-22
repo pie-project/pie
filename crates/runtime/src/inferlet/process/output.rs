@@ -75,6 +75,113 @@ impl StderrTail {
     }
 }
 
+/// A route's driver's stderr, said in the worker log a line at a time,
+/// each line under the route and the request it serves. A request logs at
+/// most [`STDERR_TAIL_BYTES`] of it, what a trap's tail keeps: past that,
+/// its lines go to the tail alone, and one line says how much went unlogged.
+pub struct RouteLog {
+    route: String,
+    request: String,
+    said: Mutex<RouteSaid>,
+}
+
+#[derive(Default)]
+struct RouteSaid {
+    /// A line not yet ended.
+    line: String,
+    /// The bytes logged.
+    logged: usize,
+    /// The bytes past the bound, unlogged.
+    unlogged: usize,
+}
+
+impl RouteLog {
+    #[must_use]
+    pub fn new(route: String, request: String) -> Arc<Self> {
+        Arc::new(RouteLog {
+            route,
+            request,
+            said: Mutex::default(),
+        })
+    }
+
+    /// Logs each line `text` ends; returns what of it went unlogged, past
+    /// the bound.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a driver's log, said line by line; one torn by a panic is still said"
+    )]
+    fn write(&self, text: &str) -> String {
+        let mut said = self
+            .said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        said.line.push_str(text);
+        let mut unlogged = String::new();
+        while let Some(end) = said.line.find('\n') {
+            let line: String = said.line.drain(..=end).collect();
+            self.say(&mut said, line, &mut unlogged);
+        }
+        // A line already past the bound unended: no end of it is logged.
+        if said.logged + said.line.len() > STDERR_TAIL_BYTES {
+            let line = std::mem::take(&mut said.line);
+            self.say(&mut said, line, &mut unlogged);
+        }
+        unlogged
+    }
+
+    fn say(&self, said: &mut RouteSaid, line: String, unlogged: &mut String) {
+        if said.unlogged == 0 && said.logged + line.len() <= STDERR_TAIL_BYTES {
+            said.logged += line.len();
+            let line: String = line
+                .trim_end()
+                .chars()
+                .filter(|c| *c == '\t' || !c.is_control())
+                .collect();
+            if !line.is_empty() {
+                tracing::info!(
+                    target: "pie::driver",
+                    route = %self.route,
+                    request_id = %self.request,
+                    "{line}"
+                );
+            }
+        } else {
+            said.unlogged += line.len();
+            unlogged.push_str(&line);
+        }
+    }
+}
+
+impl Drop for RouteLog {
+    /// Says the line left unended, then how much went unlogged.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a driver's log, said line by line; one torn by a panic is still said"
+    )]
+    fn drop(&mut self) {
+        let mut said = std::mem::take(
+            self.said
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let line = std::mem::take(&mut said.line);
+        if !line.is_empty() {
+            self.say(&mut said, line, &mut String::new());
+        }
+        if said.unlogged > 0 {
+            tracing::warn!(
+                target: "pie::driver",
+                route = %self.route,
+                request_id = %self.request,
+                "{} more bytes of its stderr were past the {STDERR_TAIL_BYTES} a request logs, and \
+                 were not logged (a trap's message carries the last of them)",
+                said.unlogged
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LogStream {
     process_id: ProcessId,
@@ -82,6 +189,9 @@ pub struct LogStream {
     /// Whether it goes on to the process's client as its output events.
     forward: bool,
     tail: Option<StderrTail>,
+    /// A route's driver's stderr: said in the worker log, and only what it
+    /// leaves unlogged kept in `tail`.
+    log: Option<Arc<RouteLog>>,
 }
 
 impl LogStream {
@@ -91,6 +201,7 @@ impl LogStream {
             is_stderr: false,
             forward: true,
             tail: None,
+            log: None,
         }
     }
 
@@ -101,6 +212,19 @@ impl LogStream {
             is_stderr: true,
             forward,
             tail: Some(tail),
+            log: None,
+        }
+    }
+
+    /// A route's driver's stderr: into `log`, and what it leaves unlogged
+    /// into `tail`, for a trap to say.
+    pub fn new_route_stderr(process_id: ProcessId, tail: StderrTail, log: Arc<RouteLog>) -> Self {
+        LogStream {
+            process_id,
+            is_stderr: true,
+            forward: false,
+            tail: Some(tail),
+            log: Some(log),
         }
     }
 
@@ -108,8 +232,13 @@ impl LogStream {
         if bytes.is_empty() {
             return;
         }
-        let content = String::from_utf8_lossy(bytes).to_string();
-        if let Some(tail) = &self.tail {
+        let mut content = String::from_utf8_lossy(bytes).to_string();
+        if let Some(log) = &self.log {
+            content = log.write(&content);
+        }
+        if let Some(tail) = &self.tail
+            && !content.is_empty()
+        {
             tail.push(&content);
         }
         if !self.forward {
@@ -217,5 +346,116 @@ mod tests {
             "starts on a whole line: {said:.40}"
         );
         assert!(said.ends_with("panicked: the last word"));
+    }
+
+    /// The worker log's lines while `said` runs, as its fmt layer writes them.
+    fn logged(said: impl FnOnce()) -> Vec<String> {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, said);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// A route's driver's stderr line reaches the worker log under its
+    /// route and request, however its writes cut it, and a trap's tail
+    /// holds none of what was logged.
+    #[test]
+    fn a_driver_line_is_logged_under_its_route_and_request() {
+        let tail = StderrTail::default();
+        let lines = logged(|| {
+            let log = RouteLog::new("/v1/audio".into(), "r1".into());
+            let err = LogStream::new_route_stderr(ProcessId::new_v4(), tail.clone(), log);
+            err.write_bytes(b"speech: the clip was cut at ");
+            err.write_bytes(b"12.5 s\nand an unended line");
+            drop(err);
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, said) in lines
+            .iter()
+            .zip(["the clip was cut at 12.5 s", "an unended line"])
+        {
+            assert!(line.contains("route=/v1/audio"), "{line}");
+            assert!(line.contains("request_id=r1"), "{line}");
+            assert!(line.contains(said), "{line}");
+        }
+        assert_eq!(tail.said(), None, "logged once, not again in a trap");
+    }
+
+    /// A request logs at most what a trap's tail keeps of its stderr; past
+    /// it, one line says how much went unlogged, and the tail keeps it.
+    #[test]
+    fn a_chatty_driver_logs_its_bound_then_what_it_dropped() {
+        let tail = StderrTail::default();
+        let line = "x".repeat(99) + "\n";
+        let lines = logged(|| {
+            let log = RouteLog::new("/r".into(), "r2".into());
+            let err = LogStream::new_route_stderr(ProcessId::new_v4(), tail.clone(), log);
+            for _ in 0..100 {
+                err.write_bytes(line.as_bytes());
+            }
+            err.write_bytes(b"panicked: the last word\n");
+        });
+        let kept = STDERR_TAIL_BYTES / line.len();
+        let (said, dropped) = lines.split_at(kept);
+        assert!(
+            said.iter()
+                .all(|logged| logged.contains("x".repeat(99).as_str()))
+        );
+        let unlogged = 100 * line.len() - kept * line.len() + "panicked: the last word\n".len();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(
+            dropped[0].contains(&format!("{unlogged} more bytes"))
+                && dropped[0].contains("request_id=r2"),
+            "{dropped:?}"
+        );
+        assert!(tail.said().unwrap().ends_with("panicked: the last word"));
+    }
+
+    /// Two requests writing at once each log their own lines, whole, under
+    /// their own ids.
+    #[test]
+    fn two_requests_lines_do_not_mix() {
+        let lines = logged(|| {
+            let streams = ["a", "b"].map(|request| {
+                let log = RouteLog::new("/r".into(), request.into());
+                LogStream::new_route_stderr(ProcessId::new_v4(), StderrTail::default(), log)
+            });
+            for step in 0..3 {
+                for (stream, request) in streams.iter().zip(["a", "b"]) {
+                    stream.write_bytes(format!("from {request} ").as_bytes());
+                }
+                for (stream, request) in streams.iter().zip(["a", "b"]) {
+                    stream.write_bytes(format!("line {step} of {request}\n").as_bytes());
+                }
+            }
+        });
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        for line in &lines {
+            let request = if line.contains("request_id=a") {
+                "a"
+            } else {
+                "b"
+            };
+            assert!(line.contains(&format!("from {request} line")), "{line}");
+            assert!(line.contains(&format!("of {request} route=")), "{line}");
+        }
     }
 }

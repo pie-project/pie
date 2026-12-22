@@ -878,6 +878,44 @@ optim(
         assert!(!g.holds(1) && g.holds(0));
     }
 
+    /// `y + x` over bf16 rows, the sum written at `out`.
+    struct ResidualAddModel(Dtype);
+
+    impl ForwardHybrid for ResidualAddModel {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y_in = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y = ops::elemwise::copy(&y_in);
+            let (xf, yf) = (
+                ops::elemwise::cast(&x, Dtype::F32),
+                ops::elemwise::cast(&y, Dtype::F32),
+            );
+            let sum = ops::elemwise::cast(&ops::elemwise::add(&yf, &xf), self.0);
+            poem::output("sum", &sum, None);
+        }
+    }
+
+    #[test]
+    fn a_pack_never_binds_a_written_value_of_another_dtype() {
+        let symbols = |out| {
+            let trace = trace_hybrid("star_e2e", &ResidualAddModel(out), Platform::Cuda);
+            let fused = annotate_specs(trace, &residual_norm_catalog(), &BTreeMap::new());
+            fused
+                .covers
+                .iter()
+                .flat_map(|c| &c.candidates)
+                .filter_map(|c| c.call.as_ref().map(|call| call.symbol.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(symbols(Dtype::Bf16), ["fused.residual_add"]);
+        // bf16 + bf16 into an F32 sum: the kernel would write bf16 rows.
+        assert!(symbols(Dtype::F32).is_empty());
+    }
+
     #[test]
     fn a_match_over_two_guards_does_not_fuse() {
         let trace = residual_norm_guarded(&poem_ir::Guard::Fact(0), &poem_ir::Guard::Fact(1));

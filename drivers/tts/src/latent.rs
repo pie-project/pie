@@ -528,12 +528,14 @@ impl Voice {
 
     /// `prompt` spoken, at most `most` patches, its audio handed to `sink` a
     /// piece at a time as it is decoded, each a run of mono samples at
-    /// [`Voice::rate`] in [-1, 1]. Answers the patches spoken.
+    /// [`Voice::rate`] in [-1, 1]. Answers the patches spoken, and hands
+    /// them to `stopped` once speech stops, before the last piece.
     pub async fn speak(
         &self,
         prompt: &Prompt,
         most: usize,
         seed: u64,
+        stopped: &mut dyn FnMut(usize),
         sink: &mut dyn FnMut(&[f32]) -> Result<()>,
     ) -> Result<usize> {
         let pipe = Pipeline::new();
@@ -583,6 +585,7 @@ impl Voice {
                 .await?;
             cond = patch;
         }
+        stopped(spoken);
         let piece = frames.hear(frames.frames(), &pipe).await?;
         pipe.close();
         if !piece.is_empty() {

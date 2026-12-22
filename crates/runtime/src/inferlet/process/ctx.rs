@@ -11,7 +11,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 
 use super::ProcessId;
-use super::output::{LogStream, StderrTail};
+use super::output::{LogStream, RouteLog, StderrTail};
 use super::residency::ProcessResidency;
 use crate::inferlet::program::Script;
 use crate::inferlet::sandbox::InstancePolicy;
@@ -21,6 +21,9 @@ use crate::store::rs::RsWorkingSetId;
 pub enum OutputMode {
     Discard,
     Stream,
+    /// A route's driver: its stdout discarded, its stderr said in the
+    /// worker log under its route and request ([`RouteLog`]).
+    Route(Arc<RouteLog>),
 }
 
 pub struct ProcessCtx {
@@ -200,7 +203,10 @@ impl ProcessCtx {
     ) -> anyhow::Result<Self> {
         let stderr_tail = StderrTail::default();
         let streamed = matches!(output, OutputMode::Stream);
-        let err = LogStream::new_stderr(id, stderr_tail.clone(), streamed);
+        let err = match output {
+            OutputMode::Route(log) => LogStream::new_route_stderr(id, stderr_tail.clone(), log),
+            _ => LogStream::new_stderr(id, stderr_tail.clone(), streamed),
+        };
 
         #[cfg(target_arch = "wasm32")]
         let wasi_ctx = {

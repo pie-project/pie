@@ -46,6 +46,15 @@ load(
 
 W = 64
 
+def _f32_flag(call, slot):
+    """1 for an F32 `slot`, 0 for a bf16 or absent one, None for any other
+    dtype: a kernel that reads `slot` as F32 or bf16 by this flag declines
+    the rest, and the ops run unfused."""
+    if not call.has(slot):
+        return 0
+    dt = call.dtype(slot)
+    return 1 if dt == dtype.f32 else (0 if dt == dtype.bf16 else None)
+
 def _norm(p, x, wname, plus_one):
     w = p.weight(wname, [W])
     eps = p.any_f32()
@@ -837,7 +846,9 @@ def _rmsnorm_bf16(call, dev):
     width = call.cols("x") * fan
     heads = width // head_dim
     plus_one = 1 if call.attr("plus_one", False) else 0
-    weight_is_f32 = 1 if (has_weight and call.dtype("weight") == dtype.f32) else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
 
     # Where the device profile asks for row-vectorized norms
@@ -942,6 +953,9 @@ def _rmsnorm_f32(call, dev):
     if head_dim <= 0 or width % head_dim != 0:
         return None
     has_weight = 1 if call.has("weight") else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
     lanes = (head_dim + 31) // 32
     block_x = 32 if lanes <= 1 else (64 if lanes <= 2 else (128 if lanes <= 4 else 256))
     return launch(
@@ -961,7 +975,7 @@ def _rmsnorm_f32(call, dev):
             call.attr("eps", 1e-5),
             1 if call.attr("plus_one", False) else 0,
             has_weight,
-            1 if (has_weight and call.dtype("weight") == dtype.f32) else 0,
+            weight_is_f32,
         ],
     )
 
@@ -983,7 +997,9 @@ def _residual_add_bf16(call, dev):
         return None
     if call.attr("gated", False):
         has_lanes = call.has("lane_of_row")
-        g_is_f32 = 1 if (call.has("g") and call.dtype("g") == dtype.f32) else 0
+        g_is_f32 = _f32_flag(call, "g")
+        if g_is_f32 == None:
+            return None
         return launch(
             source = "elemwise_k2.cu",
             entry = "pie_gated_residual_add_bf16",
@@ -1030,8 +1046,8 @@ kernel(
     unconditional = True,
     inplace = {"y_out": "y"},
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _residual_add_bf16),
-        variant(when = {"x.dtype": dtype.f32}, configure = _residual_add_f32),
+        variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16, "y_out.dtype": dtype.bf16}, configure = _residual_add_bf16),
+        variant(when = {"x.dtype": dtype.f32, "y.dtype": dtype.f32, "y_out.dtype": dtype.f32}, configure = _residual_add_f32),
     ],
 )
 
@@ -1074,7 +1090,9 @@ def _residual_add_rmsnorm_bf16(call, dev):
         return None
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
-    weight_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
     runs = (w + 2047) // 2048
     if dev.rows_vec and call.has("weight") and not weight_is_f32 and w > 256 and w % 8 == 0 and runs <= 4:
         # The crate path's row-vectorized residual norm (see `_rmsnorm_bf16`).
@@ -1209,7 +1227,9 @@ def _clamp_bf16(call, dev):
             args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
-        is_f32 = 1 if call.dtype("lo") == dtype.f32 else 0
+        is_f32 = _f32_flag(call, "lo")
+        if is_f32 == None or call.dtype("hi") != call.dtype("lo"):
+            return None
         return launch(
             source = "elemwise_k2.cu",
             entry = "pie_clamp_learned_bf16",
@@ -1232,7 +1252,9 @@ kernel(
 # 7. fused.add_bias
 def _add_bias_bf16(call, dev):
     w = call.cols("out")
-    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_is_f32 = _f32_flag(call, "bias")
+    if bias_is_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_add_bias_bf16",
@@ -1243,7 +1265,9 @@ def _add_bias_bf16(call, dev):
 
 def _add_bias_f32(call, dev):
     w = call.cols("out")
-    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_is_f32 = _f32_flag(call, "bias")
+    if bias_is_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_add_bias_f32",
@@ -1268,8 +1292,12 @@ def _layernorm_bf16(call, dev):
     w = call.cols("x")
     has_w = 1 if call.has("weight") else 0
     has_b = 1 if call.has("bias") else 0
-    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
-    b_f32 = 1 if (has_b and call.dtype("bias") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
+    b_f32 = _f32_flag(call, "bias")
+    if b_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
     if w % 8 == 0 and w <= 576:
         rows_per_cta = 8
@@ -1337,9 +1365,13 @@ def _rmsnorm_gated_bf16(call, dev):
     eps = call.attr("eps", 1e-5)
     act = call.attr("act", "silu")
     sigmoid_gate = 1 if act == "sigmoid" else 0
-    x_is_f32 = 1 if call.dtype("x") == dtype.f32 else 0
+    x_is_f32 = _f32_flag(call, "x")
+    if x_is_f32 == None:
+        return None
     has_w = 1 if call.has("weight") else 0
-    w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    w_is_f32 = _f32_flag(call, "weight")
+    if w_is_f32 == None:
+        return None
     w_width = call.cols("weight") if has_w else hd
     pdl = call.tuning("pdl", False)
     if hd <= 256 and hd % 4 == 0:
@@ -1434,7 +1466,11 @@ kernel(
 # 11. fused.standardize
 def _standardize_bf16(call, dev):
     w = call.cols("x")
-    p_f32 = 1 if call.dtype("bias") == dtype.f32 else 0
+    p_f32 = _f32_flag(call, "bias")
+    if p_f32 == None:
+        return None
+    if call.dtype("scale") != call.dtype("bias"):
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_standardize_bf16",
@@ -1690,7 +1726,9 @@ def _modulate_bf16(call, dev):
     form_str = call.attr("form", "scale_shift")
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     has_lanes = call.has("lane_of_row")
-    m_is_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
+    m_is_f32 = _f32_flag(call, "m")
+    if m_is_f32 == None:
+        return None
     return launch(
         source = "hc_k3.cu",
         entry = "pie_modulate_bf16",
