@@ -137,7 +137,12 @@ def vision_encoder(c, n_layers):
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         segs = arm.lane_indptr()
-        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # A lane reads one picture of the release's size, as its processor
+        # resizes every picture to it: its patches the table's grid (384 at
+        # 14 a patch is 27, the stem's stride leaving the last pixels out);
+        # one of another size, its patches read at the table's flat index,
+        # is refused.
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [c.image_size, c.image_size])
         y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, tgrid))
         y = residual_add(ops.gather.embed(arm.positions(), s.pos_embed, positions), y)
         for layer in s.layers:

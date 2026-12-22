@@ -95,6 +95,7 @@ BY_HAND = {
     "gather::slice",
     "gather::split_qkv_padded",
     "gather::transpose",
+    "inputs::input",
     "inputs::readout_attention",
     "inputs::route_hints",
     "linear::einsum",
@@ -104,7 +105,8 @@ BY_HAND = {
 }
 
 # Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
-# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`), or
+# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`, the
+# `grid` of `inputs.input`), or
 # composites `models/lib/elemwise.poem` spells (`add_bias`, `hadamard`).
 NOT_BOUND = {
     "elemwise::add_bias",
@@ -115,6 +117,7 @@ NOT_BOUND = {
     "elemwise::mul_scalar",
     "gather::gather_rows",
     "gather::split_rows",
+    "inputs::input_on_grid",
 }
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by

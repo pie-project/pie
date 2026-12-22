@@ -163,9 +163,11 @@ def detection_tower(c):
     def forward(s, arm):
         # A lane's clip is its still; its rows the still's patches, in
         # order, then the class token's row. The position table is fixed: a
-        # still of other patches is refused.
+        # still of another size is refused, though it cut into as many
+        # patches.
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1, patches = n_pos - 1))
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1, patches = n_pos - 1), grid = [side, side])
         v, vgrid = s.stem(x, arm.grid())
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
 
