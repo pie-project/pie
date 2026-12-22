@@ -52,7 +52,7 @@ def seanet_resblock(ch, compress, kernel):
 
     return module(s, forward)
 
-def seanet_encoder(c):
+def seanet_encoder(c, reads):
     enc_ratios = list(reversed(c.ratios))
     s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
     s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
@@ -74,7 +74,7 @@ def seanet_encoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch)
+        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch, rows = reads.audio)
         x = s.first(x, grid, s_first)[0]
         for blk, down, r in zip(s.blocks, s.downs, enc_ratios):
             x = elu(blk(x, grid))
@@ -85,7 +85,7 @@ def seanet_encoder(c):
 
     return module(s, forward)
 
-def seanet_decoder(c):
+def seanet_decoder(c, reads):
     s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
     s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
     k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
@@ -112,7 +112,7 @@ def seanet_decoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden)
+        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.fine)
         x = s.first(x, grid, s_first)[0]
         for up, blk, r in zip(s.ups, s.blocks, c.ratios):
             x = up(elu(x), grid, k2_up)[0]
@@ -124,7 +124,7 @@ def seanet_decoder(c):
 
     return module(s, forward)
 
-def frame_downsample(c):
+def frame_downsample(c, reads):
     k = 2 * c.down_stride
     # The release pads the front of time with the first frame, not zeros.
     s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], causal = "replicate")
@@ -134,14 +134,14 @@ def frame_downsample(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden)
+        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.fine)
         x, grid = s.conv(x, grid, s_down)
         output("features", x, grid = grid)
         return x
 
     return module(s, forward)
 
-def frame_upsample(c):
+def frame_upsample(c, reads):
     # Depthwise ConvTranspose1d (groups = hidden, stride = 2, k = 4) realized as
     # two causal depthwise 2-tap convs (one per output phase) + interleave +
     # 2x temporal pixel_shuffle.
@@ -153,7 +153,7 @@ def frame_upsample(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.hidden)
+        x = arm.input("frames", dtype.bf16, "voxel", c.hidden, rows = reads.coarse)
         parts = [p(x, grid, k2_dw)[0] for p in s.phases]
         packed = ops.gather.concat_cols(parts)
         cols = iota_like(packed, r * c.hidden)
@@ -258,17 +258,34 @@ def mimi_quantizer(c):
 
     return module(s, forward)
 
-def mimi_fields(c):
+def mimi_reads(c, frames):
+    """The most a lane of each of the codec's voxel inputs reads, of a clip
+    of at most `frames` code frames: the encoder's audio its samples, the
+    downsampler's and the decoder's frames its transformers' frames
+    (`down_stride` a code frame), the upsampler's its code frames. `frames`
+    None, where its release bounds no clip, says so of each
+    (`unbounded()`)."""
+    if frames == None:
+        return struct(audio = unbounded(), fine = unbounded(), coarse = unbounded())
+    return struct(
+        audio = most(frames * mimi_frame_samples(c)),
+        fine = most(frames * c.down_stride),
+        coarse = most(frames),
+    )
+
+def mimi_fields(c, frames):
     """The codec's parts of dimensions `c` (`MIMI_24KHZ`), by field: the
-    state a program holds them in, flat or as a module of its own."""
+    state a program holds them in, flat or as a module of its own, its
+    clips of at most `frames` code frames ([`mimi_reads`])."""
+    reads = mimi_reads(c, frames)
     return dict(
-        encoder = seanet_encoder(c),
+        encoder = seanet_encoder(c, reads),
         enc_tf = mimi_transformer(c),
-        downsample = frame_downsample(c),
+        downsample = frame_downsample(c, reads),
         quantizer = mimi_quantizer(c),
-        upsample = frame_upsample(c),
+        upsample = frame_upsample(c, reads),
         dec_tf = mimi_transformer(c),
-        decoder = seanet_decoder(c),
+        decoder = seanet_decoder(c, reads),
     )
 
 def mimi_forward(s, encode, enc_tf, downsample, q_encode, q_decode, upsample, dec_tf, decode):
@@ -283,10 +300,11 @@ def mimi_forward(s, encode, enc_tf, downsample, q_encode, q_decode, upsample, de
     s.dec_tf(dec_tf)
     s.decoder(decode)
 
-def mimi_codec(c):
+def mimi_codec(c, frames):
     """The codec of dimensions `c` as a module of its own, its forward
-    `mimi_forward`'s."""
-    return module(struct(**mimi_fields(c)), mimi_forward)
+    `mimi_forward`'s, its clips of at most `frames` code frames
+    (`mimi_reads`)."""
+    return module(struct(**mimi_fields(c, frames)), mimi_forward)
 
 def mimi_frame_samples(c):
     """The audio samples one code frame of `c` spans."""
