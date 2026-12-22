@@ -220,8 +220,14 @@ def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
     timesteps as diffusers spaces them, `leading` (`floor(train_steps / n)
     · (n - 1 - i) + offset`) or `trailing` (`round(train_steps · (1 -
     i/n)) - 1`, no offset), read out as `timesteps`, and the flow's `s =
-    σ_t / (1 + σ_t)` of each as `sigmas`, each 0 past the first `n`."""
-    n, i = _columns(arm, width)
+    σ_t / (1 + σ_t)` of each as `sigmas`, each 0 past the first `n`. The
+    grid is a lane's: it is figured on one row a lane (a lane binds one row
+    of `steps`) and read out on the lane's row, so the `width · train_steps`
+    columns `epsilon_sigma` widens each timestep to are a lane's, never the
+    fire's token rows'."""
+    rows, _ = _columns(arm, width)
+    n = ops.gather.segment_pool(ops.gather.pack_rows(rows, arm.row_permutation()), arm.lane_indptr(), "first")
+    i = iota_like(n, width)
     steps = float(betas.train_steps)
     if spacing == "leading":
         ratio = (n.recip() * steps + 1e-3).floor()
@@ -233,8 +239,9 @@ def epsilon_sigmas(arm, width, betas, spacing = "leading", offset = 0):
     zero = 0.0 * i
     t = i.lt(n).select(t.max(0.0).min(steps - 1.0), zero)
     sigma = epsilon_sigma(t, width, betas)
-    output("sigmas", i.lt(n).select(sigma / (sigma + 1.0), zero))
-    output("timesteps", t)
+    lane = arm.request_of_token()
+    output("sigmas", ops.gather.rows(i.lt(n).select(sigma / (sigma + 1.0), zero), lane))
+    output("timesteps", ops.gather.rows(t, lane))
 
 def epsilon_velocity(z, t, betas, denoise):
     """The flow velocity of an epsilon denoiser over the flow's `z` (f32
