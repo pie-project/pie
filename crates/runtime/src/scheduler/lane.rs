@@ -1264,7 +1264,7 @@ impl Lane {
         // again it is acting on them.
         let mut settled_at: Option<u64> = None;
         let mut outside = 0.0;
-        let mut trim_pending = 0;
+        let mut trim_epoch = 0;
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let vm = crate::store::vm::tracker(engine_idx);
         let take_trim = || vm.as_ref().map_or(0, |vm| vm.trim_epoch.swap(0, AcqRel));
@@ -1295,11 +1295,16 @@ impl Lane {
                             use crate::policy::{Event, report, retention::TRIM_EPOCH};
                             let flushed = crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
                                 .inspect_err(|error| tracing::debug!(%error, "vm flush while idle; the next fire flushes"));
-                            trim_pending = trim_pending.max(take_trim());
-                            let trim = trim_pending == TRIM_EPOCH.load(Acquire) && !arrived();
-                            let reading = engine.idle_pressure(trim && flushed.is_ok());
-                            if !trim || reading.is_none_or(|pressure| pressure <= 0.0) {
-                                trim_pending = 0;
+                            trim_epoch = trim_epoch.max(take_trim());
+                            let wanted = || trim_epoch == TRIM_EPOCH.load(Acquire) && !arrived();
+                            let claim = || {
+                                let idle = crate::pipeline::IDLE_TRIM.try_lock().ok()?;
+                                wanted().then_some(idle)
+                            };
+                            let trim = (flushed.is_ok() && wanted()).then_some(&claim as &_);
+                            let reading = engine.idle_pressure(trim);
+                            if !wanted() || reading.is_none_or(|pressure| pressure <= 0.0) {
+                                trim_epoch = 0;
                             }
                             *poll = reading.is_some();
                             let reading = reading.unwrap_or(0.0);
@@ -1322,7 +1327,7 @@ impl Lane {
                 LaneRequest::Launch { .. } | LaneRequest::Landed { .. }
             ) {
                 settled_at = Some(parks.count());
-                trim_pending = 0;
+                trim_epoch = 0;
                 take_trim();
             }
             let work = match &request {

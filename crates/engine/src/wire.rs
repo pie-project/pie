@@ -21,6 +21,7 @@ use crate::program::{
 };
 
 pub const WIRE_PROTOCOL_VERSION: u32 = 1;
+pub type Trim<'a> = Option<&'a dyn Fn() -> Option<std::sync::MutexGuard<'static, ()>>>;
 
 const fn fnv1a_64(bytes: &[u8]) -> u64 {
     let (mut hash, mut i) = (0xcbf2_9ce4_8422_2325u64, 0);
@@ -1207,7 +1208,7 @@ pub trait Backend: Send {
     fn drain_events(&mut self) -> Vec<ShardEvent> {
         Vec::new()
     }
-    fn idle_pressure(&mut self, _trim: bool) -> Option<f64> {
+    fn idle_pressure(&mut self, _trim: Trim<'_>) -> Option<f64> {
         None
     }
     fn set_event_sink(&mut self, _sink: EventSink) {}
