@@ -354,6 +354,7 @@ pub(super) fn matched_with(
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
             && binds_its_dtypes(trace, shape, binding)
+            && meets_as_written(trace, shape, binding)
             && keeps_order(trace, binding)
             && mixed_guard_refusal(trace, uses, binding).is_none()
             && admits(&Match {
@@ -639,6 +640,41 @@ fn binds_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
             .find(|(from, _)| *from == stated)
             .map_or(stated, |&(_, to)| to);
         have == to
+    })
+}
+
+/// Whether each matched element-wise op's operands meet as its template's
+/// do: where the template's meet at one last extent (`x[.., W]` with
+/// `lo[W]`), the trace's meet at one too; where the template broadcasts
+/// (`W` with `[1]`), whatever the op admits. A template's one column meets
+/// any (a reduction over a placeholder head is one column wide in the
+/// template). Local to one op, so a template's one placeholder width
+/// compares nothing across ops.
+fn meets_as_written(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
+    use poem_ir::ops::elemwise::Elemwise;
+    let operands = |t: &Trace, n: usize| match &t.nodes[n].op {
+        Operation::Elemwise(Elemwise::Binary { x, y, .. }) => vec![*x, *y],
+        Operation::Elemwise(Elemwise::Select { cond, a, b, .. }) => vec![*cond, *a, *b],
+        _ => Vec::new(),
+    };
+    let last = |t: &Trace, v: ValueId| match &t.values[v.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => shape.last().cloned(),
+        poem_ir::Ty::Struct(_) => None,
+    };
+    let p = &shape.template.trace;
+    b.nodes.iter().enumerate().all(|(pn, tn)| {
+        let Some(tn) = *tn else { return true };
+        let (stated, bound) = (operands(p, pn), operands(trace, tn));
+        stated.len() != bound.len()
+            || (0..stated.len()).all(|i| {
+                (i + 1..stated.len()).all(|j| {
+                    let s = (last(p, stated[i]), last(p, stated[j]));
+                    s.0.is_none()
+                        || s.0 != s.1
+                        || s.0 == Some(poem_ir::Dim::Const(1))
+                        || last(trace, bound[i]) == last(trace, bound[j])
+                })
+            })
     })
 }
 

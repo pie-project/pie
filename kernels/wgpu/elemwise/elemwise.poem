@@ -50,11 +50,11 @@ def _pat_rmsnorm(kind):
         if kind == "plus_one_row":
             y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
         elif kind == "plus_one_head":
-            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [1]), p.u32("d"), eps)
         elif kind == "scaled_row":
             y = rmsnorm(x, p.weight("weight", [W]), eps)
         elif kind == "scaled_head":
-            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head(x, p.weight("weight", [1]), p.u32("d"), eps)
         else:
             y = rmsnorm_no_scale(x, p.u32("d"), eps)
         p.export("y", y)
@@ -73,7 +73,7 @@ def _pat_rmsnorm_gated(weighted, act):
         p.free("axis")
         x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
-        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        w = p.weight("weight", [1], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
         p.export("y", y)
     return trace
