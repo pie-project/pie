@@ -1730,6 +1730,51 @@ impl Tiers for Cuda {
         self.landed = Some(sink);
     }
 
+    /// A record is one unit across its shapes, named by its first piece
+    /// (its ring's first where it has rings, else its state's): its pieces
+    /// are laid out rings first, then state, as a lane names them, and it
+    /// moves whole, what is kept under its old name going with it
+    /// ([`crate::serve::Shell::move_record`]).
+    fn move_record(
+        &mut self,
+        domain: MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<()> {
+        use crate::store::layout::{FIXED, RING};
+        if !matches!(
+            domain,
+            MemoryDomain::Device {
+                reach: DeviceReach::Peer,
+                ..
+            }
+        ) {
+            return Err(Error::Unsupported {
+                verb: "move_record outside the device",
+                engine: "cuda",
+            });
+        }
+        let laid = |pieces: &[(engine::chunk::ShapeId, Vec<u32>)]| -> EngineResult<Vec<u32>> {
+            if let Some((shape, _)) = pieces
+                .iter()
+                .find(|(shape, _)| *shape != FIXED && *shape != RING)
+            {
+                return Err(Error::Invalid(format!(
+                    "a record moved names shape {shape}, which no record of this load spans"
+                )));
+            }
+            Ok([RING, FIXED]
+                .into_iter()
+                .filter_map(|id| pieces.iter().find(|(shape, _)| *shape == id))
+                .flat_map(|(_, slots)| slots.iter().copied())
+                .collect())
+        };
+        let (from, to) = (laid(from)?, laid(to)?);
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.move_record(&from, &to).map_err(fault)
+    }
+
     fn copy(&mut self, copy: &engine::chunk::SlotCopy) -> EngineResult<()> {
         use crate::store::Tier;
         use crate::store::layout::{FIXED, LIST, RING, WINDOW};
