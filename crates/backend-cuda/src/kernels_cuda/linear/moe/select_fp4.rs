@@ -1084,9 +1084,10 @@ pub(super) fn matmul_select_mlxu4(
         Dtype::U8,
         "a packed bank's planes bind as bytes"
     );
-    let biases = match (offset, biases) {
-        (OffsetKind::Post, Some(biases)) => Some(biases),
-        (OffsetKind::PreConst, None) => None,
+    // The offset's constant is named here, where a launch's scan reads it.
+    let (biases, axis) = match (offset, biases) {
+        (OffsetKind::Post, Some(biases)) => (Some(biases), "::pie::linear::kOffPost"),
+        (OffsetKind::PreConst, None) => (None, "::pie::linear::kOffPreConst"),
         (offset, biases) => {
             return Err(refuse(
                 op,
@@ -1195,8 +1196,7 @@ pub(super) fn matmul_select_mlxu4(
         } else {
             format!(
                 "::pie::linear::moe_matmul_select_mlxu4_grouped<{t}, ::pie::i32({bits}), \
-                 ::pie::i32({group}), {}, {f}>",
-                offset.axis()
+                 ::pie::i32({group}), {axis}, {f}>"
             )
         };
         let mut args = vec![x.arg(), ArgValue::Ptr(order), ArgValue::Ptr(offsets)];
@@ -1233,8 +1233,7 @@ pub(super) fn matmul_select_mlxu4(
         op,
         Fire::at(kernel(SELECT, &format!(
                 "::pie::linear::moe_matmul_select_mlxu4<{t}, ::pie::i32({bits}), ::pie::i32({group}), \
-                 ::pie::i32({ROWS_PER_WARP}), {}, {f}>",
-                offset.axis()
+                 ::pie::i32({ROWS_PER_WARP}), {axis}, {f}>"
             )))
         .apply(Launch::grid(
             [fan.route_count, y.width.div_ceil(tile), 1],
