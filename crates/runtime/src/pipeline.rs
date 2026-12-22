@@ -36,9 +36,7 @@ pub fn opened() -> u64 {
 }
 
 fn opening() {
-    let _trim = IDLE_TRIM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _trim = IDLE_TRIM.lock().expect("idle trim lock poisoned");
     ACTIVE.fetch_add(1, Ordering::Relaxed);
     OPENED.fetch_add(1, Ordering::AcqRel);
 }
