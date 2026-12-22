@@ -227,11 +227,16 @@ impl AdmissionLimits {
                 req.instance_id.0, usage.clips, self.limits.max_clips
             ));
         }
+        // The same refusal as admission's (`pipeline::fire::admit_pass_voxels`),
+        // led by its code: the request is too large for this deployment.
         if usage.voxel_ceiling > 0 && usage.voxel_rows > usage.voxel_ceiling {
-            return Some(format!(
-                "forward request of instance {} carries {} voxel rows, exceeding the {} a fire \
-                 of its classes holds",
-                req.instance_id.0, usage.voxel_rows, usage.voxel_ceiling
+            return Some(crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "forward request of instance {} carries {} voxel rows, exceeding the {} a \
+                     fire of its classes holds",
+                    req.instance_id.0, usage.voxel_rows, usage.voxel_ceiling
+                ),
             ));
         }
         // Lanes stating masks past what the engine's staging holds a fire:
@@ -1267,7 +1272,8 @@ mod tests {
                 .single_request_limit_error(&past)
                 .expect("a request past the class's rows is refused");
             assert!(
-                refused.contains("1200 voxel rows, exceeding the 1000"),
+                refused.starts_with("[never_fits] ")
+                    && refused.contains("1200 voxel rows, exceeding the 1000"),
                 "{refused}"
             );
         }

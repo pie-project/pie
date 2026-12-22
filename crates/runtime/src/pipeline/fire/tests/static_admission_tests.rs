@@ -175,3 +175,57 @@ fn a_reader_ring_too_small_for_the_frames_writes_is_refused() {
     ];
     assert_eq!(prove_frame_admissible(2, &ok), Ok(()));
 }
+
+/// A pass whose voxels can never fit a fire of its class (one clip past the
+/// class's rows, or its clips together) is refused led by `[never_fits] `,
+/// its text kept: the request is too large for this deployment, the
+/// client's to shrink, however the text is wrapped on the way.
+#[test]
+fn a_pass_of_voxels_past_its_class_is_refused_as_never_fitting() {
+    let word = 0x10;
+    let classes = poem_ir::LaneClasses {
+        mask: 0xff,
+        classes: vec![poem_ir::LaneClass {
+            words: vec![word],
+            reads_kv: false,
+            reads_state: false,
+            embeds: false,
+            wide: false,
+            outputs: Vec::new(),
+            patch: None,
+            voxel_rows: Some(1000),
+            whole: None,
+        }],
+    };
+    let pass = |clips: &[[u32; 3]]| {
+        let mut lane = crate::engine::fire::lane_of(0, vec![0], 0, Vec::new());
+        lane.lane.word = word;
+        lane.lane.kv_less = true;
+        let req = crate::engine::FireRequest {
+            lanes: vec![lane],
+            voxels: vec![::engine::fire::StepVoxels {
+                lane: 0,
+                clips: clips.to_vec(),
+                payload: Vec::new(),
+                input: 0,
+            }],
+            ..crate::engine::FireRequest::default()
+        };
+        admit_pass_voxels(&req, &classes)
+    };
+    assert_eq!(pass(&[[1, 10, 30]]), Ok(()));
+    let one = pass(&[[1, 40, 30]]).unwrap_err();
+    assert!(
+        one.starts_with(
+            "[never_fits] pipeline: lane 0's indivisible voxel clip [1, 40, 30] of 1200 \
+             rows exceeds the 1000"
+        ),
+        "{one}"
+    );
+    let together = pass(&[[1, 20, 30], [1, 20, 30]]).unwrap_err();
+    assert!(
+        together
+            .starts_with("[never_fits] pipeline: pass carries 1200 voxel rows, exceeding the 1000"),
+        "{together}"
+    );
+}
