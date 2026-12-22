@@ -675,7 +675,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
-     -> std::result::Result<(u64, u32), String> {
+     -> std::result::Result<(u64, u32, u64), String> {
         let windowed = Paging::of(boot.page_size, boot.context, boot.slots, 1)
             .ok()
             .and_then(|paging| {
@@ -721,9 +721,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             ))
             .saturating_add(windowed);
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
-        Ok((bytes, launches))
+        let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
+        Ok((bytes, launches, seat))
     };
-    type Laid = std::result::Result<(u64, u32), String>;
+    type Laid = std::result::Result<(u64, u32, u64), String>;
     let laid_memo: std::sync::Mutex<std::collections::HashMap<LaidKey, Laid>> =
         std::sync::Mutex::default();
     let laid_by = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool| -> Laid {
@@ -744,10 +745,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let laid =
         |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| laid_by(tokens, voxels, false);
     let working = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
-        laid(tokens, voxels).map_or(u64::MAX, |(bytes, _)| bytes)
+        laid(tokens, voxels).map_or(u64::MAX, |(bytes, ..)| bytes)
+    };
+    // The voxel inputs' rows a fire of `tokens` at `voxels` lays.
+    let seat_of = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
+        laid(tokens, voxels).map_or(u64::MAX, |(.., seat)| seat)
     };
     let net_working = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
-        laid_by(tokens, voxels, true).map_or(u64::MAX, |(bytes, _)| bytes)
+        laid_by(tokens, voxels, true).map_or(u64::MAX, |(bytes, ..)| bytes)
     };
     // The fire top, the ruling's (`crate::top`, `engine::load::fire_top`):
     // of every bucket of the asked lattice (to the context), each spanning
@@ -768,7 +773,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // Each rung's plan compiles apart from every other's: a lattice to
             // a long context is dozens of them, laid side by side.
             let asked_rungs = budget_at(asked_tokens).buckets;
-            let plans = side_by_side(&asked_rungs, |&rung| laid_by(rung, &voxels, net));
+            let plans = side_by_side(&asked_rungs, |&rung| {
+                laid_by(rung, &voxels, net).map(|(bytes, launches, _)| (bytes, launches))
+            });
             for (rung, plan) in asked_rungs.into_iter().zip(plans) {
                 let plan = plan.map_err(|why| crate::top::no_plan(&why));
                 let sequence =
@@ -1108,8 +1115,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let fitted_classes = match voxels.as_ref() {
         Some(ladder) if derive_voxels && !fitted_classes.is_empty() => {
             let seat = main_seat(voxels_room(), ladder, |at| {
-                let seat = crate::voxels::Seat::of(&boot.trace, at);
-                working(tokens, &Some(at.clone())).saturating_add(seat.payload_bytes())
+                let at = Some(at.clone());
+                working(tokens, &at).saturating_add(seat_of(tokens, &at))
             });
             tracing::info!(
                 "voxel fit: each class holds at least {seat} rows (its need where less), the \
@@ -1182,9 +1189,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         patches => patches + riding.load(std::sync::atomic::Ordering::Relaxed),
     };
     let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
-        let at = ladder.clone().with_class_rows(rows.to_vec());
-        let seat = crate::voxels::Seat::of(&boot.trace, &at);
-        working(tokens, &Some(at)).saturating_add(seat.payload_bytes())
+        let at = Some(ladder.clone().with_class_rows(rows.to_vec()));
+        working(tokens, &at).saturating_add(seat_of(tokens, &at))
     };
     // The most rows `class` holds beside a fire of `tokens`, every other
     // class at what it needs (or its floor); 0 where the room holds not
@@ -1550,9 +1556,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      seat: Option<u32>,
                      text: u64| {
         let room = {
-            let seat = voxels.as_ref().map_or(0, |ladder| {
-                crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
-            });
+            let seat = voxels.as_ref().map_or(0, |_| seat_of(tokens, &voxels));
             after_weights
                 .saturating_sub(working(tokens, &voxels))
                 .saturating_sub(seat)
@@ -1615,9 +1619,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 Fault::program("serve::load", "a derived voxel fit states no ladder")
             })?;
             let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
-                let at = bounded(ladder.clone().at(rows), &bounds, &classes);
-                let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
-                net_working(*tokens, &Some(at)).saturating_add(seat)
+                let at = Some(bounded(ladder.clone().at(rows), &bounds, &classes));
+                net_working(*tokens, &at).saturating_add(seat_of(*tokens, &at))
             })
             .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
             // (what main's fire lays of its scratch, counted or not: the
@@ -4214,6 +4217,20 @@ fn taken_rows(
     }
 }
 
+/// The bytes of `trace`'s voxel inputs' rows a fire of `compiled` at
+/// `ladder` lays, as the store lays them (`voxels::Store::reserve`): at the
+/// widest reading class's input rows, its widest value's over its growth,
+/// not the ladder's rung (a codec decoder growing a frame to thousands of
+/// samples reads one row of them).
+fn seat_bytes(
+    trace: &poem_ir::Trace,
+    compiled: &poem_compiler::CompiledModel,
+    ladder: &poem_compiler::VoxelLadder,
+) -> u64 {
+    let classes = poem_exec::feeds::lane_classes(trace, compiled, &[]);
+    (crate::voxels::Seat::of(trace, ladder).with_classes(&classes)).payload_bytes()
+}
+
 /// `class`'s bound in `bounds` ([`class_bounds`]); none past the end.
 fn bound(bounds: &[u32], class: usize) -> u32 {
     bounds.get(class).copied().unwrap_or(u32::MAX)
@@ -4539,6 +4556,7 @@ mod main_seat_tests {
         VoxelClass, grown_room, held_to, main_seat, riding_beside, riding_rows, scale_within,
         split_top, widest_holding,
     };
+    use poem_compiler::{Budget, Budgets, DeviceProfile};
 
     /// A whole lane's fire holds its text beside its patches where the text
     /// rides in it: a 2048² picture fires 16384 patches and its text's
@@ -4909,6 +4927,24 @@ mod main_seat_tests {
             input: "latents".into(),
             read: vec![0],
         }
+    }
+
+    /// The fit charges a fire's voxel inputs at the rows the store lays
+    /// them: a codec decoder (Qwen3-TTS's) growing each frame it reads to
+    /// its samples is charged its frames, not the samples' rung.
+    #[test]
+    fn a_decoders_voxel_input_is_charged_at_the_rows_it_reads() {
+        let trace = poem_compiler::testing::deployment("qwen3_tts-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)
+            .expect("a voxel ladder")
+            .at(1 << 20);
+        let budgets = Budgets::of(Budget::new(4, 256)).with_voxels(ladder.clone());
+        let compiled = poem_compiler::compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .expect("compiles");
+        let rung = crate::voxels::Seat::of(&trace, &ladder).payload_bytes();
+        let charged = super::seat_bytes(&trace, &compiled, &ladder);
+        assert!(0 < charged && charged * 64 < rung, "{charged} of {rung}");
     }
 
     /// A seated class no kernel bounds keeps the uniform rung where every
