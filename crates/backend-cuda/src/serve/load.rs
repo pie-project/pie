@@ -2468,12 +2468,30 @@ impl Shell {
                     .map(<*mut core::ffi::c_void>::addr)
                     .collect();
                 let walked_bytes: usize = placed.iter().map(|(_, bytes)| bytes).sum();
+                let strays: std::collections::BTreeSet<(&str, usize)> = (placed.iter())
+                    .filter(|(key, _)| {
+                        key.region == crate::kernels_cuda::jit::ctx::NO_REGION
+                            && !streams.contains(&key.scope)
+                    })
+                    .map(|(key, _)| (key.name, key.scope))
+                    .collect();
+                if !strays.is_empty() {
+                    tracing::warn!(
+                        "stream slab(s) walked on a stream the load does not name \
+                         (name, stream): {strays:x?}; streams {streams:x?}"
+                    );
+                }
                 let laid = placed_at_ledger(placed, &slabs, &streams);
                 tracing::info!(
                     "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB",
                     laid.iter().map(|(_, bytes)| bytes).sum::<usize>() >> 20,
                     walked_bytes >> 20,
                 );
+                for (name, laid, counted) in laid_against_ledger(&laid, &slabs) {
+                    tracing::warn!(
+                        "slab `{name}`: laid {laid} bytes, the voxel fit's ledger counts {counted}"
+                    );
+                }
                 Some(laid)
             }
             placed => placed,

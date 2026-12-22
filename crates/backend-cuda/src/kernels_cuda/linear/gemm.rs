@@ -23,20 +23,43 @@ pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
 /// cuBLASLt's workspace, one a stream.
 pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 
-/// The slabs a product asks one a stream, whatever rows it runs at, each
-/// at its most: the unfused leg's products (at most [`UNFUSED_BYTES`], run
-/// in pieces past it), a zero bias as wide as the widest product
-/// (`widest` bf16 columns), and cuBLASLt's workspace (`workspace_mb`, the
-/// tuning's). What a size-only walk of products lays, so what a voxel fit
-/// counts beside the slabs a dispatch states at its rows.
+/// The slabs a product asks one a stream, each at its most: the unfused
+/// leg's products at the most any of `products` (each its rows and its
+/// weight's rows) takes ([`anchor_bytes`]), a zero bias as wide as the
+/// widest product (`widest` bf16 columns), and cuBLASLt's workspace
+/// (`workspace_mb`, the tuning's). What a size-only walk of products lays,
+/// so what a voxel fit counts beside the slabs a dispatch states at its
+/// rows.
 #[must_use]
-pub(crate) fn stream_slabs(workspace_mb: u32, widest: u64) -> [(&'static str, u64); 3] {
+pub(crate) fn stream_slabs(
+    workspace_mb: u32,
+    widest: u64,
+    products: &[(u32, u64)],
+) -> [(&'static str, u64); 3] {
+    let anchored = (products.iter())
+        .map(|&(m, wide)| anchor_bytes(m, wide))
+        .max()
+        .unwrap_or(0);
     [
-        (ANCHOR_PRODUCTS, UNFUSED_BYTES as u64),
+        (ANCHOR_PRODUCTS, anchored),
         (ANCHOR_ZERO_BIAS, widest * 2),
         (LT_WORKSPACE, u64::from(workspace_mb) << 20),
     ]
 }
+/// What the unfused leg of a product of `m` rows against a weight of `wide`
+/// rows (its parts' columns together) takes of [`ANCHOR_PRODUCTS`]: a run
+/// of whole rows within [`UNFUSED_BYTES`], at least one, of f32 products
+/// (`cublas::unfused`, which runs a wider product in such runs and asks no
+/// more than the slab laid).
+#[must_use]
+pub(crate) fn anchor_bytes(m: u32, wide: u64) -> u64 {
+    let row = wide * 4;
+    if row == 0 {
+        return 0;
+    }
+    (UNFUSED_BYTES as u64 / row).clamp(1, u64::from(m.max(1))) * row
+}
+
 /// MXFP8 products' slabs on cuBLASLt (`cublas_lt_fp8::matmul_mx`), one a
 /// stream: the rows quantized e4m3, their 1x32 scales in atoms, and the
 /// padded tile a product of rows not a whole 128 lands its last in.

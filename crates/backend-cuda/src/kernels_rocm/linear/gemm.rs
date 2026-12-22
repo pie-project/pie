@@ -356,12 +356,16 @@ pub fn act_x_wt(
 pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 
 /// The slabs a stream that runs products lays whatever its products' widths
-/// (`widest`, which no ROCm slab here reads): hipBLASLt's workspace at
+/// (`widest`, `products`, which no ROCm slab here reads): hipBLASLt's workspace at
 /// `workspace_mb`. rocBLAS's own workspace is sized by the call that asks
 /// it, which no trace states; the walk lays it.
 #[must_use]
-pub(crate) fn stream_slabs(workspace_mb: u32, widest: u64) -> [(&'static str, u64); 1] {
-    let _ = widest;
+pub(crate) fn stream_slabs(
+    workspace_mb: u32,
+    widest: u64,
+    products: &[(u32, u64)],
+) -> [(&'static str, u64); 1] {
+    let _ = (widest, products);
     [(LT_WORKSPACE, u64::from(workspace_mb) << 20)]
 }
 
