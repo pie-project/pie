@@ -287,6 +287,7 @@ pub struct VmPool {
     /// chunks it leaves out when some are taken back.
     weight_residency: Option<WeightResidency>,
     committed_segments: u32,
+    trim_open_chunks: Option<usize>,
     max_segments: u32,
     segment_chunks: u32,
     budget_chunks: u32,
@@ -397,6 +398,7 @@ impl VmPool {
             rings: Vec::new(),
             weight_residency: None,
             committed_segments: 0,
+            trim_open_chunks: None,
             max_segments: 0,
             segment_chunks: 1,
             budget_chunks: 0,
@@ -3284,6 +3286,8 @@ impl VmPool {
         let hard_chunks = self.hard_budget_chunks();
         let floor_bytes = u64::from(min_floor).saturating_mul(chunk_bytes);
         let ceiling_bytes = u64::from(hard_chunks).saturating_mul(chunk_bytes);
+        let metal = engine.kind() == "metal";
+        let pressure = if metal { 0.0 } else { pressure };
         let mut target_bytes = engine::memory::target(
             floor_bytes,
             ceiling_bytes,
@@ -3427,6 +3431,24 @@ impl VmPool {
         Ok(true)
     }
 
+    pub(crate) fn idle_pressure(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        trim: bool,
+    ) -> Option<f64> {
+        let elastic = self.supports_pool && self.facts.segments.growth != Growth::Fixed;
+        let poll = elastic && self.committed_segments > 1 && self.yield_ratio > 0.0;
+        let poll = poll && engine.kind() == "metal";
+        let reading = poll.then(|| self.sample_pressure(engine, trim));
+        let occupancy = (trim && reading.is_some_and(|pressure| pressure > 0.0))
+            .then_some(self.open_chunks.len());
+        let previous = std::mem::replace(&mut self.trim_open_chunks, occupancy);
+        if occupancy.is_some() && occupancy != previous {
+            self.release_unused_segments(engine, self.segment_chunks);
+        }
+        reading
+    }
+
     fn reclaim_to_budget(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -3467,6 +3489,11 @@ impl VmPool {
         {
             let _ = self.evacuate_above(engine, target_limit, events);
         }
+        self.release_unused_segments(engine, target_limit);
+        Ok(())
+    }
+
+    fn release_unused_segments(&mut self, engine: &mut dyn DeviceDriver, target_limit: u32) {
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit
                 .div_ceil(self.segment_chunks)
@@ -3496,7 +3523,6 @@ impl VmPool {
                 }
             }
         }
-        Ok(())
     }
 
     fn has_open_chunk_at_or_above(&self, phys_limit: u32) -> bool {

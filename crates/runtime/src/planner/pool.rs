@@ -2492,12 +2492,20 @@ impl PoolPort for RegistryPool {
     }
 
     fn drop_disallowed(&self) -> usize {
-        self.with_kv_tagged("planner-tiers", |kv| {
-            Ok::<_, crate::store::kv::KvStoreError>(
-                kv.drop_disallowed(crate::policy::retention::Installed),
-            )
-        })
-        .unwrap_or(0)
+        use crate::policy::retention::{Installed, TRIM_EPOCH};
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let epoch = TRIM_EPOCH.load(Acquire);
+        let tracker = crate::store::vm::tracker(self.engine);
+        let slots = tracker
+            .as_ref()
+            .filter(|_| crate::pipeline::none_active())
+            .map_or(0, |_| self.with_rs(|rs| rs.drop_disallowed(Installed)));
+        let dropped =
+            slots + self.with_kv_tagged("planner-tiers", |kv| kv.drop_disallowed(Installed));
+        if let Some(tracker) = tracker.filter(|_| dropped > 0) {
+            tracker.trim_epoch.fetch_max(epoch, Release);
+        }
+        dropped
     }
 
     fn prepare_spill(&self, room: usize) -> Option<crate::store::kv::KvSpillTxn> {

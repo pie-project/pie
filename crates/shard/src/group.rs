@@ -1720,6 +1720,16 @@ impl ShardGroup {
         self.eta_shard_mut().settle_frame(ticket)
     }
 
+    pub fn idle_pressure(&self, trim: bool) -> Option<f64> {
+        self.shards
+            .values()
+            .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
+                crate::Transport::Local(core) => core.idle_pressure(trim),
+                _ => None,
+            })
+            .reduce(f64::max)
+    }
+
     #[must_use]
     pub fn fire_ceiling(&self) -> Option<FireCeiling> {
         if self.spec.is_solo() {
