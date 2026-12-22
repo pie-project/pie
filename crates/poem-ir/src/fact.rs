@@ -138,6 +138,10 @@ pub struct Facts {
     /// The model's trunk may take one picture across several fires.
     #[serde(default)]
     pub split_picture_rows: bool,
+    /// The token rows of the largest still the model reads in one fire,
+    /// where it states one: what a fire top holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_rows: Option<u32>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,

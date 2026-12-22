@@ -34,13 +34,14 @@ STD = [0.5, 0.5, 0.5]
 
 def image(t):
     """How a still is cut for the tower `t`: into `t.patch` patches pooled
-    `t.pool` square, placed in sequence."""
+    `t.pool` square, placed in sequence, at most `t.soft_tokens` of them."""
     return media.image(
         patch = t.patch,
         block = t.pool,
         mrope = False,
         mean = MEAN,
         std = STD,
+        most = t.soft_tokens,
     )
 
 def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
