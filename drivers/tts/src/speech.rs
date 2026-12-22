@@ -370,7 +370,7 @@ impl Voice {
 
 /// A code off `logits`: their argmax at temperature 0, else a draw from the
 /// `top_k` likeliest at the temperature, on the device.
-fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
+pub(crate) fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
     if by.temperature == 0.0 {
         return reduce_argmax(logits);
     }

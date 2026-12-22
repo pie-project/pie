@@ -46,6 +46,7 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod depth;
 pub mod durations;
 pub mod encode;
 pub mod flow;
@@ -281,6 +282,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
     }
+    if let Some(meta) = depth::Meta::of(&stated) {
+        return speak_depth(&ask, &args, &meta.map_err(unread)?).await;
+    }
     if unmask::Meta::states(&stated) {
         let meta = unmask::Meta::of(&stated).map_err(unread)?;
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
@@ -482,6 +486,61 @@ async fn speak_flow(
         200,
         &headers,
         &encode::whole(ask.encoding, flow.rate(), &audio),
+    ))
+}
+
+/// `ask` spoken by a backbone and depth decoder ([`depth`]), its audio
+/// answered whole: the speaker the voice names by number (by the route's
+/// map, else as asked), else the route's default, else the model's.
+async fn speak_depth(
+    ask: &SpeechRequest,
+    args: &Args,
+    meta: &depth::Meta,
+) -> Result<Response, ApiError> {
+    let voice = args.voices.get(&ask.voice).unwrap_or(&ask.voice);
+    let speaker = match voice.trim().parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match &args.default_voice {
+            Some(d) => d.trim().parse::<u32>().map_err(|_| {
+                ApiError::openai_server(format!(
+                    "the route's args: default_voice `{d}` is no speaker number"
+                ))
+            })?,
+            None => meta.default_speaker,
+        },
+    };
+    if args.repetition_penalty.is_some() {
+        return Err(ApiError::openai_server(
+            "the route's args: repetition_penalty is not how this model draws its codes",
+        ));
+    }
+    let by = sampling(args, meta.sampling)?;
+    let books = sampling(args, meta.depth.sampling)?;
+    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_server)?;
+    let tokens = program
+        .turn(speaker, &ask.input)
+        .map_err(ApiError::openai_server)?;
+    let most = fits(
+        tokens.len(),
+        max_frames(args, meta.max_frames),
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
+    let seed = seed(ask);
+    let (audio, ended) = program
+        .speak(&tokens, most, seed, by, books)
+        .await
+        .map_err(ApiError::openai_server)?;
+    // Speech cut at the most frames, short of its end, says so: the text
+    // may not all be said.
+    let mut headers = headers(ask, seed).to_vec();
+    if !ended {
+        headers.push(("x-speech-cut".to_string(), format!("max_frames={most}")));
+    }
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, program.rate(), &audio),
     ))
 }
 
