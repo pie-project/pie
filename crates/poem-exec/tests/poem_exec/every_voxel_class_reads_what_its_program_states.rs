@@ -88,6 +88,7 @@ fn a_picture_vae_reads_its_largest_picture() {
         ("flux2-bf16-kv-bf16", 2048 * 2048, 8),
         ("z_image-bf16-kv-bf16", 2048 * 2048, 8),
         ("flux-bf16-kv-bf16", 2 * 1024 * 1024, 8),
+        ("sd35-bf16-kv-bf16", 3072 * 3072, 8),
     ] {
         let classes = needs(name);
         let read = |input: &str, tokens| -> Vec<u64> {
@@ -204,7 +205,6 @@ const SILENT: &[&str] = &[
     "qwen3_tts",
     "sam2",
     "sd15",
-    "sd35",
     "sdxl",
     "siglip2",
     "vggt",
