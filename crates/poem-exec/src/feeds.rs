@@ -1029,7 +1029,7 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
         });
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));
         let unbounded = read
-            .filter(|(_, _, rows, ..)| *rows == Some(poem_ir::RowCount::Unbounded))
+            .filter(|(_, _, rows, ..)| matches!(rows, Some(poem_ir::RowCount::Unbounded(_))))
             .map(|(_, _, _, lanes, _)| least_clip(trace, compiled, class) * u64::from(*lanes));
         *slot = Some(ClassNeed {
             class,
