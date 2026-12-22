@@ -35,6 +35,35 @@ type Result<T> = std::result::Result<T, PortError>;
 /// lane by name, naming the skip.
 pub const SKIP_TOKEN: u32 = u32::MAX;
 
+/// The rows of the widest table `trace` gathers by id: a token id at or past
+/// it names no row ([`out_of_range`]). `None` where it gathers none.
+#[must_use]
+pub fn token_rows(trace: &poem_ir::Trace) -> Option<u32> {
+    trace
+        .nodes
+        .iter()
+        .filter_map(|node| match &node.op {
+            poem_ir::Operation::Gather(poem_ir::Gather::Embed { vocab, .. }) => Some(*vocab),
+            _ => None,
+        })
+        .max()
+}
+
+/// What the first id of `tokens` no row of a vocabulary of `vocab` answers
+/// is, where one is: a skip row ([`SKIP_TOKEN`]), which an engine names as
+/// not carried until it carries them, or an id out of range. A device
+/// gathering it would read another row (an embed kernel's first), a wrong
+/// answer with no error.
+#[must_use]
+pub fn out_of_range(tokens: &[u32], vocab: u32) -> Option<String> {
+    let &id = tokens.iter().find(|&&id| id >= vocab)?;
+    Some(if id == SKIP_TOKEN {
+        "a skip row (token -1), which this engine does not carry yet".to_string()
+    } else {
+        format!("token {id}, out of range for a vocabulary of {vocab}")
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Envelope {
     pub qo_indptr: Option<Vec<u32>>,

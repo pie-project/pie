@@ -1652,6 +1652,50 @@ impl Step {
 }
 
 impl Step {
+    /// Refuses by name each lane stating a token id no row of a vocabulary
+    /// of `vocab` answers ([`crate::ports::out_of_range`]): every lane of
+    /// the attachment it is of, its instance named, or itself alone.
+    ///
+    /// These are the ids the step states. An attached program's
+    /// `embed_tokens` port, resolved on the host, is checked where an engine
+    /// resolves it; ids a program carries on the device (a pass's token put
+    /// in a channel the next pass embeds) reach the embed unchecked, which
+    /// reads row 0 for one past its table.
+    pub fn refuse_out_of_range_tokens(&self, vocab: u32) -> Result<()> {
+        let mut faults: Vec<crate::LaneFault> = Vec::new();
+        for (at, lane) in self.lanes.iter().enumerate() {
+            let Some(what) = crate::ports::out_of_range(&lane.tokens, vocab) else {
+                continue;
+            };
+            let at = u32::try_from(at).unwrap_or(u32::MAX);
+            let attachment = self.attachments.iter().find(|attachment| {
+                (attachment.lane..attachment.lane + attachment.lanes.max(1)).contains(&at)
+            });
+            let (lanes, instance, reason) = match attachment {
+                Some(attachment) => (
+                    attachment.lane..attachment.lane + attachment.lanes.max(1),
+                    Some(attachment.instance),
+                    format!("instance {}: {what}", attachment.instance),
+                ),
+                None => (at..at + 1, None, what),
+            };
+            for lane in lanes {
+                if !faults.iter().any(|fault| fault.lane == lane) {
+                    faults.push(crate::LaneFault {
+                        lane,
+                        instance,
+                        reason: reason.clone(),
+                    });
+                }
+            }
+        }
+        if faults.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Lanes(faults))
+        }
+    }
+
     /// Refuses a lane whose word `captures` its attention scores where no
     /// program runs at it on this fire (none attached, or one attached for
     /// its adapter alone): the scores it would capture have no reader, which

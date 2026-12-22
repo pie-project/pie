@@ -349,6 +349,10 @@ pub struct Shell {
     keepalive: Option<crate::keepalive::KeepAlive>,
     pipelines: Pipelines,
     handles: Handles,
+    /// The rows of the trace's widest token table
+    /// ([`engine::ports::token_rows`]): a program's `embed_tokens` port
+    /// stating an id past it is refused by name (`Fault::Untabled`).
+    vocab: Option<u32>,
     trace: Trace,
     /// Per value of `trace`, the nodes that read it.
     readers: crate::run::Readers,
@@ -2663,6 +2667,7 @@ impl PreparedLoad<'_> {
             handles,
             readers: crate::run::Readers::new(&boot.trace.values, &boot.trace.nodes),
             packing_rowed: poem_ir::packing_rowed(&boot.trace),
+            vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,

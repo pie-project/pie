@@ -62,6 +62,9 @@ pub struct Cuda {
     /// Where a sticky fault of the device is reported.
     fault_sink: Option<engine::DeviceFaultSink>,
     shell: Option<Shell>,
+    /// The rows of the loaded trace's widest token table: a lane stating
+    /// an id past it is refused by name ([`engine::ports::token_rows`]).
+    vocab: Option<u32>,
     caps: Option<Capabilities>,
     next_fire: u64,
     next_frame: u64,
@@ -114,6 +117,7 @@ impl Cuda {
             health: None,
             fault_sink: None,
             shell: None,
+            vocab: None,
             caps: None,
             next_fire: 1,
             next_frame: 1,
@@ -289,8 +293,12 @@ fn fault(fault: Fault) -> Error {
             Error::lane(lane, fault)
         };
     }
-    // A program overreaching its attachment refuses every lane it spans.
+    // A program overreaching its attachment, or stating an id past the
+    // token table, refuses every lane it spans.
     if let Fault::Overreach {
+        instance, lanes, ..
+    }
+    | Fault::Untabled {
         instance, lanes, ..
     } = &fault
     {
@@ -344,7 +352,8 @@ fn fault(fault: Fault) -> Error {
         Fault::Adapterless { .. }
         | Fault::AdapterWord { .. }
         | Fault::KvWrite { .. }
-        | Fault::Overreach { .. } => Error::Invalid(fault.to_string()),
+        | Fault::Overreach { .. }
+        | Fault::Untabled { .. } => Error::Invalid(fault.to_string()),
         Fault::Adapter { .. } => Error::Load(fault.to_string()),
         Fault::AdapterSlots { .. } => Error::Exhausted {
             resource: "adapter slots",
@@ -1132,6 +1141,7 @@ impl Engine for Cuda {
         }
         // A reload's old watch stops before its shell goes.
         self.health = None;
+        self.vocab = engine::ports::token_rows(shell.trace());
         self.shell = Some(shell);
         self.watch_health();
         self.caps = Some(caps.clone());
@@ -2075,6 +2085,13 @@ impl Cuda {
             // A causal encoder-decoder's long prompts: their leading rows
             // through the encoder alone first, unannounced, then the step
             // with each such prompt's last window (`crate::replay`).
+            // A lane stating a token id past the vocabulary is refused by
+            // name before any row of the step runs: the device would read
+            // another row.
+            let checked = match self.vocab {
+                Some(vocab) => step.refuse_out_of_range_tokens(vocab),
+                None => Ok(()),
+            };
             let split = self
                 .replay
                 .zip(self.shell.as_ref())
@@ -2084,6 +2101,7 @@ impl Cuda {
                     })
                 });
             let fired = match &split {
+                _ if checked.is_err() => checked,
                 // The head's lanes are the step's cut ones, in order.
                 Some((head, _)) => self.fire_step(head, at, false).map(drop).map_err(|error| {
                     let cut = self
@@ -2629,6 +2647,31 @@ unsafe impl Send for Cuda {}
 #[cfg(test)]
 mod tests {
     use super::patch_ladder;
+
+    /// A program's `embed_tokens` port stating an id past the token table
+    /// refuses every lane of its attachment by name, its instance named.
+    #[test]
+    fn a_port_id_past_the_token_table_refuses_its_attachment() {
+        let error = super::fault(crate::error::Fault::Untabled {
+            instance: engine::InstanceId(7),
+            lanes: 2..4,
+            what: engine::ports::out_of_range(&[5, 200_000], 151_936).expect("past the table"),
+        });
+        let engine::Error::Lanes(faults) = error else {
+            panic!("refused as {error:?}, not by lane");
+        };
+        assert_eq!(faults.iter().map(|f| f.lane).collect::<Vec<_>>(), [2, 3]);
+        assert!(
+            faults
+                .iter()
+                .all(|f| f.instance == Some(engine::InstanceId(7)))
+        );
+        assert!(
+            faults[0]
+                .reason
+                .contains("token 200000, out of range for a vocabulary of 151936")
+        );
+    }
     use engine::load::Budgets as LoadBudgets;
     use poem_compiler::PATCH_LATTICE_FLOOR;
     use poem_ir::{Def, Dim, Dtype, RuntimeInput, Trace, Ty, ValueDecl};
