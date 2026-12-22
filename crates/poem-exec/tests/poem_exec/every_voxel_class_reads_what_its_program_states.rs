@@ -236,31 +236,77 @@ fn every_voxel_input_states_its_bound_or_none() {
     assert_eq!(families, SILENT, "voxel inputs stating nothing: {silent:?}");
 }
 
+/// The voxel inputs a program reads by one name under different
+/// statements (a denoiser's `latents` and its decode's): each such pair is
+/// where a class could borrow another reading's bound through the name.
+fn shared_names(trace: &poem_ir::Trace) -> Vec<String> {
+    let mut by_name: std::collections::BTreeMap<&str, Vec<Option<poem_ir::RowCount>>> =
+        std::collections::BTreeMap::new();
+    for decl in &trace.values {
+        if let poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+            id,
+            axis: poem_ir::InputAxis::Voxel,
+            ..
+        }) = decl.def
+        {
+            let input = &trace.inputs[id as usize];
+            let stated = by_name.entry(input.name.as_str()).or_default();
+            if !stated.contains(&input.rows) {
+                stated.push(input.rows);
+            }
+        }
+    }
+    (by_name.into_iter())
+        .filter(|(_, stated)| stated.len() > 1)
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// A class reads each input by the input as stated (its id), never another
 /// of its name: one reading an input stating its bound reads that bound,
 /// and one reading an input whose release states none (`unbounded()`)
 /// takes no bound of a same-named input another reading states (Wan2's
 /// denoiser took its decode's frame); one attending patches is read a
-/// token at a time, whatever most its input states.
+/// token at a time, whatever most its input states. Every family reading
+/// one name under different statements is checked, and those this states
+/// every input of read none stating nothing.
 #[test]
 fn a_class_reads_no_bound_through_another_inputs_name() {
-    // (each picture and video family this states every input of, and one
+    let mut names: Vec<String> = (poem_compiler::catalog::entries().iter())
+        .map(|stem| format!("{stem}-bf16-kv-bf16"))
+        .filter(|name| {
+            poem_compiler::catalog::parse(name).is_some_and(|program| {
+                !shared_names(&program.trace(poem_ir::Platform::Cuda)).is_empty()
+            })
+        })
+        .collect();
+    // (the picture and video families: a release's every size, and one
     // reading a guided pair whole)
-    for (name, stated_all) in [
-        ("qwen_image-bf16-kv-bf16", true),
-        ("krea2-bf16-kv-bf16", true),
-        ("z_image-bf16-kv-bf16", true),
-        ("flux2-bf16-kv-bf16", false),
-        ("flux3-bf16-kv-bf16", false),
-        ("wan2-bf16-kv-bf16", false),
-        ("wan2(size=t2v_a14b)-bf16-kv-bf16", false),
-        ("sdxl-bf16-kv-bf16", false),
+    for name in [
+        "qwen_image-bf16-kv-bf16",
+        "krea2-bf16-kv-bf16",
+        "z_image-bf16-kv-bf16",
+        "flux2-bf16-kv-bf16",
+        "flux3-bf16-kv-bf16",
+        "wan2-bf16-kv-bf16",
     ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} reads one name under different statements: {names:?}"
+        );
+    }
+    names.extend([
+        "wan2(size=t2v_a14b)-bf16-kv-bf16".to_string(),
+        "sdxl-bf16-kv-bf16".to_string(),
+    ]);
+    for name in &names {
+        let name = name.as_str();
         let trace = (poem_compiler::catalog::deployment(name).cloned())
             .or_else(|| poem_compiler::catalog::parse(name))
             .unwrap_or_else(|| panic!("no program serves `{name}`"))
             .trace(poem_ir::Platform::Cuda);
-        if stated_all {
+        let stem = name.split(['(', '-']).next().unwrap_or(name);
+        if !SILENT.contains(&stem) {
             assert_eq!(silent_voxel_inputs(&trace), Vec::<String>::new(), "{name}");
         }
         let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
