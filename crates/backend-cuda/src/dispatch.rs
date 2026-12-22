@@ -284,7 +284,7 @@ mod stated_tests {
     /// 8 + 64, where a lane's two (8) priced a walk that lays 8 + 16 short.
     #[test]
     fn a_gated_delta_scan_states_a_chunk_slot_for_each_snapshot_it_lands() {
-        use crate::kernels_cuda::ssm::chunk_slots;
+        use crate::kernels_cuda::ssm_slots::chunk_slots;
         let (qkv, z, gates, state, y) =
             (ValueId(0), ValueId(1), ValueId(2), ValueId(3), ValueId(4));
         let op = Operation::Ssm(poem_ir::Ssm::GatedDelta {

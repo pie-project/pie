@@ -187,7 +187,7 @@ fn gated_delta_chunked_fla(
     seated(op, state, "ssm_gdn_chunk", true, true, true)?;
     let rows = state.rows(op, state.slab, state.slot_stride_elems, shape.v_heads)?;
     let (k_dim, v_dim, v_heads, k_heads) = (shape.k_dim, shape.v_dim, shape.v_heads, shape.k_heads);
-    let slots = chunk_slots(shape.n, lanes, state.snapshots.count);
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     let padded = Delta {
         n: shape.n + CH,
@@ -803,14 +803,6 @@ fn gated_delta_chunked_inner(
     )
 }
 
-/// The chunk slots a fused chunk walk of `n` rows over `lanes` lanes lays,
-/// where its fire lands `snapshots` snapshot rows: each lane's part chunk
-/// past the rows' whole ones, and one more where each snapshot cuts its
-/// lane's chunk.
-pub(crate) fn chunk_slots(n: u32, lanes: u32, snapshots: u32) -> u32 {
-    n.div_ceil(64) + lanes + snapshots
-}
-
 /// The scratch planes a gated-delta recurrence over `n` rows of `lanes`
 /// lanes lays, by name, each at the most any of its walks asks (the staged
 /// prep's, the fused and split chunk walks', the wide f32 landing's and the
@@ -829,7 +821,9 @@ pub(crate) fn stated_scratch(
 ) -> Vec<(&'static str, u64)> {
     const CH: u64 = 64;
     const F32: u64 = FLOAT as u64;
-    let slots = u64::from(chunk_slots(n, lanes, snapshots));
+    let slots = u64::from(crate::kernels_cuda::ssm_slots::chunk_slots(
+        n, lanes, snapshots,
+    ));
     let n = u64::from(n);
     let (kh, vh, kd, vd) = (
         u64::from(k_heads),

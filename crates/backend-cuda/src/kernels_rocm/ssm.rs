@@ -1811,10 +1811,9 @@ fn chunk_parallel(
         k_heads,
         ..
     } = *shape;
-    // A request's chunks start at ⌊t0 / CH⌋ + r, so `n / CH + lanes` slots
-    // cover them all; the row planes carry a chunk of tail for the tiles
-    // that read past a request's last row.
-    let slots = shape.n.div_ceil(CHUNK) + lanes + state.snapshots.count;
+    // The row planes carry a chunk of tail for the tiles that read past a
+    // request's last row.
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let padded = Delta {
         n: shape.n + CHUNK,
         ..*shape
@@ -2508,7 +2507,7 @@ fn kda_chunk_parallel(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     let (d, heads) = (shape.head_dim, shape.heads);
-    let slots = shape.n.div_ceil(CHUNK) + lanes + state.snapshots.count;
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let per_slot = |width: u32| u64::from(slots) * u64::from(heads) * u64::from(width);
     let kt = plane_bf16(ctx, op, "attn.ssm_kda_chunk_kt", per_slot(d * CHUNK))?;
     let w = plane_bf16(ctx, op, "attn.ssm_kda_chunk_w", per_slot(CHUNK * d))?;

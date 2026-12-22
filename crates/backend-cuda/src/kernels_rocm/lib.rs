@@ -17,6 +17,8 @@ pub mod seat;
 pub mod sizing;
 pub mod source;
 pub mod ssm;
+#[path = "../kernels_cuda/ssm_slots.rs"]
+pub mod ssm_slots;
 pub mod stored;
 pub mod synth;
 pub mod tally;

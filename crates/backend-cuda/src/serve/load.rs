@@ -2907,10 +2907,12 @@ fn seated_inputs(inputs: &[poem_ir::GuestInput], share: u64, whole: u64) -> Vec<
 
 /// A lane's seat of a need of `most` at the share `k / of`: at least one,
 /// and never under `whole` of it. `whole` is the token pass no fire cuts
-/// ([`uncut_tokens`]), which the top holds a lane's whole of already: an
-/// input no wider than it (a sentence's phonemes beside its frames' samples)
-/// is seated whole, as the load before the share served it, and the share
-/// takes only the wider ones.
+/// ([`uncut_tokens`]): every stated input no wider than it, in its own
+/// voxels, is seated whole, whether or not it rides that pass (kokoro's
+/// phonemes do; a small per-lane input that does not is seated whole too,
+/// and the fit charges it whole, so the room still balances). The share
+/// takes only the wider ones (a sentence's frames' samples), so a sentence
+/// the load served before the share is still seated.
 fn seat_of(most: u64, k: u64, of: u64, whole: u64) -> u64 {
     let scaled = (u128::from(most) * u128::from(k) / u128::from(of.max(1))) as u64;
     scaled.max(most.min(whole)).max(1)
