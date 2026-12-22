@@ -768,13 +768,27 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     }
 
     /// At most `n` a lane, the most the program serves: a voxel input's
-    /// clips' voxels, or a row input's rows.
-    fn most(#[starlark(require = pos)] n: u32) -> anyhow::Result<Whole> {
+    /// clips' voxels, or a row input's rows; with `tile`, a lane of a voxel
+    /// input past what one fire of it seats is read in tiles of at most
+    /// `tile` voxels, a fire each.
+    fn most(
+        #[starlark(require = pos)] n: u32,
+        #[starlark(require = named)] tile: Option<u32>,
+    ) -> anyhow::Result<Whole> {
         anyhow::ensure!(
             n > 0,
             "a lane carries at most a positive count of voxels or rows, not 0"
         );
-        Ok(Whole(Held::Rows(poem_ir::RowCount::Most(n))))
+        Ok(Whole(Held::Rows(match tile {
+            None => poem_ir::RowCount::Most(n),
+            Some(tile) => {
+                anyhow::ensure!(
+                    tile > 0 && tile <= n,
+                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
+                );
+                poem_ir::RowCount::Tiled { most: n, tile }
+            }
+        })))
     }
 
     /// A voxel input's rows: its clips' patches, then `k` rows the program

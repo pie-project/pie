@@ -814,6 +814,11 @@ pub enum VoxelNeed {
     /// that is never cut carries `lanes` lanes of it), or it reads, or
     /// makes, what such a class reads.
     PerLane(u64),
+    /// At most `most` voxels in a lane, read in fires of at least `tile`
+    /// where a deployment seats less than the whole (its voxel input states
+    /// `rows = most(n, tile = t)`), or it reads, or makes, what such a class
+    /// reads.
+    Tiled { most: u64, tile: u64 },
 }
 
 /// A voxel class's need ([`VoxelNeed`]), `None` where nothing its program
@@ -855,6 +860,13 @@ impl VoxelNeed {
             VoxelNeed::PerLane(rows) => {
                 VoxelNeed::PerLane((rows * u64::from(d.max(1))).div_ceil(u64::from(n.max(1))))
             }
+            VoxelNeed::Tiled { most, tile } => {
+                let at = |v: u64| (v * u64::from(d.max(1))).div_ceil(u64::from(n.max(1)));
+                VoxelNeed::Tiled {
+                    most: at(most),
+                    tile: at(tile),
+                }
+            }
         }
     }
 
@@ -865,7 +877,9 @@ impl VoxelNeed {
             VoxelNeed::PerToken(n, d) => {
                 (u64::from(tokens) * u64::from(n)).div_ceil(u64::from(d.max(1)))
             }
-            VoxelNeed::PerLane(rows) => rows * u64::from(clips.max(1)),
+            VoxelNeed::PerLane(rows) | VoxelNeed::Tiled { most: rows, .. } => {
+                rows * u64::from(clips.max(1))
+            }
         }
     }
 }
@@ -949,6 +963,10 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
             Some(poem_ir::RowCount::Most(n)) => {
                 Some(VoxelNeed::PerLane(u64::from(*n) * u64::from(*lanes)))
             }
+            Some(poem_ir::RowCount::Tiled { most, tile }) => Some(VoxelNeed::Tiled {
+                most: u64::from(*most) * u64::from(*lanes),
+                tile: u64::from(*tile) * u64::from(*lanes),
+            }),
             _ => None,
         });
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));

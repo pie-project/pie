@@ -923,13 +923,25 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // lane of that share is the tokens of each class attending its patches
     // (`VoxelNeed::PerToken`) over the input of that name, so the share is
     // the widest whose own lane's tokens and its classes fit the room
-    // together, and the top the widest rung beside it.
-    let per_lane = fitted_classes
-        .iter()
-        .any(|c| matches!(c.need, Some(poem_exec::feeds::VoxelNeed::PerLane(_))));
-    let at_share = |k: u64| -> Vec<VoxelClass> {
+    // together, and the top the widest rung beside it. A class reading a
+    // tiled input (`VoxelNeed::Tiled`, a VAE read a tile a fire) is seated
+    // for a tile in that fit, whatever the share, and the top is then the
+    // rung a lane of the share needs, not wider: what the room leaves
+    // beside them seats one fire of it, so a lane within that is read in one
+    // fire, as untiled, and one past it a tile a fire.
+    let per_lane = fitted_classes.iter().any(|c| {
+        matches!(
+            c.need,
+            Some(
+                poem_exec::feeds::VoxelNeed::PerLane(_) | poem_exec::feeds::VoxelNeed::Tiled { .. }
+            )
+        )
+    });
+    let tiled = (fitted_classes.iter())
+        .any(|c| matches!(c.need, Some(poem_exec::feeds::VoxelNeed::Tiled { .. })));
+    let seated_at = |k: u64, fire: u64| -> Vec<VoxelClass> {
         (fitted_classes.iter())
-            .map(|c| c.lane_scaled(k, LANE_SCALE, u64::from(uncut)))
+            .map(|c| c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut)))
             .collect()
     };
     let lane_tokens = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
@@ -959,6 +971,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxel_room;
         if exhausted { 0 } else { fitted }
     };
+    let at_share = |k: u64| seated_at(k, 0);
     // The token top splits the room with the voxel classes in one fit: it
     // is the widest rung whose fire leaves every class what it needs at it,
     // all together; a card that holds that at no rung is refused by name.
@@ -997,7 +1010,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let beside_top = at_share(share);
             let rows_at = |tokens: u32| rows_of(&beside_top, tokens);
             let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxel_room;
-            let top = poem_compiler::split_tokens_and_voxels(&rungs, holds);
+            // (a tiled load's top is the rung its share's lane needs: the
+            // room past it seats one fire of its tiled classes)
+            let needed = (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(share));
+            let top = match needed {
+                Some(&needed) if tiled && per_lane && holds(needed) => Some(needed),
+                _ => poem_compiler::split_tokens_and_voxels(&rungs, holds),
+            };
             if let Some(&least) = rungs.first()
                 && top == Some(least)
                 && !holds(least)
@@ -1014,9 +1033,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             top.inspect(|&top| {
                 if top != tokens {
                     tracing::info!(
-                        "top rung {top} of {tokens}: the widest whose fire leaves every voxel \
+                        "top rung {top} of {tokens}: the {} whose fire leaves every voxel \
                          class what it needs ({}), a lane's own seated at {share}/{LANE_SCALE} \
                          of what its program states ({} tokens a lane of it)",
+                        if tiled {
+                            "narrowest a lane of it needs"
+                        } else {
+                            "widest"
+                        },
                         VoxelClass::said(&beside_top, &rows_at(top)),
                         lane_tokens(share),
                     );
@@ -1068,11 +1092,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             VoxelClass::said(&fitted_classes, &rows_of(&fitted_classes, tokens)),
         )));
     }
-    let fitted_classes: Vec<VoxelClass> = fitted_classes
-        .iter()
-        .map(|c| c.lane_scaled(lane_share, LANE_SCALE, u64::from(uncut)))
-        .collect();
-    let seated = seated_inputs(&boot.trace.inputs, lane_share, u64::from(uncut));
+    // A tiled input's one fire is seated from what the room leaves beside
+    // the top and the lane's share: at least a tile, at most the share (a
+    // lane within it is read in one fire, as an untiled one is).
+    let fire_share = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && tiled => widest_lane_share(|d| {
+            d <= lane_share
+                && voxel_bytes(tokens, ladder, &rows_of(&seated_at(lane_share, d), tokens))
+                    <= voxel_room
+        }),
+        _ => lane_share,
+    };
+    let fitted_classes = seated_at(lane_share, fire_share);
+    let seated = seated_inputs(&boot.trace.inputs, lane_share, fire_share, u64::from(uncut));
     if per_lane {
         tracing::info!(
             "voxel fit: a lane seated at s = {lane_share}/{LANE_SCALE} ({:.1}%) of what its \
@@ -1081,12 +1113,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             lane_tokens(lane_share),
         );
     }
-    for &(id, n, seated) in &seated {
-        tracing::info!(
-            "voxel input `{}`: this deployment seats {seated} voxels a lane of the {n} its \
-             program states, what the room leaves beside the {tokens}-token top",
-            boot.trace.inputs[id].name
-        );
+    for (id, stated, seated) in &seated {
+        let name = &boot.trace.inputs[*id].name;
+        match (stated, seated) {
+            (poem_ir::RowCount::Tiled { most: n, .. }, poem_ir::RowCount::Tiled { most, tile }) => {
+                tracing::info!(
+                    "voxel input `{name}`: one fire of it seats {most} voxels a lane of the {n} its \
+                 program states, what the room leaves beside the {tokens}-token top; a lane past \
+                 it is read a tile of at most {tile} a fire, to the {} the lane's share seats",
+                    u64::from(*n) * lane_share / LANE_SCALE
+                )
+            }
+            _ => tracing::info!(
+                "voxel input `{name}`: this deployment seats {} voxels a lane of the {} its \
+                 program states, what the room leaves beside the {tokens}-token top",
+                seated.most().unwrap_or(0),
+                stated.most().unwrap_or(0),
+            ),
+        }
     }
     let voxels = match voxels.clone() {
         Some(ladder) if derive_voxels => {
@@ -1173,7 +1217,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         );
     }
     for (id, _, seated) in seated {
-        boot.trace.inputs[id].rows = Some(poem_ir::RowCount::Most(seated));
+        boot.trace.inputs[id].rows = Some(seated);
     }
     let budgets = Budgets {
         tokens: boot.budget.clone(),
@@ -2845,10 +2889,7 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
             Some(VoxelNeed::PerToken(n, d)) => {
                 let most = (inputs.iter())
                     .filter(|input| input.name == c.input)
-                    .filter_map(|input| match input.rows {
-                        Some(poem_ir::RowCount::Most(m)) => Some(u64::from(m)),
-                        _ => None,
-                    })
+                    .filter_map(|input| input.rows?.most().map(u64::from))
                     .max()?;
                 let tokens = (u128::from(at_share(most, share)) * u128::from(d))
                     .div_ceil(u128::from(n.max(1)));
@@ -2904,7 +2945,9 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
         .filter_map(|input| {
             let lanes = u64::from(input.lanes?);
             let rows = match input.rows? {
-                poem_ir::RowCount::Most(n) => at_share(u64::from(n), share),
+                poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
+                    at_share(u64::from(n), share)
+                }
                 poem_ir::RowCount::Exact(n) => u64::from(n),
                 _ => return None,
             };
@@ -2913,20 +2956,35 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// Each voxel input stating `most(n)` voxels a lane, by id, with what a
-/// deployment seating `share / LANE_SCALE` of its lanes' needs serves of
-/// it: none where it seats the whole.
-fn seated_inputs(inputs: &[poem_ir::GuestInput], share: u64, whole: u64) -> Vec<(usize, u32, u32)> {
-    if share >= LANE_SCALE {
-        return Vec::new();
-    }
+/// Each voxel input stating `most(n)` voxels a lane, by id, with what it
+/// states and what a deployment seating `share / LANE_SCALE` of its lanes'
+/// needs serves of it ([`seat_of`]): a tiled input one fire of
+/// `fire / LANE_SCALE` of it, at least its tile; none where it seats the
+/// whole.
+fn seated_inputs(
+    inputs: &[poem_ir::GuestInput],
+    share: u64,
+    fire: u64,
+    whole: u64,
+) -> Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)> {
+    let at = |n: u32, k: u64| u32::try_from(u64::from(n) * k / LANE_SCALE).unwrap_or(n);
     (inputs.iter().enumerate())
-        .filter_map(|(id, input)| match input.rows {
-            Some(poem_ir::RowCount::Most(n)) => {
-                let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
-                Some((id, n, u32::try_from(seated).unwrap_or(n)))
-            }
-            _ => None,
+        .filter_map(|(id, input)| {
+            let stated = input.rows?;
+            let seated = match stated {
+                poem_ir::RowCount::Most(n) if share < LANE_SCALE => {
+                    let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
+                    poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
+                }
+                poem_ir::RowCount::Tiled { most, tile } if fire < LANE_SCALE => {
+                    poem_ir::RowCount::Tiled {
+                        most: at(most, fire).max(tile),
+                        tile,
+                    }
+                }
+                _ => return None,
+            };
+            Some((id, stated, seated))
         })
         .collect()
 }
@@ -2947,12 +3005,17 @@ fn seat_of(most: u64, k: u64, of: u64, whole: u64) -> u64 {
 impl VoxelClass {
     /// This class with a need that is a lane's own (`PerLane`) taken at
     /// `k / of` of it (none at all, its floor, at 0), never under `whole`
-    /// of it ([`seat_of`]); any other as it is.
-    fn lane_scaled(&self, k: u64, of: u64, whole: u64) -> VoxelClass {
+    /// of it ([`seat_of`]), and one reading a tiled input (`Tiled`) at one
+    /// fire of `fire / of` of it, at least a tile; any other as it is.
+    fn lane_scaled(&self, k: u64, fire: u64, of: u64, whole: u64) -> VoxelClass {
         use poem_exec::feeds::VoxelNeed;
+        let at = |v: u64, k: u64| (u128::from(v) * u128::from(k) / u128::from(of.max(1))) as u64;
         let need = match self.need {
             Some(VoxelNeed::PerLane(_)) if k == 0 => None,
             Some(VoxelNeed::PerLane(v)) => Some(VoxelNeed::PerLane(seat_of(v, k, of, whole))),
+            Some(VoxelNeed::Tiled { most, tile }) => {
+                Some(VoxelNeed::PerLane(at(most, fire).max(tile)))
+            }
             need => need,
         };
         VoxelClass {
@@ -3125,7 +3188,7 @@ mod lane_share_tests {
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         // a token costs 1000 bytes, a decoded voxel 100
         let bytes = |tokens: u32, share: u64| {
-            let decode = classes[1].lane_scaled(share, LANE_SCALE, 0);
+            let decode = classes[1].lane_scaled(share, 0, LANE_SCALE, 0);
             u64::from(tokens) * 1000 + u64::from(decode.rows_needed(tokens, 1).unwrap()) * 100
         };
         let fit = |room: u64| {
@@ -3139,7 +3202,7 @@ mod lane_share_tests {
                 poem_compiler::split_tokens_and_voxels(&rungs, |rung| bytes(rung, share) <= room)
                     .unwrap();
             let decode = classes[1]
-                .lane_scaled(share, LANE_SCALE, 0)
+                .lane_scaled(share, 0, LANE_SCALE, 0)
                 .rows_needed(top, 1)
                 .unwrap();
             assert!(lane_tokens(&classes, &inputs, share) <= u64::from(top));
@@ -3283,7 +3346,7 @@ mod lane_share_tests {
         let need = 65536u64;
         let share = |room: u64| {
             widest_lane_share(|k| {
-                let at = class(VoxelNeed::PerLane(need)).lane_scaled(k, LANE_SCALE, 0);
+                let at = class(VoxelNeed::PerLane(need)).lane_scaled(k, 0, LANE_SCALE, 0);
                 u64::from(at.rows_needed(0, 1).unwrap()) * 1000 <= room
             })
         };
@@ -3303,13 +3366,109 @@ mod lane_share_tests {
                 lanes: None,
             },
         ];
-        assert!(seated_inputs(&inputs, LANE_SCALE, 0).is_empty());
-        let seated = seated_inputs(&inputs, half, 0);
+        assert!(seated_inputs(&inputs, LANE_SCALE, LANE_SCALE, 0).is_empty());
+        let seated = seated_inputs(&inputs, half, half, 0);
         assert_eq!(seated.len(), 1, "{seated:?}");
         let (id, stated, at) = seated[0];
-        assert_eq!((id, stated), (0, 65536));
+        assert_eq!((id, stated), (0, poem_ir::RowCount::Most(65536)));
+        let at = at.most().unwrap();
         assert!(at <= 32768 && at > 32000, "{at}");
         // what is seated holds in the room it was fitted to
         assert!(u64::from(at) * 1000 <= need * 500);
+    }
+
+    /// A decode read a tile a fire (`most(n, tile = t)`) is seated for a
+    /// tile in the picture's fit: the share rises past what a decode of the
+    /// whole picture in one fire leaves it, the top is the rung its lane
+    /// needs, and one fire of the decode is seated from what the room leaves
+    /// beside them, never less than a tile, never past the share.
+    #[test]
+    fn a_tiled_decode_is_seated_a_tile_in_the_pictures_fit() {
+        let (most, tile) = (65536u64, 4096u64);
+        let denoise = VoxelClass {
+            class: 0,
+            ..class(VoxelNeed::PerToken(1, 1))
+        };
+        let fit = |decode: VoxelNeed, room: u64| {
+            let classes = [
+                denoise.clone(),
+                VoxelClass {
+                    class: 1,
+                    ..class(decode)
+                },
+            ];
+            let stated = match decode {
+                VoxelNeed::Tiled { most, tile } => poem_ir::RowCount::Tiled {
+                    most: most as u32,
+                    tile: tile as u32,
+                },
+                _ => poem_ir::RowCount::Most(most as u32),
+            };
+            let inputs = [poem_ir::GuestInput {
+                name: "latents".into(),
+                rows: Some(stated),
+                lanes: None,
+            }];
+            let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
+            // a token costs 1000 bytes, a decoded voxel 4000
+            let bytes = |tokens: u32, k: u64, fire: u64| {
+                let decode = classes[1].lane_scaled(k, fire, LANE_SCALE, 0);
+                u64::from(tokens) * 1000 + u64::from(decode.rows_needed(tokens, 1).unwrap()) * 4000
+            };
+            let fits = |k: u64, fire: u64| {
+                let wanted = lane_tokens(&classes, &inputs, k);
+                (rungs.iter())
+                    .find(|&&rung| u64::from(rung) >= wanted)
+                    .is_some_and(|&rung| bytes(rung, k, fire) <= room)
+            };
+            let tiled = matches!(decode, VoxelNeed::Tiled { .. });
+            let share = widest_lane_share(|k| fits(k, 0));
+            let needed = (rungs.iter())
+                .copied()
+                .find(|&rung| u64::from(rung) >= lane_tokens(&classes, &inputs, share));
+            let top = match needed {
+                Some(needed) if tiled => needed,
+                _ => poem_compiler::split_tokens_and_voxels(&rungs, |rung| {
+                    bytes(rung, share, 0) <= room
+                })
+                .unwrap(),
+            };
+            let lane = widest_lane_share(|k| {
+                lane_tokens(&classes, &inputs, k) <= u64::from(top) && bytes(top, k, 0) <= room
+            });
+            let fire = widest_lane_share(|d| d <= lane && bytes(top, lane, d) <= room);
+            let seated = seated_inputs(&inputs, lane, fire, 0);
+            let read = seated.first().map_or(stated, |(_, _, at)| *at);
+            (lane, read)
+        };
+        let room = 65536 * 1000 + 16384 * 4000;
+        let (whole, whole_read) = fit(VoxelNeed::PerLane(most), room);
+        let (share, read) = fit(VoxelNeed::Tiled { most, tile }, room);
+        // one fire of the whole picture leaves less than half of it
+        assert!(whole < LANE_SCALE / 2, "{whole}");
+        assert!(
+            u64::from(whole_read.most().unwrap()) < most / 2,
+            "{whole_read:?}"
+        );
+        // a tile a fire past what one fire keeps: the picture rises past it
+        assert!(share > whole, "{share} {whole}");
+        let poem_ir::RowCount::Tiled {
+            most: fire,
+            tile: t,
+        } = read
+        else {
+            panic!("{read:?}");
+        };
+        assert_eq!(u64::from(t), tile);
+        assert!(u64::from(fire) >= tile, "{fire}");
+        // the room past the top the share needs seats one fire of it
+        assert!(u64::from(fire) > tile, "{fire}");
+        assert!(
+            u64::from(fire) <= most * share / LANE_SCALE,
+            "{fire} {share}"
+        );
+        // a room holding no more than a tile beside the top seats a tile
+        let (_, least) = fit(VoxelNeed::Tiled { most, tile }, 512 * 1000 + tile * 4000);
+        assert_eq!(least.most().map(u64::from), Some(tile), "{least:?}");
     }
 }

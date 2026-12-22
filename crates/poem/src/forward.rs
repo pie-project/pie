@@ -503,7 +503,7 @@ impl Input {
             "input `{name}` counts rows past its clips' patches, and reads no clip"
         );
         assert!(
-            axis != InputAxis::Lane || !matches!(rows, Some(poem_ir::RowCount::Most(_))),
+            axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
         self.rec
