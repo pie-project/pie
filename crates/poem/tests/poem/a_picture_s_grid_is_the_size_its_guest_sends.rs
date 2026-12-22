@@ -1,0 +1,116 @@
+//! A voxel input stating its `grid` takes a picture of that size alone, so
+//! the grid must be the size its guest sends: at every size of every
+//! program stating one, the size its meta gives the guest (an `image`'s
+//! crop or resize, a `detection`'s `size`, a `frame`), or, where its meta
+//! names none, the size its example resizes to (sam2's `SIDE`) or its
+//! release's processor does (vit: 224). A grid derived otherwise, such as
+//! a table's side times its patch where the stem's stride leaves pixels out
+//! (siglip2 so400m: 27 x 14 = 378 of 384), would refuse every picture.
+
+use std::path::{Path, PathBuf};
+
+use poem::Platform;
+use poem::star::{Knobs, Program, Source};
+use serde_json::Value as Json;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The entries of `models/` with an input stating a grid.
+fn stating_a_grid() -> Vec<String> {
+    let mut entries: Vec<String> = std::fs::read_dir(root().join("models"))
+        .unwrap()
+        .filter_map(|f| {
+            let path = f.unwrap().path();
+            let text = std::fs::read_to_string(&path).ok()?;
+            let states = text
+                .lines()
+                .any(|line| line.contains(".input(") && line.contains("grid = ["));
+            states.then(|| path.file_name()?.to_str().map(str::to_string))?
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// The side sam2's promptable-segmentation example resizes every picture to.
+fn example_side(example: &Path) -> u32 {
+    let text = std::fs::read_to_string(example).unwrap();
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("const SIDE: u32 = "))
+        .expect("the example states its `SIDE`");
+    line["const SIDE: u32 = ".len()..]
+        .trim_end_matches(';')
+        .parse()
+        .unwrap()
+}
+
+/// The `[h, w]` the guest of `entry` sends a picture at.
+fn sent(entry: &str, meta: &Json) -> [u32; 2] {
+    let n = |v: &Json| u32::try_from(v.as_u64().expect("a size")).unwrap();
+    let hw = |v: &Json| [n(&v["height"]), n(&v["width"])];
+    if let Some(image) = meta.get("image") {
+        if let Some(crop) = image.get("crop") {
+            return hw(crop);
+        }
+        return hw(&image["resize"]);
+    }
+    if let Some(size) = meta.get("detection").map(|d| n(&d["size"])) {
+        return [size, size];
+    }
+    if let Some(frame) = meta.get("frame") {
+        return [n(&frame[0]), n(&frame[1])];
+    }
+    match entry {
+        "sam2.poem" => {
+            let side = example_side(&root().join("examples/promptable-segmentation/src/lib.rs"));
+            [side, side]
+        }
+        // `ViTImageProcessor`'s `size`, at every size of the release.
+        "vit.poem" => [224, 224],
+        _ => panic!("`{entry}` states a grid, and names no size its guest sends a picture at"),
+    }
+}
+
+#[test]
+fn a_picture_s_grid_is_the_size_its_guest_sends() {
+    let models = Source::dir(root().join("models"));
+    let entries = stating_a_grid();
+    assert!(entries.len() >= 6, "{entries:?}");
+    for entry in &entries {
+        let program = Program::open(&models, entry).unwrap_or_else(|e| panic!("{e:#}"));
+        for size in program.sizes() {
+            let sized = |extra: &[&str]| {
+                let pairs: Vec<String> = std::iter::once(format!("size={size}"))
+                    .chain(extra.iter().map(|s| s.to_string()))
+                    .collect();
+                let args = poem::Args::parse(pairs.iter().map(String::as_str)).unwrap();
+                Program::open_with_args(&models, entry, &args)
+            };
+            // One layer where the program takes a depth: the grid is stated
+            // before any layer.
+            let program = sized(&["layers=1"])
+                .or_else(|_| sized(&[]))
+                .unwrap_or_else(|e| panic!("`{entry}` at `{size}`: {e:#}"));
+            let meta: Json = serde_json::from_str(&program.meta()).unwrap();
+            let want = sent(entry, &meta);
+            let trace = program
+                .trace("m", Platform::Cuda, &Knobs::default())
+                .unwrap_or_else(|e| panic!("`{entry}` at `{size}`: {e:#}"));
+            let grids: Vec<(&str, [u32; 2])> = trace
+                .inputs
+                .iter()
+                .filter_map(|input| Some((input.name.as_str(), input.grid?)))
+                .collect();
+            assert!(!grids.is_empty(), "`{entry}` at `{size}` states no grid");
+            for (name, grid) in grids {
+                assert_eq!(
+                    grid, want,
+                    "`{entry}` at `{size}`: input `{name}` reads {grid:?}; its guest sends {want:?}"
+                );
+            }
+        }
+    }
+}

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 
 use crate::{
-    Attn, Def, Dim, Dtype, InputAxis, Operands, Operation, RuntimeInput, StructKind, Trace, Ty,
-    ValueId,
+    Attn, Def, Dim, Dtype, InputAxis, Operands, Operation, RowCount, RuntimeInput, StructKind,
+    Trace, Ty, ValueId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,10 +212,78 @@ fn guest_input(
             axis.name()
         ));
     }
+    if let Some(why) = named
+        .grid
+        .and_then(|grid| grid_disagrees(trace, name, axis, grid, named.rows))
+    {
+        return Some(why);
+    }
     let again = trace.values.iter().enumerate().any(|(other, decl)| {
         other != at && matches!(decl.def, Def::Input(RuntimeInput::Guest { id, .. }) if id == input)
     });
     again.then(|| format!("declares input `{name}`, which another value declares too"))
+}
+
+/// What is wrong with input `name` stating every picture it reads is
+/// `[h, w]`: a grid on an input that reads no clip, an empty one, or one
+/// its own `rows` deny (a release bounding it by none, a most below its
+/// voxels, or a count of patches none of the program's token grids cuts it
+/// into). One size, stated twice,
+/// never disagrees.
+fn grid_disagrees(
+    trace: &Trace,
+    name: &str,
+    axis: InputAxis,
+    [h, w]: [u32; 2],
+    rows: Option<RowCount>,
+) -> Option<String> {
+    if axis != InputAxis::Voxel {
+        return Some(format!(
+            "input `{name}` states a picture's grid, and reads no clip"
+        ));
+    }
+    if h == 0 || w == 0 {
+        return Some(format!("input `{name}` states an empty grid [{h}, {w}]"));
+    }
+    let voxels = u64::from(h) * u64::from(w);
+    let patches = match rows {
+        Some(RowCount::Unbounded(_)) => {
+            return Some(format!(
+                "input `{name}` reads a [{h}, {w}] picture, and states its release bounds it \
+                 by none"
+            ));
+        }
+        Some(rows) if rows.most().is_some_and(|n| u64::from(n) < voxels) => {
+            let n = rows.most().unwrap_or_default();
+            return Some(format!(
+                "input `{name}` reads a [{h}, {w}] picture, {voxels} voxels, and states at \
+                 most {n}"
+            ));
+        }
+        Some(
+            RowCount::Exact(n)
+            | RowCount::PatchesPlus {
+                patches: Some(n), ..
+            },
+        ) => n,
+        _ => return None,
+    };
+    let cut = trace
+        .values
+        .iter()
+        .filter_map(|decl| match decl.def {
+            Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
+            _ => None,
+        })
+        .any(|[_, ph, pw]| {
+            ph > 0 && pw > 0 && h % ph == 0 && w % pw == 0 && (h / ph) * (w / pw) == patches
+        });
+    (!cut).then(|| {
+        format!(
+            "input `{name}` reads a [{h}, {w}] picture and exactly {patches} patches, which no \
+             token grid of the program cuts it into"
+        )
+    })
 }
 
 pub fn check(trace: &Trace) -> Result<(), Vec<Fault>> {

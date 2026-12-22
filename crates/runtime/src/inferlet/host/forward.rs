@@ -116,11 +116,22 @@ pub(crate) fn validate_input_channel(
 }
 
 /// A clip `[t, h, w]` of a voxel input, refused by the input's name where
-/// it holds more voxels than the input states it serves (`most(n)`).
+/// its pictures are not the `[h, w]` the input states every one is (`grid`),
+/// or it holds more voxels than the input states it serves (`most(n)`).
 fn within_most(
     input: &poem_ir::InputDecl,
     clip: [u32; 3],
 ) -> Result<(Option<u32>, Option<[u32; 3]>), String> {
+    if let Some(grid) = input.grid
+        && grid != [clip[1], clip[2]]
+    {
+        return Err(format!(
+            "[{}] input `{}` reads a picture of {grid:?} (`[h, w]`) alone; this one is {:?}",
+            ::engine::REQUEST_REFUSED,
+            input.name,
+            [clip[1], clip[2]]
+        ));
+    }
     let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
     match input.rows.and_then(poem_ir::RowCount::most) {
         Some(n) if voxels > u64::from(n) => Err(format!(
@@ -2153,6 +2164,7 @@ mod tests {
             width,
             dtype,
             rows: None,
+            grid: None,
             mask: 0,
             readers: Vec::new(),
         }
@@ -2239,6 +2251,26 @@ mod tests {
             validate_input_channel(&latent, &[2, 3, 4, 16], Dtype::F32),
             Ok((None, Some([2, 3, 4])))
         );
+    }
+
+    /// A voxel input stating its grid takes a picture of that size alone: one
+    /// of as many voxels in another shape is refused by the input's name.
+    #[test]
+    fn a_picture_off_its_inputs_grid_is_refused_by_name() {
+        let mut pixels = input("pixels", poem_ir::InputAxis::Voxel, 3, poem_ir::Dtype::Bf16);
+        pixels.grid = Some([8, 8]);
+        assert_eq!(
+            validate_input_channel(&pixels, &[8, 8, 3], Dtype::F32),
+            Ok((None, Some([1, 8, 8])))
+        );
+        for shape in [[16, 4, 3], [4, 16, 3], [8, 4, 3]] {
+            let refused = validate_input_channel(&pixels, &shape, Dtype::F32)
+                .expect_err("a picture off the input's grid");
+            assert!(
+                refused.contains("`pixels`") && refused.contains("[8, 8]"),
+                "{refused}"
+            );
+        }
     }
 
     /// A voxel input stating `most(n)` takes a clip of up to `n` voxels and

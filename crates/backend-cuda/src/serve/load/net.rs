@@ -498,6 +498,7 @@ mod tests {
             name: name.into(),
             rows: None,
             lanes: None,
+            grid: None,
         };
         let inputs = [input("latents")];
         let classes = [
@@ -542,6 +543,7 @@ mod tests {
             name: String::new(),
             rows: Some(rows),
             lanes: None,
+            grid: None,
         };
         let inputs = [
             input(RowCount::Most(65536)),
@@ -697,6 +699,7 @@ mod tests {
             name: name.into(),
             rows: Some(RowCount::Most(most)),
             lanes: None,
+            grid: None,
         };
         let frames = 512 * 50;
         let inputs = [
@@ -770,6 +773,7 @@ mod tests {
             name: name.into(),
             rows,
             lanes: None,
+            grid: None,
         };
         let most = |n: u32| Some(RowCount::Most(n));
         let lane =
@@ -903,6 +907,7 @@ mod tests {
             name: name.into(),
             rows: Some(RowCount::Most(65536)),
             lanes: None,
+            grid: None,
         };
         let inputs = [input("spans"), input("features")];
         let classes = [
@@ -938,6 +943,7 @@ mod tests {
             name: name.into(),
             rows,
             lanes: None,
+            grid: None,
         };
         let picture = |latents: u32, pixels: u32| {
             [
@@ -1047,11 +1053,13 @@ mod tests {
                 name: "latents".into(),
                 rows: Some(RowCount::Most(1 << 20)),
                 lanes: Some(2),
+                grid: None,
             },
             GuestInput {
                 name: "tokens".into(),
                 rows: None,
                 lanes: Some(3),
+                grid: None,
             },
         ];
         let classes = [class(0, Some(VoxelNeed::PerToken(1, 1)), vec![0])];
@@ -1103,6 +1111,7 @@ mod tests {
             name: String::new(),
             rows,
             lanes: None,
+            grid: None,
         };
         let inputs = vec![
             input(None),

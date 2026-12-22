@@ -22,10 +22,13 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        # A lane reads one picture, at most the release's side square: the
+        # A lane reads one picture of its position table's grid: the
         # release's code refuses any other size (`ViTEmbeddings`: "Input
-        # image size ... doesn't match model", unless asked to interpolate).
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.image_size * c.image_size))
+        # image size ... doesn't match model", unless asked to interpolate),
+        # and its processor resizes every picture to it. The grid states
+        # its voxels, the most a lane reads.
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side, side])
         y, grid = s.proj(x, grid, shape_p)
         output("patches", y, grid = grid)
         return y

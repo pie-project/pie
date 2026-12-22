@@ -562,6 +562,11 @@ pub struct GuestInput {
     /// that many times over, are what one fire must hold together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lanes: Option<u32>,
+    /// The `[h, w]` every picture of a voxel input is, where the program
+    /// reads one size alone (a fixed position table); others are refused
+    /// by the input's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<[u32; 2]>,
 }
 
 /// The rows a lane binding an input carries; the guest pads its rows on device to them.
@@ -634,6 +639,9 @@ pub struct InputDecl {
     pub width: u32,
     pub dtype: Dtype,
     pub rows: Option<RowCount>,
+    /// [`GuestInput::grid`].
+    #[serde(default)]
+    pub grid: Option<[u32; 2]>,
     pub mask: u64,
     pub readers: Vec<u64>,
 }

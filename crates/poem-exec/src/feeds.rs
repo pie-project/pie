@@ -251,6 +251,7 @@ impl Feeds {
                     width: seat.width,
                     dtype: seat.dtype,
                     rows: named.rows,
+                    grid: named.grid,
                     mask: table.mask,
                     readers: readers
                         .iter()

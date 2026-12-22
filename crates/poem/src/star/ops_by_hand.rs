@@ -452,12 +452,15 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
-    // (`lanes`, the lanes one pass that is never cut carries of it, is
-    // the package's to state or not, past the rows)
+    // (`lanes`, the lanes one pass that is never cut carries of it, and
+    // `grid`, the `[h, w]` every picture of it is, are the package's to
+    // state or not, past the rows)
     Op {
         module: "inputs",
         name: "input",
-        params: &["inputs", "name", "dtype", "axis", "width", "rows", "lanes"],
+        params: &[
+            "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid",
+        ],
         call: |a, heap| {
             let inputs: Input = a.next()?;
             let name: String = a.next()?;
@@ -466,10 +469,17 @@ pub(crate) static INPUTS: &[Op] = &[
             let width: u32 = a.next()?;
             let rows: Option<poem_ir::RowCount> = a.next()?;
             let lanes: Option<u32> = a.next()?;
+            let grid: Option<[u32; 2]> = a.next()?;
             result(
                 heap,
                 dsl("inputs.input", || {
-                    inputs.input_passed(&name, dtype, axis, width, rows, lanes)
+                    let stated = poem_ir::GuestInput {
+                        name,
+                        rows,
+                        lanes,
+                        grid,
+                    };
+                    inputs.input_passed(stated, dtype, axis, width)
                 })?,
             )
         },

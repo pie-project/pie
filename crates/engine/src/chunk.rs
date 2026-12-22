@@ -27,7 +27,7 @@ mod weight;
 
 pub use weight::{
     ResidentWeight, WeightAtom, WeightHeld, WeightKind, WeightResidency, WeightShape, WeightUses,
-    routed_experts,
+    holds_whole, routed_experts,
 };
 
 /// A slot shape, by its place in [`ChunkFacts::shapes`]' ids.
@@ -125,6 +125,12 @@ pub struct ChunkFacts {
     /// chunk stated.
     #[serde(default)]
     pub held_bytes: u64,
+    /// The chunks the rows of the widest fire the load states take: what a
+    /// pool that holds its weights whole keeps beside them
+    /// ([`holds_whole`]). Zero, the default, where the engine states none:
+    /// one chunk is kept.
+    #[serde(default)]
+    pub fire_chunks: u32,
     /// Bytes the driver holds on the device beside the engine's span when
     /// the load returns (graph bodies instantiated, modules, library
     /// workspaces): read by the policy's ledger, taken out of no range.

@@ -384,10 +384,11 @@ def vision_backbone(c):
         pos = ops.gather.embed(arm.positions(), s.pos_embed, side * side)
         tgrid = arm.token_grid(stem)
         grid = arm.grid()
-        # A lane reads one picture, at most the release's side square: the
-        # release's code resizes every picture to it (`SAM2Transforms`, its
-        # `image_size`).
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.image_size * c.image_size))
+        # A lane reads one picture of its position table's grid, the
+        # release's side square: the release's code resizes every picture
+        # to it (`SAM2Transforms`, its `image_size`). The grid states its
+        # voxels, the most a lane reads.
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side * stem[1], side * stem[2]])
         x, grid = s.patch_embed(x, grid, shape_patch)
         x = residual_add(ops.conv.unpatchify(pos, tgrid, [1, 1, 1], grid), x)
 

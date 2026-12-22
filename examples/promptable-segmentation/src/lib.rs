@@ -16,6 +16,11 @@ use inferlet::frames::{Frames, ImageFormat};
 use inferlet::media::Filter;
 use serde::{Deserialize, Serialize};
 
+/// The side the model reads every picture at: the release's code resizes
+/// each to it (`SAM2Transforms`, its `image_size`), and the model's position
+/// table is its grid, so it refuses a picture of any other size.
+const SIDE: u32 = 1024;
+
 #[derive(Deserialize)]
 #[serde(default)]
 struct Input {
@@ -31,8 +36,7 @@ struct Input {
     /// The three masks of an ambiguous prompt, each with its IoU, instead of
     /// the one the model is surest of.
     multimask: bool,
-    /// The side the model reads a picture at, and the normalization it reads.
-    size: u32,
+    /// The normalization the model reads.
     mean: [f32; 3],
     std: [f32; 3],
     /// The written masks' name stem (`<out>_<i>.png`).
@@ -47,7 +51,6 @@ impl Default for Input {
             labels: String::new(),
             bbox: String::new(),
             multimask: false,
-            size: 1024,
             mean: [0.485, 0.456, 0.406],
             std: [0.229, 0.224, 0.225],
             out: "mask".into(),
@@ -178,7 +181,7 @@ async fn main(input: Input) -> Result<Output> {
         picture = picture.frame(0).map_err(|e| format!("image: {e}"))?;
     }
     let (pw, ph) = (picture.width(), picture.height());
-    let size = input.size;
+    let size = SIDE;
     let rgb = picture
         .resize(size, size, Filter::Bilinear)
         .and_then(|f| f.encode(ImageFormat::RawRgb8))

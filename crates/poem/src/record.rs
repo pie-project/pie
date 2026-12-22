@@ -624,19 +624,15 @@ impl Recorder {
 
     pub fn guest(
         &self,
-        name: &str,
+        stated: poem_ir::GuestInput,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
-        rows: Option<poem_ir::RowCount>,
-        lanes: Option<u32>,
     ) -> Value {
         let id = {
             let mut p = self.inner.borrow_mut();
             let alike = |p: &Trace, id: usize| {
-                p.inputs[id].name == name
-                    && p.inputs[id].rows == rows
-                    && p.inputs[id].lanes == lanes
+                p.inputs[id] == stated
                     && p.values.iter().any(|v| {
                         v.def
                             == Def::Input(RuntimeInput::Guest {
@@ -650,11 +646,7 @@ impl Recorder {
             match (0..p.inputs.len()).find(|&id| alike(&p, id)) {
                 Some(id) => id,
                 None => {
-                    p.inputs.push(poem_ir::GuestInput {
-                        name: name.to_string(),
-                        rows,
-                        lanes,
-                    });
+                    p.inputs.push(stated);
                     p.inputs.len() - 1
                 }
             }

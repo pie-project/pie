@@ -487,21 +487,33 @@ impl Input {
         width: u32,
         rows: Option<poem_ir::RowCount>,
     ) -> Value {
-        self.input_passed(name, dtype, axis, width, rows, None)
+        let stated = poem_ir::GuestInput {
+            name: name.to_string(),
+            rows,
+            lanes: None,
+            grid: None,
+        };
+        self.input_passed(stated, dtype, axis, width)
     }
 
-    /// [`Self::input`], where one pass that is never cut carries `lanes`
-    /// lanes of it (a guided pair), stated where given.
+    /// [`Self::input`] as `stated`: where one pass that is never cut
+    /// carries `lanes` lanes of it (a guided pair), and every picture of it
+    /// is `grid` (`[h, w]`), each stated where given. Its rows, where it
+    /// states none and a grid, are at most that picture's voxels.
     #[must_use]
     pub fn input_passed(
         &self,
-        name: &str,
+        stated: poem_ir::GuestInput,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
-        rows: Option<poem_ir::RowCount>,
-        lanes: Option<u32>,
     ) -> Value {
+        let poem_ir::GuestInput {
+            ref name,
+            rows,
+            lanes,
+            grid,
+        } = stated;
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
@@ -534,8 +546,12 @@ impl Input {
             axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
+        let rows = rows.or_else(|| {
+            let [h, w] = grid?;
+            h.checked_mul(w).map(poem_ir::RowCount::Most)
+        });
         self.rec
-            .guest(name, dtype, axis, width, rows, lanes)
+            .guest(poem_ir::GuestInput { rows, ..stated }, dtype, axis, width)
             .refined(self.over.clone())
     }
 
