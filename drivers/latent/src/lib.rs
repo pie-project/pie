@@ -500,6 +500,32 @@ pub(crate) fn decode_refusal(
     ))
 }
 
+/// The 400 for a guidance asked of a model whose release samples without
+/// it (`latent.guidance` `none`).
+pub(crate) fn unguided(guidance: f32) -> ApiError {
+    video::invalid(
+        format!(
+            "this model's release samples without guidance (`latent.guidance` `none`); \
+             guidance {guidance} asks for it: ask for `guidance` 1, or name none"
+        ),
+        "guidance",
+    )
+}
+
+/// The 400 for `steps` past the most the model's schedule holds (`most`,
+/// [`inferlet::latent::most_steps`]); `None` where it holds them, or
+/// states no bound.
+pub(crate) fn steps_refusal(steps: u32, most: Option<u32>) -> Option<ApiError> {
+    let most = most.filter(|&most| steps > most)?;
+    Some(video::invalid(
+        format!(
+            "{steps} steps were asked: this model's schedule holds at most {most}; ask for \
+             at most {most} `steps`"
+        ),
+        "steps",
+    ))
+}
+
 /// What a deployment that draws not even the smallest size answers with:
 /// no `size` would, more memory would.
 const MORE_MEMORY: &str =
@@ -714,6 +740,9 @@ async fn generate(
         }
     }
 
+    if let Some(refused) = steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
@@ -775,11 +804,7 @@ async fn generate(
         model::Guidance::Cfg => guidance > 1.0,
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
     let mut streams = vec![
@@ -1318,6 +1343,27 @@ mod tests {
         // refusal of its own.
         assert!(decode_refusal(None, Some(8), 1, 64 * 64).is_none());
         assert!(decode_refusal(Some(qwen), None, 1, 64 * 64).is_none());
+    }
+
+    #[test]
+    fn steps_past_the_schedule_and_guidance_on_an_unguided_model_are_the_requests_to_fix() {
+        // sdxl's schedule row: 51 columns, 50 steps and the terminal 0.
+        let refused = steps_refusal(100, Some(50)).expect("100 past 50");
+        assert_eq!((refused.status, refused.param()), (400, Some("steps")));
+        assert!(
+            refused.message().contains("holds at most 50"),
+            "{}",
+            refused.message()
+        );
+        assert!(steps_refusal(50, Some(50)).is_none());
+        assert!(steps_refusal(100, None).is_none());
+        let refused = unguided(3.5);
+        assert_eq!((refused.status, refused.param()), (400, Some("guidance")));
+        assert!(
+            refused.message().contains("guidance 3.5 asks for it"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[test]

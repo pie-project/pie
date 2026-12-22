@@ -612,13 +612,12 @@ pub async fn generate(
         model::Guidance::Cfg => guidance != 1.0,
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
+    if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, cells).await?;
 
     // The denoiser's streams that bind inputs, those it conditions on first;

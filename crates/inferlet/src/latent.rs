@@ -359,6 +359,17 @@ pub struct ReadSchedule {
     pub experts: Vec<u32>,
 }
 
+/// The most steps the model's `schedule` reading holds: its `sigmas` row,
+/// one column a step and the terminal 0; `None` where it states no such
+/// reading (a stated schedule fact resamples to any count).
+#[must_use]
+pub fn most_steps() -> Option<u32> {
+    let lane = crate::model::lane_of(&[("reading", "schedule")]).ok()?;
+    (lane.outputs.iter())
+        .find(|o| o.name == "sigmas")
+        .map(|o| o.width.saturating_sub(1))
+}
+
 /// The schedule the model's `schedule` reading computes for `steps` steps
 /// over a latent of `cells` cells, or `None` when the model has no such
 /// reading. One row of `sigmas` (and of `timesteps`, where stated), as wide
