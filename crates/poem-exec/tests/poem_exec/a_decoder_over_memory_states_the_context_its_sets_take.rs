@@ -1,5 +1,5 @@
 use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
-use poem_ir::{Def, Fact, InputAxis, RowCount, RuntimeInput, ValueId};
+use poem_ir::{Def, Fact, InputAxis, RuntimeInput, ValueId};
 
 /// The switch values every word of a lane class holds.
 fn switches(facts: &poem_ir::Facts, words: &[u64]) -> Vec<(String, String)> {
@@ -57,47 +57,66 @@ fn memories(stem: &str) -> Option<Vec<String>> {
     Some(found)
 }
 
-/// The most rows a lane of the program's own guest inputs reads, where it
-/// states one: the largest memory its encoder writes (a window's).
-fn fixed_rows(stem: &str) -> Option<i64> {
-    let name = format!("{stem}-bf16-kv-bf16");
-    let trace = poem_compiler::catalog::deployment(&name)?.trace(poem_ir::Platform::Cuda);
-    (trace.values.iter())
-        .filter_map(|decl| match decl.def {
-            Def::Input(RuntimeInput::Guest {
-                id,
-                axis: InputAxis::Row,
-                ..
-            }) => Some(&trace.inputs[id as usize]),
-            _ => None,
-        })
-        .filter_map(|input| match input.rows {
-            Some(RowCount::Most(n)) => Some(i64::from(n)),
-            _ => None,
-        })
-        .max()
+/// The rows its encoder writes of the most audio one pass hears, where
+/// its meta states it as the driver reads it (`meta.audio`): the stem's
+/// convolutions (`convs`) over the frames of its window (`chunk`) or of its
+/// longest clip (`largest`: a frame a hop, and the one past it, or a frame
+/// a sample where it hears samples).
+fn encoder_rows(meta: &serde_json::Value) -> Option<i64> {
+    let audio = meta.get("audio")?;
+    let frames = match audio.get("chunk").and_then(|c| c.as_i64()) {
+        Some(chunk) => chunk,
+        None => {
+            let samples = (audio.get("largest")?.as_f64()? * audio.get("rate")?.as_f64()?) as i64;
+            match audio.get("hop").and_then(|h| h.as_i64()) {
+                Some(hop) => samples / hop + 1,
+                None => samples,
+            }
+        }
+    };
+    let rows = audio
+        .get("convs")?
+        .as_array()?
+        .iter()
+        .try_fold(frames, |len, conv| {
+            let c: Vec<i64> = conv
+                .as_array()?
+                .iter()
+                .map(|n| n.as_i64())
+                .collect::<Option<_>>()?;
+            let (kernel, stride, before, after) = match c[..] {
+                [k, s, p] => (k, s, p, p),
+                [k, s, b, a] => (k, s, b, a),
+                _ => return None,
+            };
+            Some((len + before + after - kernel) / stride + 1)
+        })?;
+    Some(rows)
 }
 
-/// The decoder's tokens the asr route asks for a clip of the program's
-/// window, where its meta states one: its prompt, and the route's most
-/// (`drivers/asr` `max_tokens`: 32, and 16 a second) and the stop.
-fn route_tokens(meta: &serde_json::Value) -> Option<i64> {
-    let audio = meta.get("audio")?;
-    let seconds = audio.get("pad_to")?.as_i64()? / audio.get("rate")?.as_i64()?;
-    let prompt = meta.get("transcribe")?.get("prompt")?.as_array()?.len() as i64;
-    Some(prompt + 32 + 16 * seconds + 1)
+/// The decoder's tokens a pass takes, where its meta states its release's
+/// cap: its prompt, the transcript the cap lets it write (a cap a second
+/// of its longest clip counts the prompt), and the stop.
+fn decoder_tokens(meta: &serde_json::Value) -> Option<i64> {
+    let transcribe = meta.get("transcribe")?;
+    let prompt = transcribe.get("prompt")?.as_array()?.len() as i64;
+    let cap = transcribe.get("cap")?;
+    if let Some(most) = cap.get("most").and_then(|n| n.as_i64()) {
+        return Some(prompt + most + 1);
+    }
+    let rate = cap.get("a_second")?.as_f64()?;
+    let largest = meta.get("audio")?.get("largest")?.as_f64()?;
+    Some((largest * rate).floor() as i64 + 1)
 }
 
 /// Every program whose decoder reads a memory lane beside its tokens
 /// states the context it serves: a checkpoint's config bounds a decoder's
 /// positions alone, and read as the context it held not even the memory of
 /// a clip (Whisper's 1500 rows against 448, Moonshine's against 194). The
-/// memory and the decoder's tokens each fill a set of their own, so where
-/// the program fixes its largest memory (Whisper's window), the context
-/// holds the larger of it and the tokens the route asks of that window.
-/// Where its clips' memory is bounded by the longest clip its release
-/// hears, that bound is the program's to state, and the context's to
-/// hold, with it.
+/// memory and the decoder's tokens each fill a set of their own, so the
+/// context holds the larger: the rows its encoder writes of its window or
+/// its longest clip, where the program states them, and its prompt, the
+/// transcript its release caps and the stop, where its meta states them.
 #[test]
 fn a_decoder_over_memory_states_the_context_its_sets_take() {
     let mut seen = Vec::new();
@@ -117,12 +136,16 @@ fn a_decoder_over_memory_states_the_context_its_sets_take() {
             continue;
         };
         let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
-        if let Some(rows) = fixed_rows(stem) {
-            let tokens = route_tokens(&meta).unwrap_or(0);
+        if let Some(rows) = encoder_rows(&meta) {
             assert!(
-                context >= rows.max(tokens),
-                "`{stem}` serves {context}: its memory of {rows} rows and its \
-                 decoder's {tokens} tokens each fill a set"
+                context >= rows,
+                "`{stem}` serves {context}: its memory of {rows} rows fills a set"
+            );
+        }
+        if let Some(tokens) = decoder_tokens(&meta) {
+            assert!(
+                context >= tokens,
+                "`{stem}` serves {context}: its decoder's {tokens} tokens fill a set"
             );
         }
     }

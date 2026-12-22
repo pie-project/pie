@@ -36,6 +36,10 @@ pub struct Prompting {
     /// The most tokens a window's transcript writes, as the release caps
     /// it.
     pub cap: crate::cap::Cap,
+    /// The tokens the decoder's learned position table indexes, the
+    /// prompt's among them, where it has one.
+    #[serde(default)]
+    pub positions: Option<usize>,
     /// The languages it transcribes, by ISO-639 code.
     pub languages: BTreeMap<String, Spoken>,
     /// The language of a request that says none; where unstated, the model
@@ -255,9 +259,16 @@ impl Attended {
             ),
             None => None,
         };
-        let most = sampling
+        let asked = sampling
             .max_tokens
             .unwrap_or_else(|| self.meta.transcribe.cap.tokens(seconds, self.prompt.len()));
+        let context = Some(model::max_sequence_tokens() as usize).filter(|&c| c > 0);
+        let most = most_tokens(
+            asked,
+            self.prompt.len(),
+            context,
+            self.meta.transcribe.positions,
+        );
         let slots = self.prompt.len() as u32 + most as u32 + 1;
         let seated = self.decoder.seat(memory, slots, self.stops[0])?;
 
@@ -316,9 +327,35 @@ impl Attended {
     }
 }
 
+/// The most tokens a pass writes past a prompt of `prompt` tokens: what it
+/// is asked (the route's, else its release's cap), within what the
+/// engine's `context` leaves beside the prompt and the stop, and what the
+/// decoder's learned position table (`positions`) leaves past the prompt.
+fn most_tokens(
+    asked: usize,
+    prompt: usize,
+    context: Option<usize>,
+    positions: Option<usize>,
+) -> usize {
+    let within_context = context.map_or(asked, |c| c.saturating_sub(prompt + 1));
+    let within_table = positions.map_or(asked, |p| p.saturating_sub(prompt));
+    asked.min(within_context).min(within_table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whisper on its context (1500) and table (448), its prompt 4 tokens:
+    /// its release's 224, and a route's 1000 stopped where the table ends;
+    /// Moonshine's (no table) where the context leaves.
+    #[test]
+    fn a_transcript_writes_within_its_context_and_its_position_table() {
+        assert_eq!(most_tokens(224, 4, Some(1500), Some(448)), 224);
+        assert_eq!(most_tokens(1000, 4, Some(1500), Some(448)), 444);
+        assert_eq!(most_tokens(5000, 1, Some(2665), None), 2663);
+        assert_eq!(most_tokens(50, 1, None, None), 50);
+    }
 
     /// Whisper's, as `models/whisper.poem` states it.
     fn whisper_json() -> serde_json::Value {
