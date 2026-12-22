@@ -101,3 +101,28 @@ fn a_picture_vae_reads_its_largest_picture() {
         }
     }
 }
+
+/// A model whose meta states its release's tiled decode reads a picture or
+/// a frame past what one fire seats a tile a fire: its decode states the
+/// tile, in latents, whatever a fire's tokens, beside the whole it reads.
+#[test]
+fn a_tiled_decode_states_its_tile() {
+    for (name, tile) in [
+        ("qwen_image-bf16-kv-bf16", 16 * 16),
+        ("krea2-bf16-kv-bf16", 32 * 32),
+        ("z_image-bf16-kv-bf16", 128 * 128),
+        ("wan2-bf16-kv-bf16", 32 * 32),
+    ] {
+        let classes = needs(name);
+        let tiles: Vec<u64> = (classes.iter())
+            .filter_map(|(input, need)| match need {
+                Some(VoxelNeed::Tiled { tile, .. }) if input == "latents" => Some(*tile),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !tiles.is_empty() && tiles.iter().all(|&t| t == tile),
+            "{name}: its decode reads {tile}-latent tiles: {classes:?}"
+        );
+    }
+}
