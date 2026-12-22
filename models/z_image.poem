@@ -40,7 +40,9 @@ def vae_decoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = most(c.largest // (c.spatial_compression * c.spatial_compression)))
+        # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
+        side = c.vae_tile // c.spatial_compression
+        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = most(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side))
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
         z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
@@ -75,7 +77,7 @@ def vae_encoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(c.largest))
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(c.largest, tile = c.vae_tile * c.vae_tile))
         h = s.conv_in(x, grid, shape3)[0]
         for block in s.down:
             h, grid = block(h, grid)
@@ -459,6 +461,21 @@ def z_image(c, tap = "", kv = dtype.bf16):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
+                # Its release's tiled decode, past what one fire seats.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_tile_source,
+                },
+                # And its tiled encode, the same tiles, blended over the
+                # latents of those pixels.
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_encode_tile_source,
+                },
             },
         }),
     )
@@ -472,6 +489,17 @@ SIZES = {
         # README.md:189).
         largest = 2048 * 2048,
         largest_source = "Tongyi-MAI/Z-Image@26f23eda README.md:189, the base model's range to 2048; the Turbo release states none",
+        # Its release's tiled decode (its VAE, AutoencoderKL of `sample_size`
+        # 1024, Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json): tiles of
+        # its sample size, 1024 pixels, 3/4 of one apart (an overlap factor
+        # of 0.25), each blended over the 256 they overlap into the tiles
+        # above and left of it, then cropped to 768 (diffusers 0.43.0
+        # models/autoencoders/autoencoder_kl.py:133-140, :378-380, :404).
+        vae_tile = 1024,
+        vae_tile_stride = 768,
+        vae_tile_blend = 1024 // 4,
+        vae_tile_source = "Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json (sample_size 1024); diffusers 0.43.0 models/autoencoders/autoencoder_kl.py:133-140,378-380,404 (AutoencoderKL.tiled_decode)",
+        vae_encode_tile_source = "Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json (sample_size 1024); diffusers 0.43.0 models/autoencoders/autoencoder_kl.py:133-140,158-162,271-273,296 (AutoencoderKL._tiled_encode)",
         layers = 35,
         vocab = 151936,
         taps = True,
