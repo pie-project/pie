@@ -263,9 +263,6 @@ pub struct KvPageTable {
     retired: u64,
 }
 
-/// Pages sealed apart are copies, and one may be off the device.
-const NODE_COPIES: usize = 4;
-
 impl KvPageTable {
     pub fn new() -> Self {
         Self::default()
@@ -779,7 +776,8 @@ impl KvPageTable {
         Ok(())
     }
 
-    /// The latest few copies that still start with it; one a kept path ends in goes last.
+    /// Every copy that still starts with it: pages sealed apart are copies,
+    /// and one may be off the device. Retention decides how many stay.
     fn index_node_start(&mut self, key: Hash256, node: NodeId) {
         let mut copies = self.node_starts.remove(&key).unwrap_or_default();
         copies.retain(|copy| {
@@ -790,15 +788,6 @@ impl KvPageTable {
                 )
         });
         copies.push(node);
-        if copies.len() > NODE_COPIES {
-            let kept_end = |copy: &NodeId| {
-                let children = &self.nodes.get(*copy).expect("live copy").children;
-                let mut ends = std::iter::once(copy).chain(children);
-                ends.any(|end| self.cache_roots.contains_key(end))
-            };
-            let oldest = copies.iter().position(|copy| !kept_end(copy));
-            copies.remove(oldest.unwrap_or(0));
-        }
         self.node_starts.insert(key, copies);
     }
 

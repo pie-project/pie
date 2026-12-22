@@ -3,18 +3,17 @@
 use super::*;
 
 #[test]
-fn more_equal_copies_than_an_index_holds_keep_one_round_after_round() {
-    let mut store = KvStore::new(16, h(80));
-    store.set_keeps(true);
-    let tokens = prompt(80, 2);
+fn every_kept_copy_of_a_first_page_stays_found_round_after_round() {
+    let mut store = KvStore::new(64, h(80));
+    let branch = |i: u32| [prompt(80, 1), prompt(90 + i, 1)].concat();
+    let probe = store.create_shared_working_set();
     for _ in 0..3 {
-        let sets: Vec<_> = (0..4).map(|_| store.create_shared_working_set()).collect();
-        sets.iter().for_each(|&ws| sealed(&mut store, ws, &tokens));
-        let keys = keys_ahead(&store, sets[0], 0, &tokens);
-        sets.into_iter()
-            .for_each(|ws| store.release_working_set(ws, store.current_epoch()));
-        assert_eq!(store.available_pages(), 14, "one copy kept");
-        assert_eq!(store.cached_run_any_tier(&keys).len(), 2, "and found");
+        (0..6).for_each(|i| sealed_and_gone(&mut store, &branch(i), ProcessId::from_u128(80)));
+        assert_eq!(store.available_pages(), 52, "six copies kept, once");
+        for i in 0..6 {
+            let keys = keys_ahead(&store, probe, 0, &branch(i));
+            assert_eq!(store.cached_run_any_tier(&keys).len(), 2, "copy {i} found");
+        }
     }
 }
 
