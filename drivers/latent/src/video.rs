@@ -836,7 +836,11 @@ pub async fn generate(
         stated_count("decode_frames")?.unwrap_or(0),
     );
     // Past what one fire of the decode seats, a clip its meta states tiled
-    // is decoded a tile at a time, as its release tiles it.
+    // is decoded a tile at a time, as its release tiles it: at the
+    // release's tile, not the largest the fire seats as a picture's is
+    // ([`tile::Tiling::seated`]), since each tile's decode keeps its causal
+    // state across the clip's frames, and that state's seat is not yet
+    // known to grow with the tile.
     let widest = plan.iter().map(|&(latent, _)| latent).max().unwrap_or(1);
     let one_fire = (vae.inputs.iter())
         .find(|i| i.name == "latents")

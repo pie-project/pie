@@ -736,6 +736,10 @@ async fn generate(
         )
         .into());
     }
+    // Its tile is the largest one fire seats, the release's at least.
+    let tiled = tiled
+        .zip(one_fire)
+        .map(|(tiling, most)| tiling.seated(most, lh, lw));
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
     }

@@ -5,7 +5,9 @@
 //! into the one above it and the one to its left before it is cropped to
 //! its stride. The geometry is the model's meta's (`latent.decode_tile`,
 //! `latent.encode_tile`, cited to the release's tiling code); a model
-//! stating none is read in one fire or refused past it.
+//! stating none is read in one fire or refused past it. A picture's tile
+//! is the largest one fire of the deployment seats ([`Tiling::seated`]),
+//! the release's at least, as near its untiled decode as the card allows.
 
 use serde_json::Value;
 
@@ -91,6 +93,28 @@ impl Tiling {
             blend,
             scale,
         }))
+    }
+
+    /// The tiling of a fire seating `seat` of a tile's latents: the
+    /// largest square tile it seats, in whole latents, never less than the
+    /// release's (a seat holding less is the caller's refusal) nor wider
+    /// than the latent `[height, width]`'s longer side; its overlap, and
+    /// the blend over it, the release's fraction of it. The release decodes
+    /// a picture whole unless asked to tile, so the deployment's tile is as
+    /// large as its fire holds: the fewest seams it can, in the fewest
+    /// fires.
+    #[must_use]
+    pub fn seated(self, seat: u32, height: u32, width: u32) -> Tiling {
+        let side = seat.isqrt().min(height.max(width)).max(self.tile);
+        let overlap = side * (self.tile - self.stride) / self.tile;
+        Tiling {
+            tile: side,
+            stride: side - overlap,
+            blend: (self.blend * overlap)
+                .checked_div(self.tile - self.stride)
+                .unwrap_or(0),
+            scale: self.scale,
+        }
     }
 
     /// The latents a tile reads at most.
@@ -280,6 +304,31 @@ mod tests {
         let meta = json!({"latent": {"encode_tile": {"pixels": 256, "stride": 192, "blend": 64}}});
         assert_eq!(Tiling::stated(&meta, 16), Ok(None));
         assert_eq!(Tiling::encoding(&meta, 16), Ok(Some(tiling(16, 12, 4, 1))));
+    }
+
+    /// A fire seating more than the release's tile reads the largest
+    /// square it holds, overlapped by the release's quarter: Qwen-Image's
+    /// 16-latent tiles 12 apart, in a fire of 3414 latents (the L40S's),
+    /// are 58 a side and 44 apart, blended over 224 pixels, so a 2048-pixel
+    /// picture's 128 latents are three tiles a side, not eleven; never
+    /// wider than the latent, nor less than the release's; its encode's
+    /// blend (in latents) scales alike.
+    #[test]
+    fn a_tile_is_the_largest_its_fire_seats() {
+        let qwen = tiling(16, 12, 64, 16);
+        let big = qwen.seated(3414, 128, 128);
+        assert_eq!(big, tiling(58, 44, 224, 16));
+        let tiles = big.tiles(128, 128);
+        assert_eq!((tiles.len(), tiles[0].len()), (3, 3));
+        assert_eq!(qwen.tiles(128, 128).len(), 11);
+        assert_eq!(qwen.seated(100_000, 172, 96), tiling(172, 129, 688, 16));
+        assert_eq!(qwen.seated(200, 128, 128), qwen);
+        assert_eq!(
+            tiling(16, 12, 4, 1).seated(3414, 128, 128),
+            tiling(58, 44, 14, 1)
+        );
+        let kl = tiling(128, 96, 256, 8);
+        assert_eq!(kl.seated(200 * 200, 256, 256), tiling(200, 150, 400, 8));
     }
 
     /// Three rows of three tiles, each of one value: each tile's first

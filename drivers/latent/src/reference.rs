@@ -316,6 +316,8 @@ pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Ch
             )
             .into());
         }
+        // Its tile is the largest one fire seats, the release's at least.
+        let tiling = tiling.seated(most / (sc * sc), lh, lw);
         return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
     }
     let pass = ForwardPass::new();
