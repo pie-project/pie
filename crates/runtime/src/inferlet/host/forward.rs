@@ -240,10 +240,10 @@ fn lane_count(
 /// The rows a lane of `patches` patches carries under its voxel input's
 /// `stated` count, or what the input reads that the patches break.
 fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
-    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus, Tiled};
+    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus, Tiled, Unbounded};
     match stated {
         // (the clip's voxels were held to it as it was bound)
-        None | Some(Most(_) | Tiled { .. }) => Ok(patches),
+        None | Some(Most(_) | Tiled { .. } | Unbounded) => Ok(patches),
         Some(Exact(n)) if patches == n => Ok(n),
         Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
         Some(Multiple(n)) => patches

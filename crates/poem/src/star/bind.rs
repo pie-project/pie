@@ -333,7 +333,7 @@ impl<'v> Arg<'v> for poem_ir::InputAxis {
 /// A count is exactly that many rows; `multiple_of(n)` the fewest that are a multiple of `n`;
 /// `most(n)` a voxel input's clips of at most `n` voxels;
 /// `patches_plus(k, patches = n)` a voxel input's patches (exactly `n` where stated) and `k`
-/// rows after them.
+/// rows after them; `unbounded()` a voxel input whose release states no most.
 impl<'v> Arg<'v> for poem_ir::RowCount {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         let v = given(v)?;
@@ -349,7 +349,7 @@ impl<'v> Arg<'v> for poem_ir::RowCount {
         match v.downcast_ref::<Whole>() {
             Some(Whole(Held::Rows(rows))) => Ok(*rows),
             _ => wanted(
-                "a row count, `multiple_of(n)`, `most(n)` or `patches_plus(k)`",
+                "a row count, `multiple_of(n)`, `most(n)`, `patches_plus(k)` or `unbounded()`",
                 v,
             ),
         }
@@ -789,6 +789,12 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
                 poem_ir::RowCount::Tiled { most: n, tile }
             }
         })))
+    }
+
+    /// A voxel input whose release states no most a lane: each deployment
+    /// seats it from the room its stated needs leave.
+    fn unbounded() -> anyhow::Result<Whole> {
+        Ok(Whole(Held::Rows(poem_ir::RowCount::Unbounded)))
     }
 
     /// A voxel input's rows: its clips' patches, then `k` rows the program

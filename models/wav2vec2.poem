@@ -66,7 +66,8 @@ def feature_frontend(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", 1)
+        # (its release states no longest clip: each deployment seats it)
+        x = arm.input("audio", dtype.bf16, "voxel", 1, rows = unbounded())
         for i, (cv, k, st) in enumerate(zip(s.convs, c.conv_kernels, c.conv_strides)):
             x, grid = cv(x, grid, conv([k, 1, 1], [st, 1, 1], [0, 0, 0]))
             if c.feat_norm == "layer":
@@ -179,10 +180,14 @@ def wav2vec2(c):
     # The clip's samples, normalized over it as Wav2Vec2FeatureExtractor
     # does (`(x - mean) / sqrt(var + 1e-7)`), along the grid's depth, and
     # the feature encoder's convolutions over them (unpadded); where it has
-    # a CTC head, the head's classes spelled by `c.spell`.
+    # a CTC head, the head's classes spelled by `c.spell`. Its release
+    # states no longest clip (`largest`): Transformers' `Wav2Vec2Model` and
+    # `WavLMModel` read a clip of any length (their positions a
+    # convolution's), and neither card nor config bounds one.
     meta = {
         "audio": {
             "rate": 16000,
+            "largest": None,
             "features": "samples",
             "scale": "normalized",
             "normalize": {"eps": 1e-7, "eps_on": "variance", "unbiased": False},

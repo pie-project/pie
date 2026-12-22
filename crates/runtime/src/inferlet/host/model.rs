@@ -43,17 +43,20 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::Dtype::I32 => pie::inferlet::types::Dtype::I32,
             _ => pie::inferlet::types::Dtype::F32,
         },
-        rows: input.rows.map(|rows| match rows {
-            poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
-            poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
+        // (an unbounded input is seated by its backend, which states the
+        // seat as its most: until then a guest reads no bound)
+        rows: input.rows.and_then(|rows| match rows {
+            poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
+            poem_ir::RowCount::Multiple(n) => Some(RowCount::Multiple(n)),
             // A tiled input's driver reads what one fire of it seats; its
             // tiles are the model's meta's.
             poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
-                RowCount::Most(n)
+                Some(RowCount::Most(n))
             }
-            poem_ir::RowCount::PatchesPlus { rows, patches } => {
-                RowCount::PatchesPlus(pie::inferlet::model::RowsPastPatches { rows, patches })
-            }
+            poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
+                pie::inferlet::model::RowsPastPatches { rows, patches },
+            )),
+            poem_ir::RowCount::Unbounded => None,
         }),
     }
 }
