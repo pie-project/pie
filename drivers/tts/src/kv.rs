@@ -139,6 +139,20 @@ impl Rows {
         self.tokens.is_empty()
     }
 
+    /// Its rows `at`, a piece of it.
+    #[must_use]
+    pub fn part(&self, at: core::ops::Range<u32>) -> Rows {
+        let (from, to) = (at.start as usize, at.end as usize);
+        let (b0, b1) = (from * self.books, to * self.books);
+        Rows {
+            books: self.books,
+            tokens: self.tokens[from..to].to_vec(),
+            scale: self.scale[from..to].to_vec(),
+            codes: self.codes[b0..b1].to_vec(),
+            weights: self.weights[b0..b1].to_vec(),
+        }
+    }
+
     /// A row a token, which sums no code.
     pub fn words(&mut self, tokens: &[u32]) {
         for &token in tokens {

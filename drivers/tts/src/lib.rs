@@ -362,12 +362,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             .await
             .map_err(ApiError::openai_server)?;
         let most = max_frames(&args, meta.max_frames);
-        let most = fits(
-            prompt.rows(),
-            most,
-            inferlet::model::max_pass_rows() as usize,
-            sequence,
-        )?;
+        let most = fits(prompt.rows(), most, 0, sequence)?;
         program
             .speak(
                 prompt,

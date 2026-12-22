@@ -12,7 +12,7 @@ use crate::depth::Turn;
 use crate::kv::{Kv, Rows};
 use crate::sample::{CodeSampling, Rng};
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one};
+use inferlet::lane::{Lane, one, prefill_cuts};
 use inferlet::pieces::{Mark, encode_marked};
 use serde::Deserialize;
 use serde_json::Value;
@@ -322,9 +322,22 @@ impl<'a> Talker<'a> {
         Ok(())
     }
 
-    /// The logits after `rows`, the next from `from` on.
+    /// The logits after `rows`, the next from `from` on: rows past one pass
+    /// (a prompt) a pass at a time, the last piece's last row read out.
     async fn fire(&self, kv: &mut Kv, rows: &Rows, from: u32, pipe: &Pipeline) -> Result<Vec<f32>> {
-        let pass = kv.read(rows, from)?;
+        let cuts = prefill_cuts(rows.len() as u32, inferlet::model::max_pass_rows());
+        let pass = match cuts.split_last() {
+            Some((last, before)) if !before.is_empty() => {
+                for cut in before {
+                    let pass = kv.read(&rows.part(cut.clone()), from + cut.start)?;
+                    let done = Channel::new([1], dtype::u32);
+                    pass.epilogue(move || done.put(iota(1)));
+                    pass.submit(pipe).context("the speech model's prefill")?;
+                }
+                kv.read(&rows.part(last.clone()), from + last.start)?
+            }
+            _ => kv.read(rows, from)?,
+        };
         let width = self.lane.width("logits")?;
         let out = Channel::new([width], dtype::f32);
         pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [width])));
