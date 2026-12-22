@@ -1525,15 +1525,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
                 net_working(*tokens, &Some(at)).saturating_add(seat)
             });
+            // (what main's fire lays of its scratch, counted or not: the
+            // load's ledger at main's top and rows)
+            let at = Some(ladder.at(rows));
+            let counted = net_working(*tokens, &at);
+            let laid = match working(*tokens, &at) {
+                u64::MAX => counted,
+                laid => laid,
+            };
             let (voxels, slots, mut served) = served_of(
                 *tokens,
-                Some(ladder.at(rows)),
+                at,
                 &net_working,
                 *after_weights,
                 &classes,
                 &Vec::new(),
                 Some(boot.context),
             );
+            served.room = net::left_by_main(served.room, laid, counted);
             let stated: Vec<(String, u32)> = (silent_passes.iter())
                 .filter_map(|pass| pass.stated.clone())
                 .collect();

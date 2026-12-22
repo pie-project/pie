@@ -70,7 +70,8 @@ pub(super) struct Served {
     /// The longest sequence.
     pub(super) context: u32,
     /// The cache room the fit leaves beside its working set and seat (its
-    /// pages, in bytes).
+    /// pages, in bytes); main's, what its plan leaves once the scratch it
+    /// lays uncounted is out ([`left_by_main`]).
     pub(super) room: u64,
 }
 
@@ -383,6 +384,14 @@ pub(super) fn silent(trace: &poem_ir::Trace) -> Vec<String> {
     silent
 }
 
+/// The cache room main's plan leaves (`claimed`: its fit's, beside the
+/// scratch it counts, `counted`), once its fire lays its whole scratch: the
+/// load's ledger at main's top and rows (`laid`, every slab its kernels
+/// ask), so both sides' room is measured beside the same scratch.
+pub(super) fn left_by_main(claimed: u64, laid: u64, counted: u64) -> u64 {
+    claimed.saturating_sub(laid.saturating_sub(counted))
+}
+
 /// What `ours` serves below `main` that a request can be refused on, said
 /// with both figures; `None` where it serves no less on any. Each
 /// reading's largest request (an inner class's seat lower is no loss where
@@ -592,6 +601,37 @@ mod tests {
         // the top's tokens bound a patch class's input below its rows
         let seated = super::main_seated(&classes, &[65536, 65536, 16384, 1024, 4096], 512, &inputs);
         assert_eq!(seated[0], (0, inputs[0].rows.unwrap(), RowCount::Most(512)));
+    }
+
+    /// Main's cache room is what its plan leaves once the scratch it lays
+    /// uncounted is out. qwen3_tts, measured (MiB: ours, main's claim, the
+    /// configure scratch main lays uncounted, its net::voxel_scratch 0): on
+    /// the L40S, L4 and B24G65 main still leaves more; on the B16G (7275
+    /// against a claim of 7796, 7206 left) and the B12G (5227 against 5223,
+    /// 4633 left) ours stays, the B16G netted on its claim before.
+    #[test]
+    fn mains_room_is_what_its_plan_leaves_of_its_whole_scratch() {
+        let mib = 1u64 << 20;
+        let netted = |ours: u64, claim: u64, uncounted: u64| {
+            let main = Served {
+                room: super::left_by_main(claim * mib, uncounted * mib, 0),
+                ..served()
+            };
+            let ours = Served {
+                room: ours * mib,
+                ..served()
+            };
+            worse(&ours, &main, u64::MAX).is_some()
+        };
+        assert!(netted(21808, 24094, 590));
+        assert!(netted(7221, 8248, 566));
+        assert!(netted(7957, 9029, 590));
+        assert!(!netted(7275, 7796, 590));
+        assert!(netted(7275, 7796, 0));
+        assert!(!netted(5227, 5223, 590));
+        // counted scratch is no loss; what is laid past it is
+        assert_eq!(super::left_by_main(5 * mib, 3 * mib, 3 * mib), 5 * mib);
+        assert_eq!(super::left_by_main(mib, 9 * mib, mib), 0);
     }
 
     /// Fewer pages count only below what a request could be refused for
