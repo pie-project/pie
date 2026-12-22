@@ -543,6 +543,12 @@ pub trait Engine: Send {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CapacityUpdate {
     pub target_capacity_pages: u32,
+    /// The chunks of guest state (instances' tables, channels' rings,
+    /// adapters) the target is net of: the shard's state chunks less these
+    /// (and less what the state shapes' open chunks hold free) make the
+    /// target. A pool that holds the guest's chunks beside its state counts
+    /// those it holds against these, never against the target again.
+    pub guest_chunks: u32,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,

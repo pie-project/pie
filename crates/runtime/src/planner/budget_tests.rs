@@ -46,6 +46,7 @@ type Ask<'a> = Pin<Box<dyn std::future::Future<Output = Result<Acquired, Planner
 fn stated(chunks: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         target_capacity_pages: chunks * LIST,
+        guest_chunks: 0,
         pinned_pages: 0,
         max_fire_tokens: 0,
         pressure: 0.0,
@@ -735,6 +736,7 @@ fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() 
                 kv.attach_vm_tracker(Arc::clone(&tracker));
                 tracker.on_capacity(::engine::CapacityUpdate {
                     target_capacity_pages: chunks * per_chunk,
+                    guest_chunks: 0,
                     pinned_pages: 0,
                     max_fire_tokens: 0,
                     pressure: 0.0,
@@ -754,4 +756,208 @@ fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() 
             });
         }
     }
+}
+
+/// The shard's statement of a budget net of guest state: `chunks` chunks'
+/// worth of kv pages, the `guest` chunks the guest holds already out of it.
+fn stated_net(chunks: u32, guest: u32) -> ::engine::CapacityUpdate {
+    ::engine::CapacityUpdate {
+        guest_chunks: guest,
+        ..stated(chunks)
+    }
+}
+
+/// A model on the shared test pool with a channel shape beside its state
+/// (a ring a chunk), `guest` chunks of rings held, under `tracker`: the
+/// pool, and the ring's shape and refs.
+fn beside_guest(
+    tracker: &Arc<VmTracker>,
+    guest: u32,
+) -> (
+    usize,
+    Arc<Mutex<crate::store::shared::SharedPool>>,
+    crate::store::slots::ShapeId,
+    Vec<u32>,
+) {
+    let mut facts = crate::store::shared::tests::facts();
+    facts.segments.committed = facts.segments.max;
+    facts.shapes.push(::engine::chunk::SlotShape {
+        id: ::engine::chunk::ShapeId(5),
+        kind: ::engine::chunk::SlotKind::Fixed { pieces: 1 },
+        slot_bytes: facts.chunk_bytes,
+        slots_per_chunk: 1,
+        sets_per_working_set: 1,
+        rows: Vec::new(),
+        pinned: None,
+        role: ::engine::chunk::SlotRole::Channel,
+    });
+    facts.validate().unwrap();
+    let pool = crate::store::shared::SharedPool::new(&facts, 256).unwrap();
+    let shared = Arc::new(Mutex::new(pool));
+    let engines = [EngineStores {
+        shared: Some(Arc::clone(&shared)),
+        ..EngineStores::default()
+    }];
+    let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+    let stores = get(model, 0);
+    crate::store::registry::with_kv_lock(&stores.kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(tracker));
+    });
+    stores
+        .rs
+        .lock()
+        .unwrap()
+        .attach_vm_tracker(Arc::clone(tracker));
+    let ring = shared
+        .lock()
+        .unwrap()
+        .roles()
+        .of(::engine::chunk::SlotRole::Channel)
+        .expect("the pool keeps a channel shape")
+        .pool;
+    let held = shared
+        .lock()
+        .unwrap()
+        .take_refs(ring, u64::from(guest))
+        .expect("the guest's rings take their chunks");
+    assert_eq!(held.len(), guest as usize);
+    (model, shared, ring, held)
+}
+
+/// The kv's chunks under the budget: what it may still open.
+fn kv_room(shared: &Mutex<crate::store::shared::SharedPool>) -> u32 {
+    shared.lock().unwrap().pool().budget_room()
+}
+
+/// The qwen3_tts stall at 12 GiB: the shard states its kv target net of
+/// the guest state it holds, and the pool counted those guest chunks off
+/// the target again, so the kv stopped five chunks short of the target the
+/// planner reads (38 of 43) and its next page starved with nothing to
+/// move. The kv grows to the target; the guest is counted once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lone_lane_beside_its_guest_state_grows_its_kv_to_the_stated_target() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const GUEST: u32 = 5;
+    // The shard's statement: 45 state chunks, less the guest's five.
+    const TARGET: u32 = 40;
+    let tracker = Arc::new(VmTracker::new(64));
+    let (model, _shared, _ring, _held) = beside_guest(&tracker, GUEST);
+    tracker.on_capacity(stated_net(TARGET, GUEST));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    // Its kv as far short of the target as the guest holds, as the field's
+    // was.
+    let (pid, _residency) = kv_holder(&planner, model, u64::from((TARGET - GUEST) * LIST));
+    let (free, total) = port.device_stats();
+    assert_eq!(total, TARGET * LIST, "the planner reads the stated target");
+
+    let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, pages(1)));
+    let ended = beat_after_stall(&planner, &mut ask).await;
+    assert!(
+        matches!(ended, Some(Ok(Acquired::Granted(_)))),
+        "its next page is granted under the target (free {free} of {total} pages, {} free \
+         chunks), not {}; plan: {}",
+        port.free_chunks(),
+        ended.as_ref().map_or_else(|| "a wait".to_owned(), said),
+        head_end(&planner)
+    );
+}
+
+/// The same at 16 GiB, for a bind: 50 kv chunks and 5 guest open under a
+/// target of 58 left a headroom of 3 against a bind's runs of 4 chunks and
+/// one; the guest counted once, 8 stand.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_beside_guest_state_finds_the_room_the_target_leaves() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const GUEST: u32 = 5;
+    const TARGET: u32 = 40;
+    let tracker = Arc::new(VmTracker::new(64));
+    let (model, shared, _ring, _held) = beside_guest(&tracker, GUEST);
+    tracker.on_capacity(stated_net(TARGET, GUEST));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (_pid, _residency) = kv_holder(&planner, model, u64::from((TARGET - 8) * LIST));
+    assert_eq!(kv_room(&shared), 8, "the target less the kv alone");
+    let need = super::pool::RunNeed::of([(2, 2), (1, 1)]);
+    assert!(
+        port.guest_need_free(&need, RsUnits::default()),
+        "a bind's runs of 2 x 2 and 1 stand in the 8 chunks the target leaves ({} free)",
+        port.free_chunks()
+    );
+}
+
+/// A guest take that opens a chunk before the shard states the target it
+/// leaves: the chunk counts against the target already, so the kv and the
+/// guest together never pass the chunks the statement was made of (target
+/// and guest), and the next statement, net of the new chunk, leaves the
+/// same room: nothing granted under one is taken back by the other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_guest_take_ahead_of_its_statement_never_lets_the_kv_past_what_is_safe() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const GUEST: u32 = 5;
+    const TARGET: u32 = 40;
+    let tracker = Arc::new(VmTracker::new(64));
+    let (model, shared, ring, _held) = beside_guest(&tracker, GUEST);
+    tracker.on_capacity(stated_net(TARGET, GUEST));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (_pid, _residency) = kv_holder(&planner, model, u64::from((TARGET - 1) * LIST));
+    assert_eq!(kv_room(&shared), 1);
+    let more = shared
+        .lock()
+        .unwrap()
+        .take_refs(ring, 1)
+        .expect("the guest takes the last chunk");
+    assert_eq!(more.len(), 1);
+    assert_eq!(kv_room(&shared), 0, "the new guest chunk counts already");
+    let safe = TARGET + GUEST;
+    assert_eq!(shared.lock().unwrap().used_state_chunks(), safe);
+    assert!(
+        shared.lock().unwrap().take_refs(ring, 1).is_none(),
+        "no guest take past what is safe"
+    );
+    let stores = get(model, 0);
+    let past = crate::store::registry::with_kv_lock(&stores.kv, "test-past", |kv| {
+        kv.reserve_device_pages(1)
+    });
+    assert!(past.is_none(), "no kv page past what is safe");
+    tracker.on_capacity(stated_net(TARGET - 1, GUEST + 1));
+    assert_eq!(
+        kv_room(&shared),
+        0,
+        "the statement leaves the room as it was"
+    );
+    let (free, total) = port.device_stats();
+    assert_eq!(
+        (free, total),
+        (0, (TARGET - 1) * LIST),
+        "the planner reads the kv as full at the target, as it is"
+    );
+    assert_eq!(shared.lock().unwrap().used_state_chunks(), safe);
+}
+
+/// Guest state let go: its chunks are the kv's once the shard states the
+/// target they raise, not before (the shard has not freed them for kv
+/// until it says so).
+#[tokio::test(flavor = "current_thread")]
+async fn guest_state_let_go_gives_the_kv_its_room_once_stated() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const GUEST: u32 = 5;
+    const TARGET: u32 = 40;
+    let tracker = Arc::new(VmTracker::new(64));
+    let (model, shared, ring, held) = beside_guest(&tracker, GUEST);
+    tracker.on_capacity(stated_net(TARGET, GUEST));
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (_pid, _residency) = kv_holder(&planner, model, u64::from(TARGET * LIST));
+    assert_eq!(kv_room(&shared), 0, "the kv at the target");
+    shared.lock().unwrap().give_refs(ring, &held);
+    assert_eq!(kv_room(&shared), 0, "not the kv's before the shard says so");
+    tracker.on_capacity(stated_net(TARGET + GUEST, 0));
+    assert_eq!(kv_room(&shared), GUEST, "the guest's chunks are the kv's");
+    let stores = get(model, 0);
+    let grown = crate::store::registry::with_kv_lock(&stores.kv, "test-grown", |kv| {
+        kv.reserve_device_pages((GUEST * LIST) as usize)
+    });
+    assert!(grown.is_some(), "the kv takes them");
 }

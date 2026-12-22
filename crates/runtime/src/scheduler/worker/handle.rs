@@ -373,7 +373,7 @@ impl SchedulerHandle {
                 planner.wait_idle_room(pid, run, pieces, singles),
             )
             .await
-            .map_err(|why| why.to_string())
+            .map_err(|why| why.coded())
         };
         let suspend = |run: u32, pieces: u32, singles: u32| {
             holds()
@@ -392,7 +392,7 @@ impl SchedulerHandle {
                 planner.wait_bind_room(pid, run, pieces, singles),
             )
             .await
-            .map_err(|why| why.to_string())
+            .map_err(|why| why.coded())
         };
         // However the bind ends, the pool no longer counts its need.
         let leave = move || {

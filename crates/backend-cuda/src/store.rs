@@ -2534,12 +2534,17 @@ fn lay(
 }
 
 /// The chunks a pool of `pages` kv pages takes: the null chunk, the pages'
-/// and the windowed pages beside them.
+/// and the windowed pages beside them, `slots` records' and, beside any, a
+/// chunk of the row buffer.
 fn chunks_at(layout: &layout::Layout, paging: &Paging, pages: u64, slots: u32) -> u32 {
-    // The null chunk, and a chunk of each guest shape: an instance's
-    // tables and a ring, which every working set served binds.
+    // The null chunk, and a chunk of each guest shape the load states: an
+    // instance's tables, a ring and an adapter's planes, which the runtime
+    // keeps out of the state's chunks whether or not one is bound.
+    let guests = 2 + u64::from(layout.adapter.is_some());
+    let buffered = u64::from(slots > 0 && layout.rs.is_some());
     let chunks = 1
-        + GUEST_SHAPES
+        + guests
+        + buffered
         + layout.chunks_for(Kind::List, pages)
         + (0..layout.windows.len())
             .map(|window| {
@@ -2580,9 +2585,6 @@ fn pages_in(
         chunks_at(layout, paging, pages, slots) <= kv_chunks
     })
 }
-
-/// The guest shapes: `Instance` and `Channel`.
-const GUEST_SHAPES: u64 = 2;
 
 /// Whether this device's kernels map a located table's window by TMA
 /// (`crate::kernels_cuda::linear::moe::windows_mapped`); none does off CUDA.
@@ -2710,6 +2712,27 @@ fn wide(n: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A hybrid model's working set binds a chunk of every state shape its
+    /// load states, its row buffer's and an adapter's among them, beside the
+    /// null chunk: a pool a chunk short of that boots and seats no request.
+    #[test]
+    fn a_working_set_counts_a_chunk_of_every_state_shape() {
+        let trace = poem_compiler::testing::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+        let profile = poem_compiler::DeviceProfile {
+            chunk: poem_compiler::chunk::ChunkProfile::SERVER_CUDA.paged(16, 4096),
+            ..poem_compiler::DeviceProfile::default()
+        };
+        let recipe = poem_compiler::chunk::plan_windowed(&trace, &budgets, &profile, &CudaRings)
+            .expect("the chunk recipe plans");
+        let layout = layout::Layout::of(&trace, &recipe, &[], &[]).expect("the layout builds");
+        assert!(layout.rs.is_some() && layout.fixed.is_some());
+        let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
+        let shapes = u32::try_from(layout.state_shapes().count()).expect("a few");
+        assert!(chunks_at(&layout, &paging, 1, 1) > shapes);
+    }
 
     // Mistral 7B v0.1 and Mimi hold windowed kv rows alone: laid as rings
     // and a window buffer with no kv list, their pool held 0 kv pages, and

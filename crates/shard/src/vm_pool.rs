@@ -1297,17 +1297,25 @@ impl VmPool {
 
     #[must_use]
     pub fn target_kv_capacity_pages(&self) -> u32 {
-        self.kv_shape.map_or(0, |kv| {
+        self.stated_kv().0
+    }
+
+    /// The kv target in pages, and the guest chunks it is net of
+    /// ([`engine::CapacityUpdate::guest_chunks`]): those the guest holds
+    /// open, or the reserve kept for it where that is more.
+    fn stated_kv(&self) -> (u32, u32) {
+        self.kv_shape.map_or((0, 0), |kv| {
             // One walk of the open chunks for both tallies: the target is
             // asked after every batch a shard applies, and a pool's open
             // chunks run to tens of thousands.
             let (guest, slack) = self.open_chunk_tallies(kv.id);
-            let capacity = self
-                .safe_state_chunks_capacity()
-                .saturating_sub(guest.max(self.guest_reserve_chunks()));
+            let netted = guest.max(self.guest_reserve_chunks());
+            let capacity = self.safe_state_chunks_capacity().saturating_sub(netted);
             let chunks = capacity.saturating_sub(slack + self.headroom_of(capacity));
-            u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
-                .unwrap_or(u32::MAX)
+            let pages =
+                u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
+                    .unwrap_or(u32::MAX);
+            (pages, netted)
         })
     }
 
@@ -1367,8 +1375,10 @@ impl VmPool {
 
     #[must_use]
     pub fn capacity_event(&self, pressure: f32, host_room: Option<i64>) -> ShardEvent {
+        let (target_capacity_pages, guest_chunks) = self.stated_kv();
         ShardEvent::CapacityChanged {
-            target_capacity_pages: self.target_kv_capacity_pages(),
+            target_capacity_pages,
+            guest_chunks,
             pinned_pages: self.pinned_kv_pages(),
             max_fire_tokens: self.max_fire_tokens(),
             pressure,
@@ -4996,6 +5006,21 @@ mod tests {
             .unwrap();
         let lowered = target(pool.capacity_event_if_changed()).expect("guest bind restates");
         assert!(lowered < first, "{lowered} < {first}");
+        // Each statement names the guest it is net of: target and guest
+        // together are the same state chunks, whatever the guest holds.
+        let spc = pool.kv_shape.unwrap().slots_per_chunk;
+        let whole = |(pages, guest): (u32, u32)| pages / spc + guest;
+        let after = pool.stated_kv();
+        assert_eq!(after.1, 2, "net of the bind's run");
+        pool.free_scratch_place(ScratchPlace::Chunks {
+            run: 2,
+            pieces: vec![run],
+        });
+        assert_eq!(whole(after), whole(pool.stated_kv()));
+        let run = pool
+            .alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut ev)
+            .unwrap();
+        let _ = pool.capacity_event_if_changed();
 
         pool.free_scratch_place(ScratchPlace::Chunks {
             run: 2,
