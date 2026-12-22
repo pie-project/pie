@@ -117,6 +117,36 @@ pub(super) fn growth_room(free: u64, unbacked: u64, held: u64, page: u64) -> u64
     free.saturating_sub(unbacked.saturating_add(held)) / page.max(1)
 }
 
+/// The most chunks from `least` up to `most` whose backing grows the range
+/// by no more than `have` pages of `page` bytes, a chunk taking `chunk`
+/// bytes; `least` where none does. Stepped down by the bytes it is over,
+/// then back up a chunk at a time: a range backs whole map units, so the
+/// step can pass chunks that share a unit already backed, and grow it by
+/// nothing.
+pub(super) fn most_grown(
+    least: u32,
+    most: u32,
+    have: u64,
+    page: u64,
+    chunk: u64,
+    growth: impl Fn(u32) -> Result<u64>,
+) -> Result<u32> {
+    let mut fitted = most;
+    while fitted > least {
+        let grows = growth(fitted)?;
+        if grows <= have {
+            break;
+        }
+        let over = (grows - have).saturating_mul(page).div_ceil(chunk);
+        fitted = fitted.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
+    }
+    let mut fitted = fitted.max(least);
+    while fitted < most && growth(fitted + 1)? <= have {
+        fitted += 1;
+    }
+    Ok(fitted)
+}
+
 /// What a pool takes of the card's room (`live`: free bytes and what the
 /// range backs, past the fires' `activation`) where backing it grows the
 /// range by `growth` pages of `page` beside the `backed` bytes it holds:
@@ -929,24 +959,18 @@ impl Pools {
             // part rounded apart would come a page short of a claim that
             // is exactly its growth.
             let have = growth_room(free, unbacked, held, page);
-            let mut fitted = fitted;
-            while fitted > least {
+            let growth = |chunks: u32| -> Result<u64> {
                 let boundary = if whole {
-                    self.chunks.boundary_unbacked_bytes(fitted).div_ceil(page)
+                    self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
                 } else {
                     0
                 };
-                let growth = self
+                Ok(self
                     .chunks
-                    .growth_for(fitted, placed.then_some(self.contiguous))?
-                    .saturating_add(boundary);
-                if growth <= have {
-                    break;
-                }
-                let over = (growth - have).saturating_mul(page).div_ceil(chunk);
-                fitted = fitted.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
-            }
-            fitted.max(least)
+                    .growth_for(chunks, placed.then_some(self.contiguous))?
+                    .saturating_add(boundary))
+            };
+            most_grown(least, fitted, have, page, chunk, growth)?
         } else {
             fitted
         };
@@ -1212,6 +1236,21 @@ mod tests {
         );
         // A claim already in whole map units is the weights' bytes exactly.
         assert_eq!(weights_claim(least, 8, chunk, unit), 8 * chunk);
+    }
+
+    /// A mixture held whole on a tight card: 276 chunks lie in 32 MiB units
+    /// already backed and one more takes a unit, past the 3 MiB free.
+    /// Stepped down by those bytes the pool stopped at 275, a chunk short
+    /// of a request's own state, and refused every one.
+    #[test]
+    fn a_fit_keeps_every_chunk_a_backed_unit_holds() {
+        let (page, chunk) = (2 * MIB, 29_859_840);
+        let growth = |chunks: u32| Ok(u64::from(chunks.saturating_sub(276)) * 16);
+        let fitted = |least, most| most_grown(least, most, 1, page, chunk, growth).expect("fits");
+        assert_eq!(fitted(70, 277), 276);
+        assert_eq!(fitted(70, 280), 276);
+        assert_eq!(fitted(70, 200), 200);
+        assert_eq!(fitted(278, 280), 278, "never under the least");
     }
 
     /// A 0.6B masked-diffusion speech model of no kv rows on a 48 GB card,
