@@ -76,7 +76,7 @@ def _pat_rmsnorm_gated(weighted, act):
     def trace(p):
         p.free("value")
         p.free("axis")
-        x = p.rows("x", W)
+        x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
         w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
@@ -103,7 +103,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
@@ -176,7 +176,7 @@ def _pat_modulate(form, slices, by_lane):
             m = p.tensor("m", ["lanes", m_width], dtype.f32)
             lanes = p.indices("lane_of_row")
         else:
-            m = p.rows("m", m_width)
+            m = p.rows("m", m_width, dtype.f32)
             lanes = None
         y = modulate(x, m, lanes, form)
         p.export("y", y)
@@ -898,7 +898,7 @@ kernel(
     target = "rocm",
     stage = "post_chain",
     unconditional = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_snake_bf16)],
+    variants = [variant(when = {"x.dtype": dtype.bf16, "alpha.dtype": dtype.f32, "beta.dtype": dtype.f32}, configure = _rocm_snake_bf16)],
 )
 
 # 13. fused.moe_sigmoid_gate_add
@@ -927,6 +927,8 @@ def _rocm_merge_lse_bf16(call, dev):
     hd = call.attr("head_dim", 64)
     if heads <= 0 or hd <= 0:
         return None
+    if call.has("lse") and call.dtype("lse") != dtype.f32:
+        return None
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_merge_lse_bf16",
@@ -940,7 +942,7 @@ kernel(
     target = "rocm",
     stage = "pre",
     unconditional = False,
-    variants = [variant(when = {"o1.dtype": dtype.bf16}, configure = _rocm_merge_lse_bf16)],
+    variants = [variant(when = {"o1.dtype": dtype.bf16, "lse1.dtype": dtype.f32, "lse2.dtype": dtype.f32}, configure = _rocm_merge_lse_bf16)],
 )
 
 # 15. fused.glu

@@ -60,7 +60,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
