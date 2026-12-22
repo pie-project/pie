@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use poem::pattern::{Attr, Template};
-use poem_ir::{Def, Guard, Operands, Operation, Trace, ValueId};
+use poem_ir::{Def, Dtype, Guard, Operands, Operation, Trace, ValueId};
 
 use super::Match;
 use crate::tree::{self, Tree};
@@ -353,7 +353,7 @@ pub(super) fn matched_with(
     let mut found = None;
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
-            && writes_its_dtypes(trace, shape, binding)
+            && binds_its_dtypes(trace, shape, binding)
             && keeps_order(trace, binding)
             && mixed_guard_refusal(trace, uses, binding).is_none()
             && admits(&Match {
@@ -596,13 +596,15 @@ fn tensor_dtype(ty: &poem_ir::Ty) -> Option<poem_ir::Dtype> {
     }
 }
 
-/// Whether each value the match writes (each export) binds the dtype the
-/// template gives it: a kernel writes the plane at its pattern's dtype. The
-/// template states its holes' dtypes and a kernel takes others where it has
-/// a variant for them, so a stated dtype renames: an export at the dtype of
-/// a hole binds one its holes bind (`x` and `y` at F32, `y_out` at F32), and
-/// one at a dtype no hole states binds exactly it.
-fn writes_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
+/// Whether the match binds the dtypes its template states. A template's
+/// holes state theirs, and a kernel takes others where it has a variant for
+/// them, so a stated float dtype renames as the holes bind it: the holes
+/// stated at one float dtype bind one float dtype together (`x` and `y` at
+/// F32, or both at bf16), and each value the match writes (each export, the
+/// plane its kernel writes) stated at it binds that one too. A hole of an
+/// integer dtype (a page, a pick) binds exactly it, and a written value at
+/// a dtype no hole states binds exactly it.
+fn binds_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
     let p = &shape.template.trace;
     let bound = |pv: usize| {
         let tv = b.values[pv]?;
@@ -611,25 +613,35 @@ fn writes_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
             tensor_dtype(&trace.values[tv.0 as usize].ty)?,
         ))
     };
+    let float = |d: Dtype| matches!(d, Dtype::F32 | Dtype::F16 | Dtype::Bf16);
+    let mut renamed: Vec<(Dtype, Dtype)> = Vec::new();
+    for pv in (0..p.values.len()).filter(|&pv| shape.kinds[pv] == Kind::Any) {
+        let Some((stated, have)) = bound(pv) else {
+            continue;
+        };
+        if !float(stated) || !float(have) {
+            if have != stated {
+                return false;
+            }
+            continue;
+        }
+        match renamed.iter().find(|(from, _)| *from == stated) {
+            Some(&(_, to)) if to != have => return false,
+            Some(_) => {}
+            None => renamed.push((stated, have)),
+        }
+    }
     shape.template.exports.iter().all(|export| {
         let Some((stated, have)) = bound(export.0 as usize) else {
             return true;
         };
-        let mut holes = (0..p.values.len())
-            .filter(|&pv| shape.kinds[pv] == Kind::Any)
-            .filter_map(bound)
-            .filter(|(hole, _)| *hole == stated)
-            .peekable();
-        if holes.peek().is_none() {
-            have == stated
-        } else {
-            holes.any(|(_, bound)| bound == have)
-        }
+        let to = (renamed.iter())
+            .find(|(from, _)| *from == stated)
+            .map_or(stated, |&(_, to)| to);
+        have == to
     })
 }
 
-/// A value the pattern computes but does not export is gone once fused, so
-/// nothing outside the match may read it.
 fn escapes_nothing(uses: &Uses, shape: &Shape, b: &Binding) -> bool {
     let held = &uses.held;
     let matched: Vec<usize> = b.nodes.iter().flatten().copied().collect();

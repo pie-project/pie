@@ -238,6 +238,8 @@ def _rocm_matmul_bias_bf16(call, dev):
     m = call.bucket_rows
     k = call.cols("act")
     n = call.cols("y_out")
+    if call.has("bias") and call.dtype("bias") not in (dtype.f32, dtype.bf16):
+        return None
     bias_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
