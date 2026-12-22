@@ -597,11 +597,13 @@ pub async fn generate(
             (ids, indptr)
         },
     );
-    let j = Channel::new([1], dtype::u32).queued();
     // A pass of `latent` latent frames of `tile` from the one `j` holds (the
     // first: from 0), reading out `pixel` frames, its state in `ws` and
-    // `sets`.
-    let decode = |ws: &WorkingSet,
+    // `sets`. Each decode of a clip (a tile's) counts its frames in its own
+    // `j`: the head's put is taken by the pass after it, so none is left for
+    // the next tile's.
+    let decode = |j: Channel,
+                  ws: &WorkingSet,
                   sets: &[WorkingSet],
                   tile: tile::Tile,
                   head: bool,
@@ -712,13 +714,15 @@ pub async fn generate(
                 let ws = WorkingSet::new();
                 let sets: Vec<WorkingSet> =
                     (0..appended.len()).map(|_| WorkingSet::new()).collect();
+                let j = Channel::new([1], dtype::u32).queued();
                 let mut values = Vec::new();
                 for (i, &(latent, pixel)) in plan.iter().enumerate() {
-                    let (pass, pixels) = decode(&ws, &sets, t, i == 0, (latent, pixel))?;
+                    let (pass, pixels) = decode(j, &ws, &sets, t, i == 0, (latent, pixel))?;
                     pass.submit(&pipe)?;
                     values.extend(pixels.take_host::<Vec<f32>>().await?);
                     pixels.release();
                 }
+                j.release();
                 decoded.push(tile::Pixels {
                     frames: frames as usize,
                     height: (t.height * sc) as usize,
@@ -736,7 +740,6 @@ pub async fn generate(
             ));
         }
         pipe.close();
-        j.release();
         let frames =
             inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
         return Ok(Clip {
@@ -752,9 +755,10 @@ pub async fn generate(
         height: lh,
         width: lw,
     };
-    let head = decode(&ws, &sets, whole, true, plan[0])?;
+    let j = Channel::new([1], dtype::u32).queued();
+    let head = decode(j, &ws, &sets, whole, true, plan[0])?;
     let rest = (plan.get(1))
-        .map(|&p| decode(&ws, &sets, whole, false, p))
+        .map(|&p| decode(j, &ws, &sets, whole, false, p))
         .transpose()?;
     let mut parts = Vec::with_capacity(plan.len());
     for (i, &(_, pixel)) in plan.iter().enumerate() {
