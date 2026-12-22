@@ -28,6 +28,7 @@ mod an_f16_product_lands_its_f32_sum_rounded_to_f16;
 mod an_interleaved_rope_turns_neighbouring_pairs;
 mod common;
 mod decomposed_norms_match_single_row_in_multi_row_prefill;
+mod depth_anything2_reads_each_patch_at_its_own_position;
 mod each_resolution_shifted_schedule_is_diffusers;
 mod ernie5_s_fidelity_answers_its_reference;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
