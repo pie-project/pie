@@ -15,6 +15,7 @@ pub fn open(config_bytes: &[u8], contract_for: ContractFor) -> Result<Metal, Str
             profiles,
             cache,
             measure: measure(&doc)?,
+            weight_status: dir(&doc, "weight_status")?,
             ..DeviceBoot::default()
         },
         contract_for,

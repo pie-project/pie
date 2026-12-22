@@ -405,6 +405,12 @@ pub(crate) fn metal_boot_doc(
         toml::Value::String(profiles_path.display().to_string()),
         toml::Value::String(cache_dir.display().to_string()),
     ));
+    if let Some(status) = std::env::var_os("PIE_WEIGHT_STATUS_FILE") {
+        boot_doc.push_str(&format!(
+            "weight_status = {}\n",
+            toml::Value::String(status.to_string_lossy().into_owned())
+        ));
+    }
     boot_doc
 }
 

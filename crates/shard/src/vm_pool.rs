@@ -970,6 +970,79 @@ impl VmPool {
         Ok(())
     }
 
+    fn evict_cold(
+        &mut self,
+        shape: ShapeMeta,
+        need: u32,
+        records: bool,
+        events: &mut Vec<ShardEvent>,
+    ) {
+        while !self.lent.is_empty() && need > self.slots_free_for(shape) {
+            if let Some((_, kind, id, slot, cold)) = self
+                .next_eviction_page(UnpinMode::Droppable, Some(shape.id), None)
+                .filter(|p| p.4.id == shape.id)
+            {
+                self.remove_page_state(kind, id);
+                self.free_device_slot(cold, slot);
+                Self::push_evicted(events, kind, id);
+            } else if let Some(id) = records
+                .then(|| self.oldest_unpinned_record(UnpinMode::Droppable))
+                .flatten()
+            {
+                if let Some(RecordState::UnpinnedResident { pieces, .. }) = self.records.remove(&id)
+                {
+                    self.free_record_device_pieces(pieces);
+                    Self::push_evicted(events, PageKind::Record, id);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn relend_rings(&mut self, engine: &mut dyn DeviceDriver) -> Result<()> {
+        if self.rings.is_empty() {
+            return Ok(());
+        }
+        let limit = self.committed_phys_limit();
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
+            .count();
+        if free == 0 {
+            return Ok(());
+        }
+        let wants: Vec<(u32, u128)> = self
+            .rings
+            .iter()
+            .map(|w| {
+                let has = self.lent.values().filter(|&&id| id == w.id).count();
+                (
+                    w.lendable
+                        .div_ceil(w.slots_per_chunk.max(1))
+                        .saturating_sub(u32::try_from(has).unwrap_or(u32::MAX)),
+                    u128::from(w.floor_slots.max(1)) * u128::from(w.slot_bytes),
+                )
+            })
+            .collect();
+        let chunks = split_lend(u32::try_from(free).unwrap_or(u32::MAX), &wants);
+        let mut grew = false;
+        for (w, take) in self.rings.clone().iter().zip(chunks) {
+            for _ in 0..take {
+                let Some(logical) = self.take_free_logical_below(limit) else {
+                    break;
+                };
+                self.lent.insert(logical, w.id);
+                grew = true;
+            }
+        }
+        if grew {
+            self.update_ring_residency(engine)?;
+        }
+        Ok(())
+    }
+
     /// Each engine-filled cache's lent slots, as its residency staging.
     fn ring_staging(&self) -> Vec<(ShapeId, Vec<u32>)> {
         self.rings
@@ -1921,19 +1994,6 @@ impl VmPool {
                 prefer_shape.is_some_and(|s| this.has_slot_or_chunk_below(s, limit))
             }
         };
-        // A chunk lent to the engine's weight caches is state's room: taken
-        // back before any page is evicted (the atoms in it are filled again
-        // on their next read).
-        if self
-            .lent
-            .keys()
-            .any(|&l| self.table.physical(l).is_some_and(|p| p < limit))
-            && self.give_back_lent(engine, 1, None)?
-            && satisfied(self)
-        {
-            return Ok(true);
-        }
-
         while let Some((_, kind, id, slot, shape)) =
             self.next_eviction_page(UnpinMode::Droppable, prefer_shape, None)
         {
@@ -1952,6 +2012,15 @@ impl VmPool {
             if satisfied(self) {
                 return Ok(true);
             }
+        }
+        if self
+            .lent
+            .keys()
+            .any(|&l| self.table.physical(l).is_some_and(|p| p < limit))
+            && self.give_back_lent(engine, 1, None)?
+            && satisfied(self)
+        {
+            return Ok(true);
         }
         while let Some((tick, kind, id, slot, shape)) =
             self.next_eviction_page(UnpinMode::Preserve, prefer_shape, None)
@@ -2219,6 +2288,12 @@ impl VmPool {
             .iter()
             .filter(|&&lid| self.page_get(kind, lid).is_none())
             .count();
+        self.evict_cold(
+            shape,
+            u32::try_from(fresh).unwrap_or(u32::MAX),
+            false,
+            events,
+        );
         let lacking = u32::try_from(fresh)
             .unwrap_or(u32::MAX)
             .saturating_sub(self.slots_free_for(shape));
@@ -2658,6 +2733,7 @@ impl VmPool {
         if have >= want {
             return Ok(());
         }
+        self.evict_cold(meta, want - have, true, events);
         // What the growth lacks of free room is taken back from the weight
         // caches' loan in one give-back, as a record's pieces are.
         let lacking = (want - have)
@@ -2781,6 +2857,9 @@ impl VmPool {
         events: &mut Vec<ShardEvent>,
     ) -> Result<RecordPieces> {
         let shapes = self.record_shapes.clone();
+        for meta in &shapes {
+            self.evict_cold(*meta, self.pieces_of(*meta, ring), true, events);
+        }
         // What the record's pieces lack of free room is taken back from the
         // weight caches' loan in one give-back, not a chunk a piece.
         let lacking: u32 = shapes
@@ -3290,7 +3369,7 @@ impl VmPool {
         engine: &mut dyn DeviceDriver,
         events: &mut Vec<ShardEvent>,
     ) -> Result<bool> {
-        if !self.initialized || (self.yield_ratio <= 0.0 && engine.host_room().is_none()) {
+        if !self.initialized {
             return Ok(false);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3301,6 +3380,10 @@ impl VmPool {
                 return Ok(false);
             }
             self.last_tick_at = Some(std::time::Instant::now());
+        }
+        self.relend_rings(engine)?;
+        if self.yield_ratio <= 0.0 && engine.host_room().is_none() {
+            return Ok(false);
         }
         self.tick_pressure_now(engine, events)
     }
