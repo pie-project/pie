@@ -1615,14 +1615,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 Fault::program("serve::load", "a derived voxel fit states no ladder")
             })?;
             let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
-                let at = bounded(ladder.clone().at(rows), &bounds);
+                let at = bounded(ladder.clone().at(rows), &bounds, &classes);
                 let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
                 net_working(*tokens, &Some(at)).saturating_add(seat)
             })
             .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
             // (what main's fire lays of its scratch, counted or not: the
             // load's ledger at main's top and rows)
-            let at = Some(bounded(ladder.at(rows), &bounds));
+            let at = Some(bounded(ladder.at(rows), &bounds, &classes));
             let counted = net_working(*tokens, &at);
             let laid = match working(*tokens, &at) {
                 u64::MAX => counted,
@@ -4220,12 +4220,18 @@ fn bound(bounds: &[u32], class: usize) -> u32 {
 }
 
 /// `ladder` with each class held to its bound ([`class_bounds`]): a class
-/// past it carries rows of its own, the rest the ladder's, a class no voxel
-/// value bounds none; `ladder` as it is where none passes.
-fn bounded(ladder: poem_compiler::VoxelLadder, bounds: &[u32]) -> poem_compiler::VoxelLadder {
+/// past it carries rows of its own, a seated class (one of `classes`) no
+/// kernel bounds the ladder's, a class the fit seats none none; `ladder`
+/// as it is where none passes.
+fn bounded(
+    ladder: poem_compiler::VoxelLadder,
+    bounds: &[u32],
+    classes: &[VoxelClass],
+) -> poem_compiler::VoxelLadder {
+    let seated = |class: usize| classes.iter().any(|held| held.class == class);
     let rows: Vec<u32> = (0..bounds.len())
         .map(|class| match bounds[class] {
-            u32::MAX => 0,
+            u32::MAX if !seated(class) => 0,
             bound => (ladder.class_rows.get(class).copied())
                 .filter(|&rows| rows > 0)
                 .unwrap_or(ladder.max_voxels)
@@ -4903,6 +4909,22 @@ mod main_seat_tests {
             input: "latents".into(),
             read: vec![0],
         }
+    }
+
+    /// A seated class no kernel bounds keeps the uniform rung where every
+    /// bounded class is held below it: only the bounded classes carry rows
+    /// of their own; a class the fit seats none carries none.
+    #[test]
+    fn an_unbounded_class_keeps_the_rung_its_bounded_peers_fall_under() {
+        let ladder = poem_compiler::VoxelLadder::new(1000, 4);
+        let at = super::bounded(
+            ladder.clone(),
+            &[u32::MAX, 100],
+            &[class(0, None), class(1, None)],
+        );
+        assert_eq!((at.max_voxels, at.class_rows), (1000, vec![1000, 100]));
+        let at = super::bounded(ladder, &[u32::MAX, 100], &[class(1, None)]);
+        assert_eq!((at.max_voxels, at.class_rows), (100, vec![0, 100]));
     }
 
     /// Main seats every class at one rung, the widest all hold together:
