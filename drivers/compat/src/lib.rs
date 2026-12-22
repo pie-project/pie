@@ -63,8 +63,8 @@ pub mod vision;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,
-    sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
-    sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    sse_content, sse_done, sse_error, sse_finish, sse_logprobs, sse_prompt_logprobs,
+    sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 pub use error::{ApiError, reply};
 pub use incoming::Incoming;

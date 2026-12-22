@@ -160,6 +160,13 @@ impl PlannerError {
             None => text,
         }
     }
+
+    /// The error as text, led by its code where it has one: where the
+    /// error goes on as text, not as itself, its code goes with it.
+    #[must_use]
+    pub fn coded(&self) -> String {
+        self.lead(self.to_string())
+    }
 }
 
 /// [`PlannerError::code`] of an admission refusal: retried by the client.
