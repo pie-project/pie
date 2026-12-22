@@ -127,7 +127,8 @@ def denoiser(c):
         out_scale = s.norm_out(stemb)
 
         txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
+        # A lane's latents, packed 2x2: the largest picture's at most.
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256))
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
         x = merge([txt, img])

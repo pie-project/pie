@@ -222,7 +222,8 @@ def denoiser(c):
         txt = s.txtfusion(ctx_raw, cg)
 
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        # A lane's latents: the largest picture's at most.
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(c.largest // 64))
         img = s.first(ops.conv.patchify(latents, grid, patch, tgrid))
 
         x = merge([txt, img])
