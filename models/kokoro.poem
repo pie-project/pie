@@ -41,6 +41,12 @@ VOICES = [
     "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang",
 ]
 
+def aligned_frames(c):
+    """The most frames a clip's phonemes align to: its release reads at
+    most `max_pos` of them (`KModel.context_length`), each at most `max_dur`
+    frames (its duration head's)."""
+    return c.max_pos * c.max_dur
+
 def leaky_relu(x, slope = 0.2):
     xf = x.cast(dtype.f32)
     return xf.max(xf * slope).cast(x.dtype)
@@ -155,7 +161,9 @@ def plbert_text(c):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        tokens = arm.tokens()
+        # plbert attends its phonemes both ways: a sentence is one pass no fire
+        # cuts.
+        tokens = arm.tokens(lanes = 1)
         y = residual_add(
             s.word_embed(tokens),
             ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
@@ -274,7 +282,7 @@ def prosody(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x, style = ops.gather.split_cols(arm.input("features", dtype.bf16, "voxel", h + c.style_dim), h)
+        x, style = ops.gather.split_cols(arm.input("features", dtype.bf16, "voxel", h + c.style_dim, rows = most(aligned_frames(c))), h)
         fx, fs, fgrid = x, style, grid
         for blk in s.f0:
             fx, fs, fgrid = blk(fx, fs, fgrid)
@@ -388,7 +396,7 @@ def vocoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.bf16, "voxel", h + 2 * up + c.style_dim + src_frames * n_bins)
+        packed = arm.input("features", dtype.bf16, "voxel", h + 2 * up + c.style_dim + src_frames * n_bins, rows = most(aligned_frames(c)))
         asr, rest = ops.gather.split_cols(packed, h)
         f0, rest = ops.gather.split_cols(rest, up)
         en, rest = ops.gather.split_cols(rest, up)

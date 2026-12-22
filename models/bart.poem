@@ -70,7 +70,7 @@ def bart_encoder(c, n_layers):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         pos_idx = (arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
-        y = s.emb_norm(residual_add(shared(arm.tokens()), pos))
+        y = s.emb_norm(residual_add(shared(arm.tokens(lanes = 1)), pos))
         for layer in s.layers:
             y = layer(y, g)
         output("hidden", y)

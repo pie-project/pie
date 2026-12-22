@@ -49,6 +49,10 @@ pub(crate) struct RequestCapacityUsage {
     /// The voxel clips and voxel rows carried in `FireRequest::voxels`.
     pub(crate) clips: usize,
     pub(crate) voxel_rows: usize,
+    /// The voxel rows a fire of its voxel lanes' classes carries at most
+    /// (`pipeline::fire::voxel_ceiling`); 0 where it carries none, or no
+    /// model is registered (a scheduler built in a test).
+    pub(crate) voxel_ceiling: usize,
     /// The recurrent-state snapshots its lanes land inside the fire
     /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
     /// holds ([`snapshot_cap`]), else it walks with no recorded body.
@@ -71,6 +75,16 @@ pub(crate) fn mask_bits<'a>(lanes: impl IntoIterator<Item = &'a ::engine::fire::
             usize::try_from(rows.saturating_mul(buffer.saturating_add(rows))).unwrap_or(usize::MAX)
         })
         .fold(0usize, usize::saturating_add)
+}
+
+/// The voxel rows a step of members of ceilings `a` and `b` carries: the
+/// least stated (0: none states one, no bound).
+fn least_ceiling(a: usize, b: usize) -> usize {
+    match (a, b) {
+        (0, 0) => usize::MAX,
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -100,6 +114,14 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         .iter()
         .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
+    // Admission refused a voxel lane of no class (`admit_pass_voxels`).
+    let voxel_ceiling = crate::model::registered()
+        .and_then(|model| {
+            crate::pipeline::fire::voxel_ceiling(&req.request, model.classes())
+                .ok()
+                .flatten()
+        })
+        .map_or(0, |rows| usize::try_from(rows).unwrap_or(usize::MAX));
 
     RequestCapacityUsage {
         forward_requests,
@@ -113,6 +135,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         patch_rows,
         clips,
         voxel_rows,
+        voxel_ceiling,
         snapshots: req
             .request
             .lanes
@@ -204,10 +227,11 @@ impl AdmissionLimits {
                 req.instance_id.0, usage.clips, self.limits.max_clips
             ));
         }
-        if self.limits.max_voxel_rows > 0 && usage.voxel_rows > self.limits.max_voxel_rows {
+        if usage.voxel_ceiling > 0 && usage.voxel_rows > usage.voxel_ceiling {
             return Some(format!(
-                "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
-                req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
+                "forward request of instance {} carries {} voxel rows, exceeding the {} a fire \
+                 of its classes holds",
+                req.instance_id.0, usage.voxel_rows, usage.voxel_ceiling
             ));
         }
         // Lanes stating masks past what the engine's staging holds a fire:
@@ -385,6 +409,8 @@ pub(crate) struct StepGroup {
     patch_rows: usize,
     clips: usize,
     voxel_rows: usize,
+    /// The least of its members' voxel ceilings (0: none carries voxels).
+    voxel_ceiling: usize,
     /// The snapshots its members land: no more than [`snapshot_cap`].
     snapshots: usize,
     /// The mask bits its members' lanes stating masks stage.
@@ -546,9 +572,11 @@ impl StepGroup {
             && (limits.max_clips == 0
                 || self.forward_requests == 0
                 || self.clips.saturating_add(usage.clips) <= limits.max_clips)
-            && (limits.max_voxel_rows == 0
-                || self.forward_requests == 0
-                || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // A fire of several voxel classes carries the least of their rows.
+            && (self.forward_requests == 0
+                || usage.voxel_rows == 0
+                || self.voxel_rows.saturating_add(usage.voxel_rows)
+                    <= least_ceiling(self.voxel_ceiling, usage.voxel_ceiling))
             // The masks the engine's staging holds a fire: a member stating
             // more goes in a step after.
             && (limits.max_mask_bits == 0
@@ -625,6 +653,12 @@ impl StepGroup {
         self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
+        if usage.voxel_ceiling > 0 {
+            self.voxel_ceiling = match self.voxel_ceiling {
+                0 => usage.voxel_ceiling,
+                held => held.min(usage.voxel_ceiling),
+            };
+        }
         self.snapshots = self.snapshots.saturating_add(usage.snapshots);
         self.mask_bits = self.mask_bits.saturating_add(usage.mask_bits);
         if self.replay_rungs.is_none() {
@@ -647,7 +681,7 @@ impl StepGroup {
             || (limits.max_images > 0 && self.images >= limits.max_images)
             || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
             || (limits.max_clips > 0 && self.clips >= limits.max_clips)
-            || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
+            || (self.voxel_ceiling > 0 && self.voxel_rows >= self.voxel_ceiling)
             || (limits.max_mask_bits > 0 && self.mask_bits >= limits.max_mask_bits)
     }
 }
@@ -1037,7 +1071,6 @@ mod tests {
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         }

@@ -9,7 +9,7 @@
 # precision; the VAE states its own dtypes. Read from a diffusers pipeline
 # (`dit.`, `te.`, `vae.`) or a bare transformer.
 
-load("./lib/elemwise.poem", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
@@ -127,7 +127,8 @@ def denoiser(c):
         out_scale = s.norm_out(stemb)
 
         txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch)
+        # A lane's latents, packed 2x2: the largest picture's at most.
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256))
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
         x = merge([txt, img])
@@ -249,7 +250,9 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch), s.denorm_bias, s.denorm_scale)
+        # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
+        tile = (c.vae_tile // 16) * (c.vae_tile // 16)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256, tile = tile)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         c_in = dec_top
         for stage, upc, ch, frames in zip(s.dec_up_res, s.dec_up_conv, c.vae_dec_blocks, c.vae_dec_frames):
@@ -260,11 +263,12 @@ def vae(c):
                 h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
                 h = ops.elemwise.add(upc(h, dgrid, shape3)[0], dup_up(skip, sgrid, c_in, ch, frames)[0])
             c_in = ch
-        pixels = clamp(s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], -1.0, 1.0)
-        output("pixels", pixels, grid = dgrid)
+        # Unclamped: the release blends its tiles before it clamps, and a
+        # picture's pixels are clamped as they are quantized.
+        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = most(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
         c_in = c.vae_enc_blocks[0]
         for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
             skip, sgrid = eh, egrid
@@ -318,6 +322,9 @@ def qwen_image(c, kv = dtype.bf16):
             # the denoiser masks those keys (transformer_qwenimage21.py:
             # 289-292): a prompt is read unpadded.
             "text": {"max_tokens": "none", "pad": "none"},
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            "largest": {"pixels": c.largest, "source": c.largest_source},
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",
@@ -328,6 +335,21 @@ def qwen_image(c, kv = dtype.bf16):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
+                # Its release's tiled decode, past what one fire seats.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_tile_source,
+                },
+                # And its tiled encode, the same tiles, blended over the
+                # latents of those pixels.
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_encode_tile_source,
+                },
             },
         }),
     )
@@ -337,6 +359,11 @@ SIZES = {
     # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
     # encoder and the AutoencoderKLQwenImage21 VAE.
     "2p1": struct(
+        # Its largest picture, 2400x1792, the largest area of the aspect
+        # ratios its card lists (Qwen/Qwen-Image-2.1@d26bb61231c3
+        # README.md:112-124).
+        largest = 2400 * 1792,
+        largest_source = "Qwen/Qwen-Image-2.1@d26bb61231c3 README.md:112-124 (its largest listed size, 2400x1792)",
         layers = 36,
         vocab = 151936,
         dim = 4096,
@@ -369,6 +396,16 @@ SIZES = {
         # shortcut's; the release's `temperal_downsample`).
         vae_enc_frames = [1, 2, 2, 2, 1],
         vae_img_ch = 4,
+        # Its release's tiled decode: 256-pixel tiles 192 apart, each blended
+        # over the 64 they overlap into the tiles above and left of it, then
+        # cropped to 192 (diffusers 0.43.0
+        # models/autoencoders/autoencoder_kl_qwenimage21.py:1189-1194,
+        # :1486-1487, :1519).
+        vae_tile = 256,
+        vae_tile_stride = 192,
+        vae_tile_blend = 256 - 192,
+        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_qwenimage21.py:1189-1194,1486-1487,1519 (AutoencoderKLQwenImage21.tiled_decode)",
+        vae_encode_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_qwenimage21.py:1189-1194,1256-1257,1406-1407,1447,1450 (AutoencoderKLQwenImage21.tiled_encode)",
         latents_mean = [
             0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177,
             -0.651, 0.2732, 0.7562, -0.6163, -1.0277, 3.8363, 2.021, 0.0472, 0.932, 2.0087, 2.4954,

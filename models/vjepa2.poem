@@ -96,7 +96,7 @@ def latent_predictor(c, n_layers):
         positions = arm.input("positions", dtype.f32, "row", 3)
         is_mask = arm.input("is_mask", dtype.f32, "row", 1)
         ctx = s.in_proj(arm.input("context", dtype.bf16, "row", c.hidden))
-        msk = ops.gather.embed(arm.tokens(), s.mask_tokens, c.pred_mask_tokens)
+        msk = ops.gather.embed(arm.tokens(lanes = 1), s.mask_tokens, c.pred_mask_tokens)
         y = is_mask.select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast(dtype.bf16)
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for blk in s.layers:

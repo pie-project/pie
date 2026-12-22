@@ -70,6 +70,34 @@ pub(super) fn map_window(
     }
 }
 
+/// The K-split partials [`matmul_fp8_w8a8`] lays one a stream for a product
+/// of `rows` rows (the most it takes, [`FP8_W8A8_DENSE`]), `k` deep and `n`
+/// wide, at its most: the eight splits it clamps to, within K's blocks.
+pub(crate) const W8A8_PART: &str = "linear.fp8_w8a8_part";
+
+/// The ticket Hopper's TMA select zeroes each fire, its jobs' counter.
+pub(crate) const TMA_TICKET: &str = "linear.fp8a8_tma_ticket";
+
+#[must_use]
+pub(crate) fn w8a8_part_bytes(rows: u32, n: u32, k: u32) -> u64 {
+    let rows = rows.min(*FP8_W8A8_DENSE.end());
+    if rows < *FP8_W8A8_DENSE.start() {
+        return 0;
+    }
+    u64::from(8.min(k / 128)) * u64::from(rows) * u64::from(n) * 4
+}
+
+/// The slabs [`quantize_rows_e4m3b128`] lays one a stream over `rows` rows
+/// `k` deep: the rows' e4m3 codes and a biased exponent a 1x128 block.
+#[must_use]
+pub(crate) fn w8a8_slabs(rows: u32, k: u32) -> [(&'static str, u64); 2] {
+    let (rows, k) = (u64::from(rows), u64::from(k));
+    [
+        ("linear.fp8_w8a8_x", rows * k),
+        ("linear.fp8_w8a8_xe", rows * (k / 128)),
+    ]
+}
+
 /// `x`'s rows as e4m3 in 1x128 blocks (codes, a biased exponent a block) in
 /// stream scratch, for [`select_fp8_w8a8`] and [`matmul_fp8_w8a8`].
 #[cfg(feature = "cuda")]
@@ -78,10 +106,11 @@ pub(super) fn quantize_rows_e4m3b128(
     op: &'static str,
     x: Tensor,
 ) -> Result<(u64, u64), Error> {
-    let (rows, k) = (x.rows as usize, x.width as usize);
-    let codes = ctx.scratch_stream(op, "linear.fp8_w8a8_x", rows * k)? as u64;
-    let exps = ctx.scratch_stream(op, "linear.fp8_w8a8_xe", rows * (k / 128))? as u64;
-    let lanes = u32::try_from(rows * (k / 128) * 16).map_err(|_| refuse(op, "too many rows"))?;
+    let [(codes, code_bytes), (exps, exp_bytes)] = w8a8_slabs(x.rows, x.width);
+    let bytes = |n: u64| usize::try_from(n).map_err(|_| refuse(op, "too many rows"));
+    let codes = ctx.scratch_stream(op, codes, bytes(code_bytes)?)? as u64;
+    let exps = ctx.scratch_stream(op, exps, bytes(exp_bytes)?)? as u64;
+    let lanes = u32::try_from(exp_bytes * 16).map_err(|_| refuse(op, "too many rows"))?;
     ctx.fire(
         op,
         Fire::at(kernel(ACT_QUANT, "::pie::linear::quantize_rows_e4m3b128"))
@@ -203,7 +232,7 @@ pub fn select_fp8_w8a8(
             })?;
             let ctas = (work_cap * (y.width / 256)).min(ctx.multiprocessors().unwrap_or(132));
             // The jobs' ticket, zero at each fire.
-            let ticket = ctx.scratch(OP, "linear.fp8a8_tma_ticket", 4)? as u64;
+            let ticket = ctx.scratch(OP, TMA_TICKET, 4)? as u64;
             // SAFETY: the 4 bytes just taken, on this context's stream.
             let code = unsafe {
                 cudarc::runtime::sys::cudaMemsetAsync(ticket as *mut _, 0, 4, ctx.stream().cast())
@@ -648,7 +677,10 @@ pub fn matmul_fp8_w8a8(
     let splits = (2 * sms / ctas.max(1)).clamp(1, 8).min(x.width / 128);
     let count = x.rows as usize * y.width as usize;
     let part = if splits > 1 {
-        ctx.scratch_stream(OP, "linear.fp8_w8a8_part", splits as usize * count * 4)? as u64
+        debug_assert!(
+            (splits as usize * count * 4) as u64 <= w8a8_part_bytes(x.rows, y.width, x.width)
+        );
+        ctx.scratch_stream(OP, W8A8_PART, splits as usize * count * 4)? as u64
     } else {
         0
     };

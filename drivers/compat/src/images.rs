@@ -259,6 +259,52 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
     Ok(())
 }
 
+/// A 400 for a size whose `voxels` latents a lane are past the `most` the
+/// model's `reading` reads a lane (its `latents` input's `most(n)`), naming
+/// both: a request too large for the model, not a server fault. `release`
+/// is the largest picture its release documents, where its meta states it:
+/// its latents, its pixels, and the source stating them.
+pub fn voxels_fit(
+    reading: &str,
+    voxels: u32,
+    most: u32,
+    release: Option<(u32, u64, &str)>,
+) -> Result<(), ApiError> {
+    if voxels <= most {
+        return Ok(());
+    }
+    let bound = match release {
+        // The deployment seats less than the release documents: the room
+        // its card leaves past the model's token top.
+        Some((documented, pixels, source)) if most < documented => format!(
+            "this deployment's `{reading}` seats at most {most}, what its card's room leaves \
+             past the model's token top (the release documents {documented}, a picture of {}: \
+             {source})",
+            picture(pixels)
+        ),
+        Some((_, _, source)) => format!(
+            "this model's `{reading}` reads at most {most} (its largest picture, as {source} \
+             states it)"
+        ),
+        None => format!("this model's `{reading}` reads at most {most}"),
+    };
+    Err(invalid(
+        format!("this `size` is {voxels} latents a picture; {bound}: ask for a smaller `size`"),
+        "size",
+    ))
+}
+
+/// `pixels` as a picture's size: its side where it is a square's, else
+/// its megapixels.
+fn picture(pixels: u64) -> String {
+    let side = pixels.isqrt();
+    if side * side == pixels {
+        format!("{side}x{side} pixels")
+    } else {
+        format!("{:.1} megapixels", pixels as f64 / 1e6)
+    }
+}
+
 /// The reply: each PNG as `b64_json`, and the trace where one was asked for.
 pub fn body(created: u64, pngs: &[Vec<u8>], trace: Option<Value>) -> String {
     let data: Vec<Value> = pngs
@@ -290,6 +336,61 @@ mod tests {
             assert!(figures.iter().all(|f| message.contains(f)), "{message}");
             assert_eq!(refused.body["error"]["param"], "size");
         }
+    }
+
+    #[test]
+    fn a_picture_past_the_latents_a_reading_reads_is_refused_naming_both() {
+        assert_eq!(voxels_fit("denoise", 16384, 16384, None), Ok(()));
+        let message = |refused: Result<(), ApiError>| {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.body["error"]["param"], "size");
+            refused.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        // past the release's own bound: it names the release's source
+        let release = message(voxels_fit(
+            "vae.decode",
+            16641,
+            16384,
+            Some((16384, 1048576, "the card")),
+        ));
+        assert!(
+            [
+                "16641",
+                "16384",
+                "vae.decode",
+                "the card",
+                "largest picture"
+            ]
+            .iter()
+            .all(|f| release.contains(f)),
+            "{release}"
+        );
+        // past what this deployment seats, under the release's: it names
+        // both, the deployment's room first
+        let seated = message(voxels_fit(
+            "vae.decode",
+            9000,
+            8192,
+            Some((16384, 1048576, "the card")),
+        ));
+        assert!(
+            [
+                "9000",
+                "8192",
+                "16384",
+                "1024x1024 pixels",
+                "the card",
+                "this deployment",
+                "token top"
+            ]
+            .iter()
+            .all(|f| seated.contains(f)),
+            "{seated}"
+        );
     }
 
     #[test]

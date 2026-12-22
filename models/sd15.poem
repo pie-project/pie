@@ -29,11 +29,14 @@ def sd15(c, kv = None):
             fail("UNet CrossAttn channel {} not divisible by heads {}".format(ch, heads))
     if c.channels[-1] % c.unet_heads[-1] != 0:
         fail("UNet mid attention channel {} not divisible by heads {}".format(c.channels[-1], c.unet_heads[-1]))
+    # A lane's fire reads one picture's latents, its side at most `largest`
+    # pixels, 8 to a latent.
+    latents = (c.largest // 8) * (c.largest // 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas),
+        unet = unet(c, [ch // heads for ch, heads in zip(c.channels, c.unet_heads)], c.mid_transformer_depth, betas, latents = latents, context = c.te_max_pos, pair = True),
         te = clip_encoder(c.te_vocab, c.te_hidden, c.te_heads, c.te_head_dim, c.te_inter, c.te_layers, c.te_max_pos, c.te_eps, kv),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents),
         tokenizer = CLIP_L_TOKENIZER,
     )
 
@@ -74,6 +77,8 @@ SIZES = {
     # AutoencoderKL VAE.
     "base": struct(
         layers = 12,
+        # The widest picture's side it serves, in pixels.
+        largest = 1024,
         vocab = 49408,
         dim = 1280,
         latent_ch = 4,

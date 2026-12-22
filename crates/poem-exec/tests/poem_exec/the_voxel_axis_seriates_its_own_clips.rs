@@ -49,6 +49,7 @@ impl Build {
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
+                whole_tokens: Vec::new(),
                 ragged_axes: Vec::new(),
             },
         }
@@ -76,6 +77,7 @@ fn trunk_and_decoder() -> Trace {
     b.trace.inputs.push(GuestInput {
         name: "latent".to_string(),
         rows: None,
+        lanes: None,
     });
     let latent = b.value(
         Def::Input(RuntimeInput::Guest {
@@ -114,6 +116,7 @@ fn budgets() -> Budgets {
         max_voxels: 512,
         buckets: vec![128, 256, 512],
         max_clips: 4,
+        class_rows: Vec::new(),
     })
 }
 
@@ -263,6 +266,7 @@ fn a_fire_past_the_voxel_ceilings_is_refused_by_name() {
         max_voxels: 512,
         buckets: vec![64],
         max_clips: 4,
+        class_rows: Vec::new(),
     });
     let compiled = compile_axes(&trace, &short, &DeviceProfile::default()).expect("bakes");
     let rung = compose_axes(&compiled, &short, &[Lane::with_clips(1, 1, 1, 128)])

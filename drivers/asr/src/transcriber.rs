@@ -52,6 +52,33 @@ impl Transcriber {
         Spliced::bind(chunks_a_pass).map(Transcriber::Spliced)
     }
 
+    /// The longest clip, in whole seconds, one pass of this deployment
+    /// hears: the audio rows its program reads a lane (`rows = most(n)`),
+    /// as this deployment seats them; none where it states no most.
+    pub fn seated_seconds(&self) -> Option<usize> {
+        match self {
+            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
+                Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Why `clip` is past what one pass of this deployment hears, where it
+    /// is: the audio rows its program reads a lane (`rows = most(n)`).
+    pub fn past(&self, clip: &Audio) -> Option<String> {
+        match self {
+            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
+                Some(model::RowCount::Most(most)) => {
+                    s.meta.audio.past(clip.frames() as usize, most)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Whether the model is told a language: a CTC head or a transducer
     /// hears what it hears.
     pub fn takes_language(&self) -> bool {
@@ -105,6 +132,12 @@ pub struct Meta {
 /// The encoder's geometry.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Hearing {
+    /// Samples a second, and samples a log-mel frame steps.
+    pub rate: usize,
+    pub hop: usize,
+    /// The longest clip, in seconds, its release hears in one pass.
+    #[serde(default)]
+    pub largest: Option<usize>,
     /// Log-mel frames a convolution chunk reads.
     pub chunk: usize,
     /// Rows an attention window reads.
@@ -199,6 +232,44 @@ impl Hearing {
     /// The frames left of `len` after the convolutions.
     fn after_convs(&self, len: usize) -> usize {
         crate::ear::after_convs(&self.convs, len)
+    }
+
+    /// Log-mel frames a second of audio makes.
+    fn frames_a_second(&self) -> usize {
+        (self.rate / self.hop.max(1)).max(1)
+    }
+
+    /// The whole seconds of audio `most` audio rows hold.
+    pub fn seconds_of(&self, most: u32) -> usize {
+        most as usize / self.audio_tokens(self.frames_a_second()).max(1)
+    }
+
+    /// Why a clip of `frames` log-mel frames is not heard in one pass of a
+    /// deployment whose audio input seats `most` rows a lane, naming both
+    /// bounds in seconds: the deployment's and its release's (`largest`);
+    /// none where it is.
+    pub fn past(&self, frames: usize, most: u32) -> Option<String> {
+        let rows = self.audio_tokens(frames);
+        if rows <= most as usize {
+            return None;
+        }
+        let seconds = frames as f64 / self.frames_a_second() as f64;
+        let seated = self.seconds_of(most);
+        let bound = match self.largest {
+            Some(largest) if seated < largest => format!(
+                "this deployment hears at most {most} audio rows ({seated} s) in one pass, what \
+                 its card's room leaves past the model's token top (the release hears {largest} \
+                 s)"
+            ),
+            Some(largest) => format!(
+                "this model hears at most {most} audio rows ({largest} s, as its release states \
+                 it) in one pass"
+            ),
+            None => format!("this model hears at most {most} audio rows ({seated} s) in one pass"),
+        };
+        Some(format!(
+            "this clip is {seconds:.1} s, {rows} audio rows; {bound}: send a shorter clip"
+        ))
     }
 
     /// Audio tokens a clip of `frames` log-mel frames is heard as.
@@ -525,7 +596,7 @@ mod tests {
     fn meta() -> Meta {
         serde_json::from_value(serde_json::json!({
             "audio": {"rate": 16000, "mels": 128, "n_fft": 400, "hop": 160,
-                      "chunk": 100, "window": 104,
+                      "chunk": 100, "window": 104, "largest": 1200,
                       "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]]},
             "transcribe": {
                 "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
@@ -586,5 +657,20 @@ mod tests {
         assert_eq!(h.audio_tokens(100), 13);
         assert_eq!(h.audio_tokens(250), 13 * 2 + h.after_convs(50));
         assert_eq!(h.audio_tokens(0), 0);
+    }
+
+    /// A clip past what the deployment seats is refused by both bounds,
+    /// in seconds: 15190 rows are 1168 s at 13 a second, of the release's
+    /// 1200; one within them is heard.
+    #[test]
+    fn a_clip_past_the_seated_rows_names_both_bounds() {
+        let h = meta().audio;
+        assert_eq!(h.past(1168 * 100, 15190), None);
+        let why = h.past(1200 * 100, 15190).unwrap();
+        assert!(why.contains("1200.0 s, 15600 audio rows"), "{why}");
+        assert!(why.contains("at most 15190 audio rows (1168 s)"), "{why}");
+        assert!(why.contains("the release hears 1200 s"), "{why}");
+        let why = h.past(1201 * 100, 15600).unwrap();
+        assert!(why.contains("(1200 s, as its release states it)"), "{why}");
     }
 }

@@ -23,6 +23,19 @@ pub fn exhausted(message: &str) -> bool {
     message.contains(" exhausted: ")
 }
 
+/// The code a host refusal leads with whose cause is the request's own to
+/// change, where it is one: a need that never fits (`never_fits`), a
+/// sequence past the engine's context (`context_length_exceeded`), what a
+/// lane states that the model cannot take (`invalid_request`). The host
+/// leads such a refusal with `[code] ` however the text is wrapped on the
+/// way; this is the one place that code is read.
+#[must_use]
+pub fn requests_own(message: &str) -> Option<&'static str> {
+    ["never_fits", "context_length_exceeded", "invalid_request"]
+        .into_iter()
+        .find(|code| message.contains(&format!("[{code}] ")))
+}
+
 impl ApiError {
     pub fn new(status: u16, body: Value) -> Self {
         Self { status, body }
@@ -58,10 +71,18 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in OpenAI's error shape: a 503 where the host
-    /// had no room for the request just now ([`exhausted`]), else a 500.
+    /// A host failure in OpenAI's error shape: a 400 where its cause is the
+    /// request's own ([`requests_own`]), a 503 where the host had no room
+    /// for it just now ([`exhausted`]), else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        // The request's own to change: a 400 that names its code.
+        if let Some(code) = requests_own(&message) {
+            return Self::new(
+                400,
+                json!({"error": {"message": message, "type": "invalid_request_error", "param": null, "code": code}}),
+            );
+        }
         let (status, kind) = if exhausted(&message) {
             (503, "overloaded_error")
         } else {
@@ -86,6 +107,13 @@ impl ApiError {
     /// 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        // The request's own to change: a 400, as Anthropic answers one.
+        if requests_own(&message).is_some() {
+            return Self::new(
+                400,
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+            );
+        }
         let (status, kind) = if exhausted(&message) {
             (529, "overloaded_error")
         } else {
@@ -105,11 +133,14 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in Gemini's shape: a 503 `UNAVAILABLE` where
-    /// the host had no room ([`exhausted`]), else a 500 `INTERNAL`.
+    /// A host failure in Gemini's shape: a 400 `INVALID_ARGUMENT` where its
+    /// cause is the request's own ([`requests_own`]), a 503 `UNAVAILABLE`
+    /// where the host had no room ([`exhausted`]), else a 500 `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        if exhausted(&message) {
+        if requests_own(&message).is_some() {
+            Self::gemini(400, "INVALID_ARGUMENT", message)
+        } else if exhausted(&message) {
             Self::gemini(503, "UNAVAILABLE", message)
         } else {
             Self::gemini(500, "INTERNAL", message)
@@ -159,5 +190,48 @@ mod tests {
             ApiError::openai_server("pipeline: forward failed").status,
             500
         );
+    }
+
+    /// A refusal the host leads with a request's own code is a 400 naming
+    /// it, however wrapped: a picture of a size the model's grid does not
+    /// divide (sd15 at 504 pixels a side), a clip past an input's most, a
+    /// pass that never fits a fire.
+    #[test]
+    fn a_refusal_of_what_the_request_states_is_a_400() {
+        for (message, code) in [
+            (
+                "pipeline: frame slot 0: engine: lane 1 refused: [invalid_request] this fire \
+                 cannot be walked: lane 1's 1x63x63 clip does not divide into the grid its model \
+                 reads group bounds at, each extent divided by [1, 2, 2]: ask for a size each of \
+                 whose extents those divide",
+                "invalid_request",
+            ),
+            (
+                "[invalid_request] input `rows` serves a clip of at most 15190 voxels a lane; \
+                 this one, [150, 104, 1], holds 15600",
+                "invalid_request",
+            ),
+            (
+                "a fire of the text reading: pipeline: frame slot 0: [never_fits] pipeline: a \
+                 pass of 390 rows would run 390 in one fire, past the 332 rows this \
+                 deployment's fire holds (the deployment's bound, not the model's)",
+                "never_fits",
+            ),
+        ] {
+            let refused = ApiError::openai_server(message);
+            assert_eq!(refused.status, 400, "{message}");
+            // (the same refusal is a 400 on every API's shape)
+            assert_eq!(ApiError::anthropic_server(message).status, 400, "{message}");
+            assert_eq!(ApiError::gemini_server(message).status, 400, "{message}");
+            assert_eq!(refused.body["error"]["code"], code);
+            assert!(refused.message().contains("does not divide") || !message.contains("divide"));
+        }
+        // A lane this load faults for its own sake is the server's, on
+        // every shape.
+        let ours = "pipeline: frame slot 0: engine: lane 1 refused: the runtime and the \
+                    artifact disagree about what is loaded";
+        assert_eq!(ApiError::openai_server(ours).status, 500);
+        assert_eq!(ApiError::anthropic_server(ours).status, 500);
+        assert_eq!(ApiError::gemini_server(ours).status, 500);
     }
 }

@@ -452,6 +452,45 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
+    // (`lanes`, the lanes one pass that is never cut carries of it, is
+    // the package's to state or not, past the rows)
+    Op {
+        module: "inputs",
+        name: "input",
+        params: &["inputs", "name", "dtype", "axis", "width", "rows", "lanes"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let name: String = a.next()?;
+            let dtype: Dtype = a.next()?;
+            let axis: poem_ir::InputAxis = a.next()?;
+            let width: u32 = a.next()?;
+            let rows: Option<poem_ir::RowCount> = a.next()?;
+            let lanes: Option<u32> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.input", || {
+                    inputs.input_passed(&name, dtype, axis, width, rows, lanes)
+                })?,
+            )
+        },
+    },
+    // (`lanes`, the lanes one pass of them no fire may cut carries, and
+    // `most`, the rows a lane of it reads at most, are the package's to
+    // state or not)
+    Op {
+        module: "inputs",
+        name: "tokens",
+        params: &["inputs", "lanes", "most"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let lanes: Option<u32> = a.next()?;
+            let most: Option<u32> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.tokens", || inputs.tokens_passed(lanes, most))?,
+            )
+        },
+    },
     Op {
         module: "inputs",
         name: "route_hints",

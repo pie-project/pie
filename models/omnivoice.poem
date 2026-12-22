@@ -187,7 +187,7 @@ def omnivoice(c):
 
         is_audio = fact.switch("stream", "audio")
         aud_arm, txt_arm = lm_arm.on(is_audio), lm_arm.on(~is_audio)
-        txt_y = s.text_embed(txt_arm.tokens())
+        txt_y = s.text_embed(txt_arm.tokens(lanes = 3))
         codes = aud_arm.input("codes", dtype.i32, "row", c.codebooks)
         weights = aud_arm.input("code_weights", dtype.f32, "row", c.codebooks)
         aud_y = ops.gather.embed_weighted(codes, weights, s.audio_embed, audio_total)

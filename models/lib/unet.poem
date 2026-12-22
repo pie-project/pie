@@ -120,7 +120,7 @@ def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
 
     return module(s, forward)
 
-def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
+def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
     `context_dim`, `latent_ch`, `unet_groups`, `unet_eps`), its stages'
@@ -132,7 +132,11 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
     of that width is embedded (`s.add_embed`) and added to the timestep's
     embedding: SDXL's, each lane's `pooled` text embedding beside the
     256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
-    pixels) it is made at, uncropped, at that size."""
+    pixels) it is made at, uncropped, at that size. Where `latents` is
+    given, a lane reads at most that many; where `context`, its prompt is
+    that many rows (`rows = n`); a guided `pair` (the conditional beside the
+    unconditional) is denoised in one pass that is never cut, as two lanes
+    of each."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
     # (diffusers pads 1 on each side; on the even extents a UNet takes, the
     # far pad is never read, and padding the near side alone keeps the
@@ -214,7 +218,10 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
         cg_csr = ctx_in.group_indptr()
 
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
-        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim)
+        # (a guided pair is denoised in one pass: its two lanes, each its
+        # picture's latents beside its prompt's `context` rows)
+        pass_lanes = 2 if pair else 1
+        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim, rows = context, lanes = pass_lanes if context != None else None)
 
         def project_kvs(st):
             if st == None:
@@ -294,7 +301,7 @@ def unet(c, head_dims, mid_depth, betas, add_embed_in = None):
 
             return s.conv_out(s.conv_norm_out(x, g, True), g, shape3)[0]
 
-        z = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch).cast(dtype.f32)
+        z = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents) if latents != None else None, lanes = pass_lanes if latents != None else None).cast(dtype.f32)
         velocity = epsilon_velocity(z, t, betas, predict)
         output("velocity", velocity, grid = grid)
         return velocity

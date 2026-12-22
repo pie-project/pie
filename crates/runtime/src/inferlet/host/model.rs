@@ -43,13 +43,23 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::Dtype::I32 => pie::inferlet::types::Dtype::I32,
             _ => pie::inferlet::types::Dtype::F32,
         },
-        rows: input.rows.map(|rows| match rows {
-            poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
-            poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
-            poem_ir::RowCount::Most(n) => RowCount::Most(n),
-            poem_ir::RowCount::PatchesPlus { rows, patches } => {
-                RowCount::PatchesPlus(pie::inferlet::model::RowsPastPatches { rows, patches })
+        // (an unbounded input is seated by its backend, which states the
+        // seat as its most: until then a guest reads no bound)
+        rows: input.rows.and_then(|rows| match rows {
+            poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
+            // (a padded input's clips are held to its most as they are
+            // bound, by the input's name)
+            poem_ir::RowCount::Multiple(n)
+            | poem_ir::RowCount::MultipleUpTo { multiple: n, .. } => Some(RowCount::Multiple(n)),
+            // A tiled input's driver reads what one fire of it seats; its
+            // tiles are the model's meta's.
+            poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
+                Some(RowCount::Most(n))
             }
+            poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
+                pie::inferlet::model::RowsPastPatches { rows, patches },
+            )),
+            poem_ir::RowCount::Unbounded(_) => None,
         }),
     }
 }
@@ -198,7 +208,6 @@ mod tests {
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
             max_forward_requests: 8,
@@ -226,7 +235,6 @@ mod tests {
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
             max_forward_requests: 256,

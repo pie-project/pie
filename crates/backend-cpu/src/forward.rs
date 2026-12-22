@@ -120,7 +120,7 @@ pub fn held_bytes(
 ) -> u64 {
     let table = &compiled.classes;
     let fire = poem_compiler::FireRows::ceilings(budgets);
-    let rows = poem_compiler::arena::value_rows(trace, table);
+    let rows = poem_compiler::arena::value_rows(trace, table, &compiled.voxel_growth);
     let made = |decl: &poem_ir::ValueDecl| match &decl.def {
         Def::Op(node) => {
             (table.node_mask.get(*node as usize)).is_none_or(|set| set.iter().next().is_some())
@@ -2849,6 +2849,7 @@ mod tests {
             cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
             ragged_axes: Vec::new(),
         };
         let w = 8u64;

@@ -504,8 +504,8 @@ def point_tracker(c, track_layers):
         fmap_h = s.fmap_norm(pt_arm.input("fmap", dtype.bf16, "row", tf))
         ffeat = s.ffeat_updater(s.ffeat_norm(residual_add(fmap_h, corr_h)))
         raw_in = pt_arm.input("track_in", dtype.bf16, "row", c.track_in)
-        pt_h = s.input_transform(s.input_norm(residual_add(raw_in, ops.gather.embed(pt_arm.tokens(), s.query_ref_token, 2))))
-        vt_h = ops.gather.embed(vt_arm.tokens(), s.virtual_tracks, c.track_virtual)
+        pt_h = s.input_transform(s.input_norm(residual_add(raw_in, ops.gather.embed(pt_arm.tokens(lanes = 1), s.query_ref_token, 2))))
+        vt_h = ops.gather.embed(vt_arm.tokens(lanes = 1), s.virtual_tracks, c.track_virtual)
 
         for i in range(track_layers):
             pt_h = s.time_blocks[i](pt_h, pt_g)

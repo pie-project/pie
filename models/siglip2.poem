@@ -165,7 +165,7 @@ def text_encoder(c, n_layers):
         perm = arm.row_permutation()
         segs = arm.lane_indptr()
         y = residual_add(
-            s.tok_embed(arm.tokens()),
+            s.tok_embed(arm.tokens(lanes = 1)),
             ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
         )
         for layer in s.layers:

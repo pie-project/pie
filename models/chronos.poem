@@ -74,7 +74,7 @@ def chronos_encoder(c, n_layers):
         patches = s.input_patch(arm.input("patches", dtype.bf16, "row", patch_in))
         # A row of token `c.reg_token` is the REG row the release appends
         # after the patches, the token table's row; the rest are patches.
-        ids = arm.tokens()
+        ids = arm.tokens(lanes = 1, most = c.max_enc)
         is_reg = ops.gather.reshape(ids.cast(dtype.f32).eq(float(c.reg_token)), [1])
         y = is_reg.select(shared(ids).cast(dtype.f32), patches.cast(dtype.f32)).cast(patches.dtype)
         for layer in s.layers:
@@ -151,7 +151,9 @@ def chronos_decoder(c, n_layers):
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         dec_table = ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_dec, c.rel_buckets, c.rel_max_dist, False)
 
-        y = shared(dec_arm.tokens())
+        # no kv cache: each step reads its decoded tokens whole, beside the
+        # memory lane its cross attention reads in the same pass
+        y = shared(dec_arm.tokens(lanes = 2, most = c.max_dec))
         for layer in s.layers:
             y = layer(y, mem, self_rows, dec_g, mem_g, dec_table)
         x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())

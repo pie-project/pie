@@ -246,7 +246,7 @@ def bart_encoder(c, n_layers):
         dt = s.emb_norm.w.dtype
         still = arm.input("still", dtype.f32, "row", 1)
         image = arm.input("image", dt, "row", c.d_model)
-        y = ops.elemwise.select(still, image, shared(arm.tokens()))
+        y = ops.elemwise.select(still, image, shared(arm.tokens(lanes = 1)))
         pos = ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:

@@ -13,6 +13,112 @@ use dtype::Dtype;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod cublas;
+
+/// The plane an anchored region's unfused leg lands its products in.
+pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
+/// The most scratch the unfused leg's products take at once.
+#[cfg(feature = "device")]
+pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// A bias of zeros, one a column: the twin's, its products already biased.
+pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
+/// cuBLASLt's workspace, one a stream.
+pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
+
+/// The slabs a product asks one a stream: the unfused leg's products at
+/// what it needs to work, one row of the widest of `products` (each its
+/// rows and its weight's rows; [`adaptive_most`] is the most it takes), a
+/// zero bias as wide as the widest product (`widest` bf16 columns), and
+/// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
+/// counts beside the slabs a dispatch states at its rows.
+#[must_use]
+pub(crate) fn stream_slabs(
+    workspace_mb: u32,
+    widest: u64,
+    products: &[(u32, u64)],
+) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
+    use crate::dispatch::Laid;
+    let anchored = (products.iter())
+        .map(|&(_, wide)| wide * 4)
+        .max()
+        .unwrap_or(0);
+    [
+        (ANCHOR_PRODUCTS, anchored, Laid::Stream),
+        (ANCHOR_ZERO_BIAS, widest * 2, Laid::Stream),
+        (LT_WORKSPACE, u64::from(workspace_mb) << 20, Laid::Stream),
+    ]
+}
+/// The slabs a kernel runs in pieces of whatever is laid of them (the
+/// unfused leg's products, `cublas::unfused`, runs a product in runs of the
+/// rows its slab holds): a fit charges each at what it needs to work
+/// ([`stream_slabs`]), and it takes more only from the room the fit leaves.
+pub(crate) const ADAPTIVE: &[&str] = &[ANCHOR_PRODUCTS];
+
+/// The most an [`ADAPTIVE`] slab of a stream takes for `products` (each
+/// its rows and its weight's rows): the unfused leg's at the widest of
+/// them ([`anchor_bytes`]).
+#[cfg(feature = "device")]
+#[must_use]
+pub(crate) fn adaptive_most(products: &[(u32, u64)]) -> Option<(&'static str, u64)> {
+    (products.iter())
+        .map(|&(m, wide)| anchor_bytes(m, wide))
+        .max()
+        .map(|most| (ANCHOR_PRODUCTS, most))
+}
+
+/// What the unfused leg of a product of `m` rows against a weight of `wide`
+/// rows (its parts' columns together) takes of [`ANCHOR_PRODUCTS`]: a run
+/// of whole rows within [`UNFUSED_BYTES`], at least one, of f32 products
+/// (`cublas::unfused`, which runs a wider product in such runs and asks no
+/// more than the slab laid).
+#[cfg(feature = "device")]
+#[must_use]
+pub(crate) fn anchor_bytes(m: u32, wide: u64) -> u64 {
+    let row = wide * 4;
+    if row == 0 {
+        return 0;
+    }
+    (UNFUSED_BYTES as u64 / row).clamp(1, u64::from(m.max(1))) * row
+}
+
+/// MXFP8 products' slabs on cuBLASLt (`cublas_lt_fp8::matmul_mx`), one a
+/// stream: the rows quantized e4m3, their 1x32 scales in atoms, and the
+/// padded tile a product of rows not a whole 128 lands its last in.
+pub(crate) const LT_MX_X: &str = "linear.lt_mx_x";
+pub(crate) const LT_MX_XS: &str = "linear.lt_mx_xs";
+pub(crate) const LT_MX_D: &str = "linear.lt_mx_d";
+
+/// The slabs an MXFP8 product of `m` rows, `k` deep and `n` wide asks on
+/// cuBLASLt, each at its most: the quantized rows and their atoms over
+/// the rows padded to whole 128s, and the landing tile, which is 128 rows
+/// on either route (the last tile past whole 128s, or every row where
+/// there are fewer than 128).
+#[must_use]
+pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(128)) * 128;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        (LT_MX_X, mpad * k),
+        (LT_MX_XS, mpad / 128 * k.div_ceil(128) * 512),
+        (LT_MX_D, 128 * n * 2),
+    ]
+}
+
+/// The slabs a block-FP8 (128-wide blocks) product of `m` rows, `k` deep
+/// and `n` wide asks on cuBLASLt (`cublas_lt_fp8`), each at its most: the
+/// rows quantized e4m3 and their block scales over the rows padded to whole
+/// fours, and the landing tile of the padded rows (laid only where the
+/// rows are not whole fours, so stated at its most).
+#[must_use]
+pub(crate) fn fp8_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(4)) * 4;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        ("linear.lt_fp8_x", mpad * k),
+        ("linear.lt_fp8_xs", k / 128 * mpad * 4),
+        ("linear.lt_fp8_d", mpad * n * 2),
+    ]
+}
+
 #[cfg(feature = "cuda")]
 pub use cublas::{Tile, skinny_rows, tile, tile_rows};
 #[cfg(feature = "cuda")]

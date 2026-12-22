@@ -86,9 +86,15 @@ pub(crate) fn validate_input_channel(
                 input.rows
             ))
         }
-        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Most(n)) if *rows > n) => {
+        (poem_ir::InputAxis::Row, [rows, _])
+            if input
+                .rows
+                .and_then(poem_ir::RowCount::most)
+                .is_some_and(|n| *rows > n) =>
+        {
             Err(format!(
-                "input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                "[{}] input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                ::engine::REQUEST_REFUSED,
                 input.rows
             ))
         }
@@ -116,10 +122,11 @@ fn within_most(
     clip: [u32; 3],
 ) -> Result<(Option<u32>, Option<[u32; 3]>), String> {
     let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
-    match input.rows {
-        Some(poem_ir::RowCount::Most(n)) if voxels > u64::from(n) => Err(format!(
-            "input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, holds \
-             {voxels}",
+    match input.rows.and_then(poem_ir::RowCount::most) {
+        Some(n) if voxels > u64::from(n) => Err(format!(
+            "[{}] input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, \
+             holds {voxels}",
+            ::engine::REQUEST_REFUSED,
             input.name
         )),
         _ => Ok((None, Some(clip))),
@@ -233,13 +240,13 @@ fn lane_count(
 /// The rows a lane of `patches` patches carries under its voxel input's
 /// `stated` count, or what the input reads that the patches break.
 fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
-    use poem_ir::RowCount::{Exact, Most, Multiple, PatchesPlus};
+    use poem_ir::RowCount::{Exact, Most, Multiple, MultipleUpTo, PatchesPlus, Tiled, Unbounded};
     match stated {
         // (the clip's voxels were held to it as it was bound)
-        None | Some(Most(_)) => Ok(patches),
+        None | Some(Most(_) | Tiled { .. } | Unbounded(_)) => Ok(patches),
         Some(Exact(n)) if patches == n => Ok(n),
         Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
-        Some(Multiple(n)) => patches
+        Some(Multiple(n) | MultipleUpTo { multiple: n, .. }) => patches
             .checked_next_multiple_of(n)
             .ok_or_else(|| format!("reads a multiple of {n} rows, past any count")),
         Some(PatchesPlus {
@@ -2567,7 +2574,6 @@ mod tests {
             max_images: 16,
             max_patch_rows: 4096,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         };

@@ -194,6 +194,25 @@ impl Input {
         crate::record::partition(self, &self.rec, cases)
     }
 
+    /// [`Self::tokens`], where one pass of these rows no fire may cut carries
+    /// `lanes` lanes of them whole (a prompt a bidirectional encoder reads:
+    /// 1; a guided pair read together: 2), each at most `most` rows where
+    /// the program states the pass's length, stated where given.
+    #[must_use]
+    pub fn tokens_passed(&self, lanes: Option<u32>, most: Option<u32>) -> Value {
+        if let Some(lanes) = lanes {
+            assert!(lanes != 0, "a token pass that is never cut carries no lane");
+            assert!(most != Some(0), "a token pass of no rows");
+            self.rec.whole_tokens(self.over.clone(), lanes, most);
+        } else {
+            assert!(
+                most.is_none(),
+                "a token pass's length (`most`) states its lanes"
+            );
+        }
+        self.tokens()
+    }
+
     #[must_use]
     pub fn tokens(&self) -> Value {
         self.rec
@@ -468,9 +487,33 @@ impl Input {
         width: u32,
         rows: Option<poem_ir::RowCount>,
     ) -> Value {
+        self.input_passed(name, dtype, axis, width, rows, None)
+    }
+
+    /// [`Self::input`], where one pass that is never cut carries `lanes`
+    /// lanes of it (a guided pair), stated where given.
+    #[must_use]
+    pub fn input_passed(
+        &self,
+        name: &str,
+        dtype: Dtype,
+        axis: InputAxis,
+        width: u32,
+        rows: Option<poem_ir::RowCount>,
+        lanes: Option<u32>,
+    ) -> Value {
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
+        );
+        assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
+        assert!(
+            lanes.is_none()
+                || matches!(
+                    rows,
+                    Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::Exact(_))
+                ),
+            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
         );
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
@@ -479,11 +522,20 @@ impl Input {
             "input `{name}` counts rows past its clips' patches, and reads no clip"
         );
         assert!(
-            axis != InputAxis::Lane || !matches!(rows, Some(poem_ir::RowCount::Most(_))),
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Unbounded(_))),
+            "input `{name}` states no most a lane, and reads no clip"
+        );
+        assert!(
+            axis == InputAxis::Voxel
+                || !matches!(rows, Some(poem_ir::RowCount::MultipleUpTo { .. })),
+            "input `{name}` pads a clip's patches, and reads no clip"
+        );
+        assert!(
+            axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
         self.rec
-            .guest(name, dtype, axis, width, rows)
+            .guest(name, dtype, axis, width, rows, lanes)
             .refined(self.over.clone())
     }
 

@@ -187,8 +187,7 @@ fn gated_delta_chunked_fla(
     seated(op, state, "ssm_gdn_chunk", true, true, true)?;
     let rows = state.rows(op, state.slab, state.slot_stride_elems, shape.v_heads)?;
     let (k_dim, v_dim, v_heads, k_heads) = (shape.k_dim, shape.v_dim, shape.v_heads, shape.k_heads);
-    // A snapshot cuts a lane's chunk where it lands: one more chunk slot each.
-    let slots = shape.n.div_ceil(CH) + lanes + state.snapshots.count;
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     let padded = Delta {
         n: shape.n + CH,
@@ -802,6 +801,64 @@ fn gated_delta_chunked_inner(
             ctx.stage(),
         ],
     )
+}
+
+/// The scratch planes a gated-delta recurrence over `n` rows of `lanes`
+/// lanes lays, by name, each at the most any of its walks asks (the staged
+/// prep's, the fused and split chunk walks', the wide f32 landing's and the
+/// head repeat's): what its dispatch states, so what a voxel fit counts
+/// beside the slabs a fire's walk lays. A fire lands at most `snapshots`
+/// snapshot rows.
+#[must_use]
+pub(crate) fn stated_scratch(
+    n: u32,
+    lanes: u32,
+    snapshots: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+) -> Vec<(&'static str, u64)> {
+    const CH: u64 = 64;
+    const F32: u64 = FLOAT as u64;
+    let slots = u64::from(crate::kernels_cuda::ssm_slots::chunk_slots(
+        n, lanes, snapshots,
+    ));
+    let n = u64::from(n);
+    let (kh, vh, kd, vd) = (
+        u64::from(k_heads),
+        u64::from(v_heads),
+        u64::from(k_dim),
+        u64::from(v_dim),
+    );
+    let padded = n + CH;
+    let staged = [(StagePlanes::Step, n), (StagePlanes::Chunk, n)]
+        .into_iter()
+        .flat_map(|(planes, n)| {
+            let (qk, v, gates) = planes.names();
+            [
+                (qk, 2 * n * kh * kd * F32),
+                (v, n * vh * vd * F32),
+                (gates, 2 * n * vh * F32),
+            ]
+        });
+    staged
+        .chain([
+            ("attn.ssm_gdn_chunk_gcum", padded * vh * F32),
+            ("attn.ssm_gdn_chunk_qn", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_kn", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_qb", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_kb", padded * kh * kd * 2),
+            ("attn.ssm_gdn_chunk_w", padded * vh * kd * 2),
+            ("attn.ssm_gdn_chunk_u", padded * vh * vd * 2),
+            ("attn.ssm_gdn_chunk_p", slots * vh * CH * CH * 2),
+            ("attn.ssm_gdn_chunk_kt", slots * kh * kd * CH * 2),
+            ("attn.ssm_gdn_chunk_vnt", slots * vh * vd * CH * 2),
+            ("attn.ssm_gdn_chunk_hct", slots * vh * vd * kd * 2),
+            ("attn.ssm_gdn_wide_out", 2 * n * vh * vd * F32),
+            ("attn.ssm_gdn_chunk_repeat", 2 * n * vh * kd * F32),
+        ])
+        .collect()
 }
 
 #[cfg(test)]
