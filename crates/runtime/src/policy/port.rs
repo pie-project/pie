@@ -378,12 +378,12 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
 
 impl Port {
     fn reload(&mut self, (name, component): (String, Vec<u8>)) -> Result<(), String> {
-        retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
-        let (old, old_component) = &self.loaded;
-        self.host.unload(old);
+        self.host.unload(&self.loaded.0);
         // What it noted for the cluster goes with it.
         super::withdraw_published();
-        match self.host.load(&name, &component) {
+        self.version = self.host.version();
+        self.enact(self.host.poll_delta());
+        let result = match self.host.load(&name, &component) {
             Ok(imports) => {
                 tracing::info!(policy = %name, ?imports, "worker policy reloaded (PLEX 1.1)");
                 self.loaded = (name, component);
@@ -391,10 +391,12 @@ impl Port {
             }
             Err(error) => {
                 tracing::error!(%error, "worker policy not reloaded; the running one goes on");
-                let _ = self.host.load(old, old_component);
+                let _ = self.host.load(&self.loaded.0, &self.loaded.1);
                 Err(error)
             }
-        }
+        };
+        retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
+        result
     }
 
     fn apply(&mut self, event: Event) {
