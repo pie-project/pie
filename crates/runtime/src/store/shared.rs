@@ -1658,17 +1658,8 @@ impl SharedPool {
             .list
             .and_then(|l| self.pool.shape(l.pool))
             .map_or(1, |s| s.slots_per_chunk.max(1));
-        let roles = self.roles;
-        let guest = [roles.instance, roles.channel, roles.adapter]
-            .into_iter()
-            .flatten()
-            .map(|shape| shape.pool)
-            .collect();
-        self.pool.set_budget(crate::store::slots::StateBudget {
-            tracker,
-            per_chunk,
-            guest,
-        })
+        self.pool
+            .set_budget(crate::store::slots::StateBudget { tracker, per_chunk })
     }
 
     /// Total state chunks currently open across ALL shapes (KV + RS records + RS/window buffers).

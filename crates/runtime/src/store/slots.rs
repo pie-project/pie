@@ -726,32 +726,22 @@ pub struct SlotPool {
 }
 
 /// The device budget the shard states for state, read where it is kept
-/// ([`crate::store::vm::VmTracker::stated`], in kv pages) and counted in
-/// chunks of `per_chunk` pages: the one figure every take of the pool and
-/// every read of its room ([`SlotPool::headroom`]) is bound by, so what the
-/// planner reads as room is what the stores hand out.
-///
-/// The shard states it net of the guest state (`guest`, the shapes of
-/// instances' tables, channels' rings and adapters) it held then: those
-/// chunks are counted against it no more ([`Self::chunks`]).
+/// ([`crate::store::vm::VmTracker::target_capacity_pages`], in kv pages)
+/// and counted in chunks of `per_chunk` pages: the one figure every take of
+/// the pool and every read of its room ([`SlotPool::headroom`]) is bound
+/// by, so what the planner reads as room is what the stores hand out.
 #[derive(Clone, Debug)]
 pub struct StateBudget {
     pub tracker: std::sync::Arc<crate::store::vm::VmTracker>,
     pub per_chunk: u32,
-    pub guest: Vec<ShapeId>,
 }
 
 impl StateBudget {
-    /// The chunks the budget covers now for a pool whose guest shapes hold
-    /// `guest_held` chunks; `None` while none is stated. The guest the
-    /// target is net of is added back, up to what the guest holds: a guest
-    /// chunk opened since the statement counts against the target until
-    /// the next one nets it out, and one closed since frees nothing for
-    /// state until the next one states it.
+    /// The chunks the budget covers now; `None` while none is stated.
     #[must_use]
-    pub fn chunks(&self, guest_held: u32) -> Option<u32> {
-        let (pages, netted) = self.tracker.stated();
-        (pages > 0).then(|| (pages / self.per_chunk.max(1)).saturating_add(netted.min(guest_held)))
+    pub fn chunks(&self) -> Option<u32> {
+        let pages = self.tracker.target_capacity_pages();
+        (pages > 0).then(|| pages / self.per_chunk.max(1))
     }
 }
 

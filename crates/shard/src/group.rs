@@ -114,8 +114,6 @@ pub struct StageRoster {
 pub struct ShardCapacity {
     pub shard_id: u32,
     pub target_capacity_pages: u32,
-    /// [`engine::CapacityUpdate::guest_chunks`].
-    pub guest_chunks: u32,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,
@@ -254,16 +252,6 @@ impl ShardGroupCapacity {
         self.per_shard
             .values()
             .map(|c| c.target_capacity_pages)
-            .min()
-            .unwrap_or(0)
-    }
-    /// The guest chunks the effective target is net of: the fewest any
-    /// shard nets out, so no shard's guest is counted off its target twice.
-    #[must_use]
-    pub fn effective_guest_chunks(&self) -> u32 {
-        self.per_shard
-            .values()
-            .map(|c| c.guest_chunks)
             .min()
             .unwrap_or(0)
     }
@@ -748,14 +736,13 @@ impl ShardGroup {
                 let cb = {
                     let mut g = ev_ref.lock().unwrap();
                     match &ev {
-                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, pinned_pages, max_fire_tokens, pressure, host_room } => {
+                        ShardEvent::CapacityChanged { target_capacity_pages, pinned_pages, max_fire_tokens, pressure, host_room } => {
                             let _ = g.capacity.update(ShardCapacity {
-                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, pinned_pages: *pinned_pages,
+                                shard_id, target_capacity_pages: *target_capacity_pages, pinned_pages: *pinned_pages,
                                 max_fire_tokens: *max_fire_tokens, pressure: *pressure, host_room: *host_room,
                             });
                             let agg = CapacityUpdate {
                                 target_capacity_pages: g.capacity.effective_capacity_pages(),
-                                guest_chunks: g.capacity.effective_guest_chunks(),
                                 pinned_pages: g.capacity.effective_pinned_pages(),
                                 max_fire_tokens: g.capacity.effective_max_fire_tokens(),
                                 pressure: g.capacity.max_pressure(),
