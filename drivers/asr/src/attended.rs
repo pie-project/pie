@@ -39,6 +39,11 @@ pub struct Prompting {
     /// names it at the prompt's first `{language}`.
     #[serde(default)]
     pub default_language: Option<String>,
+    /// The rows the decoder's learned position table holds, where it has
+    /// one: its prompt's and its transcript's tokens together, the most a
+    /// window writes, as its release stops there.
+    #[serde(default)]
+    pub positions: Option<usize>,
 }
 
 /// A language the model transcribes.
@@ -58,6 +63,15 @@ impl Prompting {
             .iter()
             .find(|(c, l)| c.eq_ignore_ascii_case(code) || l.name.eq_ignore_ascii_case(code))
             .map(|(c, _)| c.as_str())
+    }
+
+    /// The most tokens a window writes past a prompt of `prompt` tokens:
+    /// what it is asked, within what the position table leaves past the
+    /// prompt (where it has one).
+    pub fn most_tokens(&self, asked: usize, prompt: usize) -> usize {
+        self.positions.map_or(asked, |positions| {
+            asked.min(positions.saturating_sub(prompt))
+        })
     }
 }
 
@@ -249,7 +263,11 @@ impl Attended {
             ),
             None => None,
         };
-        let slots = self.prompt.len() as u32 + sampling.max_tokens as u32 + 1;
+        let most = self
+            .meta
+            .transcribe
+            .most_tokens(sampling.max_tokens, self.prompt.len());
+        let slots = self.prompt.len() as u32 + most as u32 + 1;
         let seated = self.decoder.seat(memory, slots, self.stops[0])?;
 
         // Where no language is said, the model names it at the first
@@ -285,18 +303,11 @@ impl Attended {
             Pick::Greedy
         };
         let out = seated
-            .decode(
-                &prompt,
-                &self.stops,
-                sampling.max_tokens,
-                pick,
-                pipe,
-                &mut |out| {
-                    if let Ok(raw) = model::decode(out) {
-                        on_text(&raw);
-                    }
-                },
-            )
+            .decode(&prompt, &self.stops, most, pick, pipe, &mut |out| {
+                if let Ok(raw) = model::decode(out) {
+                    on_text(&raw);
+                }
+            })
             .await?;
         Ok((code, out))
     }
@@ -328,6 +339,7 @@ mod tests {
                 "stops": ["<|endoftext|>"],
                 "languages": {"en": {"token": "<|en|>", "name": "English"},
                               "fr": {"token": "<|fr|>", "name": "French"}},
+                "positions": 448,
             },
         }))
         .unwrap()
@@ -348,5 +360,20 @@ mod tests {
         assert_eq!(p.language("french"), Some("fr"));
         assert_eq!(p.language("de"), None);
         assert_eq!(p.default_language, None);
+    }
+
+    /// A window writes no token past its decoder's position table, its
+    /// prompt's 4 among the 448, as the release's `generate` stops: a
+    /// 30 s window's 512 asked stop at 444; what fits is asked as is.
+    #[test]
+    fn a_window_writes_within_its_position_table() {
+        let p = whisper().transcribe;
+        assert_eq!(p.most_tokens(512, 4), 444);
+        assert_eq!(p.most_tokens(100, 4), 100);
+        let unbounded = Prompting {
+            positions: None,
+            ..p
+        };
+        assert_eq!(unbounded.most_tokens(5000, 4), 5000);
     }
 }
