@@ -488,7 +488,7 @@ def voxcpm2(c, kv_dt = None):
             "max_patches": 2000,
             "open": "<|audio_start|>",
         },
-        "pacing": {"context": 24, "first": 16, "least": 32},
+        "pacing": {"context": 24, "first": 16, "every": 32},
         "rate": c.vae_rate,
         "frame_samples": c.vae_hop,
     }
