@@ -17,7 +17,8 @@ const RAGGED: &str = "attn/ragged.cu";
 
 const OP: &str = "attn.ragged";
 
-const SCRATCH: &str = "attn.ragged.schedule";
+/// The slab a ragged attention lays its work schedule in.
+const SCHEDULE: &str = "attn.ragged.schedule";
 
 const SCHEDULE_BLOCK: u32 = 1024;
 
@@ -65,6 +66,12 @@ pub fn padded_work_items(rows: u32, groups: u32, group_size: u32, head_dim: u32)
     (packed + u64::from(groups) * (tile - 1))
         .div_ceil(tile)
         .max(1)
+}
+
+/// The work items the schedule tables are laid for over `rows` query rows:
+/// the most any split of them into groups pads to (a group a row).
+fn schedule_items(rows: u32, group_size: u32, head_dim: u32) -> u64 {
+    padded_work_items(rows, rows.max(1), group_size, head_dim)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,15 +216,14 @@ pub fn ragged(
     // each group pads its last tile, so the tables are laid for the most
     // groups those rows can hold (one a row), a bound of the rows alone.
     // The kernel still schedules `padded` items.
-    let bound = padded_work_items(q.rows, q.rows.max(1), group_size, head_dim).max(padded);
-    let tables = Tables::lay(bound);
+    let tables = Tables::lay(schedule_items(q.rows, group_size, head_dim).max(padded));
     let bytes = usize::try_from(tables.bytes).map_err(|_| {
         refuse(
             OP,
             "the schedule tables do not fit this host's address space",
         )
     })?;
-    let slab = ctx.scratch(OP, SCRATCH, bytes)? as u64;
+    let slab = ctx.scratch(OP, SCHEDULE, bytes)? as u64;
 
     ctx.fire(
         OP,
