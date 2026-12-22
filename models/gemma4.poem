@@ -6,11 +6,11 @@
 # per-layer embeddings where `c.ple_dim` does, a GeGLU-tanh MLP beside routed
 # experts where `c.moe` does, tied embeddings scaled by `sqrt(hidden)` and the
 # logits softcapped. Its parts, where the size states them: the vision tower
-# (`vision`, `c.vision`), and its drafters, served one at most: the MTP
-# assistant (`mtp`, `c.assistant`), an EAGLE head (`eagle`, `c.eagle`) and a
-# DFlash block drafter (`dflash`, `c.dflash`). `importers/gemma4.poem` reads
-# a release onto it: Hugging Face or MLX safetensors, or a GGUF (the trunk
-# alone, no experts).
+# or a towerless release's embedder (`vision`, `c.vision`), and its drafters,
+# served one at most: the MTP assistant (`mtp`, `c.assistant`), an EAGLE head
+# (`eagle`, `c.eagle`) and a DFlash block drafter (`dflash`, `c.dflash`).
+# `importers/gemma4.poem` reads a release onto it: Hugging Face or MLX
+# safetensors, or a GGUF (the trunk alone, no experts).
 #
 # Its weights state no dtype: the deployment's precisions hold them, by group:
 # `proj` (attention), `mlp` (the dense MLP), `experts` and `router` (routed),
@@ -23,7 +23,7 @@ load("./lib/attn.poem", "logit_softcap", _attend = "attend")
 load("./lib/drafters.poem", "dflash", "mtp")
 load("./lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/sizes.poem", "amended", "sized", "published")
@@ -34,13 +34,15 @@ STD = [0.5, 0.5, 0.5]
 
 def image(t):
     """How a still is cut for the tower `t`: into `t.patch` patches pooled
-    `t.pool` square, placed in sequence."""
+    `t.pool` square, placed in sequence; for an embedder, its pixels read as
+    they are, 0 to 1."""
+    embedder = getattr(t, "embedder", False)
     return media.image(
         patch = t.patch,
         block = t.pool,
         mrope = False,
-        mean = MEAN,
-        std = STD,
+        mean = [0.0, 0.0, 0.0] if embedder else MEAN,
+        std = [1.0, 1.0, 1.0] if embedder else STD,
     )
 
 def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
@@ -300,6 +302,29 @@ def vision_tower(c, t):
 
     return module(s, forward)
 
+def vision_embedder(c, t):
+    """The towerless releases' picture embedder: each `t.patch`-pixel patch
+    normed, projected and normed, its column's and row's positions added,
+    normed again, then the trunk projection over a row normed without gain."""
+    patch_width = 3 * t.patch * t.patch
+    s = struct(
+        patch_norm = layernorm(patch_width),
+        patch_proj = linear(patch_width, t.hidden, bias = True, group = "tower"),
+        proj_norm = layernorm(t.hidden),
+        pos_embed = weight([2 * t.positions, t.hidden]),
+        pos_norm = layernorm(t.hidden),
+        projection = linear(t.hidden, c.hidden, group = "proj"),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], "hwc", 1)
+        y = s.proj_norm(s.patch_proj(s.patch_norm(x)))
+        ids, weights = ops.gather.grid_taps(inputs.patch_positions(), inputs.image_grids(), inputs.patch_segments(), "axes", t.positions)
+        y = s.pos_norm(residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, 2 * t.positions), y))
+        return s.projection(rmsnorm_no_scale(y, None, t.norm_eps))
+
+    return module(s, forward)
+
 def eagle_drafter(c, kv):
     """E4B's single-layer global-attention EAGLE head, its attention and MLP
     each between a norm before and after: the part `eagle`."""
@@ -432,7 +457,7 @@ def gemma4(c):
     parts = {}
     media = {}
     if t != None:
-        fields["tower"] = vision_tower(c, t)
+        fields["tower"] = vision_embedder(c, t) if getattr(t, "embedder", False) else vision_tower(c, t)
         parts["vision"] = "tower"
         media["vision"] = image(t)
     if getattr(c, "assistant", None) != None:
@@ -711,7 +736,7 @@ SIZES = {
         ),
         eagle = True,
     ),
-    # Gemma 4 12B, text only.
+    # Gemma 4 12B (`google/gemma-4-12B-it`): its pictures embedded with no tower.
     "12b": struct(
         layers = 48,
         vocab = 262144,
@@ -730,6 +755,16 @@ SIZES = {
         sm_scale = 1.0,
         softcap = 30.0,
         norm_eps = 1e-6,
+        # No tower: 48-pixel patches embedded straight onto the trunk.
+        vision = struct(
+            embedder = True,
+            hidden = 3840,
+            patch = 48,
+            pool = 1,
+            soft_tokens = 280,
+            positions = 1120,
+            norm_eps = 1e-6,
+        ),
     ),
     # Gemma 4 26B-A4B (`google/gemma-4-26b-a4b-it`): routed experts beside a
     # dense MLP, its vision tower, and its drafters, served one at most: its MTP
