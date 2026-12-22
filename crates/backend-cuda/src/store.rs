@@ -2592,8 +2592,8 @@ fn lay(
 /// What one working set at `paging`'s context takes of the state pool as
 /// the pool counts it ([`Pools::working_set`]'s need): the chunks a pool of
 /// its pages binds beside the null chunk and the guests' shapes, with its
-/// record where it keeps one ([`chunks_at`]), in `(chunks, bytes)`, the
-/// bytes backed in whole map units of `unit`. Laid as [`Pools::reserve`]
+/// record where it keeps one ([`chunks_at`]), backed in whole map units of
+/// `unit`. Laid as [`Pools::reserve`]
 /// lays the pool for `budgets`; `room`, the bytes the pool may take, sizes
 /// the kv list a load windowed throughout pages beside its rings (no other
 /// load reads it).
@@ -2607,7 +2607,7 @@ pub fn least_sequence_backed(
     rows: bool,
     unit: u64,
     room: u64,
-) -> Result<(u32, u64)> {
+) -> Result<OneSet> {
     let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
     let ceiling = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
     let beside = poem_compiler::chunk::BesideRings::of(
@@ -2624,7 +2624,17 @@ pub fn least_sequence_backed(
     let bytes = (u64::from(chunks).saturating_mul(layout.chunk_bytes))
         .div_ceil(unit)
         .saturating_mul(unit);
-    Ok((chunks, bytes))
+    Ok(OneSet { chunks, bytes })
+}
+
+/// One working set as the pool counts it ([`least_sequence_backed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OneSet {
+    /// Its chunks, the null chunk's and the guests' shapes' among them.
+    pub chunks: u32,
+    /// Its bytes of the pool, what the pool asks of the room to start
+    /// ([`Pools::working_set`]).
+    pub bytes: u64,
 }
 
 /// The chunks a pool of `pages` kv pages takes: the null chunk, the pages'
@@ -2841,7 +2851,7 @@ mod tests {
         let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
         let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
         let rows = least_sequence_bytes(&trace, paging).expect("its rows");
-        let (chunks, backed) = least_sequence_backed(
+        let set = least_sequence_backed(
             &trace,
             paging,
             &budgets,
@@ -2852,11 +2862,11 @@ mod tests {
             1 << 34,
         )
         .expect("its chunks");
-        assert!(chunks > 1);
-        assert_eq!(backed % (32 * MIB), 0);
+        assert!(set.chunks > 3);
+        assert_eq!(set.bytes % (32 * MIB), 0);
         // (a room the byte sum passes, short of the chunks)
         let room = rows;
-        assert!(rows <= room && room < backed, "{rows} {backed}");
+        assert!(rows <= room && room < set.bytes, "{rows} {set:?}");
     }
 
     // Mistral 7B v0.1 and Mimi hold windowed kv rows alone: laid as rings

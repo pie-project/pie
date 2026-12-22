@@ -5,6 +5,7 @@
 //! load whose own fit serves less than that on anything a request can be
 //! refused on ([`worse`]), or refuses, is served main's fit as it is.
 
+use crate::store::OneSet;
 use poem_compiler::{Budgets, CompiledModel};
 use poem_exec::feeds::VoxelNeed;
 use poem_ir::{GuestInput, RowCount};
@@ -399,27 +400,31 @@ pub(super) fn left_by_main(claimed: u64, laid: u64, counted: u64) -> u64 {
     claimed.saturating_sub(laid.saturating_sub(counted))
 }
 
-/// Which fit may serve where a working set takes `own_set` of the pool
-/// beside the load's own fit and `main_set` beside main's, as the pool
-/// counts it in whole chunks ([`crate::store::least_sequence_backed`]), the
-/// fits leaving the cache `ours` and `main`: main's is a candidate only
-/// where it leaves one working set; where it does not, the load's own fit
-/// serves if it does, and neither seats a sequence where neither does.
+/// Which fit may serve, each the room it leaves the pool beside what one
+/// working set takes of it ([`crate::store::OneSet`]): the load's own, or
+/// `None` where its fit refuses the card, and main's (its claim, as its own
+/// pool step sees it, before the scratch [`left_by_main`] takes out). A fit
+/// the server starts on is a candidate (a server that starts on main
+/// starts here), and neither is refused only where neither starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Seats {
-    /// Both fits seat a sequence: the net compares them.
+    /// Both fits start the server: the net compares them.
     Both,
     /// Only the load's own fit does.
     Ours,
+    /// Only main's does.
+    Main,
     /// Neither does.
     Neither,
 }
 
-pub(super) fn seats(ours: u64, own_set: u64, main: u64, main_set: u64) -> Seats {
-    match (ours >= own_set, main >= main_set) {
-        (_, true) => Seats::Both,
-        (true, false) => Seats::Ours,
-        (false, false) => Seats::Neither,
+pub(super) fn seats(ours: Option<(u64, OneSet)>, main: (u64, OneSet)) -> Seats {
+    let starts = |(room, set): (u64, OneSet)| room >= set.bytes;
+    match (ours.map(starts), starts(main)) {
+        (Some(true), true) => Seats::Both,
+        (Some(true), false) => Seats::Ours,
+        (_, true) => Seats::Main,
+        (_, false) => Seats::Neither,
     }
 }
 
@@ -467,6 +472,7 @@ pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
 mod tests {
     use super::{Served, lane_carries, readings, whole_readings, worse};
     use crate::serve::load::VoxelClass;
+    use crate::store::OneSet;
     use poem_exec::feeds::VoxelNeed;
     use poem_ir::GuestInput;
     use poem_ir::RowCount;
@@ -488,21 +494,53 @@ mod tests {
     /// The net takes main's fit where the load's own serves less on any
     /// one thing a request can be refused on, naming it with both figures,
     /// and never where it serves as much or more.
-    /// Wan2 1.3B on an RTX 4090: main's plan leaves the cache 2920 MiB,
-    /// one working set takes 2952 MiB of the pool (its 2870 MiB of rows, in
-    /// whole chunks backed in map units), so main's plan starts no server;
-    /// the load's own fit leaves 21 chunks of 32 MiB past its working set
-    /// and serves. Where neither leaves one, neither is taken.
+    /// Wan2 1.3B on an RTX 4090: main's plan leaves the pool 2920 MiB,
+    /// one working set takes 2952 MiB of it to start (its 2870 MiB of rows,
+    /// in whole chunks backed in map units), so main's plan starts no
+    /// server; the load's own fit leaves 21 chunks of 32 MiB past its
+    /// working set and serves. A fit the server starts on goes before one
+    /// it does not, either way; neither is taken only where neither starts.
     #[test]
-    fn mains_fit_leaving_no_working_set_is_no_candidate() {
+    fn a_fit_the_server_does_not_start_on_is_no_candidate() {
         use super::{Seats, seats};
         let mib = |n: u64| n << 20;
-        let set = mib(2952);
-        assert_eq!(seats(set + 21 * mib(32), set, mib(2920), set), Seats::Ours);
+        let set = OneSet {
+            chunks: 92,
+            bytes: mib(2952),
+        };
+        let wan2 = |room: u64| (room, set);
+        assert_eq!(
+            seats(Some(wan2(set.bytes + 21 * mib(32))), wan2(mib(2920))),
+            Seats::Ours
+        );
         // (the byte sum, 2870 MiB, would have let main's plan pass)
         assert!(mib(2920) >= mib(2870));
-        assert_eq!(seats(mib(100), set, mib(2920), set), Seats::Neither);
-        assert_eq!(seats(mib(100), set, set, set), Seats::Both);
+        assert_eq!(seats(Some(wan2(mib(100))), wan2(mib(2920))), Seats::Neither);
+        assert_eq!(seats(Some(wan2(mib(100))), wan2(set.bytes)), Seats::Main);
+        assert_eq!(seats(Some(wan2(set.bytes)), wan2(set.bytes)), Seats::Both);
+    }
+
+    /// Main's plan is tested by what its pool step sees, its claim before
+    /// the scratch it leaves uncounted: z_image on a 24 GB card (B24G65)
+    /// whose own fit refuses, main's claim exactly what the server starts
+    /// on, is served main's plan as main serves it; haru's audio part on 24
+    /// GB, main's room past that scratch 0 and its claim enough, is
+    /// compared as before.
+    #[test]
+    fn mains_fit_is_tested_by_its_claim() {
+        use super::{Seats, left_by_main, seats};
+        let mib = |n: u64| n << 20;
+        let set = OneSet {
+            chunks: 56,
+            bytes: mib(1716),
+        };
+        // (z_image: the own fit refused; main's claim exactly the start)
+        assert_eq!(seats(None, (set.bytes, set)), Seats::Main);
+        assert_eq!(seats(None, (set.bytes - 1, set)), Seats::Neither);
+        // (haru: the scratch main leaves uncounted takes its whole room)
+        let claimed = mib(4096);
+        assert_eq!(left_by_main(claimed, mib(6000), mib(1000)), 0);
+        assert_eq!(seats(Some((mib(5000), set)), (claimed, set)), Seats::Both);
     }
 
     #[test]
