@@ -86,7 +86,8 @@ pub struct VideoRequest {
     pub reply: Reply,
 }
 
-fn invalid(message: impl Into<String>, param: &str) -> ApiError {
+/// A 400 naming `param` as the request's to fix.
+pub(crate) fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
 }
 
@@ -682,23 +683,6 @@ pub async fn generate(
         }
         Ok(None)
     };
-    let asked = grid.periods(lt);
-    let refusal = clip_refusal(
-        &grid,
-        (step, (width, height), (lw, lh)),
-        asked,
-        req.frames.is_none(),
-        |k, (w, h)| {
-            if (k, (w, h)) == (asked, (lw, lh)) {
-                return refused(&streams, cells);
-            }
-            let (f, l) = grid.at(k);
-            refused(&kept(lay(f, l, (w, h))?), l * h * w)
-        },
-    )?;
-    if let Some(refusal) = refusal {
-        return Err(refusal.into());
-    }
     let clip_at = streams
         .iter()
         .position(|s| {
@@ -711,6 +695,45 @@ pub async fn generate(
             )
         })
         .ok_or("`denoise` reads no `latents` of voxels")?;
+    // A clip whose decode one fire seats neither whole nor a tile at a time
+    // is refused as one its denoiser carries not ([`crate::decode_refusal`]):
+    // its widest pass's latent frames, a tile of each.
+    let vae = lane("vae.decode", &streams[clip_at].name)?;
+    let one_fire = (vae.inputs.iter())
+        .find(|i| i.name == "latents")
+        .and_then(|i| match i.rows {
+            Some(model::RowCount::Most(most)) => Some(most),
+            _ => None,
+        });
+    let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
+    let least = stated_count("decode_frames")?.unwrap_or(0);
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
+        let widest = (decode_passes(vae.state, l, f, grid, least).iter())
+            .map(|&(latent, _)| latent)
+            .max()
+            .unwrap_or(1);
+        crate::decode_refusal(tiling, one_fire, widest, w * h)
+    };
+    let asked = grid.periods(lt);
+    let refusal = clip_refusal(
+        &grid,
+        (step, (width, height), (lw, lh)),
+        asked,
+        req.frames.is_none(),
+        |k, (w, h)| {
+            if let Some(refused) = unseated(grid.at(k), (w, h)) {
+                return Ok(Some(refused));
+            }
+            if (k, (w, h)) == (asked, (lw, lh)) {
+                return refused(&streams, cells);
+            }
+            let (f, l) = grid.at(k);
+            refused(&kept(lay(f, l, (w, h))?), l * h * w)
+        },
+    )?;
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -735,7 +758,6 @@ pub async fn generate(
         .sample
         .as_ref()
         .map_or(0, |s| s.shape.rows_and_width().1);
-    let vae = lane("vae.decode", &clip.name)?;
     // The rows the decode appends that the program embeds by id, a lane a
     // stream beside the clip's in its group; where any lane carries state,
     // each binds a set of its own.
@@ -828,13 +850,7 @@ pub async fn generate(
         });
         Ok((pass, pixels))
     };
-    let plan = decode_passes(
-        vae.state,
-        lt,
-        frames,
-        grid,
-        stated_count("decode_frames")?.unwrap_or(0),
-    );
+    let plan = decode_passes(vae.state, lt, frames, grid, least);
     // Past what one fire of the decode seats, a clip its meta states tiled
     // is decoded a tile at a time, as its release tiles it: at the
     // release's tile, not the largest the fire seats as a picture's is
@@ -842,23 +858,10 @@ pub async fn generate(
     // state across the clip's frames, and that state's seat is not yet
     // known to grow with the tile.
     let widest = plan.iter().map(|&(latent, _)| latent).max().unwrap_or(1);
-    let one_fire = (vae.inputs.iter())
-        .find(|i| i.name == "latents")
-        .and_then(|i| match i.rows {
-            Some(model::RowCount::Most(most)) => Some(most),
-            _ => None,
-        });
-    let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?
-        .filter(|_| one_fire.is_some_and(|most| widest * lh * lw > most));
+    let tiling = tiling.filter(|_| one_fire.is_some_and(|most| widest * lh * lw > most));
     if let Some(tiling) = tiling {
-        let most = one_fire.unwrap_or(0);
-        if widest * tiling.latents() > most {
-            return Err(format!(
-                "this deployment seats {most} latents a decode, less than {widest} frames of a \
-                 tile of {}",
-                tiling.latents()
-            )
-            .into());
+        if let Some(refused) = crate::decode_refusal(Some(tiling), one_fire, widest, lh * lw) {
+            return Err(refused.into());
         }
         let mut clip_pixels = tile::Pixels {
             frames: frames as usize,
