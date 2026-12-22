@@ -66,10 +66,11 @@ def sd15(c, kv = None):
                 "guidance": "cfg",
             },
             # What its release's pipeline samples a plain request at: its
-            # `__call__`'s `num_inference_steps` and `guidance_scale` (diffusers
-            # v0.6.0 `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:127-128; the release's
-            # `model_index.json` names `_diffusers_version` 0.6.0).
-            "sampling": {"steps": 50, "guidance": 7.5},
+            # `__call__`'s `height` and `width`, `num_inference_steps` and
+            # `guidance_scale` (diffusers v0.6.0
+            # `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:124-128;
+            # the release's `model_index.json` names `_diffusers_version` 0.6.0).
+            "sampling": {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}},
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],

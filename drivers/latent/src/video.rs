@@ -598,7 +598,8 @@ pub async fn generate(
     let (lh, lw) = (height / sc, width / sc);
     let cells = lt * lh * lw;
 
-    let (stated_steps, stated_guidance) = sampling()?;
+    let stated = sampling()?;
+    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
         .steps
         .or(stated_steps)

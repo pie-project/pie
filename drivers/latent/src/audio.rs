@@ -141,7 +141,8 @@ pub async fn generate(
     let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
     let audio = inferlet::model::audio()?
         .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
-    let (stated_steps, stated_guidance) = sampling()?;
+    let stated = sampling()?;
+    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
         .steps
         .or(stated_steps)

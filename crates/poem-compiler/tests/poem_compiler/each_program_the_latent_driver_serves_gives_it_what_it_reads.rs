@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, InputAxis, Platform, RuntimeInput};
+use poem_ir::{Def, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
 const BOUND: [&str; 9] = [
@@ -417,6 +417,52 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
         opened(entry);
     }
+}
+
+/// A size a program states its release samples a plain request at (`sampling.size`) is one it
+/// serves: whole latents, none past what a lane of its `latents` reads at most, so that a
+/// plain request is never the one refused.
+#[test]
+fn each_stated_size_is_one_the_program_reads() {
+    let mut stating = Vec::new();
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED) {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let Some(size) = meta.pointer("/sampling/size") else {
+            continue;
+        };
+        let side = |key: &str| {
+            size[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{entry}: {size}"))
+        };
+        let (width, height) = (side("width"), side("height"));
+        let f = meta["latent"]["spatial_compression"]
+            .as_u64()
+            .expect("a picture's compression");
+        assert!(
+            width % f == 0 && height % f == 0,
+            "{entry}: its stated {width}x{height} is no whole latent of {f} pixels"
+        );
+        let cells = u32::try_from((width / f) * (height / f)).expect("cells");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for input in trace.inputs.iter().filter(|i| i.name == "latents") {
+            let most = match input.rows {
+                Some(RowCount::Unbounded(most)) => most,
+                Some(rows) => rows.most(),
+                None => None,
+            };
+            assert!(
+                most.is_none_or(|most| cells <= most),
+                "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
+                 its `latents` reads"
+            );
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(stating, ["sd15(size=base)"]);
 }
 
 /// A video denoiser the driver's samplers bind as they bind a picture's: one lane a stream.

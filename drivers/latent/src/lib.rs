@@ -193,17 +193,51 @@ fn encode(
     Ok(out)
 }
 
-/// The release's sampler defaults the model's meta states (`sampling`:
-/// `steps`, `guidance`), each where it states it.
-fn sampling() -> std::result::Result<(Option<u32>, Option<f32>), String> {
-    let meta = inferlet::model::meta_value()?;
-    let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
-    Ok((
-        at("steps")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
-        at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
-    ))
+/// The release's sampler defaults the model's meta states (`sampling`),
+/// each where it states it: what its pipeline samples a request naming
+/// none of them at.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sampling {
+    steps: Option<u32>,
+    guidance: Option<f32>,
+    /// `size`, `{"width", "height"}` in pixels: read by pictures.
+    size: Option<(u32, u32)>,
+}
+
+impl Sampling {
+    fn of(meta: &serde_json::Value) -> std::result::Result<Sampling, String> {
+        let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
+        let size = match at("size") {
+            None => None,
+            Some(size) => {
+                let side = |key: &str| {
+                    (size.get(key))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                };
+                let (Some(width), Some(height)) = (side("width"), side("height")) else {
+                    return Err(format!(
+                        "`sampling.size` is `{{\"width\", \"height\"}}` in pixels, not {size}"
+                    ));
+                };
+                Some((width, height))
+            }
+        };
+        Ok(Sampling {
+            steps: at("steps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok()),
+            guidance: at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
+            size,
+        })
+    }
+}
+
+/// What the bound model's meta states of its release's sampling
+/// ([`Sampling::of`]).
+fn sampling() -> std::result::Result<Sampling, String> {
+    Sampling::of(&inferlet::model::meta_value()?)
 }
 
 /// What the model's latent decodes to, read from its facts in this one
@@ -292,15 +326,25 @@ fn picture_sampling(
     steps: Option<u32>,
     guidance: Option<f32>,
     pinned: u32,
-    (stated_steps, stated_guidance): (Option<u32>, Option<f32>),
+    stated: Sampling,
 ) -> std::result::Result<(u32, f32), ApiError> {
-    let steps = match (steps, pinned, stated_steps) {
+    let steps = match (steps, pinned, stated.steps) {
         (Some(steps), _, _) => steps,
         (None, 1.., _) => pinned,
         (None, 0, Some(stated)) => stated,
         (None, 0, None) => return Err(images::steps_required()),
     };
-    Ok((steps, guidance.or(stated_guidance).unwrap_or(1.0)))
+    Ok((steps, guidance.or(stated.guidance).unwrap_or(1.0)))
+}
+
+/// A picture's size: the request's where it names one, else its release's
+/// the meta states (`sampling.size`), else the API's default.
+fn picture_size(req: &images::ImageRequest, stated: Sampling) -> (u32, u32) {
+    match (req.sized, stated.size) {
+        (true, _) => (req.width, req.height),
+        (false, Some(size)) => size,
+        (false, None) => images::DEFAULT_SIZE,
+    }
 }
 
 async fn serve_image(
@@ -308,11 +352,14 @@ async fn serve_image(
     http: &inferlet::Request,
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let req = if is_form(http) {
+    let mut req = if is_form(http) {
         images::parse_form(http.header("content-type").unwrap_or_default(), &http.body)?
     } else {
         images::parse(&incoming.body)?
     };
+    let stated = sampling().map_err(ApiError::openai_server)?;
+    // (an edit naming no size still takes its first picture's)
+    (req.width, req.height) = picture_size(&req, stated);
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
         reference::Pictures {
@@ -329,7 +376,6 @@ async fn serve_image(
     let pinned = model::schedule()
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
-    let stated = sampling().map_err(ApiError::openai_server)?;
     let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
     let (pngs, trace) = generate(&req, &pictures, template, steps, guidance)
         .await
@@ -807,26 +853,43 @@ mod tests {
     fn a_plain_picture_request_samples_at_what_the_release_states() {
         // a program stating its release's sampling: a request naming
         // neither takes it, one naming either keeps its own
-        let stated = (Some(50), Some(7.5));
+        let stated = Sampling {
+            steps: Some(50),
+            guidance: Some(7.5),
+            size: Some((512, 512)),
+        };
         assert_eq!(picture_sampling(None, None, 0, stated), Ok((50, 7.5)));
         assert_eq!(
             picture_sampling(Some(4), Some(1.0), 0, stated),
             Ok((4, 1.0))
         );
+        let plain = images::parse(&serde_json::json!({"prompt": "x"})).expect("a request");
+        assert_eq!(picture_size(&plain, stated), (512, 512));
+        let sized = images::parse(&serde_json::json!({"prompt": "x", "size": "768x512"}))
+            .expect("a request");
+        assert_eq!(picture_size(&sized, stated), (768, 512));
         // one stating nothing answers as before: no steps is a 400, no
-        // guidance unguided
-        let why = picture_sampling(None, None, 0, (None, None)).unwrap_err();
+        // guidance unguided, no size the API's
+        let none = Sampling::default();
+        let why = picture_sampling(None, None, 0, none).unwrap_err();
         assert!(
             why.message().contains("`steps` is required"),
             "{}",
             why.message()
         );
-        assert_eq!(
-            picture_sampling(Some(30), None, 0, (None, None)),
-            Ok((30, 1.0))
-        );
+        assert_eq!(picture_sampling(Some(30), None, 0, none), Ok((30, 1.0)));
+        assert_eq!(picture_size(&plain, none), images::DEFAULT_SIZE);
         // a pinned schedule counts its own steps over a stated count
         assert_eq!(picture_sampling(None, None, 4, stated), Ok((4, 7.5)));
+        // the meta states a size as its width and height, or it is refused
+        let of =
+            |sampling: serde_json::Value| Sampling::of(&serde_json::json!({"sampling": sampling}));
+        assert_eq!(
+            of(serde_json::json!({"size": {"width": 512, "height": 512}})).map(|s| s.size),
+            Ok(Some((512, 512)))
+        );
+        assert!(of(serde_json::json!({"size": 512})).is_err());
+        assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
     }
 
     #[test]
