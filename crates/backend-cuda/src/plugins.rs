@@ -541,6 +541,11 @@ pub struct LoadedPacks {
     /// Cached primitive `configure(call, dev)` launch plans keyed by [`PrimitivePlanKey`].
     #[cfg(feature = "device")]
     primitive_plans: std::sync::RwLock<HashMap<PrimitivePlanKey, Option<ConcreteLaunchPlan>>>,
+    /// What a spec's `configure` states a call asks ([`Self::stated_scratch`]),
+    /// by the spec and the call as `configure` reads it: a load's fit asks
+    /// the same call at the same rows at every rung and share it weighs.
+    #[cfg(feature = "device")]
+    stated_scratches: std::sync::Mutex<HashMap<(usize, String), StatedScratch>>,
     /// Counter of `attn.paged` calls dispatched through Tier-1 `.poem` `PoemConfigure`.
     attn_paged_dispatches: std::sync::atomic::AtomicU64,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
@@ -606,6 +611,8 @@ impl Default for LoadedPacks {
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            stated_scratches: std::sync::Mutex::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -820,6 +827,8 @@ impl LoadedPacks {
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            stated_scratches: std::sync::Mutex::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -1529,18 +1538,29 @@ impl LoadedPacks {
             &|v, _| rows(v),
         );
         populate_tuning_snapshot(&self.tuning, &mut snap.tuning);
-        poem::star::pattern::eval_configure_variants(cfg, &snap, &dev_snapshot(&self.device))
-            .ok()
-            .flatten()
-            .map_or_else(StatedScratch::default, |plan| StatedScratch {
-                scratch: plan.scratch_bytes,
-                step_plan_pool: plan.step_prepare.as_ref().map_or(0, |prep| {
-                    prep.plan_bytes
-                        .max(64)
-                        .next_multiple_of(256)
-                        .saturating_mul(STEP_PLAN_SLOTS as u64)
-                }),
-            })
+        let key = (idx, snapshot_key(&snap));
+        let memo =
+            |memo: std::sync::MutexGuard<'_, HashMap<_, StatedScratch>>| memo.get(&key).copied();
+        if let Some(stated) = self.stated_scratches.lock().ok().and_then(memo) {
+            return stated;
+        }
+        let stated =
+            poem::star::pattern::eval_configure_variants(cfg, &snap, &dev_snapshot(&self.device))
+                .ok()
+                .flatten()
+                .map_or_else(StatedScratch::default, |plan| StatedScratch {
+                    scratch: plan.scratch_bytes,
+                    step_plan_pool: plan.step_prepare.as_ref().map_or(0, |prep| {
+                        prep.plan_bytes
+                            .max(64)
+                            .next_multiple_of(256)
+                            .saturating_mul(STEP_PLAN_SLOTS as u64)
+                    }),
+                });
+        if let Ok(mut memo) = self.stated_scratches.lock() {
+            memo.insert(key, stated);
+        }
+        stated
     }
 
     #[must_use]
@@ -4996,6 +5016,31 @@ pub(crate) fn build_call_snapshot_from_trace(
     snapshot_of_trace(trace, call, slots, bucket_rows, &|_, shape| {
         shape_rows(shape, bucket)
     })
+}
+
+/// A call as `configure` reads it, every field in one order: what one
+/// `configure` of it answers is all of it (the device is the packs').
+#[cfg(feature = "device")]
+fn snapshot_key(snap: &poem::star::pattern::CallSnapshot) -> String {
+    fn sorted<V: std::fmt::Debug>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
+    format!(
+        "{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        snap.symbol,
+        snap.alt,
+        snap.bucket_rows,
+        snap.fan,
+        sorted(&snap.cols),
+        sorted(&snap.rows),
+        sorted(&snap.backing_rows),
+        sorted(&snap.strides),
+        sorted(&snap.dtypes),
+        sorted(&snap.attrs),
+        sorted(&snap.tuning),
+    )
 }
 
 /// [`build_call_snapshot_from_trace`] with each value's rows as `rows_of`

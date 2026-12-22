@@ -650,10 +650,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let workspace_mb = device.ctx().tuning().gemm_workspace_mb();
     let snapshots = snapshots_of(&boot.trace, &device);
     // (`net`: the scratch main counts, [`net::voxel_scratch`], for the
-    // net's fit; to be deleted with it in 5b)
-    let laid_by = |tokens: u32,
-                   voxels: &Option<poem_compiler::VoxelLadder>,
-                   net: bool|
+    // net's fit; to be deleted with it in 5b). The fit asks one fire's
+    // working set many times over at the same tokens and class rows (the
+    // floor, the rungs, the share, the room left, the net's): each is
+    // laid once, remembered by what it is laid of.
+    let lay = |tokens: u32,
+               voxels: &Option<poem_compiler::VoxelLadder>,
+               net: bool|
      -> std::result::Result<(u64, u32), String> {
         let windowed = Paging::of(boot.page_size, boot.context, boot.slots, 1)
             .ok()
@@ -694,6 +697,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .saturating_add(windowed);
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
         Ok((bytes, launches))
+    };
+    type Laid = std::result::Result<(u64, u32), String>;
+    let laid_memo: std::sync::Mutex<std::collections::HashMap<LaidKey, Laid>> =
+        std::sync::Mutex::default();
+    let laid_by = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool| -> Laid {
+        let key = LaidKey::of(tokens, voxels, net);
+        if let Some(laid) = laid_memo
+            .lock()
+            .ok()
+            .and_then(|memo| memo.get(&key).cloned())
+        {
+            return laid;
+        }
+        let laid = lay(tokens, voxels, net);
+        if let Ok(mut memo) = laid_memo.lock() {
+            memo.insert(key, laid.clone());
+        }
+        laid
     };
     let laid =
         |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| laid_by(tokens, voxels, false);
@@ -3398,6 +3419,33 @@ fn main_seat(
 /// rows do not hold goes as fewer clips, more fires (the batcher seats
 /// clips up to the rows a fire of the class holds, and refuses by name a
 /// request whose own clips pass them), so its need is its seat.
+/// What one fire's working set is laid of in a load's fit: its tokens, its
+/// voxel ladder (every field of it), and whether main's scratch is counted.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LaidKey {
+    tokens: u32,
+    voxels: Option<(u32, Vec<u32>, u32, Vec<u32>)>,
+    net: bool,
+}
+
+impl LaidKey {
+    fn of(tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool) -> LaidKey {
+        LaidKey {
+            tokens,
+            voxels: voxels.as_ref().map(|ladder| {
+                let poem_compiler::VoxelLadder {
+                    max_voxels,
+                    buckets,
+                    max_clips,
+                    class_rows,
+                } = ladder;
+                (*max_voxels, buckets.clone(), *max_clips, class_rows.clone())
+            }),
+            net,
+        }
+    }
+}
+
 /// The token classes a request's pass fires whole that state no length of
 /// it: a class reading token or row inputs, attending, reading no kv
 /// (nothing it reads carries over to a next pass, so no fire cuts it,
