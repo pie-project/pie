@@ -671,9 +671,10 @@ pub(crate) fn admit_pass_media(
                     .saturating_mul(u64::from(clip[2]));
                 if clip_rows > cap {
                     return Err(format!(
-                        "pipeline: indivisible voxel clip of {clip_rows} rows exceeds the \
-                         {} voxel rows a fire holds — this request can never fit on this engine",
-                        limits.max_voxel_rows
+                        "pipeline: lane {}'s indivisible voxel clip {clip:?} of {clip_rows} rows \
+                         exceeds the {} voxel rows a fire holds — this request can never fit on \
+                         this engine",
+                        voxels.lane, limits.max_voxel_rows
                     ));
                 }
             }

@@ -2,7 +2,7 @@ use wasmtime::component::Resource;
 
 use super::context::FireContext;
 use super::{
-    FireWs, PendingFire, Reserved, Switched, TicketReservation, advance_shadow,
+    FireWs, PendingFire, Reserved, Switched, TicketReservation, admit_pass_media, advance_shadow,
     bound_rs_working_sets, every_lane, lora_program_of, open_pipeline, record_submit_failure,
     reserve, rs, settle_and_wait_resident, stamp_lane_facts, stamp_lane_words,
 };
@@ -314,6 +314,13 @@ pub(crate) async fn fire_counted<C: FireContext>(
         Err(error) => return Ok(Err(format!("pipeline: fire attention mask: {error}"))),
     }
     if let Err(refusal) = stamp_lane_facts(ctx, &fwd, &mut req)? {
+        return Ok(Err(refusal));
+    }
+    // Its clips are admitted as a sequence pass's are: one that can never
+    // fit a fire is refused here, by name, not by the scheduler.
+    if let Ok(spec) = crate::engine::get_spec(engine)
+        && let Err(refusal) = admit_pass_media(&req, &[], &spec.limits, false)
+    {
         return Ok(Err(refusal));
     }
     let switched = Switched::of(ctx.resources().get(&fwd)?);

@@ -172,6 +172,29 @@ fn pass_kind(lanes: &[(bool, bool)]) -> Result<(bool, bool), String> {
     Ok((reads_kv, embeds))
 }
 
+/// Whether the host counts a pass's rows, from what its lanes read and
+/// whether it binds the geometry its rows land by (its `embed`, or its
+/// state's positions, slots, lengths, fold or beams). One fact decides a
+/// lane's fire: one that carries state across fires (a kv cache or a
+/// recurrent state) is a sequence lane, fired by its stated sets; the
+/// float fire is a stateless lane's, its rows counted by the host. A
+/// sequence pass that binds no geometry has its rows counted the same way,
+/// from its inputs, and each of its fires folds one slot of its state: a
+/// fire is one element of the state's sequence. One reading a kv cache
+/// states where its rows land, so is refused binding none.
+fn rows_counted(reads_kv: bool, reads_state: bool, binds_geometry: bool) -> Result<bool, String> {
+    if reads_kv && !binds_geometry {
+        return Err(
+            "this pass's lanes read a kv cache and it binds no geometry; a lane reading \
+             a kv cache states where its rows land: bind `embed`, or its state's \
+             positions or slots"
+                .to_string(),
+        );
+    }
+    let sequence = reads_kv || reads_state;
+    Ok(!(sequence && binds_geometry))
+}
+
 fn lane_count(
     stated: Option<usize>,
     bounds: Option<usize>,
@@ -1251,10 +1274,13 @@ impl ProcessCtx {
                 }
             }
             let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-            // A lane that carries state across fires (a kv cache or a
-            // recurrent state) is a sequence lane, fired by its stated sets;
-            // the float fire is a stateless lane's.
-            let counted = if reads_kv || reads_state {
+            let binds_geometry =
+                embed.is_some() || state.as_ref().is_some_and(StateBinding::states_geometry);
+            let counted = match rows_counted(reads_kv, reads_state, binds_geometry) {
+                Ok(counted) => counted,
+                Err(error) => return Ok(Err(error)),
+            };
+            let counted = if !counted {
                 None
             } else if embeds {
                 let Some(ids) = embed_ids else {
@@ -2123,6 +2149,27 @@ mod tests {
             mask: 0,
             readers: Vec::new(),
         }
+    }
+
+    /// A wan2 VAE lane (a recurrent frame cache, its clips' rows, no
+    /// geometry) is counted by the host, one slot a fire, as before a state
+    /// made a lane a sequence lane; mimi's transformer lane (kv, its frames
+    /// a row input, positions and slots bound) and a one-GDN LM (a state,
+    /// its tokens embedded) place their rows by what they bind.
+    #[test]
+    fn a_lane_binding_no_geometry_has_its_rows_counted_by_the_host() {
+        use super::rows_counted;
+        // A stateless pass: the float fire.
+        assert_eq!(rows_counted(false, false, false), Ok(true));
+        assert_eq!(rows_counted(false, false, true), Ok(true));
+        // wan2's VAE lane.
+        assert_eq!(rows_counted(false, true, false), Ok(true));
+        // mimi's transformer lane.
+        assert_eq!(rows_counted(true, false, true), Ok(false));
+        // The one-GDN LM.
+        assert_eq!(rows_counted(false, true, true), Ok(false));
+        let why = rows_counted(true, false, false).unwrap_err();
+        assert!(why.contains("binds no geometry"), "{why}");
     }
 
     #[test]
