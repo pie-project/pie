@@ -1615,7 +1615,9 @@ mod slab_tests {
     // The voxel fit charges each family exactly the ledger the boot holds
     // its walk to: the scratch the fit counts is the ledger's bytes, a walk
     // within the ledger passes, and one byte past any of its slabs is
-    // refused by that slab's name. A token model seats no voxels and is
+    // refused by that slab's name, but one its kernel runs in pieces of
+    // (`gemm::ADAPTIVE`), whose walk lays what it works in, not what the
+    // ledger counts. A token model seats no voxels and is
     // charged none; a slab its take keys by stream is counted once a stream,
     // not once a region that asks it.
     #[cfg(feature = "device")]
@@ -1704,7 +1706,17 @@ mod slab_tests {
                         let mut over = walked.clone();
                         over[at] = (name, bytes + 1);
                         let past = walk_past_ledger(&over, &ledger);
-                        if past.iter().map(|(name, _, _)| *name).ne([*name]) {
+                        let refused: &[&str] =
+                            if crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(name) {
+                                &[]
+                            } else {
+                                &[*name]
+                            };
+                        if past
+                            .iter()
+                            .map(|(name, _, _)| *name)
+                            .ne(refused.iter().copied())
+                        {
                             return Err(format!(
                                 "{entry}: one byte past `{name}` refused as {past:?}"
                             ));
