@@ -374,6 +374,18 @@ pub(crate) fn stream_slabs(
     )]
 }
 
+/// The slabs a kernel runs in pieces of whatever is laid of them: none on
+/// ROCm.
+pub(crate) const ADAPTIVE: &[&str] = &[];
+
+/// The most an [`ADAPTIVE`] slab takes: none on ROCm.
+#[cfg(feature = "device")]
+#[must_use]
+pub(crate) fn adaptive_most(products: &[(u32, u64)]) -> Option<(&'static str, u64)> {
+    let _ = products;
+    None
+}
+
 /// The slabs a product of `m` rows over a `[n, k]` plane of 128-wide FP8
 /// blocks lays a stream: its rows' e4m3 codes and their block scales
 /// (`act_quant::quantized_codes`), and the f32 partials of the most K

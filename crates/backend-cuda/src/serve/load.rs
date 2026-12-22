@@ -1245,6 +1245,33 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         voxels => voxels,
     };
+    // A slab its kernel runs in pieces of (`gemm::ADAPTIVE`) was counted at
+    // what it needs to work; it takes more, to its most, only from the room
+    // the fit left after seating every class.
+    let grant = match voxels.as_ref() {
+        Some(ladder) if derive_voxels => {
+            let budgets = budgets_at(&budget_at(tokens), &voxels);
+            let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?;
+            let total = |grant: u64| -> u64 {
+                voxel_slabs_granted(
+                    &boot.trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    workspace_mb,
+                    snapshots,
+                    grant,
+                )
+                .values()
+                .sum()
+            };
+            let wanted = total(u64::MAX).saturating_sub(total(0));
+            let seated = working(tokens, &voxels)
+                .saturating_add(crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes());
+            wanted.min(voxel_room.saturating_sub(seated))
+        }
+        _ => 0,
+    };
     let cache_room = (boot.slots == 0).then(|| {
         let seat = voxels.as_ref().map_or(0, |ladder| {
             crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
@@ -1252,6 +1279,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         after_weights
             .saturating_sub(working(tokens, &voxels))
             .saturating_sub(seat)
+            .saturating_sub(grant)
     });
     if tokens != asked_tokens {
         boot.budget = budget_at(tokens);
@@ -1388,6 +1416,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         timed_at_open,
         desugared_single_token,
         desugared_lane_tokens,
+        grant,
     })
 }
 
@@ -1436,7 +1465,11 @@ impl Shell {
             timed_at_open,
             desugared_single_token,
             desugared_lane_tokens,
+            grant,
         } = bake(&mut boot)?;
+        // (only a device lays the slabs it grants)
+        #[cfg(not(feature = "device"))]
+        let _ = grant;
         // What shapes this deployment's bodies, beside the engine build
         // the record's key carries ([`super::measured`]).
         let bodies_shape = super::measured::bodies_shape(
@@ -2542,13 +2575,14 @@ impl Shell {
         #[cfg(feature = "device")]
         let placed = match placed {
             Some(placed) if boot.voxels.is_some() => {
-                let slabs = voxel_slabs(
+                let slabs = voxel_slabs_granted(
                     &shell.trace,
                     &shell.compiled,
                     &shell.budgets,
                     &shell.packs,
                     shell.device.ctx().tuning().gemm_workspace_mb(),
                     shell.rs_snapshots(),
+                    grant,
                 );
                 let streams: Vec<usize> = std::iter::once(shell.device.stream())
                     .chain(shell.device.side_streams())
@@ -2910,6 +2944,9 @@ pub(super) struct Baked {
     pub(super) timed_at_open: Vec<String>,
     pub(super) desugared_single_token: Option<u8>,
     pub(super) desugared_lane_tokens: bool,
+    /// What the voxel fit left after its seats for the slabs a kernel runs
+    /// in pieces of to take past their need (`gemm::ADAPTIVE`).
+    pub(super) grant: u64,
 }
 
 /// `f` of each of `items`, in their order, over the host's threads: each

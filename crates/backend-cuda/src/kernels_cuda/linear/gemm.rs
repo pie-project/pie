@@ -17,19 +17,19 @@ pub(crate) mod cublas;
 /// The plane an anchored region's unfused leg lands its products in.
 pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
 /// The most scratch the unfused leg's products take at once.
+#[cfg(feature = "device")]
 pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
 /// A bias of zeros, one a column: the twin's, its products already biased.
 pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
 /// cuBLASLt's workspace, one a stream.
 pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 
-/// The slabs a product asks one a stream, each at its most: the unfused
-/// leg's products at the most any of `products` (each its rows and its
-/// weight's rows) takes ([`anchor_bytes`]), a zero bias as wide as the
-/// widest product (`widest` bf16 columns), and cuBLASLt's workspace
-/// (`workspace_mb`, the tuning's). What a size-only walk of products lays,
-/// so what a voxel fit counts beside the slabs a dispatch states at its
-/// rows.
+/// The slabs a product asks one a stream: the unfused leg's products at
+/// what it needs to work, one row of the widest of `products` (each its
+/// rows and its weight's rows; [`adaptive_most`] is the most it takes), a
+/// zero bias as wide as the widest product (`widest` bf16 columns), and
+/// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
+/// counts beside the slabs a dispatch states at its rows.
 #[must_use]
 pub(crate) fn stream_slabs(
     workspace_mb: u32,
@@ -38,7 +38,7 @@ pub(crate) fn stream_slabs(
 ) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
     use crate::dispatch::Laid;
     let anchored = (products.iter())
-        .map(|&(m, wide)| anchor_bytes(m, wide))
+        .map(|&(_, wide)| wide * 4)
         .max()
         .unwrap_or(0);
     [
@@ -47,11 +47,30 @@ pub(crate) fn stream_slabs(
         (LT_WORKSPACE, u64::from(workspace_mb) << 20, Laid::Stream),
     ]
 }
+/// The slabs a kernel runs in pieces of whatever is laid of them (the
+/// unfused leg's products, `cublas::unfused`, runs a product in runs of the
+/// rows its slab holds): a fit charges each at what it needs to work
+/// ([`stream_slabs`]), and it takes more only from the room the fit leaves.
+pub(crate) const ADAPTIVE: &[&str] = &[ANCHOR_PRODUCTS];
+
+/// The most an [`ADAPTIVE`] slab of a stream takes for `products` (each
+/// its rows and its weight's rows): the unfused leg's at the widest of
+/// them ([`anchor_bytes`]).
+#[cfg(feature = "device")]
+#[must_use]
+pub(crate) fn adaptive_most(products: &[(u32, u64)]) -> Option<(&'static str, u64)> {
+    (products.iter())
+        .map(|&(m, wide)| anchor_bytes(m, wide))
+        .max()
+        .map(|most| (ANCHOR_PRODUCTS, most))
+}
+
 /// What the unfused leg of a product of `m` rows against a weight of `wide`
 /// rows (its parts' columns together) takes of [`ANCHOR_PRODUCTS`]: a run
 /// of whole rows within [`UNFUSED_BYTES`], at least one, of f32 products
 /// (`cublas::unfused`, which runs a wider product in such runs and asks no
 /// more than the slab laid).
+#[cfg(feature = "device")]
 #[must_use]
 pub(crate) fn anchor_bytes(m: u32, wide: u64) -> u64 {
     let row = wide * 4;
