@@ -458,6 +458,10 @@ def p_image(c, kv = dtype.bf16):
         s,
         forward,
         meta = published(c, {
+            # Its release reads the prompt's ids whole, uncut and unpadded,
+            # its mask all ones (diffusers@64e6f041 modular_pipelines/
+            # p_image_oss/encoders.py:161, :104).
+            "text": {"max_tokens": "none", "pad": "none"},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,

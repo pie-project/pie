@@ -145,8 +145,9 @@ pub fn prompted(
         let roles = (model::role("bos"), model::role("eos"));
         template.tokens(prompt, roles, inferlet::pieces::encode_marked)
     };
+    let suffix = template.suffix(model::role("eos"), inferlet::pieces::encode_marked)?;
     Ok(
-        (encode(pipe, context, texts, read, template.drop, trace)?.into_iter())
+        (encode(pipe, context, texts, read, &suffix, template.drop, trace)?.into_iter())
             .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
             .collect(),
     )

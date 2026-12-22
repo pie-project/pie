@@ -256,6 +256,11 @@ def hunyuan3_image(c, kv = None):
         forward,
         precisions = precisions,
         meta = {
+            # Its release writes the prompt into its chat unpadded and uncut
+            # (HunyuanImage-3.0@6e9113a6, hunyuan_image_3/
+            # tokenization_hunyuan_image_3.py:1441-1446, `encode_general(...,
+            # add_pad=False)`).
+            "text": {"max_tokens": "none", "pad": "none"},
             "latent": {
                 "channels": c.latent_channels,
                 "spatial_compression": c.spatial_compression,

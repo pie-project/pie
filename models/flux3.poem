@@ -370,8 +370,12 @@ def flux3(c, kv = dtype.bf16):
             },
             # Its release reads a prompt padded out to a multiple of 80 rows
             # (right-padded, the pads' keys masked, every pad read at
-            # position 1) under 4096, and denoises over every row.
-            "text": {"max_tokens": 4096, "pad": {"multiple": 80, "position": 1}},
+            # position 1) under 8192, cutting the whole chat text at its end,
+            # and denoises over every row: ml-resources/flux-3-image-klein@
+            # 7b0a59cc config.json:24-25, `"pad_multiple": 80, "max_tokens":
+            # 8192`; diffusers@64e6f041 modular_pipelines/flux3/encoders.py:
+            # 201 (8192), :262-272 (the cut, the right pads), :279 (position 1).
+            "text": {"max_tokens": 8192, "cut": "end", "pad": {"multiple": 80, "position": 1}},
         }),
     )
 

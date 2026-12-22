@@ -324,8 +324,12 @@ def stable_audio(c):
                 "guidance": "cfg",
             },
             "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch},
-            # The release's T5 tokenizer cuts a prompt at 128 tokens.
-            "text": {"max_tokens": c.prompt_tokens},
+            # The release's T5 tokenizer cuts a prompt at 128 tokens and pads
+            # it there (diffusers@64e6f041 pipelines/stable_audio/
+            # pipeline_stable_audio.py:147-152), masks the pads in its encoder
+            # (:173-177) and zeroes their rows (:241-243), which its `context`
+            # rows read as zeros: no pad token's row.
+            "text": {"max_tokens": c.prompt_tokens, "cut": "end", "pad": "none"},
             "schedule": {"kind": "v", "shift": 1.0, "train_steps": 1, "sigma_data": 1.0},
             # The release pipeline's defaults: 100 steps at guidance 7. Its
             # scheduler is DPM-Solver++ 3M SDE; this samples the deterministic

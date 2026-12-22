@@ -312,6 +312,12 @@ def qwen_image(c, kv = dtype.bf16):
         s,
         forward,
         meta = published(c, {
+            # Its release pads a batch's prompts to the longest, uncut
+            # (diffusers@64e6f041 modular_pipelines/qwenimage21/encoders.py:92),
+            # drops the pads, re-pads with zeros under a mask (:120-133), and
+            # the denoiser masks those keys (transformer_qwenimage21.py:
+            # 289-292): a prompt is read unpadded.
+            "text": {"max_tokens": "none", "pad": "none"},
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",
