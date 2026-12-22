@@ -360,7 +360,7 @@ pub fn split_qkv(
 /// (`linear::gemm::Out::Split`).
 #[must_use]
 pub fn split_rows_bf16_fire() -> Fire {
-    Fire::at("gather/deinterleave.metal", "split_rows_bfloat16")
+    Fire::at("gather/deinterleave.metal", "split_rows_b16")
 }
 
 pub fn split_rows(
