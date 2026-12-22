@@ -832,6 +832,9 @@ pub enum VoxelNeed {
 pub struct ClassNeed {
     pub class: usize,
     pub input: String,
+    /// The voxel inputs it reads, by id (an input as stated: another
+    /// reading's of the same name stated otherwise is another).
+    pub read: Vec<u32>,
     pub need: Option<VoxelNeed>,
     pub unbounded: Option<u64>,
 }
@@ -951,7 +954,9 @@ impl VoxelNeed {
 #[must_use]
 pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
     let classes = compiled.classes.classes.len();
-    // Each voxel input: its name, width, stated rows and readers.
+    // Each voxel input: its name, width, stated rows, lanes, id (the input
+    // as stated: a reading stating it otherwise reads another of the same
+    // name) and readers.
     let mut inputs: Vec<VoxelInput> = Vec::new();
     let mut patched: Vec<(u32, ClassSet)> = Vec::new();
     for (at, decl) in trace.values.iter().enumerate() {
@@ -971,6 +976,7 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                     width,
                     named.rows,
                     named.lanes.unwrap_or(1),
+                    id,
                     readers,
                 ));
             }
@@ -1001,6 +1007,8 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
             ))
         })
         .collect();
+    // The lanes of an input one pass never cut carries, where it states them.
+    let uncut = |id: u32| trace.inputs.get(id as usize).and_then(|input| input.lanes);
     let mut needs: Vec<Option<ClassNeed>> = vec![None; classes];
     for (class, slot) in needs.iter_mut().enumerate() {
         let read = inputs.iter().find(|(.., readers)| readers.contains(class));
@@ -1009,16 +1017,28 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
             continue;
         }
         let input = read.map_or_else(|| "patches".to_string(), |(name, ..)| name.clone());
+        let read_ids: Vec<u32> = (inputs.iter())
+            .filter(|(.., readers)| readers.contains(class))
+            .map(|(_, _, _, _, id, _)| *id)
+            .collect();
         // An exact count is the rows the clip's tokens are: its patches,
         // each its grid's volume of voxels, where it reads a token grid.
         let volume = patches.map_or(1, |(volume, _)| u64::from(*volume));
         // (a pass that is never cut carries `lanes` lanes of it together:
         // a fire of it reads them all)
-        let stated = read.and_then(|(_, _, rows, lanes, _)| match rows {
+        let stated = read.and_then(|(_, _, rows, lanes, ..)| match rows {
             Some(poem_ir::RowCount::Exact(n)) => Some(VoxelNeed::PerLane(
                 u64::from(*n) * volume * u64::from(*lanes),
             )),
-            Some(poem_ir::RowCount::Most(n)) => {
+            // (a class attending its patches, of a pass a fire may cut, is
+            // read a token at a time, whatever most its input states: that
+            // bounds a lane's tokens; a pass never cut is read whole)
+            Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::MultipleUpTo { .. })
+                if patches.is_some() && read.is_some_and(|(.., id, _)| uncut(*id).is_none()) =>
+            {
+                None
+            }
+            Some(poem_ir::RowCount::Most(n) | poem_ir::RowCount::MultipleUpTo { most: n, .. }) => {
                 Some(VoxelNeed::PerLane(u64::from(*n) * u64::from(*lanes)))
             }
             Some(poem_ir::RowCount::Tiled { most, tile }) => Some(VoxelNeed::Tiled {
@@ -1030,10 +1050,11 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));
         let unbounded = read
             .filter(|(_, _, rows, ..)| matches!(rows, Some(poem_ir::RowCount::Unbounded(_))))
-            .map(|(_, _, _, lanes, _)| least_clip(trace, compiled, class) * u64::from(*lanes));
+            .map(|(_, _, _, lanes, ..)| least_clip(trace, compiled, class) * u64::from(*lanes));
         *slot = Some(ClassNeed {
             class,
             input,
+            read: read_ids,
             need,
             unbounded,
         });
@@ -1063,8 +1084,9 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
 }
 
 /// A voxel input of a program: its name, width, stated rows, the lanes a
-/// pass carries of it and the classes reading it.
-type VoxelInput = (String, u32, Option<poem_ir::RowCount>, u32, ClassSet);
+/// pass carries of it, its id (the input as stated: a reading stating it
+/// otherwise reads another of the same name) and the classes reading it.
+type VoxelInput = (String, u32, Option<poem_ir::RowCount>, u32, u32, ClassSet);
 
 /// A voxel output: its name, width, scale over its class's input and the
 /// classes making it.
@@ -1089,22 +1111,24 @@ fn derive<T: Copy>(
             if !needs[class].as_ref().is_some_and(&open) {
                 continue;
             }
-            let need_of = |name: &str, width: u32| {
+            // (the need of a class reading the input stated so: by its id,
+            // not its name, which another reading may state otherwise)
+            let need_of = |read: &dyn Fn(&str, u32, u32) -> bool| {
                 inputs
                     .iter()
-                    .filter(|(n, w, ..)| n == name && *w == width)
+                    .filter(|(n, w, _, _, id, _)| read(n, *w, *id))
                     .flat_map(|(.., readers)| readers.iter())
                     .find_map(|other| needs[other].as_ref().and_then(&get))
             };
             let shared = inputs
                 .iter()
                 .filter(|(.., readers)| readers.contains(class))
-                .find_map(|(name, width, ..)| need_of(name, *width));
+                .find_map(|(_, _, _, _, id, _)| need_of(&|_, _, other| other == *id));
             let fed = || {
                 made.iter()
                     .filter(|(.., makers)| makers.contains(class))
                     .find_map(|(name, width, scale, _)| {
-                        need_of(name, *width).map(|need| under(need, *scale))
+                        need_of(&|n, w, _| n == name && w == *width).map(|need| under(need, *scale))
                     })
             };
             // (it reads what another makes, at that one's scale over its own
