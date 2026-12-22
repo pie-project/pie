@@ -332,13 +332,13 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    # The context it serves, 4096 tokens: a sequence holds its clip's
-    # memory (the encoder's `max_src` rows of a 30 s window) beside its
-    # prompt and transcript, which the route asks for at up to 32 tokens
-    # and 16 a second (512 of a whole window), past what its decoder's
-    # `max_tgt` positions index. Its config's `max_target_positions` (448)
-    # bounds the tokens alone, and would read as a context that holds not
-    # even the memory.
+    # The context it serves, 4096 tokens: the encoder's rows (the memory,
+    # `max_src` of a 30 s window) and the decoder's tokens (its prompt and
+    # the transcript the route asks for, up to 32 tokens and 16 a second,
+    # 512 of a whole window, past the `max_tgt` its positions index) each
+    # fill a set of their own, and the context holds the larger. Its
+    # config's `max_target_positions` (448) bounds the tokens alone, and
+    # would read as a context that holds not even the memory.
     meta = {
         "context": 4096,
         "audio": {

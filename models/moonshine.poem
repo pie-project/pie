@@ -207,10 +207,11 @@ def moonshine(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    # The context it serves, 4096 tokens: a sequence holds its clip's
-    # memory (the stem's rows, 2665 of its longest clip, 64 s) beside its
-    # prompt and transcript, which the route asks for at up to 32 tokens
-    # and 16 a second, past its release's 6.5. Its config's
+    # The context it serves, 4096 tokens: the encoder's rows (the memory,
+    # the stem's, 2665 of its longest clip, 64 s) and the decoder's tokens
+    # (its prompt and the transcript the route asks for, up to 32 tokens
+    # and 16 a second, past its release's 6.5) each fill a set of their
+    # own, and the context holds the larger. Its config's
     # `max_position_embeddings` (194) reads as a context, and is none: it
     # holds not even a 6 s clip's memory, and the decoder's positions are
     # rotary, which Transformers computes for any length (its `generate`
