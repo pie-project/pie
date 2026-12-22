@@ -248,7 +248,7 @@ impl FrameGrid {
 fn clip_refusal(
     grid: &FrameGrid,
     (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
-    asked: u32,
+    (asked, tile): (u32, Option<u32>),
     default: bool,
     mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
 ) -> std::result::Result<Option<ApiError>, Failed> {
@@ -266,7 +266,7 @@ fn clip_refusal(
         grid.at(asked).0,
         default,
         most,
-        largest.map(|at| step.named(at)),
+        largest.map(|at| (step.named(at), crate::larger(at, tile))),
         (step.smallest(latents), &refused),
     )))
 }
@@ -276,15 +276,16 @@ fn clip_refusal(
 /// frames that fit at this size, on `frames`, where `most` periods do
 /// (`default`: the clip a request naming no `frames` gets); else, on
 /// `size`, that no clip of this size fits, and the `largest` size in its
-/// shape the shortest clip fits at, or, where not even the `smallest`
-/// does, that no size would and more memory would.
+/// shape the shortest clip fits at (and, smaller than a decode tile, that
+/// more memory would draw larger), or, where not even the `smallest` does,
+/// that no size would and more memory would.
 fn too_long(
     grid: &FrameGrid,
     (width, height): (u32, u32),
     frames: u32,
     default: bool,
     most: Option<u32>,
-    largest: Option<String>,
+    largest: Option<(String, &str)>,
     (smallest, refused): (String, &ApiError),
 ) -> ApiError {
     let why = refused.message();
@@ -305,11 +306,11 @@ fn too_long(
                 "frames",
             )
         }
-        (None, Some(largest)) => invalid(
+        (None, Some((largest, more))) => invalid(
             format!(
                 "no clip of {width}x{height} fits this deployment, not even its shortest, of \
                  {shortest} frames; it draws a clip of {shortest} frames at most {largest} in \
-                 this shape: ask for a `size` of at most {largest}"
+                 this shape: ask for a `size` of at most {largest}{more}"
             ),
             "size",
         ),
@@ -718,7 +719,7 @@ pub async fn generate(
     let refusal = clip_refusal(
         &grid,
         (step, (width, height), (lw, lh)),
-        asked,
+        (asked, tiling.map(|tiling| tiling.latents())),
         req.frames.is_none(),
         |k, (w, h)| {
             if let Some(refused) = unseated(grid.at(k), (w, h)) {
@@ -1120,7 +1121,7 @@ mod tests {
         let check = |max: u32, default: bool| {
             let mut probes = 0;
             let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
-            let refusal = clip_refusal(&grid, at, asked, default, |k, size| {
+            let refusal = clip_refusal(&grid, at, (asked, None), default, |k, size| {
                 probes += 1;
                 let rows = rows(k, size);
                 Ok((rows > max)

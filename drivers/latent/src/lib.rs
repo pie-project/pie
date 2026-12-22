@@ -505,16 +505,33 @@ pub(crate) fn decode_refusal(
 const MORE_MEMORY: &str =
     "more memory would ([engine.memory] budget_device, or a larger card), not a smaller `size`";
 
+/// What a size drawn smaller than one of the release's decode tiles adds:
+/// memory, not the request, is what bounds it.
+const MORE_MEMORY_LARGER: &str =
+    "; more memory would draw larger ([engine.memory] budget_device, or a larger card)";
+
+/// What follows the largest size drawn, `latents` of it, where `tile` (the
+/// latents of one of the release's decode tiles, where its meta states
+/// them) is more: [`MORE_MEMORY_LARGER`].
+fn larger(latents: (u32, u32), tile: Option<u32>) -> &'static str {
+    match tile {
+        Some(tile) if latents.0.saturating_mul(latents.1) < tile => MORE_MEMORY_LARGER,
+        _ => "",
+    }
+}
+
 /// The refusal of a picture asked at `asked` pixels (`default`: the size a
 /// request naming no `size` gets, its release's or its first picture's),
 /// drawn at `latents` (each side a multiple of `step`'s grid), where
 /// `refusal` ([`SizeStep::largest_in_shape`]) refuses it: the largest size
 /// in its shape that is drawn, in pixels, each side a multiple of the
-/// step; else, where not even the smallest is, that no size is.
+/// step (and, smaller than one decode `tile`, that more memory would draw
+/// larger: [`larger`]); else, where not even the smallest is, that no size
+/// is.
 fn size_refusal(
     step: SizeStep,
     asked: (u32, u32),
-    default: bool,
+    (default, tile): (bool, Option<u32>),
     latents: (u32, u32),
     mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
 ) -> std::result::Result<Option<ApiError>, Failed> {
@@ -529,10 +546,11 @@ fn size_refusal(
     };
     let message = match step.largest_in_shape(latents, refusal)? {
         Some(most) => {
+            let more = larger(most, tile);
             let most = step.named(most);
             format!(
                 "this deployment draws at most {most} in this shape; {asked}: ask for a `size` \
-                 of at most {most}"
+                 of at most {most}{more}"
             )
         }
         None => format!(
@@ -877,7 +895,8 @@ async fn generate(
             sample.shape = sampler::Shape::Clip(lat);
         }
     };
-    let refusal = size_refusal(step, asked, !req.sized, (lw, lh), |(w, h)| {
+    let tile = tiling.map(|tiling| tiling.latents());
+    let refusal = size_refusal(step, asked, (!req.sized, tile), (lw, lh), |(w, h)| {
         for &(reading, most) in &bounds {
             if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
                 return Ok(Some(refused));
@@ -1156,7 +1175,7 @@ mod tests {
         let check = |step: SizeStep, asked: (u32, u32), seat: u32, fire: u32| {
             let mut probes = 0;
             let latents = (asked.0 / 8, asked.1 / 8);
-            let refusal = size_refusal(step, asked, false, latents, |(w, h)| {
+            let refusal = size_refusal(step, asked, (false, None), latents, |(w, h)| {
                 probes += 1;
                 assert!(
                     w % step.grid == 0 && h % step.grid == 0,
@@ -1249,7 +1268,7 @@ mod tests {
             size_refusal(
                 SizeStep { sc: 16, grid: 1 },
                 (1024, 1024),
-                false,
+                (false, Some(qwen.latents())),
                 (64, 64),
                 |(w, h)| Ok(decode_refusal(Some(qwen), Some(seat), 1, w * h)),
             )
@@ -1263,9 +1282,22 @@ mod tests {
         // A seat of a tile or more reads it a tile a fire: drawn.
         assert_eq!(check(256), None);
         // Less: what it decodes whole, at most 2x2 latents of 8, is named
-        // as the size, before anything is denoised.
+        // as the size, before anything is denoised, and, less than a tile,
+        // that memory bounds it.
         let said = check(8).expect("past the seat, no tile");
-        assert!(said.contains("draws at most 32x32 in this shape"), "{said}");
+        assert!(
+            said.ends_with(
+                "draws at most 32x32 in this shape; 1024x1024 was asked: ask for a `size` of at \
+                 most 32x32; more memory would draw larger ([engine.memory] budget_device, or a \
+                 larger card)"
+            ),
+            "{said}"
+        );
+        // A size drawn of a tile or more names none: 512x512 (1024
+        // latents, a denoiser's seat) is past the 256 a tile reads.
+        assert_eq!(larger((32, 32), Some(qwen.latents())), "");
+        assert_eq!(larger((15, 17), Some(qwen.latents())), MORE_MEMORY_LARGER);
+        assert_eq!(larger((2, 2), None), "");
         // Not even one latent: no size would, memory would.
         let said = check(0).expect("no latent seated");
         for figure in [
