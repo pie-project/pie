@@ -4,8 +4,7 @@
 //! pack's `fused.rmsnorm`: each row answers on the device what the host
 //! answers of it.
 
-use crate::common_dit::{Rig, WIDTH, Weights, attach, frame, lane};
-use engine::Engine;
+use crate::common_dit::{Rig, WIDTH, Weights, attach, lane};
 use poem::ops::elemwise::{rmsnorm, rmsnorm_per_head};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_ir::InputAxis;
@@ -54,12 +53,7 @@ fn an_f32_rmsnorm_answers_what_the_host_answers() {
         .collect();
     rig.publish(h.instance, 0, &x);
     rig.publish(h.instance, 1, &[0.3]);
-    rig.engine
-        .submit(&frame(
-            vec![lane(&rig, 0, &h, "image", 0)],
-            vec![attach(0, &h)],
-        ))
-        .expect("fires");
+    rig.fire(vec![lane(&rig, 0, &h, "image", 0)], vec![attach(0, &h)]);
     let got = rig.take(h.instance, 3);
     let (row_w, head_w) = (weights.get("row.weight"), weights.get("head.weight"));
     for r in 0..rows as usize {

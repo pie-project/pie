@@ -5,8 +5,7 @@
 //! reserve at least those, past what the lanes' logit readouts alone
 //! reserve, and serves one such lane alone.
 
-use crate::common_dit::{Rig, WIDTH, Weights, attach, frame, lane};
-use engine::Engine;
+use crate::common_dit::{Rig, WIDTH, Weights, attach, lane};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight, ops, trace_hybrid};
 use poem_ir::{InputAxis, RowCount};
 
@@ -65,12 +64,11 @@ fn a_float_lane_the_program_bounds_is_reserved_and_served_alone() {
     rig.publish(handles.instance, 0, &latents);
     rig.publish(handles.instance, 1, &[0.3]);
     rig.publish(handles.instance, 2, &vec![0.0; (ROWS * 2) as usize]);
-    rig.engine
-        .submit(&frame(
-            vec![lane(&rig, 0, &handles, "text", 0)],
-            vec![attach(0, &handles)],
-        ))
-        .expect("a lane of the rows the program states fires alone");
+    // A lane of the rows the program states fires alone.
+    rig.fire(
+        vec![lane(&rig, 0, &handles, "text", 0)],
+        vec![attach(0, &handles)],
+    );
     // The fixture's epilogue answers the latents past the velocity, 2x.
     let got = rig.take(handles.instance, 3);
     let want: Vec<f32> = latents.iter().map(|x| 3.0 * x).collect();

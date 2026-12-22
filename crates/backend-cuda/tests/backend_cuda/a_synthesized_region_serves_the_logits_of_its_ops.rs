@@ -45,12 +45,6 @@ impl Drop for Scratch {
     }
 }
 
-fn fnv(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
-}
-
 /// A bf16 (f32 where the plan states one) checkpoint of `trace`'s own
 /// planes, seeded by name: norms near one, the rest small.
 fn write_checkpoint(path: &Path, trace: &Trace) {
@@ -66,18 +60,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
         };
         let count: usize = param.shape.iter().product::<u64>() as usize;
         let norm = crate::common::is_norm_plane(&param.name);
-        let mut seed = fnv(&param.name);
-        let mut bytes = Vec::with_capacity(count * if wide { 4 } else { 2 });
-        for _ in 0..count {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
-            if wide {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            } else {
-                bytes.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
-            }
-        }
+        let bytes = crate::common::seeded_plane(&param.name, count, norm, wide);
         writer
             .add(
                 param.name.as_str(),
