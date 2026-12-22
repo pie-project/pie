@@ -20,14 +20,7 @@ impl SlotPool {
     pub fn budget_room(&self) -> u32 {
         self.budget
             .as_ref()
-            .and_then(|budget| {
-                let guest = budget
-                    .guest
-                    .iter()
-                    .map(|&shape| self.shape_chunks(shape))
-                    .sum();
-                budget.chunks(guest)
-            })
+            .and_then(StateBudget::chunks)
             .map_or(u32::MAX, |chunks| chunks.saturating_sub(self.held))
     }
 

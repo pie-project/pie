@@ -556,7 +556,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         }
         ShardEvent::CapacityChanged {
             target_capacity_pages,
-            guest_chunks,
             pinned_pages,
             max_fire_tokens,
             pressure,
@@ -565,7 +564,6 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
             if let Some(cb) = capacity {
                 cb(CapacityUpdate {
                     target_capacity_pages,
-                    guest_chunks,
                     pinned_pages,
                     max_fire_tokens,
                     pressure,
