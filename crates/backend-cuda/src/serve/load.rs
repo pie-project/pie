@@ -1545,6 +1545,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // the context), a clip; else main's sequences at the context.
             let picture = picture_of(lengths.as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
+            // (what main's plan seats a lane of each stated input, told its
+            // drivers where the net is taken, as the load's own plan is)
+            let class_rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
+                let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
+                (0..count)
+                    .map(|class| {
+                        (ladder.class_rows.get(class).copied())
+                            .filter(|&rows| rows > 0)
+                            .unwrap_or(ladder.max_voxels)
+                    })
+                    .collect()
+            });
+            let seated = net::main_seated(&classes, &class_rows, *tokens, &boot.trace.inputs);
             Some((
                 rows,
                 voxels,
@@ -1554,6 +1567,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 sequences,
                 silent_passes,
                 stated,
+                seated,
             ))
         }
         None => None,
@@ -1562,7 +1576,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
             Ok((tokens, voxels, classes, seated)),
-            Some((r, net_voxels, net_slots, main, picture, sequences, silent_passes, stated)),
+            Some((
+                r,
+                net_voxels,
+                net_slots,
+                main,
+                picture,
+                sequences,
+                silent_passes,
+                stated,
+                net_seated,
+            )),
         ) => {
             let (voxels, slots, mut ours) = served_of(
                 tokens,
@@ -1615,18 +1639,18 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                          (the net), every voxel class at {r} rows beside a {} token top",
                         net_tokens
                     );
-                    (net_tokens, net_voxels, net_slots, Vec::new(), true)
+                    (net_tokens, net_voxels, net_slots, net_seated, true)
                 }
             }
         }
-        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, ..))) => {
+        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, .., net_seated))) => {
             tracing::warn!(
                 "the voxel fit refuses this card where main's fits ({why}); this load is \
                  served main's fit (the net), every voxel class at {r} rows beside a {} \
                  token top",
                 net_tokens
             );
-            (net_tokens, net_voxels, net_slots, Vec::new(), true)
+            (net_tokens, net_voxels, net_slots, net_seated, true)
         }
         (Ok((tokens, voxels, classes, seated)), None) => {
             let (voxels, slots, _) = served_of(

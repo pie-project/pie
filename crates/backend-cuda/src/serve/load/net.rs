@@ -309,6 +309,57 @@ pub(super) fn lane_carries(
         .collect()
 }
 
+/// What main's plan seats a lane of each input stating its most, where
+/// that is less (`(input, stated, seated)`, as the load's own plan states
+/// its seats to its drivers, so they refuse a larger request by name with
+/// the size that serves): the least any class reading it carries at
+/// main's `rows` (by class) over its growth, a class attending patches no
+/// more than the `top`'s tokens. Main reads a tiled input whole, so its
+/// own limit is what its rows hold, a tile no wider. Only downwards: an
+/// input main carries whole, or stating an exact count, is left as it
+/// states.
+pub(super) fn main_seated(
+    classes: &[super::VoxelClass],
+    rows: &[u32],
+    top: u32,
+    inputs: &[GuestInput],
+) -> Vec<(usize, RowCount, RowCount)> {
+    (inputs.iter().enumerate())
+        .filter_map(|(id, input)| {
+            let stated = input.rows?;
+            let most = u64::from(stated.most()?);
+            let carried = (classes.iter())
+                .filter(|class| class.read.contains(&id))
+                .map(|class| {
+                    let (n, d) = class.growth;
+                    let rows = u64::from(rows.get(class.class).copied().unwrap_or(0));
+                    let carried = rows * u64::from(d) / u64::from(n.max(1));
+                    match class.need {
+                        Some(VoxelNeed::PerToken(n, d)) => {
+                            carried.min(u64::from(top) * u64::from(n) / u64::from(d.max(1)))
+                        }
+                        _ => carried,
+                    }
+                })
+                .min()?;
+            let carried = u32::try_from(carried).ok().filter(|_| carried < most)?;
+            let seated = match stated {
+                RowCount::Most(_) => RowCount::Most(carried),
+                RowCount::MultipleUpTo { multiple, .. } => RowCount::MultipleUpTo {
+                    multiple,
+                    most: carried / multiple.max(1) * multiple,
+                },
+                RowCount::Tiled { tile, .. } => RowCount::Tiled {
+                    most: carried,
+                    tile: tile.min(carried),
+                },
+                _ => return None,
+            };
+            Some((id, stated, seated))
+        })
+        .collect()
+}
+
 /// The voxel inputs `trace` reads that state no rows a lane, neither a
 /// bound nor that its release states none (`rows = unbounded()`), by
 /// name: what a request can be refused on there the net cannot compare,
@@ -467,6 +518,80 @@ mod tests {
         assert_eq!(worse(&ours, &main, u64::MAX), None);
         // and the request narrower is netted
         assert!(worse(&main, &ours, u64::MAX).is_some());
+    }
+
+    /// A load served main's plan states what that plan seats a lane of
+    /// each input, so its driver refuses a larger request by name: the
+    /// A40's 2048² picture (16384 latents, `most(65536)`) past the 3656
+    /// rows main's class holds failed in the engine. Each bound is the
+    /// least its readers carry, a patch class's no more than the top's
+    /// tokens; a tiled input main reads whole; an input main carries whole,
+    /// or exact, keeps what it states.
+    #[test]
+    fn mains_plan_seats_each_stated_input_at_what_its_rows_carry() {
+        let input = |rows| GuestInput {
+            name: String::new(),
+            rows: Some(rows),
+            lanes: None,
+        };
+        let inputs = [
+            input(RowCount::Most(65536)),
+            input(RowCount::Tiled {
+                most: 65536,
+                tile: 4096,
+            }),
+            input(RowCount::Most(512)),
+            input(RowCount::Exact(77)),
+            input(RowCount::MultipleUpTo {
+                multiple: 32,
+                most: 4096,
+            }),
+        ];
+        let grown = |at, growth, need, read| VoxelClass {
+            growth,
+            ..class(at, Some(need), read)
+        };
+        let classes = [
+            grown(0, (1, 1), VoxelNeed::PerLane(65536), vec![0]),
+            grown(1, (4, 1), VoxelNeed::PerToken(1, 1), vec![0]),
+            grown(
+                2,
+                (8, 1),
+                VoxelNeed::Tiled {
+                    most: 65536,
+                    tile: 4096,
+                },
+                vec![1],
+            ),
+            grown(3, (1, 1), VoxelNeed::PerLane(512), vec![2, 3]),
+            grown(4, (1, 1), VoxelNeed::PerLane(4096), vec![4]),
+        ];
+        let seated = super::main_seated(&classes, &[3656, 65536, 16384, 1024, 1000], 4096, &inputs);
+        assert_eq!(
+            seated,
+            vec![
+                (0, inputs[0].rows.unwrap(), RowCount::Most(3656)),
+                (
+                    1,
+                    inputs[1].rows.unwrap(),
+                    RowCount::Tiled {
+                        most: 2048,
+                        tile: 2048
+                    }
+                ),
+                (
+                    4,
+                    inputs[4].rows.unwrap(),
+                    RowCount::MultipleUpTo {
+                        multiple: 32,
+                        most: 992
+                    }
+                ),
+            ]
+        );
+        // the top's tokens bound a patch class's input below its rows
+        let seated = super::main_seated(&classes, &[65536, 65536, 16384, 1024, 4096], 512, &inputs);
+        assert_eq!(seated[0], (0, inputs[0].rows.unwrap(), RowCount::Most(512)));
     }
 
     /// Fewer pages count only below what a request could be refused for
