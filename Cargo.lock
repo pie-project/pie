@@ -4376,6 +4376,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "serde_json",
 ]
 
 [[package]]
