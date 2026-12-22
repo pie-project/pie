@@ -302,6 +302,15 @@ def smolvla(c, layers = None):
         parts = {"vision": "vlm.tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
+        # The context it serves, 4096 tokens, as it served before: its
+        # prefix (each picture's 64 tokens, the language's, up to the
+        # release's `tokenizer_max_length` 48, and the state's row) and its
+        # chunk of `chunk_size` actions past it fill the prefix's set, and
+        # the memory (the prefix's crossed keys and values) one of its own.
+        # The release fixes no count of pictures, and no route serves its
+        # `action` reading yet; its positions are rotary, and its config
+        # names its backbone (`vlm_model_name`) and states no length.
+        meta = {"context": 4096},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
