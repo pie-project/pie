@@ -228,9 +228,7 @@ impl Pools {
     /// after may cut below the weights.
     #[must_use]
     pub fn walk_finds_held(&self) -> bool {
-        !self.expert_caches.is_empty()
-            && self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1)
-                <= u64::from(self.fitted)
+        !self.expert_caches.is_empty() && self.weights_within(self.fitted) > 0
     }
 
     /// Has a size-only walk read the expert tables as streamed (`true`),
@@ -751,10 +749,55 @@ impl Pools {
         chunks.saturating_mul(self.chunks.layout().chunk_bytes)
     }
 
+    /// [`Pools::weight_pool_bytes`] in chunks.
+    pub(super) fn weight_chunks_all(&self) -> u32 {
+        u32::try_from(self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The chunks the rows of the widest fire this load states take beside
+    /// the pool's first ([`engine::chunk::ChunkFacts::fire_chunks`]).
+    pub(super) fn fire_chunks(&self) -> u32 {
+        chunks_at(
+            self.chunks.layout(),
+            &self.paging,
+            self.fire_pages.min(self.ceiling),
+            u32::from(self.has_record()),
+        )
+        .saturating_sub(1)
+    }
+
+    /// What backing the widest fire's rows beside weights the load seated
+    /// still takes of the card: room the bodies do not arm in. None where
+    /// no weights are seated, or on a range backed whole at once.
+    pub fn fire_unbacked_bytes(&self) -> Result<u64> {
+        if !self.preseated || !crate::device::elastic::mapped_on_demand() {
+            return Ok(0);
+        }
+        let chunks = (1 + self.weight_chunks_all()).saturating_add(self.fire_chunks());
+        let pages = self.chunks.growth_for(chunks.min(self.fitted), None)?;
+        Ok(pages.saturating_mul(self.pool.page_bytes()))
+    }
+
+    /// The weights' chunks a pool of `chunks` holds for the load's life:
+    /// all of them or none ([`engine::chunk::holds_whole`], the pool's
+    /// first chunk seating none). Weights the load seated already stay
+    /// held, whatever a later fit leaves beside them.
+    pub(super) fn weights_within(&self, chunks: u32) -> u32 {
+        let weights = self.weight_chunks_all();
+        let held = if self.preseated {
+            weights <= chunks
+        } else {
+            engine::chunk::holds_whole(chunks.saturating_sub(1), weights, self.fire_chunks())
+        };
+        if held { weights } else { 0 }
+    }
+
     /// The chunks [`Self::preseat_plan`] weighs: those the fit leaves the
     /// weights (past the pool's first, which seats none), and those the
     /// weights take, each shape's atoms from a chunk of their own. A plan
-    /// is laid where the first exceeds the second.
+    /// is laid where the first holds the second beside a fire's rows
+    /// ([`engine::chunk::holds_whole`]).
     #[must_use]
     pub fn preseat_chunks(&self) -> (u32, u32) {
         let need = self
@@ -778,7 +821,7 @@ impl Pools {
     /// The residency a load seats its weights by before the runtime names
     /// any slot: every atom of every shape, each shape's in chunks of its
     /// own from the pool's first on. `None` where the pool cannot hold them
-    /// all with a chunk to spare: the load then keeps a copy its fires read
+    /// all beside the rows of the widest fire the load states: the load then keeps a copy its fires read
     /// in place ([`Pools::pin_weight_hosts`]), and the runtime decides what
     /// a pool that small may serve.
     #[must_use]
@@ -806,7 +849,12 @@ impl Pools {
         // the cache rows'): the range is limited to them,
         // under whatever was seated past it.
         let most = self.fitted_chunks();
-        (first < most).then_some(engine::chunk::WeightResidency {
+        let holds = if self.preseated {
+            first < most
+        } else {
+            engine::chunk::holds_whole(most.saturating_sub(1), first - 1, self.fire_chunks())
+        };
+        holds.then_some(engine::chunk::WeightResidency {
             staging: Vec::new(),
             resident,
             held: true,

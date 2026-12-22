@@ -617,12 +617,14 @@ impl Recorder {
         axis: InputAxis,
         width: u32,
         rows: Option<poem_ir::RowCount>,
+        grid: Option<[u32; 2]>,
     ) -> Value {
         let id = {
             let mut p = self.inner.borrow_mut();
             let alike = |p: &Trace, id: usize| {
                 p.inputs[id].name == name
                     && p.inputs[id].rows == rows
+                    && p.inputs[id].grid == grid
                     && p.values.iter().any(|v| {
                         v.def
                             == Def::Input(RuntimeInput::Guest {
@@ -639,6 +641,7 @@ impl Recorder {
                     p.inputs.push(poem_ir::GuestInput {
                         name: name.to_string(),
                         rows,
+                        grid,
                     });
                     p.inputs.len() - 1
                 }

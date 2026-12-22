@@ -23,6 +23,28 @@ pub fn exhausted(message: &str) -> bool {
     message.contains(" exhausted: ")
 }
 
+/// The codes the runtime's planner leads a refusal with (`[code] `) where
+/// the device and the tiers below had no room for a request just now, and
+/// another may: `admission_refused` (a newcomer's first ask fits nowhere),
+/// `tiers_full` (every tier full, the lowest process failed so the others
+/// go on) and `starved` (a wait no move could fund). The planner states
+/// them as its errors' kinds (`planner::error::{ADMISSION_REFUSED,
+/// TIERS_FULL, STARVED}`); a driver reads the host's failures as text, so
+/// it reads the code at their head, never their words.
+pub const SHORTAGE_CODES: [&str; 3] = ["admission_refused", "tiers_full", "starved"];
+
+/// Whether a host failure is a shortage the request may wait out by trying
+/// again: a pool's capacity refusal ([`exhausted`]) or the planner's
+/// refusal by one of [`SHORTAGE_CODES`]. A 503 (an overloaded 529), its own
+/// text kept.
+#[must_use]
+pub fn shortage(message: &str) -> bool {
+    exhausted(message)
+        || SHORTAGE_CODES
+            .iter()
+            .any(|code| message.contains(&format!("[{code}] ")))
+}
+
 impl ApiError {
     pub fn new(status: u16, body: Value) -> Self {
         Self { status, body }
@@ -59,10 +81,10 @@ impl ApiError {
     }
 
     /// A server-side failure in OpenAI's error shape: a 503 where the host
-    /// had no room for the request just now ([`exhausted`]), else a 500.
+    /// had no room for the request just now ([`shortage`]), else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        let (status, kind) = if exhausted(&message) {
+        let (status, kind) = if shortage(&message) {
             (503, "overloaded_error")
         } else {
             (500, "server_error")
@@ -82,11 +104,11 @@ impl ApiError {
     }
 
     /// A server-side failure in Anthropic's error shape: a 529
-    /// `overloaded_error` where the host had no room ([`exhausted`]), else a
+    /// `overloaded_error` where the host had no room ([`shortage`]), else a
     /// 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        let (status, kind) = if exhausted(&message) {
+        let (status, kind) = if shortage(&message) {
             (529, "overloaded_error")
         } else {
             (500, "api_error")
@@ -106,10 +128,10 @@ impl ApiError {
     }
 
     /// A server-side failure in Gemini's shape: a 503 `UNAVAILABLE` where
-    /// the host had no room ([`exhausted`]), else a 500 `INTERNAL`.
+    /// the host had no room ([`shortage`]), else a 500 `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        if exhausted(&message) {
+        if shortage(&message) {
             Self::gemini(503, "UNAVAILABLE", message)
         } else {
             Self::gemini(500, "INTERNAL", message)
@@ -157,6 +179,31 @@ mod tests {
         assert!(spill.body.to_string().contains("spills 3496 bytes"));
         assert_eq!(
             ApiError::openai_server("pipeline: forward failed").status,
+            500
+        );
+    }
+
+    /// The planner's shortage refusals are a wait the client makes by
+    /// trying again, in every API's shape, by their codes: a 503 (529)
+    /// with their own text. The same words without the code are no
+    /// refusal of the planner's, and stay a 500.
+    #[test]
+    fn a_planner_shortage_is_a_503_in_every_shape() {
+        for message in [
+            "pipeline: [admission_refused] refused at admission: the first ask of 900 kv pages \
+             fits nowhere (device 12 of 1000 pages free, host 0 of 0, disk 0 of 0)",
+            "[tiers_full] every tier full: device 0 of 1000 pages free, host 0 of 64, disk 0 of 0",
+            "fire: [starved] There wasn't enough memory to answer.",
+        ] {
+            let chat = ApiError::openai_server(message);
+            assert_eq!(chat.status, 503, "{message}");
+            assert_eq!(chat.body["error"]["type"], "overloaded_error");
+            assert_eq!(chat.message(), message);
+            assert_eq!(ApiError::anthropic_server(message).status, 529, "{message}");
+            assert_eq!(ApiError::gemini_server(message).status, 503, "{message}");
+        }
+        assert_eq!(
+            ApiError::openai_server("a process starved of tiers_full admission_refused").status,
             500
         );
     }

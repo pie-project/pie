@@ -657,6 +657,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 )
                 .map_err(|e| e.to_string())?,
             )
+            .saturating_add(crate::inputs::index_scores_bytes(
+                &boot.trace,
+                tokens,
+                boot.context,
+            ))
             .saturating_add(windowed);
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
         Ok((bytes, launches))
@@ -2333,19 +2338,37 @@ impl Shell {
     /// armed whole, where that is recorded; else everything past one working
     /// set ([`crate::store::MEASURING`]).
     fn bodies_hold(&self) -> u64 {
-        if !self.records_bodies() {
-            0
-        } else if self.bodies_from_record {
-            self.bodies_mem as u64
-        } else {
-            crate::store::MEASURING
-        }
+        hold_of(
+            self.records_bodies(),
+            self.bodies_from_record.then_some(self.bodies_mem as u64),
+            false,
+        )
+    }
+
+    /// What a fit the bodies arm after holds them, where a later fit
+    /// settles it ([`Shell::settle_fit`]).
+    fn late_bodies_hold(&self) -> u64 {
+        hold_of(self.records_bodies(), Some(self.bodies_mem as u64), true)
     }
 
     /// The device's memory as this load holds it now ([`ledger`]).
     #[must_use]
     pub fn ledger(&self) -> engine::memory::Ledger {
         ledger(self, self.card.0, self.card.1)
+    }
+}
+
+/// The hold for bodies a load `records`: what they took when last armed
+/// whole (`recorded`), else everything past the claim. `late`, armed after
+/// the pool is backed, everything whatever is recorded: a record counts the
+/// captures alone, and such an arming also takes what its warm fires load
+/// for the process and the activation they back. The fit that settles it
+/// gives the pool what they leave.
+const fn hold_of(records: bool, recorded: Option<u64>, late: bool) -> u64 {
+    match recorded {
+        _ if !records => 0,
+        Some(recorded) if !late => recorded,
+        _ => crate::store::MEASURING,
     }
 }
 
@@ -2491,4 +2514,28 @@ pub(super) fn activation_rungs(
         }
     }
     Ok(rungs)
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::hold_of;
+    use crate::store::{MEASURING, holds};
+
+    /// A streaming 35B mixture on a 32 GB card: its bodies' record says
+    /// 1680 MiB, and arming after the pool was backed took 2992. Held the
+    /// record, every other boot armed short and left the driver nothing.
+    #[test]
+    fn a_late_arming_is_held_more_than_its_record() {
+        const MIB: u64 = 1 << 20;
+        let (live, claim, recorded, took) = (11_908 * MIB, 704 * MIB, 1680 * MIB, 2992 * MIB);
+        let held = |late| {
+            holds(claim, live, hold_of(true, Some(recorded), late), 0)
+                .expect("the card holds the record")
+                .0
+        };
+        assert!(held(true) >= took, "{} MiB", held(true) / MIB);
+        assert_eq!(held(false), recorded, "armed before the last fit");
+        assert_eq!(hold_of(true, None, false), MEASURING);
+        assert_eq!(hold_of(false, Some(recorded), true), 0);
+    }
 }

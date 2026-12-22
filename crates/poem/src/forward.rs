@@ -468,6 +468,22 @@ impl Input {
         width: u32,
         rows: Option<poem_ir::RowCount>,
     ) -> Value {
+        self.input_on_grid(name, dtype, axis, width, rows, None)
+    }
+
+    /// [`Forward::input`], every picture of it `grid` (`[h, w]`) where
+    /// stated: its rows, where it states none, are at most that picture's
+    /// voxels.
+    #[must_use]
+    pub fn input_on_grid(
+        &self,
+        name: &str,
+        dtype: Dtype,
+        axis: InputAxis,
+        width: u32,
+        rows: Option<poem_ir::RowCount>,
+        grid: Option<[u32; 2]>,
+    ) -> Value {
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
@@ -482,8 +498,12 @@ impl Input {
             axis != InputAxis::Lane || !matches!(rows, Some(poem_ir::RowCount::Most(_))),
             "input `{name}` reads one row a lane, and states no most"
         );
+        let rows = rows.or_else(|| {
+            let [h, w] = grid?;
+            h.checked_mul(w).map(poem_ir::RowCount::Most)
+        });
         self.rec
-            .guest(name, dtype, axis, width, rows)
+            .guest(name, dtype, axis, width, rows, grid)
             .refined(self.over.clone())
     }
 

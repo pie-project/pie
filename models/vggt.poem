@@ -104,7 +104,12 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = c.grid_side * c.grid_side)
+        # A lane reads one frame of its position table's grid: the release
+        # interpolates the table for other frames, and this program reads it
+        # at its own grid alone, so one of another size is refused, though
+        # it cut into as many patches.
+        side = c.grid_side * c.patch_size
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = c.grid_side * c.grid_side, grid = [side, side])
         cols = iota_like(x, 3)
         pick = lambda v: cols.eq(0.0).select(fill_like(x, v[0]), cols.eq(1.0).select(fill_like(x, v[1]), fill_like(x, v[2])))
         x = ((x - pick(RESNET_MEAN)) * pick(RESNET_STD).recip()).cast(dtype.bf16)

@@ -1,7 +1,7 @@
 //! The bindings `tools/bind_ops.py` cannot write, by hand: an op whose
 //! parameters or result are of types it does not spell (`norm_gate`'s
 //! optional pairs, `conv3d`'s shape, `split_qkv_padded`'s arrays, the
-//! `bool`-valued input methods), or whose packages' spelling keeps an order
+//! `bool`-valued input methods, `input`'s optional `grid`), or whose packages' spelling keeps an order
 //! or a default its signature does not (the causal convolutions take
 //! `state` and `conv_width` before their optional `bias`; `kv_append` finds
 //! a state's write positions itself). Each is named in
@@ -452,6 +452,26 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
+    Op {
+        module: "inputs",
+        name: "input",
+        params: &["inputs", "name", "dtype", "axis", "width", "rows", "grid"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let name: String = a.next()?;
+            let dtype: Dtype = a.next()?;
+            let axis: poem_ir::InputAxis = a.next()?;
+            let width: u32 = a.next()?;
+            let rows: Option<poem_ir::RowCount> = a.next()?;
+            let grid: Option<[u32; 2]> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.input", || {
+                    inputs.input_on_grid(&name, dtype, axis, width, rows, grid)
+                })?,
+            )
+        },
+    },
     Op {
         module: "inputs",
         name: "route_hints",

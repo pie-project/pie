@@ -189,6 +189,48 @@ pub fn attention_workspace_bytes(
         .fold(own, |sum, floats| sum.saturating_add(*floats)))
 }
 
+/// What the widest score table of `trace`'s sparse indices comes to for a
+/// fire of `rows` rows at `context`: a kernel ranking a row's keys lays a
+/// score for each the context holds, for every row of the fire at once, and
+/// the tables of a stream's indices share one slab. At a long context it is
+/// a fire's largest scratch by far (4 MiB a row at 1M tokens), so the fire
+/// top is weighed against it.
+#[must_use]
+pub fn index_scores_bytes(trace: &poem_ir::Trace, rows: u32, context: u32) -> u64 {
+    trace
+        .nodes
+        .iter()
+        .filter_map(|node| match node.op {
+            poem_ir::Operation::Attn(poem_ir::Attn::IndexTopk {
+                heads,
+                ratio,
+                score,
+                ..
+            }) => Some(score_table_bytes(score, heads, ratio, rows, context)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// One index's score table: a score a block of `ratio` keys, each head's
+/// own where the heads rank apart. ROCm's kernel lays one a key.
+fn score_table_bytes(
+    score: poem_ir::IndexScore,
+    heads: u32,
+    ratio: u32,
+    rows: u32,
+    context: u32,
+) -> u64 {
+    let blocks = u64::from(context.div_ceil(ratio.max(1)));
+    let scores = match score {
+        poem_ir::IndexScore::BlockMax => blocks * u64::from(heads),
+        _ if cfg!(feature = "rocm") => u64::from(context),
+        _ => blocks,
+    };
+    u64::from(rows) * scores * size_of::<f32>() as u64
+}
+
 const ALIGN: u64 = 256;
 
 #[derive(Clone, Debug)]
@@ -2690,5 +2732,22 @@ mod mask_seat_tests {
             MaskSeat::of(Some(1 << 16), 4096, 8, context, 16).rows(context),
             16
         );
+    }
+}
+
+#[cfg(test)]
+mod index_scores_tests {
+    use super::score_table_bytes;
+    use poem_ir::IndexScore;
+
+    /// A sparse-attention model declaring a 1M-token context: its 4096-row
+    /// fires rank over 16 GiB of scores, half of a 32 GB card.
+    #[test]
+    fn a_fires_scores_grow_with_the_context_it_ranks_over() {
+        let table =
+            |score, heads, ratio, rows| score_table_bytes(score, heads, ratio, rows, 1 << 20);
+        assert_eq!(table(IndexScore::Pooled, 32, 1, 4096), 16 << 30);
+        assert_eq!(table(IndexScore::Pooled, 32, 1, 1024), 4 << 30);
+        assert_eq!(table(IndexScore::BlockMax, 4, 128, 1024), 128 << 20);
     }
 }

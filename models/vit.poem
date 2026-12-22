@@ -22,7 +22,11 @@ def patch_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # A lane reads one picture of its position table's grid, as the
+        # release's processor resizes every picture to it; one of another
+        # size, its patches read at the table's flat index, is refused.
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side, side])
         y, grid = s.proj(x, grid, shape_p)
         output("patches", y, grid = grid)
         return y

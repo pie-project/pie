@@ -484,9 +484,7 @@ impl Pools {
     /// whole, as the fit counts them.
     pub(super) fn pages_within(&self, chunks: u32) -> u64 {
         let layout = self.chunks.layout();
-        let weights =
-            u32::try_from(self.weight_pool_bytes() / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
-        let kv_chunks = chunks.saturating_sub(if weights <= chunks { weights } else { 0 });
+        let kv_chunks = chunks.saturating_sub(self.weights_within(chunks));
         pages_in(layout, &self.paging, kv_chunks, 0, 1, self.ceiling)
     }
 
@@ -802,13 +800,14 @@ impl Pools {
         };
         // What backing the chunks a held load's weights seat in takes of
         // the card, counted as the growth below counts it: the pool's first
-        // chunk, which seats none, the weights' and one past them
+        // chunk, which seats none, the weights' and the widest fire's rows'
         // ([`Pools::preseat_plan`]). A range that cannot grow to them has
         // none, and the weights stream.
         let weight_seats = self.weight_pool_bytes() / chunk.max(1);
         let seated = (weight_seats > 0)
             .then(|| {
-                let chunks = u32::try_from(weight_seats + 2).ok()?;
+                let beside = u64::from(self.fire_chunks().max(1));
+                let chunks = u32::try_from(weight_seats + 1 + beside).ok()?;
                 self.backing_bytes(chunks, placed, activation.saturating_sub(unbacked))
                     .ok()
             })
@@ -961,27 +960,37 @@ impl Pools {
         // a load filling them starves with nothing to discard. Where they
         // leave less than one working set at the declared context, the
         // pages are what they leave.
-        let weight_chunks = u32::try_from(self.weight_pool_bytes() / chunk).unwrap_or(u32::MAX);
-        let weights_held = if weight_chunks <= fitted {
-            weight_chunks
-        } else {
-            0
-        };
+        let weights_held = self.weights_within(fitted);
         let kv_chunks = fitted.saturating_sub(weights_held);
         let layout = self.chunks.layout();
         let floor = if kv_chunks >= least {
             one_slot
         } else {
             if settled {
+                // The null page is none of a sequence's.
+                let reach = pages_in(
+                    layout,
+                    &self.paging,
+                    kv_chunks,
+                    u32::from(self.has_record()),
+                    1,
+                    one_slot,
+                );
                 tracing::info!(
                     "the weights this card holds whole leave the cache rows {} MiB, \
-                     under one sequence at the declared context ({} MiB): the kv pool states \
-                     what they leave, and live demand takes chunks from the weight cache as it \
-                     needs them. Lower `[engine] max_context` or raise `[engine.memory] \
-                     budget_device` to hold more.",
+                     under one sequence at the context asked ({} MiB): one request reaches {} \
+                     tokens at most, and one past that is refused. Lower `[engine.memory] \
+                     budget_device` to stream the weights and serve longer ones, slower.",
                     (u64::from(kv_chunks) * chunk) >> 20,
                     need >> 20,
+                    reach.saturating_mul(u64::from(self.paging.page_size)),
                 );
+                // Of a context the model declares, what one request reaches
+                // is what is served, and a request past it is refused by
+                // that bound; one the operator states stands.
+                if can_shorten_declared_context(self.declared, self.stated.is_some()) {
+                    self.paging.pages_per_slot = u32::try_from(reach).unwrap_or(u32::MAX);
+                }
             }
             1
         };

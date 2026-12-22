@@ -814,11 +814,13 @@ impl VmPool {
             .fold(0u32, u32::saturating_add);
 
         let avail = self.state_chunks_capacity();
-        // Keep at least 1 chunk of state headroom when choosing held vs streaming.
+        // Held only where the widest fire's rows fit beside them
+        // ([`engine::chunk::holds_whole`]), as the engine that seated them judged.
         // With none but the engine's own caches, nothing the runtime names
         // is evicted: the set is held.
         let held = (weights.is_empty() && !rings.is_empty())
-            || (chunks_all > 0 && chunks_all.saturating_add(1) <= avail);
+            || (chunks_all > 0
+                && engine::chunk::holds_whole(avail, chunks_all, self.facts.fire_chunks));
         if !held && chunks_floor > avail {
             return Err(Error::Impossible(format!(
                 "VmPool cannot seat weight staging floor: needs {chunks_floor} chunks, has {avail}"
@@ -1158,6 +1160,7 @@ impl VmPool {
             ring_grows: self.facts.ring_grows,
             eager_rungs: self.facts.eager_rungs.clone(),
             held_bytes: 0,
+            fire_chunks: self.facts.fire_chunks,
             outside_bytes: self.facts.outside_bytes,
             span_backed_on_demand: false,
             act_span_chunks: None,
@@ -5260,6 +5263,33 @@ mod tests {
         let mut pool = VmPool::new();
         pool.init(&facts, dev_domain(), None);
         (pool, eng)
+    }
+
+    /// Weights of 17 chunks fit the pool's 19 with two to spare: held where
+    /// the engine states its widest fire takes no more, streamed through
+    /// their staging floor where it takes three.
+    #[test]
+    fn weights_are_held_only_where_the_widest_fire_fits_beside_them() {
+        let experts = WeightShape {
+            id: ShapeId(10),
+            kind: WeightKind::Expert,
+            slot_bytes: 512,
+            slots_per_chunk: 2,
+            count: 34,
+            floor_slots: 4,
+            name: "routed".into(),
+            seated: None,
+            lendable: 0,
+        };
+        for (fire, held) in [(0, true), (2, true), (3, false)] {
+            let (mut pool, mut eng) = lending_pool_of(vec![experts.clone()]);
+            pool.facts.fire_chunks = fire;
+            pool.boot_weights(&mut eng).unwrap();
+            let told = eng.residencies.last().unwrap();
+            assert_eq!(told.held, held, "a fire of {fire} chunks");
+            assert_eq!(told.resident.len(), if held { 34 } else { 0 });
+            assert_eq!(told.staging.is_empty(), held);
+        }
     }
 
     /// A pool whose every chunk kv holds, two of them half empty: kv pages

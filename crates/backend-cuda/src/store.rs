@@ -425,6 +425,10 @@ pub struct Pools {
     /// The kv tokens the load states the pool holds, and the chunks that
     /// takes: the fit holds exactly those, or refuses the load.
     stated_kv: Option<StatedKv>,
+    /// The kv pages the rows of the widest fire this load states take at
+    /// most: its tokens' pages, and one more a lane for a last page partly
+    /// filled.
+    fire_pages: u64,
     /// The chunks the fit left the cache rows, of the range's.
     fitted: u32,
     /// A graph body names addresses in the range: it is never reserved
@@ -491,6 +495,9 @@ impl Pools {
         own_rows_tokens: u32,
     ) -> Result<Pools> {
         let pool = PhysicalPool::open(device, ceiling)?;
+        let fire_pages = u64::from(budgets.tokens.max_tokens)
+            .div_ceil(u64::from(paging.page_size.max(1)))
+            + u64::from(budgets.tokens.max_lanes);
         // A load windowed in every kv row pages its lanes by a kv list of
         // no bytes beside the rings.
         let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
@@ -740,6 +747,7 @@ impl Pools {
             ceiling: paging.pages(),
             budget,
             stated_kv,
+            fire_pages,
             fitted: total,
             pinned: false,
             stated: None,
@@ -2152,6 +2160,16 @@ impl Pools {
                     .and_then(|(_, slots)| slots.first().copied().flatten());
             }
         }
+        // A load that seated its weights has chosen: the runtime adopts
+        // them over what the last fit left beside them.
+        facts.fire_chunks = if self.preseated {
+            let beside = self
+                .fitted_chunks()
+                .saturating_sub(1 + self.weight_chunks_all());
+            self.fire_chunks().min(beside)
+        } else {
+            self.fire_chunks()
+        };
         facts.host_chunks = self.tier_chunks();
         facts.disk_chunks = self.disk_chunks();
         facts.disk_kept = self.disk_kept();
