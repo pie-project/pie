@@ -1075,6 +1075,7 @@ mod tests {
             if let Some(sink) = &self.sink {
                 sink(ShardEvent::CapacityChanged {
                     target_capacity_pages: 287,
+                    guest_chunks: 0,
                     pinned_pages: 0,
                     max_fire_tokens: 0,
                     pressure: 0.0,
