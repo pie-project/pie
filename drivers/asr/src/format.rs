@@ -117,6 +117,19 @@ pub fn done(t: &Transcript) -> serde_json::Value {
     json!({"type": "transcript.text.done", "text": t.text.trim(), "usage": usage(t)})
 }
 
+/// A streamed transcript cut short: its one pass stopped for want of room
+/// after `tokens` tokens, past what the stream had sent.
+pub fn cut_short(tokens: usize) -> serde_json::Value {
+    json!({"type": "error", "error": {
+        "type": "server_error",
+        "code": "transcript_cut",
+        "message": format!(
+            "the transcript was cut at {tokens} tokens, the most one pass of this model writes; \
+             the same request without streaming returns all of it"
+        ),
+    }})
+}
+
 /// The text a stream has yet to send: what `text` holds past `sent`, held
 /// back while it ends inside a character (`U+FFFD` from a token cut mid
 /// byte sequence) or past what was sent (a decode that changed its mind).

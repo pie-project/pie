@@ -197,6 +197,7 @@ impl Attended {
             language: language.map(str::to_string),
             text: String::new(),
             tokens: Vec::new(),
+            capped: false,
         };
         let mut sent = String::new();
         let mut start = 0;
@@ -207,7 +208,7 @@ impl Attended {
             // Windows join as the model writes them: a token carries its
             // own leading space where its language spaces words.
             let lead = heard.text.clone();
-            let (code, tokens) = self
+            let (code, tokens, capped) = self
                 .decode(
                     &memory,
                     heard.language.as_deref(),
@@ -224,6 +225,7 @@ impl Attended {
                 )
                 .await?;
             heard.language = heard.language.or(code);
+            heard.capped |= capped;
             let text = model::decode(&tokens).map_err(|e| format!("decode: {e:?}"))?;
             heard.text.push_str(&text);
             heard.tokens.extend(tokens);
@@ -239,8 +241,9 @@ impl Attended {
     }
 
     /// The transcript's tokens of one window, the encoder's rows `memory`,
-    /// and the code of its language where the model named it. `on_text`
-    /// hears the transcript so far after each token.
+    /// the code of its language where the model named it, and whether it
+    /// stopped for want of room ([`crate::transcriber::capped`]).
+    /// `on_text` hears the transcript so far after each token.
     async fn decode(
         &self,
         memory: &[f32],
@@ -249,7 +252,7 @@ impl Attended {
         sampling: Sampling,
         pipe: &Pipeline,
         on_text: &mut dyn FnMut(&str),
-    ) -> Result<(Option<String>, Vec<u32>)> {
+    ) -> Result<(Option<String>, Vec<u32>, bool)> {
         let marker = match language {
             Some(code) => Some(
                 *self
@@ -311,7 +314,8 @@ impl Attended {
                 }
             })
             .await?;
-        Ok((code, out))
+        let capped = crate::transcriber::capped(out.len(), most, sampling.max_tokens);
+        Ok((code, out, capped))
     }
 
     /// The tokens of the prompt's `pieces`, `language` at each `{language}`

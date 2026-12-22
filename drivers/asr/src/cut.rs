@@ -25,6 +25,10 @@ use std::ops::Range;
 pub const SEARCH: f64 = 5.0;
 /// The seconds of the window whose loudness places a cut.
 pub const WINDOW: f64 = 0.1;
+/// The fewest seconds of a piece heard again in two halves where its pass
+/// stopped for want of room: a shorter one that fills its room writes past
+/// its speech, and is finished as it is.
+pub const SHORTEST: f64 = 10.0;
 
 /// What a model's `meta.audio` states of the longest clip it hears.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -92,28 +96,59 @@ impl Span {
                     .to_string(),
             );
         }
-        let search = (SEARCH * rate) as usize;
-        let window = ((WINDOW * rate) as usize).max(4);
         let mut pieces = Vec::new();
         let mut start = 0;
         while total - start > largest {
             // The rest in as few pieces as hold it, this one its share.
             let rest = total - start;
             let share = start + rest / rest.div_ceil(largest);
-            let limit = start + largest;
-            let from = share.saturating_sub(search).max(start + 1);
-            let to = (share + search).min(limit);
-            let cut = if to - from <= window {
-                share.min(limit)
-            } else {
-                from + quietest(&samples(from, to - from)?, window, share - from)
-            };
-            let cut = cut.clamp(start + 1, limit);
+            let cut = self.cut_near(start, share, start + largest, &mut samples)?;
             pieces.push(start..cut);
             start = cut;
         }
         pieces.push(start..total);
         Ok(pieces)
+    }
+
+    /// A piece whose pass stopped for want of room is not finished: the
+    /// two halves of `piece` to hear in its place, cut at the quietest
+    /// point near its middle, where it is [`SHORTEST`] seconds or longer;
+    /// none where it is finished as it is (heard to its end, or too short
+    /// to halve).
+    pub fn halves(
+        &self,
+        piece: Range<usize>,
+        capped: bool,
+        mut samples: impl FnMut(usize, usize) -> Result<Vec<f32>>,
+    ) -> Result<Option<(Range<usize>, Range<usize>)>> {
+        if !capped || piece.len() < (SHORTEST * f64::from(self.rate)) as usize {
+            return Ok(None);
+        }
+        let middle = piece.start + piece.len() / 2;
+        let cut = self.cut_near(piece.start, middle, piece.end - 1, &mut samples)?;
+        Ok(Some((piece.start..cut, cut..piece.end)))
+    }
+
+    /// A cut past `start` at the quietest point within [`SEARCH`] seconds
+    /// of `share`, never past `limit`.
+    fn cut_near(
+        &self,
+        start: usize,
+        share: usize,
+        limit: usize,
+        samples: &mut impl FnMut(usize, usize) -> Result<Vec<f32>>,
+    ) -> Result<usize> {
+        let rate = f64::from(self.rate);
+        let search = (SEARCH * rate) as usize;
+        let window = ((WINDOW * rate) as usize).max(4);
+        let from = share.saturating_sub(search).max(start + 1);
+        let to = (share + search).min(limit);
+        let cut = if to <= from + window {
+            share.min(limit)
+        } else {
+            from + quietest(&samples(from, to - from)?, window, share - from)
+        };
+        Ok(cut.clamp(start + 1, limit))
     }
 }
 
@@ -308,6 +343,30 @@ mod tests {
         assert_eq!(span(None, Some(1168.0), Some(1500.0)).limit(), Some(1168.0));
         assert_eq!(span(None, None, Some(272.0)).limit(), Some(272.0));
         assert_eq!(span(None, None, None).limit(), None);
+    }
+
+    #[test]
+    fn a_piece_stopped_for_want_of_room_is_never_finished() {
+        let span = thirty();
+        let clip = vec![1.0f32; 3000];
+        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
+        // Heard to its end: finished.
+        assert_eq!(span.halves(0..300, false, read).unwrap(), None);
+        // Stopped at its room: heard again as two halves, every sample once.
+        let (a, b) = span.halves(0..300, true, read).unwrap().unwrap();
+        assert_eq!((a.clone(), b.clone()), (0..150, 150..300));
+        assert_eq!(
+            span.halves(1000..1251, true, read).unwrap(),
+            Some((1000..1125, 1125..1251))
+        );
+        // A half that stops at its room again is halved again.
+        assert_eq!(span.halves(a, true, read).unwrap(), Some((0..75, 75..150)));
+        // Too short to halve: a pass that fills its room past its speech.
+        assert_eq!(span.halves(0..99, true, read).unwrap(), None);
+        assert_eq!(
+            span.halves(0..100, true, read).unwrap(),
+            Some((0..50, 50..100))
+        );
     }
 
     #[test]

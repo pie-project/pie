@@ -105,6 +105,7 @@ impl Ctc {
             language: None,
             text,
             tokens,
+            capped: false,
         })
     }
 }
