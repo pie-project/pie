@@ -13,7 +13,8 @@ use serde::Deserialize;
 /// What a codec's meta states: its stages' readings in order, a frame's
 /// samples, the resolutions its bins lie at side by side, the reading of the
 /// taps that mix their signals (each one's, side by side), the resampling of the
-/// mix to the model's rate, and the level the audio is held under.
+/// mix to the model's rate, the level the audio is held under, and the
+/// release whose checkpoint holds it all.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Meta {
     pub stages: Vec<String>,
@@ -23,6 +24,26 @@ pub struct Meta {
     pub resample: Resample,
     pub headroom_db: f32,
     pub limit_db: f32,
+    pub release: String,
+}
+
+impl Meta {
+    /// Refuses a model imported from a form of its release without the
+    /// codec, naming the one that holds it.
+    ///
+    /// # Errors
+    ///
+    /// The model lacks a stage's reading.
+    pub fn held(&self) -> Result<()> {
+        if self.stages.iter().all(|reading| Lane::of(reading).is_ok()) {
+            return Ok(());
+        }
+        Err(format!(
+            "it was imported without its codec, which makes its codes audio: import {}, whose \
+             checkpoint holds it",
+            self.release
+        ))
+    }
 }
 
 /// One of the decoder's stages: its rows so far, and the rows it runs a

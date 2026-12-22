@@ -205,6 +205,7 @@ impl<'a> Talker<'a> {
     ///
     /// A reading or a marker the model lacks, or one of another geometry.
     pub fn bind(meta: &'a Meta) -> Result<Talker<'a>> {
+        meta.codec.held()?;
         let p = &meta.delayed;
         let lane = Lane::of(&p.reading)?;
         let (read, logits) = (lane.input("codes")?.width, lane.width("logits")?);
