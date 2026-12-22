@@ -900,6 +900,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     }
                 }
             };
+            let picture_rows = boot.trace.facts.picture_rows;
+            let held = engine::load::holding(&rungs, top_tokens, picture_rows)
+                .map_err(|why| refused(Fault::Card(why)))?;
+            if held != top_tokens {
+                tracing::info!(
+                    "top rung {held}, not {top_tokens}: the model reads a still of {} token rows \
+                     in one fire",
+                    picture_rows.unwrap_or(0)
+                );
+            }
+            let top_tokens = held;
             let widest = crate::top::widest(&rungs).unwrap_or(top_tokens);
             match boot.knobs.every_rung {
                 None => top_tokens,

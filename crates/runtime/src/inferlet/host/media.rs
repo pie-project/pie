@@ -349,7 +349,10 @@ pub(crate) fn picture_blocks() -> Result<u32, String> {
     let fire = match limits.max_forward_tokens {
         0 => usize::MAX,
         _ if split => usize::MAX,
-        tokens => tokens,
+        // A still's rows close with `row_end` tokens each and the still with
+        // `end`: the blocks of a still that fits the fire, as many rows as
+        // blocks at worst.
+        tokens => tokens.saturating_sub(spec.end as usize) / (1 + spec.row_end as usize),
     };
     Ok(match patches.min(fire) {
         usize::MAX => 0,
