@@ -137,29 +137,66 @@ impl Stft {
     /// `(frames - 1) · hop` samples.
     #[must_use]
     pub fn inverse(&self, frames: usize, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
-        let (n, half, bins) = (self.n_fft, self.n_fft / 2, self.bins());
+        let bins = self.bins();
         assert_eq!(
             magnitude.len(),
             frames * bins,
             "a frame holds {bins} magnitudes"
         );
-        assert_eq!(phase.len(), frames * bins, "a frame holds {bins} phases");
-        let w = self.window();
-        let dft = Dft::new(n);
-        let span = n + self.hop * frames.saturating_sub(1);
-        let mut sum = vec![0.0f64; span];
-        let mut env = vec![0.0f64; span];
-        let mut re = vec![0.0f64; n];
-        let mut im = vec![0.0f64; n];
-        for f in 0..frames {
+        let mut overlap = Overlap::new(*self);
+        let mut out = overlap.push(magnitude, phase);
+        out.extend(overlap.finish());
+        out.truncate(self.samples(frames));
+        out
+    }
+}
+
+/// [`Stft::inverse`] of a stream: each push's frames follow those before
+/// it, and answers the samples no later frame adds to.
+pub struct Overlap {
+    stft: Stft,
+    window: Vec<f32>,
+    dft: Dft,
+    frames: usize,
+    /// The `n_fft` samples from the next frame's first on: the frames'
+    /// windowed sum, and their windows' squares'.
+    sum: Vec<f64>,
+    env: Vec<f64>,
+}
+
+impl Overlap {
+    #[must_use]
+    pub fn new(stft: Stft) -> Overlap {
+        Overlap {
+            stft,
+            window: stft.window(),
+            dft: Dft::new(stft.n_fft),
+            frames: 0,
+            sum: vec![0.0; stft.n_fft],
+            env: vec![0.0; stft.n_fft],
+        }
+    }
+
+    /// The samples settled by the frames of `magnitude` and `phase`.
+    pub fn push(&mut self, magnitude: &[f32], phase: &[f32]) -> Vec<f32> {
+        let (n, half, bins, hop) = (
+            self.stft.n_fft,
+            self.stft.n_fft / 2,
+            self.stft.bins(),
+            self.stft.hop,
+        );
+        assert!(
+            magnitude.len() == phase.len() && magnitude.len().is_multiple_of(bins),
+            "a frame holds {bins} magnitudes and as many phases"
+        );
+        let mut out = Vec::with_capacity(magnitude.len() / bins * hop);
+        let (mut re, mut im) = (vec![0.0f64; n], vec![0.0f64; n]);
+        for (magnitude, phase) in magnitude.chunks(bins).zip(phase.chunks(bins)) {
             // the full spectrum, Hermitian: a one-sided spectrum's DC and
             // Nyquist bins read as real (as irfft reads them)
             for k in 0..n {
                 let (b, conj) = if k < bins { (k, false) } else { (n - k, true) };
-                let (m, p) = (
-                    f64::from(magnitude[f * bins + b]),
-                    f64::from(phase[f * bins + b]),
-                );
+                let (m, p) = (f64::from(magnitude[b]), f64::from(phase[b]));
                 let real_only = b == 0 || (n % 2 == 0 && b == half);
                 re[k] = m * p.cos();
                 im[k] = if real_only {
@@ -170,27 +207,201 @@ impl Stft {
                     m * p.sin()
                 };
             }
-            dft.run(&mut re, &mut im, true);
-            let at = f * self.hop;
+            self.dft.run(&mut re, &mut im, true);
             for k in 0..n {
-                let wk = f64::from(w[k]);
-                sum[at + k] += re[k] / n as f64 * wk;
-                env[at + k] += wk * wk;
+                let wk = f64::from(self.window[k]);
+                self.sum[k] += re[k] / n as f64 * wk;
+                self.env[k] += wk * wk;
             }
+            self.settle(hop, &mut out);
+            self.frames += 1;
         }
-        let len = self.samples(frames);
+        out
+    }
+
+    /// The samples left once the last frame is pushed, to a hop past its
+    /// center: `frames · hop` in all (torch's `istft` of that `length`).
+    pub fn finish(mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.settle(self.stft.n_fft / 2, &mut out);
+        out
+    }
+
+    /// The next `count` samples onto `out`, those the center trims left out.
+    fn settle(&mut self, count: usize, out: &mut Vec<f32>) {
+        let from = self.frames * self.stft.hop;
+        let trimmed = (self.stft.n_fft / 2).saturating_sub(from).min(count);
         // A sample no window covers (its envelope under 1e-11) is 0, where
         // torch's `istft` refuses the whole signal: the window and hop a
         // vocoder states cover every sample, so none is.
-        (half..half + len)
-            .map(|i| {
-                if env[i] > 1e-11 {
-                    (sum[i] / env[i]) as f32
-                } else {
-                    0.0
-                }
+        out.extend((trimmed..count).map(|i| {
+            if self.env[i] > 1e-11 {
+                (self.sum[i] / self.env[i]) as f32
+            } else {
+                0.0
+            }
+        }));
+        for held in [&mut self.sum, &mut self.env] {
+            held.drain(..count);
+            held.resize(self.stft.n_fft, 0.0);
+        }
+    }
+}
+
+/// Channels of a stream mixed to one, each through its own odd run of taps
+/// centered on the sample, silence past either end (torch's `Conv1d` of
+/// `padding = taps / 2`).
+pub struct Mix {
+    taps: Vec<Vec<f32>>,
+    held: Vec<Vec<f32>>,
+}
+
+impl Mix {
+    #[must_use]
+    pub fn new(taps: Vec<Vec<f32>>) -> Mix {
+        let held = taps.iter().map(|t| vec![0.0; t.len() / 2]).collect();
+        Mix { taps, held }
+    }
+
+    /// The samples `channels`' next, as many each, complete.
+    pub fn push(&mut self, channels: &[Vec<f32>]) -> Vec<f32> {
+        for (held, next) in self.held.iter_mut().zip(channels) {
+            held.extend(next);
+        }
+        let ready = (self.held.iter().zip(&self.taps))
+            .map(|(held, taps)| (held.len() + 1).saturating_sub(taps.len()))
+            .min()
+            .unwrap_or(0);
+        let mut out = vec![0.0f32; ready];
+        for (held, taps) in self.held.iter_mut().zip(&self.taps) {
+            for (at, y) in out.iter_mut().enumerate() {
+                *y += dot(taps, &held[at..]);
+            }
+            held.drain(..ready);
+        }
+        out
+    }
+
+    pub fn finish(mut self) -> Vec<f32> {
+        let rest: Vec<Vec<f32>> = (self.taps.iter())
+            .map(|taps| vec![0.0; taps.len() / 2])
+            .collect();
+        self.push(&rest)
+    }
+}
+
+/// The sum of `taps` over as many samples of `x`.
+fn dot(taps: &[f32], x: &[f32]) -> f32 {
+    taps.iter().zip(x).map(|(&t, &x)| t * x).sum()
+}
+
+/// A resampling between two rates: a sinc of `zeros` crossings a side under
+/// a Hann window, cut off at `rolloff` of the lower rate's Nyquist
+/// (torchaudio's `sinc_interp_hann`, `zeros` its `lowpass_filter_width`).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Resample {
+    pub from: usize,
+    pub to: usize,
+    pub zeros: usize,
+    pub rolloff: f64,
+}
+
+/// [`Resample`] of a stream.
+pub struct Resampler {
+    from: usize,
+    to: usize,
+    /// The samples a phase reads ahead of its block's first.
+    width: usize,
+    /// Each output phase's taps over a block of `from` samples.
+    phases: Vec<Vec<f32>>,
+    held: Vec<f32>,
+    taken: usize,
+    made: usize,
+}
+
+impl Resampler {
+    #[must_use]
+    pub fn new(by: Resample) -> Resampler {
+        let shared = {
+            let (mut a, mut b) = (by.from, by.to);
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        let (from, to) = (by.from / shared, by.to / shared);
+        let base = from.min(to) as f64 * by.rolloff;
+        let zeros = by.zeros as f64;
+        let width = (zeros * from as f64 / base).ceil() as usize;
+        let phases = (0..to)
+            .map(|phase| {
+                (0..2 * width + from)
+                    .map(|tap| {
+                        let at = (tap as f64 - width as f64) / from as f64;
+                        let t = ((at - phase as f64 / to as f64) * base).clamp(-zeros, zeros);
+                        let window = (t * PI / zeros / 2.0).cos().powi(2);
+                        let sinc = if t == 0.0 {
+                            1.0
+                        } else {
+                            (t * PI).sin() / (t * PI)
+                        };
+                        (sinc * window * base / from as f64) as f32
+                    })
+                    .collect()
             })
-            .collect()
+            .collect();
+        Resampler {
+            from,
+            to,
+            width,
+            phases,
+            held: vec![0.0; width],
+            taken: 0,
+            made: 0,
+        }
+    }
+
+    /// The samples the stream's next `x` completes.
+    pub fn push(&mut self, x: &[f32]) -> Vec<f32> {
+        self.taken += x.len();
+        self.held.extend(x);
+        self.blocks()
+    }
+
+    fn blocks(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while self.held.len() >= at + 2 * self.width + self.from {
+            out.extend(self.phases.iter().map(|taps| dot(taps, &self.held[at..])));
+            at += self.from;
+        }
+        self.held.drain(..at);
+        self.made += out.len();
+        out
+    }
+
+    /// The samples left: the whole stream's `ceil(taken · to / from)`.
+    pub fn finish(mut self) -> Vec<f32> {
+        let left = (self.taken * self.to).div_ceil(self.from) - self.made;
+        self.held
+            .resize(self.held.len() + self.width + self.from, 0.0);
+        let mut out = self.blocks();
+        out.truncate(left);
+        out
+    }
+}
+
+/// `x` turned down by `headroom_db` decibels, and past `limit_db` bent under
+/// full scale by a `tanh`.
+pub fn limit(x: &mut [f32], headroom_db: f32, limit_db: f32) {
+    let gain = 10f32.powf(-headroom_db / 20.0);
+    let knee = 10f32.powf(limit_db / 20.0);
+    let over = 1.0 - knee;
+    for x in x {
+        *x *= gain;
+        if x.abs() > knee {
+            *x = (knee + over * ((x.abs() - knee) / over).tanh()).copysign(*x);
+        }
     }
 }
 
@@ -538,6 +749,78 @@ mod tests {
                 let back = (re[t] / n as f64 - x).hypot(im[t] / n as f64);
                 assert!(back < 1e-12, "{n}: point {t} comes back {back} off");
             }
+        }
+    }
+
+    #[test]
+    fn a_stream_in_pieces_is_the_stream_whole() {
+        let stft = Stft {
+            n_fft: 20,
+            hop: 5,
+            win_length: 0,
+        };
+        let s = stft.forward(&tone(stft.hop * 40));
+        let by = Resample {
+            from: 3,
+            to: 2,
+            zeros: 6,
+            rolloff: 0.99,
+        };
+        let run = |frames: usize| {
+            let mut overlap = Overlap::new(stft);
+            let mut mix = Mix::new(vec![vec![0.5, 1.0, -0.25]]);
+            let mut resampler = Resampler::new(by);
+            let mut out = Vec::new();
+            let step = frames * s.bins;
+            for (m, p) in s.magnitude.chunks(step).zip(s.phase.chunks(step)) {
+                let x = mix.push(&[overlap.push(m, p)]);
+                out.extend(resampler.push(&x));
+            }
+            let x = mix.push(&[overlap.finish()]);
+            out.extend(resampler.push(&x));
+            out.extend(resampler.push(&mix.finish()));
+            out.extend(resampler.finish());
+            out
+        };
+        let whole = run(s.frames);
+        assert_eq!(whole.len(), (s.frames * stft.hop * 2).div_ceil(3));
+        for frames in [1, 3, 7] {
+            assert!(run(frames) == whole, "{frames} frames a piece");
+        }
+    }
+
+    /// `torchaudio`'s resampling of 40 samples from 3 to 2, and torch's
+    /// `conv1d` of them and their reverse, padded by one.
+    #[test]
+    fn a_resampling_and_a_mix_are_torchs() {
+        let x: Vec<f32> = (0..40)
+            .map(|t| ((t * 37 % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let mut resampler = Resampler::new(Resample {
+            from: 3,
+            to: 2,
+            zeros: 6,
+            rolloff: 0.99,
+        });
+        let mut y = resampler.push(&x);
+        y.extend(resampler.finish());
+        assert_eq!(y.len(), 27);
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 2e-6, "{got} {want}");
+        for (at, want) in [
+            (0, -0.799_969),
+            (1, 0.150_191),
+            (13, 0.526_156),
+            (26, -0.021_469),
+        ] {
+            near(y[at], want);
+        }
+        let mut mix = Mix::new(vec![vec![0.5, 1.0, -0.25], vec![0.1, -0.2, 0.3]]);
+        let back: Vec<f32> = x.iter().rev().copied().collect();
+        let mut z = mix.push(&[x, back]);
+        z.extend(mix.finish());
+        assert_eq!(z.len(), 40);
+        for (at, want) in [(0, -0.593), (1, -1.058), (20, -0.132), (39, 0.184)] {
+            near(z[at], want);
         }
     }
 

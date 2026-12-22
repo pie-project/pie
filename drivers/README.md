@@ -210,6 +210,7 @@ template of its own.
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | |
+| `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `voice` is one of the release's 27; `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
 
 Known gaps against the release templates:
 

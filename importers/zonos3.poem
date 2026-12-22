@@ -16,7 +16,7 @@
 # model's state.
 
 load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
-load("../models/zonos3.poem", "config")
+load("../models/zonos3.poem", "VOICES", "config")
 
 def turned(heads, hd):
     """The rows of a projection to `heads` heads of `hd` channels, each
@@ -240,6 +240,20 @@ def read_speech(b, s, dims):
         read_tensor(b, ai.speaker_proj.bias, m("speaker_projection.bias"), part = "audio")
     if s.codec != None:
         read_codec(b, s.codec, dims.codec)
+        read_host(b, s.host)
+
+def read_host(b, h):
+    """What the host reads of the codec (`codec_host`)."""
+    mixer = "codec.head.mixer.weight"
+    read_expr(b, h.mix, mixer, lambda: src(mixer).transmute(h.mix.shape, stored(mixer)), part = "codec")
+    names = [name + ".codes" for name, _ in VOICES]
+    if not b.reads_weights:
+        read_expr(b, h.voices, names, None, part = "codec")
+        return
+    held = "zonos3.voices"
+    codes = lambda name: src(name).transmute([shape(name)[0], h.voices.shape[1]], raw(dtype.u8))
+    b.push(tensor(held, concat(0, [codes(name) for name in names]), raw(dtype.u8), shape = h.voices.shape, internal = True))
+    b.push(tensor(h.voices.name, out(held).cast(encoding(h.voices.dtype)), encoding(h.voices.dtype), shape = h.voices.shape))
 
 def read_codec(b, k, dims):
     """The codec's decoder (`codec_decoder`) of dimensions `dims`."""

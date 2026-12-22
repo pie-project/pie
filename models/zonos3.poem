@@ -38,6 +38,17 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+# The release's voices, each with the frames of its reference: a request
+# prompted by one speaks in it. Their codes are one table, in this order.
+VOICES = [
+    ("Cillian", 145), ("Imogen", 190), ("Jett", 162), ("Morgana", 308), ("Rupert", 198),
+    ("Sakura", 226), ("Savannah", 171), ("Thaddeus", 231), ("Willow", 373), ("Wyatt", 253),
+    ("Gaspard", 284), ("Liesel", 170), ("Wolfgang", 184), ("Ananya", 191), ("Arjun", 175),
+    ("Ginevra", 167), ("Lorenzo", 184), ("Minjun", 179), ("Seoyeon", 173), ("Haoran", 162),
+    ("Meilin", 169), ("Leonor", 183), ("Thiago", 218), ("Rodrigo", 157), ("Ximena", 196),
+    ("Chaitanya", 156), ("Sravya", 170),
+]
+
 # Submodules: AttnRes blend, audio/speaker/condition embedder, fused-projection
 # GDN mixer, head-gated GQA padded 32->64 whose queries and keys are
 # RMS-normalized per head, the queries then scaled by each head's |temperature|,
@@ -264,6 +275,33 @@ def codec_reading(i):
     """The reading of the codec's stage `i`."""
     return "codec.{}".format(i)
 
+def codec_host(c):
+    """What the host reads of the codec: the taps that mix the resolutions'
+    signals (`codec.mix`, every resolution's side by side), and the voices'
+    references (`voice`, a row a frame, its codes). A code is held as the
+    bytes of the integer the release stores, each exact in bf16."""
+    k = c.codec
+    wide = len(k.n_ffts) * k.mix_taps
+    s = struct(
+        mix = weight([wide], dtype.f32),
+        voices = embed(sum_of([frames for _, frames in VOICES]), 4 * k.books, dtype.bf16),
+    )
+
+    def forward(s, mix, voice):
+        row = ops.gather.rows(s.voices(mix.tokens()), mix.readout_rows()).cast(dtype.f32)
+        output("taps", iota_like(row, wide) * 0.0 + s.mix)
+        held = ops.gather.rows(s.voices(voice.tokens()), voice.readout_rows()).cast(dtype.f32)
+        first = iota_like(held, k.books) * 4.0
+        output("codes", held.gather_cols(first) + held.gather_cols(first + 1.0) * 256.0)
+
+    return module(s, forward)
+
+def sum_of(values):
+    total = 0
+    for v in values:
+        total += v
+    return total
+
 def codec_decoder(c):
     """The codec's decoder: a reading a stage, each over a stream's rows and
     holding what it reads of the rows before, so a stream decodes in pieces
@@ -301,13 +339,15 @@ def zonos3(c):
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         audio_in = audio_frontend(c),
         codec = codec_decoder(c),
+        host = codec_host(c),
     )
 
     def forward(s, inputs):
         lm_in = inputs
         if s.codec != None:
             stages = [codec_reading(i) for i in range(len(c.codec.stages))]
-            switch("reading", ["speech"] + stages)
+            switch("reading", ["speech"] + stages + ["codec.mix", "voice"])
+            s.host(inputs.on(fact.switch("reading", "codec.mix")), inputs.on(fact.switch("reading", "voice")))
             s.codec([inputs.on(fact.switch("reading", stage)) for stage in stages])
             lm_in = inputs.on(fact.switch("reading", "speech"))
         y = s.embed(lm_in.tokens())
@@ -321,12 +361,10 @@ def zonos3(c):
         x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
-    # The rows a request's sequences hold: the speech model's own reach. The
-    # codec's last stage runs `2^(stages - 1)` rows a frame, so a request
-    # speaks at most `max_frames`.
+    # The rows a request's sequences hold: the speech model's own reach.
     meta = {"context": c.context}
     if s.codec != None:
-        meta["max_frames"] = c.context >> (len(c.codec.stages) - 1)
+        meta = dict(meta, **speech_meta(c))
 
     # Imported to `target`: under 4-bit codes the dense group stays at the
     # compute dtype.
@@ -340,6 +378,64 @@ def zonos3(c):
         precisions = precisions,
         meta = meta,
     )
+
+def speech_meta(c):
+    """What a guest speaks the model by: how a request's rows are laid, how a
+    frame's codes are drawn and where they end, and how the codec's bins are
+    made audio, as the release's `generate` does each."""
+    a, k = c.audio, c.codec
+    unknown = []
+    at = a.n_codebooks * a.audio_vocab
+    for n in a.cond_buckets:
+        at += n
+        # A condition's last bucket: the request states none.
+        unknown.append(at - 1)
+    voices, first = {}, 0
+    for name, frames in VOICES:
+        voices[name] = {"first": first, "frames": frames}
+        first += frames
+    return {
+        "rate": 44100,
+        "voices": voices,
+        "default_voice": "Savannah",
+        "turn": {"open": "<|zonos_bos|>", "close": "<|zonos_eos|>"},
+        # The token of a row that is a frame's codes, with no text.
+        "frame_token": c.vocab - 1,
+        # The codec's last stage runs `2^(stages - 1)` rows a frame.
+        "max_frames": c.context >> (len(k.stages) - 1),
+        "end": {"code": k.book_size},
+        "sampling": {
+            "temperature": 0.75,
+            "top_k": 80,
+            "top_p": 0.69,
+            "repetition_penalty": 2.4,
+            "repetition_window": 96,
+            "repetition_books": 6,
+        },
+        "delayed": {
+            "reading": "speech",
+            "books": k.books,
+            # A book's rows of the code table, its codes the first of them;
+            # after those, the code that ends speech and the one of no frame.
+            "stride": a.audio_vocab,
+            "codes": k.book_size,
+            "pad": k.book_size + 1,
+            # The rows of a prompt after its voice's frames: the code table's
+            # rows that stand for conditions, the text, then silent frames.
+            "conditions": unknown,
+            "silence": {"frame": [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337], "frames": 3},
+            "voice": "voice",
+        },
+        "codec": {
+            "stages": [codec_reading(i) for i in range(len(k.stages))],
+            "frame_samples": 2940,
+            "istft": [{"n_fft": n, "hop": 184} for n in k.n_ffts],
+            "mix": "codec.mix",
+            "resample": {"from": 44160, "to": 44100, "zeros": 16, "rolloff": 0.99},
+            "headroom_db": 3.0,
+            "limit_db": -1.0,
+        },
+    }
 
 def codec_dims(layers, hidden, heads, inter, window):
     """A codec stage's transformer: rotary over every head, its keys those of
@@ -412,6 +508,7 @@ SIZES = {
             head_ffn = 2048,
             head_layers = 8,
             n_ffts = [736, 2208],
+            mix_taps = 127,
             eps = 1e-6,
         ),
     ),
