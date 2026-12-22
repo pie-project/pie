@@ -555,6 +555,13 @@ def ltx2(c, kv = None):
         s,
         forward,
         meta = {
+            # Its release cuts the prompt at 1024 tokens and pads it on the
+            # left (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:306,
+            # :331-341), masks the pads in its encoder (:350), and its
+            # connectors put learned registers where the pads were
+            # (models/condition_embedders/condition_embedder_ltx2.py:288-318):
+            # no pad's row reaches the denoiser.
+            "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": 32,

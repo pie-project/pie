@@ -2004,6 +2004,7 @@ dependencies = [
  "comm",
  "libc",
  "pie-eta-ir",
+ "pie-poem",
  "pie-poem-ir",
  "pie-profile",
  "rustix",
@@ -4376,6 +4377,7 @@ dependencies = [
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",
+ "serde_json",
 ]
 
 [[package]]

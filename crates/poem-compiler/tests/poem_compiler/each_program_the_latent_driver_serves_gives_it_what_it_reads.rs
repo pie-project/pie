@@ -325,6 +325,93 @@ fn each_latent_program_states_how_its_release_guides_it() {
     );
 }
 
+/// Every latent program reading its prompt through `text` (not through `conditions`, whose
+/// encodings each state their own `tokens`) states how its release reads one, never left to a
+/// default the driver would refuse when it reads the meta: `text.max_tokens` a count or `none`,
+/// `text.pad` a `multiple` or `none`.
+#[test]
+fn each_latent_program_states_how_its_release_reads_a_prompt() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .map(|name| (name, true))
+        .chain(
+            (SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO))
+            .map(|e| (e.to_string(), false)),
+        )
+        .chain([("minimax_h3(size=image)".to_string(), false)]);
+    for (entry, file) in entries {
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            assert!(file, "`{entry}` opens");
+            continue;
+        };
+        let meta = meta(&program);
+        if meta["latent"]["channels"].is_null() || !conditions(&program).is_empty() {
+            continue;
+        }
+        let trace = program
+            .trace(&entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        if trace.facts.check("reading", "text").is_err() {
+            continue;
+        }
+        let text = &meta["text"];
+        let max = &text["max_tokens"];
+        assert!(
+            max.as_u64().is_some_and(|n| n > 0) || max.as_str() == Some("none"),
+            "{entry}: its `text.max_tokens` is a count or `none`, not {max}"
+        );
+        let cut = &text["cut"];
+        assert!(
+            if max.is_u64() {
+                matches!(cut.as_str(), Some("end" | "prompt"))
+            } else {
+                cut.is_null()
+            },
+            "{entry}: a `text.max_tokens` count states its `text.cut`, `end` or `prompt`; \
+             `none` states none: it states {cut}"
+        );
+        let pad = &text["pad"];
+        assert!(
+            pad.as_str() == Some("none") || pad["multiple"].as_u64().is_some_and(|n| n > 0),
+            "{entry}: its `text.pad` is a `multiple` or `none`, not {pad}"
+        );
+        if file {
+            stating.push(entry);
+        }
+    }
+    stating.sort();
+    assert_eq!(
+        stating,
+        [
+            "flux2.poem",
+            "flux3.poem",
+            "hunyuan3_image.poem",
+            "hunyuan_video.poem",
+            "krea2.poem",
+            "ltx2.poem",
+            "minimax_h3.poem",
+            "p_image.poem",
+            "qwen_image.poem",
+            "stable_audio.poem",
+            "wan2.poem",
+            "z_image.poem",
+        ]
+    );
+}
+
 #[test]
 fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
@@ -395,4 +482,31 @@ fn each_video_decoder_reads_the_streams_its_meta_appends() {
                 .unwrap_or_else(|e| panic!("{entry}: {e}"));
         }
     }
+}
+
+/// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
+/// model states it (`text.pad`), never left unstated.
+#[test]
+fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
+    for entry in [
+        "flux2(size=dev).poem",
+        "flux2(size=klein_4b).poem",
+        "flux2(size=klein_9b).poem",
+    ] {
+        assert_eq!(
+            meta(&opened(entry))["text"],
+            serde_json::json!({"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}),
+            "{entry}"
+        );
+    }
+}
+
+/// Krea 2's release cuts a prompt's own ids before writing its template's 5-token suffix whole,
+/// 546 ids in all: the model states the cut on the prompt.
+#[test]
+fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
+    assert_eq!(
+        meta(&opened("krea2(size=12b)"))["text"],
+        serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
+    );
 }

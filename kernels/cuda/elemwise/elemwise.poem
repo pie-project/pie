@@ -1745,7 +1745,13 @@ def _elem_bytes(dt):
 
 # 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _elemwise_rope(call, dev):
-    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+    if call.dtype("positions") != dtype.i32:
+        return None
+    # f16 heads (torch's half model) turn in the full mode alone
+    if call.dtype("q") == dtype.f16:
+        if call.attr("mode", "") != "full":
+            return None
+    elif call.dtype("q") != dtype.bf16:
         return None
     mode = call.attr("mode", "")
     rows = call.rows("q")
@@ -1759,7 +1765,7 @@ def _elemwise_rope(call, dev):
     has_k = call.has("k")
 
     if mode == "full":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != call.dtype("q"):
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1776,7 +1782,7 @@ def _elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false, {}>".format(_bf16_f16_f32(call.dtype("q"))),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -2048,6 +2054,7 @@ kernel(
     ],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _elemwise_rope),
+        variant(when = {"q.dtype": dtype.f16}, configure = _elemwise_rope),
     ],
 )
 

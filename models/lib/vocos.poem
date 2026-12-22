@@ -17,8 +17,8 @@ def convnext_block(dim, ffn, eps):
     s = struct(
         dwconv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32),
         norm = layernorm(dim, dtype.bf16, eps = eps),
-        pwconv1 = linear(dim, ffn, dtype.bf16, bias = True),
-        pwconv2 = linear(ffn, dim, dtype.bf16, bias = True),
+        pwconv1 = linear(dim, ffn, dtype.bf16, bias = dtype.bf16),
+        pwconv2 = linear(ffn, dim, dtype.bf16, bias = dtype.bf16),
         gamma = weight([dim], dtype.f32),
     )
 
@@ -38,7 +38,7 @@ def vocos(c):
         norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
         blocks = [convnext_block(c.dim, c.ffn, c.eps) for _ in range(c.layers)],
         final_norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
-        out = linear(c.dim, c.n_fft + 2, dtype.bf16, bias = True),
+        out = linear(c.dim, c.n_fft + 2, dtype.bf16, bias = dtype.bf16),
     )
 
     def forward(s, arm):

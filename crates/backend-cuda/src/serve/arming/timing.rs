@@ -62,8 +62,12 @@ impl Shell {
         buckets.sort_unstable();
         buckets.dedup();
         for shape in shapes {
+            let raced = raced(&wanted[&shape]);
+            if raced.len() < 2 {
+                continue;
+            }
             let mut times = Vec::new();
-            for kernel in wanted[&shape].candidates.iter().map(|c| c.code) {
+            for kernel in raced {
                 self.device
                     .set_routes(std::sync::Arc::new(decided.forcing(shape, kernel)));
                 // Re-arm only the single decode body being timed for this
@@ -191,6 +195,25 @@ pub(super) const BODY_ROUNDS: usize = if cfg!(feature = "rocm") {
 /// a serving step is.
 pub(super) const BODY_FIRES: usize = if cfg!(feature = "rocm") { 20 } else { 10 };
 
+/// The kernels a shape's decode body is timed under (`Shell::routes_by_body`):
+/// its stated kernel, first, and the candidates that sum in its order
+/// ([`Candidate::rivals`]). A time chooses only between kernels that land
+/// the same bits, so one of another order is never raced, whatever the
+/// notes hold.
+///
+/// [`Candidate::rivals`]: crate::kernels_cuda::linear::routes::Candidate::rivals
+fn raced(noted: &crate::kernels_cuda::linear::routes::Wanted) -> Vec<u32> {
+    let Some(stated) = noted.candidates.first() else {
+        return Vec::new();
+    };
+    noted
+        .candidates
+        .iter()
+        .filter(|c| c.rivals(stated))
+        .map(|c| c.code)
+        .collect()
+}
+
 /// Whether `decided` chooses a different winning kernel than `base` for any
 /// measured shape in `wanted`. Uses read-only [`Routes::peek`] so inspecting
 /// the picks never mutates `picked` or `wanted`.
@@ -209,9 +232,35 @@ fn routes_pick_changed(
 
 #[cfg(test)]
 mod tests {
-    use super::routes_pick_changed;
+    use super::{raced, routes_pick_changed};
     use crate::kernels_cuda::linear::routes::{Candidate, Kind, Reduction, Routes, Shape, Wanted};
     use std::collections::BTreeMap;
+
+    /// Two kernels of different orders are never raced: only the stated
+    /// kernel and those of its order are timed, and an opaque one rivals
+    /// none but itself.
+    #[test]
+    fn a_body_is_timed_only_under_kernels_of_the_stated_order() {
+        let of = |code, reduction| Candidate { code, reduction };
+        let wanted = |candidates: Vec<Candidate>| Wanted {
+            candidates,
+            weights: Vec::new(),
+        };
+        let mixed = wanted(vec![
+            of(1, Reduction::Stated("skinny")),
+            of(2, Reduction::Opaque),
+            of(3, Reduction::Stated("rows")),
+            of(4, Reduction::Stated("skinny")),
+        ]);
+        assert_eq!(raced(&mixed), vec![1, 4]);
+        let opaque = wanted(vec![
+            of(2, Reduction::Opaque),
+            of(5, Reduction::Opaque),
+            of(1, Reduction::Stated("skinny")),
+        ]);
+        assert_eq!(raced(&opaque), vec![2]);
+        assert!(raced(&wanted(Vec::new())).is_empty());
+    }
 
     #[test]
     fn detects_when_measured_routes_change_any_winning_kernel() {

@@ -1124,6 +1124,14 @@ impl Backend for CpuBackend {
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
         plan.handshake
             .verify(&engine::wire::ShardHandshake::default())?;
+        // The host reads a weight at the values its storage holds, never
+        // rounded to an f16 product's dtype first: its f16 products read f16
+        // weights only.
+        engine::load::refuse_unserved_products(
+            "cpu",
+            &plan.request.trace,
+            engine::load::f16_reads_f16,
+        )?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.mesh.is_none() && !plan.comm.channels.is_empty() {
             let mesh =

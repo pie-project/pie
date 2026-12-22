@@ -309,3 +309,41 @@ pub struct LoadFacts {
     #[serde(default)]
     pub pool_high_water_bytes: u64,
 }
+
+/// The pairs an engine whose f16 products read f16 weights only serves:
+/// every product computing in another dtype, and one computing in f16 over
+/// weights stored f16 (`refuse_unserved_products`'s `serves`).
+#[must_use]
+pub fn f16_reads_f16(compute: poem_ir::Dtype, stored: poem_ir::Dtype) -> bool {
+    compute != poem_ir::Dtype::F16 || stored == poem_ir::Dtype::F16
+}
+
+/// Refuses, by the weight's name, a product computing in a dtype over a
+/// weight stored in one the engine `kind` has no kernel for (`serves`, of
+/// the compute dtype and the stored one): its weight is never read
+/// dequantized to another width than the engine's kernels read.
+pub fn refuse_unserved_products(
+    kind: &str,
+    trace: &poem_ir::Trace,
+    serves: impl Fn(poem_ir::Dtype, poem_ir::Dtype) -> bool,
+) -> crate::Result<()> {
+    match trace.unserved_product(serves) {
+        Some((weight, compute, stored)) => Err(crate::Error::Load(format!(
+            "the {kind} engine has no product computing in {compute:?} over weights stored as              {stored:?}, which `{weight}` is"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Refuses, by the op's name, a program that computes in f16 (`dtype.f16`
+/// compute, `poem_ir::Trace::computes_f16`) on an engine `kind` with no f16
+/// kernels: its rows are never read at another width.
+pub fn refuse_f16_compute(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    match trace.computes_f16() {
+        Some(op) => Err(crate::Error::Load(format!(
+            "the {kind} engine has no f16 compute and `{op}` lands f16 rows; a program \
+             computing in f16 runs on the cuda, rocm or cpu engine"
+        ))),
+        None => Ok(()),
+    }
+}

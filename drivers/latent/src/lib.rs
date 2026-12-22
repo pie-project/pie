@@ -58,6 +58,7 @@ fn encode(
     context: &model::InputDecl,
     prompts: &[&str],
     read: impl Fn(&str) -> Result<Vec<u32>>,
+    suffix: &[u32],
     drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
@@ -75,7 +76,8 @@ fn encode(
         ));
     }
     let pad = model::text_pad()?;
-    let max = model::text_max_tokens()?;
+    let stated_cut = model::text_cut()?;
+    let max = stated_cut.map(|c| c.tokens);
     let pass = ForwardPass::new();
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     // Each prompt's ids before its padding.
@@ -84,8 +86,15 @@ fn encode(
     for (i, prompt) in prompts.iter().enumerate() {
         // Cut where the model's text encoder stops reading, as its
         // release's tokenizer does.
-        let mut ids = match max {
-            Some(max) => cut(read(prompt)?, max, model::role("eos")),
+        let mut ids = match stated_cut {
+            Some(model::TextCut {
+                tokens,
+                span: model::CutSpan::End,
+            }) => cut(read(prompt)?, tokens, model::role("eos")),
+            Some(model::TextCut {
+                tokens,
+                span: model::CutSpan::Prompt,
+            }) => cut_prompt(read(prompt)?, tokens, suffix)?,
             None => read(prompt)?,
         };
         let own = ids.len() as u32;

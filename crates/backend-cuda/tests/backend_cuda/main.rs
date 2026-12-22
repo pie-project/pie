@@ -120,6 +120,7 @@ mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
 mod an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same;
 mod an_exported_kv_stays_mapped;
+mod an_f16_layer_runs_as_torch_half_runs_it;
 mod an_f32_rmsnorm_answers_what_the_host_answers;
 #[cfg(feature = "cuda")]
 mod an_mla_absorb_answers_its_formula;

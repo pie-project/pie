@@ -404,6 +404,15 @@ def krea2(c, kv = dtype.bf16):
         # Over an MXFP8 release, MXFP8 activations in blocks of 32.
         acts = [dtype.mxfp8a8g32],
         meta = published(c, {
+            # Its release reads the prompt in its template under 512 tokens
+            # past the template's 34, 546 ids in all: it cuts the prompt
+            # before writing its 5-token suffix whole (diffusers@64e6f041
+            # modular_pipelines/krea2/encoders.py:42-43, :105, :147-157), and
+            # pads it in the middle, but masks the pads in its
+            # encoder, positions skipping them (:159-170), and as keys in the
+            # denoiser's attention (denoise.py:211, transformer_krea2.py:
+            # 503-508): read as unpadded.
+            "text": {"max_tokens": 546, "cut": "prompt", "pad": "none"},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,

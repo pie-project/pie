@@ -197,7 +197,17 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
     else {
         panic!("a {op:?}'s operands must be tensors");
     };
-    let dtype = if op.is_cmp() || *dx == Dtype::F32 || *dy == Dtype::F32 {
+    // A number beside a tensor retypes nothing: `x - 1.0` lands at `x`'s
+    // dtype, computing with the number unrounded, as torch's scalar operand
+    // in its f32 opmath.
+    let r = x.rec();
+    let dtype = if op.is_cmp() {
+        Dtype::F32
+    } else if r.is_number(y.id()) && !r.is_number(x.id()) {
+        *dx
+    } else if r.is_number(x.id()) && !r.is_number(y.id()) {
+        *dy
+    } else if *dx == Dtype::F32 || *dy == Dtype::F32 {
         Dtype::F32
     } else {
         assert_eq!(dx, dy, "a {op:?}'s non-f32 operands share a dtype");
@@ -536,7 +546,9 @@ pub(crate) fn scalar_beside(like: &Value, value: f32) -> Value {
         panic!("a number goes beside a tensor");
     };
     let [Dim::Const(_)] = shape.as_slice() else {
-        return fill(like, value);
+        let y = fill(like, value);
+        like.rec().mark_number(y.id());
+        return y;
     };
     let r = like.rec();
     let y = r.fresh(Ty::Tensor {
@@ -552,6 +564,7 @@ pub(crate) fn scalar_beside(like: &Value, value: f32) -> Value {
         },
         &[like],
     );
+    r.mark_number(y.id());
     y
 }
 

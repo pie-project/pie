@@ -576,6 +576,7 @@ impl Engine for Xla {
                 "this xla engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        engine::load::refuse_f16_compute("xla", &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,

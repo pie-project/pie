@@ -146,6 +146,7 @@ impl In {
     fn stored(self) -> Option<Stored> {
         match (self.scalar(), self.dtype()) {
             (_, Dtype::Bf16) => Some(Stored::Bf16),
+            (_, Dtype::F16) => Some(Stored::F16),
             (_, Dtype::F32) => Some(Stored::F32),
             (true, Dtype::I32) => Some(Stored::I32),
             _ => None,
@@ -170,6 +171,7 @@ impl Out {
     fn stored(self) -> Option<Stored> {
         match self.dtype() {
             Dtype::Bf16 => Some(Stored::Bf16),
+            Dtype::F16 => Some(Stored::F16),
             Dtype::F32 => Some(Stored::F32),
             _ => None,
         }
@@ -773,12 +775,12 @@ mod tests {
 
     #[test]
     fn a_plane_of_another_dtype_is_refused_by_name() {
-        let ins = [In::Rows(Dtype::Bf16), In::Rows(Dtype::F16), INS[2]];
+        let ins = [In::Rows(Dtype::Bf16), In::Rows(Dtype::I32), INS[2]];
         let why = refused(&residual_norm(4096), &ins, &OUTS);
-        assert!(why.contains("parameter 1 is stored F16"), "{why}");
-        let outs = [OUTS[0], Out::Rows(Dtype::F16)];
+        assert!(why.contains("parameter 1 is stored I32"), "{why}");
+        let outs = [OUTS[0], Out::Rows(Dtype::I32)];
         let why = refused(&residual_norm(4096), &INS, &outs);
-        assert!(why.contains("result 1 is stored F16"), "{why}");
+        assert!(why.contains("result 1 is stored I32"), "{why}");
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{contract_of, fnv};
+use crate::common::contract_of;
 use backend_cuda::Lane;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
@@ -65,28 +65,13 @@ fn write_floats(path: &Path, trace: &Trace) {
         let shape = poem::Weight::of_plane(param).shape;
         let count = shape.iter().product::<u64>() as usize;
         let norm = crate::common::is_norm_plane(&param.name);
-        let mut seed = fnv(&param.name);
-        let values: Vec<f32> = (0..count)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-                if norm { 1.0 + 0.05 * unit } else { 0.08 * unit }
-            })
-            .collect();
-        let (leaf, bytes): (ztensor::Leaf, Vec<u8>) = if param.dtype == Dtype::F32 {
-            (
-                ztensor::Leaf::F32,
-                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )
+        let wide = param.dtype == Dtype::F32;
+        let leaf = if wide {
+            ztensor::Leaf::F32
         } else {
-            (
-                ztensor::Leaf::BF16,
-                values
-                    .iter()
-                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
-                    .collect(),
-            )
+            ztensor::Leaf::BF16
         };
+        let bytes = crate::common::seeded_plane(&param.name, count, norm, wide);
         writer
             .add(param.name.as_str(), shape, leaf, &bytes)
             .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
@@ -232,6 +217,8 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
+    // Its budget counts all the process holds on the card.
+    let _alone = crate::common::card_alone();
     let refused = refused(&trace, &artifact, true, Some(SHORT_BUDGET));
     assert!(refused.is_empty(), "refused prompt widths: {refused:?}");
 }

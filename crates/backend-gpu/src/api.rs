@@ -1084,6 +1084,7 @@ where
                 B::KIND
             )));
         }
+        engine::load::refuse_f16_compute(B::KIND, &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,

@@ -3,8 +3,9 @@
 //! codebook from projected text and codec rows, the predictor fills in the
 //! others, and the frame's codes, embedded and summed, are the talker's next
 //! row. The codec's readings then turn the frames into audio, handed on a
-//! piece at a time as the frames come, each piece as long as the device's
-//! pace allows. The books' geometry is read off the model's lanes; its
+//! piece at a time as the frames come, each piece cut at frames its count
+//! alone fixes ([`Pacing`]), so a clip's audio never depends on when its
+//! frames came. The books' geometry is read off the model's lanes; its
 //! control codes, speakers, languages, turn and pacing are its meta's
 //! ([`Meta`]).
 
@@ -17,7 +18,6 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 /// The codec's control codes (the release's `talker_config.codec_*_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -31,15 +31,28 @@ pub struct Codec {
     pub think_eos: u32,
 }
 
-/// How a stream is paced, in frames: the frames already decoded a decode
-/// reads ahead of its new ones (the decoder's causal reach), and a stream's
-/// first piece and its shortest after that (shorter pieces spend more on the
-/// frames they decode again than the audio they add).
+/// How a stream is cut into pieces, in frames: the frames already decoded a
+/// decode reads ahead of its new ones (the decoder's causal reach), a
+/// stream's first piece, and every piece after it (shorter pieces spend more
+/// on the frames they decode again than the audio they add). The last piece
+/// is what is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Pacing {
     pub context: usize,
     pub first: usize,
-    pub least: usize,
+    pub every: usize,
+}
+
+impl Pacing {
+    /// The frame the next piece ends at, `taken` frames already decoded,
+    /// once `said` frames are in: the first piece's `first` frames, then
+    /// `every` more each. A piece is cut by the frames' count alone, never
+    /// by when they came, so each decode reads the same frames however fast
+    /// the talker spoke them.
+    pub(crate) fn cut(self, said: usize, taken: usize) -> Option<usize> {
+        let end = taken + if taken == 0 { self.first } else { self.every };
+        (said >= end).then_some(end)
+    }
 }
 
 /// A speaker: its codec id, and the dialect it speaks its language in.
@@ -220,60 +233,6 @@ impl Books {
     /// The codec table's zero row, a seed row's token.
     fn zero(self) -> u32 {
         self.codes + (self.books as u32 - 1) * self.book
-    }
-}
-
-/// When a stream's next piece is due: the first once `pacing.first` frames
-/// are in, each later one only when what was sent is about to run out, so
-/// every piece is as long as the device's pace allows.
-struct Pace {
-    pacing: Pacing,
-    rate: u32,
-    runs_out: Option<Instant>,
-    /// A frame's decode and a frame's generation, as last seen.
-    decode: Duration,
-    frame: Duration,
-    last: Instant,
-}
-
-impl Pace {
-    fn new(pacing: Pacing, rate: u32, ahead: f32) -> Pace {
-        let now = Instant::now();
-        Pace {
-            pacing,
-            rate,
-            runs_out: (ahead > 0.0).then(|| now + Duration::from_secs_f32(ahead)),
-            // Until a piece is timed, a frame's decode at a phone's pace.
-            decode: Duration::from_millis(20),
-            frame: Duration::ZERO,
-            last: now,
-        }
-    }
-
-    fn due(&mut self, pending: usize, first: bool) -> bool {
-        let now = Instant::now();
-        self.frame = now - self.last;
-        self.last = now;
-        let least = if first {
-            self.pacing.first
-        } else {
-            self.pacing.least
-        };
-        pending >= least
-            && self.runs_out.is_none_or(|end| {
-                let need = self.decode * (pending + self.pacing.context) as u32
-                    + self.frame
-                    + Duration::from_millis(150);
-                end.saturating_duration_since(now) < need
-            })
-    }
-
-    fn sent(&mut self, decoded: usize, took: Duration, samples: usize) {
-        self.decode = took / decoded.max(1) as u32;
-        let now = Instant::now();
-        let heard = Duration::from_secs_f64(samples as f64 / f64::from(self.rate));
-        self.runs_out = Some(self.runs_out.map_or(now, |end| end.max(now)) + heard);
-        self.last = now;
     }
 }
 
@@ -831,7 +790,6 @@ impl Talker {
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.talker.clone(), n)?;
         let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
-        let mut pace = Pace::new(self.pacing, self.rate, 0.0);
         // The seeds of the device's draws.
         let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
@@ -913,14 +871,13 @@ impl Talker {
                     break;
                 };
                 frames.extend(frame);
-                let (said, taken) = (frames.len() / n_books, voice.frames());
-                if pace.due(said - taken, taken == 0) {
-                    let clock = Instant::now();
-                    let decoded = said - taken + voice.heard.min(self.pacing.context);
-                    voice.take(&frames[taken * n_books..], &pipe).await?;
-                    let piece = voice.hear(&pipe).await?;
-                    pace.sent(decoded, clock.elapsed(), piece.len());
-                    sink(&piece)?;
+                let said = frames.len() / n_books;
+                while let Some(end) = self.pacing.cut(said, voice.frames()) {
+                    let taken = voice.frames();
+                    voice
+                        .take(&frames[taken * n_books..end * n_books], &pipe)
+                        .await?;
+                    sink(&voice.hear(&pipe).await?)?;
                 }
             }
             if ended {
@@ -949,7 +906,7 @@ pub(crate) mod tests {
             "think_bos": 2156, "think_eos": 2157},
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "least": 20},
+        "pacing": {"context": 10, "first": 18, "every": 20},
         "speakers": {
             "serena": {"id": 3066}, "vivian": {"id": 3065}, "uncle_fu": {"id": 3010},
             "ryan": {"id": 3061}, "aiden": {"id": 2861}, "ono_anna": {"id": 2873},
@@ -973,6 +930,42 @@ pub(crate) mod tests {
 
     pub(crate) fn qwen3_tts() -> Meta {
         Meta::of(&serde_json::from_str(QWEN3_TTS).unwrap()).unwrap()
+    }
+
+    /// The frames each piece ends at, the frames coming in `arrivals` (how
+    /// many land at each collect, as a clock's pace delivers them), then the
+    /// rest at the clip's end: what the speaking loop cuts.
+    fn cuts(pacing: Pacing, arrivals: &[usize]) -> Vec<usize> {
+        let (mut said, mut taken, mut ends) = (0, 0, Vec::new());
+        for &n in arrivals {
+            said += n;
+            while let Some(end) = pacing.cut(said, taken) {
+                ends.push(end);
+                taken = end;
+            }
+        }
+        if said > taken {
+            ends.push(said);
+        }
+        ends
+    }
+
+    /// The same clip under two clocks, one landing a frame at a time, the
+    /// other in bursts, is cut into the same pieces: each decode reads the
+    /// same frames, so the audio is the same sample for sample.
+    #[test]
+    fn a_clip_is_cut_the_same_however_fast_its_frames_come() {
+        let pacing = Pacing {
+            context: 10,
+            first: 18,
+            every: 20,
+        };
+        let steady = cuts(pacing, &[1; 72]);
+        let bursty = cuts(pacing, &[3, 17, 1, 25, 2, 9, 15]);
+        assert_eq!(steady, vec![18, 38, 58, 72]);
+        assert_eq!(bursty, steady);
+        // A clip shorter than the first piece is one piece.
+        assert_eq!(cuts(pacing, &[5, 6]), vec![11]);
     }
 
     #[test]

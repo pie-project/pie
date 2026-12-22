@@ -6,8 +6,7 @@
 //! non-context row reads the video lane's first position, each stream
 //! answering through its own arm.
 
-use crate::common_dit::{Rig, WIDTH, Weights, attach, frame, lane};
-use engine::Engine;
+use crate::common_dit::{Rig, WIDTH, Weights, attach, lane};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Value, fact, ops, trace_hybrid};
 use poem_ir::InputAxis;
 
@@ -75,9 +74,8 @@ fn a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows() {
         lane(&rig, 2, &hv, "video", 0),
     ];
     let attachments = vec![attach(0, &hc), attach(1, &ha), attach(2, &hv)];
-    rig.engine
-        .submit(&frame(lanes, attachments))
-        .expect("fires");
+    rig.fire(lanes, attachments);
+
     let width = WIDTH as usize;
     for (h, want) in [
         (&hc, [-1.0f32, -1.0]),

@@ -463,7 +463,8 @@ impl Voice {
                 .insert("is_cond".into(), (1, part(s + 1, s + 1 + p)));
             rows.by
                 .insert("is_noisy".into(), (1, part(s + 1 + p, count)));
-            rows.by.insert("t".into(), (1, vec![t]));
+            rows.by
+                .insert("t".into(), (1, vec![guidance.dtype.round(t)]));
             rows.by.insert("dt".into(), (1, vec![0.0]));
             rows
         };
@@ -561,7 +562,9 @@ impl Voice {
                     &mus,
                     &cond,
                     &times,
-                    (0..p * w).map(|_| noise.normal()).collect(),
+                    (0..p * w)
+                        .map(|_| l.sampling.dtype.round(noise.normal()))
+                        .collect(),
                     &pipe,
                 )
                 .await?;
@@ -571,7 +574,7 @@ impl Voice {
             if (i > l.min_patches && stops) || i + 1 == most {
                 break;
             }
-            if let Some(piece) = frames.due(&pipe).await? {
+            while let Some(piece) = frames.due(&pipe).await? {
                 sink(&piece)?;
             }
             let fed = self.encode(&patch, &pipe).await?;
@@ -580,7 +583,7 @@ impl Voice {
                 .await?;
             cond = patch;
         }
-        let piece = frames.hear(&pipe).await?;
+        let piece = frames.hear(frames.frames(), &pipe).await?;
         pipe.close();
         if !piece.is_empty() {
             sink(&piece)?;
@@ -614,23 +617,16 @@ impl<'v> Frames<'v> {
         self.latents.len() / self.voice.width as usize
     }
 
-    /// The next piece, once enough frames are pending.
+    /// The next piece, once its frames are in ([`Pacing::cut`]).
     async fn due(&mut self, pipe: &Pipeline) -> Result<Option<Vec<f32>>> {
-        let pending = self.frames() - self.heard;
-        let least = if self.heard == 0 {
-            self.pacing.first
-        } else {
-            self.pacing.least
-        };
-        if pending < least {
-            return Ok(None);
+        match self.pacing.cut(self.frames(), self.heard) {
+            Some(end) => Ok(Some(self.hear(end, pipe).await?)),
+            None => Ok(None),
         }
-        Ok(Some(self.hear(pipe).await?))
     }
 
-    /// The audio of the frames not yet heard, clamped to [-1, 1].
-    async fn hear(&mut self, pipe: &Pipeline) -> Result<Vec<f32>> {
-        let to = self.frames();
+    /// The audio of the frames not yet heard up to `to`, clamped to [-1, 1].
+    async fn hear(&mut self, to: usize, pipe: &Pipeline) -> Result<Vec<f32>> {
         if to == self.heard {
             return Ok(Vec::new());
         }
@@ -676,11 +672,11 @@ mod tests {
         "latent": {"stack": ["base_lm", "residual_lm"], "encode": "feat_encode",
             "flow": "feat_decode", "schedule": "schedule", "decode": "vae.decode",
             "patch": 4, "sampling": {"steps": 10, "schedule": {"sway": 1.0}, "guidance": 2.0,
-            "form": "from_uncond",
+            "form": "from_uncond", "dtype": "bf16",
             "zero_star": true, "zero_init": 0.04}, "min_patches": 2, "patches_per_token": 6, "patches_plus": 10,
             "max_patches": 2000,
             "open": "<|audio_start|>"},
-        "pacing": {"context": 24, "first": 16, "least": 32},
+        "pacing": {"context": 24, "first": 16, "every": 32},
         "rate": 48000,
         "frame_samples": 1920
     }"#;

@@ -25,6 +25,8 @@ def model(which = "epss"):
             epss_sway_times(inputs, 64)
         elif which == "falling":
             falling_sway_times(inputs, 64)
+        elif which == "falling_bf16":
+            falling_sway_times(inputs, 64, dtype.bf16)
         elif which == "cosine":
             cosine_times(inputs, 64)
         else:
@@ -129,6 +131,36 @@ fn f5_tts_s_times_are_its_epss_and_sway() {
         let want: Vec<f64> = base.iter().map(|&t| sway(t, coef)).collect();
         agrees(&format!("epss {n} steps"), row(&outs, "t"), &want, 2e-6);
     }
+}
+
+#[test]
+fn voxcpm2_s_times_are_its_release_s_bf16_row() {
+    // torch, bf16 throughout as `unified_cfm.py` lays them out at
+    // `mu.dtype`: `t = linspace(1, 0, 11)`, then `t + 1.0 * (cos(pi / 2 *
+    // t) - 1 + t)`. The f32 formula rounded once differs (0.957 at 1).
+    let want = [
+        1.0,
+        0.953125,
+        0.910_156_25,
+        0.851_562_5,
+        0.789_062_5,
+        0.707_031_25,
+        0.609375,
+        0.492_187_5,
+        0.349_609_38,
+        0.188_476_56,
+        0.0,
+    ];
+    let outs = fire(
+        &source(),
+        "falling_bf16",
+        vec![("steps", 10.0), ("sway", 1.0)],
+    );
+    let got = row(&outs, "t");
+    for (i, w) in want.iter().enumerate() {
+        assert_eq!(got[i], *w, "column {i}: {got:?}");
+    }
+    assert!(got[11..].iter().all(|&t| t == 0.0));
 }
 
 #[test]
