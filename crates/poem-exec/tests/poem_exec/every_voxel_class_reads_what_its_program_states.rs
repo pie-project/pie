@@ -197,7 +197,6 @@ const SILENT: &[&str] = &[
     "p_image",
     "vjepa2",
     "vocos",
-    "wan2",
 ];
 
 /// Every voxel input a program reads states the most a lane reads of it,

@@ -179,7 +179,10 @@ def denoiser(c):
         ctx = s.text_embed(ctx_arm.input("context", dtype.bf16, "row", c.text_dim, rows = context_len))
 
         grid, tgrid = vid_arm.grid(), vid_arm.token_grid(patch_dims)
-        latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels)
+        # A lane's latents, a clip's: its release bounds a frame's area
+        # (`c.largest`) but not its frames, any 4n+1 of them, so it states
+        # no most a lane (`unbounded()`; `c.largest_source`).
+        latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels, rows = unbounded())
         x = s.patch_embed(ops.conv.patchify(latents, grid, patch_dims, tgrid))
 
         for b in s.blocks:
@@ -543,6 +546,9 @@ def wan2(c):
             # its encoder (:183-186), drops their rows (:188) and reads zero rows past them to 512 (:189-191),
             # as its `context` rows do: no pad token's row.
             "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            # The largest frame it serves, in pixels, of a clip of any
+            # count of frames, and the documentation that states it.
+            "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source},
             "latent": latent,
             # The release's pipeline's defaults, and its scheduler's solver
             # (UniPCMultistepScheduler: `solver_order`, `solver_type`,
@@ -561,10 +567,10 @@ SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
-        # Its largest frame, 480P: the release supports 480P and generates at
-        # 832*480 (Wan-AI/Wan2.1-T2V-1.3B README, its model table and
-        # `--size 832*480`).
+        # Its largest frame, 832x480: its release serves only 480P
+        # (480*832, 832*480), of any 4n+1 frames.
         largest = 832 * 480,
+        largest_source = "Wan-Video/Wan2.1@9737cba9 generate.py:94-96 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:45-53 (t2v-1.3B: 480*832, 832*480); --frame_num any 4n+1, 81 by default (Wan2.1@9737cba9 generate.py:84-85,117-121)",
         layers = 24,
         vocab = 256384,
         dim = 1536,
@@ -592,9 +598,10 @@ SIZES = {
     # whose timestep is at or past `boundary · 1000`, the low-noise one
     # (`transformer_2`) the rest.
     "t2v_a14b": struct(
-        # Its largest frame, 720P: 1280*720 (Wan-AI/Wan2.2-T2V-A14B README,
-        # "480P and 720P", `--size 1280*720`).
+        # Its largest frame, 1280x720: its release serves 480P and 720P
+        # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
         largest = 1280 * 720,
+        largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (t2v-A14B: 720*1280, 1280*720, 480*832, 832*480); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
         layers = 24,
         vocab = 256384,
         dim = 5120,
@@ -622,9 +629,10 @@ SIZES = {
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
     "ti2v_5b": struct(
-        # Its largest frame, 720P, which for this model is 1280*704 or
-        # 704*1280 (Wan-AI/Wan2.2-TI2V-5B README, `--size 1280*704`).
+        # Its largest frame, 1280x704: its release serves only 704*1280 and
+        # 1280*704, of any 4n+1 frames.
         largest = 1280 * 704,
+        largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (ti2v-5B: 704*1280, 1280*704); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
         layers = 24,
         vocab = 256384,
         dim = 3072,
