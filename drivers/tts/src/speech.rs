@@ -370,7 +370,7 @@ impl Voice {
 
 /// A code off `logits`: their argmax at temperature 0, else a draw from the
 /// `top_k` likeliest at the temperature, on the device.
-fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
+pub(crate) fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
     if by.temperature == 0.0 {
         return reduce_argmax(logits);
     }
@@ -743,11 +743,12 @@ impl Talker {
 
     /// `speech` spoken, its audio handed to `sink` a piece at a time as it
     /// is decoded, each a run of mono samples at [`Talker::rate`] in
-    /// [-1, 1]. Answers
-    /// the frames spoken.
+    /// [-1, 1]. Answers the frames spoken, and hands them to `stopped` once
+    /// speech stops, before the last piece.
     pub async fn speak(
         &self,
         speech: &Speech<'_>,
+        stopped: &mut dyn FnMut(usize),
         sink: &mut dyn FnMut(&[f32]) -> Result<()>,
     ) -> Result<usize> {
         let pipe = Pipeline::new();
@@ -884,6 +885,7 @@ impl Talker {
                 break;
             }
         }
+        stopped(frames.len() / n_books);
         voice
             .take(&frames[voice.frames() * n_books..], &pipe)
             .await?;

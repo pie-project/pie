@@ -13,6 +13,14 @@
 //! answered whole with its status. `serve` only moves these between the
 //! request and the response.
 //!
+//! Speech that stops at the most a request may speak (its frames, codes or
+//! patches), short of its end, is cut: the text may not all be said. Every
+//! path that can stop so answers [`CUT`] ([`cut`]): in its headers, where
+//! the cut is known before they are sent. A streamed answer whose headers
+//! went out before it says so on stderr instead, as the host carries no
+//! trailer. A durations model, a reference-voice model and an unmasked clip
+//! are not cut: each reckons its whole clip from its text before speaking.
+//!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
 //! speech LM and then a flow-matching decoder and vocoder ([`flow`]), in the
 //! one voice it holds, its audio answered whole. One whose meta states a
@@ -46,6 +54,7 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod depth;
 pub mod durations;
 pub mod encode;
 pub mod flow;
@@ -66,6 +75,7 @@ use inferlet::{Request, Response};
 use request::SpeechRequest;
 use serde::Deserialize;
 use speech::{Meta, Sampling, Speaker};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 /// The route's args.
@@ -281,6 +291,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let flow = flow::Flow::bind(flow).map_err(unread)?;
         return speak_flow(&ask, &args, &flow).await;
     }
+    if let Some(meta) = depth::Meta::of(&stated) {
+        return speak_depth(&ask, &args, &meta.map_err(unread)?).await;
+    }
     if unmask::Meta::states(&stated) {
         let meta = unmask::Meta::of(&stated).map_err(unread)?;
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
@@ -288,6 +301,14 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     }
     let seed = seed(&ask);
     let headers = headers(&ask, seed);
+    // Whether speech was cut, once it stops: the stream's headers say so
+    // where it opens after.
+    let stopped: Cell<Option<(String, String)>> = Cell::new(None);
+    let answered = |stopped: &Cell<Option<(String, String)>>| {
+        let mut all = headers.to_vec();
+        all.extend(stopped.take());
+        all
+    };
     let mut stream: Option<BodyStream> = None;
     let mut sink = |rate: u32, piece: &[f32]| -> inferlet::Result<()> {
         if piece.is_empty() {
@@ -296,7 +317,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let body = match &stream {
             Some(body) => body,
             None => {
-                let body = Response::stream(200, &headers)
+                let body = Response::stream(200, &answered(&stopped))
                     .map_err(|_| "the host opens no stream".to_string())?;
                 body.write(&encode::stream_head(ask.encoding, rate));
                 stream.insert(body)
@@ -321,10 +342,15 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             limits.1,
         )?;
         let rate = voice.rate();
+        let most = voice.patches(&prompt, most);
         voice
-            .speak(&prompt, voice.patches(&prompt, most), seed, &mut |piece| {
-                sink(rate, piece)
-            })
+            .speak(
+                &prompt,
+                most,
+                seed,
+                &mut |spoken| stopped.set(cut(spoken, most)),
+                &mut |piece| sink(rate, piece),
+            )
             .await
             .map_err(ApiError::openai_server)?;
         rate
@@ -352,15 +378,29 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         };
         let rate = program.rate();
         program
-            .speak(&speech, &mut |piece| sink(rate, piece))
+            .speak(
+                &speech,
+                &mut |spoken| stopped.set(cut(spoken, max_frames)),
+                &mut |piece| sink(rate, piece),
+            )
             .await
             .map_err(ApiError::openai_server)?;
         rate
     };
     Ok(match stream {
-        Some(body) => BodyStream::finish(body),
+        Some(body) => {
+            // Its headers went out before speech stopped.
+            if let Some((name, value)) = stopped.take() {
+                eprintln!("{name}: {value} (a streamed answer, its headers sent)");
+            }
+            BodyStream::finish(body)
+        }
         // Nothing was said: a whole, empty clip.
-        None => Response::bytes(200, &headers, &encode::whole(ask.encoding, rate, &[])),
+        None => Response::bytes(
+            200,
+            &answered(&stopped),
+            &encode::whole(ask.encoding, rate, &[]),
+        ),
     })
 }
 
@@ -471,17 +511,70 @@ async fn speak_flow(
     )?;
     let mut audio = Vec::new();
     let seed = seed(ask);
-    flow.speak(&text, max_codes, by, seed, &mut |piece| {
-        audio.extend_from_slice(piece);
-        Ok(())
-    })
-    .await
-    .map_err(ApiError::openai_server)?;
-    let headers = headers(ask, seed);
+    let spoken = flow
+        .speak(&text, max_codes, by, seed, &mut |piece| {
+            audio.extend_from_slice(piece);
+            Ok(())
+        })
+        .await
+        .map_err(ApiError::openai_server)?;
+    let mut headers = headers(ask, seed).to_vec();
+    headers.extend(cut(spoken, max_codes));
     Ok(Response::bytes(
         200,
         &headers,
         &encode::whole(ask.encoding, flow.rate(), &audio),
+    ))
+}
+
+/// `ask` spoken by a backbone and depth decoder ([`depth`]), its audio
+/// answered whole: the speaker the voice names by number (by the route's
+/// map, else as asked), else the route's default, else the model's.
+async fn speak_depth(
+    ask: &SpeechRequest,
+    args: &Args,
+    meta: &depth::Meta,
+) -> Result<Response, ApiError> {
+    let voice = args.voices.get(&ask.voice).unwrap_or(&ask.voice);
+    let speaker = match voice.trim().parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match &args.default_voice {
+            Some(d) => d.trim().parse::<u32>().map_err(|_| {
+                ApiError::openai_server(format!(
+                    "the route's args: default_voice `{d}` is no speaker number"
+                ))
+            })?,
+            None => meta.default_speaker,
+        },
+    };
+    if args.repetition_penalty.is_some() {
+        return Err(ApiError::openai_server(
+            "the route's args: repetition_penalty is not how this model draws its codes",
+        ));
+    }
+    let by = sampling(args, meta.sampling)?;
+    let books = sampling(args, meta.depth.sampling)?;
+    let program = depth::Backbone::bind(meta).map_err(ApiError::openai_server)?;
+    let tokens = program
+        .turn(speaker, &ask.input)
+        .map_err(ApiError::openai_server)?;
+    let most = fits(
+        tokens.len(),
+        max_frames(args, meta.max_frames),
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
+    let seed = seed(ask);
+    let (audio, spoken) = program
+        .speak(&tokens, most, seed, by, books)
+        .await
+        .map_err(ApiError::openai_server)?;
+    let mut headers = headers(ask, seed).to_vec();
+    headers.extend(cut(spoken, most));
+    Ok(Response::bytes(
+        200,
+        &headers,
+        &encode::whole(ask.encoding, program.rate(), &audio),
     ))
 }
 
@@ -678,6 +771,17 @@ fn seed(ask: &SpeechRequest) -> u64 {
     })
 }
 
+/// The header speech cut at the most a request may speak answers.
+pub const CUT: &str = "x-speech-cut";
+
+/// The header ([`CUT`]) speech of `spoken` frames (codes, patches) answers,
+/// where it stopped at `most`, the most it may speak, short of its end: it
+/// may not have said all its text. Each path's speech ends before its cap
+/// where it reads its own end, which is not among what it spoke.
+pub fn cut(spoken: usize, most: usize) -> Option<(String, String)> {
+    (spoken >= most).then(|| (CUT.to_string(), format!("max_frames={most}")))
+}
+
 /// A response's headers: its audio's content type, and the seed it was
 /// drawn by.
 fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
@@ -693,6 +797,16 @@ fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_stopped_at_its_cap_is_answered_as_cut() {
+        let said = |most: usize| Some((CUT.to_string(), format!("max_frames={most}")));
+        assert_eq!(cut(125, 125), said(125));
+        assert_eq!(cut(8, 8), said(8));
+        // Its end read before the cap: all said.
+        assert_eq!(cut(124, 125), None);
+        assert_eq!(cut(0, 125), None);
+    }
 
     fn ask(language: Option<&str>) -> SpeechRequest {
         SpeechRequest {
