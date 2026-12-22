@@ -323,8 +323,12 @@ impl Sparse {
         };
         self.queue
             .signalEvent_value(ProtocolObject::from_ref(&*self.event), value);
-        self.landed(value, self.await_value(value));
-        self.settle().map(|()| value)
+        if !self.await_value(value) {
+            self.landed(value, false);
+            return self.settle().map(|()| value);
+        }
+        self.ticks().landed = value;
+        Ok(value)
     }
 
     /// Block until the timeline reaches `value`; `false` if it never did.

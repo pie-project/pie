@@ -1249,12 +1249,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn idle_pressure(&mut self, trim: engine::wire::Trim<'_>) -> Option<f64> {
-        self.vm_pool
-            .idle(&mut self.driver, trim)
-            .unwrap_or_else(|error| {
-                self.emit(ShardEvent::Fault(error.to_string()));
-                None
-            })
+        self.vm_pool.idle(&mut self.driver, trim)
     }
 
     fn set_event_sink(&mut self, sink: EventSink) {

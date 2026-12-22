@@ -288,6 +288,7 @@ pub struct VmPool {
     weight_residency: Option<WeightResidency>,
     committed_segments: u32,
     trim_open_chunks: Option<usize>,
+    trim_disabled: bool,
     max_segments: u32,
     segment_chunks: u32,
     budget_chunks: u32,
@@ -399,6 +400,7 @@ impl VmPool {
             weight_residency: None,
             committed_segments: 0,
             trim_open_chunks: None,
+            trim_disabled: false,
             max_segments: 0,
             segment_chunks: 1,
             budget_chunks: 0,
@@ -3431,33 +3433,21 @@ impl VmPool {
         Ok(true)
     }
 
-    pub(crate) fn idle(
-        &mut self,
-        engine: &mut dyn DeviceDriver,
-        trim: Trim<'_>,
-    ) -> Result<Option<f64>> {
+    pub(crate) fn idle(&mut self, engine: &mut dyn DeviceDriver, trim: Trim<'_>) -> Option<f64> {
         let elastic = self.supports_pool && self.facts.segments.growth != Growth::Fixed;
         let poll = elastic && self.committed_segments > 1 && self.yield_ratio > 0.0;
-        let poll = poll && engine.kind() == "metal";
+        let poll = poll && engine.kind() == "metal" && !self.trim_disabled;
         let reading = poll.then(|| self.sample_pressure(engine, trim.is_some()));
         let idle = trim
             .filter(|_| reading.unwrap_or_default() > 0.0)
             .and_then(|claim| claim());
         let occupancy = idle.as_ref().map(|_| self.open_chunks.len());
-        if occupancy != self.trim_open_chunks {
-            let released = occupancy.map_or(Ok(()), |_| {
-                self.release_unused_segments(engine, self.segment_chunks)
-            });
-            match released {
-                Ok(()) => self.trim_open_chunks = occupancy,
-                Err(error @ Error::Exhausted { .. }) => {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| tracing::warn!(%error, "idle segment release refused"));
-                }
-                Err(error) => return Err(error),
-            }
+        if occupancy != self.trim_open_chunks
+            && (occupancy.is_none() || self.release_tail(engine, self.segment_chunks))
+        {
+            self.trim_open_chunks = occupancy;
         }
-        Ok(reading)
+        reading.filter(|_| !self.trim_disabled)
     }
 
     fn reclaim_to_budget(
@@ -3500,15 +3490,14 @@ impl VmPool {
         {
             let _ = self.evacuate_above(engine, target_limit, events);
         }
-        let _ = self.release_unused_segments(engine, target_limit);
+        self.release_tail(engine, target_limit);
         Ok(())
     }
 
-    fn release_unused_segments(
-        &mut self,
-        engine: &mut dyn DeviceDriver,
-        target_limit: u32,
-    ) -> Result<()> {
+    fn release_tail(&mut self, engine: &mut dyn DeviceDriver, target_limit: u32) -> bool {
+        if self.trim_disabled {
+            return false;
+        }
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit
                 .div_ceil(self.segment_chunks)
@@ -3533,11 +3522,16 @@ impl VmPool {
             }
             if releasable > 0 {
                 let target = self.committed_segments.saturating_sub(releasable);
-                engine.release_segments(target)?;
+                if let Err(error) = engine.release_segments(target) {
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| tracing::warn!(%error, "segment release failed"));
+                    self.trim_disabled = !matches!(error, Error::Exhausted { .. });
+                    return false;
+                }
                 self.committed_segments = target;
             }
         }
-        Ok(())
+        true
     }
 
     fn has_open_chunk_at_or_above(&self, phys_limit: u32) -> bool {

@@ -1721,9 +1721,6 @@ impl ShardGroup {
     }
 
     pub fn idle_pressure(&self, trim: engine::wire::Trim<'_>) -> Option<f64> {
-        if !self.events.lock().unwrap().faults.is_empty() {
-            return None;
-        }
         self.shards
             .values()
             .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
