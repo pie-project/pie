@@ -174,10 +174,6 @@ pub(super) struct Arming {
     /// The compositions given back for the allowance: stated eager after
     /// arming, by name.
     given_back: Vec<(u32, BodySynth, Treatment)>,
-    /// The bytes of the captures given back: room the pool's spare does not
-    /// show again (the driver keeps what it backed), which the next capture
-    /// takes.
-    freed: u64,
     peer_stopped: bool,
     unit_margin: u64,
     /// The bodies' allowance is a record's measurement
@@ -986,7 +982,6 @@ impl Shell {
             starved: None,
             held: Vec::new(),
             given_back: Vec::new(),
-            freed: 0,
             peer_stopped: false,
             unit_margin: self.pools.arming_margin_bytes(),
             from_record: self.bodies_from_record || self.rearming,
@@ -1189,8 +1184,7 @@ impl Shell {
         // Past its kind's widest bucket a target captures cold: the top
         // bucket's fires made what its warm fire would.
         self.arm_cold = st.narrower(bucket, &target) && !st.verify;
-        // A single rank that is short of room (its allowance spent, or the
-        // pool's headroom under a unit's margin) gives back the held capture
+        // A single rank whose allowance is spent gives back the held capture
         // the user's rule ranks worst while that ranks below this one; where
         // none does, this composition is the one left eager (stated after
         // the loop) and arming goes on: a composition later in capture order
@@ -1205,27 +1199,25 @@ impl Shell {
                 // by it every better-ranked capture gave back every worse one
                 // and still found none, and even a one-lane decode walked
                 // eager at a tight budget.
-                // A body lies outside the pool, in the device's free memory:
-                // its room is what the device holds free, and a body given
-                // back frees its bytes for the next capture though the device
-                // does not show them free again (the driver keeps what it
-                // backed), so they count beside it. The driver's floor is
-                // none of that room: what it allocates after arming (a
-                // guest program's modules) comes out of it. Nor is what the
-                // widest fire's rows still take beside weights held whole.
-                // Short where that has no room for a body at the price the
-                // held ones set, or where the allowance net of what is held
-                // is spent.
                 let spent = self.cache.body_stats();
+                let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
+                // A body lies outside the pool, in what the device shows
+                // free, past the driver's floor (what it allocates after
+                // arming, a guest program's modules, comes out of it) and
+                // what the widest fire's rows still take beside weights
+                // held whole. Where that has no room for a body at the
+                // price the held ones set, this one is left eager and none
+                // is given back for it: the driver reuses little of what a
+                // body frees, so the next capture would come out of the
+                // floor all the same.
                 let kept = crate::device::elastic::safety_floor_bytes()
                     .saturating_add(self.pools.fire_unbacked_bytes()?);
-                let free = crate::device::free_bytes()
-                    .unwrap_or(u64::MAX)
-                    .saturating_sub(kept)
-                    .saturating_add(st.freed);
-                let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
-                let short = (!st.from_record && free < price)
-                    || (st.capped && allowance_spent(spent.census.bytes, self.bodies_mem));
+                let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
+                if !st.from_record && !seats_body(shown, kept, price) {
+                    st.given_back.push((bucket, target, treatment));
+                    return Ok(());
+                }
+                let short = st.capped && allowance_spent(spent.census.bytes, self.bodies_mem);
                 if !short || spent.census.bodies >= record::MAX_BODIES {
                     break;
                 }
@@ -1242,7 +1234,6 @@ impl Shell {
                 };
                 let given = st.held.remove(worst);
                 self.cache.forget_body(&given.key);
-                st.freed = st.freed.saturating_add(given.weight);
                 st.took = st.took.map(|took| took.saturating_sub(given.weight));
                 st.armed -= 1;
                 st.tally[given.at].0 -= 1;
@@ -1404,8 +1395,6 @@ impl Shell {
                     at,
                 });
             }
-            // A capture takes the room given-back ones freed first.
-            st.freed = st.freed.saturating_sub(weight);
             // Past the allowance (a capped single-rank arming): the capture
             // the user's rule ranks last among those held (this one or an
             // earlier) is given back, its weight off what the bodies took,
@@ -1894,6 +1883,12 @@ impl core::fmt::Display for Armed {
     }
 }
 
+/// Whether a card showing `shown` bytes free captures another body of
+/// `price` and still keeps `kept`.
+const fn seats_body(shown: u64, kept: u64, price: u64) -> bool {
+    shown >= kept.saturating_add(price)
+}
+
 /// Whether bodies weighing `bytes` have spent an allowance of `allowance`:
 /// past it, not at it. A re-arm is allowed exactly what the arming before it
 /// took (`Shell::measured_refit`), and its compositions past the last new
@@ -2351,5 +2346,22 @@ mod resolve_coverage_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seats_body_tests {
+    use super::seats_body;
+
+    /// A 37B mixture held whole on a 48 GB card: 111 bodies of 1424 MiB
+    /// armed with what was given back counted as room, down to 8 MiB of the
+    /// card, and the first guest module loaded after found none.
+    #[test]
+    fn a_capture_leaves_the_driver_its_floor() {
+        const MIB: u64 = 1 << 20;
+        let (floor, price) = (engine::SAFETY_FLOOR_BYTES, 2 * 1424 * MIB / 111);
+        assert!(seats_body(floor + price, floor, price));
+        assert!(!seats_body(floor + price - 1, floor, price));
+        assert!(!seats_body(8 * MIB, floor, 0), "the first body as well");
     }
 }
