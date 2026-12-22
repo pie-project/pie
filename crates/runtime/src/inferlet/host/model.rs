@@ -59,7 +59,7 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
                 pie::inferlet::model::RowsPastPatches { rows, patches },
             )),
-            poem_ir::RowCount::Unbounded => None,
+            poem_ir::RowCount::Unbounded(_) => None,
         }),
     }
 }
