@@ -589,8 +589,6 @@ pub(super) fn mixed_guard_refusal(
     None
 }
 
-/// A value the pattern computes but does not export is gone once fused, so
-/// nothing outside the match may read it.
 fn tensor_dtype(ty: &poem_ir::Ty) -> Option<poem_ir::Dtype> {
     match ty {
         poem_ir::Ty::Tensor { dtype, .. } => Some(*dtype),
@@ -630,6 +628,8 @@ fn writes_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
     })
 }
 
+/// A value the pattern computes but does not export is gone once fused, so
+/// nothing outside the match may read it.
 fn escapes_nothing(uses: &Uses, shape: &Shape, b: &Binding) -> bool {
     let held = &uses.held;
     let matched: Vec<usize> = b.nodes.iter().flatten().copied().collect();

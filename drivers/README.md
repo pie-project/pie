@@ -52,7 +52,7 @@ async fn serve(
 - `tts`: `/v1/audio/speech`
   (speech that reaches the most frames a request may speak, short of its
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a
-  streamed one ends without a mark)
+  streamed one ends without a mark but in the worker's log)
 
 Each crate's docs list its `args`.
 
