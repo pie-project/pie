@@ -193,10 +193,23 @@ impl Client {
     }
 
     pub async fn connect_with_identity(ws_host: &str, identity: &str) -> Result<Client> {
+        Self::connect_with_token(ws_host, identity, None).await
+    }
+
+    pub async fn connect_with_token(
+        ws_host: &str,
+        identity: &str,
+        token: Option<&str>,
+    ) -> Result<Client> {
         let mut request = ws_host.into_client_request().map_err(Error::Connect)?;
         let identity = HeaderValue::from_str(identity)
             .map_err(|e| Error::InvalidInput(format!("invalid identity {identity:?}: {e}")))?;
         request.headers_mut().insert("x-pie-identity", identity);
+        if let Some(token) = token {
+            let bearer = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|e| Error::InvalidInput(format!("invalid token: {e}")))?;
+            request.headers_mut().insert("authorization", bearer);
+        }
         let (ws_stream, _) = connect_async(request).await.map_err(Error::Connect)?;
         Ok(Self::connect_inner(ws_stream))
     }
