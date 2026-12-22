@@ -1,11 +1,12 @@
 //! A voxel input stating its `grid` takes a picture of that size alone, so
 //! the grid must be the size its guest sends: at every size of every
 //! program stating one, the size its meta gives the guest (an `image`'s
-//! crop or resize, a `detection`'s `size`, a `frame`), or, where its meta
-//! names none, the size its example resizes to (sam2's `SIDE`) or its
-//! release's processor does (vit: 224). A grid derived otherwise, such as
-//! a table's side times its patch where the stem's stride leaves pixels out
-//! (siglip2 so400m: 27 x 14 = 378 of 384), would refuse every picture.
+//! crop or resize, cut to its whole `patch`es where it states them, a
+//! `detection`'s `size`, a `frame`), or, where its meta names none, the
+//! size its example resizes to (sam2's `SIDE`) or its release's processor
+//! does (vit: 224). A grid derived otherwise refuses every picture: siglip2
+//! so400m's guest resizes to 384 and cuts the 6 pixels its stem never reads,
+//! sending 378.
 
 use std::path::{Path, PathBuf};
 
@@ -52,10 +53,11 @@ fn sent(entry: &str, meta: &Json) -> [u32; 2] {
     let n = |v: &Json| u32::try_from(v.as_u64().expect("a size")).unwrap();
     let hw = |v: &Json| [n(&v["height"]), n(&v["width"])];
     if let Some(image) = meta.get("image") {
-        if let Some(crop) = image.get("crop") {
-            return hw(crop);
-        }
-        return hw(&image["resize"]);
+        let [h, w] = hw(image.get("crop").unwrap_or(&image["resize"]));
+        return match image.get("patch").map(n) {
+            Some(p) => [h - h % p, w - w % p],
+            None => [h, w],
+        };
     }
     if let Some(size) = meta.get("detection").map(|d| n(&d["size"])) {
         return [size, size];
