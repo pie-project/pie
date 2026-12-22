@@ -140,6 +140,14 @@ def denoiser(c):
     rope_axes = 4
     ref_stride = 10
     eps = 1e-6
+    # Every prompt reaches the transformer padded out to the length its
+    # release cuts it to (`c.text`, KLEIN_TEXT / DEV_TEXT): exactly that many
+    # text rows a lane (a size stating no text, none).
+    text_rows = c.text["max_tokens"] if c.text else None
+    # The most latents a lane reads: the largest picture its maker states
+    # (`c.largest`, 4 MP), a token a 2×2 patch of 8×8-pixel latents; a
+    # reference is read under a megapixel, within it.
+    latents_most = c.largest // 64
     # 1/sqrt(128) as the reference rounds it, an ulp above the f32 quotient.
     sm_scale = 0.08838835
     s = struct(
@@ -214,13 +222,13 @@ def denoiser(c):
         pos_txt, pos_img = positions.on(text), positions.on(~text)
 
         if s.context_embed != None:
-            txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
+            txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in, rows = text_rows))
         else:
-            ctx = txt_in.input("context", dtype.bf16, "row", dim)
+            ctx = txt_in.input("context", dtype.bf16, "row", dim, rows = text_rows)
             perm = txt_in.row_permutation()
             txt = ops.gather.unpack_rows(ops.gather.pack_rows(ctx, perm), perm)
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(latents_most))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:

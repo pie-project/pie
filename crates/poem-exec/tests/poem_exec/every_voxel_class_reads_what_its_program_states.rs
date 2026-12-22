@@ -189,7 +189,6 @@ fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
 const SILENT: &[&str] = &[
     "convnext",
     "depth_anything2",
-    "flux2",
     "flux3",
     "kandinsky_sr",
     "ltx2",
@@ -270,7 +269,6 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
         "qwen_image-bf16-kv-bf16",
         "krea2-bf16-kv-bf16",
         "z_image-bf16-kv-bf16",
-        "flux2-bf16-kv-bf16",
         "flux3-bf16-kv-bf16",
         "wan2-bf16-kv-bf16",
     ] {
@@ -279,9 +277,12 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
             "{name} reads one name under different statements: {names:?}"
         );
     }
+    // (flux2 states its denoiser's and its decode's `latents` alike, so it
+    // shares no name under different statements; its classes are still read)
     names.extend([
         "wan2(size=t2v_a14b)-bf16-kv-bf16".to_string(),
         "sdxl-bf16-kv-bf16".to_string(),
+        "flux2-bf16-kv-bf16".to_string(),
     ]);
     for name in &names {
         let name = name.as_str();
