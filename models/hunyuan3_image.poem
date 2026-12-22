@@ -222,8 +222,8 @@ def image_out(c):
         # A guided picture's velocity is read beside its unconditional's in
         # one pass, never cut: two lanes of its rows (the release's
         # `hunyuan_image_3_pipeline.py:828`, `pred = self.cfg_operator(pred_cond,
-        # pred_uncond, self.guidance_scale, step=i)`). No driver serves its
-        # image readings yet; this states the release's pair.
+        # pred_uncond, self.guidance_scale, step=i)`). Nothing serves its image
+        # readings yet; this states the release's pair.
         clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim, rows = most(latents_read(c)), lanes = 2)
         rows, freqs = ops.gather.split_cols(clip, c.hidden)
         temb = s.time_embed(freqs)
