@@ -650,15 +650,27 @@ impl CpuBackend {
         Ok(())
     }
 
+    /// The kv list's page and chunk, `(page bytes, chunk bytes)`: a page at
+    /// the bytes this load's layout states it at
+    /// ([`state::ShardLayout::page_bytes`], the bytes it exports and imports
+    /// as), one a chunk, in chunks of at least 2 MiB (matching GPU pool
+    /// granularity) so guest Eta samplers over large vocabularies (e.g. 152K+
+    /// logits) always fit in state room. The pool is logical here (a page's
+    /// rows live in its slot's lanes and `kv_page_store`; no chunk is
+    /// allocated), so one page a chunk costs nothing, and the runtime, which
+    /// counts a budget in whole chunks of the list, counts it in pages: every
+    /// page of [`Self::target_capacity_pages`] is one a take reaches.
+    fn kv_page(&self) -> (u64, u64) {
+        let page_bytes = self
+            .shard_layout
+            .as_ref()
+            .map_or(0, state::ShardLayout::page_bytes);
+        (page_bytes, page_bytes.max(2 * 1024 * 1024))
+    }
+
     fn build_chunk_facts(&self, page_size: u32) -> ChunkFacts {
-        let page_bytes = u64::from(page_size) * 4;
-        // 2 MiB chunks (matching GPU pool granularity) so guest Eta samplers
-        // over large vocabularies (e.g. 152K+ logits) always fit in state room.
-        let chunk_bytes = page_bytes.max(2 * 1024 * 1024);
-        let slots_per_chunk = u32::try_from(chunk_bytes / page_bytes.max(1))
-            .unwrap_or(1)
-            .max(1);
-        let kv_chunks = self.target_capacity_pages.div_ceil(slots_per_chunk).max(32);
+        let (page_bytes, chunk_bytes) = self.kv_page();
+        let kv_chunks = self.target_capacity_pages.max(32);
         let total_chunks = 1u32.saturating_add(kv_chunks);
         let kv_shape = SlotShape {
             id: ShapeId(0),
@@ -668,7 +680,7 @@ impl CpuBackend {
                 window: None,
             },
             slot_bytes: page_bytes,
-            slots_per_chunk,
+            slots_per_chunk: 1,
             sets_per_working_set: 1,
             rows: Vec::new(),
             pinned: None,
@@ -1557,8 +1569,18 @@ impl CpuBackend {
                     yield_ratio,
                 } => {
                     if let Some(bytes) = device_bytes {
+                        // the pool's own pages: the pages the bytes hold (at
+                        // least one), at the bytes its list states a page at
+                        // (the chunk's where the load lays no kv rows); a
+                        // chunk holds a page and allocates nothing
+                        let (page_bytes, chunk_bytes) = self.kv_page();
+                        let page = if page_bytes > 0 {
+                            page_bytes
+                        } else {
+                            chunk_bytes
+                        };
                         self.target_capacity_pages =
-                            u32::try_from((bytes / 4096).max(1)).unwrap_or(u32::MAX);
+                            u32::try_from((bytes / page).max(1)).unwrap_or(u32::MAX);
                     }
                     self.reclaim_droppable_if_over_budget();
                     let pinned = self.pinned_page_count();
@@ -2566,6 +2588,55 @@ mod tests {
         assert_eq!(ticket.steps[0].readouts[0].values, want);
     }
 
+    /// The runtime counts the kv budget a load states in whole chunks of its
+    /// list (`target / slots a chunk`, floored): every page of the target
+    /// must be in them, or the pool closes short of it and the next ask
+    /// fits nowhere.
+    #[test]
+    fn every_page_of_the_kv_target_is_in_whole_chunks() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        for pages in (1..=300).chain([2048, 4096]) {
+            let mut request = load_request(trace.clone());
+            request.budgets.max_lanes = 1;
+            request.budgets.max_context = pages * PAGE;
+            let mut backend = CpuBackend::deterministic(7);
+            let facts = backend
+                .open(ShardLoadPlan {
+                    handshake: ShardHandshake::default(),
+                    coord: ShardCoord::default(),
+                    request,
+                    comm: Default::default(),
+                    global_analysis: None,
+                })
+                .expect("open");
+            let target = backend
+                .drain_events()
+                .iter()
+                .find_map(|e| match e {
+                    ShardEvent::CapacityChanged {
+                        target_capacity_pages,
+                        ..
+                    } => Some(*target_capacity_pages),
+                    _ => None,
+                })
+                .expect("capacity stated at open");
+            let chunks = &facts.loaded.caps.chunks;
+            let list = &chunks.shapes[0];
+            let budget_chunks = target / list.slots_per_chunk;
+            assert!(
+                budget_chunks * list.slots_per_chunk >= pages,
+                "{pages} pages stated as {target}: {budget_chunks} chunks of {}",
+                list.slots_per_chunk
+            );
+            assert!(
+                chunks.total_chunks > budget_chunks,
+                "the null chunk and the budget's"
+            );
+            assert!(list.slot_bytes > 0, "a page at its layout's bytes");
+            assert!(list.slot_bytes * u64::from(list.slots_per_chunk) <= chunks.chunk_bytes);
+        }
+    }
+
     #[test]
     fn cpu_backend_vm_pin_unpin_eviction_and_budget_events() {
         let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
@@ -2582,6 +2653,7 @@ mod tests {
         let _ = backend.drain_events();
 
         // Allocate 6 KV pages, mark 4 as Droppable, shrink budget to 3 pages -> 3 evicted!
+        let page_bytes = backend.kv_page().0;
         backend
             .apply(vec![
                 ShardMutation::AllocPages {
@@ -2594,7 +2666,7 @@ mod tests {
                     mode: UnpinMode::Droppable,
                 },
                 ShardMutation::UpdateBudget {
-                    device_bytes: Some(3 * 4096),
+                    device_bytes: Some(3 * page_bytes),
                     yield_ratio: 0.75,
                 },
             ])
