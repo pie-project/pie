@@ -1399,6 +1399,31 @@ mod slab_tests {
         assert!(super::laid_against_ledger(&laid, &named).is_empty());
     }
 
+    /// A slab its kernel runs in pieces of is laid at what the fit counted
+    /// of it (its working run and its grant), not at the most the walk's
+    /// fires asked: what is laid is what was counted.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_slab_run_in_pieces_is_laid_at_its_count_not_the_walks_ask() {
+        use crate::dispatch::Laid;
+        use crate::kernels_cuda::jit::SlabKey;
+        use crate::kernels_cuda::jit::ctx::NO_REGION;
+        use crate::kernels_cuda::linear::gemm::{ANCHOR_PRODUCTS, ANCHOR_WORKING_BYTES};
+        let key = |scope| SlabKey {
+            arena: 7,
+            name: ANCHOR_PRODUCTS,
+            region: NO_REGION,
+            scope,
+        };
+        let slabs = std::collections::BTreeMap::from([(
+            (ANCHOR_PRODUCTS, Laid::Stream, 0),
+            ANCHOR_WORKING_BYTES,
+        )]);
+        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, &[0xcafe]);
+        assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
+        assert!(super::laid_against_ledger(&laid, &slabs).is_empty());
+    }
+
     /// The deployments past the catalog's plain targets whose walks are
     /// recorded: a model whose voxels are a part of it.
     const PARTS: &[&str] = &["haru-audio-bf16-kv-bf16"];
@@ -1492,9 +1517,11 @@ mod slab_tests {
     }
 
     /// The unfused leg's products run in pieces of whatever is laid of
-    /// them: the fit counts that slab at one row of its widest product (what
-    /// it needs to work), not the 256 MiB a stream it takes at most, and
-    /// past that it takes only what it is granted, to its most.
+    /// them: the fit counts that slab at what it needs to work (a 16 MiB run
+    /// of its widest product, or the whole product where less), not the 256
+    /// MiB a stream it takes at most, and past that it takes only what it
+    /// is granted, to its most. A fit that grants nothing (its classes fill
+    /// the room) still lays that run, as counted.
     #[cfg(feature = "cuda")]
     #[test]
     fn a_slab_run_in_pieces_is_counted_at_its_need_and_grows_by_its_grant() {
@@ -1524,10 +1551,12 @@ mod slab_tests {
                 };
                 let (need, most) = (anchors(0), anchors(u64::MAX));
                 assert!(!need.is_empty(), "{}: no products' slab", row.name);
+                let working = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
                 for (&need, &most) in need.iter().zip(&most) {
+                    assert!(need <= working, "{}: counted {need} bytes", row.name);
                     assert!(
-                        need <= 1 << 20,
-                        "{}: counted {need} bytes, not a row",
+                        need * 2 >= most.min(working),
+                        "{}: counted {need} bytes of a {most}-byte most, not a working run",
                         row.name
                     );
                     assert!(most > need, "{}: {most} at most", row.name);

@@ -19,14 +19,20 @@ pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
 /// The most scratch the unfused leg's products take at once.
 #[cfg(feature = "device")]
 pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// What the unfused leg's products need to work, a stream: a run that fills
+/// 16 MiB of f32 products (4M of them) takes far longer than the launch
+/// that starts it, so a wider run hardly speeds a product, where a run of a
+/// row each would launch once a row. A sixteenth of [`UNFUSED_BYTES`].
+pub(crate) const ANCHOR_WORKING_BYTES: u64 = 16 << 20;
 /// A bias of zeros, one a column: the twin's, its products already biased.
 pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
 /// cuBLASLt's workspace, one a stream.
 pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 
 /// The slabs a product asks one a stream: the unfused leg's products at
-/// what it needs to work, one row of the widest of `products` (each its
-/// rows and its weight's rows; [`adaptive_most`] is the most it takes), a
+/// what it needs to work, a run of whole rows within
+/// [`ANCHOR_WORKING_BYTES`] of the widest of `products` (each its rows and
+/// its weight's rows; [`adaptive_most`] is the most it takes), a
 /// zero bias as wide as the widest product (`widest` bf16 columns), and
 /// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
 /// counts beside the slabs a dispatch states at its rows.
@@ -38,7 +44,7 @@ pub(crate) fn stream_slabs(
 ) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
     use crate::dispatch::Laid;
     let anchored = (products.iter())
-        .map(|&(_, wide)| wide * 4)
+        .map(|&(m, wide)| rows_within(ANCHOR_WORKING_BYTES, m, wide))
         .max()
         .unwrap_or(0);
     [
@@ -73,11 +79,18 @@ pub(crate) fn adaptive_most(products: &[(u32, u64)]) -> Option<(&'static str, u6
 #[cfg(feature = "device")]
 #[must_use]
 pub(crate) fn anchor_bytes(m: u32, wide: u64) -> u64 {
+    rows_within(UNFUSED_BYTES as u64, m, wide)
+}
+
+/// The bytes of the most whole rows of a product of `m` rows against a
+/// weight of `wide` rows that `bytes` holds of its f32 products, at least
+/// one.
+fn rows_within(bytes: u64, m: u32, wide: u64) -> u64 {
     let row = wide * 4;
     if row == 0 {
         return 0;
     }
-    (UNFUSED_BYTES as u64 / row).clamp(1, u64::from(m.max(1))) * row
+    (bytes / row).clamp(1, u64::from(m.max(1))) * row
 }
 
 /// MXFP8 products' slabs on cuBLASLt (`cublas_lt_fp8::matmul_mx`), one a
