@@ -702,7 +702,7 @@ def _rocm_clamp_bf16(call, dev):
         )
     if call.has("lo") and call.has("hi"):
         is_f32 = _f32_flag(call, "lo")
-        if is_f32 == None:
+        if is_f32 == None or call.dtype("hi") != call.dtype("lo"):
             return None
         return launch(
             source = "elemwise_k2.hip",
