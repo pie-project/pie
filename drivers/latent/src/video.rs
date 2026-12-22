@@ -41,8 +41,11 @@
 //! that appends rows of its own (`latent.decode_streams`, a stream's name
 //! to its row count) is handed each stream's ids `0..n` in a lane of that
 //! stream, grouped with the clip's ([`decode_streams`]); `pixels` is read
-//! from the clip's lane. A sample beside the clip is denoised and not yet
-//! decoded: the clip is returned silent.
+//! from the clip's lane. A frame wider than one fire of the decode seats
+//! is decoded a tile at a time, every pass of the clip a tile, where the
+//! model's meta states its release's tiling ([`crate::tile`]). A sample
+//! beside the clip is denoised and not yet decoded: the clip is returned
+//! silent.
 
 use compat::{ApiError, images};
 use inferlet::frames::{Frames, ImageFormat};
@@ -51,7 +54,7 @@ use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, lane, on, sampler, sampling};
+use crate::{Failed, lane, on, sampler, sampling, tile};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -275,9 +278,8 @@ fn stated_count(key: &str) -> std::result::Result<Option<u32>, String> {
 
 /// Refuses a clip of `latents` latent frames, `width` x `height`, that the
 /// model's decode is not stated to make as one: more latent frames than it
-/// decodes at once (`decode_frames`), or a side past its `decode_pixels`
-/// (beyond them a decode tiles and blends, which it does not). Neither
-/// stated, no limit.
+/// decodes at once (`decode_frames`), or a side past its `decode_pixels`.
+/// Neither stated, no limit.
 pub fn within_decode(
     latents: u32,
     width: u32,
@@ -577,7 +579,6 @@ pub async fn generate(
         .as_ref()
         .map_or(0, |s| s.shape.rows_and_width().1);
     let vae = lane("vae.decode", &clip.name)?;
-    let ws = WorkingSet::new();
     // The rows the decode appends that the program embeds by id, a lane a
     // stream beside the clip's in its group; where any lane carries state,
     // each binds a set of its own.
@@ -588,7 +589,6 @@ pub async fn generate(
     for (name, _) in &appended {
         stateful |= lane("vae.decode", name)?.state;
     }
-    let sets: Vec<WorkingSet> = (0..appended.len()).map(|_| WorkingSet::new()).collect();
     let (ids, indptr) = appended.iter().fold(
         (Vec::new(), vec![0u32, 0]),
         |(mut ids, mut indptr), (_, n)| {
@@ -598,9 +598,13 @@ pub async fn generate(
         },
     );
     let j = Channel::new([1], dtype::u32).queued();
-    // A pass of `latent` latent frames from the one `j` holds (the first:
-    // from 0), reading out `pixel` frames.
-    let decode = |head: bool,
+    // A pass of `latent` latent frames of `tile` from the one `j` holds (the
+    // first: from 0), reading out `pixel` frames, its state in `ws` and
+    // `sets`.
+    let decode = |ws: &WorkingSet,
+                  sets: &[WorkingSet],
+                  tile: tile::Tile,
+                  head: bool,
                   (latent, pixel): (u32, u32)|
      -> std::result::Result<(ForwardPass, Channel), Failed> {
         let pass = ForwardPass::new();
@@ -615,10 +619,21 @@ pub async fn generate(
             pass.embed(&Channel::from(ids.clone()), &Channel::from(indptr.clone()))?;
         }
         if stateful {
-            let lanes: Vec<&WorkingSet> = std::iter::once(&ws).chain(&sets).collect();
+            let lanes: Vec<&WorkingSet> = std::iter::once(ws).chain(sets).collect();
             pass.state(&lanes, StateGeometry::default())?;
         }
-        let part = Channel::new([latent, lh, lw, c], dtype::f32).queued();
+        let (th, tw) = (tile.height, tile.width);
+        let whole = (th, tw) == (lh, lw);
+        // The tile's cells of a frame, by index, where it is less than the
+        // frame: a seed the prologue reads.
+        let cells = (!whole).then(|| {
+            Channel::from(
+                (tile.top..tile.top + th)
+                    .flat_map(|y| (tile.left..tile.left + tw).map(move |x| y * lw + x))
+                    .collect::<Vec<u32>>(),
+            )
+        });
+        let part = Channel::new([latent, th, tw, c], dtype::f32).queued();
         pass.input(0, "latents", &part)?;
         pass.prologue(move || {
             let from = if head {
@@ -627,17 +642,26 @@ pub async fn generate(
                 j.take()
             };
             // A pass past the clip's last frame repeats it.
-            let rows = gather(
-                reshape(x.read(), [lt, lh * lw * c]),
-                min_elem(
-                    &iota(latent) + &broadcast(&from, [latent]),
-                    broadcast(Tensor::constant([lt - 1]), [latent]),
-                ),
+            let at = min_elem(
+                &iota(latent) + &broadcast(&from, [latent]),
+                broadcast(Tensor::constant([lt - 1]), [latent]),
             );
-            part.put(reshape(rows, [latent, lh, lw, c]));
+            let rows = if let Some(cells) = cells {
+                let n = th * tw;
+                let first = &broadcast(reshape(at, [latent, 1]), [latent, n])
+                    * &broadcast(Tensor::constant([lh * lw]), [latent, n]);
+                let cells = broadcast(reshape(cells.read(), [1, n]), [latent, n]);
+                gather(
+                    reshape(x.read(), [lt * lh * lw, c]),
+                    reshape(&first + &cells, [latent * n]),
+                )
+            } else {
+                gather(reshape(x.read(), [lt, lh * lw * c]), at)
+            };
+            part.put(reshape(rows, [latent, th, tw, c]));
             j.put(&from + latent);
         });
-        let rows = pixel * height * width;
+        let rows = pixel * th * sc * tw * sc;
         let pixels = Channel::new([rows, 3], dtype::f32);
         pass.epilogue(move || {
             part.take();
@@ -652,8 +676,86 @@ pub async fn generate(
         grid,
         stated_count("decode_frames")?.unwrap_or(0),
     );
-    let head = decode(true, plan[0])?;
-    let rest = plan.get(1).map(|&p| decode(false, p)).transpose()?;
+    // Past what one fire of the decode seats, a clip its meta states tiled
+    // is decoded a tile at a time, as its release tiles it.
+    let widest = plan.iter().map(|&(latent, _)| latent).max().unwrap_or(1);
+    let one_fire = (vae.inputs.iter())
+        .find(|i| i.name == "latents")
+        .and_then(|i| match i.rows {
+            Some(model::RowCount::Most(most)) => Some(most),
+            _ => None,
+        });
+    let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?
+        .filter(|_| one_fire.is_some_and(|most| widest * lh * lw > most));
+    if let Some(tiling) = tiling {
+        let most = one_fire.unwrap_or(0);
+        if widest * tiling.latents() > most {
+            return Err(format!(
+                "this deployment seats {most} latents a decode, less than {widest} frames of a \
+                 tile of {}",
+                tiling.latents()
+            )
+            .into());
+        }
+        let mut clip_pixels = tile::Pixels {
+            frames: frames as usize,
+            height: height as usize,
+            width: width as usize,
+            colours: 3,
+            values: vec![0.0; (frames * height * width * 3) as usize],
+        };
+        let mut above: Option<Vec<tile::Pixels>> = None;
+        for row in tiling.tiles(lh, lw) {
+            let mut decoded = Vec::with_capacity(row.len());
+            for &t in &row {
+                // Each tile its own decode, its state from none.
+                let ws = WorkingSet::new();
+                let sets: Vec<WorkingSet> =
+                    (0..appended.len()).map(|_| WorkingSet::new()).collect();
+                let mut values = Vec::new();
+                for (i, &(latent, pixel)) in plan.iter().enumerate() {
+                    let (pass, pixels) = decode(&ws, &sets, t, i == 0, (latent, pixel))?;
+                    pass.submit(&pipe)?;
+                    values.extend(pixels.take_host::<Vec<f32>>().await?);
+                    pixels.release();
+                }
+                decoded.push(tile::Pixels {
+                    frames: frames as usize,
+                    height: (t.height * sc) as usize,
+                    width: (t.width * sc) as usize,
+                    colours: 3,
+                    values,
+                });
+            }
+            above = Some(tile::blend_row(
+                &tiling,
+                &row,
+                above.as_deref(),
+                decoded,
+                &mut clip_pixels,
+            ));
+        }
+        pipe.close();
+        j.release();
+        let frames =
+            inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
+        return Ok(Clip {
+            frames,
+            reply: req.reply,
+        });
+    }
+    let ws = WorkingSet::new();
+    let sets: Vec<WorkingSet> = (0..appended.len()).map(|_| WorkingSet::new()).collect();
+    let whole = tile::Tile {
+        top: 0,
+        left: 0,
+        height: lh,
+        width: lw,
+    };
+    let head = decode(&ws, &sets, whole, true, plan[0])?;
+    let rest = (plan.get(1))
+        .map(|&p| decode(&ws, &sets, whole, false, p))
+        .transpose()?;
     let mut parts = Vec::with_capacity(plan.len());
     for (i, &(_, pixel)) in plan.iter().enumerate() {
         let (pass, pixels) = match &rest {
