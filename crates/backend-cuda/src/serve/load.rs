@@ -866,7 +866,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // the rows its voxel input states, or what a class it reads from or
     // feeds needs), grown; one that states nothing is fitted from what they
     // leave, its floor a voxel a clip, grown ([`clip_floor`]).
-    let (fitted_classes, uncut): (Vec<VoxelClass>, u32) = match voxels.as_ref() {
+    let (fitted_classes, uncut, unbounded): (Vec<VoxelClass>, u32, bool) = match voxels.as_ref() {
         Some(ladder) if derive_voxels => {
             let plan = poem_compiler::compile_axes(
                 &boot.trace,
@@ -876,7 +876,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let needs = poem_exec::feeds::voxel_needs(&boot.trace, &plan);
             let classes = poem_exec::feeds::lane_classes(&boot.trace, &plan, &[]);
             let uncut = uncut_tokens(&classes, boot.context);
-            let fitted = classes
+            let fitted: Vec<VoxelClass> = classes
                 .classes
                 .iter()
                 .enumerate()
@@ -897,9 +897,17 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     }
                 })
                 .collect();
-            (fitted, uncut)
+            let unbounded = tokens_unbounded(&classes, &fitted, &boot.trace.inputs);
+            (fitted, uncut, unbounded)
         }
-        _ => (Vec::new(), 0),
+        _ => (Vec::new(), 0, false),
+    };
+    // The fire top's hard floor: main's top where a lane's tokens are not
+    // all stated ([`tokens_unbounded`]), else [`fire_floor`].
+    let top_floor = if unbounded {
+        tokens
+    } else {
+        fire_floor(tokens, boot.budget.max_lanes, uncut)
     };
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
@@ -1003,17 +1011,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // all together; a card that holds that at no rung is refused by name.
     let split = match voxels.as_ref() {
         Some(ladder) if derive_voxels && fitted_classes.iter().any(|c| c.need.is_some()) => {
-            // The top never trades its hard floor ([`fire_floor`]): a row
-            // for each lane the load admits, and the widest token pass no
-            // fire cuts ([`uncut_tokens`]); a narrower one would refuse what
+            // The top never trades its hard floor (`top_floor`): a row for
+            // each lane the load admits, and the widest token pass no fire
+            // cuts ([`uncut_tokens`]), or the asked top where a lane's
+            // tokens are not all stated; a narrower one would refuse what
             // the load served before the voxels' share.
-            let least = fire_floor(tokens, boot.budget.max_lanes, uncut);
-            tracing::info!(
-                "the fire top holds at least {least} tokens: a row for each of its {} lanes, \
-                 and the {uncut}-token pass no fire cuts (a token pass its program states whole, \
-                 up to its context or position table)",
-                boot.budget.max_lanes,
-            );
+            let least = top_floor;
+            if unbounded {
+                tracing::info!(
+                    "the fire top holds at least {least} tokens, the asked top: what a lane needs \
+                     in tokens is not all stated (an input read as patches states no most, or a \
+                     token pass no fire cuts states no length)"
+                );
+            } else {
+                tracing::info!(
+                    "the fire top holds at least {least} tokens: a row for each of its {} lanes, \
+                     and the {uncut}-token pass no fire cuts (a token pass its program states \
+                     whole, up to its context or position table)",
+                    boot.budget.max_lanes,
+                );
+            }
             let mut rungs: Vec<u32> = (budget_at(tokens).buckets.into_iter())
                 .chain([tokens])
                 .filter(|&rung| rung >= least)
@@ -1136,7 +1153,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 "voxel fit: a lane's stated needs are seated short of the whole: the fire top's \
                  hard floor of {} tokens (a row for each of its {} lanes, and the passes no \
                  fire cuts) and the lanes it serves take the rest of the room{}",
-                fire_floor(tokens, boot.budget.max_lanes, uncut),
+                top_floor,
                 boot.budget.max_lanes,
                 if lane_share == 0 {
                     "; no share of one is seated, each voxel input is held to what the classes \
@@ -2943,6 +2960,33 @@ fn fire_floor(tokens: u32, lanes: u32, uncut: u32) -> u32 {
     tokens.min(lanes.max(uncut))
 }
 
+/// Whether what a lane needs in tokens in one fire is not wholly bounded
+/// by what its program states: a class attending patches (`PerToken`)
+/// reads an input stating no most (a picture or a clip of any size: flux2's
+/// and wan2's latents), or a token pass no fire cuts states neither its
+/// length nor a position table (omnivoice's text and frames, a step's
+/// three lanes of them). Such a load's fire top is never fitted below the
+/// asked one, which the load served before any voxel share: only a top
+/// whose every lane's tokens are stated may be traded down to them.
+fn tokens_unbounded(
+    whole: &poem_ir::LaneClasses,
+    classes: &[VoxelClass],
+    inputs: &[poem_ir::GuestInput],
+) -> bool {
+    use poem_exec::feeds::VoxelNeed;
+    let whole_unbounded = (whole.classes.iter())
+        .filter(|class| class.voxel_rows.is_none())
+        .filter_map(|class| class.whole)
+        .any(|whole| whole.positions.is_none());
+    let patches_unbounded = (classes.iter())
+        .filter(|c| matches!(c.need, Some(VoxelNeed::PerToken(..))))
+        .flat_map(|c| &c.read)
+        .any(|&id| {
+            (inputs.get(id).and_then(|input| input.rows)).is_none_or(|rows| rows.most().is_none())
+        });
+    whole_unbounded || patches_unbounded
+}
+
 /// The share `k / LANE_SCALE` of a lane's stated needs a voxel load seats
 /// and its fire top, of `rungs` (each at least its [`fire_floor`]), where
 /// `holds(rung, k)` says the room holds every class at share `k` beside a
@@ -3052,8 +3096,8 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
 /// whole together, each as many tokens as its position table has rows or
 /// its program states the pass's length (plbert's 512, T5's 512), no more
 /// than the load's `context`; a pass bounded by neither floors only its `k`
-/// lanes, never the context. 0 where none states one (a causal prefill over
-/// a kv cache is cut).
+/// lanes here, and the fire top at the asked one ([`tokens_unbounded`]).
+/// 0 where none states one (a causal prefill over a kv cache is cut).
 fn uncut_tokens(classes: &poem_ir::LaneClasses, context: u32) -> u32 {
     (classes.classes.iter())
         .filter(|class| class.voxel_rows.is_none())
@@ -3516,11 +3560,15 @@ mod lane_share_tests {
     }
 
     /// The widest token pass a fire holds whole of each `pick` trace in the
-    /// catalog ([`super::uncut_tokens`]), at a `context`.
+    /// catalog and its parts ([`super::uncut_tokens`]), at a `context`
+    /// beside a 65536-token top.
     fn uncut_of(pick: &str, context: u32) -> Vec<u32> {
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let parts = ["haru-audio-bf16-kv-bf16", "omnivoice-audio-bf16-kv-bf16"];
         let uncut = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with(pick)),
+            (poem_compiler::testing::targets(&formats))
+                .chain(poem_compiler::testing::rows(&parts))
+                .filter(|row| row.name.starts_with(pick)),
             poem_ir::Platform::Cuda,
             |_, trace| {
                 let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
@@ -3539,6 +3587,76 @@ mod lane_share_tests {
         );
         assert!(!uncut.is_empty(), "no `{pick}` in the catalog");
         uncut
+    }
+
+    /// Whether each `pick` trace of the catalog and its parts states every
+    /// token a lane needs in a fire ([`super::tokens_unbounded`]), by name.
+    fn unbounded_of(pick: &str) -> Vec<(String, bool)> {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let parts = ["omnivoice-audio-bf16-kv-bf16"];
+        let unbounded = poem_compiler::testing::sweep_over(
+            (poem_compiler::testing::targets(&formats))
+                .chain(poem_compiler::testing::rows(&parts))
+                .filter(|row| row.name.starts_with(pick)),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)?;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048))
+                    .with_voxels(ladder);
+                let plan = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .expect("compiles");
+                let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                let fitted: Vec<super::VoxelClass> = (needs.iter())
+                    .map(|need| super::VoxelClass {
+                        class: need.class,
+                        growth: (1, 1),
+                        floor: 0,
+                        need: need.need,
+                        input: need.input.clone(),
+                        read: need.read.iter().map(|&id| id as usize).collect(),
+                    })
+                    .collect();
+                Some((
+                    row.name.clone(),
+                    super::tokens_unbounded(&classes, &fitted, &trace.inputs),
+                ))
+            },
+        );
+        let unbounded: Vec<(String, bool)> = unbounded.into_iter().flatten().collect();
+        assert!(!unbounded.is_empty(), "no voxel `{pick}` in the catalog");
+        unbounded
+    }
+
+    /// A fire top is fitted below the asked one only where every token a
+    /// lane needs in a fire is stated. omnivoice's backbone reads a step's
+    /// three lanes of text and frames whole and states no length, and
+    /// flux2's denoiser reads its latents' patches, which state no most:
+    /// both keep the asked top, with their decode or codec beside it (a
+    /// 512-token top refused omnivoice past 4 to 6 s, flux2 at 1024²).
+    /// flux's and sd35's state theirs (T5's 512 ids, CLIP's table), so
+    /// their tops are fitted as before.
+    #[test]
+    fn a_lane_whose_tokens_are_not_all_stated_keeps_the_asked_top() {
+        let omnivoice = unbounded_of("omnivoice");
+        assert!(
+            omnivoice.iter().any(|(name, _)| name.contains("audio")),
+            "{omnivoice:?}"
+        );
+        for pick in ["omnivoice", "flux2"] {
+            for (name, unbounded) in unbounded_of(pick) {
+                assert!(unbounded, "{name}: its lanes' tokens stated");
+            }
+        }
+        for pick in ["flux-", "sd35"] {
+            for (name, unbounded) in unbounded_of(pick) {
+                assert!(!unbounded, "{name}: a lane's tokens not all stated");
+            }
+        }
     }
 
     /// A program whose token passes read a kv cache (its prompt's prefill is
