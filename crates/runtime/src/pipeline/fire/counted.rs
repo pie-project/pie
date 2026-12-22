@@ -8,37 +8,19 @@ use super::{
 };
 use crate::inferlet::host::working_set::WorkingSet;
 use crate::pipeline::Pipeline;
-use crate::pipeline::instance::{FloatLane, ForwardPass};
+use crate::pipeline::instance::{CountedLane, ForwardPass};
 use crate::store::kv::working_set::{FireLeaseError, KvWorkingSet};
 
 type Anyhow<T> = anyhow::Result<T>;
-
-/// A fire is one element of a recurrent state's sequence, as a token is an LM's.
-fn fold_one_plan(ids: &[crate::store::rs::RsWorkingSetId]) -> rs::RsPlan {
-    let mut groups: Vec<rs::GroupPlan> = Vec::new();
-    for (lane, id) in ids.iter().enumerate() {
-        match groups.iter_mut().find(|group| ids[group.lanes[0]] == *id) {
-            Some(group) => group.lanes.push(lane),
-            None => groups.push(rs::GroupPlan {
-                lanes: vec![lane],
-                writes: None,
-                fold: rs::GroupFold::Host(1),
-                snapshots: Vec::new(),
-                beams: false,
-            }),
-        }
-    }
-    rs::RsPlan::Groups(groups)
-}
 
 /// Each lane's tokens, one a row: the span of `embedded` (the pass's ids and
 /// the bounds that split them, a span a lane) it embeds, or, for a lane that
 /// embeds nothing, a placeholder for each row its inputs state.
 fn lane_tokens(
     embedded: Option<(&[u32], &[u32])>,
-    lanes: &[FloatLane],
+    lanes: &[CountedLane],
 ) -> Result<Vec<Vec<u32>>, String> {
-    let placeholders = |lane: &FloatLane| vec![0; lane.rows as usize];
+    let placeholders = |lane: &CountedLane| vec![0; lane.rows as usize];
     let Some((tokens, indptr)) = embedded else {
         return Ok(lanes.iter().map(placeholders).collect());
     };
@@ -108,8 +90,9 @@ fn lane_readouts(stated: Option<&[u32]>, rows: &[u32]) -> Result<Vec<Vec<u32>>, 
     Ok(out)
 }
 
-/// A float pass: no kv; a lane reading a recurrent state folds one slot of it a fire.
-pub(crate) async fn fire_float_lane<C: FireContext>(
+/// A pass whose rows the host counts: no kv; a lane reading a recurrent
+/// state folds one slot of it a fire.
+pub(crate) async fn fire_counted<C: FireContext>(
     ctx: &mut C,
     this: Resource<Pipeline>,
     fwd: Resource<ForwardPass>,
@@ -122,7 +105,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         };
 
     let (
-        float,
+        counted,
         embed_ids,
         stated_readout,
         lanes,
@@ -140,9 +123,9 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                 "pipeline: forward-pass failed by an earlier fire: {error}"
             )));
         }
-        let Some(float) = pass.float.as_ref() else {
+        let Some(counted) = pass.counted.as_ref() else {
             return Ok(Err(
-                "pipeline: fire_float_lane on a pass bound with a sequence".to_string(),
+                "pipeline: fire_counted on a pass bound with a sequence".to_string(),
             ));
         };
         let port_words = |port: eta_ir::registry::Port| {
@@ -168,8 +151,8 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                 })
         };
         (
-            float.clone(),
-            float.embed.then(|| {
+            counted.clone(),
+            counted.embed.then(|| {
                 (
                     port_words(eta_ir::registry::Port::EmbedTokens),
                     port_words(eta_ir::registry::Port::EmbedIndptr),
@@ -208,7 +191,9 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     let quorum_pipeline_id = pipeline_scope.scheduler_id();
     for ws in &kvs {
         if let Err(refusal) = ws.claim_pipeline_scope(&pipeline_scope) {
-            return Ok(Err(format!("pipeline: float lane's working set {refusal}")));
+            return Ok(Err(format!(
+                "pipeline: counted lane's working set {refusal}"
+            )));
         }
     }
     let mut leases = Vec::with_capacity(kvs.len());
@@ -221,7 +206,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                         return Ok(Err(error));
                     }
                 }
-                Err(error) => return Ok(Err(format!("pipeline: float lane: {error}"))),
+                Err(error) => return Ok(Err(format!("pipeline: counted lane: {error}"))),
             }
         });
     }
@@ -238,7 +223,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         }
         None => None,
     };
-    let lane_tokens = match lane_tokens(embedded, &float.lanes) {
+    let lane_tokens = match lane_tokens(embedded, &counted.lanes) {
         Ok(tokens) => tokens,
         Err(error) => return Ok(Err(error)),
     };
@@ -288,8 +273,8 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                 .iter()
                 .enumerate()
                 .scan(0u32, |at, (lane, fired)| {
-                    let voxel = |lane: &&FloatLane| !lane.clips.is_empty() && lane.rows > 0;
-                    let rows = match float.lanes.get(lane).filter(voxel) {
+                    let voxel = |lane: &&CountedLane| !lane.clips.is_empty() && lane.rows > 0;
+                    let rows = match counted.lanes.get(lane).filter(voxel) {
                         Some(voxel) => voxel
                             .clips
                             .iter()
@@ -344,7 +329,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
         }
         None => Vec::new(),
     };
-    let plan = fold_one_plan(&rs_ids);
+    let plan = rs::fold_one_plan(&rs_ids);
     let (rs_prepared, epoch, unfired) = match reserve(
         ctx,
         (model, engine),
@@ -369,12 +354,12 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     // pipeline, and its sets with it, however this call ends (`unfired`).
     let ids: Vec<_> = kvs.iter().map(|ws| ws.id).collect();
     let folded = match (!rs_ids.is_empty())
-        .then(|| fold_one(&stores, &ids))
+        .then(|| rs::fold_one(&stores, &ids))
         .transpose()
     {
         Ok(folded) => folded.unwrap_or_default(),
         Err(error) => {
-            let reason = format!("pipeline: float lane's folded length: {error}");
+            let reason = format!("pipeline: counted lane's folded length: {error}");
             record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
             return Ok(Err(reason));
         }
@@ -413,7 +398,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     .err()
     .map(|error| format!("{error:#}"));
     if let Some(error) = submit_error {
-        let reason = format!("pipeline: float lane submit failed: {error}");
+        let reason = format!("pipeline: counted lane submit failed: {error}");
         record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
         return Ok(Err(reason));
     }
@@ -473,39 +458,9 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     Ok(Ok(()))
 }
 
-/// One slot more is folded on each of `sets`: what a float fire folds into
-/// their recurrent states. Their folded lengths after it.
-fn fold_one(
-    stores: &crate::store::registry::Stores,
-    sets: &[crate::store::kv::page_table::WorkingSetId],
-) -> Result<Vec<u64>, crate::store::kv::KvStoreError> {
-    crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        sets.iter()
-            .map(|&set| {
-                let to = kv.folded(set)?.saturating_add(1);
-                kv.freeze(set, to)
-            })
-            .collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{fold_one_plan, lane_readouts, rs};
-    use crate::store::rs::{RsGeometry, RsStore};
-
-    fn geom() -> RsGeometry {
-        RsGeometry {
-            state_size: 1024,
-            buffer_page_tokens: 4,
-        }
-    }
-
-    fn fire(store: &mut RsStore, ids: &[crate::store::rs::RsWorkingSetId]) -> rs::PreparedRs {
-        let mut out = rs::prepare_many(store, ids, &fold_one_plan(ids), None).unwrap();
-        rs::settle(store, out.txn.take());
-        out
-    }
+    use super::lane_readouts;
 
     #[test]
     fn a_pass_of_no_kv_reads_out_the_rows_it_states() {
@@ -531,27 +486,6 @@ mod tests {
         assert!(
             why.contains("row 1, of lane 0, after a row of lane 1"),
             "{why}"
-        );
-    }
-
-    #[test]
-    fn a_fork_decodes_on_from_a_copy_of_its_parents_state() {
-        let mut store = RsStore::new(4, 4);
-        let parent = store.create_working_set(geom());
-        fire(&mut store, &[parent]);
-        fire(&mut store, &[parent]);
-        let held = store.folded_slot(parent).unwrap().unwrap().0;
-        let child = store.fork(parent).unwrap();
-        let next = fire(&mut store, &[child]);
-        assert_eq!(next.slot_flags, vec![0], "a fork's state is not empty");
-        assert_ne!(next.slot_ids[0], held, "it writes a row of its own");
-        assert_eq!(next.copies, (vec![held], vec![next.slot_ids[0]]));
-        assert_eq!(store.frozen(child), Ok(3));
-        let on = fire(&mut store, &[parent]);
-        assert_eq!(
-            (on.slot_ids[0], on.slot_flags[0], on.copies.0.len()),
-            (held, 0, 0),
-            "the parent goes on in place, its copy taken"
         );
     }
 }

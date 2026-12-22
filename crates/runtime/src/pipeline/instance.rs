@@ -149,14 +149,14 @@ impl LaneFacts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatLane {
+pub struct CountedLane {
     pub rows: u32,
     pub clips: Vec<[u32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatPass {
-    pub lanes: Vec<FloatLane>,
+pub struct CountedPass {
+    pub lanes: Vec<CountedLane>,
     pub embed: bool,
 }
 
@@ -253,7 +253,7 @@ pub struct BoundForwardPass {
     pub host_geometry: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub host_shadow: crate::pipeline::fire::shadow::HostShadow,
     pub facts: Vec<LaneFacts>,
-    pub float: Option<FloatPass>,
+    pub counted: Option<CountedPass>,
     pub(crate) closed: bool,
 }
 

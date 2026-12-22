@@ -708,8 +708,8 @@ pub(super) fn advance_shadow<C: FireContext>(
     Ok(())
 }
 
-/// A pass whose rows the device places (a device-geometry or a float
-/// lane's): fired whole, its writes recorded once it is submitted.
+/// A pass whose rows the device places (a device-geometry pass's) or the host
+/// counts: fired whole, its writes recorded once it is submitted.
 async fn submit_placed_by_device<C: FireContext>(
     ctx: &mut C,
     this: Resource<Pipeline>,
@@ -721,7 +721,7 @@ async fn submit_placed_by_device<C: FireContext>(
     let submitted = if ctx.resources().get(&fwd)?.devgeo.is_some() {
         fire_device_geometry(ctx, this, fwd, frame).await?
     } else {
-        float::fire_float_lane(ctx, this, fwd, frame).await?
+        counted::fire_counted(ctx, this, fwd, frame).await?
     };
     if submitted.is_ok() {
         record_writes(ctx, pipeline, None, final_rows)?;
@@ -870,7 +870,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
     {
         let placed_by_device = {
             let pass = ctx.resources().get(&fwd)?;
-            pass.devgeo.is_some() || pass.float.is_some()
+            pass.devgeo.is_some() || pass.counted.is_some()
         };
         if placed_by_device {
             return submit_placed_by_device(ctx, this, fwd, frame).await;
