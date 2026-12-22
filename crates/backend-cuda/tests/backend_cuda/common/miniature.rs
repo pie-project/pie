@@ -100,6 +100,16 @@ fn write_floats(path: &Path, trace: &Trace) {
 /// The miniature of `trace` imported and loaded for `slots` lanes of
 /// [`CONTEXT`] tokens, its experts laid as a serve lays them.
 pub fn load(trace: &Trace, tag: &str, slots: u32) -> (Shell, Scratch) {
+    load_with(trace, tag, slots, backend_cuda::Knobs::default())
+}
+
+/// [`load`] under `knobs`.
+pub fn load_with(
+    trace: &Trace,
+    tag: &str,
+    slots: u32,
+    knobs: backend_cuda::Knobs,
+) -> (Shell, Scratch) {
     let dir = std::env::temp_dir().join(format!("pie-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("the scratch directory is made");
     let scratch = Scratch(dir);
@@ -123,6 +133,7 @@ pub fn load(trace: &Trace, tag: &str, slots: u32) -> (Shell, Scratch) {
         patches: backend_cuda::tune::patches(trace, slots),
         residency: backend_cuda::experts::Plan::cut(&prospect.ranking),
         kv_budget: None,
+        knobs,
         ..super::boot(
             trace.clone(),
             &contract,

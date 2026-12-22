@@ -910,7 +910,7 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     inplace = {"y_out": "y"},
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_residual_add_bf16)],
+    variants = [variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16}, configure = _metal_residual_add_bf16)],
 )
 
 # 3. fused.residual_add_rmsnorm

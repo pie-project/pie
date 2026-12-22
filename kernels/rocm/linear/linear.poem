@@ -601,7 +601,7 @@ kernel(
     target = "rocm",
     stage = "pre",
     forbids_aliasing = True,
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_matmul_bf16)],
+    variants = [variant(when = {"x.dtype": dtype.bf16, "y_out.dtype": dtype.bf16, "out.dtype": dtype.bf16, "z.dtype": dtype.bf16}, configure = _rocm_residual_add_rmsnorm_matmul_bf16)],
 )
 
 # Past four rows: the gate_up pass on the turned kernel (norm prologue and
