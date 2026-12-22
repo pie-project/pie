@@ -764,22 +764,6 @@ pub(super) fn voxel_slabs(
     workspace_mb: u32,
     snapshots: u32,
 ) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
-    voxel_slabs_granted(trace, compiled, budgets, packs, workspace_mb, snapshots, 0)
-}
-
-/// [`voxel_slabs`], its slabs a kernel runs in pieces of (`gemm::ADAPTIVE`)
-/// each taking past its need an even part of `grant` (the room the fit
-/// left after its seats), no more than the most it takes. With `u64::MAX`,
-/// each at its most.
-pub(super) fn voxel_slabs_granted(
-    trace: &poem_ir::Trace,
-    compiled: &CompiledModel,
-    budgets: &Budgets,
-    packs: &crate::plugins::LoadedPacks,
-    workspace_mb: u32,
-    snapshots: u32,
-    grant: u64,
-) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
     if budgets.voxels.is_none() {
         return std::collections::BTreeMap::new();
     }
@@ -906,9 +890,6 @@ pub(super) fn voxel_slabs_granted(
                 lay(name, laid, stream, bytes);
             }
         }
-        // (a slab its kernel runs in pieces of: each stream's at most this)
-        let adaptive =
-            products(trace).and_then(|_| crate::kernels_cuda::linear::gemm::adaptive_most(&shapes));
         // A pack's slabs are one a stream, each the most any launch asks: of
         // every op's pack call, every cover's pack-bound realization and
         // every plain paged attention (prefill or decode), at the ceilings
@@ -982,23 +963,11 @@ pub(super) fn voxel_slabs_granted(
                 }
             }
         }
-        if let Some((name, most)) = adaptive {
-            let keys: Vec<(&'static str, Laid, u32)> = (slabs.keys())
-                .filter(|&&(key, ..)| key == name)
-                .copied()
-                .collect();
-            let each = grant / u64::try_from(keys.len().max(1)).unwrap_or(u64::MAX);
-            for key in keys {
-                if let Some(bytes) = slabs.get_mut(&key) {
-                    *bytes = (*bytes).max(bytes.saturating_add(each).min(most));
-                }
-            }
-        }
         slabs
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs, workspace_mb, snapshots, grant);
+        let _ = (trace, compiled, packs, workspace_mb, snapshots);
         std::collections::BTreeMap::new()
     }
 }
@@ -1061,7 +1030,7 @@ pub(super) fn placed_at_ledger(
         {
             let counted = usize::try_from(counted).unwrap_or(usize::MAX);
             // (a slab its kernel runs in pieces of is laid at what the fit
-            // granted it, whatever the walk's fires asked)
+            // counted of it, whatever the walk's fires asked)
             *bytes = if crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(&key.name) {
                 counted
             } else {
@@ -1400,7 +1369,7 @@ mod slab_tests {
     }
 
     /// A slab its kernel runs in pieces of is laid at what the fit counted
-    /// of it (its working run and its grant), not at the most the walk's
+    /// of it (its working run), not at the most the walk's
     /// fires asked: what is laid is what was counted.
     #[cfg(feature = "cuda")]
     #[test]
@@ -1517,18 +1486,16 @@ mod slab_tests {
     }
 
     /// The unfused leg's products run in pieces of whatever is laid of
-    /// them: the fit counts that slab at what it needs to work (a 16 MiB run
-    /// of its widest product, or the whole product where less), not the 256
-    /// MiB a stream it takes at most, and past that it takes only what it
-    /// is granted, to its most. A fit that grants nothing (its classes fill
-    /// the room) still lays that run, as counted.
+    /// them: the fit counts that slab at a working run (16 MiB of its
+    /// widest product's rows, or the whole product where less), not the 256
+    /// MiB a stream it takes at most, however much room is left.
     #[cfg(feature = "cuda")]
     #[test]
-    fn a_slab_run_in_pieces_is_counted_at_its_need_and_grows_by_its_grant() {
-        use crate::kernels_cuda::linear::gemm::ANCHOR_PRODUCTS;
+    fn a_slab_run_in_pieces_is_counted_at_a_working_run() {
+        use crate::kernels_cuda::linear::gemm::{ANCHOR_PRODUCTS, ANCHOR_WORKING_BYTES};
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
         let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
-        let grown = poem_compiler::testing::sweep_over(
+        let counted = poem_compiler::testing::sweep_over(
             poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with("flux2")),
             poem_ir::Platform::Cuda,
             |row, trace| {
@@ -1542,34 +1509,26 @@ mod slab_tests {
                     &poem_compiler::DeviceProfile::default(),
                 )
                 .unwrap_or_else(|why| panic!("{}: {why}", row.name));
-                let anchors = |grant: u64| -> Vec<u64> {
-                    super::voxel_slabs_granted(&trace, &compiled, &budgets, &packs, 8, 0, grant)
+                let anchors: Vec<u64> =
+                    super::voxel_slabs(&trace, &compiled, &budgets, &packs, 8, 0)
                         .into_iter()
                         .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
                         .map(|(_, bytes)| bytes)
-                        .collect()
-                };
-                let (need, most) = (anchors(0), anchors(u64::MAX));
-                assert!(!need.is_empty(), "{}: no products' slab", row.name);
-                let working = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
-                for (&need, &most) in need.iter().zip(&most) {
-                    assert!(need <= working, "{}: counted {need} bytes", row.name);
+                        .collect();
+                assert!(!anchors.is_empty(), "{}: no products' slab", row.name);
+                for &bytes in &anchors {
+                    // (its rows are far narrower than 8 MiB: a run of them
+                    // fills most of the working run)
                     assert!(
-                        need * 2 >= most.min(working),
-                        "{}: counted {need} bytes of a {most}-byte most, not a working run",
+                        bytes <= ANCHOR_WORKING_BYTES && bytes * 2 >= ANCHOR_WORKING_BYTES,
+                        "{}: counted {bytes} bytes, not a working run",
                         row.name
                     );
-                    assert!(most > need, "{}: {most} at most", row.name);
                 }
-                let each = 4 << 20;
-                let grant = each * need.len() as u64;
-                for ((&need, &most), &granted) in need.iter().zip(&most).zip(&anchors(grant)) {
-                    assert_eq!(granted, (need + each).min(most), "{}", row.name);
-                }
-                need.len()
+                anchors.len()
             },
         );
-        assert!(!grown.is_empty());
+        assert!(!counted.is_empty());
     }
 
     /// The pack scratch a voxel load's ledger counts holds the widest plan

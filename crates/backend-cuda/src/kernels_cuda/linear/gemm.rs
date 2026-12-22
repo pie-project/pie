@@ -32,7 +32,7 @@ pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 /// The slabs a product asks one a stream: the unfused leg's products at
 /// what it needs to work, a run of whole rows within
 /// [`ANCHOR_WORKING_BYTES`] of the widest of `products` (each its rows and
-/// its weight's rows; [`adaptive_most`] is the most it takes), a
+/// its weight's rows; `cublas::unfused` takes up to [`UNFUSED_BYTES`]), a
 /// zero bias as wide as the widest product (`widest` bf16 columns), and
 /// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
 /// counts beside the slabs a dispatch states at its rows.
@@ -55,32 +55,9 @@ pub(crate) fn stream_slabs(
 }
 /// The slabs a kernel runs in pieces of whatever is laid of them (the
 /// unfused leg's products, `cublas::unfused`, runs a product in runs of the
-/// rows its slab holds): a fit charges each at what it needs to work
-/// ([`stream_slabs`]), and it takes more only from the room the fit leaves.
+/// rows its slab holds): a fit counts each at what it needs to work
+/// ([`stream_slabs`]), and it is laid at that, whatever a walk asks.
 pub(crate) const ADAPTIVE: &[&str] = &[ANCHOR_PRODUCTS];
-
-/// The most an [`ADAPTIVE`] slab of a stream takes for `products` (each
-/// its rows and its weight's rows): the unfused leg's at the widest of
-/// them ([`anchor_bytes`]).
-#[cfg(feature = "device")]
-#[must_use]
-pub(crate) fn adaptive_most(products: &[(u32, u64)]) -> Option<(&'static str, u64)> {
-    (products.iter())
-        .map(|&(m, wide)| anchor_bytes(m, wide))
-        .max()
-        .map(|most| (ANCHOR_PRODUCTS, most))
-}
-
-/// What the unfused leg of a product of `m` rows against a weight of `wide`
-/// rows (its parts' columns together) takes of [`ANCHOR_PRODUCTS`]: a run
-/// of whole rows within [`UNFUSED_BYTES`], at least one, of f32 products
-/// (`cublas::unfused`, which runs a wider product in such runs and asks no
-/// more than the slab laid).
-#[cfg(feature = "device")]
-#[must_use]
-pub(crate) fn anchor_bytes(m: u32, wide: u64) -> u64 {
-    rows_within(UNFUSED_BYTES as u64, m, wide)
-}
 
 /// The bytes of the most whole rows of a product of `m` rows against a
 /// weight of `wide` rows that `bytes` holds of its f32 products, at least
