@@ -313,8 +313,8 @@ struct Seeded {
     grid: usize,
 }
 
-/// A grid the samples step on: its sigmas (the first, which an Euler
-/// sample's noise starts at), timesteps, tables and, for a stream's own,
+/// A grid the samples step on: the scale an Euler sample's noise starts at
+/// (`first`, its first sigma as the model's start reads it), its sigmas, timesteps, tables and, for a stream's own,
 /// the timestep its lanes read.
 #[derive(Clone, Copy)]
 struct Grid {
@@ -557,6 +557,7 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
 )]
 pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Denoised, Failed> {
     let solver = model::solver()?;
+    let start = model::start()?;
     let causal_context = model::latent()?.is_some_and(|space| space.causal_context);
     let num_steps = d.sched.steps();
     let mut ts = d.sched.timesteps();
@@ -575,7 +576,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     // The model's grid, then each sample's stream's own where the schedule
     // reads one out for it.
     let mut grids = vec![Grid {
-        first: d.sched.sigmas.first().copied().unwrap_or(1.0),
+        first: start.scale(d.sched.sigmas.first().copied().unwrap_or(1.0)),
         sigmas: Channel::from(d.sched.sigmas.clone()),
         ts: Channel::from(ts),
         tables: Tables::of(solver, &d.sched.sigmas)?,
@@ -593,7 +594,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             own_ts.push(0.0);
             grid_of[s] = grids.len();
             grids.push(Grid {
-                first: read.sigmas.first().copied().unwrap_or(1.0),
+                first: start.scale(read.sigmas.first().copied().unwrap_or(1.0)),
                 sigmas: Channel::from(read.sigmas.clone()),
                 ts: Channel::from(own_ts),
                 tables: Tables::of(solver, &read.sigmas)?,

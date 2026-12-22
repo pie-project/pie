@@ -100,7 +100,11 @@ def sdxl(c, kv = dtype.bf16):
             # `__call__`'s `num_inference_steps` and `guidance_scale` (diffusers
             # v0.19.0 `pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py`:555-557; the release's
             # `model_index.json` names `_diffusers_version` 0.19.0.dev0).
-            "sampling": {"steps": 50, "guidance": 5.0},
+            # Its timesteps spaced as its scheduler config states
+            # (`timestep_spacing`): `leading` starts the noise at unit
+            # variance (diffusers v0.19.0 `schedulers/scheduling_euler_discrete.py`:181-186,
+            # `init_noise_sigma`).
+            "sampling": {"steps": 50, "guidance": 5.0, "timestep_spacing": c.spacing},
             "conditions": [
                 {"input": "context", "blocks": [[
                     encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate"),

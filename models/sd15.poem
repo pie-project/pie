@@ -78,7 +78,11 @@ def sd15(c, kv = None):
             # `guidance_scale` (diffusers v0.6.0
             # `pipelines/stable_diffusion/pipeline_stable_diffusion.py`:124-128;
             # the release's `model_index.json` names `_diffusers_version` 0.6.0).
-            "sampling": {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}},
+            # Its timesteps are spaced `leading` (`timestep_spacing`), and its
+            # noise starts at unit variance: the pipeline scales it by its
+            # PNDM scheduler's `init_noise_sigma`, 1 (v0.6.0
+            # `pipeline_stable_diffusion.py`:309, `schedulers/scheduling_pndm.py`:125).
+            "sampling": {"steps": 50, "guidance": 7.5, "size": {"width": 512, "height": 512}, "timestep_spacing": c.spacing},
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer", c.te_max_pos)]]},
             ],
