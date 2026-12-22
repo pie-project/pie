@@ -32,21 +32,23 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
     // a fire of 1024 tokens over 2x2 patches: 4096 latents
     let read = |name: &str| {
         (wan2.iter())
-            .filter(|(input, _)| input == name)
+            .filter(|(input, need)| input == name && matches!(need, Some(VoxelNeed::PerToken(..))))
             .map(|(_, need)| need.unwrap().voxels(1024, 1))
             .max()
     };
     assert_eq!(read("latents"), Some(4096), "{wan2:?}");
-    // its decode reads one latent frame a fire, of the 44x80 its frame
-    // caches hold, whatever the fire's tokens
+    // its decode reads one latent frame a fire, of the release's largest
+    // frame (832x480 at 8x: 104x60), whatever the fire's tokens
     let decoded = |tokens| {
         (wan2.iter())
-            .filter(|(input, _)| input == "latents")
+            .filter(|(input, need)| {
+                input == "latents" && matches!(need, Some(VoxelNeed::PerLane(_)))
+            })
             .map(|(_, need)| need.unwrap().voxels(tokens, 1))
-            .min()
+            .max()
     };
-    assert_eq!(decoded(1024), Some(44 * 80), "{wan2:?}");
-    assert_eq!(decoded(8192), Some(44 * 80), "{wan2:?}");
+    assert_eq!(decoded(1024), Some(104 * 60), "{wan2:?}");
+    assert_eq!(decoded(8192), Some(104 * 60), "{wan2:?}");
 }
 
 /// A model whose voxel inputs state the most a lane reads (`most(n)`) reads

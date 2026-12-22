@@ -313,8 +313,9 @@ def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, vdt):
 
     return module(s, forward)
 
-def vae_decoder(vdt, latents_mean, latents_std, residual):
-    """Causal 3D VAE decoder from standardized latents to clamped RGB pixels."""
+def vae_decoder(vdt, latents_mean, latents_std, residual, p0):
+    """Causal 3D VAE decoder from standardized latents to clamped RGB pixels,
+    a frame of at most `p0` latents."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
     patch = 2 if residual else 1
@@ -325,7 +326,6 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
         else [(384, 384, 192), (192, 384, 192), (192, 192, 96), (96, 96, 96)]
     )
     temporal_up = [True, True, False, False]
-    p0 = 44 * 80
     plane = p0
     up = []
     for i, (c_in, c_out, res_out) in enumerate(stages):
@@ -375,7 +375,7 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
 
     return module(s, forward)
 
-def vae_encoder(vdt, latents_mean, latents_std, residual):
+def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
     """Causal 3D VAE encoder from RGB pixels to standardized latents."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
@@ -384,7 +384,6 @@ def vae_encoder(vdt, latents_mean, latents_std, residual):
     eps = 1e-12
     dims = [160, 160, 320, 640, 640] if residual else [96, 96, 192, 384, 384]
     temporal_down = [False, True, True, False]
-    p0 = 44 * 80
     plane = 64 * p0
     down = []
     for i in range(4):
@@ -462,9 +461,12 @@ def vae(c, vdt):
             2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
             3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.916,
         ]
+    # The latents of the largest frame its release documents
+    # (`c.largest` pixels): what its frame caches hold and a fire of it reads.
+    p0 = c.largest // (c.spatial_compression * c.spatial_compression)
     s = struct(
-        dec = vae_decoder(vdt, latents_mean, latents_std, residual),
-        enc = vae_encoder(vdt, latents_mean, latents_std, residual),
+        dec = vae_decoder(vdt, latents_mean, latents_std, residual, p0),
+        enc = vae_encoder(vdt, latents_mean, latents_std, residual, p0),
     )
 
     def forward(s, decode_arm, encode_arm):
@@ -548,6 +550,10 @@ SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
+        # Its largest frame, 480P: the release supports 480P and generates at
+        # 832*480 (Wan-AI/Wan2.1-T2V-1.3B README, its model table and
+        # `--size 832*480`).
+        largest = 832 * 480,
         layers = 24,
         vocab = 256384,
         dim = 1536,
@@ -566,6 +572,9 @@ SIZES = {
     # whose timestep is at or past `boundary · 1000`, the low-noise one
     # (`transformer_2`) the rest.
     "t2v_a14b": struct(
+        # Its largest frame, 720P: 1280*720 (Wan-AI/Wan2.2-T2V-A14B README,
+        # "480P and 720P", `--size 1280*720`).
+        largest = 1280 * 720,
         layers = 24,
         vocab = 256384,
         dim = 5120,
@@ -584,6 +593,9 @@ SIZES = {
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
     "ti2v_5b": struct(
+        # Its largest frame, 720P, which for this model is 1280*704 or
+        # 704*1280 (Wan-AI/Wan2.2-TI2V-5B README, `--size 1280*704`).
+        largest = 1280 * 704,
         layers = 24,
         vocab = 256384,
         dim = 3072,
