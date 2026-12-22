@@ -395,6 +395,15 @@ def vae_block(c_in, c_out, rate):
 
     return module(s, forward)
 
+# The most patches a clip speaks: the release's `generate` stops at
+# `max_len=2000` (voxcpm 2.0.3, `voxcpm/model/voxcpm2.py:470`). Its decoder
+# reads at most their latent frames, `patch` a patch.
+MAX_PATCHES = 2000
+
+def latent_frames(c):
+    """The most latent frames a clip decodes: `MAX_PATCHES` patches'."""
+    return MAX_PATCHES * c.patch
+
 def vae_decoder(c):
     """A clip of latent frames (`latents`, time along its frames) to the
     waveform at the output rate (`audio`, the samples then a zero channel:
@@ -414,7 +423,7 @@ def vae_decoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("latents", dtype.bf16, "voxel", c.feat_dim)
+        x = arm.input("latents", dtype.bf16, "voxel", c.feat_dim, rows = most(latent_frames(c)))
         x = s.pw(s.dw(x, grid), grid)
         for b in s.blocks:
             x, grid = b(x, grid)
@@ -485,7 +494,7 @@ def voxcpm2(c, kv_dt = None):
             "min_patches": 2,
             "patches_per_token": 6,
             "patches_plus": 10,
-            "max_patches": 2000,
+            "max_patches": MAX_PATCHES,
             "open": "<|audio_start|>",
         },
         "pacing": {"context": 24, "first": 16, "every": 32},

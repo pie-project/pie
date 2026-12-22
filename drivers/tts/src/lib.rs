@@ -37,7 +37,7 @@
 //!   speaks, under the most the model's meta states its release speaks (the
 //!   talker's `max_frames`, the flow LM's `max_codes`, the latent's
 //!   `max_patches`; an unmasked clip speaks as long as its meta's `duration`
-//!   reckons its text);
+//!   reckons its text, beside its turn within the meta's `max_positions`);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
 //!   (by default the meta's `sampling`, or its `unmask` temperature;
 //!   temperature 0 takes the argmax). An unmasked clip draws by the
@@ -634,12 +634,24 @@ async fn speak_unmasked(
         text: &ask.input,
         voice: speaker.voice.as_deref(),
         language,
-        // No release cap: its duration reckons the clip.
-        max_frames: max_frames(args, usize::MAX),
+        max_frames: max_frames(args, meta.max_positions),
         seed,
         temperature,
     };
     let turn = program.turn(&speech).map_err(ApiError::openai_server)?;
+    // The backbone reads the turn and the clip within its positions: a
+    // text it reckons past them is the request's to shorten.
+    let reckoned = meta.duration.frames(&ask.input);
+    if turn.len() + reckoned > meta.max_positions {
+        return Err(ApiError::openai(
+            format!(
+                "`input` is too long for this model: it speaks in {reckoned} frames beside a                  {}-row turn, and the model reads at most {} positions",
+                turn.len(),
+                meta.max_positions
+            ),
+            Some("input"),
+        ));
+    }
     // A step reads the turn and the clip beside the clip alone: the turn
     // and the clip are its widest group.
     let frames = fits(

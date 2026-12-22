@@ -228,6 +228,12 @@ def dit_backbone(c):
 
     return module(s, forward)
 
+# The most frames a clip is sampled in, its reference's included: the
+# release's `CFM.sample` clamps the duration to `max_duration=65536`
+# (f5-tts 1.2.0, `f5_tts/model/cfm.py:95`, `:138`). The frames sampled past
+# the reference are those its vocoder reads.
+MAX_FRAMES = 65536
+
 def f5_tts(c):
     """The F5-TTS model of dimensions `c`."""
     s = struct(
@@ -235,7 +241,7 @@ def f5_tts(c):
         text = text_embedder(c),
         in_emb = input_embedder(c),
         dit = dit_backbone(c),
-        vocoder = vocos(c.vocoder),
+        vocoder = vocos(c.vocoder, rows = most(MAX_FRAMES)),
     )
 
     def velocity(s, arm):
@@ -290,7 +296,8 @@ def f5_tts(c):
     # (`push`: `c + (c - u) guidance`), and the float it holds the noise,
     # the state, the time the model reads and each step's sums in (`dtype`:
     # f16, as the release's CFM runs on CUDA); `vocoder`: its reading and the
-    # STFT its bins invert by.
+    # STFT its bins invert by; `max_frames`: the most frames a clip is
+    # sampled in (`MAX_FRAMES`).
     meta = {
         "rate": c.rate,
         "reference": {
@@ -322,6 +329,7 @@ def f5_tts(c):
         "velocity": "velocity",
         "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
         "vocoder": {"reading": "vocoder", "istft": {"n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop}},
+        "max_frames": MAX_FRAMES,
     }
     return program(s, forward, compute = COMPUTE, meta = meta)
 
