@@ -27,7 +27,12 @@ def sdxl(c, kv = dtype.bf16):
         if depth > 0 and ch % c.head_dim != 0:
             fail("UNet CrossAttn channel {} not divisible by head_dim {}".format(ch, c.head_dim))
     # A lane's fire reads one picture's latents, its side at most `largest`
-    # pixels, 8 to a latent.
+    # pixels, 8 to a latent: this program's largest, not its release's,
+    # until a lane its release bounds nowhere can be seated beside it. Its
+    # release's code enforces only a side of a multiple of 8 (diffusers
+    # v0.19.0 `pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py`:435),
+    # and states no largest picture. Its encode reads the pixels of the
+    # picture its decode makes.
     latents = (c.largest // 8) * (c.largest // 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
@@ -58,7 +63,7 @@ def sdxl(c, kv = dtype.bf16):
             with_proj = True,
             readout = "split",
         ),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = c.largest * c.largest),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
@@ -109,7 +114,9 @@ SIZES = {
     # with the 4-channel AutoencoderKL VAE.
     "base_1p0": struct(
         layers = 32,
-        # The widest picture's side it serves, in pixels.
+        # The widest picture's side it serves, in pixels: the 1024 a side its
+        # release was trained at, taken as this program's largest; its
+        # release enforces none.
         largest = 1024,
         vocab = 49408,
         dim = 1280,

@@ -195,8 +195,6 @@ const SILENT: &[&str] = &[
     "ltx2",
     "minimax_h3",
     "p_image",
-    "sd15",
-    "sdxl",
     "vjepa2",
     "vocos",
     "wan2",
