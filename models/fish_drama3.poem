@@ -1,8 +1,9 @@
 # Fish Drama-3 as a program: `model(size)` is the model of the size `size`
 # names (`SIZES`). A Qwen3.5-style MoE trunk (3:1 GDN and gated GQA, routed
 # experts beside a sigmoid-gated shared one) and the 10-codebook MTP audio
-# decoder, the part `audio`, which a deployment may serve without. The
-# attentions' and recurrences' projections are the group `proj`, the routed
+# decoder, the part `audio`, and the codec that makes its codes sound, the
+# part `codec`; a deployment may serve without either. The attentions' and
+# recurrences' projections are the group `proj`, the routed
 # banks `experts`, the rest `dense`: under 4-bit or FP8 targets the dense
 # group stays at the compute dtype.
 
@@ -12,6 +13,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/sizes.poem", "amended", "sized")
+load("./lib/snake_codec.poem", "snake1d", "snake_decoder", "stream_layer")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
@@ -201,6 +203,47 @@ def audio_decoder(c):
 
     return module(s, forward)
 
+def codec_frames(k):
+    """The codec's quantizer and causal transformer: a row a frame, its codes
+    (a column a book, within the book; one past a book reads its last, as
+    the release clamps it). Each book projects its code's few columns to
+    the latent and the books' are summed: one projection of them side by
+    side, `project`, its bias the books' own summed."""
+    dense = dtype.bf16
+    s = struct(
+        books = [embed(size, k.code_dim, dense) for size in k.books],
+        project = linear(len(k.books) * k.code_dim, k.hidden, dense, bias = dense),
+        layers = [stream_layer(k, dense) for _ in range(k.layers)],
+        norm = rmsnorm(k.hidden, dense, eps = k.eps),
+    )
+
+    def forward(s, arm):
+        n = len(k.books)
+        codes = ops.gather.split_cols(arm.input("codes", dtype.i32, "row", n), [1] * n)
+        held = [book(code.cast(dtype.f32).min(size - 1.0).cast(dtype.i32)) for book, code, size in zip(s.books, codes, k.books)]
+        y = s.project(ops.gather.concat_cols(held))
+        positions = arm.positions()
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        output("hidden", ops.gather.rows(s.norm(y), arm.readout_rows()))
+
+    return module(s, forward)
+
+def codec(k):
+    """The release's codec (`codec.pth`, a DAC with a transformer after its
+    quantizer), its decoder half: frames of codes to rows, a run of those
+    rows to the waveform."""
+    s = struct(
+        frames = codec_frames(k),
+        decoder = snake_decoder(k.hidden, k.width, k.up, k.rates, dtype.bf16, snake1d, clip = k.clip, bounded = True),
+    )
+
+    def forward(s, frames_arm, decode_arm):
+        s.frames(frames_arm)
+        s.decoder(decode_arm)
+
+    return module(s, forward)
+
 def backbone_in(ad, c, arm, y):
     """The trunk's input rows `y` (its token embeddings) over a speech
     frame: scaled by `embed_scale`, plus the frame's second code's row of
@@ -222,16 +265,25 @@ def fish_drama3(c):
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         audio_dec = audio_decoder(c),
+        codec = codec(c.codec),
     )
 
     def forward(s, inputs):
+        names = ["lm"]
         if s.audio_dec != None:
-            switch("reading", ["lm", "audio.decode"])
+            names.append("audio.decode")
+        if s.codec != None:
+            names += ["codec.frames", "codec.decode"]
+        if len(names) > 1:
+            switch("reading", names)
             reading = lambda name: inputs.on(fact.switch("reading", name))
             lm_in = reading("lm")
-            s.audio_dec(reading("audio.decode"))
         else:
             lm_in = inputs
+        if s.audio_dec != None:
+            s.audio_dec(reading("audio.decode"))
+        if s.codec != None:
+            s.codec(reading("codec.frames"), reading("codec.decode"))
         y = s.embed(lm_in.tokens())
         if s.audio_dec != None:
             y = backbone_in(s.audio_dec, c, lm_in, y)
@@ -250,7 +302,7 @@ def fish_drama3(c):
     return program(
         s,
         forward,
-        parts = {"audio": "audio_dec"},
+        parts = {"audio": "audio_dec", "codec": "codec"},
         precisions = precisions,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states (`activation_scheme: dynamic`).
@@ -287,6 +339,26 @@ SIZES = {
             shared_layers = 4,
             mtp_layers = 9,
             inter = 6144,
+        ),
+        # The release's `modded_dac_vq.yaml` (fishaudio/fish-speech): 44.1 kHz,
+        # 2048 samples a frame.
+        codec = struct(
+            books = [4096] + [1024] * 9,
+            code_dim = 8,
+            hidden = 1024,
+            heads = 16,
+            head_dim = 64,
+            inter = 3072,
+            layers = 8,
+            window = 128,
+            theta = 10000.0,
+            eps = 1e-5,
+            up = [2, 2],
+            width = 1536,
+            rates = [8, 8, 4, 2],
+            # The frames a run of the decoder holds: a stream is decoded in
+            # pieces, a few frames said before each beside it.
+            clip = 64,
         ),
     ),
 }
