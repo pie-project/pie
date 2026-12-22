@@ -3226,3 +3226,31 @@ async fn a_held_fire_takes_its_mark_off_as_it_goes_again_and_only_while_resident
     assert!(planner.fires_all_held(pid), "its mark stays on");
     drop((back, fire, lease));
 }
+
+/// One batch goes again with fires of three processes, two of them from
+/// one process: every mark comes off, none left to count a process all
+/// held when a fire of its runs later.
+#[tokio::test(flavor = "current_thread")]
+async fn every_mark_of_a_batch_comes_off_as_it_goes_again() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    let procs: Vec<_> = (0..3).map(|_| leaving(&planner, model, false)).collect();
+    let pids: Vec<_> = procs.iter().map(|proc| proc.pid).collect();
+    let fires: Vec<_> = pids
+        .iter()
+        .chain(&pids[..1])
+        .map(|&pid| planner.fire_in_flight(pid))
+        .collect();
+    let marks: Vec<_> = pids
+        .iter()
+        .chain(&pids[..1])
+        .map(|&pid| planner.fire_held_for_room(pid))
+        .collect();
+    assert!(pids.iter().all(|&pid| planner.fires_all_held(pid)));
+    assert!(planner.held_fires_go(&pids, marks).is_ok());
+    for &pid in &pids {
+        assert!(!planner.room_held(pid), "every mark of {pid} came off");
+    }
+    drop(fires);
+}

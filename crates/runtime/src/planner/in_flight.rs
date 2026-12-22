@@ -178,12 +178,16 @@ impl ResidencyPlanner {
             if !pids.iter().all(|&pid| inner.settled_resident(pid)) {
                 return None;
             }
-            Some(marks.iter().any(|mark| {
-                inner.procs.get_mut(&mark.pid).is_some_and(|proc| {
+            // Every mark comes off, whether or not an earlier one freed its
+            // process.
+            let mut freed = false;
+            for mark in &marks {
+                if let Some(proc) = inner.procs.get_mut(&mark.pid) {
                     proc.room_held = proc.room_held.saturating_sub(1);
-                    proc.room_held == 0
-                })
-            }))
+                    freed |= proc.room_held == 0;
+                }
+            }
+            Some(freed)
         });
         let Some(freed) = freed else {
             return Err(marks);
