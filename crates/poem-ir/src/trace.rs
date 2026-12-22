@@ -577,15 +577,24 @@ pub enum RowCount {
     /// smallest clip the program's convolutions read, and states the seat
     /// as its `Most`.
     Unbounded,
+    /// A voxel input's clips of at most `most` voxels a lane, as `Most`,
+    /// whose patches the guest pads to the fewest that are a multiple of
+    /// `multiple`, as `Multiple`.
+    MultipleUpTo {
+        multiple: u32,
+        most: u32,
+    },
 }
 
 impl RowCount {
     /// The most voxels a fire of a lane reads, where the input states it
-    /// (`most(n)`, and a tiled input's one-fire bound).
+    /// (`most(n)`, a padded one's, and a tiled input's one-fire bound).
     #[must_use]
     pub fn most(self) -> Option<u32> {
         match self {
-            RowCount::Most(n) | RowCount::Tiled { most: n, .. } => Some(n),
+            RowCount::Most(n)
+            | RowCount::Tiled { most: n, .. }
+            | RowCount::MultipleUpTo { most: n, .. } => Some(n),
             _ => None,
         }
     }

@@ -47,7 +47,10 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
         // seat as its most: until then a guest reads no bound)
         rows: input.rows.and_then(|rows| match rows {
             poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
-            poem_ir::RowCount::Multiple(n) => Some(RowCount::Multiple(n)),
+            // (a padded input's clips are held to its most as they are
+            // bound, by the input's name)
+            poem_ir::RowCount::Multiple(n)
+            | poem_ir::RowCount::MultipleUpTo { multiple: n, .. } => Some(RowCount::Multiple(n)),
             // A tiled input's driver reads what one fire of it seats; its
             // tiles are the model's meta's.
             poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
