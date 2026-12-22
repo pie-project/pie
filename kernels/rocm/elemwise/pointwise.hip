@@ -373,7 +373,8 @@ __global__ void floor_reduce_op(
         const u32 oc = static_cast<u32>(tid % y_cols);
         const long long pr = floor_result_row(window, follows, r, fan);
         const long long row_base = floor_param_row(window, follows, 0u, r, fan, 0u, 0u) * x_cols;
-        float acc = (op_code == 0u) ? 0.f : ((op_code == 1u) ? -3.402823466e38f : 3.402823466e38f);
+        const float inf = __int_as_float(0x7f800000);
+        float acc = (op_code == 0u) ? 0.f : ((op_code == 1u) ? -inf : inf);
         if (axis_kind == 0u) {
             for (u32 c = 0u; c < x_cols; ++c) {
                 const float v = floor_load_as_f32(x, x_dt, row_base + c);

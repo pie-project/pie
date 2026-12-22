@@ -41,6 +41,7 @@ mod a_faulted_epilogue_faults_its_own_lanes;
 mod a_fire_reads_two_voxel_inputs_of_two_elements;
 mod a_float_lane_the_program_bounds_is_reserved_and_served_alone;
 mod a_floor_launch_lands_the_rows_its_staged_window_names;
+mod a_floor_reduction_joins_every_thread_s_part_of_its_run;
 #[cfg(feature = "cuda")]
 mod a_floored_window_is_read_by_its_fused_attention_under_generated_regions;
 mod a_fragmented_window_gets_a_view_per_run;
