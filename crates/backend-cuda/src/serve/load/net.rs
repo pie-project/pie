@@ -399,6 +399,30 @@ pub(super) fn left_by_main(claimed: u64, laid: u64, counted: u64) -> u64 {
     claimed.saturating_sub(laid.saturating_sub(counted))
 }
 
+/// Which fit may serve where a working set takes `own_set` of the pool
+/// beside the load's own fit and `main_set` beside main's, as the pool
+/// counts it in whole chunks ([`crate::store::least_sequence_backed`]), the
+/// fits leaving the cache `ours` and `main`: main's is a candidate only
+/// where it leaves one working set; where it does not, the load's own fit
+/// serves if it does, and neither seats a sequence where neither does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Seats {
+    /// Both fits seat a sequence: the net compares them.
+    Both,
+    /// Only the load's own fit does.
+    Ours,
+    /// Neither does.
+    Neither,
+}
+
+pub(super) fn seats(ours: u64, own_set: u64, main: u64, main_set: u64) -> Seats {
+    match (ours >= own_set, main >= main_set) {
+        (_, true) => Seats::Both,
+        (true, false) => Seats::Ours,
+        (false, false) => Seats::Neither,
+    }
+}
+
 /// What `ours` serves below `main` that a request can be refused on, said
 /// with both figures; `None` where it serves no less on any. Each
 /// reading's largest request (an inner class's seat lower is no loss where
@@ -464,6 +488,23 @@ mod tests {
     /// The net takes main's fit where the load's own serves less on any
     /// one thing a request can be refused on, naming it with both figures,
     /// and never where it serves as much or more.
+    /// Wan2 1.3B on an RTX 4090: main's plan leaves the cache 2920 MiB,
+    /// one working set takes 2952 MiB of the pool (its 2870 MiB of rows, in
+    /// whole chunks backed in map units), so main's plan starts no server;
+    /// the load's own fit leaves 21 chunks of 32 MiB past its working set
+    /// and serves. Where neither leaves one, neither is taken.
+    #[test]
+    fn mains_fit_leaving_no_working_set_is_no_candidate() {
+        use super::{Seats, seats};
+        let mib = |n: u64| n << 20;
+        let set = mib(2952);
+        assert_eq!(seats(set + 21 * mib(32), set, mib(2920), set), Seats::Ours);
+        // (the byte sum, 2870 MiB, would have let main's plan pass)
+        assert!(mib(2920) >= mib(2870));
+        assert_eq!(seats(mib(100), set, mib(2920), set), Seats::Neither);
+        assert_eq!(seats(mib(100), set, set, set), Seats::Both);
+    }
+
     #[test]
     fn a_fit_serving_less_than_mains_on_any_one_thing_is_netted() {
         let main = served();

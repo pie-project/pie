@@ -2533,6 +2533,44 @@ fn lay(
     layout::Layout::of(trace, &recipe, &streamed, &banks)
 }
 
+/// What one working set at `paging`'s context takes of the state pool as
+/// the pool counts it ([`Pools::working_set`]'s need): the chunks a pool of
+/// its pages binds beside the null chunk and the guests' shapes, with its
+/// record where it keeps one ([`chunks_at`]), in `(chunks, bytes)`, the
+/// bytes backed in whole map units of `unit`. Laid as [`Pools::reserve`]
+/// lays the pool for `budgets`; `room`, the bytes the pool may take, sizes
+/// the kv list a load windowed throughout pages beside its rings (no other
+/// load reads it).
+#[allow(clippy::too_many_arguments)]
+pub fn least_sequence_backed(
+    trace: &Trace,
+    paging: Paging,
+    budgets: &poem_compiler::Budgets,
+    chunk_bytes: Option<u64>,
+    experts: &[usize],
+    rows: bool,
+    unit: u64,
+    room: u64,
+) -> Result<(u32, u64)> {
+    let layout = lay(trace, &paging, budgets, chunk_bytes, experts, rows)?;
+    let ceiling = u32::try_from(room / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
+    let beside = poem_compiler::chunk::BesideRings::of(
+        poem_compiler::chunk::windowed_throughout(trace),
+        u64::from(paging.slots) * u64::from(paging.pages_per_slot),
+        ceiling,
+        0,
+    );
+    let layout = layout.paged_beside_rings(paging.page_size, beside);
+    let state = (trace.caches.iter()).any(|row| matches!(row, CacheRow::State { .. }));
+    let slots = u32::from(state || layout.ring.is_some());
+    let chunks = chunks_at(&layout, &paging, u64::from(paging.pages_per_slot), slots);
+    let unit = unit.max(1);
+    let bytes = (u64::from(chunks).saturating_mul(layout.chunk_bytes))
+        .div_ceil(unit)
+        .saturating_mul(unit);
+    Ok((chunks, bytes))
+}
+
 /// The chunks a pool of `pages` kv pages takes: the null chunk, the pages'
 /// and the windowed pages beside them, `slots` records' and, beside any, a
 /// chunk of the row buffer.
@@ -2732,6 +2770,37 @@ mod tests {
         let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
         let shapes = u32::try_from(layout.state_shapes().count()).expect("a few");
         assert!(chunks_at(&layout, &paging, 1, 1) > shapes);
+    }
+
+    /// One working set as the pool counts it is its whole chunks, the null
+    /// chunk's and the guests' shapes' with them, backed in whole map units:
+    /// past the byte sum of its rows, so a room the byte sum passes can be
+    /// short of the chunks a pool seats it in (Wan2 1.3B on an RTX 4090: 2870
+    /// MiB of rows, 2952 MiB of the pool, 2920 live).
+    #[test]
+    fn a_working_set_takes_its_chunks_backed_past_its_rows_bytes() {
+        const MIB: u64 = 1 << 20;
+        let trace = poem_compiler::testing::deployment("qwen3(layers=2,size=0p6b)-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256));
+        let paging = Paging::of(16, 4096, 1, 1).expect("a paging");
+        let rows = least_sequence_bytes(&trace, paging).expect("its rows");
+        let (chunks, backed) = least_sequence_backed(
+            &trace,
+            paging,
+            &budgets,
+            None,
+            &[],
+            false,
+            32 * MIB,
+            1 << 34,
+        )
+        .expect("its chunks");
+        assert!(chunks > 1);
+        assert_eq!(backed % (32 * MIB), 0);
+        // (a room the byte sum passes, short of the chunks)
+        let room = rows;
+        assert!(rows <= room && room < backed, "{rows} {backed}");
     }
 
     // Mistral 7B v0.1 and Mimi hold windowed kv rows alone: laid as rings

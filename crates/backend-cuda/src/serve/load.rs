@@ -1680,6 +1680,29 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_fit = net_fit.transpose()?;
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
     let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
+    // One working set as the pool counts it ([`Pools::working_set`]): its
+    // whole chunks, backed in the map units the state pool's range takes,
+    // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
+    // Main's fit is a candidate only where its plan leaves the cache that.
+    let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
+    let one_set = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
+        let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+        crate::store::least_sequence_backed(
+            &boot.trace,
+            paging,
+            &budgets_at(&budget_at(tokens), voxels),
+            boot.knobs.diagnostics.chunk_bytes,
+            if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                &[]
+            } else {
+                boot.residency.cached_experts()
+            },
+            !boot.knobs.dense_weights(),
+            unit,
+            after_weights,
+        )
+    };
+    let mib = |bytes: u64| bytes >> 20;
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
             Ok((tokens, voxels, classes, seated)),
@@ -1716,45 +1739,90 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                  the cache room's bar {} MiB",
                 bar >> 20
             );
-            let silent = net::silent(&boot.trace);
-            let silent_passes: Vec<&WholePass> = (silent_passes.iter())
-                .filter(|pass| pass.stated.is_none())
-                .collect();
-            let lower = if !silent_passes.is_empty()
-                && silent_pass_nets(tokens, net_tokens, boot.context)
-            {
-                let classes: Vec<String> = silent_passes
-                    .iter()
-                    .map(|pass| format!("class {}", pass.class))
-                    .collect();
-                Some(format!(
-                    "{} fire a token pass whole stating neither its lanes nor its length, which \
-                     its {tokens} token top, under main's {net_tokens}, could refuse",
-                    classes.join(", ")
-                ))
-            } else if silent.is_empty() {
-                net::worse(&ours, &main, bar)
-                    .map(|lower| format!("it serves less than main's: {lower}"))
+            let (main_chunks, main_set) = one_set(net_tokens, &net_voxels)?;
+            let (own_chunks, own_set) = one_set(tokens, &voxels)?;
+            let seats = net::seats(ours.room, own_set, main.room, main_set);
+            if seats != net::Seats::Both {
+                if seats == net::Seats::Neither {
+                    return Err(Fault::Card(format!(
+                        "{room_line}: neither fit leaves the cache one working set: one \
+                         sequence at the {}-token context takes {} MiB of the pool ({own_chunks} \
+                         chunks, in {} MiB map units), and the load's own fit leaves {} MiB \
+                         beside its {tokens}-token top, main's {} MiB; a shorter context, or {} \
+                         MiB more of the card, seats it",
+                        boot.context,
+                        mib(own_set),
+                        mib(unit),
+                        mib(ours.room),
+                        mib(main.room),
+                        mib(own_set - ours.room).max(1),
+                    )));
+                }
+                tracing::warn!(
+                    "main's fit (the net) is no candidate: its plan leaves the cache {} MiB, \
+                     under the {} MiB one working set takes of the pool ({main_chunks} chunks, \
+                     in {} MiB map units); this load is served its own fit, which leaves {} MiB",
+                    mib(main.room),
+                    mib(main_set),
+                    mib(unit),
+                    mib(ours.room),
+                );
+                (tokens, voxels, slots, seated, false)
             } else {
-                Some(format!(
-                    "its program states no rows a lane of {}, so what a request is refused on \
+                let silent = net::silent(&boot.trace);
+                let silent_passes: Vec<&WholePass> = (silent_passes.iter())
+                    .filter(|pass| pass.stated.is_none())
+                    .collect();
+                let lower = if !silent_passes.is_empty()
+                    && silent_pass_nets(tokens, net_tokens, boot.context)
+                {
+                    let classes: Vec<String> = silent_passes
+                        .iter()
+                        .map(|pass| format!("class {}", pass.class))
+                        .collect();
+                    Some(format!(
+                        "{} fire a token pass whole stating neither its lanes nor its length, which \
+                     its {tokens} token top, under main's {net_tokens}, could refuse",
+                        classes.join(", ")
+                    ))
+                } else if silent.is_empty() {
+                    net::worse(&ours, &main, bar)
+                        .map(|lower| format!("it serves less than main's: {lower}"))
+                } else {
+                    Some(format!(
+                        "its program states no rows a lane of {}, so what a request is refused on \
                      there is not compared",
-                    silent.join(", ")
-                ))
-            };
-            match lower {
-                None => (tokens, voxels, slots, seated, false),
-                Some(lower) => {
-                    tracing::warn!(
-                        "the voxel fit is not taken: {lower}; this load is served main's fit \
+                        silent.join(", ")
+                    ))
+                };
+                match lower {
+                    None => (tokens, voxels, slots, seated, false),
+                    Some(lower) => {
+                        tracing::warn!(
+                            "the voxel fit is not taken: {lower}; this load is served main's fit \
                          (the net), every voxel class at {r} rows beside a {} token top",
-                        net_tokens
-                    );
-                    (net_tokens, net_voxels, net_slots, net_seated, true)
+                            net_tokens
+                        );
+                        (net_tokens, net_voxels, net_slots, net_seated, true)
+                    }
                 }
             }
         }
-        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, .., net_seated))) => {
+        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, main, .., net_seated))) => {
+            let (main_chunks, main_set) = one_set(net_tokens, &net_voxels)?;
+            if main.room < main_set {
+                return Err(Fault::Card(format!(
+                    "{why}; and main's fit (the net) leaves the cache {} MiB, under the {} MiB \
+                     one sequence at the {}-token context takes of the pool ({main_chunks} \
+                     chunks, in {} MiB map units); a shorter context, or {} MiB more of the \
+                     card, seats it",
+                    mib(main.room),
+                    mib(main_set),
+                    boot.context,
+                    mib(unit),
+                    mib(main_set - main.room).max(1),
+                )));
+            }
             tracing::warn!(
                 "the voxel fit refuses this card where main's fits ({why}); this load is \
                  served main's fit (the net), every voxel class at {r} rows beside a {} \
