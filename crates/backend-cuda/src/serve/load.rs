@@ -719,7 +719,29 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 tokens,
                 boot.context,
             ))
-            .saturating_add(windowed);
+            .saturating_add(windowed)
+            // (and, in the voxel fit's own plan, what the refit counts of a
+            // fire once the weights are down, so the fit promises no top it
+            // takes back: the planes its dense gemms decode, bounded by
+            // their stated formats, and the readout's indices, eight bytes
+            // a lane and row)
+            .saturating_add(if derive_voxels && !net {
+                (room::decoded_weight_planes(
+                    &boot.trace,
+                    &compiled,
+                    room::stated_elements(&boot.trace, decodes_dense(&boot.trace, &compiled)),
+                )
+                .iter())
+                .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
+                .fold(0, u64::saturating_add)
+                .saturating_add(
+                    u64::from(budget.max_lanes)
+                        .saturating_mul(u64::from(tokens))
+                        .saturating_mul(8),
+                )
+            } else {
+                0
+            });
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
         let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
         Ok((bytes, launches, seat))
@@ -1695,6 +1717,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 seated,
                 claimed,
                 prompt,
+                text_rows,
             ))
         }
     };
@@ -1757,7 +1780,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|set| (context.min(boot.context), set))
     };
     let mib = |bytes: u64| bytes >> 20;
-    let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
+    // (and the text a seated lane rides at beside its patches)
+    let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
         (
             Ok((tokens, voxels, classes, seated)),
             Some((
@@ -1772,6 +1796,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 net_seated,
                 claimed,
                 prompt,
+                net_text,
             )),
         ) => {
             let (voxels, slots, mut ours) = served_of(
@@ -1830,14 +1855,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      at a {main_held}-token context",
                     short(own_held, ours.room, tokens, &voxels)?,
                 );
-                (net_tokens, net_voxels, net_slots, net_seated, true)
+                (
+                    net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                )
             } else if seats == net::Seats::Ours {
                 tracing::warn!(
                     "main's fit (the net) is no candidate: {}; this load is served its own fit, \
                      one sequence at a {own_held}-token context",
                     short(main_held, claimed, net_tokens, &net_voxels)?,
                 );
-                (tokens, voxels, slots, seated, false)
+                (tokens, voxels, slots, seated, false, riding)
             } else if seats == net::Seats::Neither {
                 let (context, set) = least(tokens, &voxels)?;
                 return Err(Fault::Card(format!(
@@ -1885,19 +1912,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     ))
                 };
                 match lower {
-                    None => (tokens, voxels, slots, seated, false),
+                    None => (tokens, voxels, slots, seated, false, riding),
                     Some(lower) => {
                         tracing::warn!(
                             "the voxel fit is not taken: {lower}; this load is served main's fit \
                          (the net), every voxel class at {r} rows beside a {} token top",
                             net_tokens
                         );
-                        (net_tokens, net_voxels, net_slots, net_seated, true)
+                        (
+                            net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                        )
                     }
                 }
             }
         }
-        (Err(Fault::Card(why)), Some((r, net_voxels, net_slots, .., net_seated, claimed, _))) => {
+        (
+            Err(Fault::Card(why)),
+            Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
+        ) => {
             let main_held = held(net_tokens, &net_voxels, claimed)?;
             if net::seats(None, main_held, boot.context) == net::Seats::Neither {
                 let (context, set) = least(net_tokens, &net_voxels)?;
@@ -1923,7 +1955,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                  token top",
                 net_tokens
             );
-            (net_tokens, net_voxels, net_slots, net_seated, true)
+            (
+                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+            )
         }
         (Ok((tokens, voxels, classes, seated)), None) => {
             let (voxels, slots, _) = served_of(
@@ -1936,7 +1970,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 None,
                 riding,
             );
-            (tokens, voxels, slots, seated, false)
+            (tokens, voxels, slots, seated, false, riding)
         }
         (Err(fault), _) => return Err(fault),
     };
@@ -1947,6 +1981,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(weighed) = weighed.as_mut() {
         weighed.fire_top = weighed.fire_top.min(tokens);
     }
+    // (the classes a seated lane is read by, and the pass no fire cuts:
+    // the floor the refit keeps the top to, below)
+    // (none where the uniform fit is taken: it is cut as main's is)
+    let read_by = if derive_voxels && voxels.is_some() && !net_taken {
+        let (classes, uncut, ..) = classes_at(tokens)?;
+        Some((classes, uncut))
+    } else {
+        None
+    };
     if tokens != asked_tokens {
         boot.budget = budget_at(tokens);
     }
@@ -1968,6 +2011,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         boot.trace.inputs[id].rows = Some(seated);
     }
+    // The fewest rows the top keeps where the refit cuts it once the
+    // weights are down: what a lane of the inputs as seated fires (its
+    // patches and the text riding beside them), a row for each lane, the
+    // pass no fire cuts; the seats are of this top, so a top cut under it
+    // would fire none of what they state.
+    let least = read_by.map_or(0, |(classes, uncut)| {
+        let patches = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+        seats_floor(tokens, boot.budget.max_lanes, uncut, patches, text)
+    });
     let budgets = Budgets {
         tokens: boot.budget.clone(),
         patches: boot.patches.clone(),
@@ -2068,6 +2120,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        least,
         netted: net_taken,
         banks_beside: banks > 0,
         device,
@@ -2117,6 +2170,7 @@ impl Shell {
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            least,
             netted,
             banks_beside,
             mut device,
@@ -2208,14 +2262,7 @@ impl Shell {
             )
             .seated(boot.budget.max_lanes)
             .spare(engine.window_spare);
-        // A class attending both ways decodes its planes over all its rows once, at load.
-        let decoding = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Weight(w)
-                if crate::weights::decodes_at_load(&boot.trace.params[*w as usize]))
-        });
-        let decode_dense = crate::exports::wide_classes(&boot.trace, &compiled)
-            .iter()
-            .any(|class| decoding.contains(class));
+        let decode_dense = decodes_dense(&boot.trace, &compiled);
         let decoded_dense = if decode_dense {
             crate::weights::decoded_dense_bytes(&boot.trace)
         } else {
@@ -2349,6 +2396,7 @@ impl Shell {
             &asked,
             ceiling,
             banks_beside,
+            least,
         )?;
         let paging = paging
             .windowed(
@@ -3619,6 +3667,9 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
+    /// the inputs as seated fire a lane; 0 for a load seating none.
+    pub(super) least: u32,
     /// The load is served main's voxel fit, the net's (to be deleted in
     /// 5b): its slabs are laid as its walk asks, as main lays them.
     pub(super) netted: bool,
@@ -3688,6 +3739,30 @@ const LANE_SCALE: u64 = 1 << 16;
 /// once), and the token pass no fire cuts (`uncut`, [`uncut_tokens`]).
 fn fire_floor(tokens: u32, lanes: u32, uncut: u32) -> u32 {
     tokens.min(lanes.max(uncut))
+}
+
+/// Whether `compiled` decodes its dense planes whole at load: a class
+/// attending both ways decodes its planes over all its rows once.
+fn decodes_dense(trace: &poem_ir::Trace, compiled: &CompiledModel) -> bool {
+    let decoding = poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, poem_ir::Def::Weight(w)
+            if crate::weights::decodes_at_load(&trace.params[*w as usize]))
+    });
+    (crate::exports::wide_classes(trace, compiled).iter()).any(|class| decoding.contains(class))
+}
+
+/// The fewest rows a fire top of `tokens` keeps for the inputs as seated:
+/// its [`fire_floor`], and a lane of them (`patches`, [`lane_tokens`] at
+/// the whole of the seats, and the `text` riding beside them; none where a
+/// lane's tokens are unbounded), never past the top itself.
+fn seats_floor(tokens: u32, lanes: u32, uncut: u32, patches: u64, text: u64) -> u32 {
+    let lane = match patches {
+        0 => 0,
+        patches => patches.saturating_add(text),
+    };
+    fire_floor(tokens, lanes, uncut)
+        .max(u32::try_from(lane).unwrap_or(u32::MAX))
+        .min(tokens)
 }
 
 /// The share `k / LANE_SCALE` of a lane's stated needs a voxel load seats

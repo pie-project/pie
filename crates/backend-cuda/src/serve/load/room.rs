@@ -187,10 +187,14 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
 /// the weights are down, and to what leaves one sequence beside it. The
 /// tile yields first, held to the widest plane fired at token rows (a plane
 /// past it is served by the fused-dequant arm), then the token budget
-/// halves toward its floor, then the lanes halve toward one, and what their
-/// cut frees grows the token budget back toward `asked`'s, the budget
-/// before `bake` cut it at the asked lanes; `Pools::fit_the_card` still
-/// refuses past that.
+/// takes the widest rung that fits ([`widest_fitting`]), never under
+/// `least` (the fit's floor: the rows the seated inputs' lane fires, a row
+/// for each lane, the pass no fire cuts), where the voxel fit seated any;
+/// else it halves toward its own floor as main's does ([`halved`]); then
+/// the lanes halve toward one,
+/// and what their cut frees grows the token budget back toward `asked`'s,
+/// the budget before `bake` cut it at the asked lanes; `Pools::fit_the_card`
+/// still refuses past that.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refit(
     boot: &mut Boot<'_>,
@@ -204,6 +208,7 @@ pub(super) fn refit(
     asked: &Budget,
     ceiling: u64,
     banks_beside: bool,
+    least: u32,
 ) -> Result<(CompiledModel, Budgets, Vec<u64>)> {
     let (free, total) = crate::store::device_memory()?;
     let live = crate::device::elastic::room_under(ceiling, free, total);
@@ -262,7 +267,7 @@ pub(super) fn refit(
             return Ok(u64::MAX);
         };
         let tiles: u64 = tiles_of(
-            &decoded_weight_planes(&boot.trace, &compiled, table),
+            &decoded_weight_planes(&boot.trace, &compiled, table_elements(table)),
             scoped,
         )
         .iter()
@@ -304,12 +309,27 @@ pub(super) fn refit(
             room
         })
     };
+    // A load whose inputs the voxel fit seats (`least` past 0) keeps the
+    // widest rung that fits, never under the rows a lane of its seats fires
+    // ([`widest_fitting`]); any other (a token load, the uniform fit's)
+    // halves its top toward the floor and grows it back only where its
+    // lanes were cut ([`halved`]).
     let floor = TOKENS_FLOOR.min(asked_tokens);
-    let fit = |owed: bool, scoped: bool| -> Result<Option<(u32, u32)>> {
-        let mut tokens = asked_tokens;
-        while tokens > floor && working_at(asked_lanes, tokens, scoped)? > room_at(tokens, owed)? {
-            tokens = crate::api::on_lattice(&engine, asked.max_tokens, tokens / 2).max(floor);
-        }
+    let seats_floor = floor.max(least).min(asked_tokens);
+    let rungs: Vec<u32> = (budget_at(asked_lanes, asked_tokens).buckets.into_iter())
+        .chain([seats_floor, asked_tokens])
+        .filter(|&rung| (seats_floor..=asked_tokens).contains(&rung))
+        .collect();
+    let fit = |owed: bool, scoped: bool, seats: bool| -> Result<Option<(u32, u32)>> {
+        let fits = |lanes: u32, tokens: u32| -> Result<bool> {
+            Ok(working_at(lanes, tokens, scoped)? <= room_at(tokens, owed)?)
+        };
+        let on = |rows: u32| crate::api::on_lattice(&engine, asked.max_tokens, rows);
+        let tokens = if seats {
+            widest_fitting(&rungs, |tokens| fits(asked_lanes, tokens))?
+        } else {
+            halved(asked_tokens, floor, on, |tokens| fits(asked_lanes, tokens))?
+        };
         let room = room_at(tokens, owed)?;
         // At these rows the workspace planned at every lane count already
         // (the loop above), so a refusal here has surfaced.
@@ -325,27 +345,46 @@ pub(super) fn refit(
         // passed over, and what the load reserved for (the activation span,
         // the guests' carve) is the chosen top's.
         let tokens = if lanes < asked_lanes {
-            widened(
-                tokens,
-                asked_tokens,
-                |rows| crate::api::on_lattice(&engine, asked.max_tokens, rows),
-                |wider| Ok(working_at(lanes, wider, scoped)? <= room_at(wider, owed)?),
-            )?
+            if seats {
+                widest_fitting(&rungs, |wider| fits(lanes, wider))?
+            } else {
+                widened(tokens, asked_tokens, on, |wider| fits(lanes, wider))?
+            }
         } else {
             tokens
         };
-        let room = room_at(tokens, owed)?;
-        Ok((working_at(lanes, tokens, scoped)? <= room).then_some((tokens, lanes)))
+        Ok(fits(lanes, tokens)?.then_some((tokens, lanes)))
     };
-    let planes = decoded_weight_planes(&boot.trace, &compiled, table);
+    // The tile stays whole while the half can be met with it; only one
+    // sequence is worth the fused-dequant arm.
+    let fitted = |seats: bool| -> Result<(bool, Option<(u32, u32)>)> {
+        Ok(match fit(true, false, seats)? {
+            Some(fitted) => (false, Some(fitted)),
+            None => (true, fit(false, true, seats)?),
+        })
+    };
+    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     if working_at(asked_lanes, asked_tokens, false)? <= room_at(asked_tokens, true)? {
         return Ok((compiled, budgets, tiles_of(&planes, false)));
     }
-    // The tile stays whole while the half can be met with it; only one
-    // sequence is worth the fused-dequant arm.
-    let (scoped, fitted) = match fit(true, false)? {
-        Some(fitted) => (false, Some(fitted)),
-        None => (true, fit(false, true)?),
+    // (a load whose seats' floor fits nowhere is served as the uniform fit
+    // would be, its top halved past what a lane of its seats fires, and
+    // says so: it starts where main's started)
+    let (scoped, fitted) = match fitted(least > 0)? {
+        (_, None) if least > 0 => {
+            let halved = fitted(false)?;
+            if let (_, Some((tokens, _))) = halved
+                && tokens < least
+            {
+                tracing::warn!(
+                    "the fire top is cut to {tokens} rows once the weights are down, under the \
+                     {least} a lane of the inputs as seated fires: a request past what {tokens} \
+                     rows hold is refused"
+                );
+            }
+            halved
+        }
+        fitted => fitted,
     };
     if scoped {
         for (stream, plane) in planes.iter().enumerate() {
@@ -380,8 +419,24 @@ pub(super) fn refit(
     boot.budget = budget_at(lanes, tokens);
     let budgets = budgets_at(&boot.budget);
     let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, profile)?;
-    let planes = decoded_weight_planes(&boot.trace, &compiled, table);
+    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     Ok((compiled, budgets, tiles_of(&planes, scoped)))
+}
+
+/// The rows a fire over its room is cut to on main's rule: halving on the
+/// lattice (`on`, the rung at or below) from `top` toward `floor` while it
+/// does not `fit`.
+pub(super) fn halved(
+    top: u32,
+    floor: u32,
+    on: impl Fn(u32) -> u32,
+    mut fits: impl FnMut(u32) -> Result<bool>,
+) -> Result<u32> {
+    let mut tokens = top;
+    while tokens > floor && !fits(tokens)? {
+        tokens = on(tokens / 2).max(floor);
+    }
+    Ok(tokens)
 }
 
 /// The rows a fire whose lanes were cut grows back to: doubling on the
@@ -402,6 +457,35 @@ pub(super) fn widened(
         tokens = wider;
     }
     Ok(tokens)
+}
+
+/// The widest of `rungs` (the lattice's, from the floor to the rung the
+/// load chose and reserved for, never past it) at which a fire `fits`,
+/// found by halving the span between the widest that fits and the
+/// narrowest that does not: a fire a few MiB over its room keeps a top a
+/// rung under the chosen one, not half of it. The narrowest where none
+/// fits, which the pool's own fit then refuses by name.
+pub(super) fn widest_fitting(
+    rungs: &[u32],
+    mut fits: impl FnMut(u32) -> Result<bool>,
+) -> Result<u32> {
+    let mut rungs = rungs.to_vec();
+    rungs.sort_unstable();
+    rungs.dedup();
+    let Some(&narrowest) = rungs.first() else {
+        return Ok(0);
+    };
+    // (`rungs[..held]` fit, `rungs[past..]` do not)
+    let (mut held, mut past) = (1, rungs.len());
+    while held < past {
+        let mid = held + (past - held) / 2;
+        if fits(rungs[mid])? {
+            held = mid + 1;
+        } else {
+            past = mid;
+        }
+    }
+    Ok(rungs.get(held - 1).copied().unwrap_or(narrowest))
 }
 
 pub(super) fn footprint(shell: &Shell, device_total: u64, free_before: u64) -> Footprint {
@@ -550,6 +634,44 @@ impl core::fmt::Display for Footprint {
     }
 }
 
+/// The bytes an element of each weight of `table` decodes to: two for a
+/// split plane read row-major, four for a ternary bank (two bf16 tiles
+/// stacked by row, its weights' leading bf16 and the rest of their fp16
+/// scale); none for any other row.
+pub(super) fn table_elements(table: &crate::run::WeightTable) -> impl Fn(usize) -> Option<u64> {
+    |w| match table.0.get(w).and_then(Option::as_ref)? {
+        crate::run::WeightRow::Planes {
+            repacked: false,
+            lanes: false,
+            ..
+        } => Some(2),
+        crate::run::WeightRow::Dense(t) if t.dtype == poem_ir::Dtype::Ptq1_0 => Some(4),
+        _ => None,
+    }
+}
+
+/// What [`table_elements`] can say of `trace`'s weights before any is
+/// down, at most: every weight stored in a format other than a float (or
+/// the repacked tile, which has kernels of its own) is a split plane, and
+/// a ternary bank its four bytes; none that the load decodes whole
+/// (`decode_dense`, [`crate::weights::decodes_at_load`]). A row the load
+/// lays in a matrix core's order (ROCm's) is counted too, so this is a
+/// bound, not the figure.
+pub(super) fn stated_elements(
+    trace: &poem_ir::Trace,
+    decode_dense: bool,
+) -> impl Fn(usize) -> Option<u64> {
+    move |w| match trace.params.get(w)?.dtype {
+        _ if decode_dense && crate::weights::decodes_at_load(trace.params.get(w)?) => None,
+        poem_ir::Dtype::F32
+        | poem_ir::Dtype::F16
+        | poem_ir::Dtype::Bf16
+        | poem_ir::Dtype::U4g64tiled => None,
+        poem_ir::Dtype::Ptq1_0 => Some(4),
+        _ => Some(2),
+    }
+}
+
 /// The widest plane one stream decodes to bf16 before a dense gemm, and the
 /// widest among those fired at token rows: the lm_head is fired at readout
 /// rows and is the widest plane of a text model by far.
@@ -564,10 +686,13 @@ pub(super) struct DecodedPlanes {
 /// two bytes an element; an embedding gathers from the codes and a repacked
 /// plane has its own kernels. A linear's plane is fired at the rows its
 /// output lands. Index 0 is the main stream, `n` the `n`th side stream.
+/// `element` is the bytes an element of weight `w` decodes to, `None` for
+/// one that decodes no tile: [`table_elements`] once the weights are down,
+/// [`stated_elements`] before.
 pub(super) fn decoded_weight_planes(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
-    table: &crate::run::WeightTable,
+    element: impl Fn(usize) -> Option<u64>,
 ) -> Vec<DecodedPlanes> {
     use poem_ir::Operands;
 
@@ -579,18 +704,7 @@ pub(super) fn decoded_weight_planes(
         let poem_ir::Ty::Tensor { shape, .. } = &decl.ty else {
             return None;
         };
-        let row = table.0.get(*w as usize).and_then(Option::as_ref)?;
-        // A ternary bank decodes to two bf16 tiles stacked by row (its
-        // weights' leading bf16 and the rest of their fp16 scale).
-        let element = match row {
-            crate::run::WeightRow::Planes {
-                repacked: false,
-                lanes: false,
-                ..
-            } => 2u64,
-            crate::run::WeightRow::Dense(t) if t.dtype == poem_ir::Dtype::Ptq1_0 => 4,
-            _ => return None,
-        };
+        let element = element(*w as usize)?;
         Some(
             shape
                 .iter()
@@ -1396,6 +1510,53 @@ pub(super) fn unpriced_slabs<'a>(
         .map(|(name, _)| *name)
         .filter(|name| !counted.contains(name))
         .collect()
+}
+
+#[cfg(test)]
+mod refit_tests {
+    use super::widest_fitting;
+
+    /// Krea-2 (MXFP8) on a 32 GB card: the fire's working set is owed half
+    /// of the 9324 MiB past the weights, and 7513 rows at 512 lanes take
+    /// 4682 MiB of it, 20 over. A 1024² picture's lane fires 4113 rows, the
+    /// floor its seats keep. Halving the top cut it to 3445, under the
+    /// seats, and grew none of it back; the widest rung that fits keeps a
+    /// top a rung under the chosen one, and never goes under the floor.
+    #[test]
+    fn a_fire_a_little_over_its_room_keeps_the_widest_top_that_fits() {
+        let mib = |n: u64| n << 20;
+        let room = mib(9324) / 2;
+        let working = |rows: u32| u64::from(rows) * mib(4682) / 7513;
+        let rungs = [4113, 4608, 5120, 5632, 6144, 6656, 7168, 7513];
+        let top = widest_fitting(&rungs, |rows| Ok(working(rows) <= room)).unwrap();
+        assert_eq!(top, 7168);
+        assert_eq!(widest_fitting(&rungs, |_| Ok(false)).unwrap(), 4113);
+        assert_eq!(widest_fitting(&rungs, |_| Ok(true)).unwrap(), 7513);
+        assert_eq!(super::super::seats_floor(7513, 512, 0, 4096, 17), 4113);
+        assert_eq!(super::super::seats_floor(7513, 512, 0, 0, 17), 512);
+    }
+
+    /// A load the voxel fit seats no input of (a token load, or one the
+    /// uniform fit serves) is cut as main cuts it: the same figures halve
+    /// its top to 3756 and grow none of it back with its lanes uncut, the
+    /// start main's makes, where a seated load keeps 7168.
+    #[test]
+    fn a_load_seating_no_input_is_cut_as_mains_is() {
+        use super::{halved, widened};
+        let mib = |n: u64| n << 20;
+        let room = mib(9324) / 2;
+        let fits = |rows: u32| Ok(u64::from(rows) * mib(4682) / 7513 <= room);
+        let top = halved(7513, 1024, |rows| rows, fits).unwrap();
+        assert_eq!(top, 3756);
+        assert_eq!(
+            widened(top, 7513, |rows| rows, |_| Ok(false)).unwrap(),
+            3756
+        );
+        assert_eq!(
+            halved(7513, 1024, |rows| rows, |_| Ok(false)).unwrap(),
+            1024
+        );
+    }
 }
 
 #[cfg(test)]
