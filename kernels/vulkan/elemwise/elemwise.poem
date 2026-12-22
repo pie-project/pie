@@ -133,8 +133,11 @@ def _pat_clamp_fixed(p):
     p.export("y", y)
 
 def _pat_clamp_learned(p):
+    # This backend's learned clamp reads one bound each, broadcast over the row.
     x = p.rows("x", W)
-    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    y = clamp_learned(x, p.weight("lo", [1]), p.weight("hi", [1]))
+    p.require("lo", req(max_cols = 1))
+    p.require("hi", req(max_cols = 1))
     p.export("y", y)
 
 def _pat_standardize(p):
@@ -785,6 +788,8 @@ def _vk_clamp_bf16(call, dev):
             args = [OUT("y"), lo_attr, hi_attr, n],
         )
     if call.has("lo") and call.has("hi"):
+        if call.cols("lo") != 1 or call.cols("hi") != 1:
+            return None
         return launch(
             source = "elemwise/pointwise.slang",
             entry = "elemwise_pointwise_clamp_learned_bf16",
