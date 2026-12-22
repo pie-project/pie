@@ -194,10 +194,12 @@ impl Stft {
     }
 }
 
-/// A complex DFT of `n` points: radix 2 where `n` is a power of two, else
-/// direct over a table of its roots.
+/// A complex DFT of `n` points, split over `n`'s prime factors (Cooley and
+/// Tukey's): a part of `p` points summed directly, so `n` costs `n` times the
+/// sum of its factors, and a prime `n` its square.
 struct Dft {
-    n: usize,
+    /// The primes `n` is the product of, ascending.
+    factors: Vec<usize>,
     cos: Vec<f64>,
     sin: Vec<f64>,
 }
@@ -210,58 +212,99 @@ impl Dft {
                 (a.cos(), a.sin())
             })
             .unzip();
-        Dft { n, cos, sin }
+        let (mut factors, mut left, mut p) = (Vec::new(), n, 2);
+        while left > 1 {
+            if p * p > left {
+                p = left;
+            }
+            if left.is_multiple_of(p) {
+                factors.push(p);
+                left /= p;
+            } else {
+                p += 1;
+            }
+        }
+        Dft { factors, cos, sin }
     }
 
     /// `re + i·im` transformed in place, `e^(-2πikn/N)` (or `+` if
     /// `inverse`), unscaled.
     fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let n = self.n;
+        let from = (re.to_vec(), im.to_vec());
+        let widest = self.factors.last().copied().unwrap_or(1);
+        let mut part = vec![(0.0, 0.0); widest];
         let sign = if inverse { 1.0 } else { -1.0 };
-        if n.is_power_of_two() {
-            let mut j = 0;
-            for i in 1..n {
-                let mut bit = n >> 1;
-                while j & bit != 0 {
-                    j ^= bit;
-                    bit >>= 1;
-                }
-                j |= bit;
-                if i < j {
-                    re.swap(i, j);
-                    im.swap(i, j);
-                }
-            }
-            let mut len = 2;
-            while len <= n {
-                let step = n / len;
-                for start in (0..n).step_by(len) {
-                    for k in 0..len / 2 {
-                        let (c, s) = (self.cos[k * step], sign * self.sin[k * step]);
-                        let (a, b) = (start + k, start + k + len / 2);
-                        let tr = re[b] * c - im[b] * s;
-                        let ti = re[b] * s + im[b] * c;
-                        re[b] = re[a] - tr;
-                        im[b] = im[a] - ti;
-                        re[a] += tr;
-                        im[a] += ti;
-                    }
-                }
-                len <<= 1;
+        self.split(
+            &self.factors,
+            (&from.0, &from.1),
+            1,
+            sign,
+            re,
+            im,
+            &mut part,
+        );
+    }
+
+    /// The transform of every `stride`-th point of `from` into `re` and
+    /// `im`, whose length is the product of `factors`: `p` transforms of
+    /// every `p`-th of those points, joined.
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &self,
+        factors: &[usize],
+        from: (&[f64], &[f64]),
+        stride: usize,
+        sign: f64,
+        re: &mut [f64],
+        im: &mut [f64],
+        part: &mut [(f64, f64)],
+    ) {
+        let Some((&p, rest)) = factors.split_first() else {
+            (re[0], im[0]) = (from.0[0], from.1[0]);
+            return;
+        };
+        let m = re.len() / p;
+        for i in 0..p {
+            let (span, at) = (i * m..(i + 1) * m, i * stride);
+            self.split(
+                rest,
+                (&from.0[at..], &from.1[at..]),
+                stride * p,
+                sign,
+                &mut re[span.clone()],
+                &mut im[span],
+                part,
+            );
+        }
+        // A root of this length's is every `stride`-th of `n`'s; `k` is
+        // under the length.
+        let root = |k: usize| (self.cos[k * stride], sign * self.sin[k * stride]);
+        if p == 2 {
+            let (re, re_odd) = re.split_at_mut(m);
+            let (im, im_odd) = im.split_at_mut(m);
+            for k in 0..m {
+                let (c, s) = root(k);
+                let tr = re_odd[k] * c - im_odd[k] * s;
+                let ti = re_odd[k] * s + im_odd[k] * c;
+                (re_odd[k], im_odd[k]) = (re[k] - tr, im[k] - ti);
+                (re[k], im[k]) = (re[k] + tr, im[k] + ti);
             }
             return;
         }
-        let (r0, i0) = (re.to_vec(), im.to_vec());
-        for k in 0..n {
-            let (mut sr, mut si) = (0.0, 0.0);
-            for t in 0..n {
-                let idx = (k * t) % n;
-                let (c, s) = (self.cos[idx], sign * self.sin[idx]);
-                sr += r0[t] * c - i0[t] * s;
-                si += r0[t] * s + i0[t] * c;
+        for k in 0..m {
+            for (i, held) in part[..p].iter_mut().enumerate() {
+                let ((c, s), at) = (root(i * k), i * m + k);
+                *held = (re[at] * c - im[at] * s, re[at] * s + im[at] * c);
             }
-            re[k] = sr;
-            im[k] = si;
+            for q in 0..p {
+                let (mut sr, mut si) = part[0];
+                for (i, &(a, b)) in part[..p].iter().enumerate().skip(1) {
+                    let (c, s) = root(i * q % p * m);
+                    sr += a * c - b * s;
+                    si += a * s + b * c;
+                }
+                (re[q * m + k], im[q * m + k]) = (sr, si);
+            }
         }
     }
 }
@@ -416,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_signal_comes_back_through_its_spectrum() {
-        // kokoro's (20/5, a direct DFT) and vocos's (1024/256, radix 2) sizes
+        // kokoro's (20/5) and vocos's (1024/256) sizes
         for stft in [
             Stft {
                 n_fft: 20,
@@ -465,6 +508,35 @@ mod tests {
                 for angle in [frame[0], frame[s.bins - 1]] {
                     assert!(angle == 0.0 || angle == PI as f32, "{n_fft}: {angle}");
                 }
+            }
+        }
+    }
+
+    /// `torch.fft.fft` of `((37 t) mod 101 - 50) / 50` in f64, at sizes of
+    /// large prime factors (`2^5 · 23`, `2^5 · 3 · 23`) and a prime.
+    #[test]
+    fn a_transform_of_any_size_is_torchs() {
+        let cases = [
+            (736, 1, (-1.260_615_481, -0.144_191_617)),
+            (736, 245, (-0.760_337_069, 0.289_429_217)),
+            (2208, 736, (0.13, -2.407_550_623)),
+            (2208, 2203, (-1.203_173_741, 0.069_996_657)),
+            (97, 32, (-1.473_107_084, 0.922_929_34)),
+            (97, 92, (-1.875_086_574, 0.132_891_754)),
+        ];
+        for (n, k, (want_re, want_im)) in cases {
+            let x: Vec<f64> = (0..n)
+                .map(|t| ((t * 37 % 101) as f64 - 50.0) / 50.0)
+                .collect();
+            let (mut re, mut im) = (x.clone(), vec![0.0; n]);
+            let dft = Dft::new(n);
+            dft.run(&mut re, &mut im, false);
+            let off = (re[k] - want_re).hypot(im[k] - want_im);
+            assert!(off < 1e-8, "{n} at {k}: {} {}", re[k], im[k]);
+            dft.run(&mut re, &mut im, true);
+            for (t, x) in x.iter().enumerate() {
+                let back = (re[t] / n as f64 - x).hypot(im[t] / n as f64);
+                assert!(back < 1e-12, "{n}: point {t} comes back {back} off");
             }
         }
     }
