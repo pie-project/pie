@@ -322,6 +322,18 @@ pub struct Heard {
     pub language: Option<String>,
     pub text: String,
     pub tokens: Vec<u32>,
+    /// Whether a pass stopped for want of room ([`capped`]), not at its
+    /// end: its transcript may stop short of its audio.
+    pub capped: bool,
+}
+
+/// Whether a pass that wrote `written` tokens of the `most` it had room
+/// for stopped for want of room: it wrote them all and no stop, where the
+/// room is not the request's own `max_tokens` (`asked`, where it says
+/// one) but the release's cap, the context or a position table.
+#[must_use]
+pub fn capped(written: usize, most: usize, asked: Option<usize>) -> bool {
+    written >= most && asked.is_none_or(|asked| most < asked)
 }
 
 impl Spliced {
@@ -506,6 +518,7 @@ impl Spliced {
             at += 1;
         }
         pipe.close();
+        let capped = capped(out.len(), most, sampling.max_tokens);
 
         let raw = model::decode(&out).map_err(|e| format!("decode: {e:?}"))?;
         let (language, text) = spelling.split(&raw, language);
@@ -518,6 +531,7 @@ impl Spliced {
             language,
             text,
             tokens,
+            capped,
         })
     }
 }
@@ -609,6 +623,19 @@ impl Kv<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass that wrote all the tokens its room held, and no stop, stopped
+    /// for want of room, unless the request's own `max_tokens` was it.
+    #[test]
+    fn a_pass_filling_its_room_without_a_stop_stopped_for_want_of_it() {
+        // Qwen3-ASR's release cap, 512 a pass, filled.
+        assert!(capped(512, 512, None));
+        assert!(!capped(300, 512, None));
+        // The request's own 1000: finished as it asked.
+        assert!(!capped(1000, 1000, Some(1000)));
+        // Whisper's position table leaves 444 of the 1000 asked.
+        assert!(capped(444, 444, Some(1000)));
+    }
 
     /// Qwen3-ASR's, as `models/qwen3_asr.poem` states it.
     fn meta() -> Meta {
