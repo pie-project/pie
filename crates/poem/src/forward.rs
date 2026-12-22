@@ -507,6 +507,11 @@ impl Input {
             "input `{name}` states no most a lane, and reads no clip"
         );
         assert!(
+            axis == InputAxis::Voxel
+                || !matches!(rows, Some(poem_ir::RowCount::MultipleUpTo { .. })),
+            "input `{name}` pads a clip's patches, and reads no clip"
+        );
+        assert!(
             axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
