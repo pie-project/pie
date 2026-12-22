@@ -2,18 +2,21 @@
 # (`SIZES`). A hybrid GDN / gated GQA trunk with full attention residuals
 # (AttnRes) and latent MoE layers, and its audio front end (codebook, speaker
 # and conditioning embeddings), the part `audio`, which a deployment may serve
-# without. The mixers' projections are the group `proj`, the routed banks
+# without; and its codec's decoder (`codec`), a part of its own. The mixers' projections are the group `proj`, the routed banks
 # `experts`, the rest `dense`: under 4-bit targets the dense group stays at
 # the compute dtype.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "res_blend", "residual_add")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/mimi.poem", "mimi_tf_layer")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
+load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_no_scale")
 load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
+load("./lib/vocoder.poem", "istft_head")
+load("./lib/vocos.poem", "convnext_rows")
 
 # ZONOS3's tokenizer: a byte-level BPE (`superbpe8192.json`, held as a string
 # under the GGUF's `zonos3.tokenizer.json` key), its ids 4 above the
@@ -191,6 +194,99 @@ def decoder_layer(l, c, n_experts, top_k):
 
     return module(s, forward)
 
+def codec_books(c):
+    """A frame's latent, of its codes (`codes`, one a book): the first
+    book's row through its projection and a causal ConvNeXt stack, plus the
+    later books' rows, each through a projection of its own (the
+    projections one, over the books' rows side by side)."""
+    k = c.codec
+    later = k.books - 1
+    s = struct(
+        first = embed(k.book_size, k.book_dim, dtype.bf16),
+        first_proj = linear(k.book_dim, k.semantic, dtype.bf16, bias = True),
+        blocks = [convnext_rows(k.semantic, k.semantic_ffn, k.eps) for _ in range(k.semantic_layers)],
+        out = linear(k.semantic, k.latent, dtype.bf16, bias = True),
+        books = [embed(k.book_size, k.book_dim, dtype.bf16) for _ in range(later)],
+        books_proj = linear(later * k.book_dim, k.latent, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, arm):
+        codes = ops.gather.split_cols(arm.input("codes", dtype.i32, "row", k.books), [1] * k.books)
+        x = s.first_proj(s.first(codes[0]))
+        for blk in s.blocks:
+            x = blk(x, arm)
+        rest = ops.gather.concat_cols([book(code) for book, code in zip(s.books, codes[1:])])
+        return residual_add(s.books_proj(rest), s.out(x))
+
+    return module(s, forward)
+
+def codec_stage(d, width_in, width_out):
+    """One of the codec's transformers (`mimi_tf_layer`) between its
+    projections. Where `width_out` is stated, a row's columns are two rows of
+    the next stage's, the earlier first: each stage runs at twice the rate
+    of the one before it."""
+    s = struct(
+        input = linear(width_in, d.hidden, group = "proj"),
+        layers = [mimi_tf_layer(d) for _ in range(d.layers)],
+        output = linear(d.hidden, width_out, group = "proj") if width_out != None else None,
+    )
+
+    def forward(s, x, arm):
+        positions = arm.positions()
+        x = s.input(x)
+        for layer in s.layers:
+            x = layer(x, arm, positions)
+        return s.output(x) if s.output != None else x
+
+    return module(s, forward)
+
+def codec_bins(k):
+    """The codec's head: causal ConvNeXt blocks over the last stage's rows,
+    and each row's STFT bins at every resolution of `k.n_ffts`, side by
+    side."""
+    s = struct(
+        blocks = [convnext_rows(k.head, k.head_ffn, k.eps) for _ in range(k.head_layers)],
+        norm = layernorm(k.head, dtype.bf16, eps = k.eps),
+        outs = [linear(k.head, n + 2, dtype.bf16, bias = True) for n in k.n_ffts],
+    )
+
+    def forward(s, x, arm):
+        for blk in s.blocks:
+            x = blk(x, arm)
+        x = ops.gather.rows(s.norm(x), arm.readout_rows())
+        bins = [istft_head(out(x), n, most = 100.0, phase = "angle") for out, n in zip(s.outs, k.n_ffts)]
+        output("magnitude", ops.gather.concat_cols([m for m, _ in bins]))
+        output("phase", ops.gather.concat_cols([p for _, p in bins]))
+
+    return module(s, forward)
+
+def codec_reading(i):
+    """The reading of the codec's stage `i`."""
+    return "codec.{}".format(i)
+
+def codec_decoder(c):
+    """The codec's decoder: a reading a stage, each over a stream's rows and
+    holding what it reads of the rows before, so a stream decodes in pieces
+    as it does whole."""
+    k = c.codec
+    s = struct(
+        books = codec_books(c),
+        stages = [codec_stage(d, width_in, width_out) for d, width_in, width_out in k.stages],
+        bins = codec_bins(k),
+    )
+
+    def forward(s, arms):
+        last = len(s.stages) - 1
+        for i, (stage, arm) in enumerate(zip(s.stages, arms)):
+            x = s.books(arm) if i == 0 else arm.input("frames", dtype.bf16, "row", k.stages[i][1])
+            x = stage(x, arm)
+            if i < last:
+                output("hidden", ops.gather.rows(x, arm.readout_rows()))
+            else:
+                s.bins(x, arm)
+
+    return module(s, forward)
+
 def zonos3(c):
     """The ZONOS3 model of dimensions `c`."""
     n_experts = c.experts
@@ -204,10 +300,16 @@ def zonos3(c):
         ones = weight([c.hidden], dtype.bf16, values = [1.0] * c.hidden),
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         audio_in = audio_frontend(c),
+        codec = codec_decoder(c),
     )
 
     def forward(s, inputs):
         lm_in = inputs
+        if s.codec != None:
+            stages = [codec_reading(i) for i in range(len(c.codec.stages))]
+            switch("reading", ["speech"] + stages)
+            s.codec([inputs.on(fact.switch("reading", stage)) for stage in stages])
+            lm_in = inputs.on(fact.switch("reading", "speech"))
         y = s.embed(lm_in.tokens())
         if s.audio_in != None:
             y = s.audio_in(lm_in, y)
@@ -219,6 +321,13 @@ def zonos3(c):
         x = ops.gather.rows(s.final_norm(y), lm_in.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.head), c.softcap))
 
+    # The rows a request's sequences hold: the speech model's own reach. The
+    # codec's last stage runs `2^(stages - 1)` rows a frame, so a request
+    # speaks at most `max_frames`.
+    meta = {"context": c.context}
+    if s.codec != None:
+        meta["max_frames"] = c.context >> (len(c.codec.stages) - 1)
+
     # Imported to `target`: under 4-bit codes the dense group stays at the
     # compute dtype.
     def precisions(target):
@@ -227,8 +336,24 @@ def zonos3(c):
     return program(
         s,
         forward,
-        parts = {"audio": "audio_in"},
+        parts = {"audio": "audio_in", "codec": "codec"},
         precisions = precisions,
+        meta = meta,
+    )
+
+def codec_dims(layers, hidden, heads, inter, window):
+    """A codec stage's transformer: rotary over every head, its keys those of
+    the last `window` rows."""
+    return struct(
+        layers = layers,
+        hidden = hidden,
+        heads = heads,
+        kv_heads = heads,
+        head_dim = hidden // heads,
+        inter = inter,
+        window = window,
+        theta = 10000.0,
+        eps = 1e-5,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -238,6 +363,8 @@ SIZES = {
     # `audio`.
     "mini": struct(
         layers = 11,
+        # The release's `max_seqlen`.
+        context = 32768,
         vocab = 8197,
         hidden = 1024,
         attn_every = 4,
@@ -264,6 +391,28 @@ SIZES = {
             audio_vocab = 4098,
             speaker_dim = 192,
             cond_buckets = [11, 11, 31],
+        ),
+        codec = struct(
+            books = 10,
+            book_size = 4096,
+            book_dim = 8,
+            semantic = 768,
+            semantic_ffn = 2048,
+            semantic_layers = 4,
+            latent = 1024,
+            # Each stage's transformer, and the widths it reads and writes.
+            stages = [
+                (codec_dims(2, 1280, 20, 5120, 150), 1024, 1280),
+                (codec_dims(2, 768, 12, 3072, 300), 640, 768),
+                (codec_dims(2, 768, 12, 3072, 480), 384, 768),
+                (codec_dims(2, 768, 12, 3072, 480), 384, 768),
+                (codec_dims(2, 768, 12, 3072, 480), 384, None),
+            ],
+            head = 768,
+            head_ffn = 2048,
+            head_layers = 8,
+            n_ffts = [736, 2208],
+            eps = 1e-6,
         ),
     ),
 }

@@ -2,7 +2,16 @@
 # makes: a GGUF (`general.architecture=zonos3`), its attention-residual
 # queries one tensor of rows; or the release's safetensors as Transformers
 # names it (`Zonos3MiniForConditionalGeneration`), its audio codebooks one
-# table and its condition tables rows past the text's in the token table.
+# table and its condition tables rows past the text's in the token table; or
+# the release's own module (`Zonos3MiniForTextToSpeech`), a table a codebook,
+# the one of the three that holds the codec. Read against, by model.safetensors
+# or GGUF:
+#   gguf    Zyphra/ZONOS3-Mini@8843977b gguf/backbone-ptq.gguf
+#           sha256 66fceb6d73a8c30bde80249e4112bb308380ab7f3384fa11c8e4048115e4ceec
+#   named   Zyphra/ZONOS3-Mini@8843977b
+#           sha256 149a275b669afa21b776595f3c47e39f75a17f676bd637254878637756ed7ead
+#   module  Zyphra/ZONOS3-Mini-hf@e39d30df
+#           sha256 2d84a7b35c8e8bd4e962de84616285cf46ced398df016d7391f8cd2324985cb3
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
@@ -165,11 +174,153 @@ def read_hf(b, s, dims):
         a(ai.speaker_proj.w, m("speaker_proj.weight"))
         a(ai.speaker_proj.bias, m("speaker_proj.bias"))
 
+def read_speech(b, s, dims):
+    """The release's own module: the speech model under `lm.`, its codec
+    under `codec.`."""
+    t = lambda w, name: read_tensor(b, w, name)
+    m = lambda leaf: "lm." + leaf
+    t(s.embed, m("multi_embedder.embedders.{}.weight".format(dims.audio.n_codebooks)))
+    t(s.final_norm.w, m("out_norm.weight"))
+    t(s.head, m("multi_output.weight"))
+    q = m("block_attnres_queries")
+    query = lambda w, row: read_expr(b, w, q, lambda: src(q).slice(0, row, 1).transmute(w.shape, stored(q)))
+
+    # A stack of planes stored as one, `[legs, rows, cols]`.
+    def leg(w, name, at):
+        read_expr(b, w, name, lambda: src(name).slice(0, at, 1).transmute(w.shape, stored(name)))
+
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: m("layers.{}.{}".format(l, leaf))
+        query(w.attn_q, 2 * l)
+        query(w.mlp_q, 2 * l + 1)
+        t(w.attn_norm.w, n("attention_norm.weight"))
+        t(w.mlp_norm.w, n("ffn_norm.weight"))
+        mx = w.mixer
+        if hasattr(mx, "q_proj"):
+            heads = mx.temp.shape[0]
+            hd = mx.q_proj.shape[0] // heads
+            kv, temp = n("attention.wkv.weight"), n("attention.temp")
+            read_rows(b, mx.q_proj, n("attention.wq.weight"), turned(heads, hd))
+            read_expr(b, mx.k_proj, kv, lambda: src(kv).slice(0, 0, 1).transmute(mx.k_proj.shape, stored(kv)).gather(0, turned(mx.k_proj.shape[0] // hd, hd)))
+            leg(mx.v_proj, kv, 1)
+            read_expr(b, mx.temp, temp, lambda: src(temp).transmute(mx.temp.shape, stored(temp)))
+            t(mx.gate, n("attention.gater.weight"))
+            t(mx.o_proj, n("attention.wo.weight"))
+        else:
+            read_rows(b, mx.gdn_in, n("attention.in_proj.weight"), gdn_rows(mx))
+            conv = n("attention.conv.weight")
+            read_expr(b, mx.conv.w, conv, lambda: squeezed(conv))
+            t(mx.dt_bias, n("attention.dt_bias"))
+            t(mx.a_log, n("attention.A_log"))
+            t(mx.norm, n("attention.out_weight"))
+            t(mx.out_proj, n("attention.wo.weight"))
+        f = w.mlp
+        if not hasattr(f, "router"):
+            leg(f.up, n("feed_forward.w_in.weight"), 0)
+            leg(f.gate, n("feed_forward.w_in.weight"), 1)
+            t(f.down, n("feed_forward.w_out.weight"))
+        else:
+            t(f.router_norm.w, n("feed_forward.router.rmsnorm_eda.weight"))
+            t(f.router, n("feed_forward.router.router_linear.weight"))
+            t(f.bias, n("feed_forward.router.balancing_biases"))
+            t(f.latent_down, n("feed_forward.latent_down.weight"))
+            t(f.latent_up, n("feed_forward.latent_up.weight"))
+            gu = n("feed_forward.experts.gate_up_proj")
+            inter = f.gate.shape[1]
+            read_expr(b, f.gate, gu, lambda: src(gu).slice(1, 0, inter))
+            read_expr(b, f.up, gu, lambda: src(gu).slice(1, inter, inter))
+            t(f.down, n("feed_forward.experts.down_proj"))
+    query(s.final_q, 2 * len(s.layers))
+    ai = s.audio_in
+    if ai != None:
+        legs = [m("multi_embedder.embedders.{}.weight".format(i)) for i in range(dims.audio.n_codebooks)]
+        legs += [m("condition_embeddings.{}.weight".format(i)) for i in range(len(dims.audio.cond_buckets))]
+        read_expr(b, ai.table, legs, lambda: concat(0, [src(leg) for leg in legs]), part = "audio")
+        read_tensor(b, ai.speaker_proj.w, m("speaker_projection.weight"), part = "audio")
+        read_tensor(b, ai.speaker_proj.bias, m("speaker_projection.bias"), part = "audio")
+    if s.codec != None:
+        read_codec(b, s.codec, dims.codec)
+
+def read_codec(b, k, dims):
+    """The codec's decoder (`codec_decoder`) of dimensions `dims`."""
+    c = lambda leaf: "codec." + leaf
+    t = lambda w, name: read_tensor(b, w, name, part = "codec")
+    e = lambda w, names, expr: read_expr(b, w, names, expr, part = "codec")
+
+    def wb(x, stem):
+        t(x.w, stem + ".weight")
+        t(x.bias, stem + ".bias")
+
+    def block(x, stem):
+        conv = stem + ".dwconv.weight"
+        e(x.dwconv, conv, lambda: squeezed(conv))
+        t(x.dwbias, stem + ".dwconv.bias")
+        wb(x.norm, stem + ".norm")
+        wb(x.pwconv1, stem + ".pwconv1")
+        wb(x.pwconv2, stem + ".pwconv2")
+
+    x = k.books
+    t(x.first, c("quantizers.0.codebook"))
+    wb(x.first_proj, c("quantizers.0.out_proj"))
+    for i, blk in enumerate(x.blocks):
+        block(blk, c("semantic_head.{}".format(i)))
+    wb(x.out, c("semantic_head.{}".format(len(x.blocks))))
+    later = [c("quantizers.{}".format(1 + i)) for i in range(len(x.books))]
+    for book, stem in zip(x.books, later):
+        t(book, stem + ".codebook")
+    projs = [stem + ".out_proj.weight" for stem in later]
+    e(x.books_proj.w, projs, lambda: concat(1, [src(name) for name in projs]))
+    # Each frame adds every projection's bias: one bias, their sum.
+    bias = x.books_proj.bias
+    biases = [stem + ".out_proj.bias" for stem in later]
+    if not b.reads_weights:
+        e(bias, biases, None)
+    else:
+        f32 = encoding(dtype.f32)
+        width = bias.shape[0]
+        rows, total = "zonos3.codec.biases", "zonos3.codec.bias"
+        b.push(tensor(rows, concat(0, [src(name).transmute([1, width], stored(name)) for name in biases]), stored(biases[0]), shape = [len(biases), width], internal = True))
+        b.push(tensor(total, out(rows).sum([0]), f32, shape = [1, width], internal = True))
+        b.push(tensor(bias.name, out(total).transmute([width], f32), f32, shape = bias.shape))
+
+    for i, stage in enumerate(k.stages):
+        n = lambda leaf: c("stages.{}.{}".format(2 * i, leaf))
+        t(stage.input, n("input_proj.weight"))
+        for j, layer in enumerate(stage.layers):
+            o = lambda leaf: n("layers.{}.{}".format(j, leaf))
+            wb(layer.attn_norm, o("norm1"))
+            wb(layer.mlp_norm, o("norm2"))
+            qkv = o("qkv.weight")
+            rows = layer.q.shape[0]
+            hd = dims.stages[i][0].head_dim
+            order = turned(rows // hd, hd)
+            e(layer.q, qkv, lambda: src(qkv).gather(0, order))
+            e(layer.k, qkv, lambda: src(qkv).gather(0, [rows + r for r in order]))
+            e(layer.v, qkv, lambda: src(qkv).slice(0, 2 * rows, rows))
+            t(layer.o, o("attention_out.weight"))
+            t(layer.attn_scale, o("attention_scale"))
+            t(layer.fc1, o("ffn.0.weight"))
+            t(layer.fc2, o("ffn.3.weight"))
+            t(layer.mlp_scale, o("ffn_scale"))
+        if stage.output != None:
+            # A row's even channels are its first row of the next stage's,
+            # its odd ones the second.
+            wide = stage.output.shape[0]
+            out_proj = n("output_proj.weight")
+            e(stage.output, out_proj, lambda: src(out_proj).gather(0, turned(1, wide)))
+    for i, blk in enumerate(k.bins.blocks):
+        block(blk, c("head.blocks.{}".format(i)))
+    wb(k.bins.norm, c("head.norm"))
+    for i, bins in enumerate(k.bins.outs):
+        wb(bins, c("head.outs.{}".format(i)))
+
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
-    a = config(**m.args).audio
-    b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json", "lm/zonos3_mini/tokenizer/superbpe8192.json"])
+    dims = config(**m.args)
+    a = dims.audio
+    # The release's own module ships its tokenizer at the model's ids.
+    b.read_tokenizer(s.tokenizer, ["gguf-json:zonos3.tokenizer.json", "lm/zonos3_mini/tokenizer/superbpe8192.json", "shifted:tokenizer.json"])
     return [
         checkpoint(
             "gguf",
@@ -182,5 +333,11 @@ def checkpoints(b, s, m):
             told = told,
             recognizes = lambda ckpt: has("model.depth_queries") and has("model.embed_audio_tokens.embed_audio_tokens.weight"),
             extra = lambda b, s: read_hf(b, s, a),
+        ),
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has("lm.block_attnres_queries") and has("codec.quantizers.0.codebook"),
+            extra = lambda b, s: read_speech(b, s, dims),
         ),
     ]
