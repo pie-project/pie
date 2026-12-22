@@ -297,3 +297,20 @@ fn a_residual_norm_before_a_dense_mlp_folds_with_it() {
         ]
     );
 }
+
+#[test]
+fn a_bound_held_once_is_no_per_channel_clamp() {
+    let clamped = |width: u64| {
+        trace(|p| {
+            let x = elemwise::cast(&p.rows("x", 768), poem_ir::Dtype::F32);
+            let lo = elemwise::weight_val(&x, &p.weight("lo", [width]));
+            let hi = elemwise::weight_val(&x, &p.weight("hi", [width]));
+            elemwise::cast(
+                &elemwise::min(&elemwise::max(&x, &lo), &hi),
+                poem_ir::Dtype::Bf16,
+            );
+        })
+    };
+    assert_eq!(ops(&fuse(clamped(768), &["fused.clamp"])), ["fused.clamp"]);
+    assert!(!ops(&fuse(clamped(1), &["fused.clamp"])).contains(&"fused.clamp".to_string()));
+}
