@@ -912,11 +912,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // card past the weights (`engine.working_set_percent`), less one
     // sequence's cache.
     let share = after_weights / 100 * u64::from(engine.working_set_percent);
-    let voxel_room = {
+    // (shared: a picture's lane short of its whole grows it, from the
+    // cache, by what it misses; see the split)
+    let voxel_room = std::sync::atomic::AtomicU64::new({
         let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
         let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
         share.min(after_weights.saturating_sub(cache))
-    };
+    });
+    let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
     // A derived rung fits each class reading voxels to its own cost: its
     // values carve at rows of its own (`VoxelLadder::class_rows`, its widest
     // voxel value's), so a class whose rows cost little (a VAE's decode, a
@@ -929,7 +932,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // leave, its floor a voxel a clip, grown ([`clip_floor`]).
     // (and the lengths of the passes its program reads whole, where every
     // one states its own: a picture's texts)
-    let classes_at = |tokens: u32| -> Result<(Vec<VoxelClass>, u32, Option<Vec<u32>>)> {
+    // (and the bytes the staged inputs' seats take a row and a lane)
+    type ClassesAt = (Vec<VoxelClass>, u32, Option<Vec<u32>>, (u64, u64));
+    let classes_at = |tokens: u32| -> Result<ClassesAt> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
                 let plan = poem_compiler::compile_axes(
@@ -969,16 +974,35 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         }
                     })
                     .collect();
-                (fitted, uncut, lengths)
+                let seats = Feeds::of(&boot.trace, &plan).seats();
+                let staged = seats.iter().fold((0u64, 0u64), |(rows, lanes), seat| {
+                    if seat.per_lane() {
+                        (rows, lanes + seat.row_bytes())
+                    } else {
+                        (rows + seat.row_bytes(), lanes)
+                    }
+                });
+                (fitted, uncut, lengths, staged)
             }
-            _ => (Vec::new(), 0, None),
+            _ => (Vec::new(), 0, None, (0, 0)),
         })
+    };
+    // One sequence of `tokens`' cache, and a picture's prompts: its texts'
+    // stated lengths' sequences summed (none where any states none).
+    let sequence = |tokens: u32| -> Result<u64> {
+        let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
+        crate::store::least_sequence_bytes(&boot.trace, paging)
+    };
+    let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
+        lengths
+            .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
+            .transpose()
     };
     let own = (|| -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, _) = classes_at(tokens)?;
+    let (fitted_classes, uncut, lengths, staged) = classes_at(tokens)?;
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
     // floor: each class is held to it, a stated one to its need where that
@@ -986,7 +1010,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // load served before the classes' own fits is lost through any class.
     let fitted_classes = match voxels.as_ref() {
         Some(ladder) if derive_voxels && !fitted_classes.is_empty() => {
-            let seat = main_seat(voxel_room, ladder, |at| {
+            let seat = main_seat(voxels_room(), ladder, |at| {
                 let seat = crate::voxels::Seat::of(&boot.trace, at);
                 working(tokens, &Some(at.clone())).saturating_add(seat.payload_bytes())
             });
@@ -1063,11 +1087,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             at[class.class] = rows;
             at
         };
-        let fitted = poem_compiler::voxels_within(voxel_room, least, |rows| {
+        let fitted = poem_compiler::voxels_within(voxels_room(), least, |rows| {
             voxel_bytes(tokens, ladder, &rows_with(rows))
         });
         let exhausted =
-            fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxel_room;
+            fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxels_room();
         if exhausted { 0 } else { fitted }
     };
     // Where the program bounds no lane's tokens, the top is what bounds a
@@ -1098,12 +1122,46 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 .collect();
             rungs.sort_unstable();
             rungs.dedup();
+            // A picture's lane of the stated most not seated whole in the
+            // configured share grows the room by what it misses, no more,
+            // from the cache, which keeps at least the pages its fire's
+            // prompts take ([`net::pages_bar`]) and its staged inputs'
+            // seats at that rung, and one sequence at the served context;
+            // where nothing is missing, nothing moves.
+            // (A lane whose tokens its program does not bound has no whole
+            // to seat: its top and share are not tied, 5b.)
+            if per_lane
+                && bounded
+                && let Some(picture) = picture_of(lengths.as_deref())?
+                && let Some(&rung) =
+                    (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(LANE_SCALE))
+            {
+                let whole = voxel_bytes(rung, ladder, &rows_of(&at_share(LANE_SCALE), rung));
+                let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
+                // (never under one sequence at the served context, which the
+                // configured room keeps too: a long prompt within it is served)
+                let floor = net::pages_bar(Some(picture), ladder.max_clips, 0)
+                    .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
+                    .max(sequence(boot.context)?);
+                if let Some(grown) = grown_room(voxels_room(), whole, after_weights, floor) {
+                    tracing::info!(
+                        "voxel fit: a lane of the stated most is seated whole beside a {rung} \
+                         token fire in {} MiB, {} MiB past the configured share: the room grows \
+                         by that from the cache, which keeps {} MiB (its fire's prompts and its \
+                         staged inputs)",
+                        whole >> 20,
+                        (grown - voxels_room()) >> 20,
+                        floor >> 20,
+                    );
+                    voxel_room.store(grown, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let (share, top) = share_and_top(&rungs, per_lane, &lane_tokens, |rung, k| {
-                voxel_bytes(rung, ladder, &rows_of(&at_share(k), rung)) <= voxel_room
+                voxel_bytes(rung, ladder, &rows_of(&at_share(k), rung)) <= voxels_room()
             });
             let beside_top = at_share(share);
             let rows_at = |tokens: u32| rows_of(&beside_top, tokens);
-            let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxel_room;
+            let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxels_room();
             // (a tiled load whose program bounds a lane's tokens has the
             // rung its share's lane needs for its top: the room past it
             // seats one fire of its tiled classes)
@@ -1121,7 +1179,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      tokens, take {} MiB of the {} MiB voxel room ({}); this card cannot seat \
                      them",
                     voxel_bytes(least, ladder, &rows_at(least)) >> 20,
-                    voxel_room >> 20,
+                    voxels_room() >> 20,
                     VoxelClass::said(&beside_top, &rows_at(least)),
                 )));
             }
@@ -1155,7 +1213,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let lane_share = match voxels.as_ref() {
         Some(ladder) if derive_voxels && per_lane => widest_lane_share(|k| {
             lane_tokens(k) <= u64::from(tokens)
-                && voxel_bytes(tokens, ladder, &rows_of(&at_share(k), tokens)) <= voxel_room
+                && voxel_bytes(tokens, ladder, &rows_of(&at_share(k), tokens)) <= voxels_room()
         }),
         _ => LANE_SCALE,
     };
@@ -1163,7 +1221,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         return Err(Fault::Card(format!(
             "{room_line}: beside a {tokens}-token top, the {} MiB voxel room seats no share of \
              a lane its program states ({}); this card cannot serve one",
-            voxel_room >> 20,
+            voxels_room() >> 20,
             VoxelClass::said(&fitted_classes, &rows_of(&fitted_classes, tokens)),
         )));
     }
@@ -1174,7 +1232,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         Some(ladder) if derive_voxels && tiled => widest_lane_share(|d| {
             d <= lane_share
                 && voxel_bytes(tokens, ladder, &rows_of(&seated_at(lane_share, d), tokens))
-                    <= voxel_room
+                    <= voxels_room()
         }),
         _ => lane_share,
     };
@@ -1284,7 +1342,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
                 at
             };
-            let s = poem_compiler::scale_within(voxel_room, |s| {
+            let s = poem_compiler::scale_within(voxels_room(), |s| {
                 voxel_bytes(tokens, &ladder, &scaled(s))
             });
             if s < 1.0 {
@@ -1362,7 +1420,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_fit = match &net_top {
         Some((tokens, _, after_weights, ..)) => {
             let _net = tracing::info_span!("net").entered();
-            let (classes, _, lengths) = classes_at(*tokens)?;
+            let (classes, _, lengths, _) = classes_at(*tokens)?;
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
@@ -1386,16 +1444,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // What fewer pages could turn away ([`net::pages_bar`]): a
             // picture's prompts, its texts' stated lengths summed, a clip;
             // else main's sequences at the context.
-            let sequence = |tokens: u32| -> Result<u64> {
-                let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
-                crate::store::least_sequence_bytes(&boot.trace, paging)
-            };
-            let picture = match lengths {
-                Some(lengths) => {
-                    Some((lengths.iter().map(|&length| sequence(length))).sum::<Result<u64>>()?)
-                }
-                None => None,
-            };
+            let picture = picture_of(lengths.as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
             Some((rows, voxels, slots, served, picture, sequences))
         }
@@ -3297,6 +3346,14 @@ fn main_seat(
 /// rows do not hold goes as fewer clips, more fires (the batcher seats
 /// clips up to the rows a fire of the class holds, and refuses by name a
 /// request whose own clips pass them), so its need is its seat.
+/// The voxel room a lane needing `whole` bytes is seated in, where the
+/// configured `room` misses some of it: grown by what it misses, no more,
+/// while the cache past it keeps `floor` of the room `after_weights`
+/// leaves; `None` where nothing is missing or the cache cannot give it.
+fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u64> {
+    (whole > room && whole <= after_weights.saturating_sub(floor)).then_some(whole)
+}
+
 fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
     if stated {
         return 0;
@@ -3553,7 +3610,27 @@ pub(super) fn activation_rungs(
 
 #[cfg(test)]
 mod main_seat_tests {
-    use super::{VoxelClass, held_to, main_seat};
+    use super::{VoxelClass, grown_room, held_to, main_seat};
+
+    /// A picture's lane short of its whole in the configured share grows
+    /// the room by exactly what it misses, from the cache down to its
+    /// floor; where nothing is missing the room is as configured, and a
+    /// cache that cannot give it leaves the room as it was.
+    #[test]
+    fn a_lane_short_of_its_whole_grows_the_room_by_what_it_misses() {
+        let mib = 1u64 << 20;
+        // sdxl on the 4090: 11105 MiB configured, 11130 for 1024²
+        assert_eq!(
+            grown_room(11105 * mib, 11130 * mib, 17085 * mib, 300 * mib),
+            Some(11130 * mib)
+        );
+        assert_eq!(grown_room(11105 * mib, 11000 * mib, 17085 * mib, 0), None);
+        assert_eq!(grown_room(11105 * mib, 11105 * mib, 17085 * mib, 0), None);
+        assert_eq!(
+            grown_room(11105 * mib, 11130 * mib, 17085 * mib, 6000 * mib),
+            None
+        );
+    }
     use poem_exec::feeds::VoxelNeed;
 
     fn class(class: usize, need: Option<VoxelNeed>) -> VoxelClass {
