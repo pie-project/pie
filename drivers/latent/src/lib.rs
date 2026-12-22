@@ -20,7 +20,8 @@
 //! no `size` is the size of its first picture as the model reads it. A
 //! denoiser whose latent space states `guidance = "cfg"` is guided free of
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
-//! itself): each picture denoised beside the empty prompt (zeros where a
+//! itself; a request naming no `steps` or `guidance` samples at its
+//! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
 //! prompt's inputs go, where its latent space says `negative = "zeros"`).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
 //! in pixels. With `trace: true` the reply carries what was handed the
@@ -282,6 +283,26 @@ async fn serve(
     }
 }
 
+/// A picture's step count and guidance: the request's, else its release's
+/// the meta states (`stated`, `sampling`: what its pipeline samples a plain
+/// request at). A distilled model's pinned schedule (`pinned` sigmas)
+/// counts its own steps, which a stated count does not override; guidance
+/// none names nor states is 1, unguided.
+fn picture_sampling(
+    steps: Option<u32>,
+    guidance: Option<f32>,
+    pinned: u32,
+    (stated_steps, stated_guidance): (Option<u32>, Option<f32>),
+) -> std::result::Result<(u32, f32), ApiError> {
+    let steps = match (steps, pinned, stated_steps) {
+        (Some(steps), _, _) => steps,
+        (None, 1.., _) => pinned,
+        (None, 0, Some(stated)) => stated,
+        (None, 0, None) => return Err(images::steps_required()),
+    };
+    Ok((steps, guidance.or(stated_guidance).unwrap_or(1.0)))
+}
+
 async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
@@ -308,12 +329,9 @@ async fn serve_image(
     let pinned = model::schedule()
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
-    let steps = match req.steps {
-        Some(steps) => steps,
-        None if pinned > 0 => pinned,
-        None => return Err(images::steps_required().into()),
-    };
-    let (pngs, trace) = generate(&req, &pictures, template, steps)
+    let stated = sampling().map_err(ApiError::openai_server)?;
+    let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
+    let (pngs, trace) = generate(&req, &pictures, template, steps, guidance)
         .await
         .map_err(Failed::into_error)?;
     let trace = trace
@@ -414,6 +432,7 @@ async fn generate(
     pictures: &reference::Pictures,
     template: &PromptTemplate,
     steps: u32,
+    guidance: f32,
 ) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
     // An edit that names no size makes its lone picture's canvas and
     // answers the picture's window of it.
@@ -495,7 +514,6 @@ async fn generate(
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
     }
-    let guidance = req.guidance.unwrap_or(1.0);
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
         model::Guidance::Cfg => guidance > 1.0,
@@ -784,6 +802,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_plain_picture_request_samples_at_what_the_release_states() {
+        // a program stating its release's sampling: a request naming
+        // neither takes it, one naming either keeps its own
+        let stated = (Some(50), Some(7.5));
+        assert_eq!(picture_sampling(None, None, 0, stated), Ok((50, 7.5)));
+        assert_eq!(
+            picture_sampling(Some(4), Some(1.0), 0, stated),
+            Ok((4, 1.0))
+        );
+        // one stating nothing answers as before: no steps is a 400, no
+        // guidance unguided
+        let why = picture_sampling(None, None, 0, (None, None)).unwrap_err();
+        assert!(
+            why.message().contains("`steps` is required"),
+            "{}",
+            why.message()
+        );
+        assert_eq!(
+            picture_sampling(Some(30), None, 0, (None, None)),
+            Ok((30, 1.0))
+        );
+        // a pinned schedule counts its own steps over a stated count
+        assert_eq!(picture_sampling(None, None, 4, stated), Ok((4, 7.5)));
+    }
 
     #[test]
     fn a_latent_is_a_clips_a_waveforms_or_a_pictures() {
