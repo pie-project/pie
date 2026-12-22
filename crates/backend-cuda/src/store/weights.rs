@@ -779,6 +779,14 @@ impl Pools {
         Ok(pages.saturating_mul(self.pool.page_bytes()))
     }
 
+    /// What the fires' activation still takes of the card, once every rung
+    /// has fired: room the bodies do not arm in, since the compositions
+    /// left eager are the widest and fire after the captures end.
+    #[must_use]
+    pub fn activation_unbacked_bytes(&self) -> u64 {
+        self.chunks.activation_unbacked_bytes()
+    }
+
     /// The weights' chunks a pool of `chunks` holds for the load's life:
     /// all of them or none ([`engine::chunk::holds_whole`], the pool's
     /// first chunk seating none). Weights the load seated already stay

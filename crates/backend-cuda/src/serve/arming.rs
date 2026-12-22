@@ -1114,6 +1114,15 @@ impl Shell {
             }
             armed?;
         }
+        if super::diag::on().arm_trace {
+            eprintln!(
+                "[arm-trace] captures end: free {} MiB, {} MiB of the activation still to back, \
+                 {} composition(s) left eager",
+                crate::device::free_bytes().unwrap_or(0) >> 20,
+                self.pools.activation_unbacked_bytes() >> 20,
+                st.given_back.len(),
+            );
+        }
         // The compositions given back for the allowance, stated eager by
         // name: each fired once, sealed, so nothing captures.
         if !st.given_back.is_empty() {
@@ -1176,14 +1185,16 @@ impl Shell {
     /// most one took so far, and no less than twice what they take on
     /// average. A body lies outside the pool, in what the device shows free,
     /// past the driver's floor (what it allocates after arming, a guest
-    /// program's modules, comes out of it) and what the widest fire's rows
-    /// still take beside weights held whole. An allowance from a record is a
+    /// program's modules, comes out of it), what the widest fire's rows
+    /// still take beside weights held whole, and the activation no fire has
+    /// backed yet, which those left eager back after. An allowance from a record is a
     /// measurement, and is not priced.
     fn seats_capture(&self, st: &Arming) -> Result<bool> {
         let spent = self.cache.body_stats().census;
         let average = (spent.bytes / spent.bodies.max(1)) as u64;
         let kept = crate::device::elastic::safety_floor_bytes()
-            .saturating_add(self.pools.fire_unbacked_bytes()?);
+            .saturating_add(self.pools.fire_unbacked_bytes()?)
+            .saturating_add(self.pools.activation_unbacked_bytes());
         let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
         Ok(st.from_record || seats_body(shown, kept, st.largest.max(2 * average)))
     }
