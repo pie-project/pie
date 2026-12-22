@@ -3225,6 +3225,7 @@ impl Shell {
             weighed,
             device,
             accounting,
+            vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,
             compiled,
             regions,

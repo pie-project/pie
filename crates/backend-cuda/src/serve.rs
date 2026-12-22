@@ -98,6 +98,10 @@ pub struct Shell {
     ring_seen: RingSeen,
     device: Context,
     accounting: crate::store::Accounting,
+    /// The rows of the trace's widest token table
+    /// ([`engine::ports::token_rows`]): a program's `embed_tokens` port
+    /// stating an id past it is refused by name (`Fault::Untabled`).
+    vocab: Option<u32>,
     trace: Trace,
     compiled: CompiledModel,
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.

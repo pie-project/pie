@@ -120,6 +120,16 @@ pub enum Fault {
         carried: usize,
     },
 
+    /// A program's `embed_tokens` port, as its ports resolve on the host,
+    /// states an id no row of the token table answers: the embed would read
+    /// another row. Every lane of the attachment is refused, before any of
+    /// it is written.
+    Untabled {
+        instance: engine::InstanceId,
+        lanes: std::ops::Range<u32>,
+        what: String,
+    },
+
     AdapterWord {
         lane: u32,
         word: u64,
@@ -353,6 +363,16 @@ impl fmt::Display for Fault {
                 "instance {instance} is attached over lanes {}..{} and its `embed_indptr` port \
                  describes {carried} lane(s): a program's ports state its own lanes' geometry, \
                  never the next request's",
+                lanes.start, lanes.end
+            ),
+            Self::Untabled {
+                instance,
+                lanes,
+                what,
+            } => write!(
+                f,
+                "instance {instance}, attached over lanes {}..{}, states {what} in its \
+                 `embed_tokens` port",
                 lanes.start, lanes.end
             ),
             Self::Adapterless { lane } => write!(
