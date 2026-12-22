@@ -328,6 +328,7 @@ pub struct VmPool {
     /// Kv chunks emptied into the others' free slots
     /// ([`Self::relocate_kv_chunk`]).
     kv_chunks_relocated: u64,
+    record_chunks_relocated: u64,
     pages: HashMap<(PageKind, u32), PageState>,
     droppable_lru: BTreeSet<(u64, PageKind, u32)>,
     preserve_lru: BTreeSet<(u64, PageKind, u32)>,
@@ -427,6 +428,7 @@ impl VmPool {
             device_geometry: HashSet::new(),
             growing_records: false,
             kv_chunks_relocated: 0,
+            record_chunks_relocated: 0,
             pages: HashMap::new(),
             droppable_lru: BTreeSet::new(),
             preserve_lru: BTreeSet::new(),
@@ -1602,6 +1604,12 @@ impl VmPool {
         self.device_geometry.insert(id);
     }
 
+    /// Record chunks emptied into the others' free slots so far.
+    #[must_use]
+    pub fn record_chunks_relocated(&self) -> u64 {
+        self.record_chunks_relocated
+    }
+
     /// Kv chunks emptied into the others' free slots so far.
     #[must_use]
     pub fn kv_chunks_relocated(&self) -> u64 {
@@ -1782,6 +1790,267 @@ impl VmPool {
         Ok(false)
     }
 
+    /// A free slot of `meta` in an open chunk below `limit` other than
+    /// `except`, the fullest such chunk first, so a move fills holes and
+    /// never opens a chunk.
+    fn take_slot_in_open_chunk(&mut self, meta: ShapeMeta, limit: u32, except: u32) -> Option<u32> {
+        let logical = self
+            .non_full_chunks
+            .get(&meta.id)?
+            .iter()
+            .copied()
+            .filter(|&l| l != except && self.table.physical(l).is_some_and(|p| p < limit))
+            .filter_map(|l| {
+                let chunk = self.open_chunks.get(&l)?;
+                (chunk.pinned_run.is_none() && !chunk.free_indices.is_empty())
+                    .then_some((chunk.free_indices.len(), l))
+            })
+            .min()?
+            .1;
+        let chunk = self.open_chunks.get_mut(&logical)?;
+        let slot = chunk.alloc_one(logical)?;
+        if chunk.free_indices.is_empty()
+            && let Some(set) = self.non_full_chunks.get_mut(&meta.id)
+        {
+            set.remove(&logical);
+        }
+        Some(slot)
+    }
+
+    /// Empties chunk `victim` of a record shape into free slots of that
+    /// shape's other chunks below `limit`, on the device, and gives the
+    /// chunk back: each record with pieces in it, pinned or unpinned on the
+    /// device, keeps its id, its state and its place in the eviction order,
+    /// at new slots ([`DeviceDriver::move_record`]: ordered behind every
+    /// fire submitted, ahead of every later one, which names the new
+    /// pieces). The old slots go back as the moves return: the engine's
+    /// stream orders every later write into them behind the copies, and
+    /// [`DeviceDriver::settle_copies`] waits only for moves between tiers. `false`, with nothing moved, where the others have not the
+    /// room or a slot of the chunk is none a record holds.
+    fn relocate_record_chunk(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        victim: u32,
+        limit: u32,
+    ) -> Result<bool> {
+        let Some(meta) = self
+            .open_chunks
+            .get(&victim)
+            .filter(|chunk| chunk.pinned_run.is_none())
+            .and_then(|chunk| {
+                self.record_shapes
+                    .iter()
+                    .copied()
+                    .find(|m| m.id == chunk.shape)
+            })
+        else {
+            return Ok(false);
+        };
+        let live = self.open_chunks[&victim].slots_per_chunk as usize
+            - self.open_chunks[&victim].free_indices.len();
+        let spc = meta.slots_per_chunk.max(1);
+        let in_victim = |pieces: &RecordPieces| {
+            pieces
+                .iter()
+                .filter(|(shape, _)| *shape == meta.id)
+                .flat_map(|(_, slots)| slots)
+                .filter(|&&slot| slot / spc == victim)
+                .count()
+        };
+        let movers: Vec<(u32, RecordPieces, usize)> = self
+            .records
+            .iter()
+            .filter_map(|(&id, state)| match state {
+                RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. } => {
+                    let n = in_victim(pieces);
+                    (n > 0).then(|| (id, pieces.clone(), n))
+                }
+                RecordState::Swapped { .. } => None,
+            })
+            .collect();
+        // Every live slot of it is a record's piece the pool knows.
+        if live == 0 || movers.iter().map(|(_, _, n)| n).sum::<usize>() != live {
+            return Ok(false);
+        }
+        let room: usize = self.non_full_chunks.get(&meta.id).map_or(0, |set| {
+            set.iter()
+                .filter(|&&l| l != victim && self.table.physical(l).is_some_and(|p| p < limit))
+                .filter_map(|l| self.open_chunks.get(l))
+                .filter(|chunk| chunk.pinned_run.is_none())
+                .map(|chunk| chunk.free_indices.len())
+                .sum()
+        });
+        if room < live {
+            return Ok(false);
+        }
+        // Out of the chunks a slot is taken from, so none of its own is.
+        let listed = self
+            .non_full_chunks
+            .get_mut(&meta.id)
+            .is_some_and(|set| set.remove(&victim));
+        let mut moved: Vec<(u32, RecordPieces, RecordPieces)> = Vec::with_capacity(movers.len());
+        let mut short = false;
+        'records: for (id, from, _) in movers {
+            let mut to = from.clone();
+            for (shape, slots) in &mut to {
+                if *shape != meta.id {
+                    continue;
+                }
+                for slot in slots.iter_mut().filter(|slot| **slot / spc == victim) {
+                    match self.take_slot_in_open_chunk(meta, limit, victim) {
+                        Some(new) => *slot = new,
+                        None => {
+                            short = true;
+                            moved.push((id, from, to));
+                            break 'records;
+                        }
+                    }
+                }
+            }
+            moved.push((id, from, to));
+        }
+        let new_slots = |from: &RecordPieces, to: &RecordPieces| -> Vec<u32> {
+            from.iter()
+                .zip(to)
+                .flat_map(|((_, a), (_, b))| a.iter().zip(b))
+                .filter(|(a, b)| a != b)
+                .map(|(_, &b)| b)
+                .collect()
+        };
+        let undo = |this: &mut Self, moved: &[(u32, RecordPieces, RecordPieces)]| {
+            for (_, from, to) in moved {
+                for slot in new_slots(from, to) {
+                    this.free_device_slot(meta, slot);
+                }
+            }
+            if listed {
+                this.non_full_chunks
+                    .entry(meta.id)
+                    .or_default()
+                    .insert(victim);
+            }
+        };
+        if short {
+            undo(self, &moved);
+            return Ok(false);
+        }
+        // Each record the engine moved is moved: it names the new pieces and
+        // forgot the old, so it stays moved whatever a later one answers.
+        let mut done = 0;
+        let mut failed = None;
+        for (_, from, to) in &moved {
+            match engine.move_record(self.device_domain, from, to) {
+                Ok(()) => done += 1,
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        // Moves between tiers land first; the moves within the device are
+        // ordered by the engine's stream, not waited for.
+        let settled = if done > 0 {
+            engine.settle_copies()
+        } else {
+            Ok(())
+        };
+        let rest = moved.split_off(done);
+        if failed.is_some() || settled.is_err() {
+            undo(self, &rest);
+        }
+        let pieces = moved.len();
+        for (id, from, to) in moved {
+            let old: Vec<(ShapeId, u32)> = from
+                .iter()
+                .zip(&to)
+                .flat_map(|((shape, a), (_, b))| {
+                    a.iter()
+                        .zip(b)
+                        .filter(|(a, b)| a != b)
+                        .map(|(&a, _)| (*shape, a))
+                })
+                .collect();
+            let state = match self.records.remove(&id) {
+                Some(RecordState::Pinned { .. }) => RecordState::Pinned { pieces: to },
+                Some(RecordState::UnpinnedResident { mode, tick, .. }) => {
+                    RecordState::UnpinnedResident {
+                        pieces: to,
+                        mode,
+                        tick,
+                    }
+                }
+                other => unreachable!("a record moved on the device was {other:?}"),
+            };
+            self.records.insert(id, state);
+            // Its old slots go back only once the copy has read them.
+            if settled.is_ok() {
+                for (shape, slot) in old {
+                    if let Some(&shape_meta) = self.shapes_by_id.get(&shape) {
+                        self.free_device_slot(shape_meta, slot);
+                    }
+                }
+            }
+        }
+        settled?;
+        if let Some(err) = failed {
+            // An engine that cannot move a record keeps its chunks as they
+            // lie: nothing more moves, and the pool says no as before.
+            return match err {
+                Error::Unsupported { .. } => Ok(false),
+                err => Err(err),
+            };
+        }
+        self.record_chunks_relocated += 1;
+        tracing::debug!(
+            target: "shard::vm_pool",
+            chunk = victim,
+            slots = live,
+            records = pieces,
+            relocated = self.record_chunks_relocated,
+            "vm_pool: a record chunk emptied into the others' free slots"
+        );
+        Ok(true)
+    }
+
+    /// Frees one whole chunk below `limit` where a record shape's free
+    /// slots lie scattered over its chunks (a parked record leaves its
+    /// slots, not its chunks): the emptiest chunk of that shape is emptied
+    /// into the others ([`Self::relocate_record_chunk`]). The runtime
+    /// counts records as if packed, so room it grants kv is there only once
+    /// the records are packed. Never into the victim, and only where the
+    /// others' free slots hold all of it: each move wins a whole chunk.
+    fn free_chunk_by_packing_records(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        limit: u32,
+    ) -> Result<bool> {
+        if !self.kv_pages_may_move() {
+            return Ok(false);
+        }
+        let shapes: Vec<ShapeId> = self.record_shapes.iter().map(|m| m.id).collect();
+        let mut victims: Vec<(usize, u32)> = shapes
+            .iter()
+            .filter_map(|id| self.non_full_chunks.get(id))
+            .flatten()
+            .filter(|&&l| self.table.physical(l).is_some_and(|p| p < limit))
+            .filter_map(|&l| {
+                let chunk = self.open_chunks.get(&l)?;
+                chunk
+                    .pinned_run
+                    .is_none()
+                    .then_some((chunk.free_indices.len(), l))
+            })
+            .collect();
+        // The emptiest first: the fewest pieces to move.
+        victims.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (_, victim) in victims.into_iter().take(4) {
+            if self.relocate_record_chunk(engine, victim, limit)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn alloc_device_slot(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -1803,6 +2072,16 @@ impl VmPool {
             Err(err @ Error::Exhausted { .. }) => Some(err),
             Err(err) => return Err(err),
         };
+        // Records' free slots that add up to a chunk give it first: a pack
+        // loses nothing, where reclaiming moves or drops idle state. A shape
+        // that is not that record shape takes a chunk the records are packed
+        // out of.
+        if !self.record_shapes.iter().any(|m| m.id == meta.id)
+            && self.free_chunk_by_packing_records(engine, self.committed_phys_limit())?
+            && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
+        {
+            return Ok(slot);
+        }
         if self.reclaim_until(
             engine,
             Some(meta.id),
@@ -4899,6 +5178,13 @@ mod tests {
         table: ChunkTable,
         kv_copies: Vec<KvCopy>,
         kv_copies_settled: usize,
+        /// Records moved, `(from, to)`, as the pool asked.
+        record_moves: Vec<(RecordPieces, RecordPieces)>,
+        /// What an engine keeps of a record by its first piece (a fold
+        /// ahead of the runtime's count), as CUDA does.
+        keyed: HashMap<u32, u32>,
+        /// The record move that fails, counted from 0.
+        fail_move: Option<usize>,
         residencies: Vec<WeightResidency>,
         /// The most segments the device backs.
         backs: u32,
@@ -4909,6 +5195,9 @@ mod tests {
                 table: ChunkTable::identity(n),
                 kv_copies: Vec::new(),
                 kv_copies_settled: 0,
+                record_moves: Vec::new(),
+                keyed: HashMap::new(),
+                fail_move: None,
                 residencies: Vec::new(),
                 backs: u32::MAX,
             }
@@ -4944,6 +5233,22 @@ mod tests {
             self.table.apply(ev)
         }
         fn copy_slots(&mut self, _: &SlotCopy) -> Result<()> {
+            Ok(())
+        }
+        fn move_record(
+            &mut self,
+            _: MemoryDomain,
+            from: &[(ShapeId, Vec<u32>)],
+            to: &[(ShapeId, Vec<u32>)],
+        ) -> Result<()> {
+            if self.fail_move == Some(self.record_moves.len()) {
+                return Err(Error::Device("the move faulted".into()));
+            }
+            let key = |pieces: &[(ShapeId, Vec<u32>)]| pieces[0].1[0];
+            if let Some(kept) = self.keyed.remove(&key(from)) {
+                self.keyed.insert(key(to), kept);
+            }
+            self.record_moves.push((from.to_vec(), to.to_vec()));
             Ok(())
         }
         fn copy_kv(&mut self, copy: &KvCopy) -> Result<()> {
@@ -5469,5 +5774,293 @@ mod tests {
         // Kv is packed now: the next record has no room, and says so.
         assert!(pool.alloc_record(&mut eng, 2, &mut ev).is_err());
         assert_eq!(pool.kv_chunks_relocated(), 1);
+    }
+
+    /// A pool whose records (3 pieces, 4 to a chunk) lie as parks leave
+    /// them: records 1 to 4 taken one after another straddle chunks, then
+    /// 2 and 4 are given up. Kv holds every other chunk, full. What is
+    /// left: record 1 in chunk a (3 of 4), record 3 two pieces in chunk b
+    /// (2 of 4) and one in chunk c (1 of 4): 6 slots, 2 chunks' worth, in 3.
+    /// A pool of kv (2 pages a chunk) and records of `pieces` pieces,
+    /// `per_chunk` to a chunk, `total` chunks.
+    fn record_pool(pieces: u32, per_chunk: u32, total: u32) -> (VmPool, MockPoolEngine) {
+        let mk = |id, kind, slot_bytes, slots_per_chunk| SlotShape {
+            id: ShapeId(id),
+            kind,
+            slot_bytes,
+            slots_per_chunk,
+            sets_per_working_set: 1,
+            rows: Vec::new(),
+            pinned: None,
+            role: SlotRole::State,
+        };
+        let shapes = vec![
+            mk(
+                0,
+                SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                1024,
+                2,
+            ),
+            mk(
+                2,
+                SlotKind::Fixed { pieces },
+                2048 / u64::from(per_chunk),
+                per_chunk,
+            ),
+        ];
+        let facts = ChunkFacts {
+            chunk_bytes: 2048,
+            total_chunks: total,
+            segment_chunks: total,
+            segments: SegmentFacts {
+                committed: 1,
+                max: 1,
+                growth: Growth::Fixed,
+            },
+            shapes,
+            act_chunks: vec![(64, 0)],
+            ..ChunkFacts::default()
+        };
+        let (mut pool, eng) = (VmPool::new(), MockPoolEngine::new(total));
+        pool.init(&facts, dev_domain(), Some(eng.table.clone()));
+        (pool, eng)
+    }
+
+    /// A pool whose records (3 pieces, 4 to a chunk) lie as parks leave
+    /// them: records 1 to 4 taken one after another straddle chunks, then
+    /// 2 and 4 are given up. Kv holds every other chunk, full. What is
+    /// left: record 1 in chunk a (3 of 4), record 3 two pieces in chunk b
+    /// (2 of 4) and one in chunk c (1 of 4): 6 slots, 2 chunks' worth, in 3.
+    fn pool_with_scattered_records() -> (VmPool, MockPoolEngine, [u32; 3]) {
+        let (mut pool, mut eng) = record_pool(3, 4, 6);
+        let mut ev = Vec::new();
+        for id in 1..=4 {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        // Kv takes what is left.
+        for page in 0..64 {
+            if pool
+                .alloc_pages(&mut eng, PageKind::Kv, &[page], &mut ev)
+                .is_err()
+            {
+                break;
+            }
+        }
+        pool.free_records(&[2, 4]).unwrap();
+        let mut chunks: Vec<u32> = record_slots(&pool, 1)
+            .into_iter()
+            .chain(record_slots(&pool, 3))
+            .map(|slot| slot / 4)
+            .collect();
+        chunks.sort_unstable();
+        chunks.dedup();
+        let chunks: [u32; 3] = chunks.try_into().expect("records 1 and 3 lie in 3 chunks");
+        assert!(pool.free_logical.is_empty(), "no chunk free");
+        (pool, eng, chunks)
+    }
+
+    fn record_slots(pool: &VmPool, id: u32) -> Vec<u32> {
+        match pool.records.get(&id) {
+            Some(RecordState::Pinned { pieces } | RecordState::UnpinnedResident { pieces, .. }) => {
+                pieces
+                    .iter()
+                    .flat_map(|(_, slots)| slots.iter().copied())
+                    .collect()
+            }
+            state => panic!("record {id} is {state:?}"),
+        }
+    }
+
+    #[test]
+    /// The runtime counts records as if packed, so kv it was granted room
+    /// for finds the records' free slots scattered over their chunks (the
+    /// slots parked records left) and no chunk free. The pool packs the
+    /// records: the emptiest record chunk's pieces move into the others'
+    /// holes, on the device, and kv takes the chunk. Each record keeps its
+    /// id and its pin; no slot is shared; nothing moves into the chunk
+    /// being emptied.
+    fn kv_takes_a_chunk_the_records_are_packed_out_of_in_stream_order() {
+        let (mut pool, mut eng, chunks) = pool_with_scattered_records();
+        let before = [record_slots(&pool, 1), record_slots(&pool, 3)];
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[100], &mut ev)
+            .expect("the records' holes make kv's chunk");
+        assert_eq!(pool.record_chunks_relocated(), 1);
+        let after = [record_slots(&pool, 1), record_slots(&pool, 3)];
+        assert_eq!(after[0], before[0], "record 1 filled no hole of its own");
+        let moved: Vec<(u32, u32)> = before[1]
+            .iter()
+            .zip(&after[1])
+            .filter(|(old, new)| old != new)
+            .map(|(&old, &new)| (old, new))
+            .collect();
+        // The emptiest chunk held one piece of record 3: that one moved.
+        assert_eq!(moved.len(), 1, "{before:?} -> {after:?}");
+        let victim = moved[0].0 / 4;
+        let emptiest = *chunks
+            .iter()
+            .min_by_key(|&&c| before.concat().iter().filter(|slot| *slot / 4 == c).count())
+            .unwrap();
+        assert_eq!(
+            victim, emptiest,
+            "the emptiest record chunk is the one emptied"
+        );
+        assert_ne!(moved[0].1 / 4, victim, "never into the chunk emptied");
+        let mut all: Vec<u32> = after.concat();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 6, "no two pieces share a slot");
+        assert!(after.concat().iter().all(|slot| slot / 4 != victim));
+        // The engine was asked to move exactly that record, from its old
+        // pieces to its new, and settled before the chunk went to kv.
+        assert_eq!(eng.record_moves.len(), 1);
+        let (from, to) = &eng.record_moves[0];
+        let flat =
+            |p: &RecordPieces| -> Vec<u32> { p.iter().flat_map(|(_, s)| s.clone()).collect() };
+        assert_eq!(
+            (flat(from), flat(to)),
+            (before[1].clone(), after[1].clone())
+        );
+        assert_eq!(eng.kv_copies_settled, eng.kv_copies.len());
+        assert_eq!(
+            pool.open_chunks.get(&victim).map(|chunk| chunk.shape),
+            Some(ShapeId(0)),
+            "kv took the chunk emptied"
+        );
+        assert!(matches!(
+            pool.records.get(&3),
+            Some(RecordState::Pinned { .. })
+        ));
+        // The chunk's other slot is kv's too; then the records are packed,
+        // and the next page has no room, and says so.
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[101], &mut ev)
+            .expect("the chunk won holds two kv pages");
+        assert!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[102], &mut ev)
+                .is_err()
+        );
+        assert!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[103], &mut ev)
+                .is_err()
+        );
+        assert_eq!(pool.record_chunks_relocated(), 1, "nothing moved back");
+    }
+
+    #[test]
+    /// A record moved leaves nothing under its old first piece: what the
+    /// engine keeps by key goes with it, and the record that takes that
+    /// slot next inherits none of it.
+    fn a_record_moved_leaves_nothing_under_its_old_key() {
+        let (mut pool, mut eng, _) = pool_with_scattered_records();
+        let old = record_slots(&pool, 3);
+        eng.keyed.insert(old[0], 33);
+        eng.keyed.insert(record_slots(&pool, 1)[0], 11);
+        let mut ev = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[100], &mut ev)
+            .unwrap();
+        let new = record_slots(&pool, 3);
+        if new[0] != old[0] {
+            assert_eq!(eng.keyed.get(&old[0]), None, "its old key holds nothing");
+        }
+        assert_eq!(
+            eng.keyed.get(&new[0]),
+            Some(&33),
+            "its kept state went with it"
+        );
+        // Every freed slot goes to the next record: none of them names what
+        // record 3 or record 1 kept.
+        pool.free_pages(PageKind::Kv, &[100]).unwrap();
+        pool.alloc_record(&mut eng, 5, &mut ev).unwrap();
+        let fresh = record_slots(&pool, 5);
+        assert!(fresh.iter().all(|slot| !new.contains(slot)));
+        assert_eq!(
+            eng.keyed.get(&fresh[0]),
+            None,
+            "the new record inherits nothing"
+        );
+        assert_eq!(eng.keyed.get(&record_slots(&pool, 1)[0]), Some(&11));
+    }
+
+    #[test]
+    /// Where pieces may not move (another shard of the group names slots
+    /// before its fire), the pool packs nothing and says no.
+    fn records_stay_put_where_moves_are_barred() {
+        let (mut pool, mut eng, _) = pool_with_scattered_records();
+        pool.bar_kv_moves(true);
+        let before = [record_slots(&pool, 1), record_slots(&pool, 3)];
+        let mut ev = Vec::new();
+        assert!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[100], &mut ev)
+                .is_err()
+        );
+        assert_eq!(pool.record_chunks_relocated(), 0);
+        assert!(eng.record_moves.is_empty());
+        assert_eq!([record_slots(&pool, 1), record_slots(&pool, 3)], before);
+    }
+
+    #[test]
+    /// Two records lie in the chunk being emptied, and the engine moves the
+    /// first and fails the second: the first stays moved (the engine names
+    /// it by its new pieces now), the second stays where it was, no slot is
+    /// held twice or lost, and the chunk is not given back.
+    fn a_move_that_fails_partway_keeps_what_moved() {
+        // Records of 3 pieces, 5 to a chunk: 1 in c0, 2 across c0 and c1,
+        // 3 in c1, 4 across c1 and c2, 5 in c2. Without 1 and 3, chunk c1
+        // holds one piece of 2 and one of 4.
+        let (mut pool, mut eng) = record_pool(3, 5, 4);
+        let mut ev = Vec::new();
+        for id in 1..=5 {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        pool.free_records(&[1, 3]).unwrap();
+        let victim = record_slots(&pool, 2)[2] / 5;
+        assert!(
+            record_slots(&pool, 4)[0] / 5 == victim,
+            "4 starts in 2's last chunk"
+        );
+        let before = [record_slots(&pool, 2), record_slots(&pool, 4)];
+        eng.fail_move = Some(1);
+        let limit = pool.committed_phys_limit();
+        assert!(pool.relocate_record_chunk(&mut eng, victim, limit).is_err());
+        assert_eq!(eng.record_moves.len(), 1, "one record moved");
+        let flat =
+            |p: &RecordPieces| -> Vec<u32> { p.iter().flat_map(|(_, s)| s.clone()).collect() };
+        let (moved_from, moved_to) = (&eng.record_moves[0].0, &eng.record_moves[0].1);
+        let after = [record_slots(&pool, 2), record_slots(&pool, 4)];
+        let (first, second) = if flat(moved_from) == before[0] {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        assert_eq!(
+            after[first],
+            flat(moved_to),
+            "the record moved is named by its new pieces"
+        );
+        assert_eq!(after[second], before[second], "the record not moved stays");
+        // Every slot the records hold is held once, and the pool counts as
+        // used exactly the records' slots: nothing leaked, nothing freed
+        // under a record.
+        let mut all = after.concat();
+        let held = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), held);
+        let used: usize = pool
+            .open_chunks
+            .values()
+            .filter(|chunk| chunk.shape == ShapeId(2))
+            .map(|chunk| chunk.slots_per_chunk as usize - chunk.free_indices.len())
+            .sum();
+        assert_eq!(used, held + record_slots(&pool, 5).len());
+        assert!(
+            pool.open_chunks.contains_key(&victim),
+            "the chunk is not given back"
+        );
+        assert_eq!(pool.record_chunks_relocated(), 0);
     }
 }

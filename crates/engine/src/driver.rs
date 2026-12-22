@@ -19,6 +19,7 @@ use crate::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, RingFacts,
 };
+use crate::transfer::MemoryDomain;
 use crate::wire::{ChannelHoldPolicy, ShardCoord, StepControl};
 
 pub use comm::CommConfig;
@@ -158,6 +159,16 @@ pub trait DeviceDriver: Send {
 
     fn copy_slots(&mut self, _copy: &SlotCopy) -> Result<()> {
         Err(Error::unsupported(self.kind(), "copy_slots"))
+    }
+
+    /// [`crate::engine::Tiers::move_record`].
+    fn move_record(
+        &mut self,
+        _domain: MemoryDomain,
+        _from: &[(ShapeId, Vec<u32>)],
+        _to: &[(ShapeId, Vec<u32>)],
+    ) -> Result<()> {
+        Err(Error::unsupported(self.kind(), "move_record"))
     }
 
     fn copy_kv(&mut self, _copy: &crate::transfer::KvCopy) -> Result<()> {
@@ -347,6 +358,14 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
     }
     fn copy_slots(&mut self, copy: &SlotCopy) -> Result<()> {
         (**self).copy_slots(copy)
+    }
+    fn move_record(
+        &mut self,
+        domain: MemoryDomain,
+        from: &[(ShapeId, Vec<u32>)],
+        to: &[(ShapeId, Vec<u32>)],
+    ) -> Result<()> {
+        (**self).move_record(domain, from, to)
     }
     fn copy_kv(&mut self, copy: &crate::transfer::KvCopy) -> Result<()> {
         (**self).copy_kv(copy)
@@ -622,6 +641,17 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::tiers(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "copy_slots"))?
                     .copy(copy)
+            }
+            fn move_record(
+                &mut self,
+                domain: $crate::transfer::MemoryDomain,
+                from: &[($crate::chunk::ShapeId, Vec<u32>)],
+                to: &[($crate::chunk::ShapeId, Vec<u32>)],
+            ) -> $crate::Result<()> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::tiers(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "move_record"))?
+                    .move_record(domain, from, to)
             }
             fn copy_kv(&mut self, copy: &$crate::transfer::KvCopy) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
