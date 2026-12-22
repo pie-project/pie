@@ -1481,8 +1481,26 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
     }
     Ok(tensors)
 }
+/// The encoding `w` is declared at, which names one stored plane: a weight
+/// whose codes and scales are planes of their own (scaled fp8) is read from
+/// a checkpoint storing them, and is refused by name where it would be
+/// encoded here, as no encoder writes one.
+fn declared(w: &Weight) -> Result<Encoding, Error> {
+    if !names_a_plane(w.dtype) {
+        return Err(Error::Illegible {
+            name: w.name.clone(),
+            detail: format!(
+                "a {:?} weight is its codes and its scales, each a plane read from a \
+                 checkpoint storing them, and no encoder writes one",
+                w.dtype
+            ),
+        });
+    }
+    Ok(encoding(w.dtype))
+}
+
 fn declare(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<TensorContract, Error> {
-    let want = match encoding(w.dtype) {
+    let want = match declared(w)? {
         // A self-contained block (K-quants, PTQ1_0) already carries its grouping
         // in the payload; it takes no channel axis. Leaving it ungrouped lets its
         // `want` compare EQUAL to the stored spec so `ladder` copies it through
@@ -1509,7 +1527,7 @@ fn read_over(
     from: &str,
     over: Expr,
 ) -> Result<Vec<TensorContract>, Error> {
-    let want = encoding(w.dtype);
+    let want = declared(w)?;
     let stored = stored_encoding(src, from)?;
     let applied = format!("{}.read", w.name);
     let adapted = ladder(from, Expr::out(applied.clone()), &stored, &want)?;
@@ -4487,6 +4505,24 @@ mod tests {
         an_expert_rank_loads_its_slots_of_a_bank();
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
+        a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
+    }
+
+    /// A weight declared at a scaled fp8 (its codes and its scales each a
+    /// plane of its own) over a checkpoint holding its raw values is refused,
+    /// naming the weight and its dtype, where it panicked before: no encoder
+    /// writes one.
+    fn a_scaled_fp8_weight_over_raw_values_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = planes_of(dir.path(), &[("q", &[128, 128], ztensor::Leaf::F32, 4)]);
+        for dtype in [Dtype::E4m3row, Dtype::E4m3tile128, Dtype::E4m3g128] {
+            let w = Weight::sym("attn.q.w", [128, 128], dtype);
+            let why = planes(&src, &w, "q").expect_err("no encoder writes a scaled fp8 weight");
+            let said = why.to_string();
+            for named in ["`attn.q.w`", &format!("{dtype:?}"), "no encoder writes one"] {
+                assert!(said.contains(named), "`{named}` is not in: {said}");
+            }
+        }
     }
 
     /// A weight encoded at load whose contracted extent is no whole number
