@@ -98,6 +98,72 @@ pub(crate) fn conv_call(op: &Conv, _rows: &dyn Fn(ValueId) -> u32) -> Option<Bou
     Some(call(symbol, ins, outs, attrs))
 }
 
+/// What an `attn.paged` call is bound by besides its op's own fields: the
+/// fire's facts its dispatch reads off the run, and the load's off its pool.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Paged {
+    pub(crate) q_heads: u32,
+    pub(crate) max_lanes: u32,
+    pub(crate) k_stride: u32,
+    pub(crate) v_stride: u32,
+    pub(crate) is_decode: bool,
+    pub(crate) hnd_layout: bool,
+    pub(crate) has_mask: bool,
+    pub(crate) chunk_floor_tokens: u32,
+}
+
+/// The `attn.paged` call a plain paged attention binds (`Attn::Paged` with
+/// no selection, bias, floor, blocks, relative bias or log-sum-exp out):
+/// what its dispatch hands the pack and what a load asks the pack's
+/// `configure` the scratch of, one call for both. `None` for any other op.
+pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
+    let Attn::Paged {
+        ahead,
+        q,
+        cache,
+        window,
+        head_dim,
+        kv_heads,
+        sm_scale,
+        o,
+        lse: None,
+        causal,
+        selection: None,
+        bias: None,
+        floor: None,
+        selected: None,
+        rel: None,
+        ..
+    } = op
+    else {
+        return None;
+    };
+    Some(BoundCall {
+        symbol: "attn.paged".to_owned(),
+        alt: 0,
+        ins: vec![Some(*q), Some(*cache), None].into(),
+        outs: vec![Some(*o), None].into(),
+        attrs: vec![
+            BoundAttr::U32(*head_dim),
+            BoundAttr::U32(at.q_heads),
+            BoundAttr::U32(*kv_heads),
+            BoundAttr::U32(window.unwrap_or(0)),
+            BoundAttr::Bool(*causal),
+            BoundAttr::F32(*sm_scale),
+            BoundAttr::F32(0.0),
+            BoundAttr::U32(at.max_lanes),
+            BoundAttr::U32(at.k_stride),
+            BoundAttr::U32(at.v_stride),
+            BoundAttr::Bool(at.is_decode),
+            BoundAttr::Bool(at.hnd_layout),
+            BoundAttr::Bool(at.has_mask),
+            BoundAttr::U32(at.chunk_floor_tokens),
+            ahead.map_or(BoundAttr::None, BoundAttr::U32),
+        ]
+        .into(),
+    })
+}
+
 fn call(symbol: &str, ins: Vec<ValueId>, outs: Vec<ValueId>, attrs: Vec<BoundAttr>) -> BoundCall {
     BoundCall {
         symbol: symbol.to_owned(),

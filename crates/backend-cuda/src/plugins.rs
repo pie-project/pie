@@ -607,6 +607,64 @@ impl Default for LoadedPacks {
 }
 
 impl LoadedPacks {
+    /// Each pattern's and spec's slot names, and the spec each primitive
+    /// symbol's `configure` is (`self.specs` indexed): what dispatch and the
+    /// load's stated scratch look a call up by.
+    fn index_specs(&mut self, patterns: &[PatternSpec]) {
+        for p in patterns {
+            self.slots
+                .entry(p.symbol.clone())
+                .or_insert_with(|| SlotNames {
+                    ins: p.ins.clone(),
+                    outs: p.outs.clone(),
+                    attrs: p.attrs.clone(),
+                });
+        }
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
+                self.slots
+                    .entry(spec.symbol.clone())
+                    .or_insert_with(|| SlotNames {
+                        ins: spec.ins.clone(),
+                        outs: spec.outs.clone(),
+                        attrs: spec.attrs.clone(),
+                    });
+            }
+            if !spec.symbol.starts_with("fused.")
+                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
+            {
+                self.primitive_specs
+                    .entry(spec.symbol.clone())
+                    .or_insert(idx);
+            }
+        }
+        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
+        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
+        self.slots
+            .entry("attn.paged".to_owned())
+            .or_insert_with(|| SlotNames {
+                ins: vec!["q".into(), "kv".into(), "sinks".into()],
+                outs: vec!["out".into(), "lse".into()],
+                attrs: vec![
+                    "head_dim".into(),
+                    "q_heads".into(),
+                    "kv_heads".into(),
+                    "window".into(),
+                    "causal".into(),
+                    "sm_scale".into(),
+                    "softcap".into(),
+                    "max_lanes".into(),
+                    "k_page_stride_elems".into(),
+                    "v_page_stride_elems".into(),
+                    "is_decode".into(),
+                    "hnd_layout".into(),
+                    "has_mask".into(),
+                    "chunk_floor_tokens".into(),
+                    "ahead".into(),
+                ],
+            });
+    }
+
     /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
     /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
     /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
@@ -745,62 +803,7 @@ impl LoadedPacks {
             tuning: device.ctx().tuning(),
             device: meta,
         };
-        for p in patterns {
-            packs
-                .slots
-                .entry(p.symbol.clone())
-                .or_insert_with(|| SlotNames {
-                    ins: p.ins.clone(),
-                    outs: p.outs.clone(),
-                    attrs: p.attrs.clone(),
-                });
-        }
-        for (idx, spec) in specs.iter().enumerate() {
-            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
-                packs
-                    .slots
-                    .entry(spec.symbol.clone())
-                    .or_insert_with(|| SlotNames {
-                        ins: spec.ins.clone(),
-                        outs: spec.outs.clone(),
-                        attrs: spec.attrs.clone(),
-                    });
-            }
-            if !spec.symbol.starts_with("fused.")
-                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
-            {
-                packs
-                    .primitive_specs
-                    .entry(spec.symbol.clone())
-                    .or_insert(idx);
-            }
-        }
-        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
-        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
-        packs
-            .slots
-            .entry("attn.paged".to_owned())
-            .or_insert_with(|| SlotNames {
-                ins: vec!["q".into(), "kv".into(), "sinks".into()],
-                outs: vec!["out".into(), "lse".into()],
-                attrs: vec![
-                    "head_dim".into(),
-                    "q_heads".into(),
-                    "kv_heads".into(),
-                    "window".into(),
-                    "causal".into(),
-                    "sm_scale".into(),
-                    "softcap".into(),
-                    "max_lanes".into(),
-                    "k_page_stride_elems".into(),
-                    "v_page_stride_elems".into(),
-                    "is_decode".into(),
-                    "hnd_layout".into(),
-                    "has_mask".into(),
-                    "chunk_floor_tokens".into(),
-                    "ahead".into(),
-                ],
-            });
+        packs.index_specs(patterns);
 
         // Collect all unique spec indices referenced by covers in `trace`.
         let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();

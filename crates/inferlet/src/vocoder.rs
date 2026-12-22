@@ -116,6 +116,12 @@ impl Stft {
                 im[k] = 0.0;
             }
             dft.run(&mut re, &mut im, false);
+            // A real signal's DC and Nyquist bins are real: their angle is
+            // 0 or π, never the -π a rounding's sign makes of it.
+            im[0] = 0.0;
+            if n.is_multiple_of(2) {
+                im[half] = 0.0;
+            }
             for k in 0..bins {
                 out.magnitude.push(re[k].hypot(im[k]) as f32);
                 out.phase.push(im[k].atan2(re[k]) as f32);
@@ -440,6 +446,26 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
             assert!(worst < 1e-4, "{stft:?}: {worst}");
+        }
+    }
+
+    #[test]
+    fn a_real_bin_below_zero_turns_by_pi_as_torchs_does() {
+        for (n_fft, hop) in [(20, 5), (16, 4), (736, 184)] {
+            let stft = Stft {
+                n_fft,
+                hop,
+                win_length: 0,
+            };
+            let x: Vec<f32> = (0..hop * 40)
+                .map(|t| (t * 37 % 101) as f32 / 101.0 - 0.9)
+                .collect();
+            let s = stft.forward(&x);
+            for frame in s.phase.chunks(s.bins) {
+                for angle in [frame[0], frame[s.bins - 1]] {
+                    assert!(angle == 0.0 || angle == PI as f32, "{n_fft}: {angle}");
+                }
+            }
         }
     }
 

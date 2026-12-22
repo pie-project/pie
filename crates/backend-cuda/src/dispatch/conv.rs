@@ -294,11 +294,9 @@ impl Run<'_> {
                         })?;
                 let rows = x.rows.saturating_mul(frames);
                 let bytes = u64::from(rows) * u64::from(x.width) * 2;
-                let scratch = self.ctx().scratch(
-                    "conv.conv3d",
-                    "conv.conv3d.frame_cache",
-                    usize::try_from(bytes).unwrap_or(usize::MAX),
-                )? as u64;
+                let scratch =
+                    conv::frame_cache(self.ctx(), usize::try_from(bytes).unwrap_or(usize::MAX))?
+                        as u64;
                 let mut frame_cache = Tensor::new(scratch, rows, x.width, x.dtype);
                 conv::cache_gather(
                     self.ctx(),

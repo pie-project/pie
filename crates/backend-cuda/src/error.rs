@@ -518,8 +518,13 @@ pub fn kernel(error: crate::kernels_cuda::Error) -> KernelError {
             KernelError::DtypeUnsupported { op, dtype }
         }
         crate::kernels_cuda::Error::Backend { op, detail } => KernelError::Backend { op, detail },
+        // A fire no walk sized is the load's fault, not the request's: the
+        // worker's log names it, not only the reply.
         #[cfg(not(feature = "rocm"))]
-        crate::kernels_cuda::Error::Unplaced { op, detail } => KernelError::Backend { op, detail },
+        crate::kernels_cuda::Error::Unplaced { op, detail } => {
+            tracing::error!("`{op}` would not enqueue: {detail}");
+            KernelError::Backend { op, detail }
+        }
     }
 }
 

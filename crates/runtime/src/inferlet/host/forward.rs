@@ -9,7 +9,7 @@ use crate::pipeline::channel::{BoundCells, ChannelCell, ChannelError};
 pub use crate::pipeline::instance::ForwardPass;
 use crate::pipeline::instance::Instance;
 use crate::pipeline::instance::{
-    BoundForwardPass, EmbedBinding, FloatLane, FloatPass, InputBinding, LaneFacts, StateBinding,
+    BoundForwardPass, CountedLane, CountedPass, EmbedBinding, InputBinding, LaneFacts, StateBinding,
 };
 
 use super::working_set::WorkingSet;
@@ -172,6 +172,29 @@ fn pass_kind(lanes: &[(bool, bool)]) -> Result<(bool, bool), String> {
     Ok((reads_kv, embeds))
 }
 
+/// Whether the host counts a pass's rows, from what its lanes read and
+/// whether it binds the geometry its rows land by (its `embed`, or its
+/// state's positions, slots, lengths, fold or beams). One fact decides a
+/// lane's fire: one that carries state across fires (a kv cache or a
+/// recurrent state) is a sequence lane, fired by its stated sets; the
+/// float fire is a stateless lane's, its rows counted by the host. A
+/// sequence pass that binds no geometry has its rows counted the same way,
+/// from its inputs, and each of its fires folds one slot of its state: a
+/// fire is one element of the state's sequence. One reading a kv cache
+/// states where its rows land, so is refused binding none.
+fn rows_counted(reads_kv: bool, reads_state: bool, binds_geometry: bool) -> Result<bool, String> {
+    if reads_kv && !binds_geometry {
+        return Err(
+            "this pass's lanes read a kv cache and it binds no geometry; a lane reading \
+             a kv cache states where its rows land: bind `embed`, or its state's \
+             positions or slots"
+                .to_string(),
+        );
+    }
+    let sequence = reads_kv || reads_state;
+    Ok(!(sequence && binds_geometry))
+}
+
 fn lane_count(
     stated: Option<usize>,
     bounds: Option<usize>,
@@ -228,10 +251,11 @@ fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, Str
     }
 }
 
-/// One float lane's rows and clips, as `program` counts them against
-/// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
-/// clip as its voxel input states its `rows` ([`clip_rows`]).
-fn float_lane_rows(
+/// One lane's rows and clips where the host counts them, as `program`
+/// counts them against `model.max-pass-rows()`: its row inputs' rows, else
+/// one a patch of each clip as its voxel input states its `rows`
+/// ([`clip_rows`]).
+fn counted_lane_rows(
     model: &crate::model::Model,
     at: usize,
     lane: &crate::pipeline::instance::LaneBinding,
@@ -1119,7 +1143,7 @@ impl ProcessCtx {
                     widest_lane: None,
                 }));
             }
-            match float_lane_rows(&model, at, lane, &decl) {
+            match counted_lane_rows(&model, at, lane, &decl) {
                 Ok((rows, _)) => {
                     total += u64::from(rows);
                     widest = widest.max(rows);
@@ -1139,7 +1163,7 @@ impl ProcessCtx {
         container_bytes: Vec<u8>,
         channels: Vec<Resource<Channel>>,
     ) -> Anyhow<Result<(), String>> {
-        let (embed, state, readout, mask, facts, input_bindings, float, readouts) = {
+        let (embed, state, readout, mask, facts, input_bindings, counted, readouts) = {
             // The elements of `embed`'s two channels: the ids, and the bounds
             // that split them into lanes.
             let bound = self.ctx().table.get(&this)?.bindings.embed;
@@ -1250,10 +1274,13 @@ impl ProcessCtx {
                 }
             }
             let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-            // A lane that carries state across fires (a kv cache or a
-            // recurrent state) is a sequence lane, fired by its stated sets;
-            // the float fire is a stateless lane's.
-            let float = if reads_kv || reads_state {
+            let binds_geometry =
+                embed.is_some() || state.as_ref().is_some_and(StateBinding::states_geometry);
+            let counted = match rows_counted(reads_kv, reads_state, binds_geometry) {
+                Ok(counted) => counted,
+                Err(error) => return Ok(Err(error)),
+            };
+            let counted = if !counted {
                 None
             } else if embeds {
                 let Some(ids) = embed_ids else {
@@ -1269,41 +1296,41 @@ impl ProcessCtx {
                 }
                 // A lane that embeds nothing counts its rows from its inputs;
                 // one that embeds counts its tokens, and carries its clips.
-                let mut floats = Vec::with_capacity(count);
+                let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
                     if decls[at].embeds {
-                        floats.push(FloatLane {
+                        counted_lanes.push(CountedLane {
                             rows: 0,
                             clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
                         });
                         continue;
                     }
-                    match float_lane_rows(&model, at, lane, &decls[at]) {
-                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                    match counted_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => counted_lanes.push(CountedLane { rows, clips }),
                         Err(error) => return Ok(Err(error)),
                     }
                 }
-                Some(FloatPass {
-                    lanes: floats,
+                Some(CountedPass {
+                    lanes: counted_lanes,
                     embed: true,
                 })
             } else {
-                let mut floats = Vec::with_capacity(count);
+                let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
-                    match float_lane_rows(&model, at, lane, &decls[at]) {
-                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                    match counted_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => counted_lanes.push(CountedLane { rows, clips }),
                         Err(error) => return Ok(Err(error)),
                     }
                 }
-                let total: u64 = floats.iter().map(|lane| u64::from(lane.rows)).sum();
+                let total: u64 = counted_lanes.iter().map(|lane| u64::from(lane.rows)).sum();
                 if total > max_rows as u64 {
                     return Ok(Err(format!(
                         "this pass's lanes bind {total} rows; one fire carries at most \
                          {max_rows} (`model.max-pass-rows()`)"
                     )));
                 }
-                Some(FloatPass {
-                    lanes: floats,
+                Some(CountedPass {
+                    lanes: counted_lanes,
                     embed: false,
                 })
             };
@@ -1331,7 +1358,7 @@ impl ProcessCtx {
                 pass.bindings.mask,
                 facts,
                 input_bindings,
-                float,
+                counted,
                 readouts,
             )
         };
@@ -1339,9 +1366,9 @@ impl ProcessCtx {
             let t0 = crate::rt::Instant::now();
             // A pass over the kv registers one program for every prompt
             // length: its per-row channels are declared at the rows one fire
-            // binds (`model.max-pass-rows()`). A float pass counts its rows
-            // from its channels' lengths, so keeps them.
-            let rows = match float {
+            // binds (`model.max-pass-rows()`). A pass whose rows the host
+            // counts counts them from its channels' lengths, so keeps them.
+            let rows = match counted {
                 Some(_) => None,
                 None => Some(
                     u32::try_from(crate::engine::get_spec(0)?.limits.max_forward_tokens)
@@ -1495,7 +1522,7 @@ impl ProcessCtx {
                 .map(|state| state.lanes.clone())
                 .unwrap_or_default();
             let (kv_lanes, rs_reps) = self.lane_parts(&lanes)?;
-            // A seatless float pass binds on its process's engine.
+            // A seatless pass binds on its process's engine.
             let engine = match kv_lanes.first() {
                 Some(&rep) => super::working_set::kv_of(self, rep)?.engine,
                 None => crate::planner::engine_of(self.id()),
@@ -1504,7 +1531,7 @@ impl ProcessCtx {
             // host-evaluated says why, by name, and its fires are counted; one
             // whose device class the engine cannot read is refused by name
             // (`pipeline::fire::host_geometry`).
-            let (devgeo, decode_envelope, geometry_class, host_geometry) = if float.is_none() {
+            let (devgeo, decode_envelope, geometry_class, host_geometry) = if counted.is_none() {
                 use crate::pipeline::fire::{geometry as fire_geometry, host_geometry};
                 let spec = crate::engine::get_spec(engine)?;
                 let taint = prog.geometry_taint();
@@ -1635,7 +1662,7 @@ impl ProcessCtx {
                     Ok(bytes) => bytes,
                     Err(e) => return Ok(Err(format!("pipeline: channel {dense} seed: {e}"))),
                 };
-                if float.is_some() || prog.shadow_plan().needs_channel(dense as u32) {
+                if counted.is_some() || prog.shadow_plan().needs_channel(dense as u32) {
                     instance_seeds.push(crate::pipeline::instance::ChannelSeed {
                         channel: dense as u32,
                         data: bytes.clone(),
@@ -1695,9 +1722,9 @@ impl ProcessCtx {
                     // The ports the program computes on the device: the
                     // engine's to resolve, and no others.
                     decode_envelope.unwrap_or(PortMask::NONE),
-                    // A float pass reads out every row it embeds, through the
-                    // engine's readout landing: no store bounds its bind.
-                    float.is_some(),
+                    // A pass whose rows the host counts reads out every row it
+                    // embeds, through the engine's readout landing: no store bounds its bind.
+                    counted.is_some(),
                 ),
             )
             .await
@@ -1780,7 +1807,7 @@ impl ProcessCtx {
                 host_geometry,
                 host_shadow,
                 facts,
-                float,
+                counted,
                 closed: false,
             };
             if let Err(error) = self.ctx().table.get_mut(&this)?.attach_bound(bound) {
@@ -2122,6 +2149,27 @@ mod tests {
             mask: 0,
             readers: Vec::new(),
         }
+    }
+
+    /// A wan2 VAE lane (a recurrent frame cache, its clips' rows, no
+    /// geometry) is counted by the host, one slot a fire, as before a state
+    /// made a lane a sequence lane; mimi's transformer lane (kv, its frames
+    /// a row input, positions and slots bound) and a one-GDN LM (a state,
+    /// its tokens embedded) place their rows by what they bind.
+    #[test]
+    fn a_lane_binding_no_geometry_has_its_rows_counted_by_the_host() {
+        use super::rows_counted;
+        // A stateless pass: the float fire.
+        assert_eq!(rows_counted(false, false, false), Ok(true));
+        assert_eq!(rows_counted(false, false, true), Ok(true));
+        // wan2's VAE lane.
+        assert_eq!(rows_counted(false, true, false), Ok(true));
+        // mimi's transformer lane.
+        assert_eq!(rows_counted(true, false, true), Ok(false));
+        // The one-GDN LM.
+        assert_eq!(rows_counted(false, true, true), Ok(false));
+        let why = rows_counted(true, false, false).unwrap_err();
+        assert!(why.contains("binds no geometry"), "{why}");
     }
 
     #[test]
