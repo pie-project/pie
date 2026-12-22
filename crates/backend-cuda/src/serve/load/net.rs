@@ -56,17 +56,78 @@ pub(super) fn voxel_scratch(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Served {
     /// The largest lane each voxel class carries, in voxels of the input
-    /// it reads: `(class, input, voxels)` ([`lane_carries`]).
+    /// it reads: `(class, input, voxels)` ([`lane_carries`]). An inner
+    /// class's seat, said, not compared.
     pub(super) lanes: Vec<(usize, String, u64)>,
+    /// The largest request each reading admits end to end, in voxels of
+    /// the input read: its narrowest class's ([`readings`]).
+    pub(super) readings: Vec<(String, u64)>,
     /// The sequences the load seats at once.
     pub(super) slots: u32,
     /// The clips one fire carries.
     pub(super) clips: u32,
     /// The longest sequence.
     pub(super) context: u32,
-    /// The cache room the fit leaves, where the load fits its pages to it
-    /// (its pages, in bytes): `None` where the profile states them.
-    pub(super) room: Option<u64>,
+    /// The cache room the fit leaves beside its working set and seat (its
+    /// pages, in bytes).
+    pub(super) room: u64,
+}
+
+/// The largest request each reading admits end to end: each voxel input a
+/// class reads is a reading (a root, a route of its own: the host learns
+/// no routes), its request no larger than the narrowest class reading it
+/// carries (`carries`, [`lane_carries`], all in voxels of that input). A
+/// class reading no input states (one sized from what the others leave)
+/// is a reading of its own. Where the program does not show that one
+/// class takes what another makes, they are two readings.
+pub(super) fn readings(
+    classes: &[super::VoxelClass],
+    carries: &[(usize, String, u64)],
+    inputs: &[GuestInput],
+) -> Vec<(String, u64)> {
+    let carried = |class: usize| {
+        (carries.iter())
+            .find(|(at, ..)| *at == class)
+            .map_or(0, |(.., carries)| *carries)
+    };
+    let mut ids: Vec<usize> = classes
+        .iter()
+        .flat_map(|c| c.read.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let read = ids.into_iter().map(|id| {
+        let name = inputs.get(id).map_or_else(
+            || format!("input {id}"),
+            |input| format!("`{}`", input.name),
+        );
+        let most = (classes.iter())
+            .filter(|c| c.read.contains(&id))
+            .map(|c| carried(c.class))
+            .min()
+            .unwrap_or(0);
+        (name, most)
+    });
+    let silent = (classes.iter()).filter(|c| c.read.is_empty()).map(|c| {
+        (
+            format!("class {} (`{}`)", c.class, c.input),
+            carried(c.class),
+        )
+    });
+    read.chain(silent).collect()
+}
+
+/// The cache room below which a load's own fit turns a request away: where
+/// every pass its program reads whole states its length (a picture's
+/// text), the prompts of every picture one fire carries (`clips`, each
+/// lane of a guided pair among them, its passes' lengths summed,
+/// `picture` bytes a clip); else main's sequences at the context
+/// (`sequences` bytes: speech, listening, chat). One place for it: a
+/// ruling that moves the bar moves it here.
+pub(super) fn pages_bar(picture: Option<u64>, clips: u32, sequences: u64) -> u64 {
+    picture.map_or(sequences, |picture| {
+        picture.saturating_mul(u64::from(clips))
+    })
 }
 
 /// The largest lane each voxel class carries under a fit seating it at
@@ -113,22 +174,22 @@ pub(super) fn lane_carries(
 }
 
 /// What `ours` serves below `main` that a request can be refused on, said
-/// with both figures; `None` where it serves no less on any. A class's
-/// largest lane, the sequences seated at once, the clips a fire carries and
-/// the context each count below main's. The cache room counts only below
-/// what a request could be refused for: main's, or `kv_bar`, its slots'
-/// worth of the most kv a lane keeps, where that is less (a few pages
-/// fewer on a load whose lanes keep little turn no request away).
-pub(super) fn worse(ours: &Served, main: &Served, kv_bar: u64) -> Option<String> {
+/// with both figures; `None` where it serves no less on any. Each
+/// reading's largest request (an inner class's seat lower is no loss where
+/// the request it serves is not), the sequences seated at once, the clips
+/// a fire carries and the context each count below main's. The cache room
+/// counts only below what a request could be refused for: main's, or
+/// `bar` ([`pages_bar`]) where that is less (a few pages fewer on a load
+/// whose lanes keep little turn no request away).
+pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
     let mut lower = Vec::new();
-    for (class, input, carries) in &main.lanes {
-        let own = (ours.lanes.iter())
-            .find(|(at, ..)| at == class)
-            .map_or(0, |(.., carries)| *carries);
-        if own < *carries {
+    for (reading, admits) in &main.readings {
+        let own = (ours.readings.iter())
+            .find(|(at, _)| at == reading)
+            .map_or(0, |(_, admits)| *admits);
+        if own < *admits {
             lower.push(format!(
-                "voxel class {class} (`{input}`)'s largest lane, {own} voxels against main's \
-                 {carries}"
+                "reading {reading}'s largest request, {own} voxels against main's {admits}"
             ));
         }
     }
@@ -141,14 +202,12 @@ pub(super) fn worse(ours: &Served, main: &Served, kv_bar: u64) -> Option<String>
             lower.push(format!("{what}, {own} against main's {main}"));
         }
     }
-    if let (Some(own), Some(theirs)) = (ours.room, main.room)
-        && own < theirs.min(kv_bar)
-    {
+    if ours.room < main.room.min(bar) {
         lower.push(format!(
-            "cache room, {} MiB against main's {} MiB (its slots' kv, {} MiB)",
-            own >> 20,
-            theirs >> 20,
-            kv_bar >> 20
+            "cache room, {} MiB against main's {} MiB (the bar, {} MiB)",
+            ours.room >> 20,
+            main.room >> 20,
+            bar >> 20
         ));
     }
     (!lower.is_empty()).then(|| lower.join("; "))
@@ -156,7 +215,7 @@ pub(super) fn worse(ours: &Served, main: &Served, kv_bar: u64) -> Option<String>
 
 #[cfg(test)]
 mod tests {
-    use super::{Served, lane_carries, worse};
+    use super::{Served, lane_carries, readings, worse};
     use crate::serve::load::VoxelClass;
     use poem_exec::feeds::VoxelNeed;
     use poem_ir::RowCount;
@@ -164,10 +223,14 @@ mod tests {
     fn served() -> Served {
         Served {
             lanes: vec![(0, "latents".into(), 4096), (1, "decoded".into(), 1 << 20)],
+            readings: vec![
+                ("`latents`".into(), 4096),
+                ("class 1 (`decoded`)".into(), 1 << 20),
+            ],
             slots: 8,
             clips: 4,
             context: 4096,
-            room: Some(8 << 30),
+            room: 8 << 30,
         }
     }
 
@@ -179,14 +242,14 @@ mod tests {
         let main = served();
         assert_eq!(worse(&main, &main, u64::MAX), None);
         let mut more = served();
-        more.lanes[0].2 *= 2;
+        more.readings[0].1 *= 2;
         more.slots += 1;
-        more.room = Some(16 << 30);
+        more.room = 16 << 30;
         assert_eq!(worse(&more, &main, u64::MAX), None);
         type Lower = fn(&mut Served);
         let lowered: [(&str, Lower); 5] = [
-            ("latents", |s| s.lanes[0].2 -= 1),
-            ("decoded", |s| s.lanes[1].2 = 0),
+            ("latents", |s| s.readings[0].1 -= 1),
+            ("decoded", |s| s.readings[1].1 = 0),
             ("sequences", |s| s.slots -= 1),
             ("clips", |s| s.clips -= 1),
             ("context", |s| s.context /= 2),
@@ -198,28 +261,73 @@ mod tests {
             assert!(said.contains(what), "{what}: {said}");
             assert!(!said.contains(';'), "only {what}: {said}");
         }
-        // a class main seats that the load's own fit does not carry at all
+        // a reading main admits that the load's own fit does not at all
         let mut ours = served();
-        ours.lanes.pop();
+        ours.readings.pop();
         assert!(worse(&ours, &main, u64::MAX).is_some_and(|said| said.contains("decoded")));
     }
 
-    /// Fewer pages count only below what a request could be refused for:
-    /// main's slots' worth of the most kv a lane keeps (a picture model's
-    /// text), or main's own room where that is less.
+    /// A request is held by its narrowest class: an inner class seated
+    /// below main's rows is no loss where the request it serves is larger
+    /// (krea2 on an L40S: its latents' class at 14476 rows against main's
+    /// 65536, its patches at 9742 tokens against main's 128). Its seat is
+    /// said, not compared.
     #[test]
-    fn fewer_pages_net_a_fit_only_below_its_slots_kv() {
+    fn an_inner_class_lower_under_a_larger_request_stays_on_ours() {
+        let input = |name: &str| poem_ir::GuestInput {
+            name: name.into(),
+            rows: None,
+            lanes: None,
+        };
+        let inputs = [input("latents")];
+        let classes = [
+            class(0, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
+            class(1, Some(VoxelNeed::PerLane(1 << 20)), vec![0]),
+        ];
+        // main: every class at R = 65536 rows beside a 128-token top
+        let main_lanes = lane_carries(&classes, &[65536, 65536], 128, &inputs, &[]);
+        // ours: the patch class wide, the inner class narrower than R
+        let own_lanes = lane_carries(&classes, &[65536, 14476 * 2], 9742, &inputs, &[]);
+        assert!(
+            own_lanes[1].2 < main_lanes[1].2,
+            "{own_lanes:?} {main_lanes:?}"
+        );
+        let main = Served {
+            readings: readings(&classes, &main_lanes, &inputs),
+            lanes: main_lanes,
+            ..served()
+        };
+        let ours = Served {
+            readings: readings(&classes, &own_lanes, &inputs),
+            lanes: own_lanes,
+            ..served()
+        };
+        assert_eq!(main.readings, vec![("`latents`".to_string(), 512)]);
+        assert_eq!(ours.readings, vec![("`latents`".to_string(), 14476)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        // and the request narrower is netted
+        assert!(worse(&main, &ours, u64::MAX).is_some());
+    }
+
+    /// Fewer pages count only below what a request could be refused for
+    /// ([`super::pages_bar`]): the prompts of every picture one fire
+    /// carries, where the text's length is stated, else main's sequences
+    /// at the context; or main's own room where that is less.
+    #[test]
+    fn fewer_pages_net_a_fit_only_below_its_bar() {
         let main = served();
         let mut ours = served();
-        ours.room = Some(7 << 30);
-        assert_eq!(worse(&ours, &main, 1 << 30), None);
-        let said = worse(&ours, &main, u64::MAX).unwrap_or_default();
+        ours.room = 7 << 30;
+        // four pictures' prompts of 64 MiB each
+        let bar = super::pages_bar(Some(64 << 20), ours.clips, u64::MAX);
+        assert_eq!(bar, 256 << 20);
+        assert_eq!(worse(&ours, &main, bar), None);
+        // no stated length: main's sequences at the context
+        let bar = super::pages_bar(None, ours.clips, 8 << 30);
+        let said = worse(&ours, &main, bar).unwrap_or_default();
         assert!(said.contains("cache room"), "{said}");
-        ours.room = Some(512 << 20);
-        assert!(worse(&ours, &main, 1 << 30).is_some());
-        // a profile stating its pages fits none
-        ours.room = None;
-        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        ours.room = 128 << 20;
+        assert!(worse(&ours, &main, super::pages_bar(Some(64 << 20), 4, 0)).is_some());
     }
 
     fn class(class: usize, need: Option<VoxelNeed>, read: Vec<usize>) -> VoxelClass {

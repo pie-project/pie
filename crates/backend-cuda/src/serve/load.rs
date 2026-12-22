@@ -927,9 +927,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // the rows its voxel input states, or what a class it reads from or
     // feeds needs), grown; one that states nothing is fitted from what they
     // leave, its floor a voxel a clip, grown ([`clip_floor`]).
-    // (and the most kv one lane keeps: its text's length where every pass
-    // its program reads whole states one, else the context)
-    let classes_at = |tokens: u32| -> Result<(Vec<VoxelClass>, u32, u32)> {
+    // (and the lengths of the passes its program reads whole, where every
+    // one states its own: a picture's texts)
+    let classes_at = |tokens: u32| -> Result<(Vec<VoxelClass>, u32, Option<Vec<u32>>)> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
                 let plan = poem_compiler::compile_axes(
@@ -944,18 +944,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     .filter(|class| class.voxel_rows.is_none())
                     .filter_map(|class| class.whole)
                     .collect();
-                let lane_kv = match wholes
-                    .iter()
-                    .map(|whole| whole.positions)
-                    .collect::<Option<Vec<_>>>()
-                {
-                    Some(lengths) if !lengths.is_empty() => lengths
-                        .into_iter()
-                        .max()
-                        .unwrap_or(boot.context)
-                        .min(boot.context),
-                    _ => boot.context,
-                };
+                let lengths = (wholes.iter())
+                    .map(|whole| whole.positions.map(|rows| rows.min(boot.context)))
+                    .collect::<Option<Vec<u32>>>()
+                    .filter(|lengths| !lengths.is_empty());
                 let fitted = classes
                     .classes
                     .iter()
@@ -977,9 +969,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         }
                     })
                     .collect();
-                (fitted, uncut, lane_kv)
+                (fitted, uncut, lengths)
             }
-            _ => (Vec::new(), 0, boot.context),
+            _ => (Vec::new(), 0, None),
         })
     };
     let own = (|| -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
@@ -1313,10 +1305,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     Ok((tokens, voxels, stated_classes, seated))
     })();
-    // A fit as the load serves it: the sequences it seats and the clips a
-    // fire carries, fitted to the cache room it leaves where the profile
-    // states no slots, and what a request can be refused on under it
-    // ([`net::Served`]).
+    // A fit as the load serves it: the cache room it leaves, the sequences
+    // it seats and the clips a fire carries (fitted to that room where the
+    // profile states no slots), and what a request can be refused on under
+    // it ([`net::Served`]).
     type Seated = Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)>;
     let served_of = |tokens: u32,
                      mut voxels: Option<poem_compiler::VoxelLadder>,
@@ -1324,15 +1316,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      after_weights: u64,
                      classes: &[VoxelClass],
                      seated: &Seated| {
-        let room = (boot.slots == 0).then(|| {
+        let room = {
             let seat = voxels.as_ref().map_or(0, |ladder| {
                 crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
             });
             after_weights
                 .saturating_sub(working(tokens, &voxels))
                 .saturating_sub(seat)
-        });
-        let slots = room.map_or(boot.slots, |room| {
+        };
+        let slots = if boot.slots == 0 {
             poem_compiler::fit_frame_slots(
                 &boot.trace,
                 voxels.as_mut(),
@@ -1340,7 +1332,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 engine::fit::least_state_slots(1),
                 boot.runahead.frames_in_flight,
             )
-        });
+        } else {
+            boot.slots
+        };
         let rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
             let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
             (0..count)
@@ -1351,8 +1345,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 })
                 .collect()
         });
+        let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated);
         let served = net::Served {
-            lanes: net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated),
+            readings: net::readings(classes, &lanes, &boot.trace.inputs),
+            lanes,
             slots,
             clips: voxels.as_ref().map_or(0, |ladder| ladder.max_clips),
             context: boot.context,
@@ -1366,7 +1362,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_fit = match &net_top {
         Some((tokens, _, after_weights, ..)) => {
             let _net = tracing::info_span!("net").entered();
-            let (classes, _, lane_kv) = classes_at(*tokens)?;
+            let (classes, _, lengths) = classes_at(*tokens)?;
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
@@ -1387,25 +1383,39 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &classes,
                 &Vec::new(),
             );
-            // A lane's kv at most: its text's length where every pass the
-            // program reads whole states one, else the context; main's
-            // sequences' worth of it is what fewer pages could refuse.
-            let lane = Paging::of(boot.page_size, lane_kv, boot.slots, 1)?;
-            let kv_bar = crate::store::least_sequence_bytes(&boot.trace, lane)?
-                .saturating_mul(u64::from(slots));
-            Some((rows, voxels, slots, served, kv_bar))
+            // What fewer pages could turn away ([`net::pages_bar`]): a
+            // picture's prompts, its texts' stated lengths summed, a clip;
+            // else main's sequences at the context.
+            let sequence = |tokens: u32| -> Result<u64> {
+                let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
+                crate::store::least_sequence_bytes(&boot.trace, paging)
+            };
+            let picture = match lengths {
+                Some(lengths) => {
+                    Some((lengths.iter().map(|&length| sequence(length))).sum::<Result<u64>>()?)
+                }
+                None => None,
+            };
+            let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
+            Some((rows, voxels, slots, served, picture, sequences))
         }
         None => None,
     };
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
-        (Ok((tokens, voxels, classes, seated)), Some((r, net_voxels, net_slots, main, kv_bar))) => {
+        (
+            Ok((tokens, voxels, classes, seated)),
+            Some((r, net_voxels, net_slots, main, picture, sequences)),
+        ) => {
             let (voxels, slots, ours) =
                 served_of(tokens, voxels, &working, after_weights, &classes, &seated);
+            let bar = net::pages_bar(picture, ours.clips, sequences);
             tracing::info!(
-                "the voxel fit serves {ours:?}; main's (the net, {r} rows a class) {main:?}"
+                "the voxel fit serves {ours:?}; main's (the net, {r} rows a class) {main:?}; \
+                 the cache room's bar {} MiB",
+                bar >> 20
             );
-            match net::worse(&ours, &main, kv_bar) {
+            match net::worse(&ours, &main, bar) {
                 None => (tokens, voxels, slots, seated, false),
                 Some(lower) => {
                     tracing::warn!(
