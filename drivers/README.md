@@ -82,7 +82,7 @@ template of its own.
 | `ernie5` | `driver = "invoke.wasm"` | |
 | `falcon` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
 | `falcon(size=7b_instruct)` | `driver = "turns.wasm"` | |
-| `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`); long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
+| `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`), where a sampled turn can hold a pause of many seconds, as the release's own does; long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
 | `florence2` | `driver = "florence.wasm"` | |
 | `flux(size=dev)` | `driver = "latent.wasm"` | |
 | `flux(size=schnell)` | `driver = "latent.wasm"` | |
