@@ -181,8 +181,8 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
 
 /// The token and lane budgets fitted to what the card has with the weights
 /// resident. What a fire's working set takes at those budgets (the
-/// activation arena, the attention workspaces, the decoded-weight tiles, the
-/// guests' programs and the readout indices) is held to half of the card
+/// activation arena, the attention workspaces, its sparse indices' scores,
+/// the decoded-weight tiles, the guests' programs and the readout indices) is held to half of the card
 /// past the weights, the half `bake` sizes the token budget against before
 /// the weights are down, and to what leaves one sequence beside it. The
 /// tile yields first, held to the widest plane fired at token rows (a plane
@@ -280,6 +280,11 @@ pub(super) fn refit(
                 device.toggles(),
                 &schedule_streams(&boot.trace, &compiled),
             )?)
+            .saturating_add(crate::inputs::index_scores_bytes(
+                &boot.trace,
+                tokens,
+                boot.context,
+            ))
             .saturating_add(tiles)
             .saturating_add(
                 u64::from(lanes)

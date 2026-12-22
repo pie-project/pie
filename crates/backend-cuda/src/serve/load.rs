@@ -657,6 +657,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 )
                 .map_err(|e| e.to_string())?,
             )
+            .saturating_add(crate::inputs::index_scores_bytes(
+                &boot.trace,
+                tokens,
+                boot.context,
+            ))
             .saturating_add(windowed);
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
         Ok((bytes, launches))
