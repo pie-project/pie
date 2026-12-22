@@ -26,6 +26,9 @@ def _gdn_gates(call, dev):
     if v_heads <= 0:
         return None
     ba_is_f32 = 1 if call.dtype("ba") == dtype.f32 else 0
+    for w in ("dt_bias", "a_log"):
+        if call.has(w) and call.dtype(w) not in (dtype.f32, dtype.bf16):
+            return None
     dt_is_f32 = 1 if (call.has("dt_bias") and call.dtype("dt_bias") == dtype.f32) else 0
     alog_is_f32 = 1 if (call.has("a_log") and call.dtype("a_log") == dtype.f32) else 0
     block_x = 32 if v_heads <= 32 else (64 if v_heads <= 64 else 128)

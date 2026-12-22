@@ -1949,6 +1949,9 @@ mod tests {
                             .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
                         call.attrs.insert("kv_cells".into(), BoundAttr::U32(1024));
                     }
+                    "fused.merge_lse" => {
+                        call.dtypes.insert("lse".into(), Dtype::F32);
+                    }
                     "fused.norm_gate" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "scale", Dtype::Bf16, 1, 512);

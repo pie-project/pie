@@ -87,7 +87,7 @@ def _pat_rmsnorm_gated(weighted, act):
     def trace(p):
         p.free("value")
         p.free("axis")
-        x = p.rows("x", W)
+        x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
         w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
@@ -149,7 +149,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
@@ -247,7 +247,7 @@ def _pat_modulate(form, slices, by_lane):
             m = p.tensor("m", ["lanes", m_width], dtype.f32)
             lanes = p.indices("lane_of_row")
         else:
-            m = p.rows("m", m_width)
+            m = p.rows("m", m_width, dtype.f32)
             lanes = None
         y = modulate(x, m, lanes, form)
         p.export("y", y)
@@ -333,8 +333,8 @@ def _pat_hc_fold_pre_shifted(p):
     streams = hc_fold(
         p.rows("x", W),
         p.rows("residual", 4 * W),
-        p.rows("post_in", 4),
-        p.rows("comb_in", 16),
+        p.rows("post_in", 4, dtype.f32),
+        p.rows("comb_in", 16, dtype.f32),
     )
     p.export("folded", streams)
     _shifted_pre(p, streams)
@@ -392,8 +392,8 @@ def _pat_hc_fold(p):
     y = hc_fold(
         p.rows("x", W),
         p.rows("streams", 4 * W),
-        p.rows("post_mix", 4),
-        p.rows("comb_mix", 16),
+        p.rows("post_mix", 4, dtype.f32),
+        p.rows("comb_mix", 16, dtype.f32),
     )
     p.export("y", y)
 

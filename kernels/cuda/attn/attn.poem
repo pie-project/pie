@@ -30,7 +30,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, theta, rotary.partial(rotary_dim, span = span), k = k
             )
-            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
             p.export("q", q)
             return
         eps = p.f32("eps")
@@ -53,7 +53,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, p.f32("theta"), rotary.partial(rotary_dim, span = span), k = k
             )
-        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
         p.export("q", q)
     return trace
 
@@ -110,7 +110,7 @@ def _pat_pool_attention(selected, rotated, floored):
         if selected:
             po, plse = ops.attn.pool_lse(
                 q, positions, requests, entries, ratio, heads, d, sm_scale,
-                p.rows("selection", W), p.u32("top_k"),
+                p.rows("selection", W, dtype.i32), p.u32("top_k"),
             )
         else:
             po, plse = ops.attn.pool_lse(
@@ -775,6 +775,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
 
     has_sinks = (sink_slot != "") and call.has(sink_slot)
     sink_is_f32 = has_sinks and (call.dtype(sink_slot) == dtype.f32)
+    if has_sinks and not sink_is_f32 and call.dtype(sink_slot) != dtype.bf16:
+        return None
     has_lse = (lse_slot != "") and call.has(lse_slot)
     out_arg = OUT(out_slot, offset = False)
     lse_arg = OUT(lse_slot, offset = False) if has_lse else NULL_PTR
@@ -1387,6 +1389,8 @@ def _mla_latents_bf16(call, dev):
     if rank <= 0 or rank >= total:
         return None
     eps = call.attr("eps", 1e-6)
+    if call.has("weight") and call.dtype("weight") not in (dtype.f32, dtype.bf16):
+        return None
     w_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
     block_x = 128 if rank <= 256 else 256
     return launch(
@@ -3626,6 +3630,10 @@ def _qkv_fused_write(call, dev):
 
     hnd_layout = call.attr("kv_layout_hnd", False)
     pages_s = ", __nv_fp8_e4m3" if kv_fp8 else ""
+    # (the norms' gains are read as bf16)
+    for gain in ("q_norm", "k_norm"):
+        if call.has(gain) and call.dtype(gain) != dtype.bf16:
+            return None
     q_w_arg = IN("q_norm", offset = False) if call.has("q_norm") else NULL_PTR
     k_w_arg = IN("k_norm", offset = False) if call.has("k_norm") else NULL_PTR
     pos_arg = IN("positions", offset = False) if call.has("positions") else NULL_PTR

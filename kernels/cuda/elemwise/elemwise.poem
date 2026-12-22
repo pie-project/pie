@@ -91,7 +91,7 @@ def _pat_rmsnorm_gated(weighted, act):
     def trace(p):
         p.free("value")
         p.free("axis")
-        x = p.rows("x", W)
+        x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
         w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
@@ -137,7 +137,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
@@ -224,7 +224,7 @@ def _pat_modulate(form, slices, by_lane):
             m = p.tensor("m", ["lanes", m_width], dtype.f32)
             lanes = p.indices("lane_of_row")
         else:
-            m = p.rows("m", m_width)
+            m = p.rows("m", m_width, dtype.f32)
             lanes = None
         y = modulate(x, m, lanes, form)
         p.export("y", y)
@@ -261,8 +261,8 @@ def _pat_hc_fold_pre(p):
     streams = hc_fold(
         p.rows("x", W),
         p.rows("residual", 4 * W),
-        p.rows("post_in", 4),
-        p.rows("comb_in", 16),
+        p.rows("post_in", 4, dtype.f32),
+        p.rows("comb_in", 16, dtype.f32),
     )
     p.export("folded", streams)
     normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
@@ -365,8 +365,8 @@ def _pat_hc_fold(p):
     y = hc_fold(
         p.rows("x", W),
         p.rows("streams", 4 * W),
-        p.rows("post_mix", 4),
-        p.rows("comb_mix", 16),
+        p.rows("post_mix", 4, dtype.f32),
+        p.rows("comb_mix", 16, dtype.f32),
     )
     p.export("y", y)
 
@@ -481,7 +481,7 @@ def _pat_norm_rope_pair(p):
     kn = rmsnorm(kv, p.weight("weight", [W]), 1e-5)
     k = ops.elemwise.rope(kn, positions, d, theta, rotary.last(rotary_dim))
     p.name("kv_y", k)
-    ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+    ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
 
 def _pat_norm_rope_last_append(u8_cache):
     def trace(p):
@@ -500,7 +500,7 @@ def _pat_norm_rope_last_append(u8_cache):
         cache = p.cache("cache")
         if u8_cache:
             p.require("cache", req(cache_dtype = dtype.u8))
-        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
     return trace
 
 def _pat_merge_lse(p):
@@ -1564,7 +1564,7 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _snake_bf16),
+        variant(when = {"x.dtype": dtype.bf16, "alpha.dtype": dtype.f32, "beta.dtype": dtype.f32}, configure = _snake_bf16),
     ],
 )
 
@@ -1596,6 +1596,8 @@ def _merge_lse_bf16(call, dev):
     hd = call.attr("head_dim", 64)
     if heads <= 0 or hd <= 0:
         return None
+    if call.has("lse") and call.dtype("lse") != dtype.f32:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_merge_lse_bf16",
@@ -1621,7 +1623,7 @@ kernel(
     stage = "pre",
     unconditional = False,
     variants = [
-        variant(when = {"o1.dtype": dtype.bf16}, configure = _merge_lse_bf16),
+        variant(when = {"o1.dtype": dtype.bf16, "lse1.dtype": dtype.f32, "lse2.dtype": dtype.f32}, configure = _merge_lse_bf16),
     ],
 )
 
@@ -2714,8 +2716,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base"],
     outs = ["x", "post", "comb"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates),
     ],
 )
 
@@ -2777,8 +2779,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base", "weight"],
     outs = ["post", "comb", "y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates_norm),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates_norm),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates_norm),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates_norm),
     ],
 )
 
@@ -2890,8 +2892,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base"],
     outs = ["y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_collapse),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_collapse),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_collapse),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_collapse),
     ],
 )
 
@@ -3143,7 +3145,7 @@ kernel(
     ins = ["streams", "plane", "scale", "base", "weight"],
     outs = ["post", "comb", "y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_pre),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_pre),
     ],
 )
 
@@ -3278,6 +3280,11 @@ def _fused_norm_gate(call, dev):
         return None
     has_scale = call.has("scale")
     has_next = call.has("next_weight") and call.has("z")
+    # (its weights are read at x's dtype)
+    if has_scale and call.dtype("scale") != dt:
+        return None
+    if has_next and call.dtype("next_weight") != dt:
+        return None
     eps = _a(call, "eps", "0", 1e-6)
     temperature = _a(call, "temperature", "1", 1.0)
     next_eps_v = _a(call, "next_eps", "2", 0.0)
