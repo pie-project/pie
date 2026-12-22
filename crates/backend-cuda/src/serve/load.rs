@@ -40,6 +40,23 @@ const CODE_DIR: &str = crate::disk::CUBINS;
 #[cfg(feature = "rocm")]
 const CODE_DIR: &str = crate::disk::CODE_OBJECTS;
 
+/// The snapshot rows a lane of `trace` lands in a fire on `device`
+/// ([`crate::store::rs::snapshots`]): what the recurrent pool reserves for
+/// and the voxel fit prices the scans' chunk slots at.
+fn snapshots_of(trace: &poem_ir::Trace, device: &crate::device::Context) -> u32 {
+    crate::store::rs::snapshots(trace, |k_dim| {
+        #[cfg(not(feature = "rocm"))]
+        {
+            crate::kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
+        }
+        #[cfg(feature = "rocm")]
+        {
+            let _ = (device, k_dim);
+            true
+        }
+    })
+}
+
 pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A load lays its own buffers from its first, whatever this thread
     // served before: a second load on a thread that served (a worker
@@ -630,6 +647,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
     let workspace_mb = device.ctx().tuning().gemm_workspace_mb();
+    let snapshots = snapshots_of(&boot.trace, &device);
     let laid = |tokens: u32,
                 voxels: &Option<poem_compiler::VoxelLadder>|
      -> std::result::Result<(u64, u32), String> {
@@ -651,6 +669,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &budgets,
                 &packs,
                 workspace_mb,
+                snapshots,
             ))
             .saturating_add(
                 crate::inputs::attention_workspace_bytes(
@@ -1844,17 +1863,7 @@ impl Shell {
         }
         let predicate = crate::store::rs::Predicate::reserve(
             boot.budget.max_lanes,
-            crate::store::rs::snapshots(&boot.trace, |k_dim| {
-                #[cfg(not(feature = "rocm"))]
-                {
-                    crate::kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
-                }
-                #[cfg(feature = "rocm")]
-                {
-                    let _ = k_dim;
-                    true
-                }
-            }) > 0,
+            snapshots_of(&boot.trace, &device) > 0,
             pools.ids_a_lane(),
         )?;
         pools.seat_tables(
@@ -2387,6 +2396,7 @@ impl Shell {
                 &shell.budgets,
                 &shell.packs,
                 shell.device.ctx().tuning().gemm_workspace_mb(),
+                shell.rs_snapshots(),
             );
             let past = walk_past_ledger(&walked.slabs, &ledger);
             if !past.is_empty() {

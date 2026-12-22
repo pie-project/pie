@@ -420,12 +420,13 @@ pub fn matmul(
     let scratch = |name, bytes: u64| -> Result<u64, Error> {
         Ok(ctx.scratch_stream(op, name, usize::try_from(bytes).unwrap_or(usize::MAX))? as u64)
     };
-    let xq = scratch("linear.lt_fp8_x", u64::from(mpad) * u64::from(k))?;
-    let xs = scratch("linear.lt_fp8_xs", u64::from(blocks) * u64::from(mpad) * 4)?;
+    let [(x_name, x_bytes), (xs_name, xs_bytes), (d_name, d_bytes)] = super::fp8_slabs(m, n, k);
+    let xq = scratch(x_name, x_bytes)?;
+    let xs = scratch(xs_name, xs_bytes)?;
     let d = if mpad == m {
         y.ptr
     } else {
-        scratch("linear.lt_fp8_d", u64::from(mpad) * u64::from(n) * 2)?
+        scratch(d_name, d_bytes)?
     };
     let lanes = u64::from(mpad) * u64::from(blocks) * 16;
     ctx.fire(
@@ -600,9 +601,10 @@ pub fn matmul_mx(
     let scratch = |name, bytes: u64| -> Result<u64, Error> {
         Ok(ctx.scratch_stream(op, name, usize::try_from(bytes).unwrap_or(usize::MAX))? as u64)
     };
-    let xq = scratch(super::LT_MX_X, u64::from(mpad) * u64::from(k))?;
-    let atom_bytes = (mpad / 128) as usize * (k / 128) as usize * 512;
-    let xs = act_quant::atoms_of(ctx, op, super::LT_MX_XS, atom_bytes)?;
+    let [(x_name, x_bytes), (xs_name, xs_bytes), (d_name, d_bytes)] = super::mx_slabs(m, n, k);
+    let xq = scratch(x_name, x_bytes)?;
+    let atom_bytes = usize::try_from(xs_bytes).unwrap_or(usize::MAX);
+    let xs = act_quant::atoms_of(ctx, op, xs_name, atom_bytes)?;
     act_quant::quantize(
         ctx,
         op,
@@ -625,7 +627,7 @@ pub fn matmul_mx(
         run(
             ctx, op, handle, &main, workspace, codes, atoms, xq, xs, y.ptr, y, whole, whole, n, k,
         )?;
-        let d = scratch(super::LT_MX_D, 128 * u64::from(n) * 2)?;
+        let d = scratch(d_name, d_bytes)?;
         let mut tail = Tensor::new(
             y.ptr + u64::from(whole) * u64::from(n) * 2,
             m - whole,
@@ -657,7 +659,8 @@ pub fn matmul_mx(
     let d = if mpad == m {
         y.ptr
     } else {
-        scratch(super::LT_MX_D, u64::from(mpad) * u64::from(n) * 2)?
+        // Fewer than 128 rows: the one tile is the padded rows.
+        scratch(d_name, d_bytes)?
     };
     run(
         ctx, op, handle, &plan, workspace, codes, atoms, xq, xs, d, y, m, mpad, n, k,

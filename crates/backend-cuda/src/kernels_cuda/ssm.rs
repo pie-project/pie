@@ -55,6 +55,8 @@ impl FoldKernel {
         .load()
     }
 }
+#[cfg(test)]
+pub(crate) use gdn_chunk::chunk_slots;
 #[cfg_attr(not(feature = "device"), allow(unused_imports))]
 pub(crate) use gdn_chunk::stated_scratch as gdn_stated_scratch;
 pub use gdn_chunk::{

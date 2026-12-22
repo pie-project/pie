@@ -187,8 +187,7 @@ fn gated_delta_chunked_fla(
     seated(op, state, "ssm_gdn_chunk", true, true, true)?;
     let rows = state.rows(op, state.slab, state.slot_stride_elems, shape.v_heads)?;
     let (k_dim, v_dim, v_heads, k_heads) = (shape.k_dim, shape.v_dim, shape.v_heads, shape.k_heads);
-    // A snapshot cuts a lane's chunk where it lands: one more chunk slot each.
-    let slots = shape.n.div_ceil(CH) + lanes + state.snapshots.count;
+    let slots = chunk_slots(shape.n, lanes, state.snapshots.count);
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     let padded = Delta {
         n: shape.n + CH,
@@ -804,16 +803,25 @@ fn gated_delta_chunked_inner(
     )
 }
 
-/// The scratch planes a gated-delta recurrence over `n` rows of at most
-/// `lanes` lanes lays, by name, each at the most any of its walks asks
-/// (the staged prep's, the fused and split chunk walks', the wide f32
-/// landing's and the head repeat's): what its dispatch states, so what a
-/// voxel fit counts beside the slabs a fire's walk lays. A lane may land a
-/// snapshot, so the chunk slots are a lane's two past the rows' chunks.
+/// The chunk slots a fused chunk walk of `n` rows over `lanes` lanes lays,
+/// where its fire lands `snapshots` snapshot rows: each lane's part chunk
+/// past the rows' whole ones, and one more where each snapshot cuts its
+/// lane's chunk.
+pub(crate) fn chunk_slots(n: u32, lanes: u32, snapshots: u32) -> u32 {
+    n.div_ceil(64) + lanes + snapshots
+}
+
+/// The scratch planes a gated-delta recurrence over `n` rows of `lanes`
+/// lanes lays, by name, each at the most any of its walks asks (the staged
+/// prep's, the fused and split chunk walks', the wide f32 landing's and the
+/// head repeat's): what its dispatch states, so what a voxel fit counts
+/// beside the slabs a fire's walk lays. A fire lands at most `snapshots`
+/// snapshot rows.
 #[must_use]
 pub(crate) fn stated_scratch(
     n: u32,
     lanes: u32,
+    snapshots: u32,
     k_heads: u32,
     v_heads: u32,
     k_dim: u32,
@@ -821,7 +829,8 @@ pub(crate) fn stated_scratch(
 ) -> Vec<(&'static str, u64)> {
     const CH: u64 = 64;
     const F32: u64 = FLOAT as u64;
-    let (n, lanes) = (u64::from(n), u64::from(lanes));
+    let slots = u64::from(chunk_slots(n, lanes, snapshots));
+    let n = u64::from(n);
     let (kh, vh, kd, vd) = (
         u64::from(k_heads),
         u64::from(v_heads),
@@ -829,7 +838,6 @@ pub(crate) fn stated_scratch(
         u64::from(v_dim),
     );
     let padded = n + CH;
-    let slots = n.div_ceil(CH) + 2 * lanes;
     let staged = [(StagePlanes::Step, n), (StagePlanes::Chunk, n)]
         .into_iter()
         .flat_map(|(planes, n)| {

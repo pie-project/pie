@@ -733,13 +733,15 @@ pub(super) fn decoded_weight_planes(
 /// call ([`crate::dispatch::pack_call::pack_call`]) as the pack's
 /// `configure` states it ([`crate::plugins::LoadedPacks::stated_scratch`]),
 /// one slab a stream holding every launch's in turn, so the most one launch
-/// asks. Empty where `budgets` seat no voxel axis.
+/// asks; each at fires landing at most `snapshots` snapshot rows a lane.
+/// Empty where `budgets` seat no voxel axis.
 pub(super) fn voxel_ledger(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
     workspace_mb: u32,
+    snapshots: u32,
 ) -> std::collections::BTreeMap<&'static str, u64> {
     if budgets.voxels.is_none() {
         return std::collections::BTreeMap::new();
@@ -787,6 +789,7 @@ pub(super) fn voxel_ledger(
                     &rows,
                     &width,
                     budgets.tokens.max_lanes,
+                    snapshots,
                 );
                 for (name, bytes, laid) in stated {
                     let at = match laid {
@@ -795,6 +798,33 @@ pub(super) fn voxel_ledger(
                     };
                     lay(name, laid, at, bytes);
                 }
+            }
+            // A region its fallback copies gathers its token rows into one
+            // slab of its own, at the most a fire holds.
+            let axis = compiled.axis_of(at);
+            if poem_exec::fire::fallback::answers(compiled, axis, region.nodes.clone())
+                .contains(&poem_compiler::Fallback::Copy)
+                && crate::window::copyable(trace, region)
+            {
+                let slotted = |id: poem_ir::ValueId| {
+                    !matches!(
+                        compiled.arena.placements.get(id.0 as usize),
+                        None | Some(poem_compiler::arena::Placement::Elided)
+                    )
+                };
+                let tokens = poem_compiler::arena::FireRows::ceilings(budgets).tokens;
+                let (name, bytes) = crate::dispatch::copy::stated_copy(
+                    trace,
+                    region,
+                    &slotted,
+                    u32::try_from(tokens).unwrap_or(u32::MAX),
+                );
+                lay(
+                    name,
+                    Laid::Region,
+                    u32::try_from(at).unwrap_or(u32::MAX),
+                    bytes,
+                );
             }
         }
         let product_slabs = products(trace)
@@ -881,7 +911,7 @@ pub(super) fn voxel_ledger(
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs, workspace_mb);
+        let _ = (trace, compiled, packs, workspace_mb, snapshots);
         std::collections::BTreeMap::new()
     }
 }
@@ -972,8 +1002,9 @@ pub(super) fn voxel_scratch(
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
     workspace_mb: u32,
+    snapshots: u32,
 ) -> u64 {
-    voxel_ledger(trace, compiled, budgets, packs, workspace_mb)
+    voxel_ledger(trace, compiled, budgets, packs, workspace_mb, snapshots)
         .values()
         .fold(0, |sum, &bytes| sum.saturating_add(bytes))
 }
@@ -1043,7 +1074,7 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
     trace
         .nodes
         .iter()
-        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one, 1))
+        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one, 1, 0))
         .map(|(name, bytes, _)| (name, bytes))
         .chain(
             products(trace)
@@ -1052,7 +1083,11 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
                 .flatten(),
         )
         .map(|(name, _)| name)
-        .chain([PACK_SCRATCH, crate::plugins::STEP_PLAN_POOL])
+        .chain([
+            PACK_SCRATCH,
+            crate::plugins::STEP_PLAN_POOL,
+            crate::dispatch::copy::SLAB,
+        ])
         .collect()
 }
 
@@ -1106,6 +1141,8 @@ mod slab_tests {
                 "poem.step_plan.pool",
             ],
         ),
+        // Its talker's banks read grouped, each routing its rows to a bank.
+        ("qwen3_tts", &["moe_route_order"]),
     ];
 
     /// The deployments past the catalog's plain targets whose walks are
@@ -1115,9 +1152,18 @@ mod slab_tests {
     /// Families the ledger test must seat among every target it sweeps: a
     /// token model, a video model whose causal convolutions keep frame
     /// caches, a speech model's codec beside its gated-delta trunk, a
-    /// picture model, and a picture model whose text encoder attends paged.
+    /// picture model, a picture model whose text encoder attends paged, a
+    /// speech model whose banks route grouped and one beside its flow.
     #[cfg(feature = "device")]
-    const LEDGERED: &[&str] = &["qwen3", "wan2", "haru", "sd15", "krea2"];
+    const LEDGERED: &[&str] = &[
+        "qwen3",
+        "wan2",
+        "haru",
+        "sd15",
+        "krea2",
+        "qwen3_tts",
+        "voxcpm2",
+    ];
 
     /// The card the packs' `configure` states scratch for: an L40S's.
     #[cfg(feature = "device")]
@@ -1199,7 +1245,7 @@ mod slab_tests {
                     .map(|call| packs.stated_scratch(&trace, &call, &|_| 305).scratch)
                     .max()
                     .unwrap_or(0);
-                let ledger = super::voxel_ledger(&trace, &compiled, &budgets, &packs, 8);
+                let ledger = super::voxel_ledger(&trace, &compiled, &budgets, &packs, 8, 0);
                 (
                     walked,
                     ledger.get(super::PACK_SCRATCH).copied().unwrap_or(0),
@@ -1225,6 +1271,7 @@ mod slab_tests {
     #[test]
     fn the_voxel_fit_charges_the_ledger_the_walk_is_held_to() {
         use super::{voxel_ledger, voxel_scratch, walk_past_ledger, walk_short_of_ledger};
+        use crate::store::rs::SNAPSHOTS;
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
         let specs: Vec<poem_ir::KernelSpec> = crate::specs()
             .iter()
@@ -1251,8 +1298,8 @@ mod slab_tests {
                 )
                 .map_err(|why| format!("{entry}: {why}"));
                 Some(compiled.and_then(|compiled| {
-                    let ledger = voxel_ledger(&trace, &compiled, &budgets, &packs, 8);
-                    let scratch = voxel_scratch(&trace, &compiled, &budgets, &packs, 8);
+                    let ledger = voxel_ledger(&trace, &compiled, &budgets, &packs, 8, SNAPSHOTS);
+                    let scratch = voxel_scratch(&trace, &compiled, &budgets, &packs, 8, SNAPSHOTS);
                     let total: u64 = ledger.values().sum();
                     if scratch != total {
                         return Err(format!(
@@ -1276,6 +1323,17 @@ mod slab_tests {
                         return Err(format!(
                             "{entry}: its paged attention's pack slabs: {ledger:?}"
                         ));
+                    }
+                    // Each slab a recorded walk of it laid, the ledger
+                    // prices.
+                    let recorded = WALKED.iter().find(|(name, _)| *name == entry);
+                    if let Some((_, slabs)) = recorded
+                        && budgets.voxels.is_some()
+                        && let Some(slab) = slabs
+                            .iter()
+                            .find(|slab| ledger.get(**slab).is_none_or(|&bytes| bytes == 0))
+                    {
+                        return Err(format!("{entry}: its walk lays `{slab}`: {ledger:?}"));
                     }
                     if budgets.voxels.is_none() {
                         return if ledger.is_empty() {
@@ -1321,7 +1379,7 @@ mod slab_tests {
                         .len() as u64;
                     let one = |_: poem_ir::ValueId| 1;
                     let cached = trace.nodes.iter().any(|node| {
-                        crate::dispatch::stated_scratch(&node.op, &one, &one, 1)
+                        crate::dispatch::stated_scratch(&node.op, &one, &one, 1, 0)
                             .iter()
                             .any(|(name, _, _)| *name == "conv.conv3d.frame_cache")
                     });
@@ -1355,7 +1413,7 @@ mod slab_tests {
                                 .nodes
                                 .iter()
                                 .flat_map(|node| {
-                                    crate::dispatch::stated_scratch(&node.op, &rows, &width, 4)
+                                    crate::dispatch::stated_scratch(&node.op, &rows, &width, 4, 0)
                                 })
                                 .filter(|(name, _, _)| *name == "conv.conv3d.frame_cache")
                                 .map(|(_, bytes, _)| bytes)

@@ -270,7 +270,8 @@ const CARRIES: poem_compiler::copy::Carries = poem_compiler::copy::Carries {
     every_dtype: true,
 };
 
-fn copyable(trace: &Trace, region: &Region) -> bool {
+/// Whether a copied window can carry `region`'s values.
+pub(crate) fn copyable(trace: &Trace, region: &Region) -> bool {
     poem_compiler::copy::carried(trace, region.nodes.clone(), CARRIES)
 }
 

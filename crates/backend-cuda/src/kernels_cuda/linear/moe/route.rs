@@ -16,6 +16,34 @@ pub(crate) struct RouteOrder {
     pub(crate) work_cap: u32,
 }
 
+/// The slab a route order lays.
+pub(crate) const ORDER: &str = "moe_route_order";
+
+/// The fewest routes any select slices an expert's routes by: the grouped
+/// mma.sync kernel's one 8-row block (`8 * nb`); every other leg's slice
+/// is wider. The narrowest slice spells the most work items.
+pub(crate) const NARROWEST_SLICE: u32 = 8;
+
+/// Where a route order of `route_count` routes over `experts`, sliced by
+/// `slice`, keeps its expert offsets and its work items (in i32 words), and
+/// how many work items it holds at most: an expert's items are its whole
+/// slices and at most one part slice (at decode widths the grid is the
+/// routes', not the bank's).
+fn order_words(route_count: u32, experts: u32, slice: u32) -> (usize, usize, u32) {
+    let offsets_at = (route_count as usize).next_multiple_of(64);
+    let work_cap = route_count.div_ceil(slice) + experts.min(route_count);
+    let work_at = (offsets_at + experts as usize + 3).next_multiple_of(64);
+    (offsets_at, work_at, work_cap)
+}
+
+/// The bytes of [`ORDER`] a route order of `route_count` routes over
+/// `experts`, sliced by `slice`, lays: the routes' order, the experts'
+/// offsets, then the work items.
+pub(crate) fn route_order_bytes(route_count: u32, experts: u32, slice: u32) -> u64 {
+    let (_, work_at, work_cap) = order_words(route_count, experts, slice);
+    ((work_at + work_cap as usize) * core::mem::size_of::<i32>()) as u64
+}
+
 pub(crate) fn route_order(
     ctx: &Ctx,
     op: &'static str,
@@ -116,15 +144,20 @@ pub(super) fn route_order_sliced(
         return Ok(order);
     }
     let keep = share == Share::Keep || (share == Share::Take && fan.by_token);
-    let offsets_at = (fan.route_count as usize).next_multiple_of(64);
-    // An expert's items are its whole slices and at most one part slice: at
-    // decode widths the grid is the routes', not the bank's.
-    let work_cap = fan.route_count.div_ceil(slice) + experts.min(fan.route_count);
-    let work_at = (offsets_at + experts as usize + 3).next_multiple_of(64);
+    if slice < NARROWEST_SLICE {
+        return Err(crate::kernels_cuda::jit::refuse(
+            op,
+            format!(
+                "a route order sliced by {slice} routes spells more work items than the \
+                 {NARROWEST_SLICE}-route slice its load priced"
+            ),
+        ));
+    }
+    let (offsets_at, work_at, work_cap) = order_words(fan.route_count, experts, slice);
     let order = ctx.scratch(
         op,
-        "moe_route_order",
-        (work_at + work_cap as usize) * core::mem::size_of::<i32>(),
+        ORDER,
+        route_order_bytes(fan.route_count, experts, slice) as usize,
     )? as usize as u64;
     let offsets = order + (offsets_at * core::mem::size_of::<i32>()) as u64;
     let work = order + (work_at * core::mem::size_of::<i32>()) as u64;

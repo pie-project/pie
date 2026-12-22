@@ -60,6 +60,22 @@ pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
     ]
 }
 
+/// The slabs a block-FP8 (128-wide blocks) product of `m` rows, `k` deep
+/// and `n` wide asks on cuBLASLt (`cublas_lt_fp8`), each at its most: the
+/// rows quantized e4m3 and their block scales over the rows padded to whole
+/// fours, and the landing tile of the padded rows (laid only where the
+/// rows are not whole fours, so stated at its most).
+#[must_use]
+pub(crate) fn fp8_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(4)) * 4;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        ("linear.lt_fp8_x", mpad * k),
+        ("linear.lt_fp8_xs", k / 128 * mpad * 4),
+        ("linear.lt_fp8_d", mpad * n * 2),
+    ]
+}
+
 #[cfg(feature = "cuda")]
 pub use cublas::{Tile, skinny_rows, tile, tile_rows};
 #[cfg(feature = "cuda")]
