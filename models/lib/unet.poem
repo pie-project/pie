@@ -120,6 +120,13 @@ def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
 
     return module(s, forward)
 
+def unet_grid(channels):
+    """The latents each side of a picture the UNet of stages `channels` reads
+    is a multiple of: it halves the grid below each stage but its last, and
+    reads its groups' bounds at each stage's grid, which only a side that
+    many halvings divide reaches exactly."""
+    return 1 << (len(channels) - 1)
+
 def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,

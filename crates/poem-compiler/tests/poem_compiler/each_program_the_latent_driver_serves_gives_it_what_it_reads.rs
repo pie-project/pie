@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, InputAxis, Platform, RowCount, RuntimeInput};
+use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
 const BOUND: [&str; 9] = [
@@ -619,4 +619,75 @@ fn qwen_image_states_its_mask_over_its_text_rows_alone() {
         stated > 0,
         "{entry}: no attention reads its lanes' stated mask"
     );
+}
+
+/// The multiple of a picture's side its program reads (`latent.size_multiple`, in pixels; a
+/// latent's, `spatial_compression`, where it states none) is the one its denoiser's group bounds
+/// need: each grid it reads them at divides each side of the latents (`GroupIndptrAt`'s `down`),
+/// so that a size the driver names as drawn is one the host does not refuse as indivisible.
+#[test]
+fn each_stated_size_multiple_is_the_one_its_grids_need() {
+    let lcm = |a: u32, b: u32| {
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        a / x * b
+    };
+    let mut stating = Vec::new();
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED) {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let mut grid = 1;
+        for decl in &trace.values {
+            if let Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { down, .. },
+            }) = &decl.def
+            {
+                assert_eq!(
+                    down[0], 1,
+                    "{entry}: a grid divided in time ({down:?}) is not stated"
+                );
+                assert_eq!(
+                    down[1], down[2],
+                    "{entry}: a grid divided unevenly ({down:?})"
+                );
+                grid = lcm(grid, down[1]);
+            }
+        }
+        let latent = &meta["latent"];
+        let f = latent["spatial_compression"].as_u64();
+        let stated = latent.get("size_multiple").map(|m| {
+            m.as_u64()
+                .unwrap_or_else(|| panic!("{entry}: `size_multiple` is pixels, not {m}"))
+        });
+        if grid == 1 {
+            assert!(
+                stated.is_none() || stated == f,
+                "{entry}: it states a size multiple {stated:?} its grids do not need"
+            );
+            continue;
+        }
+        let f = f.expect("a picture's compression");
+        assert_eq!(
+            stated,
+            Some(f * u64::from(grid)),
+            "{entry}: its denoiser reads group bounds at grids of {grid} latents, of {f} pixels"
+        );
+        if let Some(size) = meta.pointer("/sampling/size") {
+            for key in ["width", "height"] {
+                let side = size[key].as_u64().expect("a side");
+                assert_eq!(
+                    side % (f * u64::from(grid)),
+                    0,
+                    "{entry}: its stated {size}"
+                );
+            }
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(stating, ["sd15(size=base)", "sdxl(size=base_1p0)"]);
 }

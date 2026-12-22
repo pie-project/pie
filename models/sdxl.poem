@@ -16,7 +16,7 @@ load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
-load("./lib/unet.poem", "unet")
+load("./lib/unet.poem", "unet", "unet_grid")
 load("./lib/vae.poem", "vae")
 
 def sdxl(c, kv = dtype.bf16):
@@ -85,6 +85,9 @@ def sdxl(c, kv = dtype.bf16):
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, its UNet's grid of latents)
+                "size_multiple": 8 * unet_grid(c.channels),
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

@@ -54,7 +54,7 @@ use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, MORE_MEMORY, lane, largest_in_shape, most_below, on, sampler, sampling, tile};
+use crate::{Failed, MORE_MEMORY, SizeStep, lane, most_below, on, sampler, sampling, tile};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -238,15 +238,15 @@ impl FrameGrid {
 }
 
 /// The refusal of a clip `asked` periods long at `latents` (its width and
-/// height in latents, `sc` pixels a latent; `size` as asked), where
+/// height in latents, each a multiple of `step`'s grid; `size` as asked), where
 /// `refusal` (a clip `k` periods long at a size: the loop's refusal of it,
 /// `None` where it fits) refuses it: [`too_long`], of the most periods that
 /// fit at this size, or, where not even the shortest clip does, of the
 /// largest size in its shape the shortest fits at
-/// ([`crate::largest_in_shape`]).
+/// ([`SizeStep::largest_in_shape`]).
 fn clip_refusal(
     grid: &FrameGrid,
-    (sc, size, latents): (u32, (u32, u32), (u32, u32)),
+    (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
     asked: u32,
     default: bool,
     mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
@@ -257,7 +257,7 @@ fn clip_refusal(
     let most = most_below(asked, |k| Ok(refusal(k, latents)?.is_none()))?;
     let largest = match most {
         Some(_) => None,
-        None => largest_in_shape(latents, |at| refusal(0, at))?,
+        None => step.largest_in_shape(latents, |at| refusal(0, at))?,
     };
     Ok(Some(too_long(
         grid,
@@ -265,8 +265,8 @@ fn clip_refusal(
         grid.at(asked).0,
         default,
         most,
-        largest.map(|at| crate::pixels(sc, at)),
-        (crate::pixels(sc, crate::in_shape(latents, 1)), &refused),
+        largest.map(|at| step.named(at)),
+        (step.smallest(latents), &refused),
     )))
 }
 
@@ -594,6 +594,10 @@ pub async fn generate(
     )?;
     let (lh, lw) = (height / sc, width / sc);
     let cells = lt * lh * lw;
+    let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
+    if let Some(refused) = step.indivisible((req.width, req.height), (lw, lh)) {
+        return Err(refused.into());
+    }
 
     let stated = sampling()?;
     let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
@@ -681,7 +685,7 @@ pub async fn generate(
     let asked = grid.periods(lt);
     let refusal = clip_refusal(
         &grid,
-        (sc, (width, height), (lw, lh)),
+        (step, (width, height), (lw, lh)),
         asked,
         req.frames.is_none(),
         |k, (w, h)| {
@@ -1108,7 +1112,7 @@ mod tests {
         let asked = grid.periods(21); // 81 frames
         let check = |max: u32, default: bool| {
             let mut probes = 0;
-            let at = (16, (832, 480), (52, 30));
+            let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
             let refusal = clip_refusal(&grid, at, asked, default, |k, size| {
                 probes += 1;
                 let rows = rows(k, size);
