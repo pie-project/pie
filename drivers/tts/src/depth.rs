@@ -198,9 +198,9 @@ impl Backbone {
     /// The frames `tokens` speak, at most `max_frames`, each code drawn by
     /// `sampling` (the backbone's) and `book_sampling` (the depth
     /// decoder's) from the stream `seed` starts; then their audio, mono
-    /// samples at [`Backbone::rate`] in [-1, 1], and whether speech reached
-    /// its end frame (else it was cut at `max_frames`, as the release's own
-    /// generation stops at its `max_new_tokens`, the text not all said).
+    /// samples at [`Backbone::rate`] in [-1, 1], and the frames spoken (all
+    /// `max_frames` where speech reached no end frame: the release's own
+    /// generation stops at its `max_new_tokens` so, the text not all said).
     ///
     /// # Errors
     ///
@@ -212,7 +212,7 @@ impl Backbone {
         seed: u64,
         sampling: Sampling,
         book_sampling: Sampling,
-    ) -> Result<(Vec<f32>, bool)> {
+    ) -> Result<(Vec<f32>, usize)> {
         let pipe = Pipeline::new();
         // A later depth row's seed: none.
         let zeros = vec![0f32; self.depth.input("seed")?.width as usize];
@@ -242,7 +242,6 @@ impl Backbone {
         )?;
         let summed = vec![1f32; self.books];
         let mut frames: Vec<Vec<u32>> = Vec::new();
-        let mut ended = false;
         for at in (n..).take(max_frames) {
             // The backbone's draw of the frame's first book, and the depth
             // decoder's seed: its hidden, then a row of zeros.
@@ -297,7 +296,6 @@ impl Backbone {
             }
             let end = self.meta.end;
             if frame[..end.books].iter().all(|&c| c == end.code) {
-                ended = true;
                 break;
             }
             // The frame's codes, each its book's rows, summed: the
@@ -328,7 +326,7 @@ impl Backbone {
         }
         let audio = self.hear(&frames, &pipe).await?;
         pipe.close();
-        Ok((audio, ended))
+        Ok((audio, frames.len()))
     }
 
     /// The audio of `frames`, decoded whole.
