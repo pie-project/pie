@@ -212,7 +212,7 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     inplace = {"y_out": "y"},
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _csl_residual_add)],
+    variants = [variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16}, configure = _csl_residual_add)],
 )
 
 def _csl_glu(call, dev):

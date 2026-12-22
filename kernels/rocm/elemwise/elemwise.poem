@@ -32,6 +32,15 @@ load(
 
 W = 64
 
+def _f32_flag(call, slot):
+    """1 for an F32 `slot`, 0 for a bf16 or absent one, None for any other
+    dtype: a kernel that reads `slot` as F32 or bf16 by this flag declines
+    the rest, and the ops run unfused."""
+    if not call.has(slot):
+        return 0
+    dt = call.dtype(slot)
+    return 1 if dt == dtype.f32 else (0 if dt == dtype.bf16 else None)
+
 def _norm(p, x, wname, plus_one):
     w = p.weight(wname, [W])
     eps = p.any_f32()
@@ -501,7 +510,9 @@ def _rocm_rmsnorm_bf16(call, dev):
         return None
     w = call.cols("x") * fan
     heads = w // head_dim
-    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
     return launch(
         source = "elemwise_k2.hip",
@@ -526,7 +537,9 @@ def _rocm_residual_add_bf16(call, dev):
         return None
     if call.attr("gated", False):
         has_lanes = call.has("lane_of_row")
-        g_is_f32 = 1 if (call.has("g") and call.dtype("g") == dtype.f32) else 0
+        g_is_f32 = _f32_flag(call, "g")
+        if g_is_f32 == None:
+            return None
         return launch(
             source = "elemwise_k2.hip",
             entry = "pie_gated_residual_add_bf16",
@@ -563,8 +576,8 @@ kernel(
     unconditional = True,
     inplace = {"y_out": "y"},
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _rocm_residual_add_bf16),
-        variant(when = {"x.dtype": dtype.f32}, configure = _rocm_residual_add_f32),
+        variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16, "y_out.dtype": dtype.bf16}, configure = _rocm_residual_add_bf16),
+        variant(when = {"x.dtype": dtype.f32, "y.dtype": dtype.f32, "y_out.dtype": dtype.f32}, configure = _rocm_residual_add_f32),
     ],
 )
 
@@ -580,7 +593,9 @@ def _rocm_residual_add_rmsnorm_bf16(call, dev):
         return None
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
-    w_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
     if w_f32 == 0 and call.dtype("y") == dtype.bf16 and call.dtype("out") == dtype.bf16:
         return launch(
             source = "norm.hip",
@@ -686,7 +701,9 @@ def _rocm_clamp_bf16(call, dev):
             args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
-        is_f32 = 1 if call.dtype("lo") == dtype.f32 else 0
+        is_f32 = _f32_flag(call, "lo")
+        if is_f32 == None:
+            return None
         return launch(
             source = "elemwise_k2.hip",
             entry = "pie_clamp_learned_bf16",
@@ -707,7 +724,9 @@ kernel(
 # 7. fused.add_bias
 def _rocm_add_bias_bf16(call, dev):
     w = call.cols("out")
-    bias_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_f32 = _f32_flag(call, "bias")
+    if bias_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_add_bias_bf16",
@@ -718,7 +737,9 @@ def _rocm_add_bias_bf16(call, dev):
 
 def _rocm_add_bias_f32(call, dev):
     w = call.cols("out")
-    bias_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_f32 = _f32_flag(call, "bias")
+    if bias_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_add_bias_f32",
@@ -743,8 +764,12 @@ def _rocm_layernorm_bf16(call, dev):
     w = call.cols("x")
     has_w = 1 if call.has("weight") else 0
     has_b = 1 if call.has("bias") else 0
-    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
-    b_f32 = 1 if (has_b and call.dtype("bias") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
+    b_f32 = _f32_flag(call, "bias")
+    if b_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
     return launch(
         source = "elemwise_k2.hip",
@@ -771,9 +796,13 @@ def _rocm_rmsnorm_gated_bf16(call, dev):
     heads = w // hd
     eps = call.attr("eps", 1e-5)
     sigmoid_gate = 1 if call.attr("act", "silu") == "sigmoid" else 0
-    x_f32 = 1 if call.dtype("x") == dtype.f32 else 0
+    x_f32 = _f32_flag(call, "x")
+    if x_f32 == None:
+        return None
     has_w = 1 if call.has("weight") else 0
-    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
     w_width = call.cols("weight") if has_w else hd
     # Main's kernel where it holds: an f32 accumulator gated by bf16 into
     # bf16, an f32 weight or none, a head of whole eights over a
@@ -832,7 +861,11 @@ kernel(
 # 11. fused.standardize
 def _rocm_standardize_bf16(call, dev):
     w = call.cols("x")
-    p_f32 = 1 if call.dtype("bias") == dtype.f32 else 0
+    p_f32 = _f32_flag(call, "bias")
+    if p_f32 == None:
+        return None
+    if call.dtype("scale") != call.dtype("bias"):
+        return None
     return launch(
         source = "elemwise_k2.hip",
         entry = "pie_standardize_bf16",
@@ -1071,7 +1104,9 @@ def _rocm_modulate_bf16(call, dev):
     form_str = call.attr("form", "scale_shift")
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     has_lanes = call.has("lane_of_row")
-    m_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
+    m_f32 = _f32_flag(call, "m")
+    if m_f32 == None:
+        return None
     return launch(
         source = "hc_k3.hip",
         entry = "pie_modulate_bf16",
