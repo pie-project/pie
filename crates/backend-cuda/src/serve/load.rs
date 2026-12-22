@@ -865,7 +865,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // (`poem_exec::feeds::voxel_needs`: the patches the fire's tokens are,
     // the rows its voxel input states, or what a class it reads from or
     // feeds needs), grown; one that states nothing is fitted from what they
-    // leave. Its floor is a voxel a clip, grown.
+    // leave, its floor a voxel a clip, grown ([`clip_floor`]).
     let (fitted_classes, uncut): (Vec<VoxelClass>, u32) = match voxels.as_ref() {
         Some(ladder) if derive_voxels => {
             let plan = poem_compiler::compile_axes(
@@ -883,17 +883,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 .filter(|(_, class)| class.voxel_rows.is_some())
                 .map(|(class, _)| {
                     let (n, d) = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
-                    let floor = u32::try_from(
-                        (u64::from(ladder.max_clips) * u64::from(n)).div_ceil(u64::from(d.max(1))),
-                    )
-                    .unwrap_or(u32::MAX)
-                    .max(ladder.max_clips);
                     let stated = needs.iter().find(|need| need.class == class);
+                    let need = stated.and_then(|need| need.need);
                     VoxelClass {
                         class,
                         growth: (n, d),
-                        floor,
-                        need: stated.and_then(|need| need.need),
+                        floor: clip_floor(ladder.max_clips, (n, d), need.is_some()),
+                        need,
                         input: stated.map_or_else(String::new, |need| need.input.clone()),
                         read: stated.map_or_else(Vec::new, |need| {
                             need.read.iter().map(|&id| id as usize).collect()
@@ -2919,7 +2915,8 @@ pub(super) struct Baked {
 /// `f` of each of `items`, in their order, over the host's threads: each
 /// item's work its own, none shared.
 /// A class a derived voxel rung fits to its own cost: its growth (its
-/// widest voxel value over its input), its floor (a voxel a clip, grown) and,
+/// widest voxel value over its input), its floor ([`clip_floor`], raised
+/// to main's seat by [`held_to`]) and,
 /// where its tokens are patches of its voxels, its patch volume.
 #[derive(Clone, Debug)]
 struct VoxelClass {
@@ -3079,6 +3076,22 @@ fn main_seat(
     poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
         bytes(&ladder.clone().at(rows))
     })
+}
+
+/// The rows a voxel class of growth `(n, d)` is held to before any fit:
+/// for one stating no need, a voxel for each of the `max_clips` clips a
+/// fire carries, grown, so a fire of every clip finds a row for each. A
+/// stated class is held to nothing past its need: a fire whose clips its
+/// rows do not hold goes as fewer clips, more fires (the batcher seats
+/// clips up to the rows a fire of the class holds, and refuses by name a
+/// request whose own clips pass them), so its need is its seat.
+fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
+    if stated {
+        return 0;
+    }
+    u32::try_from((u64::from(max_clips) * u64::from(n)).div_ceil(u64::from(d.max(1))))
+        .unwrap_or(u32::MAX)
+        .max(max_clips)
 }
 
 /// `classes`, each held to at least `seat` rows: a class stating no need
@@ -3379,6 +3392,25 @@ mod main_seat_tests {
         assert_eq!(floors, [6_000, seat, seat]);
         // the costly need is still its need: held at the seat, grown past it
         assert_eq!(held[1].rows_needed(4096, 1), Some(1_000_000));
+    }
+
+    /// A class stating `most(n)` under a voxel for each of a fire's clips,
+    /// grown, is seated at its need, not at the clips: a decoder making
+    /// 2048 samples a frame, 512 clips a fire, states 131072 rows a lane,
+    /// under the 1048576 the clips would ask; a silent class keeps that
+    /// floor.
+    #[test]
+    fn a_stated_class_under_its_clips_floor_is_seated_at_its_need() {
+        let (clips, growth) = (512, (2048, 1));
+        let stated = VoxelClass {
+            floor: super::clip_floor(clips, growth, true),
+            growth,
+            ..class(0, Some(VoxelNeed::PerLane(64)))
+        };
+        assert_eq!(stated.rows_needed(1, 1), Some(131_072));
+        let held = held_to(&[stated], 4_000_000, 1);
+        assert_eq!(held[0].rows_needed(1, 1), Some(131_072));
+        assert_eq!(super::clip_floor(clips, growth, false), 1_048_576);
     }
 }
 
