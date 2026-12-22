@@ -15,6 +15,11 @@
 //! ...). The host decodes, resizes and crops; the pixels it hands the model
 //! are in [-1, 1], and any normalization past that is the model's own.
 //!
+//! Where `image` states its `patch`, the picture is last cut at its bottom
+//! and right to whole patches: a stem whose kernel is its stride, with no
+//! padding, never reads the pixels past its last whole patch (siglip at
+//! 384, 14 a patch, reads 378), so the model is handed those it reads.
+//!
 //! The reading that sees a picture takes its pixels alone and writes its
 //! `embeddings` ([`Reading::sees`]); the rows it makes of them, a
 //! `patch`-pixel square each and `plus` rows of its own past them (a class
@@ -207,8 +212,18 @@ impl Look {
             .map(|(ch, cw)| (h.saturating_sub(ch) / 2, w.saturating_sub(cw) / 2, ch, cw))
     }
 
-    /// The picture of `bytes`, decoded (its first frame), resampled and
-    /// cropped as the model reads it.
+    /// The `(height, width)` of an `h` × `w` picture's whole patches, its
+    /// top left, where `image` states its `patch` and the picture holds
+    /// one; the picture's own where it states none.
+    pub fn whole_patches(&self, h: u32, w: u32) -> (u32, u32) {
+        match self.patch {
+            Some(p) if h >= p && w >= p => (h - h % p, w - w % p),
+            _ => (h, w),
+        }
+    }
+
+    /// The picture of `bytes`, decoded (its first frame), resampled,
+    /// cropped and cut to whole patches as the model reads it.
     pub fn frames(&self, bytes: &[u8]) -> Result<media::Frames, String> {
         let blob = inferlet::frames::Blob::from_bytes(bytes, "");
         let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
@@ -224,6 +239,13 @@ impl Look {
         if let Some((top, left, ch, cw)) = self.window(h, w) {
             frames = frames
                 .crop(left as i32, top as i32, cw, ch, (0, 0, 0))
+                .map_err(|e| format!("image: {e}"))?;
+        }
+        let (h, w) = (frames.height(), frames.width());
+        let (ph, pw) = self.whole_patches(h, w);
+        if (ph, pw) != (h, w) {
+            frames = frames
+                .crop(0, 0, pw, ph, (0, 0, 0))
                 .map_err(|e| format!("image: {e}"))?;
         }
         Ok(frames)
@@ -256,6 +278,16 @@ mod tests {
         assert_eq!(look.resized(480, 640), (224, 298));
         assert_eq!(look.resized(641, 480), (299, 224));
         assert_eq!(look.window(224, 298), Some((0, 37, 224, 224)));
+        assert_eq!(look.whole_patches(224, 224), (224, 224));
+        // A stated patch cuts the bottom and right to whole patches, a
+        // picture of none left as it is.
+        let look = Look::of_meta(&json!({"image": {
+            "resize": {"height": 384, "width": 384}, "filter": "bicubic", "patch": 14
+        }}))
+        .unwrap();
+        assert_eq!(look.whole_patches(384, 384), (378, 378));
+        assert_eq!(look.whole_patches(224, 378), (224, 378));
+        assert_eq!(look.whole_patches(13, 384), (13, 384));
         for (meta, why) in [
             (json!({}), "states no `image`"),
             (json!({"image": {"filter": "bilinear"}}), "no `resize`"),
