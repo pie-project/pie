@@ -70,7 +70,11 @@ fn bf16_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 
 /// `model`'s answer to one clip of `x`, its weight `w` where it reads one.
 fn fire(model: &impl ForwardHybrid, w: Option<&Weight>, clip: [u32; 3], x: &[f32]) -> Vec<f32> {
-    let dir = std::env::temp_dir().join(format!("pie-pads-{}", std::process::id()));
+    // A directory of this call's own: the tests of one process fire beside
+    // each other, and each clears its directory before it writes.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pie-pads-{}-{call}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let container = dir.join("w.zt");
