@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow};
 use checkpoint::contract::ModelContract;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
+pub use crate::pipeline::standard::guest_code;
 pub use poem_ir::{Platform, Trace};
 
 use crate::catalog::Deployment;

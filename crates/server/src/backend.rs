@@ -188,6 +188,7 @@ fn device_boot(
     let mut knobs = Knobs {
         profiles: Some(profiles_path.to_path_buf()),
         measuring: engine::rates::Measuring::of(measure),
+        guest_code: Some(runtime::engine::load::guest_code),
         ..Knobs::default()
     };
     if let Some(words) = opts.diagnostics.as_deref() {

@@ -1056,6 +1056,18 @@ impl Shell {
         // any of them spills.
         let regions =
             crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
+        // The guest code every serving load runs, loaded now for the same
+        // reason: the card has no room for it once the pool and the bodies
+        // fill what this reads.
+        let mut programs = ProgramPlane::new(crate::program::compile::Disk::rooted(
+            boot.cache_dir.map(|dir| dir.join(CODE_DIR)),
+        ));
+        programs.open_fan()?;
+        if let Some(guest_code) = boot.knobs.guest_code {
+            let kernels = guest_code(&boot.trace, boot.page_size, crate::api::CODEGEN)
+                .map_err(|why| Fault::Unbound { what: why })?;
+            programs.warm(&device, &kernels)?;
+        }
         let (free_before, device_total) = crate::store::device_memory()?;
         crate::device::held::heap_mark();
         // The pool's address space is reserved for every page its bytes
@@ -1431,10 +1443,6 @@ impl Shell {
         .map_err(|why| Fault::Unbound {
             what: format!("a copying stream's first copy: {why}"),
         })?;
-        let mut programs = ProgramPlane::new(crate::program::compile::Disk::rooted(
-            boot.cache_dir.map(|dir| dir.join(CODE_DIR)),
-        ));
-        programs.open_fan()?;
         let pools = Pools::reserve(
             device.ordinal(),
             ceiling,
