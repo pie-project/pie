@@ -11,6 +11,7 @@ load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "falling_sway_times")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
 load("./lib/sizes.poem", "sized")
+load("./lib/snake_codec.poem", "causal_conv1d", "snake1d")
 
 # VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
 # span between specials, bytes it cannot spell as `<0xNN>` pieces, and each
@@ -336,29 +337,6 @@ def feat_decoder(c, dt):
 # The audio VAE's causal decoder (`AudioVAEV2.decoder`): latent frames to
 # the waveform, each transposed conv a causal conv into its rate's phases,
 # then shuffled out along time.
-
-def snake1d(ch):
-    s = struct(alpha = weight([ch], dtype.f32))
-
-    def forward(s, x):
-        xf = x.cast(dtype.f32)
-        sn = (xf * s.alpha).sin()
-        return (xf + (sn * sn) / (s.alpha + 1e-9)).cast(x.dtype)
-
-    return module(s, forward)
-
-def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
-    per = 1 if depthwise else c_in
-    s = struct(
-        w = weight([c_out, per * taps], dtype.bf16),
-        bias = weight([c_out], dtype.f32),
-    )
-
-    def forward(s, x, grid):
-        shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", dilation = dilation, depthwise = depthwise)
-        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)[0]
-
-    return module(s, forward)
 
 def vae_unit(ch, dilation):
     s = struct(
