@@ -1874,6 +1874,7 @@ mod tests {
             embeds: false,
             wide: false,
             voxel_rows: None,
+            whole: None,
             outputs: outputs
                 .iter()
                 .map(|name| OutputDecl {

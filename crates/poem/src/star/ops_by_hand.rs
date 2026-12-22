@@ -474,6 +474,18 @@ pub(crate) static INPUTS: &[Op] = &[
             )
         },
     },
+    // (`lanes`, the lanes one pass of them no fire may cut carries, is the
+    // package's to state or not)
+    Op {
+        module: "inputs",
+        name: "tokens",
+        params: &["inputs", "lanes"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let lanes: Option<u32> = a.next()?;
+            result(heap, dsl("inputs.tokens", || inputs.tokens_passed(lanes))?)
+        },
+    },
     Op {
         module: "inputs",
         name: "route_hints",

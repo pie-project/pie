@@ -272,6 +272,7 @@ mod tests {
             embeds: true,
             wide: false,
             voxel_rows: None,
+            whole: None,
             outputs: outputs
                 .iter()
                 .map(|name| poem_ir::OutputDecl {

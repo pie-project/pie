@@ -410,6 +410,20 @@ pub struct Trace {
     /// reads.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub drafting: std::collections::BTreeSet<String>,
+    /// The token passes no fire may cut, where the program states them
+    /// (`arm.tokens(lanes = k)`): the rows each is read on, and the lanes one
+    /// pass of it carries whole (a prompt a bidirectional encoder reads, a
+    /// guided pair read together).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whole_tokens: Vec<WholeTokens>,
+}
+
+/// A token pass no fire may cut ([`Trace::whole_tokens`]): its lanes are
+/// read whole, together, on the rows `over` holds for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeTokens {
+    pub over: Guard,
+    pub lanes: u32,
 }
 
 impl Trace {
@@ -668,6 +682,20 @@ pub struct LaneClass {
     /// voxel classes carries no more than the least of theirs.
     #[serde(default)]
     pub voxel_rows: Option<u64>,
+    /// The token pass of it no fire may cut, where its program states one
+    /// (`Trace::whole_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<WholePass>,
+}
+
+/// A class's token pass no fire may cut: `lanes` lanes of it read whole
+/// together, each at most `positions` rows where the class reads a position
+/// table (plbert's 512), else as many as the load's context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholePass {
+    pub lanes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<u32>,
 }
 
 /// `mask` covers the word bits that tell the classes apart.

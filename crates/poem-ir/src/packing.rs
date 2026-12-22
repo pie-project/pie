@@ -163,6 +163,7 @@ mod tests {
             banks: vec![],
             ragged_axes: vec![],
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
         }
     }
 

@@ -161,7 +161,9 @@ def plbert_text(c):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        tokens = arm.tokens()
+        # plbert attends its phonemes both ways: a sentence is one pass no fire
+        # cuts.
+        tokens = arm.tokens(lanes = 1)
         y = residual_add(
             s.word_embed(tokens),
             ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),

@@ -282,8 +282,10 @@ def feat_encoder(c, dt):
     )
 
     def forward(s, arm):
+        # a lane's class row and its patch's frames attend each other both
+        # ways: one lane a pass, never cut
         is_cls = arm.input("is_cls", dtype.f32, "row", 1)
-        feat = s.in_proj(arm.input("patch_feat", dtype.bf16, "row", c.feat_dim))
+        feat = s.in_proj(arm.input("patch_feat", dtype.bf16, "row", c.feat_dim, rows = c.patch + 1, lanes = 1))
         y = (feat.cast(dtype.f32) * (is_cls * -1.0 + 1.0) + is_cls * s.special_token).cast(dtype.bf16)
         positions = arm.positions()
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -293,6 +295,10 @@ def feat_encoder(c, dt):
         output("audio_feat", x)
 
     return module(s, forward)
+
+# The AR stack's readings, in order: each reads out a conditioning row
+# (`mu`) of the flow.
+STACK = ["base_lm", "residual_lm"]
 
 def feat_decoder(c, dt):
     """The local DiT's velocity over a lane of rows: the conditioning rows
@@ -313,7 +319,10 @@ def feat_decoder(c, dt):
 
     def forward(s, arm):
         part = lambda name: arm.input(name, dtype.f32, "row", 1)
-        x = s.in_proj(arm.input("noisy_feat", dtype.bf16, "row", c.feat_dim))
+        # a lane's rows (a conditioning row each of the stack's readings,
+        # the time row, the patch before and the noisy patch) attend each
+        # other both ways: one lane a pass, never cut
+        x = s.in_proj(arm.input("noisy_feat", dtype.bf16, "row", c.feat_dim, rows = len(STACK) + 1 + 2 * c.patch, lanes = 1))
         cond = s.cond_proj(arm.input("cond_feat", dtype.bf16, "row", c.feat_dim))
         mu = arm.input("mu", dtype.bf16, "row", c.dit_dim)
         t_emb = residual_add(
@@ -467,7 +476,7 @@ def voxcpm2(c, kv_dt = None):
     # and later pieces; the audio's rate and a latent frame's samples.
     meta = {
         "latent": {
-            "stack": ["base_lm", "residual_lm"],
+            "stack": STACK,
             "encode": "feat_encode",
             "flow": "feat_decode",
             "schedule": "schedule",

@@ -80,7 +80,7 @@ def clip_encoder(
     def forward(s, arm):
         plan = ops.attn.plan(arm, heads, heads, head_dim, None)
         pos = ops.gather.embed(arm.positions(), s.pos_embed, max_pos)
-        y = residual_add(pos, s.embed(arm.tokens()))
+        y = residual_add(pos, s.embed(arm.tokens(lanes = 1)))
         penult = None
         for i, layer in enumerate(s.layers):
             y = layer(y, arm, plan)
@@ -168,7 +168,7 @@ def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_token
         table = None
         if s.rel_bias != None:
             table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, max_tokens, buckets, 128.0, True)
-        y = s.embed(arm.tokens())
+        y = s.embed(arm.tokens(lanes = 1))
         for layer in s.layers:
             y = layer(y, arm, rows, table)
         out = s.final_norm(y)

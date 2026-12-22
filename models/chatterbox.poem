@@ -142,7 +142,7 @@ def t3_cond_enc(c):
         is_ctx = fact.switch("stream", "context")
         ctx_arm, q_arm = arm.on(is_ctx), arm.on(~is_ctx)
         ctx = residual_add(
-            t3.speech_emb(ctx_arm.tokens()),
+            t3.speech_emb(ctx_arm.tokens(lanes = 2)),
             ops.gather.embed(ctx_arm.input("prompt_at", dtype.i32, "row", 1), t3.speech_pos, c.speech_max_pos),
         )
         q_in = ops.gather.embed(q_arm.input("query", dtype.i32, "row", 1), s.pre_query, c.perceiver_queries)

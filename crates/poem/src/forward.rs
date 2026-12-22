@@ -194,6 +194,18 @@ impl Input {
         crate::record::partition(self, &self.rec, cases)
     }
 
+    /// [`Self::tokens`], where one pass of these rows no fire may cut carries
+    /// `lanes` lanes of them whole (a prompt a bidirectional encoder reads:
+    /// 1; a guided pair read together: 2), stated where given.
+    #[must_use]
+    pub fn tokens_passed(&self, lanes: Option<u32>) -> Value {
+        if let Some(lanes) = lanes {
+            assert!(lanes != 0, "a token pass that is never cut carries no lane");
+            self.rec.whole_tokens(self.over.clone(), lanes);
+        }
+        self.tokens()
+    }
+
     #[must_use]
     pub fn tokens(&self) -> Value {
         self.rec

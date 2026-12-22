@@ -592,6 +592,33 @@ pub fn lane_classes(
             (p, readers)
         })
         .collect();
+    // Each position table and the classes reading it: what bounds a pass
+    // its class reads whole (plbert's 512 rows).
+    let positions: Vec<(u32, ClassSet)> = (trace.nodes.iter())
+        .filter_map(|node| match &node.op {
+            poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
+                if matches!(
+                    trace.values.get(ids.0 as usize).map(|value| &value.def),
+                    Some(Def::Input(RuntimeInput::Positions))
+                ) =>
+            {
+                Some(*vocab)
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
+        .map(|rows| {
+            let readers = classes_running(trace, compiled, |op| {
+                matches!(op, poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
+                if *vocab == rows && matches!(
+                    trace.values.get(ids.0 as usize).map(|value| &value.def),
+                    Some(Def::Input(RuntimeInput::Positions))
+                ))
+            });
+            (rows, readers)
+        })
+        .collect();
     // Each voxel class's own rows at the rung it was carved at: a class
     // reading a voxel input, or token patches of its clips.
     let voxels = classes_reading(trace, compiled, |def| {
@@ -632,6 +659,17 @@ pub fn lane_classes(
                     .find(|(_, readers)| readers.contains(class))
                     .map(|(p, _)| *p),
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
+                whole: (trace.whole_tokens.iter())
+                    .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)))
+                    .map(|whole| whole.lanes)
+                    .max()
+                    .map(|lanes| poem_ir::WholePass {
+                        lanes,
+                        positions: (positions.iter())
+                            .filter(|(_, readers)| readers.contains(class))
+                            .map(|(rows, _)| *rows)
+                            .max(),
+                    }),
             })
             .collect(),
     }

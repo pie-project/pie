@@ -63,7 +63,7 @@ def t5_encoder(c, n_layers):
             if s.rel_bias == None
             else ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), True)
         )
-        y = shared(arm.tokens())
+        y = shared(arm.tokens(lanes = 1))
         for layer in s.layers:
             y = layer(y, arm, rows, table)
         out = s.final_norm(y)
@@ -159,7 +159,9 @@ def t5_decoder(c, n_layers):
             else causal(ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), False), c.max_len)
         )
 
-        y = shared(dec_arm.tokens())
+        # no kv cache: each step reads its decoded tokens whole, beside the
+        # memory lane its cross attention reads in the same pass
+        y = shared(dec_arm.tokens(lanes = 2))
         for layer in s.layers:
             y = layer(y, dec_arm, mem, dec_g, mem_g, table)
         x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())

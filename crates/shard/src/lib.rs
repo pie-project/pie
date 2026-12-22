@@ -1279,6 +1279,7 @@ mod tests {
                 caches: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
+                whole_tokens: Vec::new(),
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),
