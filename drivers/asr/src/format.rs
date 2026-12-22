@@ -117,6 +117,14 @@ pub fn done(t: &Transcript) -> serde_json::Value {
     json!({"type": "transcript.text.done", "text": t.text.trim(), "usage": usage(t)})
 }
 
+/// A stream that fails once open: the error's body as the stream's last
+/// event, an `error` event as [`cut_short`] is, since its status went out
+/// with the stream's first event; what failed, and whether another try may
+/// land (an overloaded error), where a stream dropped says nothing.
+pub fn failed(error: &compat::ApiError) -> serde_json::Value {
+    json!({"type": "error", "error": error.body["error"]})
+}
+
 /// The header (and stderr line) saying a transcript was kept short of its
 /// audio, one name for both.
 pub const CUT: &str = "x-transcript-cut";
@@ -220,5 +228,17 @@ mod tests {
         assert_eq!(unsent("Help", "Hello"), None);
         assert_eq!(delta("lo")["type"], "transcript.text.delta");
         assert_eq!(done(&heard())["text"], "Hello there.");
+    }
+
+    #[test]
+    fn a_stream_that_fails_once_open_ends_with_its_error_event() {
+        let error = compat::ApiError::openai_server("the pool has no room for the clip");
+        let event = failed(&error);
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["error"], error.body["error"]);
+        assert_eq!(
+            event["error"]["message"],
+            "the pool has no room for the clip"
+        );
     }
 }
