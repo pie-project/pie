@@ -101,7 +101,7 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
             Lowering::Switch { arm, arms, .. } => (arm == 0, Some(arm), arm + 1 == arms),
         };
 
-        sink.region_begin(region);
+        sink.region_begin(index as u32, region);
         if dispatches {
             for &event in &region.wait {
                 sink.join(event);

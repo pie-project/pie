@@ -24,14 +24,16 @@ mod region;
 mod sampling;
 pub(crate) mod ssm;
 
-/// How many of a stated slab a fire lays: one for each region that asks
-/// it (`Ctx::scratch`, keyed by the region), or one for each stream its
-/// regions run on (`Ctx::scratch_stream` and `Ctx::scratch_shared`, keyed by
-/// the stream or the lane's stream).
+/// How many of a stated slab a fire lays, as its kernel takes it: one for
+/// each region that asks it (`Ctx::scratch`, keyed by the region), one for
+/// each stream its regions run on (`Ctx::scratch_stream`, keyed by the
+/// stream's handle), or one for each lane its regions run on
+/// (`Ctx::scratch_shared`, keyed by the lane).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Laid {
     Region,
     Stream,
+    Shared,
 }
 
 /// The named scratch slabs `op`'s dispatch asks of the kernels it runs
@@ -81,7 +83,8 @@ pub(crate) fn stated_scratch(
                 *k_dim,
                 *v_dim,
             ),
-            Laid::Stream,
+            // (its planes are taken by the lane: `scratch_shared`)
+            Laid::Shared,
         ),
         poem_ir::Operation::Conv(op) => laid(conv::stated_scratch(op, rows, width), Laid::Stream),
         // A product against an MXFP8 or a block-FP8 plane quantizing its

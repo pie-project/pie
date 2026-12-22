@@ -824,11 +824,19 @@ pub(super) fn voxel_slabs(
                     snapshots,
                 );
                 for (name, bytes, laid) in stated {
-                    let at = match laid {
-                        Laid::Region => u32::try_from(at).unwrap_or(u32::MAX),
-                        Laid::Stream => region.stream,
-                    };
-                    lay(name, laid, at, bytes);
+                    match laid {
+                        Laid::Region => {
+                            lay(name, laid, u32::try_from(at).unwrap_or(u32::MAX), bytes)
+                        }
+                        // (a fire wider than the side streams run for, or
+                        // a conditional body, runs every region on the main
+                        // stream, as lane 0: its slab is laid there too)
+                        Laid::Stream | Laid::Shared => {
+                            for stream in [0, region.stream] {
+                                lay(name, laid, stream, bytes);
+                            }
+                        }
+                    }
                 }
             }
             // A region its fallback copies gathers its token rows into one
@@ -876,9 +884,9 @@ pub(super) fn voxel_slabs(
             .into_iter()
             .flatten();
         let product_streams = streams_taking(&|_, op| matches!(op, poem_ir::Operation::Linear(_)));
-        for (name, bytes) in product_slabs {
+        for (name, bytes, laid) in product_slabs {
             for &stream in &product_streams {
-                lay(name, Laid::Stream, stream, bytes);
+                lay(name, laid, stream, bytes);
             }
         }
         // A pack's slabs are one a stream, each the most any launch asks: of
@@ -975,7 +983,7 @@ pub(super) fn voxel_slabs(
 /// The slabs whose bytes laid (`laid`, every key of a name together)
 /// differ from what the fit's ledger counts of them (`slabs`), each with
 /// both: empty where every slab is laid at what the fit charged for it.
-#[cfg(feature = "cuda")]
+#[cfg(feature = "device")]
 pub(super) fn laid_against_ledger(
     laid: &[(crate::kernels_cuda::jit::SlabKey, usize)],
     slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
@@ -994,7 +1002,7 @@ pub(super) fn laid_against_ledger(
         .collect()
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(feature = "device")]
 pub(super) fn placed_at_ledger(
     placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
     slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
@@ -1009,7 +1017,7 @@ pub(super) fn placed_at_ledger(
             let stream = streams.iter().position(|&handle| handle == key.scope)?;
             Some((Laid::Stream, u32::try_from(stream).ok()?))
         } else if key.region >= lanes && key.region <= SHARED_REGION {
-            Some((Laid::Stream, SHARED_REGION - key.region))
+            Some((Laid::Shared, SHARED_REGION - key.region))
         } else {
             Some((Laid::Region, key.region))
         }
@@ -1028,13 +1036,8 @@ pub(super) fn placed_at_ledger(
     let taken: std::collections::BTreeSet<(&'static str, Laid, u32)> = (placed.iter())
         .filter_map(|(key, _)| keyed(key).map(|(laid, at)| (key.name, laid, at)))
         .collect();
-    // A stream's slab the walk took on another stream is keyed as that one
-    // was (by its stream, or shared by its lane); one it never took, by its
-    // stream.
-    let shared: std::collections::BTreeSet<&'static str> = (placed.iter())
-        .filter(|(key, _)| key.region != NO_REGION && key.region >= lanes)
-        .map(|(key, _)| key.name)
-        .collect();
+    // A slab the walk never took is keyed as its kernel takes it: by its
+    // region, its stream's handle, or its lane, on a stream the load runs.
     let mut added = Vec::new();
     for (&(name, laid, at), &counted) in slabs {
         if counted == 0 || taken.contains(&(name, laid, at)) {
@@ -1042,11 +1045,12 @@ pub(super) fn placed_at_ledger(
         }
         let (region, scope) = match laid {
             Laid::Region => (at, 0),
-            Laid::Stream if shared.contains(name) => (SHARED_REGION - at, 0),
             Laid::Stream => match streams.get(at as usize) {
                 Some(&handle) => (NO_REGION, handle),
                 None => continue,
             },
+            Laid::Shared if (at as usize) < streams.len() => (SHARED_REGION - at, 0),
+            Laid::Shared => continue,
         };
         added.push((
             SlabKey {
@@ -1226,7 +1230,8 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
             products(trace)
                 .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest, &[]))
                 .into_iter()
-                .flatten(),
+                .flatten()
+                .map(|(name, bytes, _)| (name, bytes)),
         )
         .map(|(name, _)| name)
         .chain([
@@ -1316,11 +1321,17 @@ mod slab_tests {
             (("linear.anchor_products", Laid::Stream, 5), 1 << 20),
             (("poem.configure.scratch", Laid::Stream, 0), 5000),
             (("poem.configure.scratch", Laid::Stream, 1), 5000),
+            (("ssm.gdn_chunk_g", Laid::Shared, 0), 3000),
+            (("ssm.gdn_chunk_g", Laid::Shared, 1), 3000),
+            (("ssm.gdn_chunk_w", Laid::Shared, 1), 7000),
         ]);
+        // (the walk took the scan's g planes on lane 0 at less, and never
+        // reached its w planes: a guard it did not take)
         let walked = vec![
             (key("attn.ragged.schedule", 3, 0), 12240),
             (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 10),
-            (key("poem.configure.scratch", SHARED_REGION, 0), 4000),
+            (key("poem.configure.scratch", NO_REGION, 0xcafe), 4000),
+            (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 1000),
             (key("fallback.copy", 5, 0), 64),
         ];
         let laid = super::placed_at_ledger(walked, &slabs, &[0xcafe, 0xbeef]);
@@ -1329,11 +1340,14 @@ mod slab_tests {
             vec![
                 (key("attn.ragged.schedule", 3, 0), 13328),
                 (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 20),
-                (key("poem.configure.scratch", SHARED_REGION, 0), 5000),
+                (key("poem.configure.scratch", NO_REGION, 0xcafe), 5000),
+                (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 3000),
                 (key("fallback.copy", 5, 0), 64),
                 (key("attn.ragged.schedule", 9, 0), 4096),
                 (key("linear.lt_workspace", NO_REGION, 0xcafe), 1 << 20),
-                (key("poem.configure.scratch", SHARED_REGION - 1, 0), 5000),
+                (key("poem.configure.scratch", NO_REGION, 0xbeef), 5000),
+                (key("ssm.gdn_chunk_g", SHARED_REGION - 1, 0), 3000),
+                (key("ssm.gdn_chunk_w", SHARED_REGION - 1, 0), 7000),
             ]
         );
         // every slab the ledger counts on a stream the load runs is laid at it
@@ -1378,6 +1392,63 @@ mod slab_tests {
             max_cluster: 1,
             ..Default::default()
         }
+    }
+
+    /// A fire just past `compiler.dag_streams_until` runs every region on the
+    /// main stream, as lane 0, so a slab its dispatch states one a stream or
+    /// one a lane (a causal conv's frame cache, a gated-delta scan's planes)
+    /// is taken there whichever stream's regions state it: the ledger counts
+    /// every such slab on the main stream too, where the walk lays it.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_serial_fire_finds_every_stated_stream_slab_on_the_main_stream() {
+        use crate::dispatch::Laid;
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
+        let until = 64;
+        let counted = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats)
+                .filter(|row| LEDGERED.iter().any(|name| row.name.starts_with(name))),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let profile = poem_compiler::DeviceProfile {
+                    dag_streams: true,
+                    dag_streams_until: until,
+                    ..poem_compiler::DeviceProfile::default()
+                };
+                let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                    .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                assert!(
+                    !crate::record::forks(&compiled, until + 1, &[]),
+                    "{}: a fire past {until} rows runs in order",
+                    row.name
+                );
+                let slabs = super::voxel_slabs(&trace, &compiled, &budgets, &packs, 8, 0);
+                for &(name, laid, at) in slabs.keys() {
+                    if laid != Laid::Region {
+                        assert!(
+                            slabs.contains_key(&(name, laid, 0)),
+                            "{}: `{name}`, counted on stream {at}, is not counted on the main \
+                             stream",
+                            row.name
+                        );
+                    }
+                }
+                slabs
+                    .keys()
+                    .filter(|(_, laid, _)| *laid != Laid::Region)
+                    .count()
+            },
+        );
+        // (the voxel families among them count such slabs)
+        assert!(
+            counted.iter().filter(|&&n| n > 0).count() >= 3,
+            "{counted:?}"
+        );
     }
 
     /// The pack scratch a voxel load's ledger counts holds the widest plan

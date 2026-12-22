@@ -2,7 +2,7 @@ pub mod abi;
 
 #[cfg(feature = "rocm")]
 pub mod cache;
-mod ctx;
+pub(crate) mod ctx;
 mod kernel;
 #[cfg(feature = "rocm")]
 mod launch;

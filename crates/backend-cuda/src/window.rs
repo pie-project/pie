@@ -1298,7 +1298,10 @@ impl<'a> Cursor<'a> {
 }
 
 impl Sink for Cursor<'_> {
-    fn region_begin(&mut self, region: &Region) {
+    fn region_begin(&mut self, index: u32, region: &Region) {
+        // A region's slabs are keyed by its template index, where the voxel
+        // fit's ledger counts them: the cursor's count is that index.
+        assert_eq!(self.at, index, "the cursor's region is the template's");
         self.place.region.set(self.at);
         self.place.run.set(0);
         // The lane keys a region's shared scratch: a fire walked without lanes runs
@@ -1558,7 +1561,7 @@ mod tests {
         let cell = At::new();
         let mut eager = Cursor::new(&cell);
         let region = conditional();
-        eager.region_begin(&region);
+        eager.region_begin(0, &region);
         eager.cond_begin(&region.lowering);
         eager.cond_end();
         eager.region_end(&region);
@@ -1566,7 +1569,7 @@ mod tests {
 
         let cell = At::new();
         let mut recording = Cursor::new(&cell).writing();
-        recording.region_begin(&region);
+        recording.region_begin(0, &region);
         recording.cond_begin(&region.lowering);
         let fault = recording
             .settle()

@@ -364,9 +364,14 @@ pub(crate) fn stream_slabs(
     workspace_mb: u32,
     widest: u64,
     products: &[(u32, u64)],
-) -> [(&'static str, u64); 1] {
+) -> [(&'static str, u64, crate::dispatch::Laid); 1] {
     let _ = (widest, products);
-    [(LT_WORKSPACE, u64::from(workspace_mb) << 20)]
+    // (hipBLASLt's workspace is taken by the lane: `scratch_shared`)
+    [(
+        LT_WORKSPACE,
+        u64::from(workspace_mb) << 20,
+        crate::dispatch::Laid::Shared,
+    )]
 }
 
 /// The slabs a product of `m` rows over a `[n, k]` plane of 128-wide FP8

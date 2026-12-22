@@ -2550,7 +2550,7 @@ impl Shell {
         // A voxel load lays each slab at what its fit's ledger counts of it,
         // not at what the walk's synthetic fires asked: the fit admits fires
         // past them, up to its ceilings, and each finds its scratch laid.
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "device")]
         let placed = match placed {
             Some(placed) if boot.voxels.is_some() => {
                 let slabs = voxel_slabs(

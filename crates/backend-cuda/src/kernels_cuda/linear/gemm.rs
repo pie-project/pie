@@ -35,15 +35,16 @@ pub(crate) fn stream_slabs(
     workspace_mb: u32,
     widest: u64,
     products: &[(u32, u64)],
-) -> [(&'static str, u64); 3] {
+) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
+    use crate::dispatch::Laid;
     let anchored = (products.iter())
         .map(|&(m, wide)| anchor_bytes(m, wide))
         .max()
         .unwrap_or(0);
     [
-        (ANCHOR_PRODUCTS, anchored),
-        (ANCHOR_ZERO_BIAS, widest * 2),
-        (LT_WORKSPACE, u64::from(workspace_mb) << 20),
+        (ANCHOR_PRODUCTS, anchored, Laid::Stream),
+        (ANCHOR_ZERO_BIAS, widest * 2, Laid::Stream),
+        (LT_WORKSPACE, u64::from(workspace_mb) << 20, Laid::Stream),
     ]
 }
 /// What the unfused leg of a product of `m` rows against a weight of `wide`

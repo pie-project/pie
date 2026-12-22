@@ -361,7 +361,7 @@ pub(crate) struct Recorder {
 }
 
 impl Sink for Recorder {
-    fn region_begin(&mut self, region: &Region) {
+    fn region_begin(&mut self, _index: u32, region: &Region) {
         self.events.push(Event::Begin(region.nodes.start));
     }
     fn region_end(&mut self, region: &Region) {
