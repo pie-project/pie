@@ -153,11 +153,14 @@ def clip_vision_encoder(c, n_layers):
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
 
-        # A lane's clip is its picture; its rows the picture's patches, in
-        # order, then the class token's row, at the table's first position
-        # (each patch at its own past it).
+        # A lane's clip is its picture, of its position table's grid alone
+        # (one of another size is refused, though it cut into as many
+        # patches); its rows the picture's patches, in order, then the class
+        # token's row, at the table's first position (each patch at its own
+        # past it).
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1, patches = patches))
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1, patches = patches), grid = [side, side])
         v, vgrid = s.stem(x, arm.grid())
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
         cells = ops.conv.cells(tgrid, arm.positions(), 0)

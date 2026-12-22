@@ -33,6 +33,7 @@ fn guest(trace: &mut Trace, id: u32, width: u64) -> RuntimeInput {
     trace.inputs.push(poem_ir::GuestInput {
         name: format!("in{id}"),
         rows: None,
+        grid: None,
     });
     RuntimeInput::Guest {
         id,

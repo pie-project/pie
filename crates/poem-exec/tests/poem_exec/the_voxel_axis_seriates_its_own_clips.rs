@@ -76,6 +76,7 @@ fn trunk_and_decoder() -> Trace {
     b.trace.inputs.push(GuestInput {
         name: "latent".to_string(),
         rows: None,
+        grid: None,
     });
     let latent = b.value(
         Def::Input(RuntimeInput::Guest {
