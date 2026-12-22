@@ -2429,7 +2429,7 @@ async fn bind(ctx: &Ctx, pid: ProcessId, program: u32) -> Result<InstanceId, Str
                 planner
                     .wait_idle_room(pid, run, pieces, singles)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.coded())
             }
         },
         |run, pieces, singles| {
@@ -2442,7 +2442,7 @@ async fn bind(ctx: &Ctx, pid: ProcessId, program: u32) -> Result<InstanceId, Str
                 planner
                     .wait_bind_room(pid, run, pieces, singles)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.coded())
             }
         },
         || roles.lock().unwrap().leave_guest_wait(pid),
