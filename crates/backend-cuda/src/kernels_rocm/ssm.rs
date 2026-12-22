@@ -1969,12 +1969,18 @@ pub(crate) fn gdn_stated_scratch(
     n: u32,
     lanes: u32,
     snapshots: u32,
-    k_heads: u32,
-    v_heads: u32,
-    k_dim: u32,
-    v_dim: u32,
+    shape: crate::kernels_cuda::ssm_walk::GdnShape,
+    // (one walk: no device or landing decides another)
+    _device: crate::kernels_cuda::ssm_walk::GdnDevice,
+    _narrowed: bool,
 ) -> Vec<(&'static str, u64)> {
     const F32: u64 = FLOAT as u64;
+    let crate::kernels_cuda::ssm_walk::GdnShape {
+        k_heads,
+        v_heads,
+        k_dim,
+        v_dim,
+    } = shape;
     let ch = u64::from(CHUNK);
     let slots = u64::from(crate::kernels_cuda::ssm_slots::chunk_slots(
         n, lanes, snapshots,

@@ -41,6 +41,20 @@ const CODE_DIR: &str = crate::disk::CUBINS;
 #[cfg(feature = "rocm")]
 const CODE_DIR: &str = crate::disk::CODE_OBJECTS;
 
+/// What of `device` the voxel fit's ledger sizes its kernels' scratch by
+/// ([`room::Kernels`]): its products' workspace, and the walk a chunked
+/// gated-delta fire takes on it (ROCm's one walk reads none of it).
+fn kernels_of(device: &crate::device::Context) -> room::Kernels {
+    #[cfg(not(feature = "rocm"))]
+    let gdn = crate::kernels_cuda::ssm::gdn_device(device.ctx());
+    #[cfg(feature = "rocm")]
+    let gdn = crate::kernels_cuda::ssm_walk::GdnDevice::default();
+    room::Kernels {
+        workspace_mb: device.ctx().tuning().gemm_workspace_mb(),
+        gdn,
+    }
+}
+
 /// The snapshot rows a lane of `trace` lands in a fire on `device`
 /// ([`crate::store::rs::snapshots`]): what the recurrent pool reserves for
 /// and the voxel fit prices the scans' chunk slots at.
@@ -647,7 +661,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
-    let workspace_mb = device.ctx().tuning().gemm_workspace_mb();
+    let kernels = kernels_of(&device);
     let snapshots = snapshots_of(&boot.trace, &device);
     // (`net`: the scratch main counts, [`net::voxel_scratch`], for the
     // net's fit; to be deleted with it in 5b). The fit asks one fire's
@@ -683,7 +697,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     &compiled,
                     &budgets,
                     &packs,
-                    workspace_mb,
+                    kernels,
                     snapshots,
                     &stated_asks,
                 )
@@ -2946,7 +2960,7 @@ impl Shell {
                 &shell.compiled,
                 &shell.budgets,
                 &shell.packs,
-                shell.device.ctx().tuning().gemm_workspace_mb(),
+                kernels_of(&shell.device),
                 shell.rs_snapshots(),
                 &room::Asked::default(),
             );
@@ -2999,7 +3013,7 @@ impl Shell {
                     &shell.compiled,
                     &shell.budgets,
                     &shell.packs,
-                    shell.device.ctx().tuning().gemm_workspace_mb(),
+                    kernels_of(&shell.device),
                     shell.rs_snapshots(),
                     &room::Asked::default(),
                 );

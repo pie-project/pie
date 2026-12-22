@@ -38,18 +38,20 @@ pub(crate) enum Laid {
 
 /// The named scratch slabs `op`'s dispatch asks of the kernels it runs
 /// itself (not a pack's), each slab's bytes, at the rows (`rows`) and
-/// widths (`width`) of its values and a fire of at most `lanes` lanes, each
-/// landing at most `snapshots` snapshot rows: what a size-only walk lays of
-/// them (each
-/// [`Laid`] as its take keys it), so what a voxel fit counts before any
-/// walk.
+/// widths (`width`) of its values (each held bf16 where `narrowed` says)
+/// and a fire of at most `lanes` lanes, each landing at most `snapshots`
+/// snapshot rows, on a device whose gated-delta walks `gdn` decides: what
+/// a size-only walk lays of them (each [`Laid`] as its take keys it), so
+/// what a voxel fit counts before any walk.
 #[cfg_attr(not(feature = "device"), allow(dead_code))]
 pub(crate) fn stated_scratch(
     op: &poem_ir::Operation,
     rows: &dyn Fn(poem_ir::ValueId) -> u32,
     width: &dyn Fn(poem_ir::ValueId) -> u32,
+    narrowed: &dyn Fn(poem_ir::ValueId) -> bool,
     lanes: u32,
     snapshots: u32,
+    gdn: crate::kernels_cuda::ssm_walk::GdnDevice,
 ) -> Vec<(&'static str, u64, Laid)> {
     let laid = |slabs: Vec<(&'static str, u64)>, laid| {
         slabs
@@ -64,6 +66,7 @@ pub(crate) fn stated_scratch(
             v_heads,
             k_dim,
             v_dim,
+            y,
             ..
         }) => laid(
             crate::kernels_cuda::ssm::gdn_stated_scratch(
@@ -81,10 +84,16 @@ pub(crate) fn stated_scratch(
                 // lane's (`store::rs` takes `lanes × SNAPSHOTS`): only a
                 // caller bypassing the scheduler fires one, past this count.)
                 snapshots,
-                *k_heads,
-                *v_heads,
-                *k_dim,
-                *v_dim,
+                crate::kernels_cuda::ssm_walk::GdnShape {
+                    k_heads: *k_heads,
+                    v_heads: *v_heads,
+                    k_dim: *k_dim,
+                    v_dim: *v_dim,
+                },
+                // (the walk the device takes, and its output's landing: f32,
+                // or bf16 where the load narrowed it, `narrow::gdn_out_bf16`)
+                gdn,
+                narrowed(*y),
             ),
             // (its planes are taken by the lane: `scratch_shared`)
             Laid::Shared,
@@ -201,6 +210,28 @@ pub(crate) fn linear_bank_gather(
 mod stated_tests {
     use poem_ir::{ActQuant, Linear, Operation, ValueId};
 
+    /// What `op` states of a fire whose values all land f32, on a device
+    /// taking the gated-delta scan two launches at half a head (an H100's).
+    fn stating(
+        op: &Operation,
+        rows: &dyn Fn(ValueId) -> u32,
+        width: &dyn Fn(ValueId) -> u32,
+        lanes: u32,
+        snapshots: u32,
+    ) -> Vec<(&'static str, u64, super::Laid)> {
+        super::stated_scratch(op, rows, width, &|_| false, lanes, snapshots, H100)
+    }
+
+    /// An H100's gated-delta walks: the two-launch scan at half a head, 32
+    /// rows at most scanned in order.
+    const H100: crate::kernels_cuda::ssm_walk::GdnDevice =
+        crate::kernels_cuda::ssm_walk::GdnDevice {
+            tc5: false,
+            fused: true,
+            smem_optin: Some(227 * 1024),
+            scan_until: 32,
+        };
+
     /// A product against an MXFP8 plane states cuBLASLt's slabs at its
     /// rows: the rows padded to whole 128s, quantized and scaled, and a
     /// 128-row landing tile, each taken a stream.
@@ -218,7 +249,7 @@ mod stated_tests {
         });
         let rows = |value: ValueId| if value == act { 2321 } else { 0 };
         let width = |value: ValueId| if value == act { 6144 } else { 16384 };
-        let stated = super::stated_scratch(&op, &rows, &width, 1, 0);
+        let stated = stating(&op, &rows, &width, 1, 0);
         let mpad = 2432u64;
         assert_eq!(
             stated,
@@ -241,7 +272,7 @@ mod stated_tests {
             logits: false,
             y,
         });
-        assert!(super::stated_scratch(&bf16, &rows, &width, 1, 0).is_empty());
+        assert!(stating(&bf16, &rows, &width, 1, 0).is_empty());
     }
 
     /// A product against a block-FP8 plane states, beside cuBLASLt's slabs,
@@ -262,7 +293,7 @@ mod stated_tests {
         });
         let rows = |value: ValueId| if value == act { 256 } else { 0 };
         let width = |value: ValueId| if value == act { 2048 } else { 6144 };
-        let stated = super::stated_scratch(&op, &rows, &width, 1, 0);
+        let stated = stating(&op, &rows, &width, 1, 0);
         for slab in [
             ("linear.fp8_w8a8_x", 256 * 2048, super::Laid::Stream),
             ("linear.fp8_w8a8_xe", 256 * 16, super::Laid::Stream),
@@ -289,7 +320,7 @@ mod stated_tests {
                 y,
             })
         };
-        let stated = super::stated_scratch(
+        let stated = stating(
             &routed(Some(ActQuant::E4m3 { gran: 128 })),
             &rows,
             &width,
@@ -300,7 +331,7 @@ mod stated_tests {
             stated.contains(&("linear.fp8_w8a8_x", 256 * 2048, super::Laid::Stream)),
             "{stated:?}"
         );
-        let plain = super::stated_scratch(&routed(None), &rows, &width, 1, 0);
+        let plain = stating(&routed(None), &rows, &width, 1, 0);
         assert!(
             plain
                 .iter()
@@ -344,7 +375,7 @@ mod stated_tests {
             _ => rows_q,
         };
         let width = |_: ValueId| 12 * 128;
-        let stated = super::stated_scratch(&op, &rows, &width, 1, 0);
+        let stated = stating(&op, &rows, &width, 1, 0);
         let bytes = schedule_bytes(rows_q, groups, 1, 128);
         assert_eq!(stated, [(SCHEDULE, bytes, super::Laid::Region)]);
         // Each group the tables spell pads its last tile: the tables hold
@@ -379,7 +410,8 @@ mod stated_tests {
             y,
         });
         let rows = |_: ValueId| 2048;
-        let width = |_: ValueId| 1;
+        // (`qkv`'s row: the keys and queries, then the values)
+        let width = |value: ValueId| if value == qkv { 8192 } else { 1 };
         let slots = |stated: Vec<(&'static str, u64, super::Laid)>| {
             stated
                 .into_iter()
@@ -387,12 +419,12 @@ mod stated_tests {
                 .map(|(_, bytes, _)| bytes / (32 * 64 * 64 * 2))
         };
         let (lanes, snapshots) = (4, crate::store::rs::SNAPSHOTS);
-        let stated = super::stated_scratch(&op, &rows, &width, lanes, snapshots);
+        let stated = stating(&op, &rows, &width, lanes, snapshots);
         assert_eq!(slots(stated), Some(u64::from(2048 / 64 + 8 + snapshots)));
         assert_eq!(chunk_slots(2048, 8, 4 * snapshots), 2048 / 64 + 8 + 64);
         // a fire of few rows takes no slot for snapshots past them
         assert_eq!(chunk_slots(8, 1024, 16), 1 + 1024 + 8);
-        let quiet = super::stated_scratch(&op, &rows, &width, lanes, 0);
+        let quiet = stating(&op, &rows, &width, lanes, 0);
         assert_eq!(slots(quiet), Some(2048 / 64 + 8));
     }
 
@@ -423,7 +455,7 @@ mod stated_tests {
         let width = |value: ValueId| if value == routes { 8 } else { 1024 };
         let bytes = route_order_bytes(2400, 64, NARROWEST_SLICE);
         assert_eq!(
-            super::stated_scratch(&indexed, &rows, &width, 1, 0),
+            stating(&indexed, &rows, &width, 1, 0),
             [(ORDER, bytes, super::Laid::Region)]
         );
         for slice in [16, 32, 64, 128, 256] {
@@ -440,11 +472,11 @@ mod stated_tests {
         };
         let bytes = |experts| route_order_bytes(2400, experts, NARROWEST_SLICE);
         assert_eq!(
-            super::stated_scratch(&grouped(4), &rows, &width, 1, 0),
+            stating(&grouped(4), &rows, &width, 1, 0),
             [(ORDER, bytes(4), super::Laid::Region)]
         );
         assert_eq!(
-            super::stated_scratch(&grouped(3), &rows, &width, 1, 0),
+            stating(&grouped(3), &rows, &width, 1, 0),
             [(ORDER, bytes(64), super::Laid::Region)]
         );
     }
@@ -473,7 +505,7 @@ mod stated_tests {
         let (top, lanes) = (940u32, 512u32);
         let rows = |value: ValueId| if value == indptr { lanes + 1 } else { top };
         let width = |_: ValueId| 16 * 64;
-        let stated = super::stated_scratch(&op, &rows, &width, lanes, 0);
+        let stated = stating(&op, &rows, &width, lanes, 0);
         assert_eq!(stated, [(SCHEDULE, 13328, super::Laid::Region)]);
         assert_eq!(schedule_bytes(top, 2 * lanes, 1, 64), 13328);
         assert_eq!(schedule_bytes(top, lanes, 1, 64), 12240);

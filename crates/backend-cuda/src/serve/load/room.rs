@@ -778,6 +778,15 @@ impl Asked {
     }
 }
 
+/// What of a device its kernels' scratch is sized by: the workspace its
+/// products' cuBLASLt takes a stream (`workspace_mb`, MiB), and the walk
+/// its gated-delta scans take (`gdn`, [`crate::kernels_cuda::ssm_walk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Kernels {
+    pub(super) workspace_mb: u32,
+    pub(super) gdn: crate::kernels_cuda::ssm_walk::GdnDevice,
+}
+
 /// The scratch a fire of `compiled` at `budgets`' ceilings asks over its
 /// voxel clips, by slab name, at the rows the arena carves its values, each
 /// name's slabs as many as a fire lays of it: what a size-only walk lays,
@@ -788,31 +797,26 @@ impl Asked {
 /// ([`crate::dispatch::Laid`]), each at the most an op there asks; where it
 /// runs products, the slabs they ask one a stream whatever their rows
 /// ([`crate::kernels_cuda::linear::gemm::stream_slabs`], cuBLASLt's
-/// workspace at `workspace_mb`); and of the kernel packs, each op's pack
+/// workspace at `kernels.workspace_mb`); and of the kernel packs, each op's pack
 /// call ([`crate::dispatch::pack_call::pack_call`]) as the pack's
 /// `configure` states it ([`crate::plugins::LoadedPacks::stated_scratch`]),
 /// one slab a stream holding every launch's in turn, so the most one launch
-/// asks; each at fires landing at most `snapshots` snapshot rows a lane.
-/// Empty where `budgets` seat no voxel axis.
+/// asks; each at fires landing at most `snapshots` snapshot rows a lane,
+/// each gated-delta scan's planes of the walk `kernels.gdn` takes. Empty
+/// where `budgets` seat no voxel axis.
 pub(super) fn voxel_ledger(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
-    workspace_mb: u32,
+    kernels: Kernels,
     snapshots: u32,
     asked: &Asked,
 ) -> std::collections::BTreeMap<&'static str, u64> {
     let mut ledger = std::collections::BTreeMap::new();
-    for ((name, _, _), bytes) in voxel_slabs(
-        trace,
-        compiled,
-        budgets,
-        packs,
-        workspace_mb,
-        snapshots,
-        asked,
-    ) {
+    for ((name, _, _), bytes) in
+        voxel_slabs(trace, compiled, budgets, packs, kernels, snapshots, asked)
+    {
         let total = ledger.entry(name).or_insert(0u64);
         *total = total.saturating_add(bytes);
     }
@@ -827,7 +831,7 @@ pub(super) fn voxel_slabs(
     compiled: &CompiledModel,
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
-    workspace_mb: u32,
+    kernels: Kernels,
     snapshots: u32,
     asked: &Asked,
 ) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
@@ -854,6 +858,19 @@ pub(super) fn voxel_slabs(
                 .get(value.0 as usize)
                 .and_then(|decl| decl.ty.row_shape())
                 .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
+        };
+        // (a value the load holds bf16 where its walk lands f32,
+        // `narrow::gdn_out_bf16`)
+        let narrowed = |value: poem_ir::ValueId| {
+            trace.values.get(value.0 as usize).is_some_and(|decl| {
+                matches!(
+                    decl.ty,
+                    poem_ir::Ty::Tensor {
+                        dtype: poem_ir::Dtype::Bf16,
+                        ..
+                    }
+                )
+            })
         };
         // A load that buffers its recurrences' rows runs each chunked scan
         // over its fire's extended run, a lane's replayed rows ahead of its
@@ -907,8 +924,10 @@ pub(super) fn voxel_slabs(
                     &node.op,
                     rows,
                     &width,
+                    &narrowed,
                     budgets.tokens.max_lanes,
                     snapshots,
+                    kernels.gdn,
                 );
                 for (name, bytes, laid) in stated {
                     match laid {
@@ -966,7 +985,11 @@ pub(super) fn voxel_slabs(
             .collect();
         let product_slabs = products(trace)
             .map(|widest| {
-                crate::kernels_cuda::linear::gemm::stream_slabs(workspace_mb, widest, &shapes)
+                crate::kernels_cuda::linear::gemm::stream_slabs(
+                    kernels.workspace_mb,
+                    widest,
+                    &shapes,
+                )
             })
             .into_iter()
             .flatten();
@@ -1061,7 +1084,7 @@ pub(super) fn voxel_slabs(
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs, workspace_mb, snapshots, asked);
+        let _ = (trace, compiled, packs, kernels, snapshots, asked);
         std::collections::BTreeMap::new()
     }
 }
@@ -1253,21 +1276,13 @@ pub(super) fn voxel_scratch(
     compiled: &CompiledModel,
     budgets: &Budgets,
     packs: &crate::plugins::LoadedPacks,
-    workspace_mb: u32,
+    kernels: Kernels,
     snapshots: u32,
     asked: &Asked,
 ) -> u64 {
-    voxel_ledger(
-        trace,
-        compiled,
-        budgets,
-        packs,
-        workspace_mb,
-        snapshots,
-        asked,
-    )
-    .values()
-    .fold(0, |sum, &bytes| sum.saturating_add(bytes))
+    voxel_ledger(trace, compiled, budgets, packs, kernels, snapshots, asked)
+        .values()
+        .fold(0, |sum, &bytes| sum.saturating_add(bytes))
 }
 
 /// The slabs a size-only walk laid (`walked`: by name, every slab of it
@@ -1332,11 +1347,26 @@ pub(super) const PACK_SCRATCH: &str = "poem.configure.scratch";
 /// The slabs [`voxel_scratch`] counts over `trace`, by name: each a
 /// dispatch states, the products' stream slabs, and the packs'.
 pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSet<&'static str> {
+    use crate::kernels_cuda::ssm_walk::GdnDevice;
     let one = |_: poem_ir::ValueId| 1;
+    // (each walk a device may take of a gated-delta scan, its output landed
+    // wide: one taking the two-launch scan, one the three launches)
+    let walks = [
+        GdnDevice {
+            fused: true,
+            smem_optin: Some(u32::MAX),
+            ..GdnDevice::default()
+        },
+        GdnDevice::default(),
+    ];
     trace
         .nodes
         .iter()
-        .flat_map(|node| crate::dispatch::stated_scratch(&node.op, &one, &one, 1, 0))
+        .flat_map(|node| {
+            walks.into_iter().flat_map(|gdn| {
+                crate::dispatch::stated_scratch(&node.op, &one, &one, &|_| true, 1, 0, gdn)
+            })
+        })
         .map(|(name, bytes, _)| (name, bytes))
         .chain(
             products(trace)
@@ -1521,7 +1551,9 @@ mod slab_tests {
     /// haru on the L40S (a 38968-token top, 512 lanes) laid its scan's
     /// `u` and `w` planes at 638976000 bytes each, the run's 77936 rows
     /// and a chunk, where the ledger counted the fire's 38968. The ledger
-    /// counts what the walk lays.
+    /// counts what the walk lays, of the walk the card takes: the L40S's
+    /// two-launch scan, none of the three launches' planes (its walk laid
+    /// none of them), no step's (its widths step fused), no head repeat.
     #[cfg(feature = "device")]
     #[test]
     fn a_buffering_loads_scan_is_counted_over_its_extended_run() {
@@ -1548,7 +1580,7 @@ mod slab_tests {
                     &compiled,
                     &budgets,
                     &packs,
-                    8,
+                    L40S,
                     0,
                     &Default::default(),
                 );
@@ -1560,10 +1592,42 @@ mod slab_tests {
                         row.name
                     );
                 }
+                for plane in [
+                    "attn.ssm_gdn_chunk_qb",
+                    "attn.ssm_gdn_chunk_kb",
+                    "attn.ssm_gdn_chunk_kt",
+                    "attn.ssm_gdn_chunk_vnt",
+                    "attn.ssm_gdn_chunk_hct",
+                    "attn.ssm_gdn_chunk_repeat",
+                    "attn.ssm_gdn_step_qk",
+                    "attn.ssm_gdn_step_v",
+                    "attn.ssm_gdn_step_gates",
+                ] {
+                    assert_eq!(ledger.get(plane), None, "{}: `{plane}`", row.name);
+                }
             },
         );
         assert_eq!(counted.len(), PARTS.len());
     }
+
+    /// An L40S's gated-delta walks (`profiles/sm89.toml`): the two-launch
+    /// scan, a quarter head a block in its 99 KiB, 32 rows at most scanned
+    /// in order; no tcgen05.
+    #[cfg(feature = "device")]
+    const L40S_GDN: crate::kernels_cuda::ssm_walk::GdnDevice =
+        crate::kernels_cuda::ssm_walk::GdnDevice {
+            tc5: false,
+            fused: true,
+            smem_optin: Some(99 * 1024),
+            scan_until: 32,
+        };
+
+    /// An L40S's kernels, its products' workspace at 8 MiB.
+    #[cfg(feature = "device")]
+    const L40S: super::Kernels = super::Kernels {
+        workspace_mb: 8,
+        gdn: L40S_GDN,
+    };
 
     /// The card the packs' `configure` states scratch for: an L40S's.
     #[cfg(feature = "device")]
@@ -1618,7 +1682,7 @@ mod slab_tests {
                     &compiled,
                     &budgets,
                     &packs,
-                    8,
+                    L40S,
                     0,
                     &Default::default(),
                 );
@@ -1674,7 +1738,7 @@ mod slab_tests {
                     &compiled,
                     &budgets,
                     &packs,
-                    8,
+                    L40S,
                     0,
                     &Default::default(),
                 )
@@ -1768,7 +1832,7 @@ mod slab_tests {
                     &compiled,
                     &budgets,
                     &packs,
-                    8,
+                    L40S,
                     0,
                     &Default::default(),
                 );
@@ -1831,7 +1895,7 @@ mod slab_tests {
                         &compiled,
                         &budgets,
                         &packs,
-                        8,
+                        L40S,
                         SNAPSHOTS,
                         &Default::default(),
                     );
@@ -1840,7 +1904,7 @@ mod slab_tests {
                         &compiled,
                         &budgets,
                         &packs,
-                        8,
+                        L40S,
                         SNAPSHOTS,
                         &Default::default(),
                     );
@@ -1933,9 +1997,17 @@ mod slab_tests {
                         .len() as u64;
                     let one = |_: poem_ir::ValueId| 1;
                     let cached = trace.nodes.iter().any(|node| {
-                        crate::dispatch::stated_scratch(&node.op, &one, &one, 1, 0)
-                            .iter()
-                            .any(|(name, _, _)| *name == "conv.conv3d.frame_cache")
+                        crate::dispatch::stated_scratch(
+                            &node.op,
+                            &one,
+                            &one,
+                            &|_| false,
+                            1,
+                            0,
+                            L40S_GDN,
+                        )
+                        .iter()
+                        .any(|(name, _, _)| *name == "conv.conv3d.frame_cache")
                     });
                     let frames = ledger.get("conv.conv3d.frame_cache").copied();
                     match (cached, frames) {
@@ -1967,7 +2039,15 @@ mod slab_tests {
                                 .nodes
                                 .iter()
                                 .flat_map(|node| {
-                                    crate::dispatch::stated_scratch(&node.op, &rows, &width, 4, 0)
+                                    crate::dispatch::stated_scratch(
+                                        &node.op,
+                                        &rows,
+                                        &width,
+                                        &|_| false,
+                                        4,
+                                        0,
+                                        L40S_GDN,
+                                    )
                                 })
                                 .filter(|(name, _, _)| *name == "conv.conv3d.frame_cache")
                                 .map(|(_, bytes, _)| bytes)
