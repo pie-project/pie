@@ -993,13 +993,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         (u64, u64),
         Vec<WholePass>,
         Option<Option<u32>>,
+        Vec<u32>,
     );
     let classes_at = |tokens: u32| -> Result<ClassesAt> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
+                let budgets = budgets_at(&budget_at(tokens), &voxels);
                 let plan = poem_compiler::compile_axes_remembering(
                     &boot.trace,
-                    &budgets_at(&budget_at(tokens), &voxels),
+                    &budgets,
                     &profile,
                     &carves,
                 )?;
@@ -1033,7 +1035,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                             }),
                         }
                     })
-                    .collect();
+                    .collect::<Vec<VoxelClass>>();
                 let seats = Feeds::of(&boot.trace, &plan).seats();
                 let staged = seats.iter().fold((0u64, 0u64), |(rows, lanes), seat| {
                     if seat.per_lane() {
@@ -1044,9 +1046,24 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 });
                 let silent = whole_passes(&boot.trace, &plan, &classes);
                 let text = denoiser_text(&boot.trace, &plan, &classes);
-                (fitted, uncut, lengths, staged, silent, text)
+                let bounds = class_bounds(
+                    &boot.trace,
+                    (&plan, &budgets),
+                    &classes,
+                    (&fitted, tokens),
+                    &packs,
+                );
+                (fitted, uncut, lengths, staged, silent, text, bounds)
             }
-            _ => (Vec::new(), 0, Vec::new(), (0, 0), Vec::new(), None),
+            _ => (
+                Vec::new(),
+                0,
+                Vec::new(),
+                (0, 0),
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
         })
     };
     // One sequence of `tokens`' cache, and a picture's prompts: its texts'
@@ -1075,7 +1092,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, stated_lengths, staged, passes, text) = classes_at(tokens)?;
+    let (fitted_classes, uncut, stated_lengths, staged, passes, text, bounds) =
+        classes_at(tokens)?;
     let lengths = texts(&stated_lengths);
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
@@ -1092,7 +1110,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 "voxel fit: each class holds at least {seat} rows (its need where less), the \
                  rung every class fits at together beside the {tokens}-token top"
             );
-            held_to(&fitted_classes, seat, tokens)
+            held_to(&fitted_classes, seat, tokens, &bounds)
         }
         _ => fitted_classes,
     };
@@ -1106,7 +1124,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
         let mut rows = vec![0; count];
         for c in classes {
-            rows[c.class] = c.rows_needed(tokens, 1).unwrap_or(c.floor);
+            rows[c.class] = (c.rows_needed(tokens, 1).unwrap_or(c.floor)).min(bound(&bounds, c.class));
         }
         rows
     };
@@ -1420,6 +1438,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let floors = rows_of(&fitted_classes, tokens);
             let mut rows = floors.clone();
             for (class, fitted) in fitted_classes.iter().zip(fitted) {
+                let most = bound(&bounds, class.class);
+                if class.floor > most {
+                    return Err(Fault::Card(format!(
+                        "{room_line}: voxel class {} (`{}`) is held to {} rows, past the {most} \
+                         its kernels take in one fire",
+                        class.class, class.input, class.floor,
+                    )));
+                }
                 if fitted == 0 {
                     return Err(Fault::Card(format!(
                         "{room_line}: voxel class {} (`{}`) is left no room for its least \
@@ -1431,7 +1457,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     )));
                 }
                 let need = class.rows_needed(tokens, clips).unwrap_or(u32::MAX);
-                rows[class.class] = fitted.min(need).max(floors[class.class]);
+                rows[class.class] = fitted.min(need).min(most).max(floors[class.class]);
             }
             for class in fitted_classes.iter().filter(|c| c.need.is_none()) {
                 let stated = (stated_classes.iter())
@@ -1563,7 +1589,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
         {
             let _net = tracing::info_span!("net").entered();
-            let (classes, _, lengths, _, silent_passes, text) = classes_at(*tokens)?;
+            let (classes, _, lengths, _, silent_passes, text, bounds) = classes_at(*tokens)?;
             let lengths = texts(&lengths);
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
@@ -1573,13 +1599,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 Fault::program("serve::load", "a derived voxel fit states no ladder")
             })?;
             let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
-                let at = ladder.clone().at(rows);
+                let at = bounded(ladder.clone().at(rows), &bounds);
                 let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
                 net_working(*tokens, &Some(at)).saturating_add(seat)
-            });
+            })
+            .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
             // (what main's fire lays of its scratch, counted or not: the
             // load's ledger at main's top and rows)
-            let at = Some(ladder.at(rows));
+            let at = Some(bounded(ladder.at(rows), &bounds));
             let counted = net_working(*tokens, &at);
             let laid = match working(*tokens, &at) {
                 u64::MAX => counted,
@@ -3954,6 +3981,151 @@ fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u
 /// The room grows by no more than its `1 / GROWN_AT_MOST` ([`grown_room`]).
 const GROWN_AT_MOST: u64 = 100;
 
+/// Each class's most rows, by class: the widest voxel value's rows past
+/// which a kernel its fire binds declines it ([`taken_rows`]). A class the
+/// fit seats no rows of its own (`lanes`: one reading no voxel input)
+/// carves its values at the fire's widest voxel rows, so its bound holds
+/// every seated class. No class is bounded below one lane of what its
+/// program states (`fitted`, its rows at the fire top `tokens`): there the
+/// fit seats it as it would unbounded, and a fire past it is the walk's or
+/// the driver's to answer. `u32::MAX` for a class seated none or bound by
+/// nothing. Every fit seats a class within it (the load's, main's in the
+/// net, and so the size walk's), and the room a bound leaves goes to the
+/// cache.
+fn class_bounds(
+    trace: &poem_ir::Trace,
+    plan: (&poem_compiler::CompiledModel, &poem_compiler::Budgets),
+    lanes: &poem_ir::LaneClasses,
+    (fitted, tokens): (&[VoxelClass], u32),
+    packs: &crate::plugins::LoadedPacks,
+) -> Vec<u32> {
+    let taken = taken_rows(trace, plan, packs);
+    let seated =
+        |class: usize| (lanes.classes.get(class)).is_some_and(|lane| lane.voxel_rows.is_some());
+    let widest = (taken.iter().enumerate())
+        .filter(|&(class, _)| !seated(class))
+        .filter_map(|(_, rows)| *rows)
+        .min()
+        .unwrap_or(u32::MAX);
+    (0..taken.len())
+        .map(|class| {
+            if !seated(class) {
+                return u32::MAX;
+            }
+            let bound = taken[class].unwrap_or(u32::MAX).min(widest);
+            let lane = (fitted.iter().find(|c| c.class == class))
+                .and_then(|c| c.rows_needed(tokens, 1))
+                .unwrap_or(0);
+            if bound < lane { u32::MAX } else { bound }
+        })
+        .collect()
+}
+
+/// Each class's most rows (its widest voxel value's) at which every op it
+/// makes that binds a kernel pack is taken by the pack's `configure`, at
+/// the rows those rows carve its values (a value of scale `n/d` in a class
+/// growing `gn/gd`, `rows * n * gd / (d * gn)` of them): a guard that
+/// declines past a size (`conv.upsample`'s output past `i32::MAX`
+/// elements) bounds the class, an op taken at any rows or at none does not.
+/// `None` for a class no guard bounds; every class's where no device is.
+fn taken_rows(
+    trace: &poem_ir::Trace,
+    (plan, budgets): (&poem_compiler::CompiledModel, &poem_compiler::Budgets),
+    packs: &crate::plugins::LoadedPacks,
+) -> Vec<Option<u32>> {
+    let growth = poem_compiler::arena::voxel_growth(trace, &plan.classes);
+    #[cfg(feature = "device")]
+    {
+        let carved = poem_compiler::arena::value_rows(trace, &plan.classes, &plan.voxel_growth);
+        let scale: Vec<Option<(u32, u32)>> = (trace.values.iter())
+            .map(|decl| match &decl.ty {
+                poem_ir::Ty::Tensor { shape, .. } => {
+                    shape.first().and_then(|dim| dim.voxel_scale())
+                }
+                poem_ir::Ty::Struct(_) => None,
+            })
+            .collect();
+        let (scale, carved) = (&scale, &carved);
+        poem::star::pattern::configure_scope(|| {
+            (growth.iter().enumerate())
+                .map(|(class, &(gn, gd))| {
+                    let rows_at = |r: u32| {
+                        move |value: poem_ir::ValueId| match scale[value.0 as usize] {
+                            Some((n, d)) => u32::try_from(
+                                (u128::from(r) * u128::from(n) * u128::from(gd))
+                                    .div_ceil(u128::from(d) * u128::from(gn)),
+                            )
+                            .unwrap_or(u32::MAX),
+                            None => (carved.get(value.0 as usize).copied().flatten())
+                                .map_or(0, |rows| {
+                                    u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                                }),
+                        }
+                    };
+                    (trace.nodes.iter().enumerate())
+                        .filter(|(at, _)| {
+                            (plan.classes.node_mask.get(*at))
+                                .is_some_and(|mask| mask.contains(class))
+                        })
+                        .filter_map(|(_, node)| {
+                            let taken = |r: u32| {
+                                let rows = rows_at(r);
+                                crate::dispatch::pack_call::pack_call(&node.op, &rows)
+                                    .filter(|call| packs.has_primitive(&call.symbol))
+                                    .map(|call| packs.stated_scratch(trace, &call, &rows).taken)
+                            };
+                            // (taken at one row, declined at the most: the
+                            // widest it takes between)
+                            if !taken(1)? || taken(u32::MAX)? {
+                                return None;
+                            }
+                            let (mut lo, mut hi) = (1u32, u32::MAX);
+                            while hi - lo > 1 {
+                                let mid = lo + (hi - lo) / 2;
+                                if taken(mid) == Some(true) {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            Some(lo)
+                        })
+                        .min()
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (budgets, packs);
+        vec![None; growth.len()]
+    }
+}
+
+/// `class`'s bound in `bounds` ([`class_bounds`]); none past the end.
+fn bound(bounds: &[u32], class: usize) -> u32 {
+    bounds.get(class).copied().unwrap_or(u32::MAX)
+}
+
+/// `ladder` with each class held to its bound ([`class_bounds`]): a class
+/// past it carries rows of its own, the rest the ladder's, a class no voxel
+/// value bounds none; `ladder` as it is where none passes.
+fn bounded(ladder: poem_compiler::VoxelLadder, bounds: &[u32]) -> poem_compiler::VoxelLadder {
+    let rows: Vec<u32> = (0..bounds.len())
+        .map(|class| match bounds[class] {
+            u32::MAX => 0,
+            bound => (ladder.class_rows.get(class).copied())
+                .filter(|&rows| rows > 0)
+                .unwrap_or(ladder.max_voxels)
+                .min(bound),
+        })
+        .collect();
+    if (0..bounds.len()).all(|class| bounds[class] >= ladder.max_voxels) {
+        return ladder;
+    }
+    ladder.with_class_rows(rows)
+}
+
 fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
     if stated {
         return 0;
@@ -3965,13 +4137,14 @@ fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
 
 /// `classes`, each held to at least `seat` rows: a class stating no need
 /// at `seat`, one stating a need at the fire top `tokens` at the lesser of
-/// that need and `seat`.
-fn held_to(classes: &[VoxelClass], seat: u32, tokens: u32) -> Vec<VoxelClass> {
+/// that need and `seat`; none past its bound ([`class_bounds`]).
+fn held_to(classes: &[VoxelClass], seat: u32, tokens: u32, bounds: &[u32]) -> Vec<VoxelClass> {
     (classes.iter())
         .map(|class| {
             let held = class
                 .rows_needed(tokens, 1)
-                .map_or(seat, |need| need.min(seat));
+                .map_or(seat, |need| need.min(seat))
+                .min(bound(bounds, class.class));
             VoxelClass {
                 floor: class.floor.max(held),
                 ..class.clone()
@@ -4617,7 +4790,7 @@ mod main_seat_tests {
         });
         assert!(u64::from(seat) * (cheap + costly) <= room);
         assert!(u64::from(seat + 1) * (cheap + costly) > room, "{seat}");
-        let held = held_to(&[class(0, None), class(1, None)], seat, 4096);
+        let held = held_to(&[class(0, None), class(1, None)], seat, 4096, &[]);
         assert!(held.iter().all(|c| c.floor == seat), "{held:?}");
     }
 
@@ -4636,6 +4809,7 @@ mod main_seat_tests {
             ],
             seat,
             4096,
+            &[],
         );
         let floors: Vec<u32> = held.iter().map(|c| c.floor).collect();
         assert_eq!(floors, [6_000, seat, seat]);
@@ -4657,7 +4831,7 @@ mod main_seat_tests {
             ..class(0, Some(VoxelNeed::PerLane(64)))
         };
         assert_eq!(stated.rows_needed(1, 1), Some(131_072));
-        let held = held_to(&[stated], 4_000_000, 1);
+        let held = held_to(&[stated], 4_000_000, 1, &[]);
         assert_eq!(held[0].rows_needed(1, 1), Some(131_072));
         assert_eq!(super::clip_floor(clips, growth, false), 1_048_576);
     }

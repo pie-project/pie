@@ -2119,4 +2119,124 @@ mod slab_tests {
             );
         }
     }
+
+    /// The decode classes an L40S seated past `conv.upsample`'s guard under
+    /// the one-stream rule, by the program's stem: `(stem, class, its
+    /// widest value's rows)`, each failing its walk there.
+    #[cfg(feature = "device")]
+    const CARD: &[(&str, usize, u32)] = &[
+        ("sd15", 4, 11_568_614),
+        ("sdxl", 5, 14_151_656),
+        ("z_image", 6, 9_101_802),
+    ];
+
+    /// Lanes a card has served in one fire, past what any value's elements
+    /// fit in 32 bits: `(stem, input, voxels)` (kokoro's 56.7 s of `sines`
+    /// at 24 kHz, and 28.8 s).
+    #[cfg(feature = "device")]
+    const SERVED: &[(&str, &str, u64)] =
+        &[("kokoro", "sines", 1_360_800), ("kokoro", "sines", 691_800)];
+
+    /// A class is bounded by what its kernels decline (`class_bounds`): at
+    /// the rows the L40S gave sd15's, sdxl's and z_image's decodes, which
+    /// `conv.upsample`'s guard declined ([`CARD`]), each is bounded below
+    /// them; every lane a card has served ([`SERVED`]) and every lane a
+    /// program states sits within its class's bound, over every voxel model
+    /// of the catalog.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_class_is_bounded_by_what_its_kernels_decline() {
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let packs = crate::plugins::LoadedPacks::stating(&specs, l40s());
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)?;
+                let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
+                let stem = entry.split('(').next().unwrap_or(&entry).to_string();
+                let tokens = 2048;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, tokens))
+                    .with_voxels(ladder);
+                let profile = poem_compiler::DeviceProfile::default();
+                Some((|| {
+                    let plan = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                        .map_err(|why| format!("{entry}: {why}"))?;
+                    let lanes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                    let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                    let fitted: Vec<super::super::VoxelClass> = (needs.iter())
+                        .filter(|need| {
+                            (lanes.classes.get(need.class)).is_some_and(|l| l.voxel_rows.is_some())
+                        })
+                        .map(|need| super::super::VoxelClass {
+                            class: need.class,
+                            growth: plan.voxel_growth.get(need.class).copied().unwrap_or((1, 1)),
+                            floor: 0,
+                            need: need.need,
+                            input: need.input.clone(),
+                            read: Vec::new(),
+                        })
+                        .collect();
+                    let bounds = super::super::class_bounds(
+                        &trace,
+                        (&plan, &budgets),
+                        &lanes,
+                        (&fitted, tokens),
+                        &packs,
+                    );
+                    let bound = |class: usize| super::super::bound(&bounds, class);
+                    for class in &fitted {
+                        let lane = class.rows_needed(tokens, 1).unwrap_or(0);
+                        if bound(class.class) < lane {
+                            return Err(format!(
+                                "{entry}: class {} (`{}`) bound {} under its stated lane {lane}",
+                                class.class,
+                                class.input,
+                                bound(class.class)
+                            ));
+                        }
+                    }
+                    for &(_, input, voxels) in SERVED.iter().filter(|(name, ..)| *name == stem) {
+                        for class in fitted.iter().filter(|c| c.input == input) {
+                            let (n, d) = class.growth;
+                            let rows = (voxels * u64::from(n)).div_ceil(u64::from(d.max(1)));
+                            if u64::from(bound(class.class)) < rows {
+                                return Err(format!(
+                                    "{entry}: class {} bound {} under the served {rows}",
+                                    class.class,
+                                    bound(class.class)
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(&(_, class, rows)) = CARD.iter().find(|(name, ..)| *name == stem)
+                        && bound(class) >= rows
+                    {
+                        return Err(format!(
+                            "{entry}: class {class} bound {} holds the card's {rows}",
+                            bound(class)
+                        ));
+                    }
+                    Ok(stem)
+                })())
+            },
+        );
+        let (seen, failed): (Vec<_>, Vec<_>) =
+            checked.into_iter().flatten().partition(Result::is_ok);
+        assert!(failed.is_empty(), "{failed:?}");
+        let seen: Vec<String> = seen.into_iter().flatten().collect();
+        for name in
+            (CARD.iter().map(|(name, ..)| *name)).chain(SERVED.iter().map(|(name, ..)| *name))
+        {
+            assert!(seen.iter().any(|stem| stem == name), "{name}: not swept");
+        }
+    }
 }

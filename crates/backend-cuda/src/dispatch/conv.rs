@@ -442,19 +442,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.upsample".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(factor[0]),
-                            poem_ir::BoundAttr::U32(factor[1]),
-                            poem_ir::BoundAttr::U32(factor[2]),
-                            poem_ir::BoundAttr::Bool(*keep_first_frame),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("an upsample binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -489,6 +478,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = (factor, keep_first_frame);
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.upsample",
                     })

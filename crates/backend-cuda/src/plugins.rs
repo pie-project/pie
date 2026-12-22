@@ -429,12 +429,14 @@ pub(crate) const STEP_PLAN_POOL: &str = "poem.step_plan.pool";
 
 /// What a pack's `configure` states a call asks
 /// ([`LoadedPacks::stated_scratch`]): its scratch slab's bytes and its step
-/// plans' pool's.
+/// plans' pool's, and whether it takes the call at all (`taken`: a
+/// `configure` declining it states none, and the call finds no kernel).
 #[cfg(feature = "device")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StatedScratch {
     pub(crate) scratch: u64,
     pub(crate) step_plan_pool: u64,
+    pub(crate) taken: bool,
 }
 
 /// Number of concurrent per-stream `step_prepare` plan slots carved inside
@@ -1556,6 +1558,7 @@ impl LoadedPacks {
                             .next_multiple_of(256)
                             .saturating_mul(STEP_PLAN_SLOTS as u64)
                     }),
+                    taken: true,
                 });
         if let Ok(mut memo) = self.stated_scratches.lock() {
             memo.insert(key, stated);

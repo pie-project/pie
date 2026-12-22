@@ -93,6 +93,24 @@ pub(crate) fn conv_call(op: &Conv, _rows: &dyn Fn(ValueId) -> u32) -> Option<Bou
                 BoundAttr::Bool(*silu),
             ],
         ),
+        Conv::Upsample {
+            x,
+            grid,
+            factor,
+            keep_first_frame,
+            y_grid,
+            y,
+        } => (
+            "conv.upsample",
+            vec![*x, *grid, *y_grid],
+            vec![*y],
+            vec![
+                BoundAttr::U32(factor[0]),
+                BoundAttr::U32(factor[1]),
+                BoundAttr::U32(factor[2]),
+                BoundAttr::Bool(*keep_first_frame),
+            ],
+        ),
         _ => return None,
     };
     Some(call(symbol, ins, outs, attrs))
