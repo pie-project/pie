@@ -803,8 +803,6 @@ def _wgpu_clamp_bf16(call, dev):
             args = [OUT("y"), lo_attr, hi_attr, n],
         )
     if call.has("lo") and call.has("hi"):
-        if call.cols("lo") != 1 or call.cols("hi") != 1:
-            return None
         if not _wgpu_ok(dev, 3, 0):
             return None
         return launch(

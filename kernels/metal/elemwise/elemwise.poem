@@ -1093,8 +1093,6 @@ def _metal_clamp_bf16(call, dev):
             args = [OUT("y"), lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
-        if call.cols("lo") != 1 or call.cols("hi") != 1:
-            return None
         return launch(
             source = "pointwise.metal",
             entry = "clamp_learned_bfloat16",
