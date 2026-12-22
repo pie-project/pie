@@ -14,6 +14,7 @@ use fire::{PendingFireQueue, PendingFires, PipelineFailure};
 /// The pipelines a batch may hold right now: open, neither parked nor
 /// closed. What `pipeline.speculation-advised` reads.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static IDLE_TRIM: Mutex<()> = Mutex::new(());
 
 /// Whether no process has work outstanding: no pipeline open (each parks
 /// or closes once its process has nothing in flight). What the engines'
@@ -35,6 +36,10 @@ pub fn opened() -> u64 {
 }
 
 fn opening() {
+    let _trim = IDLE_TRIM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ACTIVE.fetch_add(1, Ordering::Relaxed);
     OPENED.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -75,7 +80,6 @@ impl Pipeline {
         let fires = Arc::new(PendingFireQueue::new());
         let weak_fires = Arc::downgrade(&fires);
         let failure: PipelineFailure = Arc::new(Mutex::new(None));
-        ACTIVE.fetch_add(1, Ordering::Relaxed);
         opening();
         Self {
             fires,
@@ -96,7 +100,6 @@ impl Pipeline {
     pub(crate) fn set_active(&self, active: bool) {
         if self.active.swap(active, Ordering::Relaxed) != active {
             if active {
-                ACTIVE.fetch_add(1, Ordering::Relaxed);
                 opening();
             } else if ACTIVE.fetch_sub(1, Ordering::Relaxed) == 1 {
                 // The last one parked or closed: nothing is live. What the

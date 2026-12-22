@@ -1720,7 +1720,7 @@ impl ShardGroup {
         self.eta_shard_mut().settle_frame(ticket)
     }
 
-    pub fn idle_pressure(&self, trim: bool) -> Option<f64> {
+    pub fn idle_pressure(&self, trim: engine::wire::Trim<'_>) -> Option<f64> {
         self.shards
             .values()
             .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {

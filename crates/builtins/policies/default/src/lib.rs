@@ -25,13 +25,11 @@
 //! rows.
 
 use policy::prelude::*;
-use std::collections::HashSet;
 use worker_defaults::{Defaults, wake};
 
 #[derive(Default)]
 struct Default {
     defaults: Defaults,
-    completed: HashSet<WorkingSetId>,
     pressure_since: Option<Mark>,
     dropping: bool,
 }
@@ -42,14 +40,7 @@ impl Policy for Default {
     }
 
     fn on_retained(&mut self, retention: &Retention, _now: Mark) {
-        if self.defaults.cache.awaits(&retention.working_set) {
-            self.completed.insert(retention.working_set.clone());
-        }
         self.defaults.cache.on_retained(retention);
-    }
-
-    fn on_evicted(&mut self, eviction: &Eviction, _now: Mark) {
-        self.completed.remove(&eviction.working_set);
     }
 
     fn plan(&mut self, now: Mark) {
@@ -66,8 +57,11 @@ impl Policy for Default {
         let dropping = confirm.is_some_and(|at| at <= now);
         if dropping || self.dropping {
             let tiers: &[Tier] = if dropping { &[] } else { &[Tier::Device] };
-            for owner in &self.completed {
-                retention::tiers::set(&Prefix::all(owner), tiers).ok();
+            for set in snapshot::get_working_sets() {
+                let prefix = Prefix::all(set.id);
+                if retention::tiers::get(&prefix).is_some() {
+                    retention::tiers::set(&prefix, tiers).ok();
+                }
             }
         }
         self.dropping = dropping;
