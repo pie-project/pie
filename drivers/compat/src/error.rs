@@ -107,6 +107,13 @@ impl ApiError {
     /// 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        // The request's own to change: a 400, as Anthropic answers one.
+        if requests_own(&message).is_some() {
+            return Self::new(
+                400,
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+            );
+        }
         let (status, kind) = if exhausted(&message) {
             (529, "overloaded_error")
         } else {
@@ -126,11 +133,14 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in Gemini's shape: a 503 `UNAVAILABLE` where
-    /// the host had no room ([`exhausted`]), else a 500 `INTERNAL`.
+    /// A host failure in Gemini's shape: a 400 `INVALID_ARGUMENT` where its
+    /// cause is the request's own ([`requests_own`]), a 503 `UNAVAILABLE`
+    /// where the host had no room ([`exhausted`]), else a 500 `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        if exhausted(&message) {
+        if requests_own(&message).is_some() {
+            Self::gemini(400, "INVALID_ARGUMENT", message)
+        } else if exhausted(&message) {
             Self::gemini(503, "UNAVAILABLE", message)
         } else {
             Self::gemini(500, "INTERNAL", message)
@@ -203,14 +213,25 @@ mod tests {
             ),
             (
                 "a fire of the text reading: pipeline: frame slot 0: [never_fits] pipeline: a \
-                 pass of 390 rows would run 390 in one fire, past the 332 a fire holds",
+                 pass of 390 rows would run 390 in one fire, past the 332 rows this \
+                 deployment's fire holds (the deployment's bound, not the model's)",
                 "never_fits",
             ),
         ] {
             let refused = ApiError::openai_server(message);
             assert_eq!(refused.status, 400, "{message}");
+            // (the same refusal is a 400 on every API's shape)
+            assert_eq!(ApiError::anthropic_server(message).status, 400, "{message}");
+            assert_eq!(ApiError::gemini_server(message).status, 400, "{message}");
             assert_eq!(refused.body["error"]["code"], code);
             assert!(refused.message().contains("does not divide") || !message.contains("divide"));
         }
+        // A lane this load faults for its own sake is the server's, on
+        // every shape.
+        let ours = "pipeline: frame slot 0: engine: lane 1 refused: the runtime and the \
+                    artifact disagree about what is loaded";
+        assert_eq!(ApiError::openai_server(ours).status, 500);
+        assert_eq!(ApiError::anthropic_server(ours).status, 500);
+        assert_eq!(ApiError::gemini_server(ours).status, 500);
     }
 }

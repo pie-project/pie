@@ -201,6 +201,24 @@ impl Fault {
     }
 }
 
+impl Fault {
+    /// Whether the fault is a number its lane's request states that the
+    /// model cannot take (a clip or patch box its grid does not divide, a
+    /// mask past its rows): the request's own to change, where every other
+    /// lane fault is this load's.
+    #[must_use]
+    pub const fn requests_own(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipGeometry { .. }
+                | Self::PatchGeometry { .. }
+                | Self::MaskRows { .. }
+                | Self::MaskPatches { .. }
+                | Self::IndivisibleClip { .. }
+        )
+    }
+}
+
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

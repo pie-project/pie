@@ -150,15 +150,20 @@ impl Error {
         Error::Load(why.to_string())
     }
 
-    /// Lane `lane` of its step refused, for `why`, with no other lane named:
-    /// what the lane states is what this load cannot take, the request's
-    /// own to change, so its reason leads with [`REQUEST_REFUSED`].
+    /// Lane `lane` of its step refused, for `why`, with no other lane named.
     pub fn lane(lane: u32, why: impl fmt::Display) -> Error {
         Error::Lanes(vec![crate::LaneFault {
             lane,
             instance: None,
-            reason: format!("[{REQUEST_REFUSED}] {why}"),
+            reason: why.to_string(),
         }])
+    }
+
+    /// [`Error::lane`] where the cause is a number the request states that
+    /// the model cannot take (a clip its grid does not divide): its reason
+    /// leads with [`REQUEST_REFUSED`], the request's own to change.
+    pub fn request_lane(lane: u32, why: impl fmt::Display) -> Error {
+        Error::lane(lane, format!("[{REQUEST_REFUSED}] {why}"))
     }
 
     /// A refusal of the step's lanes `self` is, read at step `step` of a

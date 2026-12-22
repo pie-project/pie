@@ -768,7 +768,11 @@ pub fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     match fault {
         Fault::Deviceless | Fault::Device { .. } => Error::Device(fault.to_string()),

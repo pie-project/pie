@@ -1554,7 +1554,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 crate::planner::NEVER_FITS,
                 format!(
                     "pipeline: a pass of {rows_total} rows would run {widest_rows} in one fire, \
-                     past the {capacity} a fire holds, and cannot be cut further: {}",
+                     past the {capacity} rows this deployment's fire holds (the deployment's \
+                     bound, not the model's), and cannot be cut further: {}",
                     why.join("; ")
                 ),
             )));
