@@ -317,6 +317,16 @@ fn pp_cohort_scheduler_and_shard_group_match_oracle_and_isolate_faults() {
     assert_eq!(bits(&wave_vals(&mut pp2_fault, 0, &sub_a1)), bits(&r_o_a1));
 }
 
+/// The bytes shard `id` states a kv page at, which a budget counts its
+/// pages by (the 2 MiB chunk where its load lays no kv rows).
+fn page_bytes(group: &ShardGroup, id: u32) -> u64 {
+    let bytes = group
+        .facts(id)
+        .and_then(|facts| facts.shard_layout.as_ref())
+        .map_or(0, |layout| layout.page_bytes());
+    if bytes > 0 { bytes } else { 2 << 20 }
+}
+
 #[test]
 fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_tracker() {
     let mut group = build_group(&four_layer_trace(), 2, 1, 2025, None);
@@ -340,7 +350,9 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
 
     tracker.note_unpin(PageKind::Kv, &[10, 11], UnpinMode::Droppable);
     assert!(tracker.flush_pending_ops(&mut group).unwrap() >= 1);
-    group.update_shard_budget(1, Some(2 * 4096), 0.9).unwrap();
+    group
+        .update_shard_budget(1, Some(2 * page_bytes(&group, 1)), 0.9)
+        .unwrap();
     let evicted = invalidated.lock().unwrap().clone();
     assert!(evicted.contains(&10) && evicted.contains(&11));
 
@@ -367,7 +379,9 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
             t_debt.note_unpin(PageKind::Kv, &[12, 13], UnpinMode::Preserve);
         }
     }));
-    group.update_shard_budget(1, Some(2 * 4096), 0.95).unwrap();
+    group
+        .update_shard_budget(1, Some(2 * page_bytes(&group, 1)), 0.95)
+        .unwrap();
     assert_eq!(
         (
             debt_fires.load(Ordering::Relaxed),
@@ -377,7 +391,9 @@ fn evicted_droppable_pin_failure_and_active_pin_debt_preemption_through_vm_track
         (1, 2, 2)
     );
     assert!(tracker.flush_pending_ops(&mut group).unwrap() >= 1);
-    group.update_shard_budget(1, Some(2 * 4096), 0.5).unwrap();
+    group
+        .update_shard_budget(1, Some(2 * page_bytes(&group, 1)), 0.5)
+        .unwrap();
     assert_eq!(
         (
             tracker.active_pin_debt(),

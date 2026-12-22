@@ -703,3 +703,55 @@ async fn pin_debt_told_from_the_shards_thread_evicts_its_victim() {
             .with_inner(|inner| format!("{:?}", inner.procs.get(&victim).map(|proc| proc.state)))
     );
 }
+
+/// A budget stated in whole chunks of the kv list is every page of it to
+/// take: all at once, given back, and all at once again (a second request
+/// as the first), for a list of real slots and for the list of no bytes a
+/// load windowed in every kv row lays beside its rings (its slots a chunk
+/// the pages every lane names). Before, a CPU engine stated fewer pages
+/// than a chunk holds, the pool counted that as no chunk, and the ask after
+/// the first fire's capacity landed fit nowhere.
+#[test]
+fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() {
+    for (slot_bytes, per_chunk) in [(1 << 20, LIST), (0, 4096)] {
+        for chunks in [1, 2, 7] {
+            let tracker = Arc::new(VmTracker::new(64));
+            let mut facts = crate::store::shared::tests::facts();
+            facts.segments.committed = facts.segments.max;
+            facts.shapes[0].slot_bytes = slot_bytes;
+            facts.shapes[0].slots_per_chunk = per_chunk;
+            facts.validate().unwrap();
+            let shared = Arc::new(Mutex::new(
+                crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+            ));
+            let engines = [EngineStores {
+                shared: Some(shared),
+                ..EngineStores::default()
+            }];
+            let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+            let stores = get(model, 0);
+            let pages = (chunks * per_chunk) as usize;
+            crate::store::registry::with_kv_lock(&stores.kv, "test-every-page", |kv| {
+                kv.attach_vm_tracker(Arc::clone(&tracker));
+                tracker.on_capacity(::engine::CapacityUpdate {
+                    target_capacity_pages: chunks * per_chunk,
+                    pinned_pages: 0,
+                    max_fire_tokens: 0,
+                    pressure: 0.0,
+                    host_room: None,
+                });
+                for round in 0..2 {
+                    let taken = kv.reserve_device_pages(pages).unwrap_or_else(|| {
+                        panic!("{pages} pages of {chunks} chunks of {per_chunk}, round {round}")
+                    });
+                    assert_eq!(taken.len(), pages);
+                    assert!(
+                        kv.reserve_device_pages(1).is_none(),
+                        "no page past the budget"
+                    );
+                    kv.release_device_reservation(taken);
+                }
+            });
+        }
+    }
+}
