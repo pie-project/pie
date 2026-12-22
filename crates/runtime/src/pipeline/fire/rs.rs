@@ -680,6 +680,41 @@ fn unrecorded(shared: bool, lane: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// A fire is one element of a recurrent state's sequence, as a token is an LM's.
+pub(super) fn fold_one_plan(ids: &[RsWorkingSetId]) -> RsPlan {
+    let mut groups: Vec<GroupPlan> = Vec::new();
+    for (lane, id) in ids.iter().enumerate() {
+        match groups.iter_mut().find(|group| ids[group.lanes[0]] == *id) {
+            Some(group) => group.lanes.push(lane),
+            None => groups.push(GroupPlan {
+                lanes: vec![lane],
+                writes: None,
+                fold: GroupFold::Host(1),
+                snapshots: Vec::new(),
+                beams: false,
+            }),
+        }
+    }
+    RsPlan::Groups(groups)
+}
+
+/// One slot more is folded on each of `sets`: what a fire whose rows the
+/// host counts folds into their recurrent states. Their folded lengths
+/// after it.
+pub(super) fn fold_one(
+    stores: &crate::store::registry::Stores,
+    sets: &[crate::store::kv::page_table::WorkingSetId],
+) -> Result<Vec<u64>, crate::store::kv::KvStoreError> {
+    crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+        sets.iter()
+            .map(|&set| {
+                let to = kv.folded(set)?.saturating_add(1);
+                kv.freeze(set, to)
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 pub fn prepare(store: &mut RsStore, ws: RsWorkingSetId, rows: u32) -> Result<PreparedRs, String> {
     let plan = RsPlan::Groups(vec![GroupPlan {
@@ -897,5 +932,32 @@ mod tests {
         write.apply_to(&mut req);
         assert_eq!(write.slot_ids[0], copy, "not the kv seat");
         settle(&mut store, write.txn);
+    }
+
+    fn fire_one(store: &mut RsStore, ids: &[RsWorkingSetId]) -> PreparedRs {
+        let mut out = prepare_many(store, ids, &fold_one_plan(ids), None).unwrap();
+        settle(store, out.txn.take());
+        out
+    }
+
+    #[test]
+    fn a_fork_decodes_on_from_a_copy_of_its_parents_state() {
+        let mut store = RsStore::new(4, 4);
+        let parent = store.create_working_set(geom());
+        fire_one(&mut store, &[parent]);
+        fire_one(&mut store, &[parent]);
+        let held = store.folded_slot(parent).unwrap().unwrap().0;
+        let child = store.fork(parent).unwrap();
+        let next = fire_one(&mut store, &[child]);
+        assert_eq!(next.slot_flags, vec![0], "a fork's state is not empty");
+        assert_ne!(next.slot_ids[0], held, "it writes a row of its own");
+        assert_eq!(next.copies, (vec![held], vec![next.slot_ids[0]]));
+        assert_eq!(store.frozen(child), Ok(3));
+        let on = fire_one(&mut store, &[parent]);
+        assert_eq!(
+            (on.slot_ids[0], on.slot_flags[0], on.copies.0.len()),
+            (held, 0, 0),
+            "the parent goes on in place, its copy taken"
+        );
     }
 }

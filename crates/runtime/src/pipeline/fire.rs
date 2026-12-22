@@ -31,10 +31,10 @@ fn container_has_lora_sink(container: &eta_ir::container::TraceContainer) -> boo
 
 mod beam;
 pub mod context;
+pub mod counted;
 mod cuts;
 mod device;
 mod finalize;
-pub mod float;
 pub mod geometry;
 pub mod host_geometry;
 pub mod kv;

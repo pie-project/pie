@@ -148,15 +148,20 @@ impl LaneFacts {
     }
 }
 
+/// A lane whose rows the host counts: its tokens, or its inputs' rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatLane {
+pub struct CountedLane {
     pub rows: u32,
     pub clips: Vec<[u32; 3]>,
 }
 
+/// A pass whose rows the host counts: a float pass (its lanes carry no
+/// state), or a sequence pass that binds no geometry (its lanes read a
+/// recurrent state and embed nothing), whose fire folds one slot of each
+/// state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatPass {
-    pub lanes: Vec<FloatLane>,
+pub struct CountedPass {
+    pub lanes: Vec<CountedLane>,
     pub embed: bool,
 }
 
@@ -178,6 +183,24 @@ pub struct StateBinding {
     /// With `parents`, the slot past the search's last row: its depth, which
     /// the bind lays its group's page lists for (`state-geometry.parents-end`).
     pub parents_end: Option<u32>,
+}
+
+impl StateBinding {
+    /// Whether it states where its lanes' rows land: their positions,
+    /// slots, lengths, fold or beams. One that states none leaves the host
+    /// to count its rows ([`CountedPass`]).
+    pub fn states_geometry(&self) -> bool {
+        [
+            self.positions,
+            self.slots,
+            self.kv_len,
+            self.fold,
+            self.parents,
+            self.parents_end,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
 }
 
 #[derive(Default)]
@@ -253,7 +276,7 @@ pub struct BoundForwardPass {
     pub host_geometry: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub host_shadow: crate::pipeline::fire::shadow::HostShadow,
     pub facts: Vec<LaneFacts>,
-    pub float: Option<FloatPass>,
+    pub counted: Option<CountedPass>,
     pub(crate) closed: bool,
 }
 
