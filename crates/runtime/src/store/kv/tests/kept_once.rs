@@ -1,84 +1,38 @@
-//! Repeating the same loads and writes keeps nothing new: each round ends
-//! where the first did.
+//! A released set keeps the copy a lookup finds: equal pages kept again hold nothing more.
 
 use super::*;
 
-const CAPACITY: u32 = 64;
-
-fn used(store: &KvStore) -> usize {
-    CAPACITY as usize - store.available_pages()
-}
-
-/// Rows written after the `start` rows `ws` holds, as a pass writes them:
-/// what the cache holds of them mapped in, the rest computed and sealed.
-fn write_after(store: &mut KvStore, ws: WorkingSetId, start: u64, rows: &[u32]) {
-    store.log_rows(ws, start, rows).unwrap();
-    let keys = keys_ahead(store, ws, start, rows);
-    let run = store.cached_run(&keys);
-    let held = start / 16 + store.attach_run(ws, &run, keys.len() as u64).unwrap();
-    if held < keys.len() as u64 {
-        commit_opaque(store, ws, keys.len() as u64 - held);
-        seal(store, ws, held * 16, &rows[(held * 16 - start) as usize..]);
+#[test]
+fn every_kept_copy_of_a_first_page_stays_found_round_after_round() {
+    let mut store = KvStore::new(64, h(80));
+    let branch = |i: u32| [prompt(80, 1), prompt(90 + i, 1)].concat();
+    let probe = store.create_shared_working_set();
+    for _ in 0..3 {
+        (0..6).for_each(|i| sealed_and_gone(&mut store, &branch(i), ProcessId::from_u128(80)));
+        assert_eq!(store.available_pages(), 52, "six copies kept, once");
+        for i in 0..6 {
+            let keys = keys_ahead(&store, probe, 0, &branch(i));
+            assert_eq!(store.cached_run_any_tier(&keys).len(), 2, "copy {i} found");
+        }
     }
 }
 
-fn closed(store: &mut KvStore, ws: WorkingSetId) {
-    store.release_working_set(ws, store.current_epoch());
+#[test]
+fn a_head_kept_apart_is_the_copy_a_prompt_finds_on_any_tier() {
+    let mut store = KvStore::new_with_swap(8, 8, 0, h(82));
+    store.set_page_size(16);
+    let owner = ProcessId::from_u128(82);
+    let tokens = prompt(82, 4);
+    let probe = store.create_shared_working_set();
+    let keys = keys_ahead(&store, probe, 0, &tokens);
+    sealed_and_gone(&mut store, &tokens[..32], owner);
+    let txn = store.prepare_demote(8, |_| 1).unwrap().unwrap();
+    store.commit_suspend(txn).unwrap();
+    // Sealed apart on the device with two more; the first two split off as the host copy.
+    sealed_and_gone(&mut store, &tokens, owner);
+    let entries = vec![(owner, Some(32), 1)];
+    store.reclaim_cache(2, Steps { entries });
     store.retire_idle();
-}
-
-#[test]
-fn a_snapshot_loaded_and_written_after_again_keeps_one_copy() {
-    let mut store = KvStore::new(CAPACITY, h(60));
-    store.set_keeps(true);
-    let tokens = prompt(6, 4);
-    let (saved, after) = tokens.split_at(32);
-    let ws = store.create_shared_working_set();
-    write_after(&mut store, ws, 0, saved);
-    let (pin, set) = store.export(ws).unwrap();
-    store.release_reader(pin);
-    closed(&mut store, ws);
-
-    let holder = ProcessId::from_u128(60);
-    let mut each = Vec::new();
-    for _ in 0..4 {
-        let loaded = store.reserve_device_pages(2).unwrap();
-        let backings = loaded.into_iter().map(KvPageBacking::Resident).collect();
-        let ws = store.import(set.clone(), backings, "test", holder).unwrap();
-        write_after(&mut store, ws, 32, after);
-        closed(&mut store, ws);
-        each.push(used(&store));
-    }
-    assert_eq!(each, [6; 4], "the saved set and one loaded copy, kept");
-}
-
-#[test]
-fn a_fork_kept_at_the_same_save_point_again_keeps_one_copy() {
-    let mut store = KvStore::new(CAPACITY, h(61));
-    store.set_keeps(true);
-    let tokens = prompt(7, 33);
-    // A set that shares nothing keeps only what a save point asks.
-    let base = store.create_working_set();
-    commit_opaque(&mut store, base, 32);
-    store.log_rows(base, 0, &tokens[..511]).unwrap();
-    seal(&mut store, base, 0, &tokens[..511]);
-    let owner = ProcessId::from_u128(61);
-    let mut each = Vec::new();
-    for _ in 0..4 {
-        let fork = store.fork(base).unwrap();
-        store.reserve(fork, 1).unwrap();
-        let prepared = prepare_write(&mut store, fork, &[31, 32]);
-        let commits = [pc(0), pc(0)].map(|commit| PageCommit {
-            page_hash: None,
-            ..commit
-        });
-        publish_prepared(&mut store, prepared, &commits);
-        store.log_rows(fork, 511, &tokens[511..521]).unwrap();
-        // The copy of the page it wrote into seals from that page's start.
-        seal(&mut store, fork, 496, &tokens[496..521]);
-        store.keep_checkpoint(fork, 32, Some(owner));
-        closed(&mut store, fork);
-        each.push(used(&store));
-    }
-    assert_eq!(each, [33; 4], "the base's 32 pages and one kept save point");
+    assert_eq!(store.available_pages(), 8, "the whole device copy goes");
+    assert_eq!(store.cached_run_any_tier(&keys).len(), 2, "host head found");
 }

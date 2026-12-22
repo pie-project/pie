@@ -1664,8 +1664,10 @@ impl KvStore {
     /// Keeps each entry's first `pages` as an entry of its own.
     fn keep_heads(&mut self, heads: Vec<(u64, KeptEntry, u64)>) {
         for (id, entry, pages) in heads {
+            let Some(path) = self.table.keep_prefix_of(entry.path.terminal, pages) else {
+                continue;
+            };
             self.splits.insert((id, pages));
-            let path = self.table.keep_prefix_of(entry.path, pages);
             self.table.lease_cache_root(path.terminal);
             self.kept += 1;
             if let Some(owner) = entry.owner {

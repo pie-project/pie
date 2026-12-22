@@ -263,9 +263,6 @@ pub struct KvPageTable {
     retired: u64,
 }
 
-/// Pages sealed apart are copies, and one may be off the device.
-const NODE_COPIES: usize = 4;
-
 impl KvPageTable {
     pub fn new() -> Self {
         Self::default()
@@ -779,7 +776,8 @@ impl KvPageTable {
         Ok(())
     }
 
-    /// The latest few copies that still start with it.
+    /// Every copy that still starts with it: pages sealed apart are copies,
+    /// and one may be off the device. Retention decides how many stay.
     fn index_node_start(&mut self, key: Hash256, node: NodeId) {
         let mut copies = self.node_starts.remove(&key).unwrap_or_default();
         copies.retain(|copy| {
@@ -790,9 +788,6 @@ impl KvPageTable {
                 )
         });
         copies.push(node);
-        if copies.len() > NODE_COPIES {
-            copies.remove(0);
-        }
         self.node_starts.insert(key, copies);
     }
 
@@ -972,27 +967,25 @@ impl KvPageTable {
         })
     }
 
-    pub(super) fn keep_prefix_of(&mut self, path: KeptPath, pages: u64) -> KeptPath {
-        self.rev += 1;
-        let segs = self.segments(Some(path.terminal), path.pages);
-        let terminal = self.boundary_terminal(&segs, pages);
-        KeptPath { terminal, pages }
+    /// [`Self::keep_prefix_of`] `ws`'s path.
+    pub(super) fn keep_prefix(&mut self, ws: WorkingSetId, pages: u64) -> Option<KeptPath> {
+        let terminal = self.entry(ws).ok()?.terminal?;
+        self.keep_prefix_of(terminal, pages)
     }
 
-    /// Where a lookup finds `ws`'s first `pages`: the path that holds them
-    /// on the device, the set's own or an equal one kept before it. `None`
-    /// where no lookup finds them all, so keeping them would hold pages
-    /// nothing reads again.
-    pub(super) fn keep_prefix(&mut self, ws: WorkingSetId, pages: u64) -> Option<KeptPath> {
+    /// Where a lookup finds the first `pages` of `terminal`'s path: the path
+    /// that holds them, its own or an equal one, on any tier, as a prompt
+    /// looks first. `None` where no lookup finds them all, so keeping them
+    /// would hold pages nothing reads again.
+    pub(super) fn keep_prefix_of(&mut self, terminal: NodeId, pages: u64) -> Option<KeptPath> {
         self.rev += 1;
-        let terminal = self.entry(ws).ok()?.terminal?;
         let keys: Option<Vec<_>> = self
             .path_pages(terminal)
             .into_iter()
             .take(pages as usize)
             .map(|(_, key)| key)
             .collect();
-        let run = self.sealed_run(&keys?, true);
+        let run = self.sealed_run(&keys?, false);
         let &last = run.last().filter(|_| run.len() as u64 == pages)?;
         let terminal = self.node_ending_at(last);
         Some(KeptPath { terminal, pages })
