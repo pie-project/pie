@@ -818,12 +818,70 @@ pub enum VoxelNeed {
 
 /// A voxel class's need ([`VoxelNeed`]), `None` where nothing its program
 /// states gives one; `input` the voxel input it reads (or the patches it
-/// attends), by name, for a refusal to name it.
+/// attends), by name, for a refusal to name it. Where its input states no
+/// most a lane, as its release states none (`rows = unbounded()`), or it
+/// reads or makes what such a class reads, `unbounded` is the fewest
+/// voxels a lane of it reads that its program serves ([`least_clip`]):
+/// a deployment seats it from the room the stated needs leave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassNeed {
     pub class: usize,
     pub input: String,
     pub need: Option<VoxelNeed>,
+    pub unbounded: Option<u64>,
+}
+
+/// The longest extent an axis of a clip is searched to for the least the
+/// grid rules over it map.
+const LEAST_SEARCHED: u32 = 1 << 20;
+
+/// The fewest voxels a clip of `class` holds whose grid every grid rule
+/// over the class's grids maps to rows: along each axis (the rules read
+/// each alone) the least extent that every rule chained over it leaves a
+/// row of. A clip of fewer is one the program's convolutions read
+/// nothing of.
+#[must_use]
+pub fn least_clip(trace: &Trace, compiled: &CompiledModel, class: usize) -> u64 {
+    use poem_ir::{Conv, Operation};
+    let roots: Vec<ValueId> = (trace.values.iter().enumerate())
+        .filter(|(_, decl)| matches!(decl.def, Def::Input(RuntimeInput::Grid)))
+        .map(|(at, _)| ValueId(at as u32))
+        .filter(|&grid| reader_classes(trace, compiled, grid).contains(class))
+        .collect();
+    let mut grids = roots.clone();
+    let mut rules: Vec<(ValueId, poem_ir::GridRule, ValueId)> = Vec::new();
+    for node in &trace.nodes {
+        if let Operation::Conv(Conv::Grid { grid, rule, y }) = &node.op
+            && grids.contains(grid)
+        {
+            rules.push((*grid, *rule, *y));
+            grids.push(*y);
+        }
+    }
+    let maps = |axis: usize, n: u32| {
+        let mut extents: Vec<(ValueId, u32)> = roots.iter().map(|&root| (root, n)).collect();
+        rules.iter().all(|&(grid, rule, y)| {
+            let Some(&(_, of)) = extents.iter().find(|(value, _)| *value == grid) else {
+                return false;
+            };
+            match rule.out_along(axis, of).filter(|&out| out > 0) {
+                Some(out) => {
+                    extents.push((y, out));
+                    true
+                }
+                None => false,
+            }
+        })
+    };
+    (0..3)
+        .map(|axis| {
+            u64::from(
+                (1..=LEAST_SEARCHED)
+                    .find(|&n| maps(axis, n))
+                    .unwrap_or(LEAST_SEARCHED),
+            )
+        })
+        .product()
 }
 
 fn reduced(n: u64, d: u64) -> (u32, u32) {
@@ -880,7 +938,7 @@ impl VoxelNeed {
 pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
     let classes = compiled.classes.classes.len();
     // Each voxel input: its name, width, stated rows and readers.
-    let mut inputs: Vec<(String, u32, Option<poem_ir::RowCount>, u32, ClassSet)> = Vec::new();
+    let mut inputs: Vec<VoxelInput> = Vec::new();
     let mut patched: Vec<(u32, ClassSet)> = Vec::new();
     for (at, decl) in trace.values.iter().enumerate() {
         match decl.def {
@@ -911,7 +969,7 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
     }
     // Each voxel output: its name, width, scale over its class's input,
     // and the classes making it.
-    let made: Vec<(String, u32, (u32, u32), ClassSet)> = trace
+    let made: Vec<VoxelMade> = trace
         .outputs
         .iter()
         .filter_map(|output| {
@@ -952,14 +1010,65 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
             _ => None,
         });
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));
-        *slot = Some(ClassNeed { class, input, need });
+        let unbounded = read
+            .filter(|(_, _, rows, ..)| *rows == Some(poem_ir::RowCount::Unbounded))
+            .map(|(_, _, _, lanes, _)| least_clip(trace, compiled, class) * u64::from(*lanes));
+        *slot = Some(ClassNeed {
+            class,
+            input,
+            need,
+            unbounded,
+        });
     }
     // A class of no need of its own takes the need of a class reading what
-    // it reads, or what it makes; until none changes.
+    // it reads, or what it makes; one of neither takes, so, the least clip
+    // of a class reading an input that states no most.
+    derive(
+        &mut needs,
+        &inputs,
+        &made,
+        |n| n.need,
+        VoxelNeed::under,
+        |n| n.need.is_none(),
+        |n, need| n.need = Some(need),
+    );
+    derive(
+        &mut needs,
+        &inputs,
+        &made,
+        |n| n.unbounded,
+        |least, (n, d)| (least * u64::from(d.max(1))).div_ceil(u64::from(n.max(1))),
+        |n| n.need.is_none() && n.unbounded.is_none(),
+        |n, least| n.unbounded = Some(least),
+    );
+    needs.into_iter().flatten().collect()
+}
+
+/// A voxel input of a program: its name, width, stated rows, the lanes a
+/// pass carries of it and the classes reading it.
+type VoxelInput = (String, u32, Option<poem_ir::RowCount>, u32, ClassSet);
+
+/// A voxel output: its name, width, scale over its class's input and the
+/// classes making it.
+type VoxelMade = (String, u32, (u32, u32), ClassSet);
+
+/// Each class `open` holds of nothing its own gives (`get`) takes it of a
+/// class reading what it reads, of one reading what it makes (over the
+/// output's scale, `under`), or of one making what it reads; until none
+/// changes.
+fn derive<T: Copy>(
+    needs: &mut [Option<ClassNeed>],
+    inputs: &[VoxelInput],
+    made: &[VoxelMade],
+    get: impl Fn(&ClassNeed) -> Option<T>,
+    under: impl Fn(T, (u32, u32)) -> T,
+    open: impl Fn(&ClassNeed) -> bool,
+    set: impl Fn(&mut ClassNeed, T),
+) {
     loop {
         let mut changed = false;
-        for class in 0..classes {
-            if !needs[class].as_ref().is_some_and(|n| n.need.is_none()) {
+        for class in 0..needs.len() {
+            if !needs[class].as_ref().is_some_and(&open) {
                 continue;
             }
             let need_of = |name: &str, width: u32| {
@@ -967,7 +1076,7 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                     .iter()
                     .filter(|(n, w, ..)| n == name && *w == width)
                     .flat_map(|(.., readers)| readers.iter())
-                    .find_map(|other| needs[other].as_ref().and_then(|n| n.need))
+                    .find_map(|other| needs[other].as_ref().and_then(&get))
             };
             let shared = inputs
                 .iter()
@@ -977,7 +1086,7 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                 made.iter()
                     .filter(|(.., makers)| makers.contains(class))
                     .find_map(|(name, width, scale, _)| {
-                        need_of(name, *width).map(|need| need.under(*scale))
+                        need_of(name, *width).map(|need| under(need, *scale))
                     })
             };
             // (it reads what another makes, at that one's scale over its own
@@ -991,15 +1100,15 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                             .filter(|(n, w, ..)| n == name && w == width)
                             .find_map(|(_, _, (n, d), makers)| {
                                 makers.iter().find_map(|other| {
-                                    let need = needs[other].as_ref()?.need?;
-                                    Some(need.under((*d, *n)))
+                                    let need = get(needs[other].as_ref()?)?;
+                                    Some(under(need, (*d, *n)))
                                 })
                             })
                     })
             };
             if let Some(need) = shared.or_else(fed).or_else(reads_made) {
                 if let Some(slot) = needs[class].as_mut() {
-                    slot.need = Some(need);
+                    set(slot, need);
                 }
                 changed = true;
             }
@@ -1008,5 +1117,4 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
             break;
         }
     }
-    needs.into_iter().flatten().collect()
 }

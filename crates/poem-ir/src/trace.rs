@@ -563,6 +563,11 @@ pub enum RowCount {
         rows: u32,
         patches: Option<u32>,
     },
+    /// A voxel input whose release states no most a lane: each deployment
+    /// seats it from the room its stated needs leave, at least the
+    /// smallest clip the program's convolutions read, and states the seat
+    /// as its `Most`.
+    Unbounded,
 }
 
 /// `readers` are the lane words, under `mask`, whose class reads the input.
