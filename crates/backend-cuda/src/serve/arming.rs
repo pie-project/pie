@@ -174,6 +174,8 @@ pub(super) struct Arming {
     /// The compositions given back for the allowance: stated eager after
     /// arming, by name.
     given_back: Vec<(u32, BodySynth, Treatment)>,
+    /// The most a body captured so far weighs.
+    largest: u64,
     peer_stopped: bool,
     unit_margin: u64,
     /// The bodies' allowance is a record's measurement
@@ -1004,6 +1006,7 @@ impl Shell {
             starved: None,
             held: Vec::new(),
             given_back: Vec::new(),
+            largest: 0,
             peer_stopped: false,
             unit_margin: self.pools.arming_margin_bytes(),
             from_record: self.bodies_from_record || self.rearming,
@@ -1191,6 +1194,22 @@ impl Shell {
         )
     }
 
+    /// Whether the card has room to capture another body: at the price of the
+    /// most one took so far, and no less than twice what they take on
+    /// average. A body lies outside the pool, in what the device shows free,
+    /// past the driver's floor (what it allocates after arming, a guest
+    /// program's modules, comes out of it) and what the widest fire's rows
+    /// still take beside weights held whole. An allowance from a record is a
+    /// measurement, and is not priced.
+    fn seats_capture(&self, st: &Arming) -> Result<bool> {
+        let spent = self.cache.body_stats().census;
+        let average = (spent.bytes / spent.bodies.max(1)) as u64;
+        let kept = crate::device::elastic::safety_floor_bytes()
+            .saturating_add(self.pools.fire_unbacked_bytes()?);
+        let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
+        Ok(st.from_record || seats_body(shown, kept, st.largest.max(2 * average)))
+    }
+
     fn arm_target(
         &mut self,
         st: &mut Arming,
@@ -1222,20 +1241,11 @@ impl Shell {
                 // and still found none, and even a one-lane decode walked
                 // eager at a tight budget.
                 let spent = self.cache.body_stats();
-                let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
-                // A body lies outside the pool, in what the device shows
-                // free, past the driver's floor (what it allocates after
-                // arming, a guest program's modules, comes out of it) and
-                // what the widest fire's rows still take beside weights
-                // held whole. Where that has no room for a body at the
-                // price the held ones set, this one is left eager and none
-                // is given back for it: the driver reuses little of what a
-                // body frees, so the next capture would come out of the
-                // floor all the same.
-                let kept = crate::device::elastic::safety_floor_bytes()
-                    .saturating_add(self.pools.fire_unbacked_bytes()?);
-                let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
-                if !st.from_record && !seats_body(shown, kept, price) {
+                // Where the card has no room for a body this one is left
+                // eager and none is given back for it: the driver reuses
+                // little of what a body frees, so the next capture would
+                // come out of the floor all the same.
+                if !self.seats_capture(st)? {
                     st.given_back.push((bucket, target, treatment));
                     return Ok(());
                 }
@@ -1341,9 +1351,17 @@ impl Shell {
         // and does not depend on which load of the process ran first.
         let (mut used_before, mut backed_before) = (None, 0);
         let idle = matches!(target, BodySynth::Idle);
-        for _ in 0..record::WARM_FIRES {
+        for fire in 0..record::WARM_FIRES {
             if idle {
                 self.at_bucket(bucket);
+            }
+            // The walk before it loaded what the composition uses, out of
+            // the room this one was found: the capture asks again.
+            if fire > 0 && !stop && !st.verify && st.alone && !self.seats_capture(st)? {
+                st.wanted -= 1;
+                st.tally[at].1 -= 1;
+                st.given_back.push((bucket, target, treatment));
+                return Ok(());
             }
             // The card's bytes in use less what its other processes hold: a
             // peer rank sharing the card arms its own captures meanwhile.
@@ -1404,6 +1422,7 @@ impl Shell {
             // stated eager (pushed back for the stop to state), so the
             // bodies end within what the fit measured for them.
             let weight = now.bytes.saturating_sub(weighed_before.bytes) as u64;
+            st.largest = st.largest.max(weight);
             st.armed += 1;
             st.tally[at].0 += 1;
             if let Some(key) = key.as_ref() {
@@ -1558,7 +1577,9 @@ impl Shell {
                     })
                     .collect();
                 eprintln!(
-                    "[arm-trace] armed {key} nodes={} edges={} islands={} ms={:.0} (warm+capture {warmed_ms:.0}, golden {:.0}, real {:.0}){}",
+                    "[arm-trace] armed {key} took {} KiB, free {} MiB, nodes={} edges={} islands={} ms={:.0} (warm+capture {warmed_ms:.0}, golden {:.0}, real {:.0}){}",
+                    now.bytes.saturating_sub(weighed_before.bytes) >> 10,
+                    crate::device::free_bytes().unwrap_or(0) >> 20,
                     last.nodes,
                     last.edges,
                     last.islands,

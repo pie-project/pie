@@ -540,6 +540,29 @@ pub fn register(
     register_with(bytes, lanes, caps, eta.budget, tenant, rows)
 }
 
+/// The program `bytes` compiles to over `lanes`, registered nowhere: what is
+/// read of one ahead of the model's load, within no budget.
+pub fn alone(
+    bytes: Vec<u8>,
+    lanes: Vec<Vec<OutputDecl>>,
+    rows: u32,
+) -> Result<RegisteredProgram, RegisterError> {
+    let (bytes, row_extents) = identity(bytes, Some(rows))?;
+    let hash = container_hash(&bytes);
+    let budget = Budget {
+        room_bytes: u64::MAX,
+        submit: None,
+    };
+    RegisteredProgram::build(
+        bytes,
+        hash,
+        lanes,
+        EngineCaps::default(),
+        budget,
+        (row_extents, rows),
+    )
+}
+
 /// Programs the process registered anew since boot, and registrations that
 /// found one held ([`Registry::counts`]).
 #[must_use]
