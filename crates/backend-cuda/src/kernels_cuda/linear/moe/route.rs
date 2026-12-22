@@ -44,6 +44,26 @@ pub(crate) fn route_order_bytes(route_count: u32, experts: u32, slice: u32) -> u
     ((work_at + work_cap as usize) * core::mem::size_of::<i32>()) as u64
 }
 
+/// The route order a routed product of `route_count` routes over a bank of
+/// `experts` lays ([`ORDER`]), one a region, at the narrowest slice a
+/// select leg takes. A bank whose experts the trace does not spell (0: a
+/// quantized one's planes) is priced at the most a select reads.
+#[must_use]
+pub(crate) fn stated_route_order(
+    route_count: u32,
+    experts: u32,
+) -> Vec<(&'static str, u64, crate::dispatch::Laid)> {
+    let experts = match experts {
+        0 => super::EXPERT_CAP,
+        experts => experts.min(super::EXPERT_CAP),
+    };
+    vec![(
+        ORDER,
+        route_order_bytes(route_count, experts, NARROWEST_SLICE),
+        crate::dispatch::Laid::Region,
+    )]
+}
+
 pub(crate) fn route_order(
     ctx: &Ctx,
     op: &'static str,

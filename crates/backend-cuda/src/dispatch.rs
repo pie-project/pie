@@ -95,11 +95,11 @@ pub(crate) fn stated_scratch(
             ..
         }) => {
             let (m, n, k) = (rows(*act), width(*y), width(*act));
-            let slabs = match gran {
-                128 => crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k),
-                _ => crate::kernels_cuda::linear::gemm::mx_slabs(m, n, k),
+            let slabs: Vec<(&'static str, u64)> = match gran {
+                128 => crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k).into(),
+                _ => crate::kernels_cuda::linear::gemm::mx_slabs(m, n, k).into(),
             };
-            laid(slabs.to_vec(), Laid::Stream)
+            laid(slabs, Laid::Stream)
         }
         poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
             q,
@@ -120,16 +120,15 @@ pub(crate) fn stated_scratch(
                 groups => groups,
             };
             let groups = spelled(*q_indptr).min(spelled(*kv_indptr));
-            vec![(
-                crate::kernels_cuda::attn::ragged::SCHEDULE,
-                crate::kernels_cuda::attn::ragged::schedule_bytes(
+            laid(
+                crate::kernels_cuda::attn::ragged::stated_scratch(
                     rows(*q),
                     groups,
                     group_size,
                     *head_dim,
                 ),
                 Laid::Region,
-            )]
+            )
         }
         // A routed product orders its routes by expert before any select
         // leg runs: one order a region, its work items at the narrowest
@@ -155,21 +154,9 @@ pub(crate) fn stated_scratch(
 }
 
 /// The route order a routed product of `tokens` rows each routed `fan`
-/// ways over a bank of `experts` lays ([`crate::kernels_cuda::linear::moe::ORDER`]),
-/// at the narrowest slice a select leg takes. A bank whose experts the
-/// trace does not spell (a quantized one's planes) is priced at the most
-/// a select reads.
+/// ways over a bank of `experts` lays, as its kernel tree states it.
 fn route_order(tokens: u32, fan: u32, experts: u32) -> Vec<(&'static str, u64, Laid)> {
-    use crate::kernels_cuda::linear::moe::{EXPERT_CAP, NARROWEST_SLICE, ORDER, route_order_bytes};
-    let experts = match experts {
-        0 => EXPERT_CAP,
-        experts => experts.min(EXPERT_CAP),
-    };
-    vec![(
-        ORDER,
-        route_order_bytes(tokens.saturating_mul(fan), experts, NARROWEST_SLICE),
-        Laid::Region,
-    )]
+    crate::kernels_cuda::linear::moe::stated_route_order(tokens.saturating_mul(fan), experts)
 }
 
 /// Dispatches an uncovered `Gather::Rows` over a 1D `Def::Bank(Adapter)`
@@ -183,7 +170,8 @@ pub(crate) fn linear_bank_gather(
     crate::kernels_cuda::linear::lora::bank_gather(ctx, bank_ptrs, routes, y)
 }
 
-#[cfg(test)]
+// The CUDA tree's slabs, each held to the launch that lays it.
+#[cfg(all(test, not(feature = "rocm")))]
 mod stated_tests {
     use poem_ir::{ActQuant, Linear, Operation, ValueId};
 

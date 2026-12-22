@@ -351,6 +351,47 @@ pub fn act_x_wt(
     }
 }
 
+/// The slab hipBLASLt's products take their workspace in, one a stream
+/// (`linear/dense.rs`).
+pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
+
+/// The slabs a stream that runs products lays whatever its products' widths
+/// (`widest`, which no ROCm slab here reads): hipBLASLt's workspace at
+/// `workspace_mb`. rocBLAS's own workspace is sized by the call that asks
+/// it, which no trace states; the walk lays it.
+#[must_use]
+pub(crate) fn stream_slabs(workspace_mb: u32, widest: u64) -> [(&'static str, u64); 1] {
+    let _ = widest;
+    [(LT_WORKSPACE, u64::from(workspace_mb) << 20)]
+}
+
+/// The slabs a product of `m` rows over a `[n, k]` plane of 128-wide FP8
+/// blocks lays a stream: its rows' e4m3 codes and their block scales
+/// (`act_quant::quantized_codes`), and the f32 partials of the most K
+/// slices a tile splits into (`act_quant::fp8_partials`, at most eight).
+#[must_use]
+pub(crate) fn fp8_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
+    [
+        ("linear.act_quant_codes", (m * k).max(16)),
+        ("linear.act_quant_scales", (m * (k / 128) * 4).max(16)),
+        ("linear.fp8_partials", 8 * m * n * 4),
+    ]
+}
+
+/// The slabs a product of `m` rows over a `[n, k]` MXFP8 plane lays a
+/// stream: its rows' e4m3 codes and their 32-wide blocks' exponents
+/// (`act_quant::matmul_fp8b32_lanes`).
+#[must_use]
+pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 2] {
+    let _ = n;
+    let (m, k) = (u64::from(m), u64::from(k));
+    [
+        ("linear.act_quant_codes", (m * k).max(16)),
+        ("linear.act_quant_scales", (m * (k / 32)).max(16)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::act_x_wt;

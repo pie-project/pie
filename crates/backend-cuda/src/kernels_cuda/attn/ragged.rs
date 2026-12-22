@@ -86,6 +86,19 @@ pub(crate) fn schedule_bytes(rows: u32, groups: u32, group_size: u32, head_dim: 
     Tables::lay(schedule_items(rows, groups, group_size, head_dim)).bytes
 }
 
+/// The named slabs a ragged attention over `rows` query rows, its tables
+/// spelling at most `groups` groups, lays, each a region: its schedule
+/// ([`SCHEDULE`], [`schedule_bytes`]).
+#[must_use]
+pub(crate) fn stated_scratch(
+    rows: u32,
+    groups: u32,
+    group_size: u32,
+    head_dim: u32,
+) -> Vec<(&'static str, u64)> {
+    vec![(SCHEDULE, schedule_bytes(rows, groups, group_size, head_dim))]
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Tables {
     request_indices: u64,

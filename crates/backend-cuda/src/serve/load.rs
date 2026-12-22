@@ -2398,11 +2398,15 @@ impl Shell {
         {
             let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
             if !unpriced.is_empty() {
-                return Err(Fault::Residency(format!(
+                let unpriced = format!(
                     "the size-only walk laid the slab(s) {unpriced:?}, which the voxel fit does \
                      not count: their dispatch states no scratch \
                      (`crate::dispatch::stated_scratch`)"
-                )));
+                );
+                if crate::kernels_cuda::sizing::STATED_SLABS_HELD {
+                    return Err(Fault::Residency(unpriced));
+                }
+                tracing::warn!("{unpriced}; laid at what the walk asked");
             }
             // The walk lays no more of a slab than the fit's ledger
             // counted of it: what the fit seated its classes beside is what
@@ -2417,10 +2421,14 @@ impl Shell {
             );
             let past = walk_past_ledger(&walked.slabs, &ledger);
             if !past.is_empty() {
-                return Err(Fault::Residency(format!(
+                let past = format!(
                     "the size-only walk laid more of slab(s) than the voxel fit's ledger \
                      counted (name, laid, counted): {past:?}"
-                )));
+                );
+                if crate::kernels_cuda::sizing::STATED_SLABS_HELD {
+                    return Err(Fault::Residency(past));
+                }
+                tracing::warn!("{past}; laid at what the walk asked");
             }
             for (name, laid, counted) in walk_short_of_ledger(&walked.slabs, &ledger) {
                 tracing::info!(
