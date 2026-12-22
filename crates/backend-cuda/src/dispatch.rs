@@ -89,7 +89,9 @@ pub(crate) fn stated_scratch(
         poem_ir::Operation::Conv(op) => laid(conv::stated_scratch(op, rows, width), Laid::Stream),
         // A product against an MXFP8 or a block-FP8 plane quantizing its
         // rows e4m3: cuBLASLt's block-scaled GEMM where it takes it, the
-        // MX one for 32-wide blocks, the FP8 one for 128-wide.
+        // MX one for 32-wide blocks, the FP8 one for 128-wide, whose rows
+        // the mma.sync W8A8 kernels quantize where cuBLASLt declines them
+        // (a batch's few rows, an Ada's prefill).
         poem_ir::Operation::Linear(poem_ir::Linear::Matmul {
             act,
             quant: Some(poem_ir::ActQuant::E4m3 { gran }),
@@ -99,7 +101,15 @@ pub(crate) fn stated_scratch(
         }) => {
             let (m, n, k) = (rows(*act), width(*y), width(*act));
             let slabs: Vec<(&'static str, u64)> = match gran {
-                128 => crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k).into(),
+                128 => {
+                    use crate::kernels_cuda::linear::moe::{
+                        W8A8_PART, w8a8_part_bytes, w8a8_slabs,
+                    };
+                    (crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k).into_iter())
+                        .chain(w8a8_slabs(m, k))
+                        .chain(Some((W8A8_PART, w8a8_part_bytes(m, n, k))).filter(|(_, b)| *b > 0))
+                        .collect()
+                }
                 _ => crate::kernels_cuda::linear::gemm::mx_slabs(m, n, k).into(),
             };
             laid(slabs, Laid::Stream)
@@ -136,8 +146,26 @@ pub(crate) fn stated_scratch(
         // A routed product orders its routes by expert before any select
         // leg runs: one order a region, its work items at the narrowest
         // slice any leg takes.
-        poem_ir::Operation::Linear(poem_ir::Linear::IndexedMatmul { bank, routes, .. }) => {
-            route_order(rows(*routes), width(*routes), rows(*bank))
+        poem_ir::Operation::Linear(poem_ir::Linear::IndexedMatmul {
+            x,
+            bank,
+            routes,
+            quant,
+            ..
+        }) => {
+            let mut slabs = route_order(rows(*routes), width(*routes), rows(*bank));
+            // A select on a block-FP8 bank (or an MXFP4 bank's fp8b128 copy)
+            // quantizes its rows e4m3 first, W8A8, and on Hopper's TMA kernel
+            // zeroes a ticket its jobs take each fire.
+            if matches!(quant, Some(poem_ir::ActQuant::E4m3 { .. })) {
+                use crate::kernels_cuda::linear::moe::{TMA_TICKET, w8a8_slabs};
+                slabs.extend(
+                    (w8a8_slabs(rows(*x), width(*x)).into_iter())
+                        .map(|(name, bytes)| (name, bytes, Laid::Stream))
+                        .chain([(TMA_TICKET, 4, Laid::Region)]),
+                );
+            }
+            slabs
         }
         poem_ir::Operation::Linear(poem_ir::Linear::MatmulGrouped {
             w, routes, groups, ..
@@ -219,6 +247,71 @@ mod stated_tests {
             y,
         });
         assert!(super::stated_scratch(&bf16, &rows, &width, 1, 0).is_empty());
+    }
+
+    /// A product against a block-FP8 plane states, beside cuBLASLt's slabs,
+    /// the e4m3 rows and block exponents the mma.sync W8A8 kernels quantize
+    /// where cuBLASLt declines the rows, each taken a stream: a voxel load
+    /// running W8A8 products laid them and its fit priced neither.
+    #[test]
+    fn a_block_fp8_product_states_the_rows_its_w8a8_kernels_quantize() {
+        let (act, w, scales, y) = (ValueId(0), ValueId(1), ValueId(2), ValueId(3));
+        let op = Operation::Linear(Linear::Matmul {
+            act,
+            w,
+            input_scales: None,
+            scales: Some(scales),
+            quant: Some(ActQuant::E4m3 { gran: 128 }),
+            logits: false,
+            y,
+        });
+        let rows = |value: ValueId| if value == act { 256 } else { 0 };
+        let width = |value: ValueId| if value == act { 2048 } else { 6144 };
+        let stated = super::stated_scratch(&op, &rows, &width, 1, 0);
+        for slab in [
+            ("linear.fp8_w8a8_x", 256 * 2048, super::Laid::Stream),
+            ("linear.fp8_w8a8_xe", 256 * 16, super::Laid::Stream),
+            // (its K split's partials, at the eight splits it clamps to)
+            (
+                "linear.fp8_w8a8_part",
+                8 * 256 * 6144 * 4,
+                super::Laid::Stream,
+            ),
+        ] {
+            assert!(stated.contains(&slab), "{stated:?}");
+        }
+        // A select on a block-FP8 bank quantizes its rows the same way; one
+        // on a bf16 bank lays nothing of it.
+        let routed = |quant: Option<ActQuant>| {
+            Operation::Linear(Linear::IndexedMatmul {
+                x: act,
+                bank: w,
+                bias: None,
+                routes: scales,
+                input_scales: None,
+                quantized: quant.is_some(),
+                quant,
+                y,
+            })
+        };
+        let stated = super::stated_scratch(
+            &routed(Some(ActQuant::E4m3 { gran: 128 })),
+            &rows,
+            &width,
+            1,
+            0,
+        );
+        assert!(
+            stated.contains(&("linear.fp8_w8a8_x", 256 * 2048, super::Laid::Stream)),
+            "{stated:?}"
+        );
+        let plain = super::stated_scratch(&routed(None), &rows, &width, 1, 0);
+        assert!(
+            plain
+                .iter()
+                .all(|(name, ..)| !name.starts_with("linear.fp8")),
+            "{plain:?}"
+        );
     }
 
     /// A ragged attention whose tables spell more groups than it has query
