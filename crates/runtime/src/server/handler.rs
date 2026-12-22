@@ -954,6 +954,8 @@ impl Session {
             },
             args: mount.args.to_string(),
             sink,
+            route: mount.prefix,
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
         };
         let arrival = crate::policy::Arrival {
             tenant: self.tenant.clone(),
