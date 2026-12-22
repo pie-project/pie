@@ -5,6 +5,34 @@ fn cut_every_case() {
     a_long_plain_pass_is_cut_on_page_boundaries();
     a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope();
     a_pass_pooling_its_lanes_whole_is_not_cut();
+    a_pass_no_fire_may_cut_goes_whole();
+}
+
+/// A pass whose rows only read each other whole is never cut, at any share:
+/// a cacheless encoder's lane (`kv_less`: no cache carries one piece's rows
+/// to the next), a lane reading voxels or carrying inputs. A program's
+/// `arm.tokens(lanes = k)` with no stated length bounds no such pass at
+/// load; one past the fire top goes whole to admission, which refuses it
+/// by name (`scheduler::batch`'s
+/// `a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name`).
+fn a_pass_no_fire_may_cut_goes_whole() {
+    let mut encoder = prefill_lane(0, 200, 16);
+    encoder.lanes[0].kv_less = true;
+    assert_eq!(host_cuts(&encoder, true, 32, 16, &[64], 0), [(0, 200)]);
+    let mut two = encoder.clone();
+    two.lanes.push(encoder.lanes[0].clone());
+    assert_eq!(
+        pass_pieces(&two, true, true, 32, 16, &[], &[0, 0]),
+        [vec![Some((0, 200)), Some((0, 200))]]
+    );
+    let mut voxels = prefill_lane(0, 200, 16);
+    voxels.voxels.push(::engine::fire::StepVoxels {
+        lane: 0,
+        clips: vec![[1, 10, 20]],
+        payload: Vec::new(),
+        input: 0,
+    });
+    assert_eq!(host_cuts(&voxels, true, 32, 16, &[], 0), [(0, 200)]);
 }
 
 /// An output pooled over each lane's every row (`tail` `u32::MAX`: a lane's
