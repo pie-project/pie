@@ -169,14 +169,23 @@ def vae_down_block(c_prev, ch, n_resnets, downsample, eps, groups = None):
 
     return module(s, forward)
 
-def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, quant = False, latents = None):
+def _rows(stated):
+    """The rows statement of a count (at most that many) or of a statement
+    itself; None where unstated."""
+    if stated == None:
+        return None
+    return most(stated) if type(stated) == "int" else stated
+
+def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, quant = False, latents = None, pixels = None):
     """2D AutoencoderKL of `latent_ch` latent channels over the stage widths
     `blocks`: its decoder (`dec_*`) reads the `latents` `z / scale + shift`
     and outputs `pixels`; its encoder (`enc_*`) reads `pixels` and outputs
     its mean's `(mean - shift) · scale` (no shift where `shift` is None).
     Where `quant`, a 1x1 `post_quant_conv` opens the decoder and a 1x1
-    `quant_conv` takes the encoder's moments to the mean. Where `latents` is
-    given, a lane's decode reads at most that many."""
+    `quant_conv` takes the encoder's moments to the mean. `latents` and
+    `pixels` state what a lane's decode and encode read: a count (at most
+    that many) or a statement (`most(...)`, `unbounded()`); unstated where
+    None."""
     top = blocks[-1]
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape1 = conv([1, 1], [1, 1], [0, 0])
@@ -221,7 +230,7 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", latent_ch, rows = most(latents) if latents != None else None)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", latent_ch, rows = _rows(latents))
         zf = z.cast(dtype.f32) * (1.0 / scale)
         if shift != None:
             zf = zf + shift
@@ -238,7 +247,7 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
         output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = _rows(pixels)), egrid, shape3)[0]
         for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
             for res in stage:
                 eh = res(eh, egrid)
