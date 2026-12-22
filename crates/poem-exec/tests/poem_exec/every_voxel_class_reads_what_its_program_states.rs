@@ -160,3 +160,139 @@ fn an_input_of_no_stated_most_reads_at_least_what_its_convolutions_map() {
         }
     }
 }
+
+/// The voxel inputs `trace` reads that state no rows a lane: neither a
+/// bound nor `unbounded()`, by name.
+fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
+    let mut silent: Vec<String> = (trace.values.iter())
+        .filter_map(|decl| match decl.def {
+            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+                id,
+                axis: poem_ir::InputAxis::Voxel,
+                ..
+            }) => trace.inputs.get(id as usize),
+            _ => None,
+        })
+        .filter(|input| input.rows.is_none())
+        .map(|input| input.name.clone())
+        .collect();
+    silent.sort();
+    silent.dedup();
+    silent
+}
+
+/// Families whose programs still read a voxel input stating nothing: each
+/// branch stating one takes it off. A family not listed reads none, and a
+/// listed one still does.
+const SILENT: &[&str] = &[
+    "convnext",
+    "csm",
+    "depth_anything2",
+    "f5_tts",
+    "flux",
+    "flux2",
+    "flux3",
+    "hunyuan3_image",
+    "hunyuan_video",
+    "kandinsky_sr",
+    "kokoro",
+    "ltx2",
+    "mimi",
+    "minimax_h3",
+    "nemotron_asr",
+    "p_image",
+    "qwen3_tts",
+    "sam2",
+    "sd15",
+    "sd35",
+    "sdxl",
+    "siglip2",
+    "vggt",
+    "vit",
+    "vjepa2",
+    "vocos",
+    "voxcpm2",
+    "wan2",
+];
+
+/// Every voxel input a program reads states the most a lane reads of it,
+/// or that its release states none (`rows = unbounded()`): none is bound
+/// by another input's statement of its name. Those families that state
+/// nothing yet are listed, exactly.
+#[test]
+fn every_voxel_input_states_its_bound_or_none() {
+    let mut silent = Vec::new();
+    for stem in poem_compiler::catalog::entries() {
+        let name = format!("{stem}-bf16-kv-bf16");
+        let Some(program) = poem_compiler::catalog::parse(&name) else {
+            continue;
+        };
+        let inputs = silent_voxel_inputs(&program.trace(poem_ir::Platform::Cuda));
+        if !inputs.is_empty() {
+            silent.push((stem.as_str(), inputs));
+        }
+    }
+    let families: Vec<&str> = silent.iter().map(|(stem, _)| *stem).collect();
+    assert_eq!(families, SILENT, "voxel inputs stating nothing: {silent:?}");
+}
+
+/// A class reads each input by the input as stated (its id), never another
+/// of its name: one reading an input stating its bound reads that bound,
+/// and one reading an input whose release states none (`unbounded()`)
+/// takes no bound of a same-named input another reading states (Wan2's
+/// denoiser took its decode's frame); one attending patches is read a
+/// token at a time, whatever most its input states.
+#[test]
+fn a_class_reads_no_bound_through_another_inputs_name() {
+    // (each picture and video family this states every input of, and one
+    // reading a guided pair whole)
+    for (name, stated_all) in [
+        ("qwen_image-bf16-kv-bf16", true),
+        ("krea2-bf16-kv-bf16", true),
+        ("z_image-bf16-kv-bf16", true),
+        ("flux2-bf16-kv-bf16", false),
+        ("flux3-bf16-kv-bf16", false),
+        ("wan2-bf16-kv-bf16", false),
+        ("wan2(size=t2v_a14b)-bf16-kv-bf16", false),
+        ("sdxl-bf16-kv-bf16", false),
+    ] {
+        let trace = (poem_compiler::catalog::deployment(name).cloned())
+            .or_else(|| poem_compiler::catalog::parse(name))
+            .unwrap_or_else(|| panic!("no program serves `{name}`"))
+            .trace(poem_ir::Platform::Cuda);
+        if stated_all {
+            assert_eq!(silent_voxel_inputs(&trace), Vec::<String>::new(), "{name}");
+        }
+        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
+        for class in voxel_needs(&trace, &compiled) {
+            let stated: Vec<_> = (class.read.iter())
+                .map(|&id| trace.inputs[id as usize].rows)
+                .collect();
+            // (one reading only inputs stating nothing takes a need of what
+            // another makes, as a decode's pixels an encode reads)
+            if stated.iter().all(Option::is_none) {
+                continue;
+            }
+            match class.need {
+                Some(VoxelNeed::PerToken(..)) | None => {}
+                Some(VoxelNeed::PerLane(n)) => assert!(
+                    stated.iter().any(|rows| rows
+                        .and_then(poem_ir::RowCount::most)
+                        .is_some_and(|most| n % u64::from(most) == 0)),
+                    "{name}: class {} reads {n} a lane, which none it reads states: {stated:?}",
+                    class.class
+                ),
+                Some(VoxelNeed::Tiled { most, tile }) => assert!(
+                    stated.contains(&Some(poem_ir::RowCount::Tiled {
+                        most: most as u32,
+                        tile: tile as u32
+                    })),
+                    "{name}: class {} reads tiles its inputs do not state: {stated:?}",
+                    class.class
+                ),
+            }
+        }
+    }
+}
