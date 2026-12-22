@@ -53,7 +53,7 @@ pub fn remap_op(
 }
 
 pub use arena::{
-    ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
+    ArenaMap, Carves, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
 };
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
@@ -103,10 +103,33 @@ pub fn compile_axes_with_order(
     profile: &DeviceProfile,
     frozen_order: Option<&ClassOrder>,
 ) -> Result<CompiledModel, Error> {
+    planned(trace, budgets, profile, frozen_order, None)
+}
+
+/// [`compile_axes`] of one trace on one profile again and again (a load's
+/// fit at each top and rows it weighs), its side streams' arena carved once
+/// at each budgets and concurrency it is carved at ([`arena::Carves`],
+/// one to a trace and profile): the plan [`compile_axes`] gives.
+pub fn compile_axes_remembering(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    carves: &arena::Carves,
+) -> Result<CompiledModel, Error> {
+    planned(trace, budgets, profile, None, Some(carves))
+}
+
+fn planned(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    frozen_order: Option<&ClassOrder>,
+    carves: Option<&arena::Carves>,
+) -> Result<CompiledModel, Error> {
     accept(trace, budgets, profile)?;
     let analysis = analysis::analyze(trace)?;
     zero_cliff::enforce_cover_safety_gates(trace, &analysis.classes)?;
-    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order)
+    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order, carves)
 }
 
 fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {

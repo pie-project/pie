@@ -3,6 +3,8 @@ use poem_ir::{
     RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::budget::Budgets;
 use crate::compiled::Region;
 use crate::error::{Error, Share, Unrectangled};
@@ -825,6 +827,49 @@ pub(crate) fn carve(
     conc: &Concurrency,
 ) -> Result<ArenaMap, Error> {
     carve_filtered(trace, budgets, classes, conc, None)
+}
+
+/// The arenas a run of compiles of one trace on one profile carves under
+/// side streams, each once at what it is carved of (its budgets and its
+/// streams' concurrency): a load's fit compiles its trace at many tops and
+/// rows, and the side streams' arena, carved at their narrow rows under
+/// every stream's concurrency, is most of each compile and the same at
+/// every top past those rows. A carve asked while another is carving it
+/// waits for that one.
+#[derive(Default)]
+pub struct Carves {
+    carved: Mutex<Vec<CarvedAt>>,
+}
+
+/// (an arena's budgets and concurrency, and the arena, once carved)
+type CarvedAt = (
+    (Budgets, Concurrency),
+    Arc<OnceLock<Result<ArenaMap, Error>>>,
+);
+
+impl Carves {
+    pub(crate) fn carve(
+        &self,
+        trace: &Trace,
+        budgets: &Budgets,
+        classes: &ClassTable,
+        conc: &Concurrency,
+    ) -> Result<ArenaMap, Error> {
+        let once = {
+            let mut carved = self.carved.lock().expect("the carves' lock is poisoned");
+            let at = (carved.iter()).find(|((b, c), _)| b == budgets && c == conc);
+            match at {
+                Some((_, once)) => Arc::clone(once),
+                None => {
+                    let once = Arc::new(OnceLock::new());
+                    carved.push(((budgets.clone(), conc.clone()), Arc::clone(&once)));
+                    once
+                }
+            }
+        };
+        once.get_or_init(|| carve(trace, budgets, classes, conc))
+            .clone()
+    }
 }
 
 /// Carve an Arena map restricted strictly to `active` classes (e.g., decode-only

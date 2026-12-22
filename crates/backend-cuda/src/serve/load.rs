@@ -654,8 +654,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // working set many times over at the same tokens and class rows (the
     // floor, the rungs, the share, the room left, the net's): each is
     // laid once, remembered by what it is laid of; each pack call its
-    // ledger asks, once at each rows it is asked at.
+    // ledger asks, once at each rows it is asked at; and the side streams'
+    // arena, the same at each top past their rows, once at each rows.
     let stated_asks = room::Asked::default();
+    let carves = poem_compiler::Carves::default();
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
@@ -668,8 +670,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .unwrap_or(u64::MAX);
         let budget = budget_at(tokens);
         let budgets = budgets_at(&budget, voxels);
-        let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)
-            .map_err(|e| e.to_string())?;
+        let compiled =
+            poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)
+                .map_err(|e| e.to_string())?;
         let bytes = compiled
             .arena_bytes()
             .saturating_add(if net {
@@ -977,10 +980,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let classes_at = |tokens: u32| -> Result<ClassesAt> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
-                let plan = poem_compiler::compile_axes(
+                let plan = poem_compiler::compile_axes_remembering(
                     &boot.trace,
                     &budgets_at(&budget_at(tokens), &voxels),
                     &profile,
+                    &carves,
                 )?;
                 let needs = poem_exec::feeds::voxel_needs(&boot.trace, &plan);
                 let classes = poem_exec::feeds::lane_classes(&boot.trace, &plan, &[]);
@@ -1720,7 +1724,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             Some(&poem_compiler::ClassOrder::Identity),
         )?
     } else {
-        poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?
+        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?
     };
     if boot.voxels.is_some() {
         let rows: Vec<String> = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[])
