@@ -118,3 +118,27 @@ fn a_room_exhausted_before_the_floor_leaves_the_floor() {
         "an exhausted room leaves each its floor"
     );
 }
+
+// A class growing its input 256-fold, fitted 16,800,001 rows beside a widest class of
+// 33,554,431: its carve growth is 256 * 33,554,431 / 16,800,001, past u32 in both terms with no
+// common factor. Clamped to u32::MAX it admitted 131,250 input voxels where its rows hold 65,625,
+// and a fire of them wrote 33.6M rows into values carved for 33.55M.
+#[test]
+fn a_carve_growth_past_u32_admits_no_more_than_its_rows_hold() {
+    let growth = [(1, 1), (256, 1)];
+    let reads = ClassSet::of(vec![0, 1]);
+    let ladder = VoxelLadder::new(0, 4).with_class_rows(vec![33_554_431, 16_800_001]);
+    let carved = carve_growth(&growth, Some(&ladder));
+    let ceilings = voxel_ceilings(&carved, &reads, ladder.max_voxels);
+    assert_eq!(ceilings[1], Some(16_800_001 / 256), "{carved:?}");
+    assert!(ceilings[1].unwrap_or(0) * 256 <= 16_800_001);
+    // A denominator under the scale (a class of 1 row growing 8192-fold beside 600,000): held at 1,
+    // not 0, and the class is ceiled as exactly: under one voxel, the one a rung seats.
+    let ladder = VoxelLadder::new(0, 4).with_class_rows(vec![600_000, 1]);
+    let carved = carve_growth(&[(1, 1), (8192, 1)], Some(&ladder));
+    assert_eq!(
+        voxel_ceilings(&carved, &reads, ladder.max_voxels)[1],
+        Some(1),
+        "{carved:?}"
+    );
+}

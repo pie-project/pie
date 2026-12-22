@@ -1241,6 +1241,13 @@ fn wider(a: (u32, u32), b: (u32, u32)) -> bool {
     u64::from(a.0) * u64::from(b.1) > u64::from(b.0) * u64::from(a.1)
 }
 
+/// `n / d` in lowest terms, held in u32 at no less than it is: where a
+/// term passes u32 both are scaled down together, the numerator rounded up
+/// and the denominator down, never each clamped apart (which turned a
+/// growth of 256 * 33,554,431 / 16,800,001 into half of it). A carve's
+/// growth and its values' scales are both taken so: a growth no less than
+/// its own admits no more voxels than its rows hold, and a value carved at
+/// no less than its scale holds what they make.
 fn reduced(n: u64, d: u64) -> (u32, u32) {
     let g = {
         let (mut a, mut b) = (n, d);
@@ -1249,9 +1256,11 @@ fn reduced(n: u64, d: u64) -> (u32, u32) {
         }
         a.max(1)
     };
+    let (n, d) = (n / g, d / g);
+    let k = n.max(d).div_ceil(u64::from(u32::MAX)).max(1);
     (
-        u32::try_from(n / g).unwrap_or(u32::MAX),
-        u32::try_from(d / g).unwrap_or(u32::MAX),
+        u32::try_from(n.div_ceil(k)).unwrap_or(u32::MAX),
+        u32::try_from((d / k).max(1)).unwrap_or(u32::MAX),
     )
 }
 
