@@ -895,6 +895,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         floor,
                         need: stated.and_then(|need| need.need),
                         input: stated.map_or_else(String::new, |need| need.input.clone()),
+                        read: stated.map_or_else(Vec::new, |need| {
+                            need.read.iter().map(|&id| id as usize).collect()
+                        }),
                     }
                 })
                 .collect();
@@ -928,7 +931,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // for a tile in that fit, whatever the share, and the top is then the
     // rung a lane of the share needs, not wider: what the room leaves
     // beside them seats one fire of it, so a lane within that is read in one
-    // fire, as untiled, and one past it a tile a fire.
+    // fire, as untiled, and one past it a tile a fire. Where the program
+    // bounds no lane's tokens (no input a token class reads states its
+    // most: a denoiser of a clip of any size), the top is the widest
+    // rung, as untiled, and a tiled class is seated as an untiled one.
     let per_lane = fitted_classes.iter().any(|c| {
         matches!(
             c.need,
@@ -971,7 +977,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxel_room;
         if exhausted { 0 } else { fitted }
     };
-    let at_share = |k: u64| seated_at(k, 0);
+    // Where the program bounds no lane's tokens, the top is what bounds a
+    // lane, and a tiled class is seated as an untiled one is, one fire of
+    // it a lane's share: a lane past that is read a tile a fire.
+    let bounded = lane_tokens(LANE_SCALE) > 0;
+    let tiled = tiled && bounded;
+    let at_share = |k: u64| seated_at(k, if tiled { 0 } else { k });
     // The token top splits the room with the voxel classes in one fit: it
     // is the widest rung whose fire leaves every class what it needs at it,
     // all together; a card that holds that at no rung is refused by name.
@@ -1010,8 +1021,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             let beside_top = at_share(share);
             let rows_at = |tokens: u32| rows_of(&beside_top, tokens);
             let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxel_room;
-            // (a tiled load's top is the rung its share's lane needs: the
-            // room past it seats one fire of its tiled classes)
+            // (a tiled load whose program bounds a lane's tokens has the
+            // rung its share's lane needs for its top: the room past it
+            // seats one fire of its tiled classes)
             let needed = (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(share));
             let top = match needed {
                 Some(&needed) if tiled && per_lane && holds(needed) => Some(needed),
@@ -2853,6 +2865,9 @@ struct VoxelClass {
     need: Option<poem_exec::feeds::VoxelNeed>,
     /// The voxel input it reads, by name.
     input: String,
+    /// The voxel inputs it reads, by id (the program's `inputs`): a
+    /// reading stating an input of the same name otherwise reads another.
+    read: Vec<usize>,
 }
 
 /// The whole of a lane's stated need, as a share's denominator.
@@ -2878,28 +2893,53 @@ fn widest_lane_share(holds: impl Fn(u64) -> bool) -> u64 {
 }
 
 /// The tokens one fire must hold of a lane seated at `share / LANE_SCALE`
-/// of its stated needs: each class attending patches of an input
-/// (`PerToken(n, d)`, `n / d` voxels a token) over the most of that input's
-/// name a lane states, at the share; and the pass that is never cut
-/// ([`uncut_pass`]), if more; 0 where none is stated.
+/// of its stated needs: the patches of every input a class attending
+/// patches reads (one attending only what another reads, none) (`PerToken(n, d)`, `n / d` voxels a token), each at the
+/// most it states (by id: another reading's of the same name is another)
+/// at the share, all together, as a lane holds its picture and its
+/// references at once; and the pass that is never cut ([`uncut_pass`]),
+/// if more. An input seated past the stated needs adds none: one whose
+/// release states no most (`unbounded()`: a clip of any length,
+/// references of any count), or one a lane may read none of
+/// (`most(n, optional = True)`: an edit's references). 0 where a lane's tokens are
+/// unbounded: no class attends patches, none it reads states a most, or
+/// one reads an input stating nothing.
 fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
     use poem_exec::feeds::VoxelNeed;
-    (classes.iter())
-        .filter_map(|c| match c.need {
-            Some(VoxelNeed::PerToken(n, d)) => {
-                let most = (inputs.iter())
-                    .filter(|input| input.name == c.input)
-                    .filter_map(|input| input.rows?.most().map(u64::from))
-                    .max()?;
-                let tokens = (u128::from(at_share(most, share)) * u128::from(d))
-                    .div_ceil(u128::from(n.max(1)));
-                Some(u64::try_from(tokens).unwrap_or(u64::MAX))
+    // (each input a token class reads, at its densest tokens a voxel)
+    let mut read: Vec<(usize, u32, u32)> = Vec::new();
+    for c in classes {
+        let Some(VoxelNeed::PerToken(n, d)) = c.need else {
+            continue;
+        };
+        for &id in &c.read {
+            match read.iter_mut().find(|(at, ..)| *at == id) {
+                Some(held)
+                    if u64::from(d) * u64::from(held.1) > u64::from(held.2) * u64::from(n) =>
+                {
+                    (held.1, held.2) = (n, d);
+                }
+                Some(_) => {}
+                None => read.push((id, n, d)),
             }
-            _ => None,
-        })
-        .chain([uncut_pass(inputs, share)])
-        .max()
-        .unwrap_or(0)
+        }
+    }
+    let mut tokens: u128 = 0;
+    for (id, n, d) in read {
+        let rows = inputs.get(id).and_then(|input| input.rows);
+        // (an input seated past the stated needs adds none)
+        if matches!(rows, Some(poem_ir::RowCount::Unbounded(_))) {
+            continue;
+        }
+        let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
+            return uncut_pass(inputs, share);
+        };
+        tokens += (u128::from(at_share(u64::from(most), share)) * u128::from(d))
+            .div_ceil(u128::from(n.max(1)));
+    }
+    u64::try_from(tokens)
+        .unwrap_or(u64::MAX)
+        .max(uncut_pass(inputs, share))
 }
 
 /// The widest token pass of `trace` no fire cuts: a class reading tokens
@@ -2975,6 +3015,12 @@ fn seated_inputs(
                 poem_ir::RowCount::Most(n) if share < LANE_SCALE => {
                     let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
                     poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
+                }
+                poem_ir::RowCount::MultipleUpTo { multiple, most } if share < LANE_SCALE => {
+                    poem_ir::RowCount::MultipleUpTo {
+                        multiple,
+                        most: at(most, share).max(1),
+                    }
                 }
                 poem_ir::RowCount::Tiled { most, tile } if fire < LANE_SCALE => {
                     poem_ir::RowCount::Tiled {
@@ -3161,6 +3207,7 @@ mod lane_share_tests {
             floor: 4,
             need: Some(need),
             input: "latents".into(),
+            read: vec![0],
         }
     }
 
@@ -3470,5 +3517,71 @@ mod lane_share_tests {
         // a room holding no more than a tile beside the top seats a tile
         let (_, least) = fit(VoxelNeed::Tiled { most, tile }, 512 * 1000 + tile * 4000);
         assert_eq!(least.most().map(u64::from), Some(tile), "{least:?}");
+    }
+
+    /// A denoiser reading a clip of any size (its `latents` states no most)
+    /// beside a decode of the same name bounding a frame (`most(n, tile =
+    /// t)`, as Wan's): the denoiser's tokens are not the decode's frame's
+    /// (by the input it reads, not its name), and the program bounds no
+    /// lane's tokens, so its top is not a rung a lane's stated tokens need;
+    /// a picture model whose denoiser states its most bounds them.
+    #[test]
+    fn a_lane_whose_denoiser_states_no_most_bounds_no_tokens() {
+        let tokens = VoxelClass {
+            class: 0,
+            ..class(VoxelNeed::PerToken(4, 1))
+        };
+        let decode = VoxelClass {
+            class: 1,
+            read: vec![1],
+            ..class(VoxelNeed::Tiled {
+                most: 3520,
+                tile: 1024,
+            })
+        };
+        let input = |rows| poem_ir::GuestInput {
+            name: "latents".into(),
+            rows,
+            lanes: None,
+        };
+        let frame = poem_ir::RowCount::Tiled {
+            most: 3520,
+            tile: 1024,
+        };
+        let classes = [tokens, decode];
+        let clip = [input(None), input(Some(frame))];
+        assert_eq!(lane_tokens(&classes, &clip, LANE_SCALE), 0);
+        let picture = [
+            input(Some(poem_ir::RowCount::Most(16800))),
+            input(Some(frame)),
+        ];
+        assert_eq!(lane_tokens(&classes, &picture, LANE_SCALE), 16800 / 4);
+        // a lane holds its picture and its references at once: a denoiser
+        // reading both reads the patches of each, all together; where one
+        // states nothing, its tokens are unbounded
+        let referenced = |read| {
+            [VoxelClass {
+                read,
+                ..classes[0].clone()
+            }]
+        };
+        let inputs = [
+            input(Some(poem_ir::RowCount::Most(16800))),
+            input(Some(frame)),
+            input(None),
+            input(Some(poem_ir::RowCount::Unbounded(None))),
+            input(Some(poem_ir::RowCount::Unbounded(Some(16384)))),
+            input(Some(poem_ir::RowCount::Most(4096))),
+        ];
+        let tokens = |read| lane_tokens(&referenced(read), &inputs, LANE_SCALE);
+        assert_eq!(tokens(vec![0, 5]), (16800 + 4096) / 4);
+        assert_eq!(tokens(vec![0, 2]), 0);
+        // references of any count (`unbounded()`) add none: they are seated
+        // past the stated needs; a lane reading only those states no tokens
+        assert_eq!(tokens(vec![0, 3]), 16800 / 4);
+        assert_eq!(tokens(vec![3]), 0);
+        // nor do references a picture of none does without
+        // (`most(n, optional = True)`)
+        assert_eq!(tokens(vec![0, 4]), 16800 / 4);
     }
 }
