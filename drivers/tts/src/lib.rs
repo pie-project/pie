@@ -18,7 +18,8 @@
 //! path that can stop so answers [`CUT`] ([`cut`]): in its headers, where
 //! the cut is known before they are sent. A streamed answer whose headers
 //! went out before it says so on stderr instead, as the host carries no
-//! trailer. A durations model, a reference-voice model and an unmasked clip
+//! trailer; so does one that fails once its stream is open, its body ended
+//! and the failure the cut's reason ([`ending`]). A durations model, a reference-voice model and an unmasked clip
 //! are not cut: each reckons its whole clip from its text before speaking.
 //!
 //! A model whose meta states a `flow` ([`flow::FlowMeta`]) speaks by its
@@ -336,112 +337,143 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     // A causal prefill is cut a fire at a time, so only the sequence bounds
     // a prompt.
     let sequence = inferlet::model::max_sequence_tokens() as usize;
-    let rate = if let Some(meta) = &delayed {
-        // Told no language: the text's own is what it speaks.
-        let reference = voice(&ask.voice, &args, meta)?;
-        language(&ask, meta)?;
-        let own = meta.sampling;
-        let by = sampling(
-            &args,
-            Sampling {
-                temperature: own.temperature,
-                top_k: own.top_k as u32,
-                top_p: own.top_p,
-                repetition_penalty: own.repetition_penalty,
-            },
-        )?;
-        let by = sample::CodeSampling {
-            temperature: by.temperature,
-            top_k: by.top_k as usize,
-            repetition_penalty: by.repetition_penalty,
-            ..own
-        };
-        let program = delayed::Talker::bind(meta).map_err(unread)?;
-        let prompt = program
-            .prompt(&ask.input, *reference)
-            .await
-            .map_err(ApiError::openai_server)?;
-        let most = max_frames(&args, meta.max_frames);
-        let most = fits(prompt.rows(), most, 0, sequence)?;
-        program
-            .speak(
-                prompt,
-                most,
-                by,
+    let spoken = async {
+        let rate = if let Some(meta) = &delayed {
+            // Told no language: the text's own is what it speaks.
+            let reference = voice(&ask.voice, &args, meta)?;
+            language(&ask, meta)?;
+            let own = meta.sampling;
+            let by = sampling(
+                &args,
+                Sampling {
+                    temperature: own.temperature,
+                    top_k: own.top_k as u32,
+                    top_p: own.top_p,
+                    repetition_penalty: own.repetition_penalty,
+                },
+            )?;
+            let by = sample::CodeSampling {
+                temperature: by.temperature,
+                top_k: by.top_k as usize,
+                repetition_penalty: by.repetition_penalty,
+                ..own
+            };
+            let program = delayed::Talker::bind(meta).map_err(unread)?;
+            let prompt = program
+                .prompt(&ask.input, *reference)
+                .await
+                .map_err(ApiError::openai_server)?;
+            let most = max_frames(&args, meta.max_frames);
+            let most = fits(prompt.rows(), most, 0, sequence)?;
+            program
+                .speak(
+                    prompt,
+                    most,
+                    by,
+                    seed,
+                    &mut |spoken| stopped.set(cut(spoken, most)),
+                    &mut |piece| sink(meta.rate, piece),
+                )
+                .await
+                .map_err(ApiError::openai_server)?;
+            meta.rate
+        } else if latent::Meta::states(&stated) {
+            // Continuous latents: one voice, the language the model finds.
+            let meta = latent::Meta::of(&stated).map_err(unread)?;
+            let voice = latent::Voice::bind(&meta).map_err(unread)?;
+            let prompt = voice.prompt(&ask.input).map_err(ApiError::openai_server)?;
+            let most = fits(
+                prompt.tokens.len(),
+                max_frames(&args, meta.latent.max_patches),
+                0,
+                sequence,
+            )?;
+            let rate = voice.rate();
+            let most = voice.patches(&prompt, most);
+            voice
+                .speak(
+                    &prompt,
+                    most,
+                    seed,
+                    &mut |spoken| stopped.set(cut(spoken, most)),
+                    &mut |piece| sink(rate, piece),
+                )
+                .await
+                .map_err(ApiError::openai_server)?;
+            rate
+        } else {
+            let meta = Meta::of(&stated).map_err(unread)?;
+            let speaker = voice(&ask.voice, &args, &meta)?;
+            let language = language(&ask, &meta)?;
+            let by = sampling(&args, meta.sampling)?;
+            let program = speech::Talker::bind(&meta).map_err(unread)?;
+            let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
+            let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
+            let speech = speech::Speech {
+                turn: &turn,
+                speaker: speaker.id,
+                language: meta.spoken(speaker, language),
+                max_frames,
                 seed,
-                &mut |spoken| stopped.set(cut(spoken, most)),
-                &mut |piece| sink(meta.rate, piece),
-            )
-            .await
-            .map_err(ApiError::openai_server)?;
-        meta.rate
-    } else if latent::Meta::states(&stated) {
-        // Continuous latents: one voice, the language the model finds.
-        let meta = latent::Meta::of(&stated).map_err(unread)?;
-        let voice = latent::Voice::bind(&meta).map_err(unread)?;
-        let prompt = voice.prompt(&ask.input).map_err(ApiError::openai_server)?;
-        let most = fits(
-            prompt.tokens.len(),
-            max_frames(&args, meta.latent.max_patches),
-            0,
-            sequence,
-        )?;
-        let rate = voice.rate();
-        let most = voice.patches(&prompt, most);
-        voice
-            .speak(
-                &prompt,
-                most,
-                seed,
-                &mut |spoken| stopped.set(cut(spoken, most)),
-                &mut |piece| sink(rate, piece),
-            )
-            .await
-            .map_err(ApiError::openai_server)?;
-        rate
-    } else {
-        let meta = Meta::of(&stated).map_err(unread)?;
-        let speaker = voice(&ask.voice, &args, &meta)?;
-        let language = language(&ask, &meta)?;
-        let by = sampling(&args, meta.sampling)?;
-        let program = speech::Talker::bind(&meta).map_err(unread)?;
-        let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
-        let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
-        let speech = speech::Speech {
-            turn: &turn,
-            speaker: speaker.id,
-            language: meta.spoken(speaker, language),
-            max_frames,
-            seed,
-            sampling: by,
-            book_sampling: meta.book_sampling,
+                sampling: by,
+                book_sampling: meta.book_sampling,
+            };
+            let rate = program.rate();
+            program
+                .speak(
+                    &speech,
+                    &mut |spoken| stopped.set(cut(spoken, max_frames)),
+                    &mut |piece| sink(rate, piece),
+                )
+                .await
+                .map_err(ApiError::openai_server)?;
+            rate
         };
-        let rate = program.rate();
-        program
-            .speak(
-                &speech,
-                &mut |spoken| stopped.set(cut(spoken, max_frames)),
-                &mut |piece| sink(rate, piece),
-            )
-            .await
-            .map_err(ApiError::openai_server)?;
-        rate
-    };
-    Ok(match stream {
-        Some(body) => {
-            // Its headers went out before speech stopped.
-            if let Some((name, value)) = stopped.take() {
+        Ok::<u32, ApiError>(rate)
+    }
+    .await;
+    match ending(stream, spoken) {
+        Ending::Finished(body, broke) => {
+            // Its headers went out before speech stopped: the cut, and why,
+            // go on stderr, as the host carries no trailer.
+            if let Some((name, value)) = broke.or_else(|| stopped.take()) {
                 eprintln!("{name}: {value} (a streamed answer, its headers sent)");
             }
-            BodyStream::finish(body)
+            Ok(BodyStream::finish(body))
         }
         // Nothing was said: a whole, empty clip.
-        None => Response::bytes(
+        Ending::Empty(rate) => Ok(Response::bytes(
             200,
             &answered(&stopped),
             &encode::whole(ask.encoding, rate, &[]),
+        )),
+        Ending::Refused(why) => Err(why),
+    }
+}
+
+/// How a streamed answer ends: its stream finished (with the cut and its
+/// reason where speech broke off after it opened), a whole empty clip at
+/// the rate it would have had, or the failure answered whole, its status
+/// and all, as no stream was open to carry it.
+enum Ending<B> {
+    Finished(B, Option<(String, String)>),
+    Empty(u32),
+    Refused(ApiError),
+}
+
+/// The [`Ending`] of speech `spoken` into `stream`, opened at its first
+/// piece or not: once the stream is open a failure cannot be answered whole,
+/// so it ends the body, cut ([`CUT`]) for the reason it failed.
+fn ending<B>(stream: Option<B>, spoken: Result<u32, ApiError>) -> Ending<B> {
+    match (stream, spoken) {
+        (Some(body), Ok(_)) => Ending::Finished(body, None),
+        (Some(body), Err(why)) => Ending::Finished(
+            body,
+            Some((CUT.to_string(), format!("broke off: {}", why.message()))),
         ),
-    })
+        (None, Ok(rate)) => Ending::Empty(rate),
+        (None, Err(why)) => Ending::Refused(why),
+    }
 }
 
 /// The reference `voice` names among the route's: by the route's `voices`
@@ -886,6 +918,33 @@ mod tests {
         assert_eq!(max_frames(&fewer, meta.max_frames), 300);
         let more: Args = serde_json::from_str(r#"{"max_frames": 100000}"#).unwrap();
         assert_eq!(max_frames(&more, meta.max_frames), 8192);
+    }
+
+    #[test]
+    fn a_stream_that_fails_once_open_ends_cut_for_its_reason() {
+        // Speech that fails after its first piece went out: the body ends,
+        // cut, the failure its reason, never a whole answer.
+        let Ending::Finished((), Some((name, value))) =
+            ending(Some(()), Err(ApiError::openai_server("no room for its kv")))
+        else {
+            panic!("a failure once the stream is open ends the stream");
+        };
+        assert_eq!(
+            (name.as_str(), value.as_str()),
+            (CUT, "broke off: no room for its kv")
+        );
+        // Before any piece went out, the failure is answered whole.
+        let refused = ending::<()>(None, Err(ApiError::openai_server("no room")));
+        assert!(matches!(refused, Ending::Refused(why) if why.status == 500));
+        // Speech that ends as it should is not cut by it.
+        assert!(matches!(
+            ending(Some(()), Ok(24000)),
+            Ending::Finished((), None)
+        ));
+        assert!(matches!(
+            ending::<()>(None, Ok(24000)),
+            Ending::Empty(24000)
+        ));
     }
 
     #[test]
