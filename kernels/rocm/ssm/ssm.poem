@@ -65,6 +65,9 @@ def _rocm_gdn_gates(call, dev):
     if v_heads <= 0:
         return None
     ba_f32 = 1 if call.dtype("ba") == dtype.f32 else 0
+    for w in ("dt_bias", "a_log"):
+        if call.has(w) and call.dtype(w) not in (dtype.f32, dtype.bf16):
+            return None
     dt_f32 = 1 if (call.has("dt_bias") and call.dtype("dt_bias") == dtype.f32) else 0
     alog_f32 = 1 if (call.has("a_log") and call.dtype("a_log") == dtype.f32) else 0
     return launch(
@@ -900,6 +903,9 @@ def _rocm_gdn_step(call, dev):
         return None
     conv_width = call.attr("conv_width", 0)
     if conv_width < 2 or conv_width > 4 or call.attr("dilation", 0) != 1:
+        return None
+    # (its conv weights are read as bf16)
+    if call.dtype("conv_weight") != dtype.bf16:
         return None
     if call.dtype("ba") != dtype.bf16 or call.dtype("dt_bias") != dtype.bf16:
         return None

@@ -879,7 +879,8 @@ optim(
     }
 
     /// `y + x` over bf16 rows, the sum written at `out`.
-    struct ResidualAddModel(Dtype);
+    /// `x + y` of x at `.0`, y at bf16, summed into `.1`.
+    struct ResidualAddModel(Dtype, Dtype);
 
     impl ForwardHybrid for ResidualAddModel {
         fn states(&self) -> StateRows {
@@ -887,22 +888,22 @@ optim(
         }
 
         fn forward(&self, inputs: Input) {
-            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let x = inputs.input("x", self.0, poem_ir::InputAxis::Row, 64, None);
             let y_in = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
             let y = ops::elemwise::copy(&y_in);
             let (xf, yf) = (
                 ops::elemwise::cast(&x, Dtype::F32),
                 ops::elemwise::cast(&y, Dtype::F32),
             );
-            let sum = ops::elemwise::cast(&ops::elemwise::add(&yf, &xf), self.0);
+            let sum = ops::elemwise::cast(&ops::elemwise::add(&yf, &xf), self.1);
             poem::output("sum", &sum, None);
         }
     }
 
     #[test]
-    fn a_pack_never_binds_a_written_value_of_another_dtype() {
-        let symbols = |out| {
-            let trace = trace_hybrid("star_e2e", &ResidualAddModel(out), Platform::Cuda);
+    fn a_pack_binds_the_dtypes_its_template_states() {
+        let symbols = |x, out| {
+            let trace = trace_hybrid("star_e2e", &ResidualAddModel(x, out), Platform::Cuda);
             let fused = annotate_specs(trace, &residual_norm_catalog(), &BTreeMap::new());
             fused
                 .covers
@@ -911,9 +912,12 @@ optim(
                 .filter_map(|c| c.call.as_ref().map(|call| call.symbol.clone()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(symbols(Dtype::Bf16), ["fused.residual_add"]);
+        assert_eq!(symbols(Dtype::Bf16, Dtype::Bf16), ["fused.residual_add"]);
         // bf16 + bf16 into an F32 sum: the kernel would write bf16 rows.
-        assert!(symbols(Dtype::F32).is_empty());
+        assert!(symbols(Dtype::Bf16, Dtype::F32).is_empty());
+        // an f32 x beside a bf16 y, both stated at one dtype: the kernel
+        // reads them alike.
+        assert!(symbols(Dtype::F32, Dtype::Bf16).is_empty());
     }
 
     #[test]

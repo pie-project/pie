@@ -91,7 +91,7 @@ def _pat_norm_rope_last_append(u8_cache):
         cache = p.cache("cache")
         if u8_cache:
             p.require("cache", req(cache_dtype = dtype.u8))
-        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
     return trace
 
 def _pat_index_topk_rope(weighted):
@@ -144,7 +144,7 @@ def _pat_pool_compress(biased, stated):
         )
         p.name("rotated", rotated)
         ops.attn.pool_kv_append(
-            rotated, bpos, breq, p.cache("pool"), p.rows("write_page", 1), p.rows("write_offset", 1)
+            rotated, bpos, breq, p.cache("pool"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32)
         )
     return trace
 
