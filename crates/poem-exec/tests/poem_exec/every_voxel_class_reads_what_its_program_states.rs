@@ -188,23 +188,18 @@ fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
 /// listed one still does.
 const SILENT: &[&str] = &[
     "convnext",
-    "csm",
     "depth_anything2",
     "f5_tts",
     "flux2",
     "flux3",
     "kandinsky_sr",
-    "kokoro",
     "ltx2",
-    "mimi",
     "minimax_h3",
     "p_image",
-    "qwen3_tts",
     "sd15",
     "sdxl",
     "vjepa2",
     "vocos",
-    "voxcpm2",
     "wan2",
 ];
 
