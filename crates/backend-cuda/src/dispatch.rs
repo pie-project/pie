@@ -101,15 +101,9 @@ pub(crate) fn stated_scratch(
         }) => {
             let (m, n, k) = (rows(*act), width(*y), width(*act));
             let slabs: Vec<(&'static str, u64)> = match gran {
-                128 => {
-                    use crate::kernels_cuda::linear::moe::{
-                        W8A8_PART, w8a8_part_bytes, w8a8_slabs,
-                    };
-                    (crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k).into_iter())
-                        .chain(w8a8_slabs(m, k))
-                        .chain(Some((W8A8_PART, w8a8_part_bytes(m, n, k))).filter(|(_, b)| *b > 0))
-                        .collect()
-                }
+                128 => (crate::kernels_cuda::linear::gemm::fp8_slabs(m, n, k).into_iter())
+                    .chain(crate::kernels_cuda::linear::moe::dense_w8a8_slabs(m, n, k))
+                    .collect(),
                 _ => crate::kernels_cuda::linear::gemm::mx_slabs(m, n, k).into(),
             };
             laid(slabs, Laid::Stream)
@@ -158,12 +152,10 @@ pub(crate) fn stated_scratch(
             // quantizes its rows e4m3 first, W8A8, and on Hopper's TMA kernel
             // zeroes a ticket its jobs take each fire.
             if matches!(quant, Some(poem_ir::ActQuant::E4m3 { .. })) {
-                use crate::kernels_cuda::linear::moe::{TMA_TICKET, w8a8_slabs};
-                slabs.extend(
-                    (w8a8_slabs(rows(*x), width(*x)).into_iter())
-                        .map(|(name, bytes)| (name, bytes, Laid::Stream))
-                        .chain([(TMA_TICKET, 4, Laid::Region)]),
-                );
+                slabs.extend(crate::kernels_cuda::linear::moe::select_w8a8_slabs(
+                    rows(*x),
+                    width(*x),
+                ));
             }
             slabs
         }

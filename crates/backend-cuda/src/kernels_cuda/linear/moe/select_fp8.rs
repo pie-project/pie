@@ -98,6 +98,31 @@ pub(crate) fn w8a8_slabs(rows: u32, k: u32) -> [(&'static str, u64); 2] {
     ]
 }
 
+/// The slabs a block-FP8 product of `m` rows, `n` wide and `k` deep lays
+/// one a stream past its codes' own on the W8A8 path: its rows quantized
+/// ([`w8a8_slabs`]) and its K-split partials ([`w8a8_part_bytes`]).
+#[must_use]
+pub(crate) fn dense_w8a8_slabs(m: u32, n: u32, k: u32) -> Vec<(&'static str, u64)> {
+    (w8a8_slabs(m, k).into_iter())
+        .chain(Some((W8A8_PART, w8a8_part_bytes(m, n, k))).filter(|(_, b)| *b > 0))
+        .collect()
+}
+
+/// The slabs a select on a block-FP8 bank of `rows` rows `k` deep lays: its
+/// rows quantized e4m3 first, W8A8, one a stream, and the ticket Hopper's
+/// TMA kernel zeroes each fire, one a region.
+#[must_use]
+pub(crate) fn select_w8a8_slabs(
+    rows: u32,
+    k: u32,
+) -> Vec<(&'static str, u64, crate::dispatch::Laid)> {
+    use crate::dispatch::Laid;
+    (w8a8_slabs(rows, k).into_iter())
+        .map(|(name, bytes)| (name, bytes, Laid::Stream))
+        .chain([(TMA_TICKET, 4, Laid::Region)])
+        .collect()
+}
+
 /// `x`'s rows as e4m3 in 1x128 blocks (codes, a biased exponent a block) in
 /// stream scratch, for [`select_fp8_w8a8`] and [`matmul_fp8_w8a8`].
 #[cfg(feature = "cuda")]
