@@ -473,6 +473,33 @@ impl SizeStep {
     }
 }
 
+/// The refusal of a decode of `frames` frames of `latents` latents each,
+/// that one fire seating `seat` latents (its program's) reads neither whole
+/// nor, where the model's meta tiles it (`tiling`), a tile at a time; `None`
+/// where it reads it either way, or nothing bounds it.
+pub(crate) fn decode_refusal(
+    tiling: Option<tile::Tiling>,
+    seat: Option<u32>,
+    frames: u32,
+    latents: u32,
+) -> Option<ApiError> {
+    let (tiling, most) = tiling.zip(seat)?;
+    if tiling.seats(most, frames.saturating_mul(latents), frames) {
+        return None;
+    }
+    let of = match frames {
+        1 => String::new(),
+        _ => format!("{frames} frames of "),
+    };
+    Some(video::invalid(
+        format!(
+            "this deployment seats {most} latents a decode, less than {of}a tile of {}",
+            tiling.latents()
+        ),
+        "size",
+    ))
+}
+
 /// What a deployment that draws not even the smallest size answers with:
 /// no `size` would, more memory would.
 const MORE_MEMORY: &str =
@@ -679,6 +706,13 @@ async fn generate(
     if let Some(refused) = step.indivisible(asked, (lw, lh)) {
         return Err(refused.into());
     }
+    // A reference picture this deployment encodes neither whole nor a tile
+    // a fire is refused before anything is encoded or denoised.
+    for (i, picture) in pictures.iter().enumerate() {
+        if let Some(refused) = reference::refusal(i, picture)? {
+            return Err(refused.into());
+        }
+    }
 
     let sched = SamplingSchedule::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
@@ -726,16 +760,9 @@ async fn generate(
             }
         }
     }
+    // One seating less than a tile draws only what it decodes whole
+    // ([`decode_refusal`], a size's check below).
     let tiled = tiling.filter(|_| one_fire.is_some_and(|most| n > most));
-    if let (Some(tiling), Some(most)) = (tiled, one_fire)
-        && tiling.latents() > most
-    {
-        return Err(format!(
-            "this deployment seats {most} latents a decode, less than a tile of {}",
-            tiling.latents()
-        )
-        .into());
-    }
     // Its tile is the largest one fire seats, the release's at least.
     let tiled = tiled
         .zip(one_fire)
@@ -839,9 +866,10 @@ async fn generate(
     }
     // A picture larger than this deployment draws is the request's to fix:
     // a 400 naming the largest size in its shape that it does draw, found by
-    // the checks that admit it (the latents each reading seats, and the
-    // loop's refusal of its fires' rows, [`sampler::refusal`]) for each size
-    // tried; or, where none is, that no size would and more memory would.
+    // the checks that admit it (the latents each reading seats, its decode
+    // whole or a tile a fire, and the loop's refusal of its fires' rows,
+    // [`sampler::refusal`]) for each size tried; or, where none is, that no
+    // size would and more memory would.
     let mut readings: Vec<String> = (0..sched.steps()).map(|i| sched.reading(i)).collect();
     readings.dedup();
     let shape = |streams: &mut [sampler::Stream], lat: [u32; 4]| {
@@ -854,6 +882,9 @@ async fn generate(
             if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
                 return Ok(Some(refused));
             }
+        }
+        if let Some(refused) = decode_refusal(tiling, one_fire, 1, w * h) {
+            return Ok(Some(refused));
         }
         shape(&mut streams, [1, h, w, c]);
         let d = sampler::Denoise {
@@ -1203,6 +1234,62 @@ mod tests {
         assert_eq!(SizeStep::of(&meta(64.into()), 8), Ok(unet));
         assert_eq!(SizeStep::of(&serde_json::json!({}), 8), Ok(latent));
         assert!(SizeStep::of(&meta(60.into()), 8).is_err());
+    }
+
+    #[test]
+    fn a_decode_seating_less_than_a_tile_draws_only_what_it_decodes_whole() {
+        // qwen's tile: 16 latents a side (256), at 16 pixels a latent.
+        let qwen = tile::Tiling {
+            tile: 16,
+            stride: 12,
+            blend: 64,
+            scale: 16,
+        };
+        let check = |seat: u32| {
+            size_refusal(
+                SizeStep { sc: 16, grid: 1 },
+                (1024, 1024),
+                false,
+                (64, 64),
+                |(w, h)| Ok(decode_refusal(Some(qwen), Some(seat), 1, w * h)),
+            )
+            .ok()
+            .flatten()
+            .map(|refusal| {
+                assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+                refusal.message().to_owned()
+            })
+        };
+        // A seat of a tile or more reads it a tile a fire: drawn.
+        assert_eq!(check(256), None);
+        // Less: what it decodes whole, at most 2x2 latents of 8, is named
+        // as the size, before anything is denoised.
+        let said = check(8).expect("past the seat, no tile");
+        assert!(said.contains("draws at most 32x32 in this shape"), "{said}");
+        // Not even one latent: no size would, memory would.
+        let said = check(0).expect("no latent seated");
+        for figure in [
+            "serves no picture of this model, not even 16x16",
+            "seats 0 latents a decode, less than a tile of 256",
+            "budget_device",
+            "not a smaller `size`",
+        ] {
+            assert!(said.contains(figure), "{said}");
+        }
+        // A clip's decode: its widest pass's frames of a tile each.
+        assert!(decode_refusal(Some(qwen), Some(1024), 4, 64 * 64).is_none());
+        let said =
+            decode_refusal(Some(qwen), Some(1000), 4, 64 * 64).map(|r| r.message().to_owned());
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "this deployment seats 1000 latents a decode, less than 4 frames of a tile of 256"
+            )
+        );
+        // Nothing seats it whole, nothing bounds it, or it is not tiled: no
+        // refusal of its own.
+        assert!(decode_refusal(None, Some(8), 1, 64 * 64).is_none());
+        assert!(decode_refusal(Some(qwen), None, 1, 64 * 64).is_none());
     }
 
     #[test]

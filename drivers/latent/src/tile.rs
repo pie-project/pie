@@ -122,6 +122,16 @@ impl Tiling {
         self.tile * self.tile
     }
 
+    /// Whether a fire seating `seat` rows reads `whole` rows by this
+    /// tiling: all of them in one fire, else a tile a fire, a tile's
+    /// latents `per` rows each (its frames, or its pixels a latent). A
+    /// deployment seating less than one tile serves only what one fire
+    /// reads whole.
+    #[must_use]
+    pub fn seats(&self, seat: u32, whole: u32, per: u32) -> bool {
+        whole <= seat || self.latents().saturating_mul(per) <= seat
+    }
+
     /// The tiles of a latent `[height, width]`, a row of them at a time,
     /// in the release's order: a tile every `stride` latents down and
     /// across, from the first, each at most `tile` a side.

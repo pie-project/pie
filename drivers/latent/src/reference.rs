@@ -30,7 +30,7 @@ use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames, MirrorEdge};
 use serde_json::Value;
 
-use crate::{Failed, lane, on, tile};
+use crate::{Failed, MORE_MEMORY, lane, on, tile, video};
 
 /// The stream a picture is read in, and the input its place is bound as.
 pub const STREAM: &str = "reference";
@@ -287,6 +287,60 @@ pub async fn pictures(
     Ok(out)
 }
 
+/// What one fire of the model's encode (`vae`) seats of a picture's pixels
+/// (its program's `pixels` input's most), and the tiling its meta states
+/// past it, in latents of `sc` pixels.
+fn encode_seat(
+    vae: &model::LaneDecl,
+    sc: u32,
+) -> std::result::Result<(Option<u32>, Option<tile::Tiling>), Failed> {
+    let one_fire = (vae.inputs.iter())
+        .filter(|i| i.name == "pixels")
+        .find_map(|i| match i.rows {
+            Some(model::RowCount::Most(most)) => Some(most),
+            _ => None,
+        });
+    let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
+    Ok((one_fire, tiling))
+}
+
+/// Why an encode seating `seat` pixels a fire reads a picture of `pixels`
+/// neither whole nor a tile (`tiling`, `sc` pixels a latent) a fire; `None`
+/// where it reads it either way, or nothing bounds it.
+fn unseated(
+    seat: Option<u32>,
+    tiling: Option<tile::Tiling>,
+    sc: u32,
+    pixels: u32,
+) -> Option<String> {
+    let (tiling, most) = tiling.zip(seat)?;
+    (!tiling.seats(most, pixels, sc * sc)).then(|| {
+        format!(
+            "this deployment seats {most} pixels an encode, less than a tile of {}",
+            tiling.latents() * sc * sc
+        )
+    })
+}
+
+/// The refusal of the request's `i`th picture (as laid out), where this
+/// deployment's encode reads it neither whole nor a tile a fire: no size
+/// would, more memory would. Asked before anything is encoded or denoised.
+pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiError>, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let sc = space.spatial_compression.max(1);
+    let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
+    let (width, height) = (picture.width(), picture.height());
+    Ok(unseated(one_fire, tiling, sc, width * height).map(|why| {
+        video::invalid(
+            format!(
+                "image {i}: this deployment encodes no reference picture of {width}x{height} \
+                 ({why}); {MORE_MEMORY}"
+            ),
+            "image",
+        )
+    }))
+}
+
 /// A picture's latent, `[1, h, w, channels]`, filled by a `vae.encode`
 /// pass on `pipe`; past what one fire of it seats, where the model's meta
 /// states its release's tiled encode (`latent.encode_tile`), a tile a fire
@@ -297,25 +351,15 @@ pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Ch
     let (width, height) = (picture.width(), picture.height());
     let (lh, lw) = (height / sc, width / sc);
     let vae = lane("vae.encode", "latents")?;
-    let one_fire = (vae.inputs.iter())
-        .filter(|i| i.name == "pixels")
-        .find_map(|i| match i.rows {
-            Some(model::RowCount::Most(most)) => Some(most),
-            _ => None,
-        });
+    let (one_fire, tiling) = encode_seat(&vae, sc)?;
+    if let Some(refused) = unseated(one_fire, tiling, sc, width * height) {
+        return Err(refused.into());
+    }
     let all = Channel::seeded([1, height * width * 3], dtype::f32);
     all.set_frames(picture)?;
-    let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
     if let (Some(tiling), Some(most)) = (tiling, one_fire)
         && height * width > most
     {
-        if tiling.latents() * sc * sc > most {
-            return Err(format!(
-                "this deployment seats {most} pixels an encode, less than a tile of {}",
-                tiling.latents() * sc * sc
-            )
-            .into());
-        }
         // Its tile is the largest one fire seats, the release's at least.
         let tiling = tiling.seated(most / (sc * sc), lh, lw);
         return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
