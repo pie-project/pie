@@ -8,8 +8,10 @@ load("./lib/sizes.poem", "sized")
 load("./lib/vocos.poem", "vocos")
 
 def vocos_program(c):
-    """Vocos of dimensions `c`, alone."""
-    s = struct(vocoder = vocos(c))
+    """Vocos of dimensions `c`, alone. Its release states no longest clip:
+    `Vocos.decode` reads mel frames of any length (vocos 0.1.0,
+    `vocos/pretrained.py:100`), so each deployment seats it."""
+    s = struct(vocoder = vocos(c, rows = unbounded()))
 
     def forward(s, inputs):
         switch("reading", ["vocoder"])
