@@ -2137,12 +2137,26 @@ mod slab_tests {
     const SERVED: &[(&str, &str, u64)] =
         &[("kokoro", "sines", 1_360_800), ("kokoro", "sines", 691_800)];
 
-    /// A class is bounded by what its kernels decline (`class_bounds`): at
-    /// the rows the L40S gave sd15's, sdxl's and z_image's decodes, which
-    /// `conv.upsample`'s guard declined ([`CARD`]), each is bounded below
-    /// them; every lane a card has served ([`SERVED`]) and every lane a
-    /// program states sits within its class's bound, over every voxel model
-    /// of the catalog.
+    /// Programs whose every stated lane its kernels take whole: speech, and
+    /// the transcribers' long recordings.
+    #[cfg(feature = "device")]
+    const WHOLE: &[&str] = &[
+        "kokoro",
+        "parakeet",
+        "nemotron_asr",
+        "qwen3_asr",
+        "qwen3_tts",
+        "chatterbox",
+        "stable_audio",
+    ];
+
+    /// A class is bounded by what its kernels decline (`class_bounds`),
+    /// whatever its program states: seated at its bound beside every other
+    /// class at theirs, no op of any catalog voxel program binds a pack its
+    /// `configure` declines. At the rows the L40S gave sd15's, sdxl's and
+    /// z_image's decodes ([`CARD`]) `conv.upsample` declines, and each is
+    /// bounded below them; the lanes a card has served ([`SERVED`]) and
+    /// every lane speech and the transcribers state ([`WHOLE`]) sit within.
     #[cfg(feature = "device")]
     #[test]
     fn a_class_is_bounded_by_what_its_kernels_decline() {
@@ -2164,66 +2178,104 @@ mod slab_tests {
                 let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
                 let stem = entry.split('(').next().unwrap_or(&entry).to_string();
                 let tokens = 2048;
-                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, tokens))
-                    .with_voxels(ladder);
+                let budget = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, tokens));
                 let profile = poem_compiler::DeviceProfile::default();
-                Some((|| {
-                    let plan = poem_compiler::compile_axes(&trace, &budgets, &profile)
-                        .map_err(|why| format!("{entry}: {why}"))?;
-                    let lanes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
-                    let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
-                    let fitted: Vec<super::super::VoxelClass> = (needs.iter())
-                        .filter(|need| {
-                            (lanes.classes.get(need.class)).is_some_and(|l| l.voxel_rows.is_some())
-                        })
-                        .map(|need| super::super::VoxelClass {
-                            class: need.class,
-                            growth: plan.voxel_growth.get(need.class).copied().unwrap_or((1, 1)),
-                            floor: 0,
-                            need: need.need,
-                            input: need.input.clone(),
-                            read: Vec::new(),
-                        })
-                        .collect();
-                    let bounds = super::super::class_bounds(
+                let compile = |budgets: &poem_compiler::Budgets| {
+                    poem_compiler::compile_axes(&trace, budgets, &profile)
+                        .map_err(|why| format!("{entry}: {why}"))
+                };
+                // (the packs an op of the fire binds, declined at its rows)
+                let declined = |budgets: &poem_compiler::Budgets| -> Result<Vec<String>, String> {
+                    let compiled = compile(budgets)?;
+                    let carved = poem_compiler::arena::value_rows(
                         &trace,
-                        (&plan, &budgets),
-                        &lanes,
-                        (&fitted, tokens),
-                        &packs,
+                        &compiled.classes,
+                        &compiled.voxel_growth,
                     );
+                    let rows = |value: poem_ir::ValueId| {
+                        (carved.get(value.0 as usize).copied().flatten()).map_or(0, |rows| {
+                            u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                        })
+                    };
+                    Ok(poem::star::pattern::configure_scope(|| {
+                        (trace.nodes.iter())
+                            .filter_map(|node| {
+                                crate::dispatch::pack_call::pack_call(&node.op, &rows)
+                            })
+                            .filter(|call| packs.has_primitive(&call.symbol))
+                            .filter(|call| !packs.stated_scratch(&trace, call, &rows).taken)
+                            .map(|call| call.symbol)
+                            .collect()
+                    }))
+                };
+                Some((|| {
+                    let budgets = budget.clone().with_voxels(ladder.clone());
+                    let plan = compile(&budgets)?;
+                    let lanes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                    let bounds =
+                        super::super::class_bounds(&trace, (&plan, &budgets), &lanes, &packs);
                     let bound = |class: usize| super::super::bound(&bounds, class);
-                    for class in &fitted {
-                        let lane = class.rows_needed(tokens, 1).unwrap_or(0);
-                        if bound(class.class) < lane {
+                    if let Some(&(_, class, rows)) = CARD.iter().find(|(name, ..)| *name == stem) {
+                        if bound(class) >= rows {
                             return Err(format!(
-                                "{entry}: class {} (`{}`) bound {} under its stated lane {lane}",
-                                class.class,
-                                class.input,
-                                bound(class.class)
+                                "{entry}: class {class} bound {} holds the card's {rows}",
+                                bound(class)
+                            ));
+                        }
+                        let mut held: Vec<u32> = vec![4096; bounds.len()];
+                        held[class] = rows;
+                        let declined = declined(
+                            &budget
+                                .clone()
+                                .with_voxels(ladder.clone().with_class_rows(held)),
+                        )?;
+                        if !declined.iter().any(|symbol| symbol == "conv.upsample") {
+                            return Err(format!(
+                                "{entry}: class {class} at {rows} rows declines {declined:?}"
                             ));
                         }
                     }
-                    for &(_, input, voxels) in SERVED.iter().filter(|(name, ..)| *name == stem) {
-                        for class in fitted.iter().filter(|c| c.input == input) {
-                            let (n, d) = class.growth;
-                            let rows = (voxels * u64::from(n)).div_ceil(u64::from(d.max(1)));
-                            if u64::from(bound(class.class)) < rows {
-                                return Err(format!(
-                                    "{entry}: class {} bound {} under the served {rows}",
-                                    class.class,
-                                    bound(class.class)
-                                ));
-                            }
-                        }
-                    }
-                    if let Some(&(_, class, rows)) = CARD.iter().find(|(name, ..)| *name == stem)
-                        && bound(class) >= rows
-                    {
+                    // Every class at its bound, held where the carve's
+                    // growths stay in u32 (a class's growth times the
+                    // widest rows; 2^24 rows past any class's need).
+                    let most = (0..bounds.len())
+                        .filter(|&class| bound(class) < u32::MAX)
+                        .map(|class| u32::MAX / plan.voxel_growth[class].0.max(1))
+                        .fold(1 << 24, u32::min);
+                    let at = super::super::bounded(ladder.clone().at(most), &bounds);
+                    let declined = declined(&budget.clone().with_voxels(at))?;
+                    if !declined.is_empty() {
                         return Err(format!(
-                            "{entry}: class {class} bound {} holds the card's {rows}",
-                            bound(class)
+                            "{entry}: its packs decline {declined:?} at its bounds"
                         ));
+                    }
+                    let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                    let rows_of = |input: &str, voxels: u64| -> Vec<(usize, u64)> {
+                        (needs.iter().filter(|need| need.input == input))
+                            .map(|need| {
+                                let (n, d) =
+                                    (plan.voxel_growth.get(need.class).copied()).unwrap_or((1, 1));
+                                (
+                                    need.class,
+                                    (voxels * u64::from(n)).div_ceil(u64::from(d.max(1))),
+                                )
+                            })
+                            .collect()
+                    };
+                    let served = (SERVED.iter().filter(|(name, ..)| *name == stem))
+                        .flat_map(|&(_, input, voxels)| rows_of(input, voxels));
+                    let stated = (needs.iter().filter(|_| WHOLE.contains(&stem.as_str())))
+                        .filter_map(|need| {
+                            Some((need.input.as_str(), need.need?.voxels(tokens, 1)))
+                        })
+                        .flat_map(|(input, voxels)| rows_of(input, voxels));
+                    for (class, rows) in served.chain(stated) {
+                        if u64::from(bound(class)) < rows {
+                            return Err(format!(
+                                "{entry}: class {class} bound {} under a whole lane's {rows}",
+                                bound(class)
+                            ));
+                        }
                     }
                     Ok(stem)
                 })())
@@ -2233,9 +2285,7 @@ mod slab_tests {
             checked.into_iter().flatten().partition(Result::is_ok);
         assert!(failed.is_empty(), "{failed:?}");
         let seen: Vec<String> = seen.into_iter().flatten().collect();
-        for name in
-            (CARD.iter().map(|(name, ..)| *name)).chain(SERVED.iter().map(|(name, ..)| *name))
-        {
+        for name in (CARD.iter().map(|(name, ..)| *name)).chain(WHOLE.iter().copied()) {
             assert!(seen.iter().any(|stem| stem == name), "{name}: not swept");
         }
     }

@@ -1046,13 +1046,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 });
                 let silent = whole_passes(&boot.trace, &plan, &classes);
                 let text = denoiser_text(&boot.trace, &plan, &classes);
-                let bounds = class_bounds(
-                    &boot.trace,
-                    (&plan, &budgets),
-                    &classes,
-                    (&fitted, tokens),
-                    &packs,
-                );
+                let bounds = class_bounds(&boot.trace, (&plan, &budgets), &classes, &packs);
                 (fitted, uncut, lengths, staged, silent, text, bounds)
             }
             _ => (
@@ -1457,6 +1451,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     )));
                 }
                 let need = class.rows_needed(tokens, clips).unwrap_or(u32::MAX);
+                if need < u32::MAX && most < need {
+                    tracing::warn!(
+                        "voxel class {} (`{}`) is seated at most {most} rows, what its kernels \
+                         take in one fire, under the {need} its program states: a clip past \
+                         them is refused",
+                        class.class,
+                        class.input,
+                    );
+                }
                 rows[class.class] = fitted.min(need).min(most).max(floors[class.class]);
             }
             for class in fitted_classes.iter().filter(|c| c.need.is_none()) {
@@ -3985,18 +3988,16 @@ const GROWN_AT_MOST: u64 = 100;
 /// which a kernel its fire binds declines it ([`taken_rows`]). A class the
 /// fit seats no rows of its own (`lanes`: one reading no voxel input)
 /// carves its values at the fire's widest voxel rows, so its bound holds
-/// every seated class. No class is bounded below one lane of what its
-/// program states (`fitted`, its rows at the fire top `tokens`): there the
-/// fit seats it as it would unbounded, and a fire past it is the walk's or
-/// the driver's to answer. `u32::MAX` for a class seated none or bound by
-/// nothing. Every fit seats a class within it (the load's, main's in the
+/// every seated class. A class whose program states a lane past its bound
+/// is seated short of that lane, and a request past what it seats is
+/// refused by name (or tiled, where its program states a tiling).
+/// `u32::MAX` for a class seated none or bound by nothing. Every fit seats a class within it (the load's, main's in the
 /// net, and so the size walk's), and the room a bound leaves goes to the
 /// cache.
 fn class_bounds(
     trace: &poem_ir::Trace,
     plan: (&poem_compiler::CompiledModel, &poem_compiler::Budgets),
     lanes: &poem_ir::LaneClasses,
-    (fitted, tokens): (&[VoxelClass], u32),
     packs: &crate::plugins::LoadedPacks,
 ) -> Vec<u32> {
     let taken = taken_rows(trace, plan, packs);
@@ -4012,11 +4013,7 @@ fn class_bounds(
             if !seated(class) {
                 return u32::MAX;
             }
-            let bound = taken[class].unwrap_or(u32::MAX).min(widest);
-            let lane = (fitted.iter().find(|c| c.class == class))
-                .and_then(|c| c.rows_needed(tokens, 1))
-                .unwrap_or(0);
-            if bound < lane { u32::MAX } else { bound }
+            taken[class].unwrap_or(u32::MAX).min(widest)
         })
         .collect()
 }
