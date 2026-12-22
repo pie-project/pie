@@ -653,7 +653,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // net's fit; to be deleted with it in 5b). The fit asks one fire's
     // working set many times over at the same tokens and class rows (the
     // floor, the rungs, the share, the room left, the net's): each is
-    // laid once, remembered by what it is laid of.
+    // laid once, remembered by what it is laid of; each pack call its
+    // ledger asks, once at each rows it is asked at.
+    let stated_asks = room::Asked::default();
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
@@ -680,6 +682,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     &packs,
                     workspace_mb,
                     snapshots,
+                    &stated_asks,
                 )
             })
             .saturating_add(
@@ -918,15 +921,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // its top beside the scratch it counts and every voxel class at the one
     // rung of rows `R` that fits beside it. A load whose own fit serves less
     // on anything a request can be refused on, or refuses, is served this.
-    let net_top = if derive_voxels {
-        let (tokens, weighed, after_weights, banks, room_line) = top_of(true)?;
-        Some((agree(tokens)?, weighed, after_weights, banks, room_line))
-    } else {
-        None
+    // (the tops weigh their fires on the card, so they are weighed in turn;
+    // the fits below are the host's alone, side by side: [`beside`])
+    let (net_top, own_top) = (derive_voxels.then(|| top_of(true)), top_of(false));
+    let net_top = match net_top {
+        Some(top) => {
+            let (tokens, weighed, after_weights, banks, room_line) = top?;
+            Some((agree(tokens)?, weighed, after_weights, banks, room_line))
+        }
+        None => None,
     };
     // (the load's own fit refusing where main's fits: why, said with the net)
     let mut refused_own: Option<String> = None;
-    let (tokens, weighed, after_weights, banks, room_line) = match (top_of(false), &net_top) {
+    let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
         (Ok(top), _) => top,
         (Err(Fault::Card(why)), Some(net)) => {
             refused_own = Some(why);
@@ -1040,7 +1047,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
             .transpose()
     };
-    let own = (|| -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
+    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
@@ -1450,7 +1457,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         voxels => voxels,
     };
     Ok((tokens, voxels, stated_classes, seated))
-    })();
+    };
     // A fit as the load serves it: the cache room it leaves, the sequences
     // it seats and the clips a fire carries (fitted to that room where the
     // profile states no slots), and what a request can be refused on under
@@ -1513,8 +1520,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // The net's fit (main's): every voxel class at the one rung of rows `R`
     // that fits beside main's top, its working set at the scratch main
     // counts, no input seated past what its program states.
-    let net_fit = match &net_top {
-        Some((tokens, _, after_weights, ..)) => {
+    let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
+        {
             let _net = tracing::info_span!("net").entered();
             let (classes, _, lengths, _, silent_passes) = classes_at(*tokens)?;
             let lengths = texts(&lengths);
@@ -1572,7 +1579,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     .collect()
             });
             let seated = net::main_seated(&classes, &class_rows, *tokens, &boot.trace.inputs);
-            Some((
+            Ok((
                 rows,
                 voxels,
                 slots,
@@ -1584,8 +1591,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 seated,
             ))
         }
-        None => None,
     };
+    let (net_fit, own) = beside(
+        (net_top.as_ref())
+            .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
+        own_fit,
+    );
+    let net_fit = net_fit.transpose()?;
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
@@ -2928,6 +2940,7 @@ impl Shell {
                 &shell.packs,
                 shell.device.ctx().tuning().gemm_workspace_mb(),
                 shell.rs_snapshots(),
+                &room::Asked::default(),
             );
             past_ledger = walk_past_ledger(&walked.slabs, &ledger);
             let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
@@ -2980,6 +2993,7 @@ impl Shell {
                     &shell.packs,
                     shell.device.ctx().tuning().gemm_workspace_mb(),
                     shell.rs_snapshots(),
+                    &room::Asked::default(),
                 );
                 let streams: Vec<usize> = std::iter::once(shell.device.stream())
                     .chain(shell.device.side_streams())
@@ -3897,6 +3911,21 @@ impl VoxelClass {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+/// `apart`'s answer, where there is one to ask, beside `here`'s: the two
+/// asked at once, `apart` on a thread of its own.
+fn beside<A: Send, B>(
+    apart: Option<impl FnOnce() -> A + Send>,
+    here: impl FnOnce() -> B,
+) -> (Option<A>, B) {
+    std::thread::scope(|scope| {
+        let apart = apart.map(|apart| scope.spawn(apart));
+        let here = here();
+        let apart = apart
+            .map(|apart| (apart.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        (apart, here)
+    })
 }
 
 fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {

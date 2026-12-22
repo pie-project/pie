@@ -724,6 +724,60 @@ pub(super) fn decoded_weight_planes(
     planes
 }
 
+/// What each pack call a load's ledger ([`voxel_slabs`]) weighs states
+/// it asks, by where it is asked ([`Ask`]) and all of it a fire's rows
+/// change: its values' rows and the counts it carries. The trace, the call
+/// otherwise and the packs are one load's, so a call asked again at the
+/// same rows (at another rung, share or top the fit weighs) is answered
+/// without its `configure`, nor the call as `configure` reads it built.
+#[derive(Default)]
+pub(super) struct Asked {
+    #[cfg(feature = "device")]
+    stated:
+        std::sync::Mutex<std::collections::HashMap<(Ask, Vec<u32>), crate::plugins::StatedScratch>>,
+}
+
+/// Where the ledger asks a pack call: an op's own (by its node), a paged
+/// attention's at a lane bound (its node, the bound, the call's place
+/// among that bound's), a cover's realization (the cover, the candidate).
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Ask {
+    Node(usize),
+    Paged(usize, u32, usize),
+    Cover(usize, usize),
+}
+
+#[cfg(feature = "device")]
+impl Asked {
+    /// What `call`, asked at `ask`, states at `rows`: `state`'s answer the
+    /// first time, the same answer after.
+    fn stated(
+        &self,
+        ask: Ask,
+        call: &poem_ir::BoundCall,
+        rows: &dyn Fn(poem_ir::ValueId) -> u32,
+        state: impl FnOnce() -> crate::plugins::StatedScratch,
+    ) -> crate::plugins::StatedScratch {
+        let mut at: Vec<u32> = (call.ins.iter().chain(call.outs.iter()))
+            .map(|value| value.map_or(u32::MAX, rows))
+            .collect();
+        at.extend(call.attrs.iter().filter_map(|attr| match attr {
+            poem_ir::BoundAttr::U32(n) => Some(*n),
+            _ => None,
+        }));
+        let key = (ask, at);
+        if let Some(stated) = (self.stated.lock().ok()).and_then(|memo| memo.get(&key).copied()) {
+            return stated;
+        }
+        let stated = state();
+        if let Ok(mut memo) = self.stated.lock() {
+            memo.insert(key, stated);
+        }
+        stated
+    }
+}
+
 /// The scratch a fire of `compiled` at `budgets`' ceilings asks over its
 /// voxel clips, by slab name, at the rows the arena carves its values, each
 /// name's slabs as many as a fire lays of it: what a size-only walk lays,
@@ -747,11 +801,18 @@ pub(super) fn voxel_ledger(
     packs: &crate::plugins::LoadedPacks,
     workspace_mb: u32,
     snapshots: u32,
+    asked: &Asked,
 ) -> std::collections::BTreeMap<&'static str, u64> {
     let mut ledger = std::collections::BTreeMap::new();
-    for ((name, _, _), bytes) in
-        voxel_slabs(trace, compiled, budgets, packs, workspace_mb, snapshots)
-    {
+    for ((name, _, _), bytes) in voxel_slabs(
+        trace,
+        compiled,
+        budgets,
+        packs,
+        workspace_mb,
+        snapshots,
+        asked,
+    ) {
         let total = ledger.entry(name).or_insert(0u64);
         *total = total.saturating_add(bytes);
     }
@@ -768,6 +829,7 @@ pub(super) fn voxel_slabs(
     packs: &crate::plugins::LoadedPacks,
     workspace_mb: u32,
     snapshots: u32,
+    asked: &Asked,
 ) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
     if budgets.voxels.is_none() {
         return std::collections::BTreeMap::new();
@@ -921,27 +983,35 @@ pub(super) fn voxel_slabs(
             };
             // A paged attention of one shape at one bucket is asked once:
             // every layer of it asks the same.
-            let mut asked = std::collections::BTreeSet::new();
+            let mut paged = std::collections::BTreeSet::new();
             poem::star::pattern::configure_scope(|| {
-                for node in &trace.nodes {
+                for (at, node) in trace.nodes.iter().enumerate() {
                     if let Some(call) = crate::dispatch::pack_call::pack_call(&node.op, &rows) {
-                        stated_packs.push(packs.stated_scratch(trace, &call, &rows));
+                        stated_packs.push(asked.stated(Ask::Node(at), &call, &rows, || {
+                            packs.stated_scratch(trace, &call, &rows)
+                        }));
                     }
                     if let poem_ir::Operation::Attn(op @ poem_ir::Attn::Paged { q, o, .. }) =
                         &node.op
-                        && asked.insert((rows(*o), width(*q), paged_shape(op)))
+                        && paged.insert((rows(*o), width(*q), paged_shape(op)))
                     {
                         for lanes in lane_bounds(rows(*o)) {
-                            stated_packs.extend(
-                                paged_calls(op, &width, lanes)
-                                    .map(|call| packs.stated_scratch(trace, &call, &rows)),
-                            );
+                            for (k, call) in paged_calls(op, &width, lanes).enumerate() {
+                                let ask = Ask::Paged(at, lanes, k);
+                                stated_packs.push(asked.stated(ask, &call, &rows, || {
+                                    packs.stated_scratch(trace, &call, &rows)
+                                }));
+                            }
                         }
                     }
                 }
-                for cover in &trace.covers {
-                    for cand in &cover.candidates {
-                        stated_packs.push(packs.stated_cover_scratch(trace, cand, &rows));
+                for (c, cover) in trace.covers.iter().enumerate() {
+                    for (k, cand) in cover.candidates.iter().enumerate() {
+                        let state = || packs.stated_cover_scratch(trace, cand, &rows);
+                        stated_packs.push(match cand.call.as_ref() {
+                            Some(call) => asked.stated(Ask::Cover(c, k), call, &rows, state),
+                            None => state(),
+                        });
                     }
                 }
             });
@@ -972,7 +1042,7 @@ pub(super) fn voxel_slabs(
     }
     #[cfg(not(feature = "device"))]
     {
-        let _ = (trace, compiled, packs, workspace_mb, snapshots);
+        let _ = (trace, compiled, packs, workspace_mb, snapshots, asked);
         std::collections::BTreeMap::new()
     }
 }
@@ -1166,10 +1236,19 @@ pub(super) fn voxel_scratch(
     packs: &crate::plugins::LoadedPacks,
     workspace_mb: u32,
     snapshots: u32,
+    asked: &Asked,
 ) -> u64 {
-    voxel_ledger(trace, compiled, budgets, packs, workspace_mb, snapshots)
-        .values()
-        .fold(0, |sum, &bytes| sum.saturating_add(bytes))
+    voxel_ledger(
+        trace,
+        compiled,
+        budgets,
+        packs,
+        workspace_mb,
+        snapshots,
+        asked,
+    )
+    .values()
+    .fold(0, |sum, &bytes| sum.saturating_add(bytes))
 }
 
 /// The slabs a size-only walk laid (`walked`: by name, every slab of it
@@ -1466,7 +1545,15 @@ mod slab_tests {
                     "{}: a fire past {until} rows runs in order",
                     row.name
                 );
-                let slabs = super::voxel_slabs(&trace, &compiled, &budgets, &packs, 8, 0);
+                let slabs = super::voxel_slabs(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    8,
+                    0,
+                    &Default::default(),
+                );
                 for &(name, laid, at) in slabs.keys() {
                     if laid != Laid::Region {
                         assert!(
@@ -1514,12 +1601,19 @@ mod slab_tests {
                     &poem_compiler::DeviceProfile::default(),
                 )
                 .unwrap_or_else(|why| panic!("{}: {why}", row.name));
-                let anchors: Vec<u64> =
-                    super::voxel_slabs(&trace, &compiled, &budgets, &packs, 8, 0)
-                        .into_iter()
-                        .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
-                        .map(|(_, bytes)| bytes)
-                        .collect();
+                let anchors: Vec<u64> = super::voxel_slabs(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    8,
+                    0,
+                    &Default::default(),
+                )
+                .into_iter()
+                .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
+                .map(|(_, bytes)| bytes)
+                .collect();
                 assert!(!anchors.is_empty(), "{}: no products' slab", row.name);
                 for &bytes in &anchors {
                     // (its rows are far narrower than 8 MiB: a run of them
@@ -1601,7 +1695,15 @@ mod slab_tests {
                     .map(|call| packs.stated_scratch(&trace, &call, &|_| 305).scratch)
                     .max()
                     .unwrap_or(0);
-                let ledger = super::voxel_ledger(&trace, &compiled, &budgets, &packs, 8, 0);
+                let ledger = super::voxel_ledger(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    8,
+                    0,
+                    &Default::default(),
+                );
                 (
                     walked,
                     ledger.get(super::PACK_SCRATCH).copied().unwrap_or(0),
@@ -1656,8 +1758,24 @@ mod slab_tests {
                 )
                 .map_err(|why| format!("{entry}: {why}"));
                 Some(compiled.and_then(|compiled| {
-                    let ledger = voxel_ledger(&trace, &compiled, &budgets, &packs, 8, SNAPSHOTS);
-                    let scratch = voxel_scratch(&trace, &compiled, &budgets, &packs, 8, SNAPSHOTS);
+                    let ledger = voxel_ledger(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        8,
+                        SNAPSHOTS,
+                        &Default::default(),
+                    );
+                    let scratch = voxel_scratch(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        8,
+                        SNAPSHOTS,
+                        &Default::default(),
+                    );
                     let total: u64 = ledger.values().sum();
                     if scratch != total {
                         return Err(format!(
