@@ -6,9 +6,11 @@
 # vocoder (`models/lib/vocos.poem`), each its own reading.
 # The text embedder and the DiT compute in f16 (`COMPUTE`, the program's
 # `compute`), as the release's `load_checkpoint` casts the whole CFM to fp16
-# on CUDA (`f5_tts/infer/utils_infer.py`): its weights and biases are held
-# at f16 where the deployment states no target, and at the target's dtype
-# where it states one. The vocoder is its own reading.
+# on CUDA (`f5_tts/infer/utils_infer.py`). Its weights and biases state no
+# dtype of their own: an import stores them at the f16 the program computes
+# in, and a deployment serves them as stored. An f16 product reads f16
+# weights only, so an artifact storing them otherwise is refused at load.
+# The vocoder is its own reading.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
