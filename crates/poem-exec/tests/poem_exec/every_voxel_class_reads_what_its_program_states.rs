@@ -193,7 +193,6 @@ const SILENT: &[&str] = &[
     "f5_tts",
     "flux2",
     "flux3",
-    "hunyuan_video",
     "kandinsky_sr",
     "kokoro",
     "ltx2",
@@ -335,5 +334,26 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
                 ),
             }
         }
+    }
+}
+
+/// A clip model's VAE reads, a lane, the latents and pixels of the largest
+/// clip its release documents, whatever a fire's tokens.
+#[test]
+fn a_clip_vae_reads_its_largest_clip() {
+    let classes = needs("hunyuan_video-bf16-kv-bf16");
+    let read = |input: &str, tokens| -> Vec<u64> {
+        (classes.iter())
+            .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(_))))
+            .map(|(_, need)| need.unwrap().voxels(tokens, 1))
+            .collect()
+    };
+    // 720x1280 at 129 frames: 33 latent frames of 90x160
+    for tokens in [1024, 8192] {
+        assert!(
+            read("latents", tokens).contains(&(33 * 90 * 160)),
+            "{classes:?}"
+        );
+        assert_eq!(read("pixels", tokens), [129 * 720 * 1280], "{classes:?}");
     }
 }
