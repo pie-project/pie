@@ -101,7 +101,7 @@ def codec_decoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = s.conv1(arm.input("latents", dtype.bf16, "voxel", c.codec_latent), grid, k7)[0]
+        x = s.conv1(arm.input("latents", dtype.bf16, "voxel", c.codec_latent, rows = most(c.max_positions)), grid, k7)[0]
         for blk in s.blocks:
             x, grid = blk(x, grid)
         output("waveform", s.conv2(s.snake(x), grid, k7)[0], grid = grid)
@@ -204,7 +204,8 @@ def omnivoice(c):
 
     # What the guest that speaks through it reads (the release's
     # `OmniVoiceGenerationConfig` and `RuleDurationEstimator`): the audio's
-    # rate and a frame's samples; the frames the codec's decoder reads past
+    # rate and a frame's samples; the positions the backbone reads, a turn
+    # and its clip together; the frames the codec's decoder reads past
     # a frame on each side (a clip decoded in pieces reads that many more
     # each side of its own); the unmasking (the code that masks a
     # frame's book, the steps, the guidance scale and the form the release
@@ -221,6 +222,7 @@ def omnivoice(c):
         "rate": 24000,
         "frame_samples": 960,
         "decode_context": 16,
+        "max_positions": c.max_positions,
         "unmask": {
             "mask": 1024,
             "steps": 32,
@@ -314,6 +316,13 @@ SIZES = {
         inter = 3072,
         theta = 1000000.0,
         eps = 1e-6,
+        # The positions the backbone reads (`max_position_embeddings`,
+        # `k2-fsa/OmniVoice@3fc979d1cd72`, `config.json:75`), a turn and its
+        # clip together: its release caps no clip's frames otherwise (a
+        # `duration` is any; a text past 30 s is only chunked). A clip's
+        # frames, and so its decode's, are fewer by its turn: these bound
+        # them from above.
+        max_positions = 40960,
         codebooks = 8,
         audio_vocab = 1025,
         codec_book = 1024,

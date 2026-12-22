@@ -43,9 +43,18 @@ VOICES = [
 
 def aligned_frames(c):
     """The most frames a clip's phonemes align to: its release reads at
-    most `max_pos` of them (`KModel.context_length`), each at most `max_dur`
+    most `max_pos` of them (`KModel.context_length`, kokoro 0.9.4
+    `kokoro/model.py:130`), each at most `max_dur`
     frames (its duration head's)."""
     return c.max_pos * c.max_dur
+
+def frame_samples(c):
+    """The samples a frame makes: the decoder's doubling, its upsamples and
+    its iSTFT hop."""
+    n = 2 * c.hop
+    for r in c.up_rates:
+        n *= r
+    return n
 
 def leaky_relu(x, slope = 0.2):
     xf = x.cast(dtype.f32)
@@ -177,7 +186,8 @@ def plbert_text(c):
     return module(s, forward)
 
 def text_cnn(c):
-    """The text encoder's convolutions over the phonemes' embedded rows."""
+    """The text encoder's convolutions over the phonemes' embedded rows, at
+    most `max_pos` of them (`KModel.context_length`)."""
     k_shape = conv([c.text_kernel, 1, 1], [1, 1, 1], [c.text_kernel // 2, 0, 0])
     s = struct(
         convs = [conv3d(c.hidden, c.hidden, c.text_kernel, dtype.bf16, bias = dtype.f32) for _ in range(c.text_conv_layers)],
@@ -186,7 +196,7 @@ def text_cnn(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("embedded", dtype.bf16, "voxel", c.hidden)
+        x = arm.input("embedded", dtype.bf16, "voxel", c.hidden, rows = most(c.max_pos))
         for cv, ln in zip(s.convs, s.norms):
             x = leaky_relu(ln(cv(x, grid, k_shape)[0]))
         output("text_conv", x, grid = grid)
@@ -295,12 +305,13 @@ def prosody(c):
     return module(s, forward)
 
 def source(c):
-    """The harmonic source's excitation, a sample's sines merged to one."""
+    """The harmonic source's excitation, a sample's sines merged to one: at
+    most the samples of a clip's most frames."""
     s = struct(m_source = harmonic_merge(c.harmonics, dtype.bf16))
 
     def forward(s, arm):
         grid = arm.grid()
-        sines = arm.input("sines", dtype.bf16, "voxel", c.harmonics)
+        sines = arm.input("sines", dtype.bf16, "voxel", c.harmonics, rows = most(aligned_frames(c) * frame_samples(c)))
         output("excitation", s.m_source(sines), grid = grid)
 
     return module(s, forward)
@@ -436,9 +447,7 @@ def vocoder(c):
 def meta_of(c):
     """What a guest reads the model by (`durations`)."""
     hop = c.hop
-    upsample = 2 * hop
-    for r in c.up_rates:
-        upsample *= r
+    upsample = frame_samples(c)
     return {
         "durations": {
             "rate": c.rate,
