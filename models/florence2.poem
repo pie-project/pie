@@ -355,8 +355,12 @@ def florence2(c, layers = None):
         parts = {"vision": "tower"},
         precisions = precisions,
         # The first id of the tokens the processor adds past the tokenizer's
-        # vocabulary (`<od>`, then the locations and the rest of its tasks').
-        meta = {"added_from": 50265},
+        # vocabulary (`<od>`, then the locations and the rest of its tasks'),
+        # and the context it serves: the encoder's rows (a picture's and its
+        # prompt's, the memory) and the decoder's tokens each fill a set of
+        # their own, and each is at most the `max_pos` its position tables
+        # index.
+        meta = {"added_from": 50265, "context": c.max_pos},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

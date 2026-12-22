@@ -1,5 +1,6 @@
 //! poem-exec's integration tests, one binary: each module was a test file.
 
+mod a_decoder_over_memory_states_the_context_its_sets_take;
 mod a_lane_is_told_what_its_classes_run;
 mod a_lane_reads_its_score_planes;
 mod a_pass_pooling_whole_lanes_is_never_cut;
