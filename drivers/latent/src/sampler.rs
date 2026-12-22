@@ -337,17 +337,27 @@ struct Placed {
 
 /// The attention mask of a model whose context rows attend causally, over
 /// the lanes as `placed`: a row's columns are its group's rows, the group's
-/// lanes in lane order, as the host packs them. A context row admits the
-/// context rows of its group up to its own; any other row, every row of its
-/// group. Each row of each lane in lane order, and the columns each holds
-/// (the widest group's rows; a narrower group's past its own admit none).
+/// lanes in lane order, as the host packs them, up to its last context row.
+/// A context row admits the context rows of its group up to its own. The
+/// model's attention that reads the mask reads its context rows alone (a
+/// latent row attends its whole group in one that reads none), so the
+/// columns end at the widest group's last context row; a latent row's
+/// admit its group's context rows. Each row of each lane in lane order, and
+/// the columns each holds (a narrower group's past its own admit none).
 fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
     placed.sort_by_key(|p| p.lane);
     let placed = &*placed;
     let columns = |group: u32| -> Vec<bool> {
-        (placed.iter().filter(|p| p.group == group))
+        let mut kinds: Vec<bool> = (placed.iter().filter(|p| p.group == group))
             .flat_map(|p| std::iter::repeat_n(p.context, p.rows as usize))
-            .collect()
+            .collect();
+        kinds.truncate(
+            kinds
+                .iter()
+                .rposition(|&context| context)
+                .map_or(0, |at| at + 1),
+        );
+        kinds
     };
     let cols = (placed.iter().map(|p| columns(p.group).len() as u32))
         .max()
@@ -362,7 +372,7 @@ fn causal_context_mask(placed: &mut [Placed]) -> (Vec<bool>, u32) {
             let own = (start + row) as usize;
             bits.extend((0..cols as usize).map(|col| match kinds.get(col) {
                 None => false,
-                Some(&context) => !lane.context || (context && col <= own),
+                Some(&context) => context && (!lane.context || col <= own),
             }));
         }
     }
@@ -953,20 +963,71 @@ mod tests {
             lane(2, 1, true, 2),
             lane(1, 0, true, 1),
         ];
-        let (bits, cols) = causal_context_mask(&mut placed);
-        assert_eq!(cols, 4);
-        let rows: Vec<String> = bits
-            .chunks(cols as usize)
-            .map(|row| row.iter().map(|&b| if b { '1' } else { '.' }).collect())
-            .collect();
         assert_eq!(
-            rows,
+            laid(&mut placed),
             [
-                // group 0: latents rows 0-1 see all three, the context row only itself
-                "111.", "111.", "..1.",
-                // group 1: context rows causal over themselves, latents rows all
-                "1...", "11..", "1111", "1111",
+                // group 0: its context row past its latents', itself alone
+                "..1", "..1", "..1",
+                // group 1: context rows causal over themselves, latents rows all of them
+                "1..", "11.", "11.", "11.",
             ]
         );
+    }
+
+    /// The mask's rows, a string a row: `1` where it admits a column.
+    fn laid(placed: &mut [Placed]) -> Vec<String> {
+        let (bits, cols) = causal_context_mask(placed);
+        bits.chunks(cols as usize)
+            .map(|row| row.iter().map(|&b| if b { '1' } else { '.' }).collect())
+            .collect()
+    }
+
+    /// A prompt's rows are the mask's columns, causal; a picture's rows,
+    /// thousands, add rows and no column: one lane's, then a guided pair's
+    /// whose prompts differ in length, the longer either first or second.
+    #[test]
+    fn a_causal_context_mask_spans_the_widest_prompt_alone() {
+        let mut one = [lane(0, 0, true, 3), lane(1, 0, false, 4096)];
+        let rows = laid(&mut one);
+        assert_eq!(rows.len(), 3 + 4096);
+        assert_eq!(rows[..3], ["1..", "11.", "111"]);
+        assert!(rows[3..].iter().all(|row| row == "111"));
+        for (first, second) in [(2, 3), (3, 2)] {
+            let mut pair = [
+                lane(0, 0, true, first),
+                lane(1, 0, false, 4096),
+                lane(2, 1, true, second),
+                lane(3, 1, false, 4096),
+            ];
+            let rows = laid(&mut pair);
+            let causal = |n: u32| -> Vec<String> {
+                (0..n)
+                    .map(|r| {
+                        (0..3)
+                            .map(|c| if c <= r && c < n { '1' } else { '.' })
+                            .collect()
+                    })
+                    .collect()
+            };
+            let all = |n: u32| {
+                (0..3)
+                    .map(|c| if c < n { '1' } else { '.' })
+                    .collect::<String>()
+            };
+            let at = (first + 4096) as usize;
+            assert_eq!(rows.len(), at + second as usize + 4096);
+            assert_eq!(rows[..first as usize], causal(first)[..]);
+            assert!(
+                rows[first as usize..at]
+                    .iter()
+                    .all(|row| *row == all(first))
+            );
+            assert_eq!(rows[at..at + second as usize], causal(second)[..]);
+            assert!(
+                rows[at + second as usize..]
+                    .iter()
+                    .all(|row| *row == all(second))
+            );
+        }
     }
 }

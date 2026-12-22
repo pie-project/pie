@@ -556,3 +556,67 @@ fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
         serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
     );
 }
+
+/// qwen_image's one attention a lane's stated mask reaches reads its prompt's rows alone, as
+/// queries and as keys: the driver states a mask over the text rows (causal) and none over a
+/// picture's, whose rows attend their whole group unmasked, so no mask of a group's every row by
+/// every row is ever laid.
+#[test]
+fn qwen_image_states_its_mask_over_its_text_rows_alone() {
+    let entry = "qwen_image(size=2p1)";
+    let trace = opened(entry)
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let text = (trace.facts.table.iter())
+        .position(|fact| {
+            *fact
+                == poem_ir::Fact::Switch {
+                    name: "stream".into(),
+                    value: "context".into(),
+                }
+        })
+        .expect("qwen_image switches its `context` stream");
+    let bit = 1u32 << text;
+    let select = |id: poem_ir::ValueId| match &trace.values[id.0 as usize].def {
+        Def::Input(RuntimeInput::Geometry {
+            kind: poem_ir::GeomKind::GroupIndptr { select },
+        }) => *select,
+        other => panic!("{entry}: a ragged attention's bounds are {other:?}"),
+    };
+    // (whether a selection holds the text rows: 1, none of them: 0)
+    let reads_text = |s: poem_ir::Selection| (s.mask & bit != 0).then_some(s.value & bit != 0);
+    let mut stated = 0;
+    for node in &trace.nodes {
+        let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+            q_indptr,
+            kv_indptr,
+            mask,
+            ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        let (q, kv) = (
+            reads_text(select(*q_indptr)),
+            reads_text(select(*kv_indptr)),
+        );
+        if *mask == poem_ir::RaggedMask::Stated {
+            stated += 1;
+            assert_eq!(
+                (q, kv),
+                (Some(true), Some(true)),
+                "{entry}: its stated mask reaches past its text rows"
+            );
+        } else {
+            assert_eq!(
+                q,
+                Some(false),
+                "{entry}: an unmasked attention's queries hold text rows"
+            );
+        }
+    }
+    assert!(
+        stated > 0,
+        "{entry}: no attention reads its lanes' stated mask"
+    );
+}
