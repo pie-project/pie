@@ -112,9 +112,9 @@ def text_embedder(c):
         and each frame's (`spans`, `[t, 1, 1, 2]`) whether it holds a
         character (0 at a filler, the release's text mask; a lane of no
         text, the guidance's, keeps the frames its text would) and its index
-        along the clip."""
+        along the clip, at most `MAX_FRAMES` frames."""
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
-        keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2), 1)
+        keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2, rows = most(MAX_FRAMES)), 1)
         rows = s.embed(arm.tokens()).cast(dtype.f32)
         x = ops.conv.unpatchify(rows, tgrid, [1, 1, 1], grid) + text_positions(frame, c.text_dim)
         x = (x * keep).cast(COMPUTE)
@@ -230,8 +230,9 @@ def dit_backbone(c):
 
 # The most frames a clip is sampled in, its reference's included: the
 # release's `CFM.sample` clamps the duration to `max_duration=65536`
-# (f5-tts 1.2.0, `f5_tts/model/cfm.py:95`, `:138`). The frames sampled past
-# the reference are those its vocoder reads.
+# (f5-tts 1.2.0, `f5_tts/model/cfm.py:95`, `:138`, the release's code).
+# The text's `spans` and the velocity's `features` are a row a frame of it;
+# the frames sampled past the reference are those its vocoder reads.
 MAX_FRAMES = 65536
 
 def f5_tts(c):
@@ -251,7 +252,7 @@ def f5_tts(c):
         the transformer, a lane's time its frames'."""
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
         width = 2 * c.mel_dim + c.text_dim
-        x, t = ops.gather.split_cols(arm.input("features", dtype.f32, "voxel", width + 1), width)
+        x, t = ops.gather.split_cols(arm.input("features", dtype.f32, "voxel", width + 1, rows = most(MAX_FRAMES)), width)
         # The time rides onto the rows beside the frames, at f32 (the
         # frames' bf16 widened and narrowed back exactly).
         rows = ops.conv.patchify(ops.gather.concat_cols([s.in_emb(x, grid).cast(dtype.f32), t]), grid, [1, 1, 1], tgrid)
