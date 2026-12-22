@@ -60,7 +60,8 @@ pub(super) struct Served {
     /// class's seat, said, not compared.
     pub(super) lanes: Vec<(usize, String, u64)>,
     /// The largest request each reading admits end to end, in voxels of
-    /// the input read: its narrowest class's ([`readings`]).
+    /// the input read: its narrowest class's, and a lane's inputs' together
+    /// in voxels of its first ([`readings`]).
     pub(super) readings: Vec<(String, u64)>,
     /// The sequences the load seats at once.
     pub(super) slots: u32,
@@ -80,10 +81,36 @@ pub(super) struct Served {
 /// class reading no input states (one sized from what the others leave)
 /// is a reading of its own. Where the program does not show that one
 /// class takes what another makes, they are two readings.
+///
+/// What one lane's request sends together is one reading: each input
+/// stating its most whose every class states its need, and each class
+/// reading none of them stating a need of its own. Each carries that share
+/// of the lane its carry is of its most (no more than the whole; a tiled
+/// input the whole once one tile fits, as it is then read a tile a fire),
+/// and the lane no more than the share its fire `top` holds of the lane's
+/// `lane` tokens (a guided pair's both: f5's frames beside a top of half
+/// the pair's tokens are half its most however many rows its classes
+/// hold; a class attending patches is held by nothing else). The lane's
+/// request is no larger than its smallest share, said in voxels of its
+/// first input (kokoro: a clip's frames' features beside its samples'
+/// sines, one carrying more frames than the other admits gains nothing;
+/// krea2 and qwen_image: a picture's latents beside the patches a top of
+/// 128 tokens attends). An input any class stating no need reads, or
+/// stating no most, stays apart, as does every reading where no lane
+/// states its tokens.
+///
+/// And each pass no fire cuts that a token input states (`arm.tokens(lanes
+/// = k)`: a text an encoder reads whole) is a reading: the longest a fire
+/// of `top` tokens holds, `top / k` tokens a lane, or its stated most
+/// where that is less (omnivoice's text, refused under a narrower top). A
+/// voxel input's lanes count in its classes' tokens and a cut prefill
+/// states none.
 pub(super) fn readings(
     classes: &[super::VoxelClass],
     carries: &[(usize, String, u64)],
     inputs: &[GuestInput],
+    top: u32,
+    lane: u64,
 ) -> Vec<(String, u64)> {
     let carried = |class: usize| {
         (carries.iter())
@@ -96,38 +123,113 @@ pub(super) fn readings(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let read = ids.into_iter().map(|id| {
-        let name = inputs.get(id).map_or_else(
+    let name = |id: usize| {
+        inputs.get(id).map_or_else(
             || format!("input {id}"),
             |input| format!("`{}`", input.name),
-        );
-        let most = (classes.iter())
+        )
+    };
+    let carries = |id: usize| {
+        (classes.iter())
             .filter(|c| c.read.contains(&id))
             .map(|c| carried(c.class))
             .min()
-            .unwrap_or(0);
-        (name, most)
+            .unwrap_or(0)
+    };
+    let uncut: Vec<(String, u64)> = (inputs.iter().enumerate())
+        .filter(|(id, _)| !ids.contains(id))
+        .filter_map(|(id, input)| {
+            let lanes = u64::from(input.lanes?.max(1));
+            let held = u64::from(top) / lanes;
+            let stated = match input.rows {
+                Some(RowCount::Exact(n)) => Some(n),
+                rows => rows.and_then(RowCount::most),
+            };
+            let held = stated.map_or(held, |most| held.min(u64::from(most)));
+            Some((format!("{}'s uncut pass", name(id)), held))
+        })
+        .collect();
+    // what a lane's input or class of `most` carries of it: no more than
+    // the whole, the whole once a tile fits a fire
+    let whole = |carried: u64, most: u64, tile: Option<u64>| match tile {
+        Some(tile) if carried >= tile => most,
+        _ => carried.min(most),
+    };
+    let tile_of = |rows: Option<RowCount>| match rows {
+        Some(RowCount::Tiled { tile, .. }) => Some(u64::from(tile)),
+        _ => None,
+    };
+    // the lane's members: (name, most, carried), each input stating its
+    // most whose every class states a need, then each class reading none
+    let mut members: Vec<(String, u64, u64)> = Vec::new();
+    let mut apart: Vec<(String, u64)> = Vec::new();
+    for &id in &ids {
+        let rows = inputs.get(id).and_then(|input| input.rows);
+        let stated = (classes.iter())
+            .filter(|c| c.read.contains(&id))
+            .all(|c| c.need.is_some());
+        match rows.and_then(RowCount::most).map(u64::from) {
+            Some(most) if lane > 0 && stated && most > 0 => {
+                members.push((name(id), most, whole(carries(id), most, tile_of(rows))));
+            }
+            _ => apart.push((name(id), carries(id))),
+        }
+    }
+    for c in classes.iter().filter(|c| c.read.is_empty()) {
+        let said = format!("class {} (`{}`)", c.class, c.input);
+        match c.need {
+            _ if lane == 0 => apart.push((said, carried(c.class))),
+            Some(VoxelNeed::PerLane(most)) if most > 0 => {
+                members.push((said, most, carried(c.class).min(most)));
+            }
+            Some(VoxelNeed::Tiled { most, tile }) if most > 0 => {
+                members.push((said, most, whole(carried(c.class), most, Some(tile))));
+            }
+            // (held by the top alone, which holds the lane below)
+            Some(VoxelNeed::PerToken(..)) => {}
+            _ => apart.push((said, carried(c.class))),
+        }
+    }
+    let joined = members.first().map(|(_, unit, _)| {
+        let unit = u128::from(*unit);
+        let top = unit * u128::from(top) / u128::from(lane.max(1));
+        let share = (members.iter())
+            .map(|(_, most, carried)| u128::from(*carried) * unit / u128::from(*most))
+            .fold(top, u128::min);
+        let names: Vec<&str> = members.iter().map(|(name, ..)| name.as_str()).collect();
+        let name = match names.as_slice() {
+            [one] => (*one).to_string(),
+            _ => format!("a lane of {}", names.join(", ")),
+        };
+        (name, u64::try_from(share).unwrap_or(u64::MAX))
     });
-    let silent = (classes.iter()).filter(|c| c.read.is_empty()).map(|c| {
-        (
-            format!("class {} (`{}`)", c.class, c.input),
-            carried(c.class),
-        )
-    });
-    read.chain(silent).collect()
+    apart.into_iter().chain(joined).chain(uncut).collect()
 }
 
 /// The cache room below which a load's own fit turns a request away: where
 /// every pass its program reads whole states its length (a picture's
-/// text), the prompts of every picture one fire carries (`clips`, each
-/// lane of a guided pair among them, its passes' lengths summed,
-/// `picture` bytes a clip); else main's sequences at the context
-/// (`sequences` bytes: speech, listening, chat). One place for it: a
-/// ruling that moves the bar moves it here.
-pub(super) fn pages_bar(picture: Option<u64>, clips: u32, sequences: u64) -> u64 {
-    picture.map_or(sequences, |picture| {
-        picture.saturating_mul(u64::from(clips))
-    })
+/// text), the prompts of every picture one fire carries (`picture` bytes a
+/// picture, each lane of a guided pair among them, its passes' lengths
+/// summed); else main's sequences at the context (`sequences` bytes:
+/// speech, listening, chat). The pictures one fire carries are what its
+/// `top` tokens hold of whole lanes (`lane` tokens each, a guided pair's
+/// both), at least one, no more than the ladder's `clips`: smaller
+/// requests share a fire, but each frees picture room and their prompts
+/// wait rather than fail, so the whole lane is the measure; where no lane
+/// states its tokens, the ladder's clips. One place for it: a ruling that
+/// moves the bar moves it here.
+pub(super) fn pages_bar(
+    picture: Option<u64>,
+    clips: u32,
+    top: u32,
+    lane: u64,
+    sequences: u64,
+) -> u64 {
+    let pictures = match lane {
+        0 => u64::from(clips),
+        lane => (u64::from(top) / lane).clamp(1, u64::from(clips.max(1))),
+    };
+    picture.map_or(sequences, |picture| picture.saturating_mul(pictures))
 }
 
 /// The largest lane each voxel class carries under a fit seating it at
@@ -171,6 +273,29 @@ pub(super) fn lane_carries(
             (class.class, class.input.clone(), carries)
         })
         .collect()
+}
+
+/// The voxel inputs `trace` reads that state no rows a lane, neither a
+/// bound nor that its release states none (`rows = unbounded()`), by
+/// name: what a request can be refused on there the net cannot compare,
+/// so a load reading any is served main's fit (an oversight costs a gain,
+/// never a request).
+pub(super) fn silent(trace: &poem_ir::Trace) -> Vec<String> {
+    let mut silent: Vec<String> = (trace.values.iter())
+        .filter_map(|decl| match decl.def {
+            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+                id,
+                axis: poem_ir::InputAxis::Voxel,
+                ..
+            }) => trace.inputs.get(id as usize),
+            _ => None,
+        })
+        .filter(|input| input.rows.is_none())
+        .map(|input| format!("`{}`", input.name))
+        .collect();
+    silent.sort();
+    silent.dedup();
+    silent
 }
 
 /// What `ours` serves below `main` that a request can be refused on, said
@@ -218,6 +343,7 @@ mod tests {
     use super::{Served, lane_carries, readings, worse};
     use crate::serve::load::VoxelClass;
     use poem_exec::feeds::VoxelNeed;
+    use poem_ir::GuestInput;
     use poem_ir::RowCount;
 
     fn served() -> Served {
@@ -293,12 +419,12 @@ mod tests {
             "{own_lanes:?} {main_lanes:?}"
         );
         let main = Served {
-            readings: readings(&classes, &main_lanes, &inputs),
+            readings: readings(&classes, &main_lanes, &inputs, 128, 0),
             lanes: main_lanes,
             ..served()
         };
         let ours = Served {
-            readings: readings(&classes, &own_lanes, &inputs),
+            readings: readings(&classes, &own_lanes, &inputs, 9742, 0),
             lanes: own_lanes,
             ..served()
         };
@@ -319,15 +445,273 @@ mod tests {
         let mut ours = served();
         ours.room = 7 << 30;
         // four pictures' prompts of 64 MiB each
-        let bar = super::pages_bar(Some(64 << 20), ours.clips, u64::MAX);
+        let bar = super::pages_bar(Some(64 << 20), ours.clips, 0, 0, u64::MAX);
         assert_eq!(bar, 256 << 20);
         assert_eq!(worse(&ours, &main, bar), None);
         // no stated length: main's sequences at the context
-        let bar = super::pages_bar(None, ours.clips, 8 << 30);
+        let bar = super::pages_bar(None, ours.clips, 0, 0, 8 << 30);
         let said = worse(&ours, &main, bar).unwrap_or_default();
         assert!(said.contains("cache room"), "{said}");
         ours.room = 128 << 20;
-        assert!(worse(&ours, &main, super::pages_bar(Some(64 << 20), 4, 0)).is_some());
+        assert!(worse(&ours, &main, super::pages_bar(Some(64 << 20), 4, 0, 0, 0)).is_some());
+    }
+
+    /// The pictures one fire carries are what its top holds of whole
+    /// lanes, not the ladder's clips: sdxl on a 4090, four 77-token texts'
+    /// prompts (62720 KiB a picture), a 35734-token rung, 32922 tokens a
+    /// lane (its guided pair), 512 clips: one picture's prompts.
+    #[test]
+    fn a_fires_pictures_are_the_whole_lanes_its_top_holds() {
+        let picture = 62720 << 10;
+        assert_eq!(
+            super::pages_bar(Some(picture), 512, 35734, 32922, 0),
+            picture
+        );
+        assert_eq!(
+            super::pages_bar(Some(picture), 512, 65844, 32922, 0),
+            2 * picture
+        );
+        assert_eq!(
+            super::pages_bar(Some(picture), 2, 1 << 20, 32922, 0),
+            2 * picture
+        );
+        assert_eq!(
+            super::pages_bar(Some(picture), 512, 1024, 32922, 0),
+            picture
+        );
+        assert_eq!(
+            super::pages_bar(Some(picture), 512, 35734, 0, 0),
+            512 * picture
+        );
+        assert_eq!(super::pages_bar(None, 512, 35734, 32922, 7), 7);
+    }
+
+    /// One kokoro clip sends its frames' features and its samples' sines
+    /// together (300 samples a frame): a lane's request is held by its
+    /// smallest share, not each input's apart. Measured on ddec3e5fc: main
+    /// carries features 25600 and 4564 but sines of 1826 frames, ours
+    /// features 2387 and sines of 4774 frames; a 23.55 s clip (about 1884
+    /// frames) main refuses and ours serves. Where an input another class
+    /// reads too, or stating no most, the readings stay apart.
+    #[test]
+    fn a_lanes_inputs_sent_together_are_held_by_their_smallest_share() {
+        let input = |name: &str, most: u32| GuestInput {
+            name: name.into(),
+            rows: Some(RowCount::Most(most)),
+            lanes: None,
+        };
+        let frames = 512 * 50;
+        let inputs = [
+            input("features", frames),
+            input("sines", frames * 300),
+            input("features", frames),
+        ];
+        let classes = [
+            class(0, Some(VoxelNeed::PerLane(frames.into())), vec![0]),
+            class(1, Some(VoxelNeed::PerLane((frames * 300).into())), vec![1]),
+            class(2, Some(VoxelNeed::PerLane(frames.into())), vec![2]),
+        ];
+        let reading = |carries: [u64; 3]| {
+            let carries: Vec<_> = (0..3).map(|c| (c, format!("in{c}"), carries[c])).collect();
+            Served {
+                readings: readings(&classes, &carries, &inputs, 1 << 20, 512),
+                lanes: carries,
+                ..served()
+            }
+        };
+        let main = reading([25600, 547734, 4564]);
+        let ours = reading([2387, 1432265, 2387]);
+        let lane = "a lane of `features`, `sines`, `features`".to_string();
+        assert_eq!(main.readings, vec![(lane.clone(), 1825)]);
+        assert_eq!(ours.readings, vec![(lane, 2387)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        assert!(worse(&main, &ours, u64::MAX).is_some());
+        // a loss on a lane's input main's other inputs do not hide
+        let fewer = reading([1000, 1432265, 2387]);
+        assert!(worse(&fewer, &main, u64::MAX).is_some());
+        // an input a class stating no need reads stays apart: two readings
+        let mut apart = classes.to_vec();
+        apart.push(class(3, None, vec![1]));
+        let carries =
+            |c: [u64; 4]| -> Vec<_> { (0..4).map(|i| (i, format!("in{i}"), c[i])).collect() };
+        let main = readings(
+            &apart,
+            &carries([25600, 547734, 4564, 1 << 30]),
+            &inputs,
+            1 << 20,
+            512,
+        );
+        assert_eq!(
+            main,
+            vec![
+                ("`sines`".to_string(), 547734),
+                ("a lane of `features`, `features`".to_string(), 4564),
+            ]
+        );
+    }
+
+    /// f5's lane (its spans and its frames' features, a guided pair a
+    /// fire): main seats 65536 frames in every class beside a 65536-token
+    /// top, ours 32768 at half the share beside the same top; a whole lane
+    /// fires 131072 tokens, so main's top holds no longer pair either and
+    /// both serve 32768 frames: ours stays.
+    #[test]
+    fn a_lane_carries_no_more_than_its_top_holds_of_it() {
+        let input = |name: &str| GuestInput {
+            name: name.into(),
+            rows: Some(RowCount::Most(65536)),
+            lanes: None,
+        };
+        let inputs = [input("spans"), input("features")];
+        let classes = [
+            class(0, Some(VoxelNeed::PerLane(65536)), vec![0]),
+            class(1, Some(VoxelNeed::PerLane(65536)), vec![1]),
+        ];
+        let served = |carries: u64| {
+            let carries: Vec<_> = (0..2).map(|c| (c, format!("in{c}"), carries)).collect();
+            Served {
+                readings: readings(&classes, &carries, &inputs, 65536, 131072),
+                lanes: carries,
+                ..served()
+            }
+        };
+        let (main, ours) = (served(65536), served(32768));
+        let lane = "a lane of `spans`, `features`".to_string();
+        assert_eq!(main.readings, vec![(lane.clone(), 32768)]);
+        assert_eq!(ours.readings, vec![(lane, 32768)]);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+    }
+
+    /// A picture is one lane: its latents beside the patches its top
+    /// attends, its decode's latents and its encode's pixels, each tiled
+    /// one whole once a tile fits. The sweep's L40S and PRO 4500 (main's
+    /// tops 65536 and 512 tokens, every class at main's rows) against
+    /// ours (krea2's 9742-token top, its latents 38968; qwen_image's top
+    /// holding a whole guided pair, its pixels 874978 a fire of 4300800):
+    /// ours stays on each.
+    #[test]
+    fn a_pictures_inputs_are_one_lane_held_by_its_top() {
+        let tiled = |most, tile| Some(RowCount::Tiled { most, tile });
+        let input = |name: &str, rows| GuestInput {
+            name: name.into(),
+            rows,
+            lanes: None,
+        };
+        let picture = |latents: u32, pixels: u32| {
+            [
+                input("latents", Some(RowCount::Most(latents))),
+                input("latents", tiled(latents, 1024)),
+                input("pixels", tiled(pixels, 65536)),
+            ]
+        };
+        let classes = [
+            class(0, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
+            class(1, Some(VoxelNeed::PerLane(65536)), vec![0]),
+            class(
+                2,
+                Some(VoxelNeed::Tiled {
+                    most: 65536,
+                    tile: 1024,
+                }),
+                vec![1],
+            ),
+            class(
+                3,
+                Some(VoxelNeed::Tiled {
+                    most: 1 << 22,
+                    tile: 65536,
+                }),
+                vec![2],
+            ),
+            class(4, Some(VoxelNeed::PerToken(1, 1)), vec![]),
+        ];
+        let served = |inputs: &[GuestInput], top: u32, lane: u64, c: [u64; 5]| {
+            let carries: Vec<_> = (0..5).map(|i| (i, format!("in{i}"), c[i])).collect();
+            Served {
+                readings: readings(&classes, &carries, inputs, top, lane),
+                lanes: carries,
+                ..served()
+            }
+        };
+        // krea2, L40S: 2048² (65536 latents, 16384 patches and a text)
+        let krea2 = picture(65536, 1 << 22);
+        let lane = 16384 + 512;
+        let main = served(&krea2, 128, lane, [512, 65536, 65536, 1 << 22, 128]);
+        let ours = served(&krea2, 9742, lane, [38968, 38968, 38968, 874978, 9742]);
+        assert_eq!(
+            worse(&ours, &main, u64::MAX),
+            None,
+            "{:?} {:?}",
+            ours.readings,
+            main.readings
+        );
+        assert!(worse(&main, &ours, u64::MAX).is_some());
+        // qwen_image, L40S: both whole, ours' decode a tile a fire
+        let qwen = picture(16800, 4300800);
+        let lane = 17867;
+        let main = served(&qwen, 65536, lane, [65536, 65536, 65536, 4300800, 65536]);
+        let ours = served(&qwen, 17867, lane, [16800, 16800, 16800, 874978, 17867]);
+        assert_eq!(ours.readings, main.readings);
+        assert_eq!(worse(&ours, &main, u64::MAX), None);
+        // qwen_image, PRO 4500: ours' latents 13777, main's top 512
+        let main = served(&qwen, 512, lane, [2048, 65536, 65536, 4300800, 512]);
+        let ours = served(&qwen, 14000, lane, [13777, 13777, 13777, 874978, 14000]);
+        assert_eq!(
+            worse(&ours, &main, u64::MAX),
+            None,
+            "{:?} {:?}",
+            ours.readings,
+            main.readings
+        );
+        // and a tiled input no tile fits is short of the whole
+        let none = served(&qwen, 17867, lane, [16800, 16800, 16800, 1000, 17867]);
+        assert!(worse(&none, &main, u64::MAX).is_some());
+    }
+
+    /// A pass no fire cuts is refused under a top narrower than it:
+    /// omnivoice's text (`lanes = 3`, no most stated, 1278 rows a request)
+    /// beside ours' 512-token top holds 170 tokens a lane, under main's
+    /// wider top (one holding the 1278 rows) 1365; its latents (6730
+    /// voxels against main's 6573) gain nothing that loss loses. A voxel
+    /// input's lanes are its classes' tokens, no pass of their own.
+    #[test]
+    fn an_uncut_pass_a_narrower_top_refuses_is_netted() {
+        let inputs = [
+            GuestInput {
+                name: "latents".into(),
+                rows: Some(RowCount::Most(1 << 20)),
+                lanes: Some(2),
+            },
+            GuestInput {
+                name: "tokens".into(),
+                rows: None,
+                lanes: Some(3),
+            },
+        ];
+        let classes = [class(0, Some(VoxelNeed::PerToken(1, 1)), vec![0])];
+        let served = |top: u32, latents: u64| {
+            let carries = vec![(0, "latents".to_string(), latents)];
+            Served {
+                readings: readings(&classes, &carries, &inputs, top, 0),
+                lanes: carries,
+                ..served()
+            }
+        };
+        let (main, ours) = (served(4096, 6573), served(512, 6730));
+        assert_eq!(
+            ours.readings,
+            vec![
+                ("`latents`".to_string(), 6730),
+                ("`tokens`'s uncut pass".to_string(), 170),
+            ]
+        );
+        let said = worse(&ours, &main, u64::MAX).unwrap_or_default();
+        assert!(said.contains("uncut pass") && !said.contains(';'), "{said}");
+        // a stated most under the top's share is the pass's longest
+        let mut stated = inputs.clone();
+        stated[1].rows = Some(RowCount::Most(128));
+        let readings = readings(&classes, &[(0, String::new(), 1)], &stated, 512, 0);
+        assert_eq!(readings[1].1, 128);
     }
 
     fn class(class: usize, need: Option<VoxelNeed>, read: Vec<usize>) -> VoxelClass {

@@ -933,7 +933,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // (and the lengths of the passes its program reads whole, where every
     // one states its own: a picture's texts)
     // (and the bytes the staged inputs' seats take a row and a lane)
-    type ClassesAt = (Vec<VoxelClass>, u32, Option<Vec<u32>>, (u64, u64));
+    // (and the token classes firing a pass whole that state no length of
+    // it, [`silent_passes`])
+    type ClassesAt = (
+        Vec<VoxelClass>,
+        u32,
+        Option<Vec<u32>>,
+        (u64, u64),
+        Vec<usize>,
+    );
     let classes_at = |tokens: u32| -> Result<ClassesAt> {
         Ok(match voxels.as_ref() {
             Some(ladder) if derive_voxels => {
@@ -982,9 +990,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         (rows + seat.row_bytes(), lanes)
                     }
                 });
-                (fitted, uncut, lengths, staged)
+                let silent = silent_passes(&boot.trace, &plan, &classes);
+                (fitted, uncut, lengths, staged, silent)
             }
-            _ => (Vec::new(), 0, None, (0, 0)),
+            _ => (Vec::new(), 0, None, (0, 0), Vec::new()),
         })
     };
     // One sequence of `tokens`' cache, and a picture's prompts: its texts'
@@ -1002,7 +1011,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, lengths, staged) = classes_at(tokens)?;
+    let (fitted_classes, uncut, lengths, staged, _) = classes_at(tokens)?;
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
     // floor: each class is held to it, a stated one to its need where that
@@ -1140,7 +1149,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
                 // (never under one sequence at the served context, which the
                 // configured room keeps too: a long prompt within it is served)
-                let floor = net::pages_bar(Some(picture), ladder.max_clips, 0)
+                let floor = net::pages_bar(
+                    Some(picture),
+                    ladder.max_clips,
+                    rung,
+                    lane_tokens(LANE_SCALE),
+                    0,
+                )
                     .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
                     .max(sequence(boot.context)?);
                 if let Some(grown) = grown_room(voxels_room(), whole, after_weights, floor) {
@@ -1405,7 +1420,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         });
         let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated);
         let served = net::Served {
-            readings: net::readings(classes, &lanes, &boot.trace.inputs),
+            readings: net::readings(
+                classes,
+                &lanes,
+                &boot.trace.inputs,
+                tokens,
+                lane_tokens(classes, &boot.trace.inputs, LANE_SCALE),
+            ),
             lanes,
             slots,
             clips: voxels.as_ref().map_or(0, |ladder| ladder.max_clips),
@@ -1420,7 +1441,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let net_fit = match &net_top {
         Some((tokens, _, after_weights, ..)) => {
             let _net = tracing::info_span!("net").entered();
-            let (classes, _, lengths, _) = classes_at(*tokens)?;
+            let (classes, _, lengths, _, silent_passes) = classes_at(*tokens)?;
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
@@ -1446,7 +1467,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // else main's sequences at the context.
             let picture = picture_of(lengths.as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
-            Some((rows, voxels, slots, served, picture, sequences))
+            Some((
+                rows,
+                voxels,
+                slots,
+                served,
+                picture,
+                sequences,
+                silent_passes,
+            ))
         }
         None => None,
     };
@@ -1454,23 +1483,44 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
             Ok((tokens, voxels, classes, seated)),
-            Some((r, net_voxels, net_slots, main, picture, sequences)),
+            Some((r, net_voxels, net_slots, main, picture, sequences, silent_passes)),
         ) => {
             let (voxels, slots, ours) =
                 served_of(tokens, voxels, &working, after_weights, &classes, &seated);
-            let bar = net::pages_bar(picture, ours.clips, sequences);
+            let lane = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+            let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
             tracing::info!(
                 "the voxel fit serves {ours:?}; main's (the net, {r} rows a class) {main:?}; \
                  the cache room's bar {} MiB",
                 bar >> 20
             );
-            match net::worse(&ours, &main, bar) {
+            let silent = net::silent(&boot.trace);
+            let lower = if !silent_passes.is_empty() && tokens < net_tokens {
+                let classes: Vec<String> = silent_passes
+                    .iter()
+                    .map(|class| format!("class {class}"))
+                    .collect();
+                Some(format!(
+                    "{} fire a token pass whole stating neither its lanes nor its length, which \
+                     its {tokens} token top, under main's {net_tokens}, could refuse",
+                    classes.join(", ")
+                ))
+            } else if silent.is_empty() {
+                net::worse(&ours, &main, bar)
+                    .map(|lower| format!("it serves less than main's: {lower}"))
+            } else {
+                Some(format!(
+                    "its program states no rows a lane of {}, so what a request is refused on \
+                     there is not compared",
+                    silent.join(", ")
+                ))
+            };
+            match lower {
                 None => (tokens, voxels, slots, seated, false),
                 Some(lower) => {
                     tracing::warn!(
-                        "the voxel fit serves less than main's: {lower}; this load is served \
-                         main's fit (the net), every voxel class at {r} rows beside a {} \
-                         token top",
+                        "the voxel fit is not taken: {lower}; this load is served main's fit \
+                         (the net), every voxel class at {r} rows beside a {} token top",
                         net_tokens
                     );
                     (net_tokens, net_voxels, net_slots, Vec::new(), true)
@@ -3261,12 +3311,12 @@ fn widest_lane_share(holds: impl Fn(u64) -> bool) -> u64 {
 /// most it states (by id: another reading's of the same name is another)
 /// at the share, all together, as a lane holds its picture and its
 /// references at once; and the pass that is never cut ([`uncut_pass`]),
-/// if more. An input seated past the stated needs adds none: one whose
-/// release states no most (`unbounded()`: a clip of any length,
-/// references of any count), or one a lane may read none of
-/// (`most(n, optional = True)`: an edit's references). 0 where a lane's tokens are
-/// unbounded: no class attends patches, none it reads states a most, or
-/// one reads an input stating nothing.
+/// if more. An input seated past the stated needs adds none: one a lane
+/// may read none of (`most(n, optional = True)`: an edit's references).
+/// 0 where a lane's tokens are unbounded: no class attends patches, none
+/// it reads states a most, or one reads an input stating nothing or that
+/// its release states no most (`unbounded()`: a clip of any length; read
+/// as stating nothing until the fit seats such lanes of its own, 5b).
 fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
     use poem_exec::feeds::VoxelNeed;
     // (each input a token class reads, at its densest tokens a voxel)
@@ -3290,8 +3340,10 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
     let mut tokens: u128 = 0;
     for (id, n, d) in read {
         let rows = inputs.get(id).and_then(|input| input.rows);
-        // (an input seated past the stated needs adds none)
-        if matches!(rows, Some(poem_ir::RowCount::Unbounded(_))) {
+        // (an input seated past the stated needs adds none; one whose
+        // release states no most, `unbounded()`, the fit reads as stating
+        // nothing until it seats such lanes of its own, 5b)
+        if matches!(rows, Some(poem_ir::RowCount::Unbounded(Some(_)))) {
             continue;
         }
         let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
@@ -3346,6 +3398,52 @@ fn main_seat(
 /// rows do not hold goes as fewer clips, more fires (the batcher seats
 /// clips up to the rows a fire of the class holds, and refuses by name a
 /// request whose own clips pass them), so its need is its seat.
+/// The token classes a request's pass fires whole that state no length of
+/// it: a class reading token or row inputs, attending, reading no kv
+/// (nothing it reads carries over to a next pass, so no fire cuts it,
+/// causal or not), stating neither its lanes (`arm.tokens(lanes = k)`)
+/// nor a position table's rows. Under a narrower top than main's such a
+/// pass could be refused where main's serves it, unseen by the net.
+fn silent_passes(
+    trace: &poem_ir::Trace,
+    plan: &CompiledModel,
+    classes: &poem_ir::LaneClasses,
+) -> Vec<usize> {
+    use poem_ir::{Def, InputAxis, Operation, RuntimeInput};
+    let reads = poem_exec::feeds::classes_reading(trace, plan, |def| {
+        matches!(
+            def,
+            Def::Input(
+                RuntimeInput::Tokens
+                    | RuntimeInput::Guest {
+                        axis: InputAxis::Row,
+                        ..
+                    }
+            )
+        )
+    });
+    let attends =
+        poem_exec::feeds::classes_running(trace, plan, |op| matches!(op, Operation::Attn(_)));
+    let tabled = poem_exec::feeds::classes_running(trace, plan, |op| {
+        matches!(op, Operation::Gather(poem_ir::Gather::Embed { ids, .. })
+        if matches!(
+            trace.values.get(ids.0 as usize).map(|value| &value.def),
+            Some(Def::Input(RuntimeInput::Positions))
+        ))
+    });
+    (classes.classes.iter().enumerate())
+        .filter(|(class, lane)| {
+            reads.contains(*class)
+                && attends.contains(*class)
+                && !lane.reads_kv
+                && lane.voxel_rows.is_none()
+                && lane.whole.is_none()
+                && !tabled.contains(*class)
+        })
+        .map(|(class, _)| class)
+        .collect()
+}
+
 /// The voxel room a lane needing `whole` bytes is seated in, where the
 /// configured `room` misses some of it: grown by what it misses, no more,
 /// while the cache past it keeps `floor` of the room `after_weights`
@@ -3619,10 +3717,16 @@ mod main_seat_tests {
     #[test]
     fn a_lane_short_of_its_whole_grows_the_room_by_what_it_misses() {
         let mib = 1u64 << 20;
-        // sdxl on the 4090: 11105 MiB configured, 11130 for 1024²
+        // sdxl on the 4090: 11105 MiB configured, 11135 for 1024² at a
+        // 35734-token rung, 32922 tokens a lane; the cache keeps one
+        // picture's prompts (62720 KiB) and its staged seats (143 MiB),
+        // under one sequence at the context (784 MiB)
+        let prompts = super::net::pages_bar(Some(62720 << 10), 512, 35734, 32922, 0);
+        let floor = (prompts + 143 * mib).max(784 * mib);
+        assert_eq!(floor, 784 * mib);
         assert_eq!(
-            grown_room(11105 * mib, 11130 * mib, 17085 * mib, 300 * mib),
-            Some(11130 * mib)
+            grown_room(11105 * mib, 11135 * mib, 17085 * mib, floor),
+            Some(11135 * mib)
         );
         assert_eq!(grown_room(11105 * mib, 11000 * mib, 17085 * mib, 0), None);
         assert_eq!(grown_room(11105 * mib, 11105 * mib, 17085 * mib, 0), None);
@@ -4136,9 +4240,9 @@ mod lane_share_tests {
         let tokens = |read| lane_tokens(&referenced(read), &inputs, LANE_SCALE);
         assert_eq!(tokens(vec![0, 5]), (16800 + 4096) / 4);
         assert_eq!(tokens(vec![0, 2]), 0);
-        // references of any count (`unbounded()`) add none: they are seated
-        // past the stated needs; a lane reading only those states no tokens
-        assert_eq!(tokens(vec![0, 3]), 16800 / 4);
+        // a clip of any length (`unbounded()`) states no tokens, as one
+        // stating nothing does, until the fit seats such lanes (5b)
+        assert_eq!(tokens(vec![0, 3]), 0);
         assert_eq!(tokens(vec![3]), 0);
         // nor do references a picture of none does without
         // (`most(n, optional = True)`)
