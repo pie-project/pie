@@ -102,15 +102,17 @@ pub(super) struct Served {
 /// And each pass no fire cuts that a token input states (`arm.tokens(lanes
 /// = k)`: a text an encoder reads whole) is a reading: the longest a fire
 /// of `top` tokens holds, `top / k` tokens a lane, or its stated most
-/// where that is less (omnivoice's text, refused under a narrower top). A
-/// voxel input's lanes count in its classes' tokens and a cut prefill
-/// states none.
+/// where that is less, or the rows a lane's seat holds (`seat`: main's
+/// lanes hold no more than the context, kv or not) (omnivoice's text,
+/// refused under a narrower top). A voxel input's lanes count in its
+/// classes' tokens and a cut prefill states none.
 pub(super) fn readings(
     classes: &[super::VoxelClass],
     carries: &[(usize, String, u64)],
     inputs: &[GuestInput],
     top: u32,
     lane: u64,
+    seat: Option<u32>,
 ) -> Vec<(String, u64)> {
     let carried = |class: usize| {
         (carries.iter())
@@ -146,6 +148,7 @@ pub(super) fn readings(
                 rows => rows.and_then(RowCount::most),
             };
             let held = stated.map_or(held, |most| held.min(u64::from(most)));
+            let held = seat.map_or(held, |seat| held.min(u64::from(seat)));
             Some((format!("{}'s uncut pass", name(id)), held))
         })
         .collect();
@@ -204,6 +207,17 @@ pub(super) fn readings(
         (name, u64::try_from(share).unwrap_or(u64::MAX))
     });
     apart.into_iter().chain(joined).chain(uncut).collect()
+}
+
+/// The pass each row input a class fires whole states its most of
+/// (`stated`, by name: a picture's text riding in its denoiser's fire) as
+/// a reading: the longest a fire of `top` tokens holds of it, its most or
+/// the top where that is less (one lane: a guided pair the driver fires
+/// apart where together they do not fit).
+pub(super) fn whole_readings(stated: &[(String, u32)], top: u32) -> Vec<(String, u64)> {
+    (stated.iter())
+        .map(|(name, most)| (format!("{name}'s whole pass"), u64::from(top.min(*most))))
+        .collect()
 }
 
 /// The cache room below which a load's own fit turns a request away: where
@@ -419,12 +433,12 @@ mod tests {
             "{own_lanes:?} {main_lanes:?}"
         );
         let main = Served {
-            readings: readings(&classes, &main_lanes, &inputs, 128, 0),
+            readings: readings(&classes, &main_lanes, &inputs, 128, 0, None),
             lanes: main_lanes,
             ..served()
         };
         let ours = Served {
-            readings: readings(&classes, &own_lanes, &inputs, 9742, 0),
+            readings: readings(&classes, &own_lanes, &inputs, 9742, 0, None),
             lanes: own_lanes,
             ..served()
         };
@@ -514,7 +528,7 @@ mod tests {
         let reading = |carries: [u64; 3]| {
             let carries: Vec<_> = (0..3).map(|c| (c, format!("in{c}"), carries[c])).collect();
             Served {
-                readings: readings(&classes, &carries, &inputs, 1 << 20, 512),
+                readings: readings(&classes, &carries, &inputs, 1 << 20, 512, None),
                 lanes: carries,
                 ..served()
             }
@@ -540,6 +554,7 @@ mod tests {
             &inputs,
             1 << 20,
             512,
+            None,
         );
         assert_eq!(
             main,
@@ -570,7 +585,7 @@ mod tests {
         let served = |carries: u64| {
             let carries: Vec<_> = (0..2).map(|c| (c, format!("in{c}"), carries)).collect();
             Served {
-                readings: readings(&classes, &carries, &inputs, 65536, 131072),
+                readings: readings(&classes, &carries, &inputs, 65536, 131072, None),
                 lanes: carries,
                 ..served()
             }
@@ -628,7 +643,7 @@ mod tests {
         let served = |inputs: &[GuestInput], top: u32, lane: u64, c: [u64; 5]| {
             let carries: Vec<_> = (0..5).map(|i| (i, format!("in{i}"), c[i])).collect();
             Served {
-                readings: readings(&classes, &carries, inputs, top, lane),
+                readings: readings(&classes, &carries, inputs, top, lane, None),
                 lanes: carries,
                 ..served()
             }
@@ -668,10 +683,34 @@ mod tests {
         assert!(worse(&none, &main, u64::MAX).is_some());
     }
 
+    /// A text riding whole in a denoiser's fire, stating its most, is held
+    /// by the top: 512 rows under a top of 512 or more, fewer under a
+    /// narrower one.
+    #[test]
+    fn a_stated_whole_pass_is_held_by_the_top() {
+        let stated = [("`context`".to_string(), 512)];
+        let said = |top| super::whole_readings(&stated, top);
+        assert_eq!(
+            said(65536),
+            vec![("`context`'s whole pass".to_string(), 512)]
+        );
+        assert_eq!(said(512)[0].1, 512);
+        assert_eq!(said(256)[0].1, 256);
+        let main = Served {
+            readings: said(65536),
+            ..served()
+        };
+        let ours = Served {
+            readings: said(256),
+            ..served()
+        };
+        assert!(worse(&ours, &main, u64::MAX).is_some_and(|said| said.contains("whole pass")));
+    }
+
     /// A pass no fire cuts is refused under a top narrower than it:
     /// omnivoice's text (`lanes = 3`, no most stated, 1278 rows a request)
     /// beside ours' 512-token top holds 170 tokens a lane, under main's
-    /// wider top (one holding the 1278 rows) 1365; its latents (6730
+    /// 65536-token top 21845 (within its 40960 context); its latents (6730
     /// voxels against main's 6573) gain nothing that loss loses. A voxel
     /// input's lanes are its classes' tokens, no pass of their own.
     #[test]
@@ -689,15 +728,17 @@ mod tests {
             },
         ];
         let classes = [class(0, Some(VoxelNeed::PerToken(1, 1)), vec![0])];
-        let served = |top: u32, latents: u64| {
+        let served = |top: u32, latents: u64, seat| {
             let carries = vec![(0, "latents".to_string(), latents)];
             Served {
-                readings: readings(&classes, &carries, &inputs, top, 0),
+                readings: readings(&classes, &carries, &inputs, top, 0, seat),
                 lanes: carries,
                 ..served()
             }
         };
-        let (main, ours) = (served(4096, 6573), served(512, 6730));
+        // (main's lanes hold no more than its 40960 context)
+        let (main, ours) = (served(65536, 6573, Some(40960)), served(512, 6730, None));
+        assert_eq!(main.readings[1].1, 65536 / 3);
         assert_eq!(
             ours.readings,
             vec![
@@ -710,7 +751,7 @@ mod tests {
         // a stated most under the top's share is the pass's longest
         let mut stated = inputs.clone();
         stated[1].rows = Some(RowCount::Most(128));
-        let readings = readings(&classes, &[(0, String::new(), 1)], &stated, 512, 0);
+        let readings = readings(&classes, &[(0, String::new(), 1)], &stated, 512, 0, None);
         assert_eq!(readings[1].1, 128);
     }
 

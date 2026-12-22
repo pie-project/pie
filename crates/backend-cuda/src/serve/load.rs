@@ -954,14 +954,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // (and the lengths of the passes its program reads whole, where every
     // one states its own: a picture's texts)
     // (and the bytes the staged inputs' seats take a row and a lane)
-    // (and the token classes firing a pass whole that state no length of
-    // it, [`silent_passes`])
+    // (and the token classes firing a pass whole, [`whole_passes`])
     type ClassesAt = (
         Vec<VoxelClass>,
         u32,
         Option<Vec<u32>>,
         (u64, u64),
-        Vec<usize>,
+        Vec<WholePass>,
     );
     let classes_at = |tokens: u32| -> Result<ClassesAt> {
         Ok(match voxels.as_ref() {
@@ -1011,7 +1010,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         (rows + seat.row_bytes(), lanes)
                     }
                 });
-                let silent = silent_passes(&boot.trace, &plan, &classes);
+                let silent = whole_passes(&boot.trace, &plan, &classes);
                 (fitted, uncut, lengths, staged, silent)
             }
             _ => (Vec::new(), 0, None, (0, 0), Vec::new()),
@@ -1032,7 +1031,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, lengths, staged, _) = classes_at(tokens)?;
+    let (fitted_classes, uncut, lengths, staged, passes) = classes_at(tokens)?;
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
     // floor: each class is held to it, a stated one to its need where that
@@ -1097,7 +1096,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|c| c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut)))
             .collect()
     };
-    let lane_tokens = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
+    let riding = riding_rows(lengths.as_deref(), &passes);
+    let lane_tokens = |k: u64| match lane_tokens(&fitted_classes, &boot.trace.inputs, k) {
+        0 => 0,
+        patches => patches + riding,
+    };
     let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
         let at = ladder.clone().with_class_rows(rows.to_vec());
         let seat = crate::voxels::Seat::of(&boot.trace, &at);
@@ -1409,7 +1412,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                      working: &dyn Fn(u32, &Option<poem_compiler::VoxelLadder>) -> u64,
                      after_weights: u64,
                      classes: &[VoxelClass],
-                     seated: &Seated| {
+                     seated: &Seated,
+                     seat: Option<u32>| {
         let room = {
             let seat = voxels.as_ref().map_or(0, |ladder| {
                 crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
@@ -1447,6 +1451,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 &boot.trace.inputs,
                 tokens,
                 lane_tokens(classes, &boot.trace.inputs, LANE_SCALE),
+                seat,
             ),
             lanes,
             slots,
@@ -1475,14 +1480,21 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
                 net_working(*tokens, &Some(at)).saturating_add(seat)
             });
-            let (voxels, slots, served) = served_of(
+            let (voxels, slots, mut served) = served_of(
                 *tokens,
                 Some(ladder.at(rows)),
                 &net_working,
                 *after_weights,
                 &classes,
                 &Vec::new(),
+                Some(boot.context),
             );
+            let stated: Vec<(String, u32)> = (silent_passes.iter())
+                .filter_map(|pass| pass.stated.clone())
+                .collect();
+            served
+                .readings
+                .extend(net::whole_readings(&stated, *tokens));
             // What fewer pages could turn away ([`net::pages_bar`]): a
             // picture's prompts, its texts' stated lengths summed, a clip;
             // else main's sequences at the context.
@@ -1496,6 +1508,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 picture,
                 sequences,
                 silent_passes,
+                stated,
             ))
         }
         None => None,
@@ -1504,10 +1517,18 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let (tokens, voxels, slots, seated, net_taken) = match (own, net_fit) {
         (
             Ok((tokens, voxels, classes, seated)),
-            Some((r, net_voxels, net_slots, main, picture, sequences, silent_passes)),
+            Some((r, net_voxels, net_slots, main, picture, sequences, silent_passes, stated)),
         ) => {
-            let (voxels, slots, ours) =
-                served_of(tokens, voxels, &working, after_weights, &classes, &seated);
+            let (voxels, slots, mut ours) = served_of(
+                tokens,
+                voxels,
+                &working,
+                after_weights,
+                &classes,
+                &seated,
+                None,
+            );
+            ours.readings.extend(net::whole_readings(&stated, tokens));
             let lane = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
             let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
             tracing::info!(
@@ -1516,10 +1537,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 bar >> 20
             );
             let silent = net::silent(&boot.trace);
-            let lower = if !silent_passes.is_empty() && tokens < net_tokens {
+            let silent_passes: Vec<&WholePass> = (silent_passes.iter())
+                .filter(|pass| pass.stated.is_none())
+                .collect();
+            let lower = if !silent_passes.is_empty()
+                && silent_pass_nets(tokens, net_tokens, boot.context)
+            {
                 let classes: Vec<String> = silent_passes
                     .iter()
-                    .map(|class| format!("class {class}"))
+                    .map(|pass| format!("class {}", pass.class))
                     .collect();
                 Some(format!(
                     "{} fire a token pass whole stating neither its lanes nor its length, which \
@@ -1558,8 +1584,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             (net_tokens, net_voxels, net_slots, Vec::new(), true)
         }
         (Ok((tokens, voxels, classes, seated)), None) => {
-            let (voxels, slots, _) =
-                served_of(tokens, voxels, &working, after_weights, &classes, &seated);
+            let (voxels, slots, _) = served_of(
+                tokens,
+                voxels,
+                &working,
+                after_weights,
+                &classes,
+                &seated,
+                None,
+            );
             (tokens, voxels, slots, seated, false)
         }
         (Err(fault), _) => return Err(fault),
@@ -3446,30 +3479,54 @@ impl LaidKey {
     }
 }
 
-/// The token classes a request's pass fires whole that state no length of
-/// it: a class reading token or row inputs, attending, reading no kv
-/// (nothing it reads carries over to a next pass, so no fire cuts it,
-/// causal or not), stating neither its lanes (`arm.tokens(lanes = k)`)
-/// nor a position table's rows. Under a narrower top than main's such a
-/// pass could be refused where main's serves it, unseen by the net.
-fn silent_passes(
+/// A token class a request's pass fires whole: it reads token or row
+/// inputs, attends and reads no kv (nothing it reads carries over to a next
+/// pass, so no fire cuts it, causal or not), and states neither its lanes
+/// (`arm.tokens(lanes = k)`) nor a position table's rows. `rows`: it reads
+/// a row input, a picture's text riding in its denoiser's fire beside the
+/// patches (z_image's `context`); `stated`: the most a row input it reads
+/// states (`rows = most(n)`, `most(n, multiple = m)`), its longest pass,
+/// by name. One stating none
+/// is silent: under a narrower top than main's it could be refused where
+/// main's serves it, unseen by the net.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WholePass {
+    class: usize,
+    rows: bool,
+    stated: Option<(String, u32)>,
+}
+
+fn whole_passes(
     trace: &poem_ir::Trace,
     plan: &CompiledModel,
     classes: &poem_ir::LaneClasses,
-) -> Vec<usize> {
+) -> Vec<WholePass> {
     use poem_ir::{Def, InputAxis, Operation, RuntimeInput};
+    let row_input = |def: &Def| match def {
+        Def::Input(RuntimeInput::Guest {
+            id,
+            axis: InputAxis::Row,
+            ..
+        }) => Some(*id as usize),
+        _ => None,
+    };
     let reads = poem_exec::feeds::classes_reading(trace, plan, |def| {
-        matches!(
-            def,
-            Def::Input(
-                RuntimeInput::Tokens
-                    | RuntimeInput::Guest {
-                        axis: InputAxis::Row,
-                        ..
-                    }
-            )
-        )
+        matches!(def, Def::Input(RuntimeInput::Tokens)) || row_input(def).is_some()
     });
+    let rows = poem_exec::feeds::classes_reading(trace, plan, |def| row_input(def).is_some());
+    // each row input stating its most, and the classes reading it
+    let stated: Vec<(String, u32, poem_ir::check::classes::ClassSet)> = (trace.inputs.iter())
+        .enumerate()
+        .filter_map(|(id, input)| {
+            let most = match input.rows? {
+                poem_ir::RowCount::Exact(n) => n,
+                rows => rows.most()?,
+            };
+            let readers =
+                poem_exec::feeds::classes_reading(trace, plan, |def| row_input(def) == Some(id));
+            Some((format!("`{}`", input.name), most, readers))
+        })
+        .collect();
     let attends =
         poem_exec::feeds::classes_running(trace, plan, |op| matches!(op, Operation::Attn(_)));
     let tabled = poem_exec::feeds::classes_running(trace, plan, |op| {
@@ -3488,17 +3545,63 @@ fn silent_passes(
                 && lane.whole.is_none()
                 && !tabled.contains(*class)
         })
-        .map(|(class, _)| class)
+        .map(|(class, _)| WholePass {
+            class,
+            rows: rows.contains(class),
+            stated: (stated.iter())
+                .filter(|(.., readers)| readers.contains(class))
+                .map(|(name, most, _)| (name.clone(), *most))
+                .max_by_key(|(_, most)| *most),
+        })
         .collect()
+}
+
+/// The rows a whole lane's text adds to its fire beside its patches: where
+/// its text rides in the denoiser's fire (a [`WholePass`] reading a row
+/// input), the most that input states, else every text's stated length
+/// (`lengths`) summed; one lane's (a guided pair the driver fires apart
+/// where together they do not fit). Nothing where no text rides in it, or
+/// it states no length either way.
+fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
+    let riding: Vec<&WholePass> = passes.iter().filter(|pass| pass.rows).collect();
+    if riding.is_empty() {
+        return 0;
+    }
+    let stated = (riding.iter())
+        .filter_map(|pass| pass.stated.as_ref().map(|(_, most)| u64::from(*most)))
+        .max();
+    stated
+        .or_else(|| lengths.map(|lengths| lengths.iter().map(|&length| u64::from(length)).sum()))
+        .unwrap_or(0)
+}
+
+/// Whether a load firing a pass whole that states no length of it is
+/// served main's fit: where its top is under the longest such pass main's
+/// serves, its top or the context, whichever is less (no lane of main's
+/// holds more rows than the context, kv or not). At that or more, no
+/// request main serves is lost (omnivoice's 512 under main's 65536 and a
+/// 40960 context: main's; qwen_image's 17867 over a 4096 context: ours).
+fn silent_pass_nets(top: u32, main_top: u32, context: u32) -> bool {
+    top < main_top.min(context)
 }
 
 /// The voxel room a lane needing `whole` bytes is seated in, where the
 /// configured `room` misses some of it: grown by what it misses, no more,
 /// while the cache past it keeps `floor` of the room `after_weights`
-/// leaves; `None` where nothing is missing or the cache cannot give it.
+/// leaves, and only where that is at most a hundredth of the room
+/// ([`GROWN_AT_MOST`]); `None` where nothing is missing or it cannot grow.
+/// A picture's guest state binds from the same pool as its prompts, and
+/// its size is its driver's, unknown here: only a shortfall that leaves
+/// the cache practically as it was may be taken from it. A lane missing
+/// more stays short, and the net compares it.
 fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u64> {
-    (whole > room && whole <= after_weights.saturating_sub(floor)).then_some(whole)
+    let missing = whole.saturating_sub(room);
+    (missing > 0 && missing <= room / GROWN_AT_MOST && whole <= after_weights.saturating_sub(floor))
+        .then_some(whole)
 }
+
+/// The room grows by no more than its `1 / GROWN_AT_MOST` ([`grown_room`]).
+const GROWN_AT_MOST: u64 = 100;
 
 fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
     if stated {
@@ -3756,12 +3859,47 @@ pub(super) fn activation_rungs(
 
 #[cfg(test)]
 mod main_seat_tests {
-    use super::{VoxelClass, grown_room, held_to, main_seat};
+    use super::{VoxelClass, grown_room, held_to, main_seat, riding_rows};
+
+    /// A whole lane's fire holds its text beside its patches where the text
+    /// rides in it: z_image at 2048² fires 16384 patches and its context's
+    /// rows (32: 16416, past a 16384 rung); the most its `context` states,
+    /// where it states one, over the encoders' lengths; one lane's, a
+    /// guided pair fired apart where it does not fit; a text read in a fire
+    /// of its own (sdxl's), or of no length stated either way, adds none.
+    #[test]
+    fn a_whole_lanes_fire_holds_the_text_riding_in_it() {
+        let pass = |rows, stated: Option<u32>| super::WholePass {
+            class: 3,
+            rows,
+            stated: stated.map(|most| ("`context`".to_string(), most)),
+        };
+        assert_eq!(16384 + riding_rows(Some(&[32]), &[pass(true, None)]), 16416);
+        assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, None)]), 333);
+        assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, Some(512))]), 512);
+        assert_eq!(riding_rows(Some(&[77]), &[pass(false, None)]), 0);
+        // qwen_image: no length stated either way
+        assert_eq!(riding_rows(None, &[pass(true, None)]), 0);
+    }
+
+    /// A pass fired whole stating no length of it sends a load to main's
+    /// fit only under the longest main's serves: its top or the context.
+    #[test]
+    fn a_silent_whole_pass_nets_only_a_top_under_mains_and_the_context() {
+        // omnivoice: 512 under main's 65536 and its 40960 context
+        assert!(super::silent_pass_nets(512, 65536, 40960));
+        // qwen_image: 17867 over a 4096 context, under main's 65536
+        assert!(!super::silent_pass_nets(17867, 65536, 4096));
+        assert!(!super::silent_pass_nets(4096, 65536, 4096));
+        assert!(super::silent_pass_nets(4095, 65536, 4096));
+    }
 
     /// A picture's lane short of its whole in the configured share grows
     /// the room by exactly what it misses, from the cache down to its
-    /// floor; where nothing is missing the room is as configured, and a
-    /// cache that cannot give it leaves the room as it was.
+    /// floor, where that is at most a hundredth of the room (sdxl on the
+    /// 4090: 30 of 11105 MiB); where nothing is missing the room is as
+    /// configured, and a cache that cannot give it, or a shortfall past
+    /// that, leaves the room as it was.
     #[test]
     fn a_lane_short_of_its_whole_grows_the_room_by_what_it_misses() {
         let mib = 1u64 << 20;
@@ -3777,6 +3915,12 @@ mod main_seat_tests {
             Some(11135 * mib)
         );
         assert_eq!(grown_room(11105 * mib, 11000 * mib, 17085 * mib, 0), None);
+        // a shortfall of 2% of the room stays short, whatever the cache has
+        assert_eq!(grown_room(10000 * mib, 10200 * mib, 17085 * mib, 0), None);
+        assert_eq!(
+            grown_room(10000 * mib, 10100 * mib, 17085 * mib, 0),
+            Some(10100 * mib)
+        );
         assert_eq!(grown_room(11105 * mib, 11105 * mib, 17085 * mib, 0), None);
         assert_eq!(
             grown_room(11105 * mib, 11130 * mib, 17085 * mib, 6000 * mib),
