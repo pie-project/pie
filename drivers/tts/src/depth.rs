@@ -223,7 +223,7 @@ impl Backbone {
         let mut talk = Kv::new(self.backbone.clone(), n)?;
         let mut said = Rows::new(self.books);
         said.words(tokens);
-        let mut step = talk.read(&said, 0)?;
+        let mut step = talk.read(&self.backbone, &said, 0, &[], &Channel::from([n - 1]))?;
         let mut frames: Vec<Vec<u32>> = Vec::new();
         for at in (n..).take(max_frames) {
             // The backbone's draw of the frame's first book, and the depth
@@ -285,7 +285,7 @@ impl Backbone {
             let mut said = Rows::new(self.books);
             said.frames(&frame, vocab, self.meta.frame_token);
             frames.push(frame);
-            step = talk.read(&said, at)?;
+            step = talk.read(&self.backbone, &said, at, &[], &Channel::from([0u32]))?;
         }
         let audio = self.hear(&frames, &pipe).await?;
         pipe.close();

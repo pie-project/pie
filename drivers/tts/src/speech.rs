@@ -9,6 +9,7 @@
 //! control codes, speakers, languages, turn and pacing are its meta's
 //! ([`Meta`]).
 
+use crate::hear::Hearing;
 use crate::kv::{Kv, embed};
 use crate::sample::Rng;
 use inferlet::eta::prelude::*;
@@ -241,32 +242,20 @@ impl Books {
 /// `context` already decoded.
 struct Voice {
     books: Books,
-    context: usize,
-    frame_samples: u32,
     quantize: Lane,
     prenet: Kv,
-    decode: Lane,
     latents: Vec<f32>,
-    hidden: Vec<f32>,
-    width: u32,
-    heard: usize,
+    hearing: Hearing,
 }
 
 impl Voice {
     fn new(books: Books, context: usize, frame_samples: u32) -> Result<Voice> {
-        let decode = Lane::of("codec.decode")?;
-        let width = decode.input("frames")?.width;
         Ok(Voice {
             books,
-            context,
-            frame_samples,
             quantize: Lane::of("codec.quantize")?,
             prenet: Kv::new(Lane::of("codec.prenet")?, 0)?,
-            decode,
             latents: Vec::new(),
-            hidden: Vec::new(),
-            width,
-            heard: 0,
+            hearing: Hearing::new(context, frame_samples)?,
         })
     }
 
@@ -327,44 +316,13 @@ impl Voice {
             .fire(&vec![0; t], from as u32, &[("taps", &taps)], pipe)?
             .all()
             .await?;
-        self.hidden.extend(hidden);
+        self.hearing.take(hidden);
         Ok(())
     }
 
-    /// The audio of the frames taken and not yet heard, clamped to [-1, 1].
+    /// The audio of the frames taken and not yet heard.
     async fn hear(&mut self, pipe: &Pipeline) -> Result<Vec<f32>> {
-        let to = self.frames();
-        if to == self.heard {
-            return Ok(Vec::new());
-        }
-        let from = self.heard.saturating_sub(self.context);
-        let t = (to - from) as u32;
-        let w = self.width as usize;
-        let samples = t * self.frame_samples;
-        let pass = self.decode.pass()?;
-        pass.input(
-            0,
-            "frames",
-            &Channel::from_shaped([t, 1, 1, self.width], &self.hidden[from * w..to * w]),
-        )?;
-        // The audio is the decoder's first channel.
-        let channels = self.decode.width("audio")?;
-        let out = Channel::new([samples, 1], dtype::f32);
-        pass.epilogue(move || {
-            let all = reshape(
-                intrinsics::output_rows(0, "audio", samples),
-                [samples * channels],
-            );
-            out.put(reshape(
-                gather(&all, iota(samples) * channels),
-                [samples, 1],
-            ));
-        });
-        pass.submit(pipe).context("the codec decode")?;
-        let wave: Vec<f32> = out.take_host::<Vec<f32>>().await?;
-        let skip = (self.heard - from) * self.frame_samples as usize;
-        self.heard = to;
-        Ok(wave[skip..].iter().map(|x| x.clamp(-1.0, 1.0)).collect())
+        self.hearing.hear(pipe).await
     }
 }
 

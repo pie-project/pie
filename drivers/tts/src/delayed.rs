@@ -205,7 +205,6 @@ impl<'a> Talker<'a> {
     ///
     /// A reading or a marker the model lacks, or one of another geometry.
     pub fn bind(meta: &'a Meta) -> Result<Talker<'a>> {
-        meta.codec.held()?;
         let p = &meta.delayed;
         let lane = Lane::of(&p.reading)?;
         let (read, logits) = (lane.input("codes")?.width, lane.width("logits")?);
@@ -324,7 +323,13 @@ impl<'a> Talker<'a> {
 
     /// The logits after `rows`, the next from `from` on.
     async fn fire(&self, kv: &mut Kv, rows: &Rows, from: u32, pipe: &Pipeline) -> Result<Vec<f32>> {
-        let pass = kv.read(rows, from)?;
+        let pass = kv.read(
+            &self.lane,
+            rows,
+            from,
+            &[],
+            &Channel::from([rows.len() as u32 - 1]),
+        )?;
         let width = self.lane.width("logits")?;
         let out = Channel::new([width], dtype::f32);
         pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [width])));

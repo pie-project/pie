@@ -43,6 +43,22 @@ impl Kv {
         inputs: &[(&str, &Channel)],
         readout: &Channel,
     ) -> Result<ForwardPass> {
+        self.pass_folding(lane, tokens, count, from, inputs, readout, Fold::All)
+    }
+
+    /// [`Kv::pass_of`], freezing of its rows what `fold` says: a row left
+    /// unfrozen may be written again, by a reading of other layers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_folding(
+        &self,
+        lane: &Lane,
+        tokens: &Channel,
+        count: u32,
+        from: u32,
+        inputs: &[(&str, &Channel)],
+        readout: &Channel,
+        fold: Fold<'_>,
+    ) -> Result<ForwardPass> {
         let to = from + count;
         let indptr = Channel::from([0u32, count]);
         let kv_len = Channel::from([to]);
@@ -58,7 +74,7 @@ impl Kv {
                 positions: Some(&slots),
                 slots: Some(&slots),
                 kv_len: Some(&kv_len),
-                fold: Fold::All,
+                fold,
                 ..StateGeometry::default()
             },
         )?;
@@ -162,6 +178,13 @@ impl Rows {
         }
     }
 
+    /// Every row's token and codes counted `by` as much.
+    pub fn weigh(&mut self, by: f32) {
+        for held in self.scale.iter_mut().chain(&mut self.weights) {
+            *held *= by;
+        }
+    }
+
     /// A row that is the code table's `row` alone, `token` counting nothing.
     pub fn stands(&mut self, row: u32, token: u32) {
         self.tokens.push(token as i32);
@@ -174,32 +197,47 @@ impl Rows {
 }
 
 impl Kv {
-    /// A pass over `rows` at rows `from..` of this KV, the last read out:
-    /// their codes and weights, the tokens' scale where the lane takes one
-    /// (`embed_scale`), and nothing said of whatever else it takes.
-    pub fn read(&mut self, rows: &Rows, from: u32) -> Result<ForwardPass> {
+    /// A pass of `lane` over `rows` at rows `from..` of this KV, those of
+    /// `readout` read out: their codes and weights, the tokens' scale where
+    /// the lane takes one (`embed_scale`), what `given` holds, and nothing
+    /// said of whatever else it takes.
+    pub fn read(
+        &mut self,
+        lane: &Lane,
+        rows: &Rows,
+        from: u32,
+        given: &[(&str, &Channel)],
+        readout: &Channel,
+    ) -> Result<ForwardPass> {
         let n = rows.len() as u32;
         self.grow(from + n)?;
         let mut inputs = Vec::new();
-        for input in &self.lane.decl.inputs {
+        for input in &lane.decl.inputs {
             let name = input.name.as_str();
+            if let Some((name, held)) = given.iter().find(|(given, _)| *given == name) {
+                inputs.push((*name, **held));
+                continue;
+            }
             let of = [n, input.width];
             let held = match name {
                 "codes" => Channel::from_shaped(of, rows.codes.as_slice()),
                 "code_weights" => Channel::from_shaped(of, rows.weights.as_slice()),
                 "embed_scale" => Channel::from_shaped(of, rows.scale.as_slice()),
-                _ => Channel::from_shaped(of, vec![0f32; (n * input.width) as usize].as_slice()),
+                _ if input.dtype == inferlet::types::Dtype::F32 => {
+                    Channel::from_shaped(of, vec![0f32; (n * input.width) as usize].as_slice())
+                }
+                _ => Channel::from_shaped(of, vec![0i32; (n * input.width) as usize].as_slice()),
             };
             inputs.push((name, held));
         }
         let inputs: Vec<_> = inputs.iter().map(|(name, held)| (*name, held)).collect();
         self.pass_of(
-            &self.lane,
+            lane,
             &Channel::from(rows.tokens.clone()),
             n,
             from,
             &inputs,
-            &Channel::from([n - 1]),
+            readout,
         )
     }
 }
