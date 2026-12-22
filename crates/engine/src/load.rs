@@ -329,7 +329,8 @@ pub fn refuse_unserved_products(
 ) -> crate::Result<()> {
     match trace.unserved_product(serves) {
         Some((weight, compute, stored)) => Err(crate::Error::Load(format!(
-            "the {kind} engine has no product computing in {compute:?} over weights stored as              {stored:?}, which `{weight}` is"
+            "the {kind} engine has no product computing in {compute:?} over weights stored as \
+             {stored:?}, which `{weight}` is"
         ))),
         None => Ok(()),
     }
