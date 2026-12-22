@@ -2175,9 +2175,10 @@ mod tests {
                         call.attrs.insert("tabled".into(), BoundAttr::Bool(false));
                     }
                     "fused.res_blend" => {
-                        for slot in ["prefix", "norm", "proj", "b0"] {
+                        for slot in ["prefix", "norm", "proj", "b0", "y"] {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
                         }
+                        call.attrs.insert("blocks".into(), BoundAttr::U32(1));
                     }
                     "fused.message_mix" => {
                         for slot in ["h", "m", "forget", "gain"] {

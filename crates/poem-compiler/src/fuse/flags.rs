@@ -107,7 +107,6 @@ flags! {
     MergeLse = "fuse.merge_lse" => "fused.merge_lse",
     IndexLayernormRope = "fuse.index_layernorm_rope" => "fused.index_layernorm_rope",
     IndexRope = "fuse.index_rope" => "fused.index_rope",
-    ResBlendRmsnorm = "fuse.res_blend_rmsnorm" => "fused.res_blend_rmsnorm",
     ResBlend = "fuse.res_blend" => "fused.res_blend",
     NormGate = "fuse.norm_gate" => "fused.norm_gate",
     Layernorm = "fuse.layernorm" => "fused.layernorm",

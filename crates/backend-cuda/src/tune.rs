@@ -242,7 +242,7 @@ fn plan_of(row: &poem_compiler::catalog::Deployment, chip: &Profile, sms: u32) -
     let engine = crate::chip::Engine::of(chip);
     let grouped: &[&str] = if engine.grouped { &crate::GROUPED } else { &[] };
     let profile = poem_compiler::DeviceProfile::of(chip, sms, &crate::EXCLUSIVE, grouped);
-    let catalog = poem_compiler::fuse::flags::on(chip, &crate::catalog());
+    let catalog = crate::rules(chip);
     let empty = std::collections::BTreeMap::new();
     let trace = poem_compiler::fuse::select::annotate_specs_where(
         row.trace(poem::Platform::Cuda),

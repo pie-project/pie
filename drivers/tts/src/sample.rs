@@ -173,11 +173,70 @@ pub fn guide_log_probs(form: Form, cond: &mut [f32], uncond: &mut [f32], weight:
     log_softmax(cond);
 }
 
+/// How a codec's codes are drawn on the host, as a model's meta states it:
+/// a penalty on the codes said, the temperature, then the likeliest codes
+/// kept. What a model leaves unstated keeps every code.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct CodeSampling {
+    pub temperature: f32,
+    /// The likeliest codes a draw is among (0: every code).
+    #[serde(default)]
+    pub top_k: usize,
+    #[serde(default)]
+    pub min_p: f32,
+    #[serde(default = "whole")]
+    pub top_p: f32,
+    /// What a code said before is made less likely by (1: nothing).
+    #[serde(default = "whole")]
+    pub repetition_penalty: f32,
+    /// The last frames whose codes are penalized (0: every one).
+    #[serde(default)]
+    pub repetition_window: usize,
+    /// The first books of a frame whose codes are penalized (0: every one).
+    #[serde(default)]
+    pub repetition_books: usize,
+}
+
+const fn whole() -> f32 {
+    1.0
+}
+
+impl CodeSampling {
+    /// The code drawn off `logits`, `said` the codes that are penalized,
+    /// `unit` a draw in [0, 1). The penalty is ahead of the temperature, as
+    /// every release served here draws (Transformers' processors ahead of
+    /// its warpers for Qwen3-TTS and Chatterbox; ZONOS3-Mini-hf@e39d30df
+    /// `modeling_zonos3.py` `_sample_row`), and counts a code once however
+    /// often it was said.
+    pub fn draw(self, logits: &mut [f32], said: &[u32], unit: f64) -> u32 {
+        let penalty = self.repetition_penalty;
+        let mut seen = vec![false; logits.len()];
+        for &code in said {
+            if let Some(s) = seen.get_mut(code as usize) {
+                *s = true;
+            }
+        }
+        for (l, _) in logits.iter_mut().zip(&seen).filter(|(_, s)| **s) {
+            *l = if *l < 0.0 { *l * penalty } else { *l / penalty };
+        }
+        let by = Draw {
+            top_k: self.top_k,
+            min_p: self.min_p,
+            top_p: self.top_p,
+            ..Draw::at(self.temperature)
+        };
+        draw(logits, by, unit)
+    }
+}
+
 /// How a code is drawn off its logits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Draw {
     /// The temperature of a draw; 0 takes the argmax.
     pub temperature: f32,
+    /// The likeliest codes a draw is among, and those as likely as the last
+    /// of them (0: every code).
+    pub top_k: usize,
     /// The likeliest share of the codes a draw is among (1: every code).
     pub top_share: f32,
     /// The likeliest codes holding this share of the mass are kept (1:
@@ -193,6 +252,7 @@ impl Draw {
     pub fn at(temperature: f32) -> Draw {
         Draw {
             temperature,
+            top_k: 0,
             top_share: 1.0,
             top_p: 1.0,
             min_p: 0.0,
@@ -202,7 +262,7 @@ impl Draw {
 
 /// A code drawn off `logits` as `by` says, `unit` a draw in [0, 1): their
 /// argmax at temperature 0; else, at the temperature, among the likeliest
-/// `top_share` of the codes, then those at least `min_p` of the likeliest,
+/// `top_k`, then `top_share` of the codes, then those at least `min_p` of the likeliest,
 /// then the likeliest holding `top_p` of the mass, each kept code by its
 /// probability.
 pub fn draw(logits: &[f32], by: Draw, unit: f64) -> u32 {
@@ -212,6 +272,13 @@ pub fn draw(logits: &[f32], by: Draw, unit: f64) -> u32 {
     let scaled: Vec<f32> = logits.iter().map(|&l| l / by.temperature).collect();
     let top = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut probs: Vec<f64> = scaled.iter().map(|&l| f64::from(l - top).exp()).collect();
+    if (1..probs.len()).contains(&by.top_k) {
+        let mut order = probs.clone();
+        let (_, &mut least, _) = order.select_nth_unstable_by(by.top_k - 1, |a, b| b.total_cmp(a));
+        for p in probs.iter_mut().filter(|p| **p < least) {
+            *p = 0.0;
+        }
+    }
     // top-share: only the likeliest `top_share` of the codes.
     if by.top_share < 1.0 {
         let keep = ((by.top_share * probs.len() as f32).ceil() as usize).clamp(1, probs.len());
@@ -295,6 +362,24 @@ mod tests {
         }
         // The forms are one sum, rounded apart: which one is stated matters.
         assert!(apart);
+    }
+
+    #[test]
+    fn a_said_code_is_penalized_once_and_a_draw_is_among_the_top_k() {
+        let by: CodeSampling =
+            serde_json::from_str(r#"{"temperature": 0.0, "repetition_penalty": 2.0}"#).unwrap();
+        // Said twice, code 0 is halved once: 2 stays above 1.5.
+        assert_eq!(by.draw(&mut [4.0, 1.5, 0.0], &[0, 0], 0.0), 0);
+        // Below zero it is doubled.
+        assert_eq!(by.draw(&mut [-1.0, -1.5, -9.0], &[0], 0.0), 1);
+        let top = Draw {
+            top_k: 2,
+            ..Draw::at(1.0)
+        };
+        let drawn: std::collections::BTreeSet<u32> = (0..100)
+            .map(|i| draw(&[1.0, 3.0, 2.0, 0.5], top, f64::from(i) / 100.0))
+            .collect();
+        assert_eq!(drawn.into_iter().collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

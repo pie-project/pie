@@ -14,6 +14,7 @@ load(
     "message_mix",
     "modulate",
     "ple_gate",
+    "res_blend",
     "residual_add",
     "snake",
 )
@@ -1460,6 +1461,63 @@ kernel(
     unconditional = True,
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _gate_sigmoid_mul_bf16),
+    ],
+)
+
+# An attention residual's softmax blend, its candidate blocks each read
+# where it lies: as many as the kernel's parameters name.
+_BLEND_BLOCKS = ["b{}".format(i) for i in range(32)]
+
+def _pat_res_blend(k):
+    def trace(p):
+        p.free("value")
+        p.const_u32("blocks", k)
+        prefix = p.rows("prefix", W)
+        blocks = [p.rows(name, W) for name in _BLEND_BLOCKS[:k]]
+        p.export("y", res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W])))
+    return trace
+
+# A count's alternatives below `compiler.res_blend_from` are left to
+# generated regions.
+pattern_def(
+    symbol = "fused.res_blend",
+    patterns = [_pat_res_blend(k) for k in range(1, len(_BLEND_BLOCKS) + 1)],
+    ins = ["prefix", "norm", "proj"] + _BLEND_BLOCKS,
+    attrs = ["eps", "blocks"],
+    outs = ["y"],
+    priority = 30,
+)
+
+def _res_blend_bf16(call, dev):
+    k = call.attr("blocks", 0)
+    held = ["norm", "proj", "y"] + _BLEND_BLOCKS[:k]
+    if k <= 0 or [slot for slot in held if call.dtype(slot) != dtype.bf16]:
+        return None
+    blocks = [IN(name if i < k else _BLEND_BLOCKS[0], offset = False) for i, name in enumerate(_BLEND_BLOCKS)]
+    return launch(
+        source = "cuda/elemwise/modulate.cu",
+        entry = "::pie::elemwise::res_blend<::pie::bf16>",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("prefix", offset = False),
+            IN("norm", offset = False),
+            IN("proj", offset = False),
+            OUT("y", offset = False),
+            i32_val(k),
+            i32_val(call.cols("prefix")),
+            f32_val(call.attr("eps", 1e-6)),
+            WINDOW,
+        ] + blocks,
+    )
+
+kernel(
+    "fused.res_blend",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"prefix.dtype": dtype.bf16}, configure = _res_blend_bf16),
     ],
 )
 

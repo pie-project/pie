@@ -5123,7 +5123,6 @@ fn populate_tuning_snapshot(
             ("mla_wgmma", t.mla_wgmma),
             ("mla_dense_short", t.mla_dense_short),
             ("norm_emit", t.norm_emit),
-            ("attn_res_fused_norm", t.attn_res_fused_norm),
             ("fa2_live", t.fa2_live),
             ("selected_mma", t.selected_mma),
             ("index_mma", t.index_mma),

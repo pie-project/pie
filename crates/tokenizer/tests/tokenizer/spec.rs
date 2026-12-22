@@ -128,6 +128,39 @@ fn a_spec_shifts_the_sources_ids_by_its_offset() {
 }
 
 #[test]
+fn a_source_stated_as_shifted_is_read_at_its_own_ids() {
+    let below = [("<pad>", 0), ("<bos>", 1), ("<|special|>", 262)];
+    let spec = TokenizerSpec {
+        offset: 2,
+        ..spec(byte_bpe(Some(SPLIT)), 263, &below)
+    };
+    let mut json = byte_level();
+    for id in json["model"]["vocab"].as_object_mut().unwrap().values_mut() {
+        *id = json!(id.as_u64().unwrap() + 2);
+    }
+    json["model"]["vocab"]["<pad>"] = json!(0);
+    json["model"]["vocab"]["<bos>"] = json!(1);
+    let added = json["added_tokens"].as_array_mut().unwrap();
+    for token in added.iter_mut() {
+        token["id"] = json!(token["id"].as_u64().unwrap() + 2);
+    }
+    for (content, id) in [("<pad>", 0), ("<bos>", 1)] {
+        let mut token = added[0].clone();
+        token["content"] = json!(content);
+        token["id"] = json!(id);
+        added.push(token);
+    }
+    let shifted = spec.at_the_models_ids().unwrap();
+    assert_eq!(
+        read(&shifted, &json).unwrap().encode("<bos>1234"),
+        read(&spec, &byte_level()).unwrap().encode("<bos>1234")
+    );
+    // Stated wrongly, either way, it is refused by a special or the count.
+    assert!(read(&shifted, &byte_level()).is_err());
+    assert!(read(&spec, &json).is_err());
+}
+
+#[test]
 fn a_shifted_tokenizer_still_matches_its_normalized_tokens_after_the_normalizer() {
     let mut json = gemma_json();
     json["added_tokens"].as_array_mut().unwrap().push(
@@ -235,6 +268,10 @@ fn a_candidate_is_a_relative_path_or_the_gguf_metadata() {
     assert_eq!(
         Candidate::parse("tokenizer_2/tokenizer.json").unwrap(),
         Candidate::File("tokenizer_2/tokenizer.json")
+    );
+    assert_eq!(
+        Candidate::parse("shifted:tokenizer.json").unwrap(),
+        Candidate::Shifted("tokenizer.json")
     );
     for (text, why) in [
         ("gguf:tokenizer", "other than"),
