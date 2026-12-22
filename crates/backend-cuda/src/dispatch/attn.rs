@@ -679,31 +679,21 @@ impl Run<'_> {
                             || (self.mask_indptr().is_some()
                                 && (!is_decode || self.mask_origin().is_some()));
                         let has_mask = mask_bits_ptr != 0 && mask_ready;
-                        if mask_ready {
-                            let call = poem_ir::BoundCall {
-                                symbol: "attn.paged".to_owned(),
-                                alt: 0,
-                                ins: vec![Some(*q), Some(*cache), None].into(),
-                                outs: vec![Some(*o), None].into(),
-                                attrs: vec![
-                                    poem_ir::BoundAttr::U32(*head_dim),
-                                    poem_ir::BoundAttr::U32(q_heads),
-                                    poem_ir::BoundAttr::U32(*kv_heads),
-                                    poem_ir::BoundAttr::U32(window.unwrap_or(0)),
-                                    poem_ir::BoundAttr::Bool(*causal),
-                                    poem_ir::BoundAttr::F32(*sm_scale),
-                                    poem_ir::BoundAttr::F32(0.0),
-                                    poem_ir::BoundAttr::U32(max_lanes),
-                                    poem_ir::BoundAttr::U32(k_stride),
-                                    poem_ir::BoundAttr::U32(v_stride),
-                                    poem_ir::BoundAttr::Bool(is_decode),
-                                    poem_ir::BoundAttr::Bool(hnd_layout),
-                                    poem_ir::BoundAttr::Bool(has_mask),
-                                    poem_ir::BoundAttr::U32(chunk_floor_tokens),
-                                    ahead.map_or(poem_ir::BoundAttr::None, poem_ir::BoundAttr::U32),
-                                ]
-                                .into(),
-                            };
+                        if mask_ready
+                            && let Some(call) = super::pack_call::paged_call(
+                                op,
+                                super::pack_call::Paged {
+                                    q_heads,
+                                    max_lanes,
+                                    k_stride,
+                                    v_stride,
+                                    is_decode,
+                                    hnd_layout,
+                                    has_mask,
+                                    chunk_floor_tokens,
+                                },
+                            )
+                        {
                             match packs.try_dispatch_attn_paged(
                                 self,
                                 &call,
