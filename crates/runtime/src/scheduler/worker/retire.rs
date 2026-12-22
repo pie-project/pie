@@ -35,6 +35,50 @@ impl BatchScheduler {
         pending.replace(kept);
     }
 
+    /// Takes out of a held batch the fires of processes not resident, with
+    /// what their pipelines queued behind them, as a batch of their own.
+    fn split_parked(
+        planner: Option<&std::sync::Arc<crate::planner::ResidencyPlanner>>,
+        batch: &mut HeldForPlacement,
+    ) -> Option<HeldForPlacement> {
+        let planner = planner?;
+        let parked: HashSet<ProcessId> = batch
+            .requests
+            .iter()
+            .filter_map(|request| request.process_id)
+            .filter(|&pid| !planner.is_resident(pid))
+            .collect();
+        if parked.is_empty() {
+            return None;
+        }
+        let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.requests)
+            .into_iter()
+            .partition(|request| request.process_id.is_some_and(|pid| parked.contains(&pid)));
+        batch.requests = go;
+        let mut parked = HeldForPlacement {
+            chunks: batch.chunks.clone(),
+            requests: stay,
+            solo: batch.solo,
+            funding: batch.funding,
+            later: Vec::new(),
+            room_after: batch.room_after,
+            held_at: batch.held_at,
+        };
+        let (behind_parked, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut batch.later)
+            .into_iter()
+            .partition(|item| {
+                let pipeline = match item {
+                    QueuedItem::Launch(launch) => launch.pipeline_id,
+                    QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
+                    _ => None,
+                };
+                pipeline.is_some_and(|pipeline| parked.holds(pipeline))
+            });
+        parked.later = behind_parked;
+        batch.later = rest;
+        Some(parked)
+    }
+
     /// Whether a held batch's fires go again, their marks taken off as they
     /// go ([`crate::planner::ResidencyPlanner::held_fires_go`]): not while a
     /// process of theirs is parked or on its way out. Parked while its fire
@@ -78,6 +122,21 @@ impl BatchScheduler {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
         let planner = crate::planner::planner_for(0, engine_id);
         for mut batch in std::mem::take(held) {
+            // A held fire of a process that failed or left goes no more.
+            if let Some(planner) = &planner {
+                batch.requests.retain(|request| {
+                    let gone = request.room_held.is_some()
+                        && request
+                            .process_id
+                            .is_some_and(|pid| planner.held_fire_owner_gone(pid));
+                    if gone && !request.completion.is_settled() {
+                        request.completion.reject_unsubmitted(
+                            "a fire held for room: its process failed or left before it went again",
+                        );
+                    }
+                    !gone
+                });
+            }
             // Behind an earlier held fire of a pipeline of its, whatever
             // moved for it.
             let behind = waiting.iter().any(|ahead| {
@@ -96,11 +155,24 @@ impl BatchScheduler {
             if behind
                 || short_of_room
                 || crate::store::shared::refusals_pending(engine_id, &batch.chunks)
-                || !Self::held_fires_go(planner.as_ref(), &mut batch)
             {
                 waiting.push(batch);
-            } else {
+                continue;
+            }
+            // The fires of a process parked meanwhile stay held, with their
+            // marks, until it is back; the others' go now, never waiting on
+            // its restore (which may wait on the room theirs hold). Each
+            // set's order holds through the lane's table.
+            if let Some(parked) = Self::split_parked(planner.as_ref(), &mut batch) {
+                waiting.push(parked);
+            }
+            if batch.requests.is_empty() && batch.later.is_empty() {
+                continue;
+            }
+            if Self::held_fires_go(planner.as_ref(), &mut batch) {
                 ready.push(batch);
+            } else {
+                waiting.push(batch);
             }
         }
         // A move that found no free chunk below for some of its chunks is a

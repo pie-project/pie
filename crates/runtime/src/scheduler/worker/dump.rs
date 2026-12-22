@@ -11,6 +11,7 @@ impl BatchScheduler {
         in_flight_control: &InFlightControls,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
         frame_policy: &CohortScheduler,
+        held: &[HeldForPlacement],
     ) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -43,6 +44,40 @@ impl BatchScheduler {
                 QueuedItem::CloseChannels { ids } => format!("CloseChannels x{}", ids.len()),
             };
             let _ = writeln!(out, "  {line}");
+        }
+        // Held fires, by batch: whose, whether marked held for room, and
+        // what each batch waits for.
+        let planner = crate::planner::planner_for(0, engine_id);
+        let _ = writeln!(out, "held ({}):", held.len());
+        for batch in held {
+            let _ = writeln!(
+                out,
+                "  batch of {} (later {}): chunks={:?} room_after={:?} landed={} held_for={:?} \
+                 solo={} funding={} refusals_pending={}",
+                batch.requests.len(),
+                batch.later.len(),
+                batch.chunks,
+                batch.room_after,
+                LANDED.load(std::sync::atomic::Ordering::Acquire),
+                batch.held_at.map(|at| at.elapsed()),
+                batch.solo,
+                batch.funding,
+                crate::store::shared::refusals_pending(engine_id, &batch.chunks),
+            );
+            for request in &batch.requests {
+                let owner = match (planner.as_ref(), request.process_id) {
+                    (Some(planner), Some(pid)) => {
+                        format!("{pid} {}", planner.held_fire_owner_line(pid))
+                    }
+                    (_, pid) => format!("{pid:?}"),
+                };
+                let _ = writeln!(
+                    out,
+                    "    {} marked={} process {owner}",
+                    describe(request),
+                    request.room_held.is_some(),
+                );
+            }
         }
         let _ = writeln!(out, "in_flight_launches ({}):", in_flight_launches.len());
         for batch in in_flight_launches {

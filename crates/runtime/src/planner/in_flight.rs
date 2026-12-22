@@ -202,6 +202,28 @@ impl ResidencyPlanner {
         Ok(())
     }
 
+    /// Whether the process a held fire is of has failed or left: the fire
+    /// never goes again (it would pin back the pages its process parked,
+    /// for nothing, and its lease would keep them counted on their way
+    /// back for good).
+    #[must_use]
+    pub fn held_fire_owner_gone(&self, pid: ProcessId) -> bool {
+        self.with_inner(|inner| !inner.procs.contains_key(&pid) || inner.failed.contains_key(&pid))
+    }
+
+    /// Where `pid` stands, for the stall dump of held fires.
+    #[must_use]
+    pub fn held_fire_owner_line(&self, pid: ProcessId) -> String {
+        self.with_inner(|inner| match inner.procs.get(&pid) {
+            None => "gone".to_owned(),
+            Some(_) if inner.failed.contains_key(&pid) => "failed".to_owned(),
+            Some(proc) => format!(
+                "{:?} fires={} room_held={}",
+                proc.state, proc.fires, proc.room_held
+            ),
+        })
+    }
+
     /// Whether a fire of `pid` is held short of device room.
     #[must_use]
     pub fn room_held(&self, pid: ProcessId) -> bool {
@@ -281,5 +303,26 @@ impl Drop for FireInFlight {
         {
             planner.fire_landed(self.pid);
         }
+    }
+}
+
+#[cfg(test)]
+impl ResidencyPlanner {
+    /// Under test: `pid` is parked, as an eviction leaves it.
+    pub(crate) fn park_for_test(&self, pid: ProcessId) {
+        self.with_inner(|inner| {
+            if let Some(proc) = inner.procs.get_mut(&pid) {
+                proc.state = super::proc::Residency::Evicted;
+            }
+        });
+    }
+
+    /// Under test: `pid` failed by name.
+    pub(crate) fn fail_for_test(&self, pid: ProcessId) {
+        self.with_inner(|inner| {
+            inner
+                .failed
+                .insert(pid, super::PlannerError::Impossible { need: 1, total: 0 });
+        });
     }
 }

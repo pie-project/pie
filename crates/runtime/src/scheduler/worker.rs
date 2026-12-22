@@ -1752,6 +1752,7 @@ impl BatchScheduler {
                                     &in_flight_control,
                                     &instances,
                                     &frame_policy,
+                                    &held_for_placement,
                                 ),
                             );
                         }

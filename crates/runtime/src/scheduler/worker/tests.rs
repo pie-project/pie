@@ -462,3 +462,93 @@ fn a_registration_that_panics_is_refused_by_name_and_forgotten() {
     ));
     assert_eq!(retried.expect("registers afresh"), ::engine::ProgramId(3));
 }
+
+/// Case B, tree 3: a batch held for room carried fires of several
+/// processes; one of them was parked, and the whole batch waited for its
+/// restore, which waited on the room the others' fires held. The fires of
+/// a parked process stay held with their marks and what their pipelines
+/// queued behind them; the others go now, their marks off. A held fire of
+/// a process that failed goes no more: it is rejected, and its mark goes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_held_batch_lets_the_resident_ones_fires_go_without_the_parked_ones() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let engine = 9_995;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(crate::planner::ResidencyPlanner::new(Arc::new(
+        crate::planner::RegistryPool::new(model, 0, true),
+    )));
+    crate::planner::set_test_planner(0, engine, Some(planner.clone()));
+    let (resident, parked) = (ProcessId::from_u128(41), ProcessId::from_u128(42));
+    for pid in [resident, parked] {
+        planner.register(pid);
+        planner.note_admitted(pid);
+    }
+    let request = |fire: u64, pid: ProcessId| {
+        let mut request = refused_request(fire);
+        request.pipeline_id = Some(pid);
+        request.process_id = Some(pid);
+        request.room_held = Some(planner.fire_held_for_room(pid));
+        request.frame = None;
+        request
+    };
+    let launch = |fire: u64, pid: ProcessId| {
+        let mut request = refused_request(fire);
+        request.pipeline_id = Some(pid);
+        request.process_id = Some(pid);
+        request.frame = None;
+        QueuedItem::Launch(QueuedLaunch::new(request))
+    };
+    let mut held = vec![HeldForPlacement {
+        chunks: Vec::new(),
+        requests: vec![request(7, resident), request(8, parked)],
+        solo: false,
+        funding: false,
+        later: vec![launch(9, parked), launch(10, resident)],
+        room_after: None,
+        held_at: None,
+    }];
+    planner.park_for_test(parked);
+    let mut pending = PendingQueue::default();
+    let fires = |pending: &PendingQueue| -> Vec<u64> {
+        pending
+            .iter()
+            .filter_map(|item| match item {
+                QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires(&pending), [7, 10], "the resident one's go, in order");
+    assert!(!planner.room_held(resident), "its mark went with its fire");
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        held[0]
+            .requests
+            .iter()
+            .map(|request| request.logical_fire_id)
+            .collect::<Vec<_>>(),
+        [8],
+        "the parked one's fire stays held"
+    );
+    assert_eq!(
+        held[0].later.len(),
+        1,
+        "with what its pipeline queued behind it"
+    );
+    assert!(planner.room_held(parked), "its mark on");
+
+    // It fails while parked: its held fire goes no more.
+    planner.fail_for_test(parked);
+    let completion = held[0].requests[0].completion.clone();
+    let mut pending = PendingQueue::default();
+    BatchScheduler::release_held(&mut held, &mut pending, engine);
+    assert!(completion.is_settled(), "its held fire is rejected");
+    assert!(!planner.room_held(parked), "and its mark gone");
+    assert!(held.is_empty());
+    crate::planner::set_test_planner(0, engine, None);
+}
