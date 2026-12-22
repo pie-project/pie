@@ -406,28 +406,43 @@ impl SizeStep {
         format!("{}x{}", w * self.sc, h * self.sc)
     }
 
-    /// The refusal of a picture asked at `asked` pixels whose `latents` the
-    /// grid does not divide, naming its step and the sizes past and short of
-    /// it that are drawn; `None` where it divides them.
-    fn indivisible(self, asked: (u32, u32), (w, h): (u32, u32)) -> Option<ApiError> {
+    /// The latents a picture asked at `asked` pixels is judged at: `latents`
+    /// where the grid divides them; else, where `drawn` admits either size
+    /// on the grid short of and past them, the refusal naming its step and
+    /// those it admits (`Err`); else the size short of them, which the
+    /// caller refuses by what it does draw.
+    fn on_grid(
+        self,
+        asked: (u32, u32),
+        (w, h): (u32, u32),
+        mut drawn: impl FnMut((u32, u32)) -> std::result::Result<bool, Failed>,
+    ) -> std::result::Result<std::result::Result<(u32, u32), ApiError>, Failed> {
         let g = self.grid;
         if w % g == 0 && h % g == 0 {
-            return None;
+            return Ok(Ok((w, h)));
         }
         let below = ((w / g).max(1) * g, (h / g).max(1) * g);
         let above = (w.next_multiple_of(g), h.next_multiple_of(g));
+        let mut named = Vec::new();
+        for at in [below, above] {
+            if drawn(at)? {
+                named.push(self.named(at));
+            }
+        }
+        if named.is_empty() {
+            return Ok(Ok(below));
+        }
         let step = self.pixels();
-        Some(ApiError::openai(
+        Ok(Err(video::invalid(
             format!(
                 "this model draws a picture whose sides are multiples of {step} pixels; {}x{} \
-                 was asked: ask for a `size` of {} or {}",
+                 was asked: ask for a `size` of {}",
                 asked.0,
                 asked.1,
-                self.named(below),
-                self.named(above)
+                named.join(" or ")
             ),
-            Some("size"),
-        ))
+            "size",
+        )))
     }
 
     /// The latents `(width, height)` of a picture in the shape of `latents`
@@ -507,10 +522,11 @@ const MORE_MEMORY: &str =
 
 /// The refusal of a picture asked at `asked` pixels (`default`: the size a
 /// request naming no `size` gets, its release's or its first picture's),
-/// drawn at `latents` (each side a multiple of `step`'s grid), where
-/// `refusal` ([`SizeStep::largest_in_shape`]) refuses it: the largest size
-/// in its shape that is drawn, in pixels, each side a multiple of the
-/// step; else, where not even the smallest is, that no size is.
+/// drawn at `latents`, where `refusal` ([`SizeStep::largest_in_shape`])
+/// refuses it: off `step`'s grid, the sizes beside it on the grid that are
+/// drawn ([`SizeStep::on_grid`]); else the largest size in its shape that
+/// is drawn, in pixels, each side a multiple of the step; else, where not
+/// even the smallest is, that no size is.
 fn size_refusal(
     step: SizeStep,
     asked: (u32, u32),
@@ -518,6 +534,10 @@ fn size_refusal(
     latents: (u32, u32),
     mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
 ) -> std::result::Result<Option<ApiError>, Failed> {
+    let latents = match step.on_grid(asked, latents, |at| Ok(refusal(at)?.is_none()))? {
+        Ok(latents) => latents,
+        Err(refused) => return Ok(Some(refused)),
+    };
     let Some(refused) = refusal(latents)? else {
         return Ok(None);
     };
@@ -699,13 +719,10 @@ async fn generate(
     let (lh, lw) = (height / sc, width / sc);
     let lat = [1, lh, lw, c];
     let n = lh * lw;
-    // A size the model's grid does not divide is the request's to fix,
-    // named in pixels before anything is encoded.
+    // (a size the model's grid does not divide is refused with the sizes
+    // beside it that are drawn, by the size check before the loop)
     let meta = inferlet::meta::meta_value()?;
     let step = SizeStep::of(&meta, sc)?;
-    if let Some(refused) = step.indivisible(asked, (lw, lh)) {
-        return Err(refused.into());
-    }
     // A reference picture this deployment encodes neither whole nor a tile
     // a fire is refused before anything is encoded or denoised.
     for (i, picture) in pictures.iter().enumerate() {
@@ -1206,18 +1223,26 @@ mod tests {
         let said = message(check(unet, (1024, 1024), 3970, 65536).0);
         assert!(said.contains("at most 448x448 in this shape"), "{said}");
         // ... and 504x504 asked is refused as off its grid, naming the two
-        // sizes beside it.
-        let said = unet
-            .indivisible((504, 504), (63, 63))
-            .map(|r| r.message().to_owned());
+        // sizes beside it that are drawn: both where the seat holds them,
+        // 448x448 alone where it does not hold 512x512.
+        let said = message(check(unet, (504, 504), 65536, 65536).0);
         assert_eq!(
-            said.as_deref(),
-            Some(
-                "this model draws a picture whose sides are multiples of 64 pixels; 504x504 \
-                 was asked: ask for a `size` of 448x448 or 512x512"
-            )
+            said,
+            "this model draws a picture whose sides are multiples of 64 pixels; 504x504 was \
+             asked: ask for a `size` of 448x448 or 512x512"
         );
-        assert!(unet.indivisible((512, 512), (64, 64)).is_none());
+        let said = message(check(unet, (504, 504), 3970, 65536).0);
+        assert!(said.ends_with("ask for a `size` of 448x448"), "{said}");
+        assert!(check(unet, (512, 512), 4096, 65536).0.is_none());
+        // sd15 at 1100x1100 on a seat of 512x512 (4096 latents): neither
+        // 1088x1088 nor 1152x1152 is drawn, so neither is named; the size
+        // it does draw is.
+        let said = message(check(unet, (1100, 1100), 4096, 65536).0);
+        assert!(
+            said.contains("draws at most 512x512 in this shape; 1100x1100 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("1088") && !said.contains("1152"), "{said}");
         // Fits none: not even one grid's picture; memory would.
         let said = message(check(latent, (2048, 1152), 9216, 100).0);
         for figure in [
@@ -1238,15 +1263,12 @@ mod tests {
         assert_eq!(flux2, SizeStep { sc: 8, grid: 2 });
         let said = message(check(flux2, (784, 784), 1000, 65536).0);
         assert!(said.contains("at most 240x240 in this shape"), "{said}");
-        let said = flux2
-            .indivisible((248, 248), (31, 31))
-            .map(|r| r.message().to_owned());
-        assert_eq!(
-            said.as_deref(),
-            Some(
-                "this model draws a picture whose sides are multiples of 16 pixels; 248x248 \
-                 was asked: ask for a `size` of 240x240 or 256x256"
-            )
+        let said = message(check(flux2, (248, 248), 65536, 65536).0);
+        assert!(
+            said.ends_with(
+                "multiples of 16 pixels; 248x248 was asked: ask for a `size` of 240x240 or 256x256"
+            ),
+            "{said}"
         );
         // z_image's patch is flux2's (8 pixels a latent, 16 a side's step);
         // qwen_image's is one latent of 16 pixels, stating none. Each names
