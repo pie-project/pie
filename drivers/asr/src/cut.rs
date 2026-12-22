@@ -6,19 +6,22 @@
 //! A longer clip is cut into pieces of at most the least of these, each
 //! heard as a clip of its own, their transcripts joined.
 //!
-//! Each cut is where the releases that state a long-form procedure cut
-//! theirs: at the quietest point of the [`SEARCH`] seconds before the
-//! limit. That is the window of [`WINDOW`] seconds whose samples sum least
-//! in magnitude, and its quietest sample within. There is no overlap. The
-//! search looks back only, since a piece past either bound is refused by
-//! the program.
+//! The bound says how long a piece may be, not how long it should be: a
+//! clip past it is cut into as few pieces as it holds, about even, so none
+//! is a short tail of near silence (Whisper made text up of one) and none
+//! is at the bound, where a model's own release hears worst (Moonshine's
+//! loops near its 64 s). Each cut is at the quietest point within
+//! [`SEARCH`] seconds of its even share, never past the bound: the window
+//! of [`WINDOW`] seconds whose samples sum least in magnitude, the nearest
+//! the share of a tie, and its quietest sample within. There is no
+//! overlap.
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
 use serde::Deserialize;
 use std::ops::Range;
 
-/// The seconds before each limit a cut is looked for in.
+/// The seconds either side of each even share a cut is looked for in.
 pub const SEARCH: f64 = 5.0;
 /// The seconds of the window whose loudness places a cut.
 pub const WINDOW: f64 = 0.1;
@@ -94,12 +97,16 @@ impl Span {
         let mut pieces = Vec::new();
         let mut start = 0;
         while total - start > largest {
+            // The rest in as few pieces as hold it, this one its share.
+            let rest = total - start;
+            let share = start + rest / rest.div_ceil(largest);
             let limit = start + largest;
-            let from = limit.saturating_sub(search).max(start);
-            let cut = if limit - from <= window {
-                limit
+            let from = share.saturating_sub(search).max(start + 1);
+            let to = (share + search).min(limit);
+            let cut = if to - from <= window {
+                share.min(limit)
             } else {
-                from + quietest(&samples(from, limit - from)?, window)
+                from + quietest(&samples(from, to - from)?, window, share - from)
             };
             let cut = cut.clamp(start + 1, limit);
             pieces.push(start..cut);
@@ -111,18 +118,20 @@ impl Span {
 }
 
 /// The quietest point of `samples`: the window of `window` samples whose
-/// magnitudes sum least (the first of a tie), and its quietest sample.
-pub fn quietest(samples: &[f32], window: usize) -> usize {
+/// magnitudes sum least (of a tie, the one starting nearest `near`), and
+/// its quietest sample.
+pub fn quietest(samples: &[f32], window: usize, near: usize) -> usize {
     let loud: Vec<f32> = samples.iter().map(|s| s.abs()).collect();
     if loud.len() <= window {
         return least(&loud);
     }
     let mut sum: f64 = loud[..window].iter().map(|&s| f64::from(s)).sum();
-    let (mut best, mut at) = (sum, 0);
+    let (mut best, mut at) = (sum, 0usize);
     for i in window..loud.len() {
         sum += f64::from(loud[i]) - f64::from(loud[i - window]);
-        if sum < best {
-            (best, at) = (sum, i + 1 - window);
+        let start = i + 1 - window;
+        if sum < best || (sum == best && start.abs_diff(near) < at.abs_diff(near)) {
+            (best, at) = (sum, start);
         }
     }
     at + least(&loud[at..at + window])
@@ -171,44 +180,83 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_long_clip_is_cut_at_its_quietest_point_before_each_limit() {
-        // 20 samples a second, at most 4 s a piece: a cut is looked for in
-        // the last 5 s (all of the piece), windows of 4 samples.
-        let span = Span {
-            rate: 20,
-            largest: Some(4.0),
+    /// The pieces of a loud `clip` but for quiet samples at `quiet`.
+    fn heard(span: &Span, len: usize, quiet: &[usize]) -> Vec<Range<usize>> {
+        let mut clip = vec![1.0f32; len];
+        for &q in quiet {
+            clip[q] = 0.0;
+        }
+        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
+        let pieces = span.pieces(len, read).unwrap();
+        // Every sample is heard once, in order, and no piece is past the
+        // bound.
+        assert_eq!(pieces.first().map(|p| p.start), Some(0), "{pieces:?}");
+        assert_eq!(pieces.last().map(|p| p.end), Some(len), "{pieces:?}");
+        assert!(
+            pieces.windows(2).all(|w| w[0].end == w[1].start),
+            "{pieces:?}"
+        );
+        let bound = (span.limit().unwrap() * f64::from(span.rate)) as usize;
+        assert!(
+            pieces.iter().all(|p| !p.is_empty() && p.len() <= bound),
+            "{pieces:?}"
+        );
+        pieces
+    }
+
+    /// 10 samples a second, at most 30 s a piece: a cut is looked for
+    /// within 5 s (50 samples) of its share.
+    fn thirty() -> Span {
+        Span {
+            rate: 10,
+            largest: Some(30.0),
             seated: None,
             context: None,
-        };
-        let mut clip = vec![1.0f32; 200];
-        // Quiet at 50..56 (its quietest sample 53) and at 120..126.
-        for (i, s) in clip.iter_mut().enumerate() {
-            if (50..56).contains(&i) || (120..126).contains(&i) {
-                *s = 0.25;
-            }
         }
-        clip[53] = 0.0;
-        clip[122] = -0.0;
-        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
-        let pieces = span.pieces(clip.len(), read).unwrap();
-        assert_eq!(pieces, [0..53, 53..122, 122..200]);
-        assert!(pieces.iter().all(|p| p.len() <= 80));
     }
 
     #[test]
-    fn a_cut_never_passes_the_limit() {
-        // Loud throughout: the first window, at the search's start.
-        let span = Span {
-            rate: 20,
-            largest: Some(10.0),
-            seated: None,
-            context: None,
+    fn a_clip_just_over_the_bound_is_cut_in_two_even_pieces() {
+        // 30.5 s: two pieces about 15 s, not 30 s and a 0.5 s tail.
+        assert_eq!(heard(&thirty(), 305, &[]), [0..152, 152..305]);
+        // Its quietest point near the share places the cut.
+        assert_eq!(heard(&thirty(), 305, &[130, 290]), [0..130, 130..305]);
+    }
+
+    #[test]
+    fn a_clip_just_over_twice_the_bound_is_cut_in_three() {
+        // 60.5 s: three pieces about 20 s.
+        assert_eq!(heard(&thirty(), 605, &[]), [0..201, 201..403, 403..605]);
+        // Moonshine's 69.5 s at its 64 s: two of about 35 s, not 64 and 5.
+        let moonshine = Span {
+            largest: Some(64.0),
+            ..thirty()
         };
-        let clip = vec![0.5f32; 450];
-        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
-        let pieces = span.pieces(clip.len(), read).unwrap();
-        assert_eq!(pieces, [0..100, 100..200, 200..300, 300..450]);
+        assert_eq!(heard(&moonshine, 695, &[]), [0..347, 347..695]);
+    }
+
+    #[test]
+    fn a_cut_with_no_quiet_point_near_its_share_is_at_the_share() {
+        // A quiet point past the search is not reached for.
+        assert_eq!(heard(&thirty(), 305, &[10, 295]), [0..152, 152..305]);
+    }
+
+    #[test]
+    fn a_cut_never_passes_the_bound() {
+        // A share within the search of the bound: the quiet point past the
+        // bound is not reached for, and the cut is at the share.
+        let span = Span {
+            largest: Some(10.0),
+            ..thirty()
+        };
+        assert_eq!(heard(&span, 101, &[100]), [0..50, 50..101]);
+        // Loud throughout, long: each piece its share.
+        let pieces = heard(&span, 450, &[]);
+        assert_eq!(pieces.len(), 5);
+        assert!(pieces.iter().all(|p| p.len() == 90), "{pieces:?}");
+        // Quiet only early: the cut takes it, and the rest is cut again.
+        let pieces = heard(&span, 199, &[50]);
+        assert_eq!(pieces[0], 0..50);
     }
 
     #[test]
@@ -264,7 +312,9 @@ mod tests {
 
     #[test]
     fn the_quietest_window_places_the_cut() {
-        assert_eq!(quietest(&[3.0, 2.0, 0.5, 0.1, 0.4, 2.0, 3.0], 3), 3);
-        assert_eq!(quietest(&[1.0, -0.2, 1.0], 4), 1);
+        assert_eq!(quietest(&[3.0, 2.0, 0.5, 0.1, 0.4, 2.0, 3.0], 3, 0), 3);
+        assert_eq!(quietest(&[1.0, -0.2, 1.0], 4, 0), 1);
+        // Of a tie, the window nearest `near`.
+        assert_eq!(quietest(&[1.0; 9], 3, 5), 5);
     }
 }
