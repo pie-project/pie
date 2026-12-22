@@ -167,6 +167,26 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     })
 }
 
+/// The latent cells of a clip of `lt` latent frames of `latents` (`size`
+/// pixels a frame): a 400 on `size` past what a `u32` counts.
+fn clip_cells(
+    lt: u32,
+    (lw, lh): (u32, u32),
+    (width, height): (u32, u32),
+) -> std::result::Result<u32, ApiError> {
+    lt.checked_mul(lh)
+        .and_then(|n| n.checked_mul(lw))
+        .ok_or_else(|| {
+            invalid(
+                format!(
+                    "a clip of {lt} latent frames at {width}x{height} is past what a latent \
+                     counts; ask for a smaller `size` or fewer `frames`"
+                ),
+                "size",
+            )
+        })
+}
+
 /// How a clip's pixel frames map to its latent frames: its first
 /// `first_frames` to `first_latents`, then each `frame_period` more to
 /// `latent_period` more. A clip is `first_frames + k·frame_period` frames,
@@ -217,17 +237,33 @@ impl FrameGrid {
                 .div_ceil(self.frame_period),
             None => DEFAULT_LATENT_FRAMES.div_ceil(self.latent_period),
         };
-        Ok(self.at(periods))
+        self.checked_at(periods).ok_or_else(|| {
+            invalid(
+                format!(
+                    "a clip of {} frames is past what this model's frame grid counts; ask for \
+                     fewer `frames`",
+                    frames.unwrap_or(0)
+                ),
+                "frames",
+            )
+        })
     }
 
     /// The clip `periods` periods past the first frames: its pixel frames
-    /// and latent frames.
+    /// and latent frames, at most `u32::MAX` each (a clip [`Self::clip`]
+    /// admits, and any shorter, counts exactly).
     #[must_use]
     pub fn at(&self, periods: u32) -> (u32, u32) {
-        (
-            self.first_frames + periods * self.frame_period,
-            self.first_latents + periods * self.latent_period,
-        )
+        self.checked_at(periods).unwrap_or((u32::MAX, u32::MAX))
+    }
+
+    /// [`Self::at`], `None` past what a `u32` counts.
+    fn checked_at(&self, periods: u32) -> Option<(u32, u32)> {
+        let count = |first: u32, period: u32| periods.checked_mul(period)?.checked_add(first);
+        Some((
+            count(self.first_frames, self.frame_period)?,
+            count(self.first_latents, self.latent_period)?,
+        ))
     }
 
     /// The periods past the first frames of a clip of `latents` latent
@@ -594,7 +630,7 @@ pub async fn generate(
         stated_count("decode_pixels")?,
     )?;
     let (lh, lw) = (height / sc, width / sc);
-    let cells = lt * lh * lw;
+    let cells = clip_cells(lt, (lw, lh), (width, height))?;
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
     if let Some(refused) = step.indivisible((req.width, req.height), (lw, lh)) {
         return Err(refused.into());
@@ -1167,6 +1203,21 @@ mod tests {
         for said in ["serves no clip", "budget_device", "not a smaller `size`"] {
             assert!(refusal.message().contains(said), "{}", refusal.message());
         }
+    }
+
+    #[test]
+    fn a_clip_past_what_a_u32_counts_is_refused_not_wrapped() {
+        // 4·(2^32/4) frames past the first: the frame count wraps.
+        let refused = WAN.clip(Some(u32::MAX)).expect_err("past a u32");
+        assert_eq!((refused.status, refused.param()), (400, Some("frames")));
+        assert_eq!(WAN.clip(Some(81)).ok(), Some((81, 21)));
+        // 21 latent frames of 2^16 x 2^16 latents: past a u32.
+        let refused = clip_cells(21, (1 << 16, 1 << 16), (1 << 19, 1 << 19)).expect_err("wraps");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        assert_eq!(
+            clip_cells(21, (104, 60), (832, 480)).ok(),
+            Some(21 * 104 * 60)
+        );
     }
 
     #[test]
