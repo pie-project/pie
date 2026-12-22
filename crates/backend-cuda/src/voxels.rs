@@ -344,14 +344,26 @@ impl Store {
             });
         }
         let base = self.buffer.ptr();
+        // Each table is staged to every clip the seat holds, those past the
+        // fire's empty: a body recorded over more clips than this fire
+        // carries reads every row of its tables, and a row a wider fire
+        // staged before would name a clip this one never fed.
+        let seated = usize::try_from(self.seat.clips).unwrap_or(usize::MAX);
+        let padded = |table: &[i32], width: usize| to_seat(table, width, seated);
         self.buffer
-            .stage(stream, self.grid, i32_bytes(&tables.grid))?;
+            .stage(stream, self.grid, i32_bytes(&padded(&tables.grid, 4)))?;
         if !tables.token_grid.is_empty() {
-            self.buffer
-                .stage(stream, self.token_grid, i32_bytes(&tables.token_grid))?;
+            self.buffer.stage(
+                stream,
+                self.token_grid,
+                i32_bytes(&padded(&tables.token_grid, 4)),
+            )?;
         }
-        self.buffer
-            .stage(stream, self.clip_lanes, i32_bytes(&tables.clip_lanes))?;
+        self.buffer.stage(
+            stream,
+            self.clip_lanes,
+            i32_bytes(&padded(&tables.clip_lanes, 1)),
+        )?;
         let mut voxels = Vec::with_capacity(tables.fed.len());
         for fed in &tables.fed {
             let Some(&(_, first)) = (self.regions.iter()).find(|(id, _)| *id == fed.input.id)
@@ -380,6 +392,15 @@ impl Store {
             clip_lanes: Tensor::new(base + self.clip_lanes, clips as u32, 1, Dtype::I32),
         })
     }
+}
+
+/// `table`, a row of `width` words a clip, padded with empty rows to the
+/// `seated` clips a seat holds: what [`Store::stage`] writes, so no row past
+/// a fire's clips names a clip an earlier fire staged.
+fn to_seat(table: &[i32], width: usize, seated: usize) -> Vec<i32> {
+    let mut padded = table.to_vec();
+    padded.resize(seated.saturating_mul(width).max(table.len()), 0);
+    padded
 }
 
 /// Each grid a grid rule of a trace makes, to the grid it reads and the
@@ -739,7 +760,7 @@ pub(crate) fn relabel_conv_weights(
 
 #[cfg(test)]
 mod tests {
-    use super::{Clips, Seat, Tables};
+    use super::{Clips, Seat, Tables, to_seat};
     use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, trace_hybrid};
     use poem_exec::fire::LaneRow;
 
@@ -853,5 +874,54 @@ mod tests {
             .map(|fed| (fed.input.dtype, fed.payload.len()))
             .collect();
         assert_eq!(fed, [(Dtype::Bf16, 0), (Dtype::I32, 16)]);
+    }
+
+    /// A fire of fewer clips than one before it stages every row of the
+    /// seat: its own clips, then empty rows where the wider fire's were,
+    /// which a body recorded over the seat's clips reads as no clip.
+    #[test]
+    fn a_narrower_fire_after_a_wider_one_stages_empty_rows_past_its_clips() {
+        let trace = trace_hybrid("pixels-and-features", &PixelsAndFeatures, Platform::Cuda);
+        let seat = Seat::of(&trace, &poem_compiler::VoxelLadder::new(64, 4));
+        let seated = usize::try_from(seat.clips).expect("a seat's clips");
+        assert_eq!(seated, 4);
+        let tables = |clips: &[[u32; 3]]| {
+            let lanes: Vec<LaneRow> = (0..clips.len())
+                .map(|lane| LaneRow {
+                    voxels: 4,
+                    clips: 1,
+                    source: u32::try_from(lane).expect("a lane"),
+                    clip_offset: u32::try_from(lane).expect("a lane"),
+                    voxel_offset: 4 * u32::try_from(lane).expect("a lane"),
+                    ..LaneRow::default()
+                })
+                .collect();
+            let shots: Vec<Vec<Clips<'_>>> = clips
+                .iter()
+                .enumerate()
+                .map(|(lane, clip)| {
+                    vec![Clips {
+                        lane: u32::try_from(lane).expect("a lane"),
+                        clips: core::slice::from_ref(clip),
+                        payload: &[],
+                        input: seat.inputs[0].id,
+                    }]
+                })
+                .collect();
+            let lane_of: Vec<u32> = (0..clips.len())
+                .map(|lane| u32::try_from(lane).expect("a lane"))
+                .collect();
+            Tables::of(&seat, &lanes, &shots, &lane_of, &[]).expect("staged")
+        };
+        let wide = tables(&[[1, 2, 2], [1, 2, 2], [1, 2, 2]]);
+        let narrow = tables(&[[1, 2, 2]]);
+        let (wide, narrow) = (
+            to_seat(&wide.grid, 4, seated),
+            to_seat(&narrow.grid, 4, seated),
+        );
+        assert_eq!(wide.len(), narrow.len());
+        assert!(wide[4..12].iter().any(|&word| word != 0), "{wide:?}");
+        assert_eq!(&narrow[..4], &wide[..4]);
+        assert!(narrow[4..].iter().all(|&word| word == 0), "{narrow:?}");
     }
 }

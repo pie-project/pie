@@ -328,6 +328,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
                 knobs: backend_cuda::Knobs {
                     profiles: Some(profiles_path.clone()),
                     measuring: engine::rates::Measuring::of(false),
+                    guest_code: Some(runtime::engine::load::guest_code),
                     ..backend_cuda::Knobs::default()
                 },
                 cache_dir: Some(cfg.cache_dir.clone()),

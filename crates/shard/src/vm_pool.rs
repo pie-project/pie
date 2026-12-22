@@ -1425,7 +1425,28 @@ impl VmPool {
             return Ok(false);
         }
         let next = self.committed_segments + 1;
-        engine.commit_segments(next)?;
+        if let Err(why) = engine.commit_segments(next) {
+            // A segment is backed whole, and the budget may end inside one:
+            // the card can lack the rest of it. The pool is then what is
+            // backed, and says so ([`Self::target_kv_capacity_pages`]):
+            // state takes back a loan or moves out for its room, where the
+            // chunks stated and never backed would fail the request that
+            // came to need them.
+            let before = self.safe_state_chunks_capacity();
+            self.max_segments = self.committed_segments;
+            self.budget_chunks = self.budget_chunks.min(
+                self.committed_segments
+                    .saturating_mul(self.segment_chunks)
+                    .saturating_add(self.max_reserved_top_chunks()),
+            );
+            tracing::warn!(
+                "the device backs no segment of the state pool past its {} ({why}): the pool \
+                 holds {} chunks where {before} were stated",
+                self.committed_segments,
+                self.safe_state_chunks_capacity()
+            );
+            return Ok(false);
+        }
         self.committed_segments = next;
         Ok(true)
     }
@@ -4879,6 +4900,8 @@ mod tests {
         kv_copies: Vec<KvCopy>,
         kv_copies_settled: usize,
         residencies: Vec<WeightResidency>,
+        /// The most segments the device backs.
+        backs: u32,
     }
     impl MockPoolEngine {
         fn new(n: u32) -> Self {
@@ -4887,6 +4910,7 @@ mod tests {
                 kv_copies: Vec::new(),
                 kv_copies_settled: 0,
                 residencies: Vec::new(),
+                backs: u32::MAX,
             }
         }
     }
@@ -4904,7 +4928,10 @@ mod tests {
         fn chunk_table(&mut self) -> Result<ChunkTable> {
             Ok(self.table.clone())
         }
-        fn commit_segments(&mut self, _: u32) -> Result<()> {
+        fn commit_segments(&mut self, segments: u32) -> Result<()> {
+            if segments > self.backs {
+                return Err(Error::Device("no memory".into()));
+            }
             Ok(())
         }
         fn release_segments(&mut self, _: u32) -> Result<()> {
@@ -5315,6 +5342,34 @@ mod tests {
             assert_eq!(told.resident.len(), if held { 34 } else { 0 });
             assert_eq!(told.staging.is_empty(), held);
         }
+    }
+
+    /// A budget that ends inside a segment the card cannot back whole: the
+    /// request that comes to it is no failure of the device's but a full
+    /// pool, whose target says so from then on.
+    #[test]
+    fn a_segment_the_device_refuses_ends_the_pool_there() {
+        let (mut pool, mut eng) = lending_pool_with(40, Vec::new());
+        pool.supports_pool = true;
+        pool.facts.segments.growth = Growth::Bottom;
+        (pool.committed_segments, eng.backs) = (2, 15);
+        let stated = pool.target_kv_capacity_pages();
+        let mut events = Vec::new();
+        // The null chunk and 29 of two pages each are backed.
+        for page in 1..=58 {
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut events)
+                .unwrap_or_else(|why| panic!("page {page}: {why}"));
+        }
+        assert!(stated > 58, "{stated}");
+        assert!(matches!(
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[59], &mut events),
+            Err(Error::Exhausted { .. })
+        ));
+        assert_eq!(pool.committed_segments, 15);
+        assert!(pool.target_kv_capacity_pages() <= 58);
+        pool.free_pages(PageKind::Kv, &[7]).unwrap();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[59], &mut events)
+            .expect("a page let go is room again");
     }
 
     /// A pool whose every chunk kv holds, two of them half empty: kv pages
