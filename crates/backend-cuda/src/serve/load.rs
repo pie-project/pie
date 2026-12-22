@@ -951,14 +951,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // the rows its voxel input states, or what a class it reads from or
     // feeds needs), grown; one that states nothing is fitted from what they
     // leave, its floor a voxel a clip, grown ([`clip_floor`]).
-    // (and the lengths of the passes its program reads whole, where every
-    // one states its own: a picture's texts)
+    // (and the length each pass its program reads whole states, where it
+    // states one: a picture's texts)
     // (and the bytes the staged inputs' seats take a row and a lane)
     // (and the token classes firing a pass whole, [`whole_passes`])
     type ClassesAt = (
         Vec<VoxelClass>,
         u32,
-        Option<Vec<u32>>,
+        Vec<Option<u32>>,
         (u64, u64),
         Vec<WholePass>,
     );
@@ -977,10 +977,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     .filter(|class| class.voxel_rows.is_none())
                     .filter_map(|class| class.whole)
                     .collect();
-                let lengths = (wholes.iter())
+                let lengths: Vec<Option<u32>> = (wholes.iter())
                     .map(|whole| whole.positions.map(|rows| rows.min(boot.context)))
-                    .collect::<Option<Vec<u32>>>()
-                    .filter(|lengths| !lengths.is_empty());
+                    .collect();
                 let fitted = classes
                     .classes
                     .iter()
@@ -1013,14 +1012,23 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 let silent = whole_passes(&boot.trace, &plan, &classes);
                 (fitted, uncut, lengths, staged, silent)
             }
-            _ => (Vec::new(), 0, None, (0, 0), Vec::new()),
+            _ => (Vec::new(), 0, Vec::new(), (0, 0), Vec::new()),
         })
     };
     // One sequence of `tokens`' cache, and a picture's prompts: its texts'
-    // stated lengths' sequences summed (none where any states none).
+    // sequences summed (none where it reads no text whole), each at its
+    // stated length, else the served context, past which no text encoder's
+    // sequence runs (`texts`).
     let sequence = |tokens: u32| -> Result<u64> {
         let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
         crate::store::least_sequence_bytes(&boot.trace, paging)
+    };
+    let texts = |lengths: &[Option<u32>]| -> Option<Vec<u32>> {
+        (!lengths.is_empty()).then(|| {
+            (lengths.iter())
+                .map(|length| length.unwrap_or(boot.context))
+                .collect()
+        })
     };
     let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
         lengths
@@ -1031,7 +1039,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
-    let (fitted_classes, uncut, lengths, staged, passes) = classes_at(tokens)?;
+    let (fitted_classes, uncut, stated_lengths, staged, passes) = classes_at(tokens)?;
+    let lengths = texts(&stated_lengths);
     // Main's seat (`main_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
     // floor: each class is held to it, a stated one to its need where that
@@ -1096,10 +1105,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|c| c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut)))
             .collect()
     };
-    let riding = riding_rows(lengths.as_deref(), &passes);
-    let lane_tokens = |k: u64| match lane_tokens(&fitted_classes, &boot.trace.inputs, k) {
+    // (a text stating no length rides at the context, else at what the
+    // top leaves of it beside a whole lane's patches: [`riding_beside`])
+    let unstated = (stated_lengths.iter()).any(Option::is_none)
+        && !(passes.iter()).any(|pass| pass.rows && pass.stated.is_some());
+    let riding = std::sync::atomic::AtomicU64::new(riding_rows(lengths.as_deref(), &passes));
+    let patches_of = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
+    let lane_tokens = |k: u64| match patches_of(k) {
         0 => 0,
-        patches => patches + riding,
+        patches => patches + riding.load(std::sync::atomic::Ordering::Relaxed),
     };
     let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
         let at = ladder.clone().with_class_rows(rows.to_vec());
@@ -1163,25 +1177,55 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // where nothing is missing, nothing moves.
             // (A lane whose tokens its program does not bound has no whole
             // to seat: its top and share are not tied, 5b.)
+            let whole_at = |rung: u32| voxel_bytes(rung, ladder, &rows_of(&at_share(LANE_SCALE), rung));
+            let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
+            // (never under one sequence at the served context, which the
+            // configured room keeps too: a long prompt within it is served)
+            let floor_at = |picture: u64, rung: u32, lane: u64| -> Result<u64> {
+                Ok(net::pages_bar(Some(picture), ladder.max_clips, rung, lane, 0)
+                    .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
+                    .max(sequence(boot.context)?))
+            };
+            let picture = picture_of(lengths.as_deref())?;
+            // A text stating no length rides at the context where a whole
+            // lane seats beside it, else at what the widest rung seating a
+            // whole lane's patches leaves beside them.
+            if let Some(picture) = picture
+                && per_lane
+                && bounded
+                && unstated
+            {
+                let context = riding.load(std::sync::atomic::Ordering::Relaxed);
+                let patches = patches_of(LANE_SCALE);
+                let rides = riding_beside(patches, context, &rungs, |rung| {
+                    let whole = whole_at(rung);
+                    Ok(whole <= voxels_room()
+                        || grown_room(
+                            voxels_room(),
+                            whole,
+                            after_weights,
+                            floor_at(picture, rung, patches + context)?,
+                        )
+                        .is_some())
+                })?;
+                if rides < context {
+                    tracing::info!(
+                        "voxel fit: a picture's text states no length, and a whole lane of \
+                         its {patches} patches and the {context} rows the context holds of it \
+                         is seated at no rung: its text keeps {rides} rows, and its largest \
+                         picture is what seats beside them"
+                    );
+                }
+                riding.store(rides, std::sync::atomic::Ordering::Relaxed);
+            }
             if per_lane
                 && bounded
-                && let Some(picture) = picture_of(lengths.as_deref())?
+                && let Some(picture) = picture
                 && let Some(&rung) =
                     (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(LANE_SCALE))
             {
-                let whole = voxel_bytes(rung, ladder, &rows_of(&at_share(LANE_SCALE), rung));
-                let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
-                // (never under one sequence at the served context, which the
-                // configured room keeps too: a long prompt within it is served)
-                let floor = net::pages_bar(
-                    Some(picture),
-                    ladder.max_clips,
-                    rung,
-                    lane_tokens(LANE_SCALE),
-                    0,
-                )
-                    .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
-                    .max(sequence(boot.context)?);
+                let whole = whole_at(rung);
+                let floor = floor_at(picture, rung, lane_tokens(LANE_SCALE))?;
                 if let Some(grown) = grown_room(voxels_room(), whole, after_weights, floor) {
                     tracing::info!(
                         "voxel fit: a lane of the stated most is seated whole beside a {rung} \
@@ -1468,6 +1512,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         Some((tokens, _, after_weights, ..)) => {
             let _net = tracing::info_span!("net").entered();
             let (classes, _, lengths, _, silent_passes) = classes_at(*tokens)?;
+            let lengths = texts(&lengths);
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
@@ -1496,8 +1541,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 .readings
                 .extend(net::whole_readings(&stated, *tokens));
             // What fewer pages could turn away ([`net::pages_bar`]): a
-            // picture's prompts, its texts' stated lengths summed, a clip;
-            // else main's sequences at the context.
+            // picture's prompts, its texts' lengths summed (each stated, or
+            // the context), a clip; else main's sequences at the context.
             let picture = picture_of(lengths.as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
             Some((
@@ -3558,10 +3603,10 @@ fn whole_passes(
 
 /// The rows a whole lane's text adds to its fire beside its patches: where
 /// its text rides in the denoiser's fire (a [`WholePass`] reading a row
-/// input), the most that input states, else every text's stated length
-/// (`lengths`) summed; one lane's (a guided pair the driver fires apart
-/// where together they do not fit). Nothing where no text rides in it, or
-/// it states no length either way.
+/// input), the most that input states, else every text's length
+/// (`lengths`: each stated, else the served context) summed; one lane's (a
+/// guided pair the driver fires apart where together they do not fit).
+/// Nothing where no text rides in it, or none is read whole.
 fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
     let riding: Vec<&WholePass> = passes.iter().filter(|pass| pass.rows).collect();
     if riding.is_empty() {
@@ -3574,6 +3619,43 @@ fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
         .or_else(|| lengths.map(|lengths| lengths.iter().map(|&length| u64::from(length)).sum()))
         .unwrap_or(0)
 }
+
+/// The rows a picture's text stating no length rides at in a whole lane's
+/// fire beside its `patches`: the `context`'s, past which no text
+/// encoder's sequence runs, where a rung holding both `seats` a whole lane;
+/// else what the widest rung seating a whole lane's patches leaves beside
+/// them, no more than the context, and never under [`LEAST_TEXT`] rows (or
+/// the context where less): a picture no prompt can go with is not served,
+/// so the lane's share gives way for the text and the largest picture is
+/// what seats beside it. `seats` holds at a rung or past none, so the rungs
+/// past the first that does not are not asked.
+fn riding_beside(
+    patches: u64,
+    context: u64,
+    rungs: &[u32],
+    mut seats: impl FnMut(u32) -> Result<bool>,
+) -> Result<u64> {
+    if let Some(&rung) = (rungs.iter()).find(|&&rung| u64::from(rung) >= patches + context)
+        && seats(rung)?
+    {
+        return Ok(context);
+    }
+    let mut rides = 0;
+    for &rung in rungs.iter().filter(|&&rung| u64::from(rung) >= patches) {
+        if !seats(rung)? {
+            break;
+        }
+        rides = (u64::from(rung) - patches).min(context);
+    }
+    Ok(rides.max(LEAST_TEXT.min(context)))
+}
+
+/// The rows a picture's text stating no length keeps beside its patches
+/// where the context's would not seat a whole lane ([`riding_beside`]):
+/// the sequence picture pipelines cut their prompts to (T5's and the Qwen
+/// encoders' `max_sequence_length` of 512 in flux, qwen_image and
+/// z_image), so a prompt they serve is served.
+const LEAST_TEXT: u64 = 512;
 
 /// Whether a load firing a pass whole that states no length of it is
 /// served main's fit: where its top is under the longest such pass main's
@@ -3859,14 +3941,14 @@ pub(super) fn activation_rungs(
 
 #[cfg(test)]
 mod main_seat_tests {
-    use super::{VoxelClass, grown_room, held_to, main_seat, riding_rows};
+    use super::{VoxelClass, grown_room, held_to, main_seat, riding_beside, riding_rows};
 
     /// A whole lane's fire holds its text beside its patches where the text
-    /// rides in it: z_image at 2048² fires 16384 patches and its context's
-    /// rows (32: 16416, past a 16384 rung); the most its `context` states,
+    /// rides in it: a 2048² picture fires 16384 patches and its text's
+    /// stated rows (32: 16416, past a 16384 rung); the most its `context` states,
     /// where it states one, over the encoders' lengths; one lane's, a
     /// guided pair fired apart where it does not fit; a text read in a fire
-    /// of its own (sdxl's), or of no length stated either way, adds none.
+    /// of its own (sdxl's), or where no text is read whole, adds none.
     #[test]
     fn a_whole_lanes_fire_holds_the_text_riding_in_it() {
         let pass = |rows, stated: Option<u32>| super::WholePass {
@@ -3878,8 +3960,45 @@ mod main_seat_tests {
         assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, None)]), 333);
         assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, Some(512))]), 512);
         assert_eq!(riding_rows(Some(&[77]), &[pass(false, None)]), 0);
-        // qwen_image: no length stated either way
+        // no text read whole
         assert_eq!(riding_rows(None, &[pass(true, None)]), 0);
+    }
+
+    /// A picture's text stating no length rides at the served context
+    /// where a whole lane seats beside it: z_image at 2048² (16384 patches,
+    /// its `context` stating only a multiple of 32) at a 4096 context
+    /// fires 20480 tokens, past the 16384 rung, at the 32768 one; where that
+    /// seats no whole lane, at what a wider rung leaves beside its patches,
+    /// and at least 512 rows, the picture giving way for them. qwen_image,
+    /// its release stating no length either, at 1024² a guided pair of
+    /// 4096 patches each: 12288 tokens within its 17867 top.
+    #[test]
+    fn a_text_stating_no_length_rides_at_the_context_where_its_lane_seats() {
+        let rungs = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+        let up_to = |most: u32| move |rung: u32| Ok(rung <= most);
+        let rides = |patches, context, rungs: &[u32], most| {
+            riding_beside(patches, context, rungs, up_to(most)).ok()
+        };
+        // (the lengths the load fills in: each stated, else the context)
+        let pass = super::WholePass {
+            class: 3,
+            rows: true,
+            stated: None,
+        };
+        let context = riding_rows(Some(&[4096]), &[pass]);
+        assert_eq!(context, 4096);
+        assert_eq!(rides(16384, context, &rungs, 32768), Some(4096));
+        // (no rung past the patches seats a whole lane: the text keeps 512
+        // rows, and the share gives way for them)
+        assert_eq!(rides(16384, context, &rungs, 16384), Some(512));
+        assert_eq!(rides(16384, context, &rungs, 8192), Some(512));
+        let qwen = [512, 1024, 2048, 4096, 8192, 16384, 17867];
+        assert_eq!(rides(8192, 4096, &qwen, 17867), Some(4096));
+        assert_eq!(rides(8192, 4096, &qwen, 8192), Some(512));
+        // a rung between leaves what it holds past the patches
+        assert_eq!(rides(8192, 4096, &[8192, 10240, 16384], 10240), Some(2048));
+        // a context under 512 rows is the most a text keeps
+        assert_eq!(rides(8192, 256, &qwen, 8192), Some(256));
     }
 
     /// A pass fired whole stating no length of it sends a load to main's

@@ -238,17 +238,18 @@ pub(super) fn whole_readings(stated: &[(String, u32)], top: u32) -> Vec<(String,
 }
 
 /// The cache room below which a load's own fit turns a request away: where
-/// every pass its program reads whole states its length (a picture's
-/// text), the prompts of every picture one fire carries (`picture` bytes a
-/// picture, each lane of a guided pair among them, its passes' lengths
-/// summed); else main's sequences at the context (`sequences` bytes:
-/// speech, listening, chat). The pictures one fire carries are what its
-/// `top` tokens hold of whole lanes (`lane` tokens each, a guided pair's
-/// both), at least one, no more than the ladder's `clips`: smaller
+/// a lane counts patch tokens (`lane`, a picture's or a clip's) and its
+/// program reads passes whole (a picture's texts), the prompts of every
+/// picture one fire carries (`picture` bytes a picture, each lane of a
+/// guided pair among them, its passes' lengths summed: each its stated
+/// length, else the served context, past which no text encoder's sequence
+/// runs); else main's sequences at the context (`sequences` bytes: speech,
+/// listening, chat, no lane of patches). The pictures one fire carries are
+/// what its `top` tokens hold of whole lanes (`lane` tokens each, a guided
+/// pair's both), at least one, no more than the ladder's `clips`: smaller
 /// requests share a fire, but each frees picture room and their prompts
-/// wait rather than fail, so the whole lane is the measure; where no lane
-/// states its tokens, the ladder's clips. One place for it: a ruling that
-/// moves the bar moves it here.
+/// wait rather than fail, so the whole lane is the measure. One place for
+/// it: a ruling that moves the bar moves it here.
 pub(super) fn pages_bar(
     picture: Option<u64>,
     clips: u32,
@@ -256,11 +257,13 @@ pub(super) fn pages_bar(
     lane: u64,
     sequences: u64,
 ) -> u64 {
-    let pictures = match lane {
-        0 => u64::from(clips),
-        lane => (u64::from(top) / lane).clamp(1, u64::from(clips.max(1))),
-    };
-    picture.map_or(sequences, |picture| picture.saturating_mul(pictures))
+    match (picture, lane) {
+        (Some(picture), 1..) => {
+            let pictures = (u64::from(top) / lane).clamp(1, u64::from(clips.max(1)));
+            picture.saturating_mul(pictures)
+        }
+        _ => sequences,
+    }
 }
 
 /// The largest lane each voxel class carries under a fit seating it at
@@ -468,23 +471,24 @@ mod tests {
 
     /// Fewer pages count only below what a request could be refused for
     /// ([`super::pages_bar`]): the prompts of every picture one fire
-    /// carries, where the text's length is stated, else main's sequences
-    /// at the context; or main's own room where that is less.
+    /// carries, where a lane counts patches and the program reads a text
+    /// whole, else main's sequences at the context; or main's own room
+    /// where that is less.
     #[test]
     fn fewer_pages_net_a_fit_only_below_its_bar() {
         let main = served();
         let mut ours = served();
         ours.room = 7 << 30;
         // four pictures' prompts of 64 MiB each
-        let bar = super::pages_bar(Some(64 << 20), ours.clips, 0, 0, u64::MAX);
+        let bar = super::pages_bar(Some(64 << 20), ours.clips, 4, 1, u64::MAX);
         assert_eq!(bar, 256 << 20);
         assert_eq!(worse(&ours, &main, bar), None);
         // no stated length: main's sequences at the context
-        let bar = super::pages_bar(None, ours.clips, 0, 0, 8 << 30);
+        let bar = super::pages_bar(None, ours.clips, 4, 1, 8 << 30);
         let said = worse(&ours, &main, bar).unwrap_or_default();
         assert!(said.contains("cache room"), "{said}");
         ours.room = 128 << 20;
-        assert!(worse(&ours, &main, super::pages_bar(Some(64 << 20), 4, 0, 0, 0)).is_some());
+        assert!(worse(&ours, &main, super::pages_bar(Some(64 << 20), 4, 4, 1, 0)).is_some());
     }
 
     /// The pictures one fire carries are what its top holds of whole
@@ -510,10 +514,8 @@ mod tests {
             super::pages_bar(Some(picture), 512, 1024, 32922, 0),
             picture
         );
-        assert_eq!(
-            super::pages_bar(Some(picture), 512, 35734, 0, 0),
-            512 * picture
-        );
+        // no lane of patches (speech, listening, chat): main's sequences
+        assert_eq!(super::pages_bar(Some(picture), 512, 35734, 0, 7), 7);
         assert_eq!(super::pages_bar(None, 512, 35734, 32922, 7), 7);
     }
 
