@@ -153,11 +153,7 @@ pub async fn generate(
         inferlet::model::Guidance::Cfg => guidance != 1.0,
         inferlet::model::Guidance::Unguided if guidance == 1.0 => false,
         inferlet::model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
 
@@ -182,6 +178,9 @@ pub async fn generate(
         }
     }
 
+    if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, frames).await?;
 
     // The denoiser's lanes, one a stream it states: the one reading
