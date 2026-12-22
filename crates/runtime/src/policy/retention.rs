@@ -281,6 +281,7 @@ static CURRENT: RwLock<Option<Table>> = RwLock::new(None);
 
 /// Bumped by each install, under the table's write lock.
 static REVISION: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TRIM_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// The tiers column's own default: every tier the worker has.
 const fn own_tiers() -> u8 {
@@ -316,6 +317,7 @@ pub struct Change {
     pub key_default: Option<Option<i64>>,
     pub tiers: Vec<(Prefix, Option<u8>)>,
     pub tiers_default: Option<Option<u8>>,
+    pub gone: std::collections::HashSet<ProcessId>,
 }
 
 impl Change {
@@ -366,6 +368,7 @@ pub(crate) fn apply(change: Change) {
     {
         let mut current = CURRENT.write();
         let table = current.get_or_insert_with(Table::default);
+        let mut withdrawn = false;
         for (prefix, row) in change.keys {
             put(&mut table.steps, prefix, row);
         }
@@ -373,6 +376,7 @@ pub(crate) fn apply(change: Change) {
             let off = |row: &Option<u8>| usize::from(row.is_some_and(|row| row & DEVICE == 0));
             table.off_device += off(&row);
             let stood = put(&mut table.tiers, prefix, row);
+            withdrawn |= stood == Some(0) && row != Some(0) && !change.gone.contains(&prefix.0);
             table.off_device -= off(&stood);
             let below = |row: &Option<u8>| usize::from(row.is_some_and(|row| row & BELOW != 0));
             table.below_device += below(&row);
@@ -382,7 +386,11 @@ pub(crate) fn apply(change: Change) {
             table.default = default;
         }
         if let Some(default) = change.tiers_default {
+            withdrawn |= table.tiers_default == Some(0) && default != Some(0);
             table.tiers_default = default;
+        }
+        if withdrawn {
+            TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
         }
         let revision = REVISION.fetch_add(1, Ordering::AcqRel) + 1;
         table.note_changes(revision, &touched, all);
@@ -553,6 +561,7 @@ mod tests {
             key_default: Some(None),
             tiers: vec![((b, None), None)],
             tiers_default: Some(None),
+            ..Change::default()
         });
         let mut left = CURRENT.read().clone().expect("a table");
         left.changes.clear();

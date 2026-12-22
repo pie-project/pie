@@ -326,6 +326,7 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
         host.set_now(now);
         now
     };
+    let mut faults = 0;
     loop {
         // The next report, or the next call a policy asked for. A round runs
         // here, so nothing it commits waits to be noticed.
@@ -345,7 +346,9 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
             Err(RecvTimeoutError::Disconnected) => return,
         };
         clock(&port.host);
+        let mut force = false;
         for event in first.into_iter().chain(events.try_iter()) {
+            force |= matches!(event, Event::OutsidePressure(_));
             match event {
                 Event::Reload(next, answer) => {
                     let _ = answer.send(port.reload(next));
@@ -353,11 +356,16 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
                 event => port.apply(event),
             }
         }
-        if port.host.due() {
+        if force || port.host.due() {
             port.put_worker();
             port.put_working_sets();
             port.host.tick(port.counters());
-            port.host.run(false);
+            port.host.run(force);
+            let stats = port.host.stats();
+            let seen = stats.traps + stats.deadlines;
+            if std::mem::replace(&mut faults, seen) != seen {
+                retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
         }
         let version = port.host.version();
         if version != port.version {
@@ -370,6 +378,7 @@ fn run(host: Host, loaded: (String, Vec<u8>), events: Receiver<Event>) {
 
 impl Port {
     fn reload(&mut self, (name, component): (String, Vec<u8>)) -> Result<(), String> {
+        retention::TRIM_EPOCH.fetch_add(1, Ordering::AcqRel);
         let (old, old_component) = &self.loaded;
         self.host.unload(old);
         // What it noted for the cluster goes with it.
@@ -658,6 +667,11 @@ impl Port {
                     Some(Value::Text(reading.band.name().into())),
                 );
             }
+            Event::OutsidePressure(value) => host.attr(
+                Subject::Worker(WORKER.to_string()),
+                "pie/outside-pressure",
+                Some(Value::Float(value)),
+            ),
             Event::CacheEmptied(owner, by) => {
                 // A live process's working set ends with the process.
                 if self.procs.contains_key(&owner) {
@@ -865,6 +879,10 @@ impl Port {
         retention::apply(retention::Change {
             keys,
             key_default,
+            gone: tiers
+                .iter()
+                .filter_map(|((id, _), _)| (!self.put.contains(id)).then_some(*id))
+                .collect(),
             tiers,
             tiers_default,
         });

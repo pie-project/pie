@@ -13,7 +13,7 @@
 //! system says. The rule itself is [`crate::memory::target`].
 //!
 //! Each source is the system's own continuous reading, named with its
-//! documentation; none is thresholded, mapped or smoothed here. Where the
+//! documentation. Where the
 //! system states none, or its source does not read, a yield above 0 has
 //! nothing to follow: [`Source::of_this_system`] says why, and the load is
 //! refused by name rather than yielding nothing. This module keeps no clock
@@ -257,6 +257,7 @@ impl Source {
             }
             Source::MacosBesideOwn => {
                 let level = macos::sysctl_u32(macos::AVAILABLE)?;
+                let warning = matches!(macos::sysctl_u32(macos::PRESSURE)?, 2 | 4);
                 let total = macos::physical_memory()?;
                 let own = own().unwrap_or(0);
                 let pressure = macos_available_beside(level, own, total).ok_or_else(|| {
@@ -264,7 +265,7 @@ impl Source {
                 })?;
                 Ok(Sample {
                     raw: f64::from(level),
-                    pressure,
+                    pressure: if warning { pressure } else { 0.0 },
                 })
             }
             Source::WindowsAvailable => {
@@ -418,6 +419,7 @@ mod beside_tests {
 #[allow(unsafe_code)]
 mod macos {
     pub(super) const AVAILABLE: &std::ffi::CStr = c"kern.memorystatus_level";
+    pub(super) const PRESSURE: &std::ffi::CStr = c"kern.memorystatus_vm_pressure_level";
 
     /// A `u32` sysctl by name.
     pub(super) fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
@@ -474,6 +476,7 @@ mod macos {
 #[cfg(not(target_os = "macos"))]
 mod macos {
     pub(super) const AVAILABLE: &str = "kern.memorystatus_level";
+    pub(super) const PRESSURE: &str = "kern.memorystatus_vm_pressure_level";
 
     pub(super) fn sysctl_u32(name: &str) -> Result<u32, String> {
         Err(format!("{name} is macOS's"))

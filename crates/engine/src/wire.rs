@@ -1207,6 +1207,9 @@ pub trait Backend: Send {
     fn drain_events(&mut self) -> Vec<ShardEvent> {
         Vec::new()
     }
+    fn idle_pressure(&mut self, _trim: bool) -> Option<f64> {
+        None
+    }
     fn set_event_sink(&mut self, _sink: EventSink) {}
     fn bind_thread(&mut self) -> Result<()> {
         Ok(())

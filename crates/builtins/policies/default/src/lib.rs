@@ -25,11 +25,15 @@
 //! rows.
 
 use policy::prelude::*;
+use std::collections::HashSet;
 use worker_defaults::{Defaults, wake};
 
 #[derive(Default)]
 struct Default {
     defaults: Defaults,
+    completed: HashSet<WorkingSetId>,
+    pressure_since: Option<Mark>,
+    dropping: bool,
 }
 
 impl Policy for Default {
@@ -38,11 +42,37 @@ impl Policy for Default {
     }
 
     fn on_retained(&mut self, retention: &Retention, _now: Mark) {
+        if self.defaults.cache.awaits(&retention.working_set) {
+            self.completed.insert(retention.working_set.clone());
+        }
         self.defaults.cache.on_retained(retention);
     }
 
+    fn on_evicted(&mut self, eviction: &Eviction, _now: Mark) {
+        self.completed.remove(&eviction.working_set);
+    }
+
     fn plan(&mut self, now: Mark) {
-        wake([self.defaults.plan(now, |_| 0)]);
+        let pressured = snapshot::get_workers()
+            .into_iter()
+            .find(|worker| worker.running == 0 && worker.waiting == 0)
+            .and_then(|worker| {
+                snapshot::get_attr(&Subject::Worker(worker.id), "pie/outside-pressure").float()
+            })
+            .is_some_and(|pressure| pressure > 0.0);
+        let since = self.pressure_since.unwrap_or(now);
+        self.pressure_since = pressured.then_some(since);
+        let confirm = self.pressure_since.map(|since| since + 500 * MILLISECOND);
+        let dropping = confirm.is_some_and(|at| at <= now);
+        if dropping || self.dropping {
+            let tiers: &[Tier] = if dropping { &[] } else { &[Tier::Device] };
+            for owner in &self.completed {
+                retention::tiers::set(&Prefix::all(owner), tiers).ok();
+            }
+        }
+        self.dropping = dropping;
+        let scheduling = self.defaults.plan(now, |_| 0);
+        wake([scheduling, confirm.filter(|&at| at > now)]);
     }
 }
 

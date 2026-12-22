@@ -1437,6 +1437,10 @@ impl RsStore {
         freed
     }
 
+    pub(crate) fn drop_disallowed(&mut self, keys: impl Keys) -> usize {
+        self.reclaim_ordered(keys, true, true)
+    }
+
     /// Drops the snapshots sharing a slot with `working_sets`, so the sets'
     /// next write lands in place instead of copying to a slot the pool
     /// lacks: cached state yields to running work, whatever its key, and a
@@ -1463,6 +1467,10 @@ impl RsStore {
 
     /// [`Self::reclaim_cache`], where `at_rest` of those no fire in flight reads.
     pub fn reclaim_checkpoints(&mut self, keys: impl Keys, at_rest: bool) -> usize {
+        self.reclaim_ordered(keys, at_rest, false)
+    }
+
+    fn reclaim_ordered(&mut self, keys: impl Keys, at_rest: bool, disallowed: bool) -> usize {
         if self.checkpoints.is_empty() {
             return 0;
         }
@@ -1485,6 +1493,9 @@ impl RsStore {
             let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
             if Self::slots(ws).any(|id| !live.contains(&id)) && !(at_rest && read()) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
+                if disallowed && keys.cache_tiers_at(entry.owner, at) != 0 {
+                    continue;
+                }
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
                     .or_insert_with(|| (Vec::new(), entry.last_use));
@@ -1500,7 +1511,7 @@ impl RsStore {
         let mut freed = 0;
         for (_, keys) in order {
             freed += self.drop_keys(&keys);
-            if freed > 0 {
+            if freed > 0 && !disallowed {
                 break;
             }
         }
