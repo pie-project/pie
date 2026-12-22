@@ -186,7 +186,15 @@ def cohere_transcribe(c):
     def precisions(target):
         return {"dense": compute(target)}
 
+    # The context it serves, 4096 tokens: the encoder's rows (the memory,
+    # one every 80 ms) and the decoder's tokens (its prompt and the
+    # transcript the route asks for, up to 32 tokens and 16 a second) each
+    # fill a set of their own, and the context holds the larger. Its
+    # config's `max_seq_len` (1024), which would read as its context,
+    # bounds the tokens its decoder's positions index; the route asks more
+    # of a clip past 61 s, which a context of 4096 served.
     meta = {
+        "context": 4096,
         "audio": nemo_hearing(128, normalized = True),
         "transcribe": {
             "prompt": [
