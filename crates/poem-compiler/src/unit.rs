@@ -171,6 +171,7 @@ mod tests {
         a_region_of_no_rows_runs_under_the_unit_of_its_own_classes();
         casts_ahead_of_a_patch_stem_run_with_the_tokens_that_read_them();
         a_cast_among_interleaved_readings_stays_behind_the_stem();
+        what_feeds_another_axis_is_written_where_it_is_first_read();
     }
 
     /// A weight's cast of no rows, `width` wide.
@@ -310,6 +311,63 @@ mod tests {
         assert!(first.contains("ValueId(0)"), "the stem runs first: {first}");
         compile_axes(&trace, &with_patches(), &DeviceProfile::default())
             .expect("each unit runs as one stretch");
+    }
+
+    /// Values of the token rows stated ahead of the patch work, each read by
+    /// one patch op further on (a context's keys and values, read by the
+    /// cross-attention of each block): none is live across another's reader.
+    /// Each past the first is written just before the op that reads it, and
+    /// the trace compiles.
+    fn what_feeds_another_axis_is_written_where_it_is_first_read() {
+        let mut b = Build::new();
+        let context = b.input(8);
+        let fed: Vec<_> = (0..3)
+            .map(|_| {
+                let projected = b.op(context, 8, Guard::Always);
+                b.op(projected, 8, Guard::Always)
+            })
+            .collect();
+        let pixels = b.input(8);
+        let mut x = b.shaped(pixels, patch(8), Guard::Always);
+        let mut readers = Vec::new();
+        for &kv in &fed {
+            x = b.shaped(x, patch(8), Guard::Always);
+            let node = b.trace.nodes.len() as u32;
+            let z = b.value(poem_ir::Def::Op(node), patch(8));
+            b.trace.nodes.push(poem_ir::Node {
+                op: poem_ir::Elemwise::Binary {
+                    x,
+                    y: kv,
+                    op: poem_ir::BinaryOp::Add,
+                    z,
+                }
+                .into(),
+                guard: Guard::Always,
+            });
+            readers.push(z);
+            x = z;
+        }
+        b.out(x);
+        let trace = poem_ir::units::gather(b.trace.clone());
+        let at = |v: poem_ir::ValueId| match trace.values[v.0 as usize].def {
+            poem_ir::Def::Op(i) => i,
+            ref other => panic!("an op writes v{}: {other:?}", v.0),
+        };
+        for (i, (&kv, &reader)) in fed.iter().zip(&readers).enumerate().skip(1) {
+            assert!(
+                at(kv) > at(readers[i - 1]),
+                "v{} is not live across the patch op reading the feed before it",
+                kv.0
+            );
+            assert_eq!(
+                at(kv) + 1,
+                at(reader),
+                "v{} is written just before the patch op that reads it",
+                kv.0
+            );
+        }
+        compile_axes(&trace, &with_patches(), &DeviceProfile::default())
+            .expect("each value fed across is written where it is read");
     }
 
     fn a_patch_row_against_no_patch_ceiling_is_refused_by_name() {
