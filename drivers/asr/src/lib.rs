@@ -125,7 +125,7 @@ async fn answer(
     // Each piece of the clip heard on its own, the whole where it is one.
     let hear = async |on_text: &mut dyn FnMut(&str)| -> Result<transcriber::Heard, String> {
         let pieces = match cut::Span::bound(
-            program.seated_seconds(),
+            program.seated_seconds(&clip),
             program.context_seconds(context, language, args.max_tokens),
         )? {
             Some(span) => span.pieces(clip.length() as usize, |start, len| {
