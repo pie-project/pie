@@ -855,6 +855,20 @@ pub(super) fn voxel_slabs(
                 .and_then(|decl| decl.ty.row_shape())
                 .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
         };
+        // A load that buffers its recurrences' rows runs each chunked scan
+        // over its fire's extended run, a lane's replayed rows ahead of its
+        // own (`store::rs::Buffers::rows_ext`, twice the fire's rows): its
+        // planes are laid at those rows.
+        let buffers = matches!(crate::store::rs::read(trace, 1), Ok(Some(_)));
+        let extended = |value: poem_ir::ValueId| crate::store::rs::Buffers::rows_ext(rows(value));
+        let runs_extended = |node: &poem_ir::Node| {
+            buffers
+                && matches!(
+                    node.op,
+                    poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { .. })
+                )
+                && !poem_compiler::regime::is_step_arm(trace, node)
+        };
         // Each slab as its take keys it: by name, and by the region or the
         // stream that lays it.
         let mut slabs = std::collections::BTreeMap::<(&'static str, Laid, u32), u64>::new();
@@ -884,9 +898,14 @@ pub(super) fn voxel_slabs(
                 let Some(node) = trace.nodes.get(node as usize) else {
                     continue;
                 };
+                let rows: &dyn Fn(poem_ir::ValueId) -> u32 = if runs_extended(node) {
+                    &extended
+                } else {
+                    &rows
+                };
                 let stated = crate::dispatch::stated_scratch(
                     &node.op,
-                    &rows,
+                    rows,
                     &width,
                     budgets.tokens.max_lanes,
                     snapshots,
@@ -1496,6 +1515,55 @@ mod slab_tests {
         "qwen3_tts",
         "voxcpm2",
     ];
+
+    /// A load buffering its recurrences' rows runs a chunked scan over the
+    /// fire's extended run, its lanes' replayed rows ahead of their own:
+    /// haru on the L40S (a 38968-token top, 512 lanes) laid its scan's
+    /// `u` and `w` planes at 638976000 bytes each, the run's 77936 rows
+    /// and a chunk, where the ledger counted the fire's 38968. The ledger
+    /// counts what the walk lays.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_buffering_loads_scan_is_counted_over_its_extended_run() {
+        let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
+        let counted = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::rows(PARTS),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let mut budgets =
+                    poem_compiler::Budgets::of(poem_compiler::Budget::new(512, 38968));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 512)
+                {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let profile = poem_compiler::DeviceProfile {
+                    dag_streams: true,
+                    dag_streams_until: 256,
+                    ..poem_compiler::DeviceProfile::default()
+                };
+                let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                    .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                let ledger = super::voxel_ledger(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    8,
+                    0,
+                    &Default::default(),
+                );
+                for plane in ["attn.ssm_gdn_chunk_u", "attn.ssm_gdn_chunk_w"] {
+                    assert_eq!(
+                        ledger.get(plane),
+                        Some(&638_976_000),
+                        "{}: `{plane}`",
+                        row.name
+                    );
+                }
+            },
+        );
+        assert_eq!(counted.len(), PARTS.len());
+    }
 
     /// The card the packs' `configure` states scratch for: an L40S's.
     #[cfg(feature = "device")]
