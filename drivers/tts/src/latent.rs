@@ -14,7 +14,7 @@ use crate::sample::Rng;
 use crate::sampler::Sampling;
 use crate::speech::Pacing;
 use inferlet::eta::prelude::*;
-use inferlet::lane::Lane;
+use inferlet::lane::{Lane, prefill_cuts};
 use inferlet::model;
 use inferlet::pieces::{Mark, encode_marked};
 use serde::Deserialize;
@@ -544,17 +544,23 @@ impl Voice {
         let mut noise = Rng::new(seed);
         let times = l.sampling.times(&self.schedule).await?;
         let mut kvs: Vec<Kv> = (0..=self.rest.len()).map(|_| Kv::new()).collect();
+        // The prompt prefilled a fire at a time: the last's last row is
+        // the first patch's.
         let n = prompt.tokens.len() as u32;
-        let (mut mus, mut stop) = self
-            .stack(
-                &mut kvs,
-                &self.first[0],
-                &prompt.tokens,
-                n,
-                Rows::default(),
-                &pipe,
-            )
-            .await?;
+        let (mut mus, mut stop) = (Vec::new(), Vec::new());
+        for cut in prefill_cuts(n, model::max_pass_rows()) {
+            let count = cut.len() as u32;
+            (mus, stop) = self
+                .stack(
+                    &mut kvs,
+                    &self.first[0],
+                    &prompt.tokens[cut.start as usize..cut.end as usize],
+                    count,
+                    Rows::default(),
+                    &pipe,
+                )
+                .await?;
+        }
         let mut frames = Frames::new(self, &self.meta);
         let mut cond = vec![0f32; p * w];
         let mut spoken = 0;
