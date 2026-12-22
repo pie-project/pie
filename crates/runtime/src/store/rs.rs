@@ -3320,11 +3320,6 @@ impl RsStore {
     }
 }
 
-/// Returns once no fire on its way folds any of `sets` by a count the
-/// device computes: woken by each such fold settling
-/// ([`RsStore::end_device_fold`]), which every way a fire ends reaches, and
-/// by a set's release. Whether a fold failed is the caller's to read next
-/// ([`RsStore::device_fold_gate`]).
 /// Whether a fire still folds one of `sets` by a count the device computes.
 pub fn device_folds_pending(store: &std::sync::Mutex<RsStore>, sets: &[RsWorkingSetId]) -> bool {
     let store = store.lock().unwrap();
@@ -3336,6 +3331,11 @@ pub fn device_folds_pending(store: &std::sync::Mutex<RsStore>, sets: &[RsWorking
     })
 }
 
+/// Returns once no fire on its way folds any of `sets` by a count the
+/// device computes: woken by each such fold settling
+/// ([`RsStore::end_device_fold`]), which every way a fire ends reaches, and
+/// by a set's release. Whether a fold failed is the caller's to read next
+/// ([`RsStore::device_fold_gate`]).
 pub async fn device_folds_settled(store: &std::sync::Mutex<RsStore>, sets: &[RsWorkingSetId]) {
     let ended = store.lock().unwrap().device_folds_ended();
     loop {

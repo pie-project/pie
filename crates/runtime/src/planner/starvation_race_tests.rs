@@ -3141,3 +3141,36 @@ async fn an_eviction_waits_on_no_lease_of_a_fire_held_for_room() {
     );
     drop((running, held, fire, lease));
 }
+
+/// A held fire goes again only while its process is resident
+/// (`scheduler::worker::retire`'s `release_held`): from the moment its
+/// eviction begins, before its sets are fenced, it is not, so a room event
+/// between the fence and the suspend sends no held fire off.
+#[tokio::test(flavor = "current_thread")]
+async fn a_process_is_not_resident_from_the_moment_its_eviction_begins() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    let victim = leaving(&planner, model, false);
+    let pid = victim.pid;
+    let held = planner.fire_held_for_room(pid);
+    assert!(planner.is_resident(pid));
+    planner.with_inner(|inner| {
+        inner.begin_eviction(
+            pid,
+            super::reclaim::Reclaim {
+                pages: 2,
+                rs: RsUnits::default(),
+            },
+        );
+    });
+    assert!(
+        victim.ws.fire_lease().is_ok(),
+        "its sets are not fenced yet"
+    );
+    assert!(
+        !planner.is_resident(pid),
+        "evicting, it is not resident: its held fire stays held"
+    );
+    drop(held);
+}
