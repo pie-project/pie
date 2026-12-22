@@ -70,6 +70,31 @@ fn indexed_shards(snapshot_dir: &Path, index: &Path) -> Result<Vec<PathBuf>, Err
         .collect())
 }
 
+/// `paths`, containers of one folder, parted into the release's own weight
+/// files (its `model.safetensors`, else the shards its index names, every
+/// one among them) and the rest beside them; `None` where the folder states
+/// no such files or `paths` hold nothing more.
+pub(crate) fn release_and_beside(paths: &[PathBuf]) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let dir = paths.first()?.parent()?;
+    if paths.iter().any(|path| path.parent() != Some(dir)) {
+        return None;
+    }
+    let single = dir.join("model.safetensors");
+    let model = if single.is_file() {
+        vec![single]
+    } else {
+        indexed_shards(dir, &dir.join("model.safetensors.index.json")).ok()?
+    };
+    if !model.iter().all(|file| paths.contains(file)) || model.len() == paths.len() {
+        return None;
+    }
+    let beside = (paths.iter())
+        .filter(|path| !model.contains(path))
+        .cloned()
+        .collect();
+    Some((model, beside))
+}
+
 /// The shards a release's index names where it also ships the whole file
 /// (`model.safetensors`): the same weights twice, read from the whole file.
 /// An index that does not parse names no copy: the whole file is read as it

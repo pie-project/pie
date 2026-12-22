@@ -32,6 +32,12 @@ pub(crate) fn native(path: &Path) -> Result<Source, Error> {
 }
 
 fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
+    if let Some((model, beside)) = crate::file::read::release_and_beside(paths) {
+        let beside = (beside.iter())
+            .map(|path| index(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Source::beside(index_all(&model)?, beside).map_err(Error::from);
+    }
     #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
         return ztensor_compat::index_all(paths).map_err(Error::from);
