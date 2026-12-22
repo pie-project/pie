@@ -118,6 +118,13 @@ pub(crate) fn fork_dag(
     // Each wait's source region, for the order below.
     let mut sources: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut unit_start = 0usize;
+    // The last conditional region (an `If`, a `Switch`'s arm) of the unit:
+    // a side region after it waits on it. A conditional waits on every
+    // lane as a barrier, so none runs beside a side region either way.
+    // This rests on what was seen, not on a rule CUDA documents: VoxCPM2's
+    // talker, its `If`s captured beside its side streams' regions, replays
+    // silence where the same body captured on one stream speaks.
+    let mut fence: Option<usize> = None;
     for r in 0..n {
         if regions[r].phase != Phase::Capture {
             continue;
@@ -133,6 +140,7 @@ pub(crate) fn fork_dag(
             for row in &mut synced {
                 row.fill(None);
             }
+            fence = None;
         }
         let unit_last = r + 1 == n
             || regions[r + 1].phase != Phase::Capture
@@ -186,6 +194,11 @@ pub(crate) fn fork_dag(
                 }
             }
         }
+        if lane != 0
+            && let Some(c) = fence
+        {
+            need[0] = Some(need[0].map_or(c, |a| a.max(c)));
+        }
         // A side lane's first region follows the main lane's last at least:
         // its stream joins the fire there.
         if lane != 0
@@ -223,6 +236,9 @@ pub(crate) fn fork_dag(
         lane_of[r] = lane;
         regions[r].stream = lane as u32;
         last[lane] = Some(r);
+        if regions[r].lowering != Lowering::AlwaysLaunch {
+            fence = Some(r);
+        }
         plan.streams = plan.streams.max(lane as u32 + 1);
     }
 
