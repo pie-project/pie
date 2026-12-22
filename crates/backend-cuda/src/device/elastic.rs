@@ -409,6 +409,27 @@ pub fn map_unit_for(max_bytes: u64, granularity: u64, handle_bytes: u64) -> u64 
     .max(granularity)
 }
 
+/// The unit a range of `range` bytes on `device` maps in, asked of the
+/// device before any pool opens: what [`Arena::reserve`] takes for a pool
+/// [`PhysicalPool::open`] would open there ([`map_unit_for`]); a flat
+/// range's page.
+pub fn map_unit_on(device: i32, range: u64) -> Result<u64> {
+    if !mapped_on_demand() {
+        return Ok(LOGICAL_PAGE_BYTES);
+    }
+    #[cfg(feature = "device")]
+    {
+        let granularity = allocation_granularity(device)?;
+        let handle = align_up(MAP_UNIT_BYTES.max(granularity), granularity);
+        Ok(map_unit_for(range, granularity, handle))
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = device;
+        Ok(map_unit_for(range, LOGICAL_PAGE_BYTES, MAP_UNIT_BYTES))
+    }
+}
+
 impl Arena {
     pub fn reserve(pool: &PhysicalPool, max_bytes: u64, label: &'static str) -> Result<Arena> {
         // A flat arena maps nothing, so its unit is only the pool's page: the
