@@ -506,7 +506,20 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             lands.put(&at(&model_ts.read(), &Tensor::constant([1u32])));
         }
     };
-    let (stepped, grids_ep, cfg, guidance) = (samples.clone(), grids.clone(), d.cfg, d.guidance);
+    let (cfg, guidance) = (d.cfg, d.guidance);
+    // Where one fire carries every group, a step is one pass; past it, each
+    // group (a picture's conditional, its unconditional) is a pass of its
+    // own, as the release runs each its own forward, its velocity kept
+    // (`kept`) for the step the last pass takes.
+    let groups: Vec<u32> = (0..d.items * variants).collect();
+    let kept: Vec<Vec<Channel>> = (samples.iter())
+        .map(|sample| {
+            let (rows, ch) = sample.shape.rows_and_width();
+            (0..variants)
+                .map(|_| Channel::new([rows, ch], dtype::f32).queued())
+                .collect()
+        })
+        .collect();
     // Each stream's velocity, by its index.
     let velocities: Vec<String> = (d.streams.iter())
         .map(|s| {
@@ -516,95 +529,131 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 .unwrap_or_default()
         })
         .collect();
-    let epilogue = move || {
-        let step = k.take();
-        let next = &step + 1u32;
-        for sample in &stepped {
-            let grid = &grids_ep[sample.grid];
-            let (rows, ch) = sample.shape.rows_and_width();
-            let lane_of = |variant: u32| (sample.item * variants + variant) * per + sample.s;
-            let velocity = &velocities[sample.s as usize];
-            let v = intrinsics::output_rows(lane_of(0), velocity, rows);
-            let v = if cfg {
-                let uncond = intrinsics::output_rows(lane_of(1), velocity, rows);
-                cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
-            } else {
-                v
-            };
-            let sig = grid.sigmas.read();
-            let xs = reshape(sample.x.take(), [rows, ch]);
-            let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
-            let x1 = match grid.tables {
-                Tables::Euler => {
-                    let dt = &at(&sig, &next) - &at(&sig, &step);
-                    euler_step(&xs, &v, &dt)
-                }
-                Tables::Dpm([c_in, c_skip, c_out, ratio, gain, mix], _) => {
-                    let denoised = &(&by(&c_skip, &step) * &xs) + &(&by(&c_out, &step) * &v);
-                    let last = sample.last.expect("a DPM sample's last");
-                    let prev = reshape(last.take(), [rows, ch]);
-                    let m = by(&mix, &step);
-                    let blended = &(&denoised + &(&m * &denoised)) - &(&m * &prev);
-                    let x1 = &(&by(&ratio, &step) * &xs) + &(&by(&gain, &step) * &blended);
-                    last.put(sample.shape.reshaped(denoised));
-                    let x_in = sample.x_in.expect("a DPM sample's input");
-                    x_in.take();
-                    x_in.put(sample.shape.reshaped(&x1 * &by(&c_in, &next)));
-                    x1
-                }
-                Tables::UniPc([keep, last, d1, d2, now, px, pnow, pd1]) => {
-                    let (prev, older, oldest) = (
-                        sample.last.expect("a UniPC sample's last"),
-                        sample.d1.expect("a UniPC sample's last denoised"),
-                        sample.d2.expect("a UniPC sample's denoised before"),
-                    );
-                    let denoised = &xs - &(&broadcast(at(&sig, &step), [rows, ch]) * &v);
-                    let x_prev = reshape(prev.take(), [rows, ch]);
-                    let d_prev = reshape(older.take(), [rows, ch]);
-                    let d_older = reshape(oldest.take(), [rows, ch]);
-                    let corrected = &(&(&(&(&by(&keep, &step) * &xs)
-                        + &(&by(&last, &step) * &x_prev))
-                        + &(&by(&d1, &step) * &d_prev))
-                        + &(&by(&d2, &step) * &d_older))
-                        + &(&by(&now, &step) * &denoised);
-                    let x1 = &(&(&by(&px, &step) * &corrected) + &(&by(&pnow, &step) * &denoised))
-                        + &(&by(&pd1, &step) * &d_prev);
-                    prev.put(sample.shape.reshaped(corrected));
-                    oldest.put(sample.shape.reshaped(d_prev));
-                    older.put(sample.shape.reshaped(denoised));
-                    x1
+    let epilogue_of = |part: Vec<u32>, last: bool| {
+        let (stepped, grids_ep, velocities, kept) = (
+            samples.clone(),
+            grids.clone(),
+            velocities.clone(),
+            kept.clone(),
+        );
+        move || {
+            // A group's velocity: its lane's output where this pass holds it,
+            // else what the pass that held it kept.
+            let velocity_of = |n: usize, sample: &Seeded, variant: u32| {
+                let g = sample.item * variants + variant;
+                let rows = sample.shape.rows_and_width().0;
+                match part.iter().position(|&held| held == g) {
+                    Some(pos) => intrinsics::output_rows(
+                        pos as u32 * per + sample.s,
+                        &velocities[sample.s as usize],
+                        rows,
+                    ),
+                    None => kept[n][variant as usize].take(),
                 }
             };
-            sample.x.put(sample.shape.reshaped(x1));
-        }
-        t.replace(&at(&model_ts.read(), &next));
-        for grid in &grids_ep {
-            if let Some(own) = grid.t {
-                own.replace(&at(&grid.ts.read(), &next));
+            if !last {
+                for (at, sample) in stepped.iter().enumerate() {
+                    for variant in 0..variants {
+                        if part.contains(&(sample.item * variants + variant)) {
+                            kept[at][variant as usize].put(velocity_of(at, sample, variant));
+                        }
+                    }
+                }
+                return;
             }
+            let step = k.take();
+            let next = &step + 1u32;
+            for (n, sample) in stepped.iter().enumerate() {
+                let grid = &grids_ep[sample.grid];
+                let (rows, ch) = sample.shape.rows_and_width();
+                let v = velocity_of(n, sample, 0);
+                let v = if cfg {
+                    let uncond = velocity_of(n, sample, 1);
+                    cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
+                } else {
+                    v
+                };
+                let sig = grid.sigmas.read();
+                let xs = reshape(sample.x.take(), [rows, ch]);
+                let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
+                let x1 = match grid.tables {
+                    Tables::Euler => {
+                        let dt = &at(&sig, &next) - &at(&sig, &step);
+                        euler_step(&xs, &v, &dt)
+                    }
+                    Tables::Dpm([c_in, c_skip, c_out, ratio, gain, mix], _) => {
+                        let denoised = &(&by(&c_skip, &step) * &xs) + &(&by(&c_out, &step) * &v);
+                        let last = sample.last.expect("a DPM sample's last");
+                        let prev = reshape(last.take(), [rows, ch]);
+                        let m = by(&mix, &step);
+                        let blended = &(&denoised + &(&m * &denoised)) - &(&m * &prev);
+                        let x1 = &(&by(&ratio, &step) * &xs) + &(&by(&gain, &step) * &blended);
+                        last.put(sample.shape.reshaped(denoised));
+                        let x_in = sample.x_in.expect("a DPM sample's input");
+                        x_in.take();
+                        x_in.put(sample.shape.reshaped(&x1 * &by(&c_in, &next)));
+                        x1
+                    }
+                    Tables::UniPc([keep, last, d1, d2, now, px, pnow, pd1]) => {
+                        let (prev, older, oldest) = (
+                            sample.last.expect("a UniPC sample's last"),
+                            sample.d1.expect("a UniPC sample's last denoised"),
+                            sample.d2.expect("a UniPC sample's denoised before"),
+                        );
+                        let denoised = &xs - &(&broadcast(at(&sig, &step), [rows, ch]) * &v);
+                        let x_prev = reshape(prev.take(), [rows, ch]);
+                        let d_prev = reshape(older.take(), [rows, ch]);
+                        let d_older = reshape(oldest.take(), [rows, ch]);
+                        let corrected = &(&(&(&(&by(&keep, &step) * &xs)
+                            + &(&by(&last, &step) * &x_prev))
+                            + &(&by(&d1, &step) * &d_prev))
+                            + &(&by(&d2, &step) * &d_older))
+                            + &(&by(&now, &step) * &denoised);
+                        let x1 = &(&(&by(&px, &step) * &corrected)
+                            + &(&by(&pnow, &step) * &denoised))
+                            + &(&by(&pd1, &step) * &d_prev);
+                        prev.put(sample.shape.reshaped(corrected));
+                        oldest.put(sample.shape.reshaped(d_prev));
+                        older.put(sample.shape.reshaped(denoised));
+                        x1
+                    }
+                };
+                sample.x.put(sample.shape.reshaped(x1));
+            }
+            t.replace(&at(&model_ts.read(), &next));
+            for grid in &grids_ep {
+                if let Some(own) = grid.t {
+                    own.replace(&at(&grid.ts.read(), &next));
+                }
+            }
+            if let Some(lands) = lands {
+                // (past the last step, the terminal 0 once more)
+                let after = min_elem(&next + 1u32, num_steps);
+                lands.replace(&at(&model_ts.read(), &after));
+            }
+            k.put(&next);
         }
-        if let Some(lands) = lands {
-            // (past the last step, the terminal 0 once more)
-            let after = min_elem(&next + 1u32, num_steps);
-            lands.replace(&at(&model_ts.read(), &after));
-        }
-        k.put(&next);
     };
 
     // A pass for each expert's reading (the schedule's `expert` row; one
     // `denoise` where it states none) and for the first step, which seeds
     // the samples, built once.
-    let pass_of = |reading: &str, first: bool| -> std::result::Result<ForwardPass, Failed> {
+    let pass_of = |reading: &str,
+                   first: bool,
+                   part: &[u32],
+                   last: bool|
+     -> std::result::Result<(ForwardPass, (u32, u32)), Failed> {
         let pass = ForwardPass::new();
         let mut placed = Vec::new();
-        for item in 0..d.items {
-            for variant in 0..variants {
-                let g = item * variants + variant;
+        for (pos, &g) in part.iter().enumerate() {
+            let pos = pos as u32;
+            let item = g / variants;
+            {
                 let made = &d.made[g as usize];
                 for (s, stream) in d.streams.iter().enumerate() {
-                    let at = g * per + s as u32;
+                    let at = pos * per + s as u32;
                     on(&pass, at, reading, &stream.name)?;
-                    pass.group(at, g)?;
+                    pass.group(at, pos)?;
                     // A stream holding no sample and given nothing conditions
                     // its group: the context rows the prompt made. A given
                     // latent's rows are its cells.
@@ -625,7 +674,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                     };
                     placed.push(Placed {
                         lane: at,
-                        group: g,
+                        group: pos,
                         context,
                         rows,
                     });
@@ -674,33 +723,53 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 pass.mask(&Channel::from_shaped([rows, cols], bits))?;
             }
         }
-        // A size wider than one fire carries is the request's to fix: a 400
-        // naming both figures, before the pass is sent.
         let rows = pass.rows()?;
-        images::rows_fit(
-            rows.total,
-            rows.widest_lane.unwrap_or(0),
-            model::max_pass_rows(),
-            model::max_sequence_tokens(),
-        )?;
+        let rows = (rows.total, rows.widest_lane.unwrap_or(0));
         if first {
             pass.prologue(prologue.clone());
         }
-        pass.epilogue(epilogue.clone());
-        Ok(pass)
+        pass.epilogue(epilogue_of(part.to_vec(), last));
+        Ok((pass, rows))
     };
-    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
+    // A size wider than one fire carries is the request's to fix: a 400
+    // naming both figures, before a pass is sent. A lane reading a state (a
+    // kv cache, a recurrent state) holds no more than a sequence of the
+    // deployment; a stateless one, no more than a fire and its inputs'
+    // stated most.
+    let seat = sequence_seat(
+        d.streams.iter().any(|s| s.decl.state),
+        model::max_sequence_tokens(),
+    );
+    let fits =
+        |(total, widest): (u32, u32)| images::rows_fit(total, widest, model::max_pass_rows(), seat);
+    let parts_of = |reading: &str, first: bool| -> std::result::Result<Vec<ForwardPass>, Failed> {
+        let (whole, rows) = pass_of(reading, first, &groups, true)?;
+        if groups.len() < 2 || fits(rows).is_ok() {
+            fits(rows)?;
+            return Ok(vec![whole]);
+        }
+        let mut parts = Vec::with_capacity(groups.len());
+        for (i, &g) in groups.iter().enumerate() {
+            let (pass, rows) = pass_of(reading, first && i == 0, &[g], i + 1 == groups.len())?;
+            fits(rows)?;
+            parts.push(pass);
+        }
+        Ok(parts)
+    };
+    let mut passes: Vec<((String, bool), Vec<ForwardPass>)> = Vec::new();
     let mut readings = Vec::with_capacity(num_steps as usize);
     for step in 0..num_steps {
         let key = (d.sched.reading(step), step == 0);
         let i = match passes.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
-                passes.push((key.clone(), pass_of(&key.0, key.1)?));
+                passes.push((key.clone(), parts_of(&key.0, key.1)?));
                 passes.len() - 1
             }
         };
-        passes[i].1.submit(pipe)?;
+        for pass in &passes[i].1 {
+            pass.submit(pipe)?;
+        }
         readings.push(key.0);
     }
     let mut out = vec![vec![None; d.streams.len()]; d.items as usize];
@@ -713,9 +782,31 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     })
 }
 
+/// The rows a lane of a denoising pass holds at most as a sequence of the
+/// deployment (`max_sequence`, its kv context): a lane reading a state
+/// (`stateful`); 0, none, for one that keeps none, which a fire and its
+/// inputs' stated most bound instead (an operator's `max_context` caps a
+/// kv context, not a pass that keeps no state).
+fn sequence_seat(stateful: bool, max_sequence: u32) -> u32 {
+    if stateful { max_sequence } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stateless denoising lane past the kv context but within a fire
+    /// passes; a lane reading a state past it is refused naming it.
+    #[test]
+    fn only_a_lane_keeping_state_is_held_to_a_sequence() {
+        let (context, fire) = (4096, 17867);
+        assert!(images::rows_fit(9216 + 300, 9216, fire, sequence_seat(false, context)).is_ok());
+        let refused = images::rows_fit(9216 + 300, 9216, fire, sequence_seat(true, context));
+        assert!(format!("{:?}", refused.unwrap_err()).contains("4096"));
+        // past the fire, either is refused naming the fire
+        let past = images::rows_fit(fire + 1, 9216, fire, sequence_seat(false, context));
+        assert!(format!("{:?}", past.unwrap_err()).contains("17867"));
+    }
 
     fn lane(lane: u32, group: u32, context: bool, rows: u32) -> Placed {
         Placed {
