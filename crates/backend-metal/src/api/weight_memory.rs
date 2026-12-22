@@ -9,8 +9,8 @@ pub(super) struct WeightMemory {
 }
 
 impl WeightMemory {
-    pub(super) fn for_load(checkpoint: &Path) -> Option<Self> {
-        let path = PathBuf::from(std::env::var_os("PIE_WEIGHT_STATUS_FILE")?);
+    pub(super) fn for_load(status: Option<&Path>, checkpoint: &Path) -> Option<Self> {
+        let path = status?.to_path_buf();
         let load = path.parent()?.file_name()?.to_str()?.to_owned();
         Some(Self {
             path,
