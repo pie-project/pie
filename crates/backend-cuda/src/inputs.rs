@@ -14,7 +14,9 @@ use crate::store::kv::{Facts, Geometry, Paging, SpaceFacts};
 
 const GRANT_INT_BYTES: u64 = 1 << 20;
 
-const GRANT_FLOAT_BYTES: u64 = 64 << 20;
+/// The least float room of a latent plan, whose bound
+/// ([`latent_float_bytes`]) counts one launch shape alone.
+const LATENT_FLOAT_BYTES: u64 = 64 << 20;
 
 /// The most float workspace a captured prefill plan reading `facts` asks
 /// over `shapes`, each a body's (rows, lanes) carve: each shape's ask is
@@ -63,11 +65,14 @@ fn prefill_float_bytes(
     Ok((most as u64).next_multiple_of(ALIGN) + 2 * ALIGN)
 }
 
-/// A floor on the decode room, well past what the decode grid uses: the token
-/// budget is fitted against it (`serve::load`), and the later state-slot fit
-/// does not follow a smaller room.
-fn graph_float_bytes(facts: &SpaceFacts, sms: u32) -> u64 {
-    let padded = u64::from(2 * sms.max(1)) / u64::from(facts.kv_heads.max(1)).max(1);
+/// The most an eager plan's split asks, and well past what the decode grid
+/// uses: a split plan's work items never pass the grid's share of a key head,
+/// each a tile of rows across the query heads. The token budget is fitted
+/// against it (`serve::load`), and the later state-slot fit does not follow a
+/// smaller room.
+fn graph_float_bytes(facts: &SpaceFacts, sms: u32, ctas_per_sm: u32) -> u64 {
+    let grid = u64::from(ctas_per_sm.max(2)) * u64::from(sms.max(1));
+    let padded = (grid / u64::from(facts.kv_heads.max(1))).max(1);
     let tile = if facts.head_dim >= 256 { 64 } else { 128 };
     let heads = u64::from(facts.q_heads);
     let v = heads * padded * tile * u64::from(facts.head_dim) * 4;
@@ -146,11 +151,15 @@ fn plan_floats(
             seat.map(|seat| {
                 Ok(match seat.kind {
                     StructKind::AttnPlan => prefill(seat.reading, seat.rows_a_lane)?
-                        .max(graph_float_bytes(&seat.reading, device.num_sm))
+                        .max(graph_float_bytes(
+                            &seat.reading,
+                            device.num_sm,
+                            toggles.prefill_ctas_per_sm,
+                        ))
                         .max(decode_float_bytes(&seat.reading, budget.max_lanes)),
-                    StructKind::MlaPlan => latent_float_bytes(seat.reading.head_dim, device.num_sm),
-                }
-                .max(GRANT_FLOAT_BYTES))
+                    StructKind::MlaPlan => latent_float_bytes(seat.reading.head_dim, device.num_sm)
+                        .max(LATENT_FLOAT_BYTES),
+                })
             })
             .transpose()
         })
@@ -2656,6 +2665,95 @@ mod rows_fit_tests {
             ..Geometry::default()
         }];
         assert!(rows_fit(4, 4, &fire(&[0; 4], &long)).is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "rocm")))]
+mod plan_floats_tests {
+    use super::{Budget, Device, Facts, SpaceFacts, Toggles, plan_floats};
+    use crate::kernels_cuda::attn::plan::{Live, prefill};
+    use crate::store::kv::ScheduleFacts;
+
+    /// What a plan is granted holds every eager split of its fires, with no
+    /// floor beside it: a floor a stream would charge a program for each
+    /// stream its attention forks onto.
+    #[test]
+    fn a_grant_holds_every_eager_split() {
+        let device = Device::L40S;
+        for (q_heads, kv_heads, head_dim, window) in [
+            (8, 4, 256, Some(1024)),
+            (16, 8, 128, None),
+            (32, 32, 128, None),
+            (8, 1, 256, None),
+        ] {
+            for ctas in [1, 2, 8] {
+                let toggles = Toggles {
+                    prefill_ctas_per_sm: ctas,
+                    ..Toggles::default()
+                };
+                let reading = SpaceFacts {
+                    head_dim,
+                    kv_heads,
+                    q_heads,
+                    window,
+                };
+                let facts = Facts {
+                    rows: Vec::new(),
+                    plans: vec![Some(ScheduleFacts {
+                        kind: poem_ir::StructKind::AttnPlan,
+                        reading,
+                        rows_a_lane: false,
+                    })],
+                };
+                let budget = Budget::new(64, 2048);
+                let granted = plan_floats(&budget, 64, 16, &facts, &device, toggles)
+                    .expect("a grant")[0]
+                    .expect("the plan's");
+                for lanes in [1u32, 2, 7, 64] {
+                    for rows in [1u32, 15, 32] {
+                        for pages in [1i32, 64, 8192] {
+                            let table = |each: i32| -> Vec<i32> {
+                                (0..=lanes as i32).map(|at| at * each).collect()
+                            };
+                            let (rows_at, pages_at) = (table(rows as i32), table(pages));
+                            let asked = prefill::plan(
+                                "attn.plan_prefill",
+                                &prefill::Request {
+                                    qo_indptr: &rows_at,
+                                    kv_indptr: &pages_at,
+                                    total_num_rows: rows * lanes,
+                                    batch_size: lanes,
+                                    lane_offset: 0,
+                                    live: Live {
+                                        requests: lanes,
+                                        lane_offset: 0,
+                                        row_offset: 0,
+                                        rows: rows * lanes,
+                                    },
+                                    num_qo_heads: q_heads,
+                                    num_kv_heads: kv_heads,
+                                    head_dim,
+                                    page_size: 16,
+                                    enable_cuda_graph: false,
+                                    window_left: window.map(|w| w - 1),
+                                    ctas_per_sm: ctas,
+                                },
+                                &device,
+                                usize::MAX,
+                                usize::MAX,
+                            )
+                            .expect("a plan")
+                            .float_bytes as u64;
+                            assert!(
+                                asked <= granted,
+                                "{q_heads}/{kv_heads}x{head_dim}, {ctas} a unit, {rows} rows x \
+                                 {lanes} lanes over {pages} pages: {asked} of {granted}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
