@@ -1920,7 +1920,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
         let one_set_at =
             |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
-                let paging = Paging::of(boot.page_size, context, boot.slots, 1)?;
+                // (as the pool lays it: its windowed rows read through their
+                // window, a fire of the top's rows past it, the lanes seated)
+                let paging = pool_paging(
+                    (boot.page_size, context, boot.slots, 1),
+                    window,
+                    tokens,
+                    boot.budget.max_lanes,
+                    engine.window_spare,
+                )?;
                 crate::store::least_sequence_backed(
                     &boot.trace,
                     paging,
@@ -2482,13 +2490,13 @@ impl Shell {
                 },
             )?,
         };
-        let paging = Paging::of(boot.page_size, boot.context, boot.slots, pages)?
-            .windowed(
-                crate::store::window_of(&boot.trace)?,
-                boot.budget.max_tokens,
-            )
-            .seated(boot.budget.max_lanes)
-            .spare(engine.window_spare);
+        let paging = pool_paging(
+            (boot.page_size, boot.context, boot.slots, pages),
+            crate::store::window_of(&boot.trace)?,
+            boot.budget.max_tokens,
+            boot.budget.max_lanes,
+            engine.window_spare,
+        )?;
         let decode_dense = decodes_dense(&boot.trace, &compiled);
         let decoded_dense = if decode_dense {
             crate::weights::decoded_dense_bytes(&boot.trace)
@@ -4038,6 +4046,24 @@ fn decodes_dense(trace: &poem_ir::Trace, compiled: &CompiledModel) -> bool {
             if crate::weights::decodes_at_load(&trace.params[*w as usize]))
     });
     (crate::exports::wide_classes(trace, compiled).iter()).any(|class| decoding.contains(class))
+}
+
+/// The paging the state pool lays (`(page_size, context, slots, pages)`):
+/// its windowed rows read through `window`, a fire of `tokens` rows past
+/// it, `lanes` seated, a spare windowed page a lane where `spare`. What a
+/// fit counts one working set at ([`crate::store::least_sequence_backed`])
+/// is the pool's own: a sliding layer at its window, its record beside.
+fn pool_paging(
+    (page_size, context, slots, pages): (u32, u32, u32, u64),
+    window: Option<u32>,
+    tokens: u32,
+    lanes: u32,
+    spare: bool,
+) -> Result<Paging> {
+    Ok(Paging::of(page_size, context, slots, pages)?
+        .windowed(window, tokens)
+        .seated(lanes)
+        .spare(spare))
 }
 
 /// Whether a voxel load whose tokens a fire may cut takes the token rule's
@@ -6134,5 +6160,53 @@ mod hold_tests {
         assert_eq!(held(false), recorded, "armed before the last fit");
         assert_eq!(hold_of(true, None, false), MEASURING);
         assert_eq!(hold_of(false, Some(recorded), true), 0);
+    }
+}
+
+#[cfg(test)]
+mod pool_paging_tests {
+    /// One working set is counted at the paging the pool lays: gemma3's
+    /// sliding layers (a window of 1024 rows, beside its picture tower)
+    /// paged through their window, a fire of the top's rows past it, their
+    /// record beside, as the pool seats them. Counted at a paging stating no
+    /// window, a set at 4096 tokens took 1175 chunks of 15240 KiB, 17488
+    /// MiB, on a 4090 holding 8521 MiB live, no record among them, and the
+    /// load was refused where main seated it in 845 chunks of 9309 KiB,
+    /// 7682 MiB, its record with them.
+    #[test]
+    fn a_working_set_is_counted_at_the_paging_the_pool_lays() {
+        const MIB: u64 = 1 << 20;
+        let trace = poem_compiler::testing::deployment("gemma3(layers=6,size=4b)-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let window = crate::store::window_of(&trace).expect("its window");
+        assert_eq!(window, Some(1024));
+        let pooled =
+            super::pool_paging((16, 4096, 1, 1), window, 4096, 4, false).expect("a paging");
+        assert_eq!(
+            pooled.window,
+            Some(poem_exec::store::kv::Windowed {
+                tokens: 1024,
+                fire_pages: 4096 / 16 + 1,
+                lanes: 4,
+                spare: 0,
+            })
+        );
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 4096));
+        let set = |paging| {
+            crate::store::least_sequence_backed(
+                &trace,
+                paging,
+                &budgets,
+                None,
+                &[],
+                false,
+                2 * MIB,
+                1 << 36,
+            )
+            .expect("its chunks")
+        };
+        let unwindowed = super::Paging::of(16, 4096, 1, 1).expect("a paging");
+        // (the ring and the record the window lays are among its chunks)
+        assert_ne!(set(pooled), set(unwindowed));
     }
 }
