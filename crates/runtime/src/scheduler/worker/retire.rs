@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// A launch with the copies of its pipeline queued just before it: its
+/// pipeline, its fire, and the items, released together.
+type Unit = (Option<ProcessId>, Option<u64>, Vec<QueuedItem>);
+
 impl BatchScheduler {
     /// Fires held for a refused chunk's move whose state has moved go
     /// again, ahead of what is queued, as fires of their own (no frame):
@@ -96,14 +100,20 @@ impl BatchScheduler {
                 crate::store::shared::ask_walk(engine_id);
             });
         }
-        *held = waiting;
         if ready.is_empty() {
+            *held = waiting;
             return false;
         }
-        let mut items = std::mem::take(&mut pending.items);
-        for batch in ready.into_iter().rev() {
-            for item in batch.later.into_iter().rev() {
-                items.push_front(match item {
+        let mut released = Vec::new();
+        for batch in ready {
+            for mut request in batch.requests {
+                request.frame = None;
+                let mut launch = QueuedLaunch::new(request);
+                launch.solo = batch.solo;
+                released.push(QueuedItem::Launch(launch));
+            }
+            for item in batch.later {
+                released.push(match item {
                     QueuedItem::Launch(launch) => {
                         let mut request = launch.into_request();
                         request.frame = None;
@@ -112,15 +122,141 @@ impl BatchScheduler {
                     item => item,
                 });
             }
-            for mut request in batch.requests.into_iter().rev() {
-                request.frame = None;
-                let mut launch = QueuedLaunch::new(request);
-                launch.solo = batch.solo;
-                items.push_front(QueuedItem::Launch(launch));
-            }
+        }
+        let released = Self::in_pipeline_order(released, &mut waiting);
+        debug_assert!(
+            {
+                let mut last: HashMap<ProcessId, u64> = HashMap::new();
+                released.iter().all(|item| match item {
+                    QueuedItem::Launch(launch) => launch.pipeline_id.is_none_or(|pipeline| {
+                        let fire = launch.request.logical_fire_id;
+                        last.insert(pipeline, fire).is_none_or(|ahead| ahead < fire)
+                    }),
+                    _ => true,
+                })
+            },
+            "a held launch released behind a later one of its pipeline"
+        );
+        *held = waiting;
+        if released.is_empty() {
+            return false;
+        }
+        let mut items = std::mem::take(&mut pending.items);
+        for item in released.into_iter().rev() {
+            items.push_front(item);
         }
         pending.replace(items);
         true
+    }
+
+    /// What held batches release, in each pipeline's order: no launch or
+    /// copy of a pipeline goes while an earlier fire of it is still held.
+    /// The batches went by when each was held, and a batch carries fires
+    /// of several pipelines: one held after another can carry an earlier
+    /// fire of a pipeline than the launches the other holds behind it
+    /// (fire 5090 of one batch, 5093 queued behind the other's 5088), or
+    /// each an earlier fire of the other's pipeline. So each pipeline's
+    /// launches are put in its order across the batches, each copy before
+    /// the launch after it it fills for; and those behind a fire of their
+    /// pipeline still held go back, behind it, with what follows them.
+    fn in_pipeline_order(
+        released: Vec<QueuedItem>,
+        waiting: &mut [HeldForPlacement],
+    ) -> Vec<QueuedItem> {
+        let pipeline_of = |item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => launch.pipeline_id,
+            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
+            _ => None,
+        };
+        let fire_of = |item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+            _ => None,
+        };
+        // Each launch with the copies of its pipeline queued just before
+        // it: one unit, kept together.
+        let mut units: Vec<Unit> = Vec::new();
+        let mut copies: HashMap<ProcessId, Vec<QueuedItem>> = HashMap::new();
+        for item in released {
+            let pipeline = pipeline_of(&item);
+            match (pipeline, fire_of(&item)) {
+                (Some(pipeline), None) => copies.entry(pipeline).or_default().push(item),
+                (pipeline, fire) => {
+                    let mut unit = pipeline
+                        .and_then(|pipeline| copies.remove(&pipeline))
+                        .unwrap_or_default();
+                    unit.push(item);
+                    units.push((pipeline, fire, unit));
+                }
+            }
+        }
+        for (pipeline, rest) in copies {
+            units.push((Some(pipeline), None, rest));
+        }
+        // Each pipeline's launches in its order, in the places its units
+        // stand.
+        let mut places: HashMap<ProcessId, Vec<usize>> = HashMap::new();
+        for (at, (pipeline, fire, _)) in units.iter().enumerate() {
+            if let (Some(pipeline), Some(_)) = (pipeline, fire) {
+                places.entry(*pipeline).or_default().push(at);
+            }
+        }
+        let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
+        for at in places.values() {
+            let mut theirs: Vec<_> = at.iter().filter_map(|&i| slots[i].take()).collect();
+            theirs.sort_by_key(|(_, fire, _)| *fire);
+            for (&i, unit) in at.iter().zip(theirs) {
+                slots[i] = Some(unit);
+            }
+        }
+        // The first fire of each pipeline still held: what is later goes
+        // back behind it.
+        let mut held_from: HashMap<ProcessId, u64> = HashMap::new();
+        for batch in waiting.iter() {
+            let fires = batch
+                .requests
+                .iter()
+                .filter_map(|request| Some((request.pipeline_id?, request.logical_fire_id)))
+                .chain(batch.later.iter().filter_map(|item| match item {
+                    QueuedItem::Launch(launch) => {
+                        Some((launch.pipeline_id?, launch.request.logical_fire_id))
+                    }
+                    _ => None,
+                }));
+            for (pipeline, fire) in fires {
+                held_from
+                    .entry(pipeline)
+                    .and_modify(|first| *first = (*first).min(fire))
+                    .or_insert(fire);
+            }
+        }
+        let mut go = Vec::new();
+        let mut back: HashSet<ProcessId> = HashSet::new();
+        for (pipeline, fire, unit) in slots.into_iter().flatten() {
+            let behind = pipeline.is_some_and(|pipeline| {
+                back.contains(&pipeline)
+                    || held_from
+                        .get(&pipeline)
+                        .is_some_and(|&first| fire.is_none_or(|fire| fire > first))
+            });
+            if !behind {
+                go.extend(unit);
+                continue;
+            }
+            let pipeline = pipeline.expect("a unit held back has a pipeline");
+            back.insert(pipeline);
+            let at = waiting
+                .iter()
+                .rposition(|batch| {
+                    batch.holds(pipeline)
+                        || batch
+                            .later
+                            .iter()
+                            .any(|item| pipeline_of(item) == Some(pipeline))
+                })
+                .expect("a pipeline held from a fire is held by a batch");
+            waiting[at].later.extend(unit);
+        }
+        go
     }
 
     #[allow(clippy::too_many_arguments)]
