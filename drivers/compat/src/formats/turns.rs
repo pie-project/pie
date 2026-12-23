@@ -464,7 +464,11 @@ mod tests {
         ]);
         assert_eq!(t.refuses(&req), None);
         assert_eq!(
-            t.chat.unwrap().write(&req, |_, _, _| Ok(())).unwrap().text(),
+            t.chat
+                .unwrap()
+                .write(&req, |_, _, _| Ok(()))
+                .unwrap()
+                .text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
     }
@@ -475,10 +479,9 @@ mod tests {
     fn a_release_s_task_prompt_is_its_tokens() {
         let t = Template::stated(&json!({"format": "granite_docling"}), &json!({})).unwrap();
         let pieces = (t.chat.unwrap())
-            .write(
-                &request(&[(Role::User, "<doclang> [<ocr>]")]),
-                |_, _, _| Ok(()),
-            )
+            .write(&request(&[(Role::User, "<doclang> [<ocr>]")]), |_, _, _| {
+                Ok(())
+            })
             .unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
         let _ = pieces.encode(|run| {

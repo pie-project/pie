@@ -19,7 +19,9 @@ pub fn build(
 ) -> Result<Prompt, String> {
     let vision = t.vision.as_ref();
     build_with(req, t, bos, encode, |bytes, opening| {
-        vision.ok_or("this model reads no pictures")?.stills(bytes, opening)
+        vision
+            .ok_or("this model reads no pictures")?
+            .stills(bytes, opening)
     })
 }
 

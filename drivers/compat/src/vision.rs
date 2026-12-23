@@ -625,7 +625,9 @@ impl Vision {
         let canvas = page
             .resize(cols * window + edge, rows * window + edge, self.filter)
             .map_err(|e| format!("image: {e}"))?;
-        let at = |v: u32| i32::try_from(v * window).map_err(|_| "image: a picture too large".to_string());
+        let at = |v: u32| {
+            i32::try_from(v * window).map_err(|_| "image: a picture too large".to_string())
+        };
         let laid = media::Lay::At(media::Strided {
             offset: first,
             stride: whole.grid().w,
@@ -668,7 +670,9 @@ impl Vision {
             .into_iter()
             .chain([whole])
             .zip(&mosaic.laid)
-            .map(|(still, &(offset, stride))| (still, media::Lay::At(media::Strided { offset, stride })))
+            .map(|(still, &(offset, stride))| {
+                (still, media::Lay::At(media::Strided { offset, stride }))
+            })
             .collect();
         let run = media::Stills {
             rows: mosaic.rows,
