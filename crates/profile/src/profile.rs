@@ -599,7 +599,7 @@ impl Registry {
         let mut unreported = None;
         let mut out = Vec::with_capacity(rungs.len());
         let mut keep = |rung: Rung, out: &mut Vec<Rung>| {
-            if rung.region.is_subset(&covered, &space) {
+            if rung.region.is_subset(&covered) {
                 return;
             }
             let partial = matches!(rung.pick, Pick::Alternative { index, .. }
@@ -646,7 +646,7 @@ impl Registry {
         }
         if let Some(name) = unreported
             && !matches!(spec.shape, crate::spec::Shape::Flag)
-            && !crate::region::Region::full(&space).is_subset(&covered, &space)
+            && !crate::region::Region::full(&space).is_subset(&covered)
         {
             return Err(format!(
                 "`{}` reads `{name}`, which this device does not report, and picks nothing without it",
