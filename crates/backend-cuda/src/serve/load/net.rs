@@ -514,6 +514,12 @@ pub(super) fn seats(ours: Option<u32>, main: u32, prompt: u32) -> Seats {
 /// counts only below what a request could be refused for: main's, or
 /// `bar` ([`pages_bar`]) where that is less (a few pages fewer on a load
 /// whose lanes keep little turn no request away).
+/// The least of a cache room of `bytes` another counts as holding as much:
+/// within 2% of it.
+pub(super) fn within(bytes: u64) -> u64 {
+    bytes - bytes / 50
+}
+
 pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
     let mut lower = Vec::new();
     for (reading, admits) in &main.readings {
@@ -535,7 +541,7 @@ pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {
             lower.push(format!("{what}, {own} against main's {main}"));
         }
     }
-    if ours.room < main.room.min(bar) {
+    if ours.room < within(main.room.min(bar)) {
         lower.push(format!(
             "cache room, {} MiB against main's {} MiB (the bar, {} MiB)",
             ours.room >> 20,
@@ -612,6 +618,18 @@ mod tests {
         assert_eq!(seats(None, 0, 512), Seats::Neither);
         // (the scratch main leaves uncounted takes its whole room)
         assert_eq!(left_by_main(4096 << 20, 6000 << 20, 1000 << 20), 0);
+    }
+
+    /// A cache room within 2% of the uniform plan's holds as much: qwen3_asr
+    /// on an L40S, the voxel fit's 21868 MiB against 21908, keeps its own
+    /// plan (a 500 s clip, not the uniform plan's 47.5 s); csm's 20900
+    /// against 22024 does not.
+    #[test]
+    fn a_cache_room_within_two_percent_holds_as_much() {
+        let mib = |n: u64| n << 20;
+        let at = |room: u64| Served { room, ..served() };
+        assert_eq!(worse(&at(mib(21868)), &at(mib(21908)), u64::MAX), None);
+        assert!(worse(&at(mib(20900)), &at(mib(22024)), u64::MAX).is_some());
     }
 
     /// The net takes main's fit where the load's own serves less on any

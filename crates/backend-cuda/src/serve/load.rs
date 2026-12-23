@@ -685,7 +685,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let lay = |tokens: u32,
                voxels: &Option<poem_compiler::VoxelLadder>,
                net: bool|
-     -> std::result::Result<(u64, u32, u64), String> {
+     -> std::result::Result<(u64, u32, u64, u64), String> {
         let windowed = Paging::of(boot.page_size, boot.context, boot.slots, 1)
             .ok()
             .and_then(|paging| {
@@ -697,66 +697,94 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         let compiled =
             poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)
                 .map_err(|e| e.to_string())?;
-        let bytes = compiled
-            .arena_bytes()
-            .saturating_add(if net {
-                net::voxel_scratch(&boot.trace, &compiled, &budgets, &packs)
-            } else {
-                voxel_scratch(
-                    &boot.trace,
-                    &compiled,
-                    &budgets,
-                    &packs,
-                    kernels_at(),
-                    snapshots,
-                    &stated_asks,
-                )
-            })
-            .saturating_add(
-                crate::inputs::attention_workspace_bytes(
-                    &budget,
-                    engine.fire_lanes_of(budget.max_lanes),
-                    boot.page_size,
-                    &facts,
-                    &device_info,
-                    toggles,
-                    &crate::exports::schedule_streams(&boot.trace, &compiled),
-                )
-                .map_err(|e| e.to_string())?,
-            )
-            .saturating_add(crate::inputs::index_scores_bytes(
+        let arena = compiled.arena_bytes();
+        let scratch = if net {
+            net::voxel_scratch(&boot.trace, &compiled, &budgets, &packs)
+        } else {
+            voxel_scratch(
                 &boot.trace,
-                tokens,
-                boot.context,
-            ))
-            .saturating_add(windowed)
-            // (and, in the voxel fit's own plan, what the refit counts of a
-            // fire once the weights are down, so the fit promises no top it
-            // takes back: the planes its dense gemms decode, bounded by
-            // their stated formats, and the readout's indices, eight bytes
-            // a lane and row)
-            .saturating_add(if derive_voxels && !net {
-                (room::decoded_weight_planes(
-                    &boot.trace,
-                    &compiled,
-                    room::stated_elements(&boot.trace, decodes_dense(&boot.trace, &compiled)),
-                )
-                .iter())
-                .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
-                .fold(0, u64::saturating_add)
-                .saturating_add(
-                    u64::from(budget.max_lanes)
-                        .saturating_mul(u64::from(tokens))
-                        .saturating_mul(8),
-                )
-            } else {
-                0
-            });
+                &compiled,
+                &budgets,
+                &packs,
+                kernels_at(),
+                snapshots,
+                &stated_asks,
+            )
+        };
+        let attention = crate::inputs::attention_workspace_bytes(
+            &budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            boot.page_size,
+            &facts,
+            &device_info,
+            toggles,
+            &crate::exports::schedule_streams(&boot.trace, &compiled),
+        )
+        .map_err(|e| e.to_string())?;
+        let scores = crate::inputs::index_scores_bytes(&boot.trace, tokens, boot.context);
+        let bytes = arena
+            .saturating_add(scratch)
+            .saturating_add(attention)
+            .saturating_add(scores)
+            .saturating_add(windowed);
+        // What else a fire of the voxel fit's plans takes once the weights
+        // are down and arming has fired them, counted alike in both plans:
+        // the planes its dense gemms decode (bounded by their stated
+        // formats), the readout's indices (eight bytes a lane and row), the
+        // recurrences' extended run (`store::rs::extended_run_bytes`). The
+        // graph bodies are held apart ([`Baked::bodies_cap`]). The inputs' reserve and the lane
+        // arenas (a few hundred MiB) are laid after the fit from what it
+        // does not know, alike for both plans, and are not counted. The
+        // voxel fit's own plan is sized beside them; the uniform plan keeps
+        // main's working set, and only what it is compared by drops by
+        // them.
+        let extras = if derive_voxels {
+            (room::decoded_weight_planes(
+                &boot.trace,
+                &compiled,
+                room::stated_elements(&boot.trace, decodes_dense(&boot.trace, &compiled)),
+            )
+            .iter())
+            .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
+            .fold(0, u64::saturating_add)
+            .saturating_add(
+                u64::from(budget.max_lanes)
+                    .saturating_mul(u64::from(tokens))
+                    .saturating_mul(8),
+            )
+            .saturating_add(
+                crate::store::rs::extended_run_bytes(&boot.trace, tokens)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            0
+        };
+        let bytes = if net {
+            bytes
+        } else {
+            bytes.saturating_add(extras)
+        };
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
         let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
-        Ok((bytes, launches, seat))
+        if boot.knobs.diagnostics.arm_trace && derive_voxels {
+            eprintln!(
+                "[arm-trace] fit term at {tokens} tokens ({}, {} rows): arena {} MiB, scratch {} \
+                 MiB, attention {} MiB, index scores {} MiB, windowed {} MiB, extras {} MiB, \
+                 seat {} MiB",
+                if net { "uniform" } else { "own" },
+                voxels.as_ref().map_or(0, |ladder| ladder.max_voxels),
+                arena >> 20,
+                scratch >> 20,
+                attention >> 20,
+                scores >> 20,
+                windowed >> 20,
+                extras >> 20,
+                seat >> 20,
+            );
+        }
+        Ok((bytes, launches, seat, extras))
     };
-    type Laid = std::result::Result<(u64, u32, u64), String>;
+    type Laid = std::result::Result<(u64, u32, u64, u64), String>;
     let laid_memo: std::sync::Mutex<std::collections::HashMap<LaidKey, Laid>> =
         std::sync::Mutex::default();
     let laid_by = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool| -> Laid {
@@ -786,7 +814,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     // The voxel inputs' rows a fire of `tokens` at `voxels` lays.
     let seat_of = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
-        laid(tokens, voxels).map_or(u64::MAX, |(.., seat)| seat)
+        laid(tokens, voxels).map_or(u64::MAX, |(_, _, seat, _)| seat)
     };
     let net_working = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
         laid_by(tokens, voxels, true).map_or(u64::MAX, |(bytes, ..)| bytes)
@@ -811,7 +839,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // a long context is dozens of them, laid side by side.
             let asked_rungs = budget_at(asked_tokens).buckets;
             let plans = side_by_side(&asked_rungs, |&rung| {
-                laid_by(rung, &voxels, net).map(|(bytes, launches, _)| (bytes, launches))
+                laid_by(rung, &voxels, net).map(|(bytes, launches, ..)| (bytes, launches))
             });
             for (rung, plan) in asked_rungs.into_iter().zip(plans) {
                 let plan = plan.map_err(|why| crate::top::no_plan(&why));
@@ -1686,8 +1714,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // load's ledger at main's top and rows)
             let at = Some(bounded(ladder.at(rows), &bounds, &classes));
             let counted = net_working(*tokens, &at);
+            // (and the extras both plans take once armed, which main's
+            // working set does not count: what it is compared by is what
+            // main really leaves, its bodies held 0)
+            let extras = laid_by(*tokens, &at, true).map_or(0, |(.., extras)| extras);
             let laid = match working(*tokens, &at) {
-                u64::MAX => counted,
+                u64::MAX => counted.saturating_add(extras),
                 laid => laid,
             };
             // (main's lane carries its text whole beside its patches: the
@@ -1705,7 +1737,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             );
             // (what the pool takes of main's plan: its claim, as main's
             // own pool step sees it, before the scratch it leaves uncounted)
-            let claimed = served.room;
+            let claimed = served.room.saturating_sub(extras);
             served.room = net::left_by_main(served.room, laid, counted);
             let stated: Vec<(String, u32)> = (silent_passes.iter())
                 .filter_map(|pass| pass.stated.clone())
@@ -1822,6 +1854,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // no choice between the fits: a group's ranks take the uniform fit
     // without comparing, each by its own room, as main's ranks do.
     let across = boot.world.size > 1 || boot.expert.size > 1;
+    // (what arming's bodies may take of the pool, where the voxel fit's own
+    // plan is taken beside the uniform one's: [`Baked::bodies_cap`])
+    let bodies_cap = std::cell::Cell::new(None);
     let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
         (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
             tracing::info!(
@@ -1965,7 +2000,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     ))
                 };
                 match lower {
-                    None => (tokens, voxels, slots, seated, false, riding),
+                    None => {
+                        // (the bodies of a plan taken beside the uniform
+                        // one's are held to what leaves the pool that
+                        // one's cache, within the margin it is compared at)
+                        bodies_cap.set(Some(ours.room.saturating_sub(net::within(main.room))));
+                        (tokens, voxels, slots, seated, false, riding)
+                    }
                     Some(lower) => {
                         tracing::warn!(
                             "the voxel fit is not taken: {lower}; this load is served main's fit \
@@ -2174,6 +2215,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     Ok(Baked {
         anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        bodies_cap: bodies_cap.get(),
         least,
         netted: net_taken,
         banks_beside: banks > 0,
@@ -2225,6 +2267,7 @@ impl Shell {
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
             anchor_run,
+            bodies_cap,
             least,
             netted,
             banks_beside,
@@ -3541,7 +3584,20 @@ impl Shell {
         shell.lay_workspace()?;
         // Arming is allowed what the fit held the bodies: a record's figure,
         // or all the card has past the least range.
-        shell.bodies_mem = usize::try_from(fitted.bodies).unwrap_or(usize::MAX);
+        let bodies = match bodies_cap {
+            Some(cap) if cap < fitted.bodies => {
+                tracing::info!(
+                    "the graph bodies are held to {} MiB of the {} MiB the fit leaves them: what \
+                     the voxel fit's plan has past the uniform plan's cache; a composition past \
+                     it fires eagerly",
+                    cap >> 20,
+                    fitted.bodies >> 20,
+                );
+                cap
+            }
+            _ => fitted.bodies,
+        };
+        shell.bodies_mem = usize::try_from(bodies).unwrap_or(usize::MAX);
         Ok(Staged {
             shell,
             rank: boot.world.rank,
@@ -3741,6 +3797,12 @@ pub(super) struct Baked {
     /// The run the unfused leg's products are laid at a stream
     /// ([`room::Kernels::anchor_run`]).
     pub(super) anchor_run: u64,
+    /// The most arming's bodies may take where the voxel fit's own plan is
+    /// taken beside the uniform one's: its room past what leaves the pool
+    /// the uniform plan's cache (net of every term both count, its bodies
+    /// held 0), so the bodies spend only what the uniform plan would not
+    /// have had; `None` where the bodies take what the fit leaves them.
+    pub(super) bodies_cap: Option<u64>,
     /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
     /// the inputs as seated fire a lane; 0 for a load seating none.
     pub(super) least: u32,
