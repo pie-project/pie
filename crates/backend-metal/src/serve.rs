@@ -2052,6 +2052,8 @@ impl PreparedLoad<'_> {
                     span_bytes: rung.span_bytes,
                     why: engine::load::TopWhy::OnlyFeasible,
                 }
+            } else if boot.voxels.is_some() {
+                crate::top::widest(&rungs, u64::from(part_chunks) * rows.chunk_bytes)?
             } else {
                 crate::top::choose(
                     &rungs,

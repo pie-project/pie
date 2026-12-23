@@ -317,7 +317,9 @@ fn fault(fault: Fault) -> Error {
             room,
             detail: why,
         },
-        Fault::Residency(_) | Fault::RingShort { .. } => Error::Impossible(fault.to_string()),
+        Fault::Residency(_) | Fault::RingShort { .. } | Fault::SpanPast { .. } => {
+            Error::Impossible(fault.to_string())
+        }
     }
 }
 
@@ -895,7 +897,7 @@ impl Engine for Metal {
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
 
-        let (memory, caches) = {
+        let (memory, caches, one_buffer) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.load_memory(),
@@ -903,6 +905,7 @@ impl Engine for Metal {
                 device
                     .hold_resident(std::iter::empty(), true)
                     .map_err(fault)?,
+                crate::store::pool::part_cap(&device),
             )
         };
         // Dense weights always live in device memory, and so does every
@@ -972,6 +975,10 @@ impl Engine for Metal {
         let asked = budgets.max_tokens;
         let fit_patches = budgets.max_patches.is_none() && !trace.facts.split_picture_rows;
         let mut cut: Option<engine::chunk::FitShort> = None;
+        // What a fitted voxel load's span lays past what its fit counts (the
+        // kernel scratch plane, the token inputs), taken off the fit's room
+        // once a load laid it past one buffer.
+        let mut uncounted = 0u64;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
         let least_sequence = demand(page_size.max(1)).map_err(fault)?;
@@ -984,8 +991,12 @@ impl Engine for Metal {
         };
         let mut shell = loop {
             let (mut prepared, patch_rows) = loop {
-                let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
-                let mut fitted = poem_compiler::fit_voxels(
+                // What a fire may lay beside the weights and one sequence:
+                // the frame caches a load fits (no stated slots) take the
+                // other half, and the span lies in one buffer.
+                let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
+                let room = if slots == 0 { beside / 2 } else { beside };
+                let mut fitted = crate::voxels::fit(
                     &trace,
                     poem_compiler::Budgets {
                         tokens: bake_budgets(&budgets, &trace),
@@ -998,8 +1009,14 @@ impl Engine for Metal {
                         ),
                     },
                     &DeviceProfile::default(),
-                    room,
-                );
+                    room.min(one_buffer.saturating_sub(uncounted)),
+                    u64::from(frames_in_flight.max(1)),
+                    MIN_FITTED_FORWARD_TOKENS,
+                )
+                .map_err(fault)?;
+                budgets.max_tokens = fitted.tokens.max_tokens;
+                budgets.max_lanes = fitted.tokens.max_lanes;
+                budgets.buckets.clone_from(&fitted.tokens.buckets);
                 let slots = match slots {
                     0 => poem_compiler::fit_frame_slots(
                         &trace,
@@ -1089,6 +1106,12 @@ impl Engine for Metal {
                     cut = Some(short);
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
+                }
+                Err(Fault::SpanPast { over, .. })
+                    if budgets.max_voxels.is_none() && uncounted < one_buffer =>
+                {
+                    uncounted += over.max(uncounted);
+                    tracing::warn!(uncounted, "the voxel rows cut to a span one buffer holds");
                 }
                 Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
                     if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
