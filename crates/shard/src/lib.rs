@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+mod packing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
