@@ -417,6 +417,17 @@ impl ResidencyPlanner {
         }
     }
 
+    /// `pid`'s fires held for room, and behind one or given back.
+    #[cfg(test)]
+    pub(crate) fn held_tokens(&self, pid: ProcessId) -> (u32, u32) {
+        self.with_inner(|inner| {
+            inner
+                .procs
+                .get(&pid)
+                .map_or((0, 0), |proc| (proc.room_held, proc.behind_held))
+        })
+    }
+
     /// Whether a fire of `pid` is held short of device room.
     #[must_use]
     pub fn room_held(&self, pid: ProcessId) -> bool {

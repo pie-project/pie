@@ -327,3 +327,51 @@ fn a_parked_record_a_fire_reads_goes_once_it_is_read() {
         assert_eq!(rs.swapped_units(&sets), freed);
     }
 }
+
+/// A fire held out of the engine while its process is away gives back its
+/// touch of its set's record ([`RsStore::park_fire`]): the eviction
+/// suspends the record at once, where one still touched is left for the
+/// fire to settle, and the restore brings it back under its id, which the
+/// fire, taken back, names as before.
+#[test]
+fn a_parked_fire_s_record_is_suspended_and_comes_back_under_its_id() {
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        // Not parked: left for the fire.
+        let touched = warm(&mut rs, 8);
+        let on_its_way = prepare(&mut rs, touched, 8).unwrap();
+        let freed = rs.vm_suspend(&HashSet::from([touched]));
+        assert!(rs.vm_suspended_units().is_zero(), "touched, it stays");
+        settle(&mut rs, on_its_way.txn);
+        assert_eq!(rs.vm_suspended_units(), freed);
+
+        let ws = warm(&mut rs, 8);
+        let sets = HashSet::from([ws]);
+        let record = rs.folded_slot(ws).unwrap();
+        let held = prepare(&mut rs, ws, 8).unwrap();
+        let seqs = held.txn.as_ref().unwrap().seqs().to_vec();
+        rs.park_fire(&seqs, &[]);
+        let before = rs.vm_suspended_units();
+        let freed = rs.vm_suspend(&sets);
+        assert!(!freed.is_zero());
+        assert_eq!(
+            rs.vm_suspended_units(),
+            before.add(freed),
+            "given back, its record goes at once"
+        );
+        let mut grant = rs.reserve(freed).unwrap();
+        rs.vm_prepare_restore(&sets, &mut grant).unwrap();
+        rs.vm_commit_restore(&sets);
+        rs.release_reservation(grant);
+        assert_eq!(rs.vm_suspended_units(), before, "back");
+        rs.unpark_fire(&seqs, &[]);
+        assert_eq!(rs.folded_slot(ws).unwrap(), record, "under its id");
+        // Taken back, it touches its record again: a suspend leaves it.
+        let freed = rs.vm_suspend(&sets);
+        assert_eq!(rs.vm_suspended_units(), before, "touched again, it stays");
+        settle(&mut rs, held.txn);
+        assert_eq!(rs.vm_suspended_units(), before.add(freed));
+    }
+}

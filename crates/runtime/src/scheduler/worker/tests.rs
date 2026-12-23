@@ -2,6 +2,7 @@ use super::*;
 use ::engine::Engine;
 
 mod cancelled_launch;
+mod give_back;
 
 struct PanickingEngine;
 
@@ -213,6 +214,7 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
         queued: std::time::Instant::now(),
         lora_program: false,
         room_held: None,
+        give_back: None,
         logical_fire_id: fire,
         request: crate::engine::FireRequest::one(crate::engine::fire::lane_of(
             slot,
@@ -283,6 +285,8 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
         later: Vec::new(),
         room_after: None,
         held_at: None,
+        away: false,
+        behind: Vec::new(),
     };
     let mut held = vec![batch(7), batch(8)];
     let mut pending = PendingQueue::default();
@@ -300,7 +304,7 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
             })
             .collect()
     };
-    BatchScheduler::hold_behind(&mut held, &mut pending);
+    BatchScheduler::hold_behind(&mut held, &mut pending, 0);
     assert_eq!(fires(&pending), [10], "another pipeline's goes meanwhile");
     assert!(BatchScheduler::release_held(
         &mut held,
@@ -327,6 +331,7 @@ fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
         prelaunch_state_copy: Some(StateCopy::default()),
         frame: None,
         room_held: None,
+        give_back: None,
     };
     let mut pending = PendingQueue::default();
     BatchScheduler::queue_attempt(&mut pending, request);
@@ -484,6 +489,8 @@ fn held_batch(
         // Short of room, it waits: no landing comes past this count.
         room_after: waits.then_some(u64::MAX),
         held_at: None,
+        away: false,
+        behind: Vec::new(),
     }
 }
 
@@ -725,6 +732,7 @@ fn a_fire_held_after_its_process_left_leaves_too() {
     let leave = |terminated: &mut HashSet<ProcessId>, pid| {
         BatchScheduler::enqueue_item(
             &mut PendingQueue::default(),
+            &mut Vec::new(),
             terminated,
             &mut InFlightControls::default(),
             &HashMap::new(),

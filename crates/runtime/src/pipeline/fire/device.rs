@@ -545,6 +545,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         "a lane whose fold the device counts asks for its report"
     );
     rs::apply_shared(&mut req, stores.shared.as_ref(), Some(&rs_prepared));
+    let give_back = super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
     let submit_error = crate::scheduler::submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
         &scheduler,
         req,
@@ -557,6 +558,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         rs_copy,
         frame,
         lora_program,
+        Some(give_back.clone()),
     )
     .err()
     .map(|error| format!("{error:#}"));
@@ -571,6 +573,7 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         part.kvtxn.retire_on(&completion);
     }
     mark_device_folds(&stores, &completion, &mut parts);
+    super::note_device_folds(&give_back, &parts);
     unsettle(&stores, &completion, &mut parts);
     if let Some(ask) = rung_ask {
         ask.until_settled(&completion);

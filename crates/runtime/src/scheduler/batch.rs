@@ -1051,6 +1051,7 @@ mod tests {
             prelaunch_state_copy: None,
             frame: None,
             room_held: None,
+            give_back: None,
         })
     }
 

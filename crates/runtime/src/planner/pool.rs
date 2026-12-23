@@ -1465,6 +1465,21 @@ impl RegistryPool {
 }
 
 impl PoolPort for RegistryPool {
+    /// Where the pool's pages keep their ids across a move (the shard
+    /// swaps them, [`super::exec::vm_backed`]) a fire held out of the
+    /// engine finds its pages and records where it left them once its
+    /// process is back; elsewhere none is given back.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let stores = crate::store::registry::get(self.model, self.engine);
+        if !super::exec::vm_backed(self.engine, &stores) {
+            return Box::pin(std::future::ready(0));
+        }
+        Box::pin(crate::scheduler::give_back_held(self.engine, pid))
+    }
+
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
             pages: self.device_stats(),

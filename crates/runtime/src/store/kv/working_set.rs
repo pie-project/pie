@@ -70,47 +70,121 @@ impl KvLifecycle {
     }
 
     fn acquire_fire_lease(this: &Arc<Self>) -> Result<KvFireLease, FireLeaseError> {
-        if this.release_requested.load(Ordering::Acquire) {
+        this.count_lease()?;
+        Ok(KvFireLease {
+            lifecycle: Arc::clone(this),
+            held: Arc::new(Mutex::new(LeaseHeld::Counted)),
+        })
+    }
+
+    /// Counts a fire's lease, unless the set is fenced or let go.
+    fn count_lease(&self) -> Result<(), FireLeaseError> {
+        if self.release_requested.load(Ordering::Acquire) {
             return Err(FireLeaseError::Released);
         }
-        this.active_fire_leases.fetch_add(1, Ordering::SeqCst);
-        let refused = if this.release_requested.load(Ordering::Acquire) {
+        self.active_fire_leases.fetch_add(1, Ordering::SeqCst);
+        let refused = if self.release_requested.load(Ordering::Acquire) {
             Some(FireLeaseError::Released)
-        } else if this.suspend_fence.load(Ordering::SeqCst) {
+        } else if self.suspend_fence.load(Ordering::SeqCst) {
             Some(FireLeaseError::Fenced)
         } else {
             None
         };
         if let Some(refusal) = refused {
-            let previous = this.active_fire_leases.fetch_sub(1, Ordering::SeqCst);
-            debug_assert!(previous > 0);
-            this.maybe_release();
-            if previous == 1 {
-                this.quiesced.notify_waiters();
-            }
+            self.uncount_lease();
             return Err(refusal);
         }
-        Ok(KvFireLease {
-            lifecycle: Arc::clone(this),
-        })
+        Ok(())
     }
+
+    fn uncount_lease(&self) {
+        let previous = self.active_fire_leases.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0);
+        if previous == 1 {
+            self.maybe_release();
+            self.quiesced.notify_waiters();
+        }
+    }
+}
+
+/// Whether a fire's lease is counted on its set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseHeld {
+    Counted,
+    /// Given back while its fire is held out of the engine
+    /// ([`KvLeaseBack::give`]).
+    Given,
+    /// Its fire is done with it.
+    Dropped,
 }
 
 pub struct KvFireLease {
     lifecycle: Arc<KvLifecycle>,
+    held: Arc<Mutex<LeaseHeld>>,
+}
+
+impl KvFireLease {
+    /// What gives this lease back while its fire is held out of the engine,
+    /// and takes it again.
+    #[must_use]
+    pub fn back(&self) -> KvLeaseBack {
+        KvLeaseBack {
+            lifecycle: Arc::downgrade(&self.lifecycle),
+            held: Arc::clone(&self.held),
+        }
+    }
 }
 
 impl Drop for KvFireLease {
     fn drop(&mut self) {
-        let previous = self
-            .lifecycle
-            .active_fire_leases
-            .fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(previous > 0);
-        if previous == 1 {
-            self.lifecycle.maybe_release();
-            self.lifecycle.quiesced.notify_waiters();
+        let mut held = self.held.lock().unwrap();
+        let counted = *held == LeaseHeld::Counted;
+        *held = LeaseHeld::Dropped;
+        drop(held);
+        if counted {
+            self.lifecycle.uncount_lease();
         }
+    }
+}
+
+/// A fire's lease seen from where its fire is held: given back, its set
+/// waits on it no more (an eviction's quiesce goes on); taken again, it
+/// counts as before. Taken again only where a lease would be granted anew:
+/// a set fenced for an eviction, or let go, refuses it.
+#[derive(Clone)]
+pub struct KvLeaseBack {
+    lifecycle: Weak<KvLifecycle>,
+    held: Arc<Mutex<LeaseHeld>>,
+}
+
+impl KvLeaseBack {
+    /// Gives the lease back. Whether it was counted.
+    pub fn give(&self) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if *held != LeaseHeld::Counted {
+            return false;
+        }
+        *held = LeaseHeld::Given;
+        drop(held);
+        if let Some(lifecycle) = self.lifecycle.upgrade() {
+            lifecycle.uncount_lease();
+        }
+        true
+    }
+
+    /// Takes a lease given back again; one never given back, or done
+    /// with, stands as it is.
+    pub fn retake(&self) -> Result<(), FireLeaseError> {
+        let mut held = self.held.lock().unwrap();
+        if *held != LeaseHeld::Given {
+            return Ok(());
+        }
+        let Some(lifecycle) = self.lifecycle.upgrade() else {
+            return Err(FireLeaseError::Released);
+        };
+        lifecycle.count_lease()?;
+        *held = LeaseHeld::Counted;
+        Ok(())
     }
 }
 
