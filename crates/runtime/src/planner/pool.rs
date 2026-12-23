@@ -783,6 +783,16 @@ pub trait PoolPort: Send + Sync + 'static {
     fn reclaim_idle(&self, short: IdleShort) -> IdleReclaim;
     /// Called until it frees nothing, without freeing them.
     fn reclaimable_idle(&self) -> u32;
+    /// Takes `pid`'s fires held for room back out of their batches, what its
+    /// pipelines queued behind them too, their leases given back; they go
+    /// again once it is resident again. How many, 0 where none was held.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let _ = pid;
+        Box::pin(std::future::ready(0))
+    }
     /// Whether idle cache may hold device room, read without counting it.
     fn holds_idle(&self) -> bool {
         self.reclaimable_idle() > 0

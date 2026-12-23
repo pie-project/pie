@@ -37,6 +37,9 @@ const DEMOTE: ProcessId = ProcessId::max();
 
 pub struct ResidencyPlanner {
     pub(super) inner: parking_lot::Mutex<Inner>,
+    /// The processes whose held fires were taken back
+    /// ([`Self::take_back_a_held_fire`]).
+    pub(super) took_back: parking_lot::Mutex<super::in_flight::TookBack>,
     /// The head's need read this pass ([`Self::head_room`]), by the pass,
     /// the head and the pages gathered: the step, the map, the wants and
     /// the stall line read it once a pass, not once each.
@@ -164,6 +167,7 @@ impl ResidencyPlanner {
         })));
         Self {
             inner: parking_lot::Mutex::new(Inner::default()),
+            took_back: parking_lot::Mutex::default(),
             need_cache: parking_lot::Mutex::new(None),
             events: AtomicU64::new(0),
             force_moves: AtomicBool::new(false),
@@ -480,7 +484,10 @@ impl ResidencyPlanner {
             loop {
                 // With no one queued it sleeps until a poke (an enqueue
                 // pokes, so the first waiter is seen at once).
-                if planner.returns.waiters.load(Ordering::Acquire) == 0 {
+                // Nor with fires held for room, which wait in no queue.
+                if planner.returns.waiters.load(Ordering::Acquire) == 0
+                    && !planner.with_inner(|inner| inner.procs.values().any(|p| p.room_held > 0))
+                {
                     notify.notified().await;
                     planner.plan();
                     continue;
@@ -527,6 +534,7 @@ impl ResidencyPlanner {
             // the room it planned on, never a change that plans again.
             self.quiet_unplanned();
         }
+        self.take_back_a_held_fire();
         self.say_held_in_flight();
         self.report_short();
         self.note_lapsed_fires();
