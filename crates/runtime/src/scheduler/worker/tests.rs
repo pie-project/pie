@@ -266,6 +266,192 @@ fn worker_every_case() {
     a_launch_passed_over_holds_another_pipeline_s_later_one_on_its_set();
     a_launch_passed_over_for_its_set_holds_its_pipeline_s_later_ones();
     a_launch_behind_a_held_fire_holds_another_pipeline_s_later_one_on_its_set();
+    a_launch_released_behind_another_s_fire_waits_for_a_lower_one_of_its_set();
+    batches_holding_each_other_s_later_fires_wait_only_on_lower_ones();
+    batches_released_together_go_in_their_fires_order_over_pipelines();
+    a_launch_asked_after_a_lower_one_of_its_set_went_back_goes_back_too();
+}
+
+/// The fires of `pending`, in the order they stand.
+fn fires_in_order(pending: &PendingQueue) -> Vec<u64> {
+    pending
+        .iter()
+        .filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A batch holding 811 of one pipeline on set T with 812 of it on S
+/// behind, and one after it holding 810 of another on S, both with room:
+/// nothing waits, and 810 goes ahead of 812, whose set it fires on first,
+/// as the fires were made.
+fn batches_released_together_go_in_their_fires_order_over_pipelines() {
+    let engine = 9_993;
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let (s, t) = (map.insert(()), map.insert(()));
+    let (p, q) = (ProcessId::from_u128(85), ProcessId::from_u128(86));
+    let mut held = vec![
+        held_batch(
+            [on_set(held_fire(811, q), t)],
+            vec![QueuedItem::Launch(QueuedLaunch::new(on_set(
+                held_fire(812, q),
+                s,
+            )))],
+            false,
+        ),
+        held_batch([on_set(held_fire(810, p), s)], Vec::new(), false),
+    ];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_in_order(&pending), [810, 811, 812]);
+    assert!(held.is_empty());
+}
+
+/// 810 of one pipeline on S is held for room. Released: 814 of a second
+/// pipeline on T (its batch held first), and a batch of 811 of a third on
+/// U with 812 of it on S and T behind. 811 goes; 812 goes back behind
+/// 810, and 814, made after 812 and firing on T, goes back behind 812,
+/// not out ahead of it. Once 810 has room, all go in order.
+fn a_launch_asked_after_a_lower_one_of_its_set_went_back_goes_back_too() {
+    let engine = 9_993;
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let (s, t, u) = (map.insert(()), map.insert(()), map.insert(()));
+    let (p, q, r) = (
+        ProcessId::from_u128(87),
+        ProcessId::from_u128(88),
+        ProcessId::from_u128(89),
+    );
+    let mut both = held_fire(812, q);
+    let lane = both.request.lanes[0].clone();
+    both.request.lanes.push(lane);
+    both.request.lanes[0].ws = Some(s);
+    both.request.lanes[1].ws = Some(t);
+    let mut held = vec![
+        held_batch([on_set(held_fire(810, p), s)], Vec::new(), true),
+        held_batch([on_set(held_fire(814, r), t)], Vec::new(), false),
+        held_batch(
+            [on_set(held_fire(811, q), u)],
+            vec![QueuedItem::Launch(QueuedLaunch::new(both))],
+            false,
+        ),
+    ];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_in_order(&pending),
+        [811],
+        "814 does not go ahead of 812 on T"
+    );
+    assert_eq!(held.len(), 1);
+    assert_eq!(later_fires(&held[0]), [812, 814]);
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_in_order(&pending), [810, 812, 814]);
+    assert!(held.is_empty());
+}
+
+/// 810 of one pipeline on set S is held for room. Another batch holds 811
+/// of a second pipeline on set T, and 812 of that pipeline on S waits
+/// behind 811 (in its `later`). That batch goes: 811 goes with it, and 812
+/// goes back behind 810, whose set it fires on, not out ahead of it. Once
+/// 810 goes, 812 goes after it.
+fn a_launch_released_behind_another_s_fire_waits_for_a_lower_one_of_its_set() {
+    let engine = 9_993;
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let (s, t) = (map.insert(()), map.insert(()));
+    let (p, q) = (ProcessId::from_u128(81), ProcessId::from_u128(82));
+    let mut held = vec![
+        held_batch([on_set(held_fire(810, p), s)], Vec::new(), true),
+        held_batch(
+            [on_set(held_fire(811, q), t)],
+            vec![QueuedItem::Launch(QueuedLaunch::new(on_set(
+                held_fire(812, q),
+                s,
+            )))],
+            false,
+        ),
+    ];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_by_pipeline(&pending),
+        HashMap::from([(q, vec![811])]),
+        "812 does not go ahead of 810 on S"
+    );
+    assert_eq!(held.len(), 1);
+    assert_eq!(later_fires(&held[0]), [812], "it waits behind 810");
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let order: Vec<u64> = pending
+        .iter()
+        .filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [810, 812]);
+    assert!(held.is_empty());
+}
+
+/// 5088 of one pipeline is held for room with 5093 of another queued
+/// behind it; another batch holds 5090 of that other pipeline. Only a
+/// waiting fire with a lower id holds a fire back: 5090 goes, though a
+/// later fire of its pipeline waits, and 5093 then goes behind it once
+/// 5088 has room. Neither batch waits on the other.
+fn batches_holding_each_other_s_later_fires_wait_only_on_lower_ones() {
+    let engine = 9_993;
+    let (q, p) = (ProcessId::from_u128(83), ProcessId::from_u128(84));
+    let mut held = vec![
+        held_batch([held_fire(5088, q)], vec![queued_fire(5093, p)], true),
+        held_batch([held_fire(5090, p)], Vec::new(), false),
+    ];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_by_pipeline(&pending),
+        HashMap::from([(p, vec![5090])])
+    );
+    assert_eq!(held.len(), 1);
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_by_pipeline(&pending),
+        HashMap::from([(q, vec![5088]), (p, vec![5093])])
+    );
+    assert!(held.is_empty());
 }
 
 /// Fire 800 of p is held for room; the lane sent back a frame of 801 of p

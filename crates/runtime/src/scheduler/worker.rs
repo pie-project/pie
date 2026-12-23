@@ -965,6 +965,28 @@ impl HeldForPlacement {
             })
     }
 
+    /// Whether a fire it holds, or one waiting behind those, must go before
+    /// `request`: one with a lower id, of its pipeline or of a kv set it
+    /// names. What a waiting batch holds in `later` counts as what it
+    /// holds; only lower ids count, so a batch never waits on one that
+    /// waits on it (the ids are one counter over every pipeline). Asked by
+    /// a batch's release and by each launch it releases alike.
+    fn holds_earlier(&self, request: &PendingRequest) -> bool {
+        let later = self.later.iter().filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(&*launch.request),
+            _ => None,
+        });
+        self.requests
+            .iter()
+            .map(|held| &**held)
+            .chain(later)
+            .any(|held| {
+                held.logical_fire_id < request.logical_fire_id
+                    && ((held.pipeline_id.is_some() && held.pipeline_id == request.pipeline_id)
+                        || sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set)))
+            })
+    }
+
     /// Whether `request` waits behind a fire it holds: of its pipeline, or
     /// earlier of a kv set it names.
     fn holds_before(&self, request: &PendingRequest) -> bool {
