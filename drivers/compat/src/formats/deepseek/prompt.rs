@@ -4,7 +4,7 @@
 
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
 
-use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
+use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax, Unanswered};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -105,6 +105,12 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                     }
                     tokens.extend(turn);
                     seen_user = true;
+                    let next = messages.get(at + 1);
+                    if t.variant.unanswered == Unanswered::Cued
+                        && next.is_some_and(|m| m.role == Role::User)
+                    {
+                        tokens.extend(t.cue(Some(false), false).0);
+                    }
                 }
                 Role::Assistant => {
                     let calls: Vec<(String, String)> = m
@@ -166,37 +172,53 @@ mod tests {
     use super::super::{Specials, Variant};
     use super::*;
 
-    #[test]
-    fn a_system_turn_opens_marked_and_on_a_thinking_request_s_effort() {
-        const MARKS: [&str; 7] = [
-            "<｜begin▁of▁sentence｜>",
-            "<｜end▁of▁sentence｜>",
-            "<｜User｜>",
-            "<｜Assistant｜>",
-            "<｜System｜>",
-            "<think>",
-            "</think>",
-        ];
+    const MARKS: [&str; 7] = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜end▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜System｜>",
+        "<think>",
+        "</think>",
+    ];
+
+    /// The prompt `format` writes for `req`, spelled.
+    fn spelled(format: &str, req: &ChatRequest) -> String {
         let id = |literal: &str| Some(1000 + MARKS.iter().position(|m| *m == literal)? as u32);
-        let model = serde_json::json!({"format": "v41"});
+        let model = serde_json::json!({"format": format});
         let t = Template::new(
             |text| text.bytes().map(u32::from).collect(),
             Specials::find(id).unwrap(),
             Variant::stated(&model, &serde_json::json!({})).unwrap(),
         )
         .unwrap();
+        (build(req, &t).unwrap().tokens.iter())
+            .map(|&t| match t {
+                1000.. => MARKS[t as usize - 1000].to_string(),
+                t => char::from(t as u8).to_string(),
+            })
+            .collect()
+    }
+
+    /// As `encoding_dsv32.py` writes it.
+    #[test]
+    fn a_user_message_with_no_answer_is_cued_by_v3_2() {
+        let user = |text: &str| Message::text(Role::User, text);
+        let req = ChatRequest::new(vec![user("hi"), user("there")]);
+        assert_eq!(
+            spelled("v32", &req),
+            "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think><｜User｜>there<｜Assistant｜><think>"
+        );
+    }
+
+    #[test]
+    fn a_system_turn_opens_marked_and_on_a_thinking_request_s_effort() {
         let spelled = |system: Option<&str>, thinking| {
             let mut messages = vec![Message::text(Role::User, "hi")];
             messages.splice(0..0, system.map(|text| Message::text(Role::System, text)));
             let mut req = ChatRequest::new(messages);
             req.thinking = thinking;
-            let tokens = build(&req, &t).unwrap().tokens;
-            (tokens.iter())
-                .map(|&t| match t {
-                    1000.. => MARKS[t as usize - 1000].to_string(),
-                    t => char::from(t as u8).to_string(),
-                })
-                .collect::<String>()
+            spelled("v41", &req)
         };
         let effort = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough \
                       the reasoning)\n\n";

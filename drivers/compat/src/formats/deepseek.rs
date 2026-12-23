@@ -159,8 +159,7 @@ pub enum ThinkCue {
     Open,
     /// `<think>` for a request that thinks, `</think>` for one that does not
     /// and on every past turn (DeepSeek-V3.1 and later). `default` is for a
-    /// request that says neither. V3.2's, V4's and V4.1's prompts are checked on
-    /// plain turns only.
+    /// request that says neither.
     Switch { default: bool },
 }
 
@@ -176,6 +175,18 @@ pub enum ToolSyntax {
     None,
 }
 
+/// How a user message that another follows, no answer between them, is
+/// written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unanswered {
+    /// As a turn of its own.
+    #[default]
+    Turn,
+    /// As a turn of its own, an empty cue that thinks in none after it
+    /// (V3.2).
+    Cued,
+}
+
 /// Where the DeepSeek releases differ, as a route's `args` state it:
 /// `{ think_cue, think_default, tools }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +196,7 @@ pub struct Variant {
     /// A system message opens on `<｜System｜>`, and so does a thinking
     /// request's conversation, on its reasoning effort (V4.1).
     pub system_turn: bool,
+    pub unanswered: Unanswered,
 }
 
 /// What a model's `format` names.
@@ -192,7 +204,13 @@ const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
     ("r1_distill", Variant::of(ThinkCue::Open, ToolSyntax::None)),
-    // V3.2's too.
+    (
+        "v32",
+        Variant {
+            unanswered: Unanswered::Cued,
+            ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
+        },
+    ),
     (
         "v4",
         Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None),
@@ -212,6 +230,7 @@ impl Variant {
             think_cue,
             tools,
             system_turn: false,
+            unanswered: Unanswered::Turn,
         }
     }
 
