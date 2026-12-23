@@ -97,6 +97,8 @@ pub struct Variant {
     /// A request that says neither thinks (not Qwen 3.5's smallest, which
     /// think only where asked to).
     pub think_default: bool,
+    /// The template refuses a request that asks not to think (Qwen3.8 Max).
+    pub always_thinks: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
@@ -166,13 +168,12 @@ const FORMATS: &[Named] = &[
         ..qwen35()
     }),
     // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
-    ("qwen38", || Variant {
-        preserve_thinking: true,
-        reasoning_effort: true,
-        ..qwen35()
-    }),
-    // Ornith 1.5's too.
+    ("qwen38", qwen38),
     ("qwen38_max", || Variant {
+        always_thinks: true,
+        ..qwen38()
+    }),
+    ("ornith15", || Variant {
         preserve_thinking: true,
         ..qwen35()
     }),
@@ -193,12 +194,21 @@ fn qwen35() -> Variant {
         reasoning_effort: false,
         think_cue: true,
         think_default: true,
+        always_thinks: false,
         thinks: true,
         default_system: None,
         default_tools_system: None,
         trims: true,
         later_systems: true,
         vision: None,
+    }
+}
+
+fn qwen38() -> Variant {
+    Variant {
+        preserve_thinking: true,
+        reasoning_effort: true,
+        ..qwen35()
     }
 }
 
@@ -981,7 +991,7 @@ mod tests {
         let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
             Variant::stated(&model("qwen38"), &over),
-            Variant::stated(&model("qwen38_max"), &json!({}))
+            Variant::stated(&model("ornith15"), &json!({}))
         );
         // A template told it knows no block cues and keeps none.
         let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();

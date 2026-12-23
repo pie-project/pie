@@ -80,6 +80,9 @@ pub fn build_with<P>(
         {
             return Err("this model's template writes no tools, calls or results".into());
         }
+        if t.variant.always_thinks && !thinks(req, t) {
+            return Err("Disabling thinking is not supported.".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -241,6 +244,15 @@ mod tests {
                 assert_eq!(build(&req, &t).unwrap().thinking, thinks, "{format}");
             }
         }
+    }
+
+    #[test]
+    fn a_template_that_always_thinks_refuses_a_request_not_to() {
+        let t = of("qwen38_max");
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        assert!(build(&req, &t).is_ok());
+        req.thinking = Thinking::Disabled;
+        assert!(build(&req, &t).is_err());
     }
 
     /// Qwen 3.5's template but for `args`, over the bytes of a text.
