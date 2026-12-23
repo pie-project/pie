@@ -206,6 +206,10 @@ pub struct FireBindings {
 
     pub patch_grids: Option<Tensor>,
 
+    pub patch_places: Option<Tensor>,
+
+    pub run_segments: Option<Tensor>,
+
     pub mrope_positions: Option<Tensor>,
 
     pub geometry: Vec<CacheGeometry>,
@@ -949,6 +953,12 @@ impl<'c, B: GpuApi> Run<'c, B> {
             }
             Def::Input(RuntimeInput::ImageGrids) => self.fire.patch_grids.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's image grids, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's patch places, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's run segments, which no lane of it submitted")
             }),
             Def::Input(RuntimeInput::MropePositions) => {
                 self.fire.mrope_positions.unwrap_or_else(|| {

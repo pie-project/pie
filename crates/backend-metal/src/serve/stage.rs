@@ -1350,6 +1350,8 @@ impl Shell {
         let mut patch_routes: Vec<i32> = Vec::new();
         let mut patch_positions: Vec<i32> = Vec::new();
         let mut patch_grids: Vec<i32> = Vec::new();
+        let mut patch_places: Vec<i32> = Vec::new();
+        let mut run_segments: Vec<i32> = Vec::new();
         if patch_rows > 0 {
             let seat = self.patch_seat.expect(
                 "a composition with patch rows came out of budgets with a patch ladder, and \
@@ -1368,6 +1370,8 @@ impl Shell {
                 patch_rows
             ];
             let mut per_image: Vec<u32> = vec![0; composition.images() as usize];
+            patch_places = vec![-1i32; patch_rows * 4];
+            let mut runs = vec![None; composition.images() as usize];
             for row in composition.lanes() {
                 let Some(shot) = media_of[row.source as usize] else {
                     continue;
@@ -1390,8 +1394,13 @@ impl Shell {
                 patch_grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
                 for (i, &rows) in shot.rows.iter().enumerate() {
                     per_image[row.image_offset as usize + i] = rows;
+                    runs[row.image_offset as usize + i] =
+                        shot.runs.get(i).map(|&run| (row.source, run));
                 }
+                let at_places = row.patch_offset as usize * 4;
+                patch_places[at_places..at_places + shot.places.len()].copy_from_slice(shot.places);
             }
+            run_segments = engine::fire::run_segments(&per_image, &runs);
             patch_segments = Vec::with_capacity(per_image.len() + 1);
             let mut at = 0i32;
             patch_segments.push(at);
@@ -1950,6 +1959,8 @@ impl Shell {
                     routes: &patch_routes,
                     positions: &patch_positions,
                     grids: &patch_grids,
+                    places: &patch_places,
+                    runs: &run_segments,
                 }),
                 voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
@@ -2097,6 +2108,8 @@ impl Shell {
             patch_routes: patch_seats.map(|seats| seats.routes),
             patch_positions: patch_seats.map(|seats| seats.positions),
             patch_grids: patch_seats.map(|seats| seats.grids),
+            patch_places: patch_seats.map(|seats| seats.places),
+            run_segments: patch_seats.map(|seats| seats.runs),
             mrope_positions: bound.mrope_positions,
             picture_ends: bound.picture_ends,
             group_of_lane: bound.group_of_lane,

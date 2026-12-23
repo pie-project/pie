@@ -120,13 +120,40 @@ class Strided:
     stride: int
 
 @dataclass
+class Place:
+    """
+    Where a still the model's program alone reads sits in the program's
+    own mosaic of the run: row `row`, column `col`. Its blocks land at no
+    row of the run.
+    """
+    row: int
+    col: int
+
+
+@dataclass
+class Lay_At:
+    value: Strided
+
+
+@dataclass
+class Lay_Placed:
+    value: Place
+
+
+Lay = Union[Lay_At, Lay_Placed]
+"""
+Where a still of a run goes: its blocks laid at rows of the run, or
+placed in the program's mosaic.
+"""
+
+
+@dataclass
 class LaidStill:
     """
-    A still of a run and where its blocks land; none, at no row: the
-    model's program alone reads them.
+    A still of a run and where it goes.
     """
     still: Image
-    laid: Optional[Strided]
+    laid: Lay
 
 @dataclass
 class StillsRun:
@@ -134,11 +161,12 @@ class StillsRun:
     One run of `rows` tokens several stills fill. `row-ends` and `ends`
     are the run's rows whose embedding the program itself makes, by mark
     (`inputs.image_marks()`: 1 for `row-ends`, 2 for `ends`); the program
-    gives them their meaning. Every row of the run is one still's block
-    or one mark. Refused by name at `forward-pass.media`: no stills, a
-    still of more than one row laid at a stride under its width, two
-    stills or marks on one row, a row neither fills, a row past the run,
-    or any run on a model placing its tokens by M-RoPE.
+    gives them their meaning. Every row of the run is one laid still's
+    block or one mark. Refused by name at `forward-pass.media`: no stills,
+    a still of more than one row laid at a stride under its width, two
+    stills or marks on one row, blocks and marks that are not `rows`
+    rows, a row past the run, two stills on one place, or any run on a
+    model placing its tokens by M-RoPE.
     """
     rows: int
     stills: List[LaidStill]
@@ -239,7 +267,7 @@ class Audio:
 def stills_digest(run: StillsRun) -> bytes:
     """
     A stable content hash of a run, as `image.digest` is of a still's:
-    every still's digest, where each is laid, the run's rows and its
-    marks. 32 bytes. See the cache statute above.
+    every still's digest, where each is laid or placed, the run's rows
+    and its marks. 32 bytes. See the cache statute above.
     """
     raise NotImplementedError

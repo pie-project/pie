@@ -571,6 +571,8 @@ impl FireCtx<'_> {
                 &p.patch_routes,
                 &p.patch_positions,
                 &p.patch_grids,
+                &p.patch_places,
+                &p.run_segments,
             )?)
         };
         let mrope = if p.mrope_positions.is_empty() {
@@ -962,6 +964,8 @@ impl FireCtx<'_> {
             patch_routes: staged.patches.as_ref().map(|seats| seats.routes),
             patch_positions: staged.patches.as_ref().map(|seats| seats.positions),
             patch_grids: staged.patches.as_ref().map(|seats| seats.grids),
+            patch_places: staged.patches.as_ref().map(|seats| seats.places),
+            run_segments: staged.patches.as_ref().map(|seats| seats.runs),
             mrope_positions: staged.mrope,
             image_marks: staged.marks,
             picture_ends: staged.ends,

@@ -432,6 +432,8 @@ pub struct FireBindings {
     pub patch_routes: Option<Tensor>,
     pub patch_positions: Option<Tensor>,
     pub patch_grids: Option<Tensor>,
+    pub patch_places: Option<Tensor>,
+    pub run_segments: Option<Tensor>,
     pub mrope_positions: Option<Tensor>,
     /// Each token row's image mark, `[rows]` i32, where the trace reads it.
     pub image_marks: Option<Tensor>,
@@ -2517,6 +2519,8 @@ impl<'c> Run<'c> {
                 RuntimeInput::ImageMarks => self.fire.image_marks.is_some(),
                 RuntimeInput::PictureEnds => self.fire.picture_ends.is_some(),
                 RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
+                RuntimeInput::PatchPlaces => self.fire.patch_places.is_some(),
+                RuntimeInput::RunSegments => self.fire.run_segments.is_some(),
                 RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
                 RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
                 RuntimeInput::Grid => self.fire.grid.is_some(),
@@ -2658,6 +2662,12 @@ impl<'c> Run<'c> {
             }),
             Def::Input(RuntimeInput::ImageGrids) => self.fire.patch_grids.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's image grids, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's patch places, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's run segments, which no lane of it submitted")
             }),
             Def::Input(RuntimeInput::PatchPositions) => {
                 self.fire.patch_positions.unwrap_or_else(|| {

@@ -362,6 +362,8 @@ impl Shell {
                     marks: &[],
                     ends: &shot.routes,
                     grids: &shot.grids,
+                    runs: &[],
+                    places: &[],
                 })
             })
             .collect();

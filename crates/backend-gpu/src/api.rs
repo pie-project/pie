@@ -2306,6 +2306,8 @@ impl<B: Host> Gpu<B> {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 

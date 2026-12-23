@@ -161,6 +161,10 @@ pub struct Media<'a> {
     pub token_positions: &'a [i32],
     /// Each route, the lane row its picture's last route lands on.
     pub ends: &'a [i32],
+    /// Each span, its run of the lane; empty, each its own.
+    pub runs: &'a [u32],
+    /// Each payload row, its still's place; empty where none is placed.
+    pub places: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -498,7 +502,10 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
 /// What a trace may ask of this backend beyond the ops every backend runs: no
 /// kernel here runs relative-position or channel attention, and no stage fills
 /// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::PatchPlaces,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work

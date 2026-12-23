@@ -595,6 +595,9 @@ def _make_media() -> types.ModuleType:
     m.Image = ImageStub
     m.Audio = AudioStub
     m.Strided = lambda offset, stride: (offset, stride)
+    m.Place = lambda row, col: (row, col)
+    m.Lay_At = lambda value: ("at", value)
+    m.Lay_Placed = lambda value: ("placed", value)
     m.LaidStill = lambda still, laid: (still, laid)
     m.StillsRun = lambda rows, stills, row_ends, ends: (rows, stills, row_ends, ends)
     m.stills_digest = lambda run: b"\x03\x04"

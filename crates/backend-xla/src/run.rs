@@ -926,6 +926,10 @@ impl<'c> Run<'c> {
                 "value {at} reads this fire's image marks, which this backend does not stage: \
                  its load admits no trace reading them (`poem_exec::admit`)"
             ),
+            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => unreachable!(
+                "value {at} reads this fire's patch places, which this backend does not stage: \
+                 its load admits no trace reading them (`poem_exec::admit`)"
+            ),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments

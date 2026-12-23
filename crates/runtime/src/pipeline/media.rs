@@ -17,11 +17,19 @@ pub struct Strided {
     pub stride: u32,
 }
 
-/// A still of a run and where its blocks land; `None`, at no row.
+/// Where a still of a run goes: its blocks laid at rows of the run, or
+/// placed at `(row, col)` of the program's own mosaic, at no row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lay {
+    At(Strided),
+    Placed { row: u32, col: u32 },
+}
+
+/// A still of a run and where it goes.
 #[derive(Clone, Debug)]
 pub struct Laid {
     pub span: Arc<EncodedSpan>,
-    pub at: Option<Strided>,
+    pub lay: Lay,
 }
 
 /// The rows a still's blocks land at: `count` lines of `width` rows, the
@@ -74,10 +82,19 @@ impl Lines {
 }
 
 impl Laid {
+    /// Where its blocks land in its run, laid; none, placed.
+    #[must_use]
+    pub const fn at(&self) -> Option<Strided> {
+        match self.lay {
+            Lay::At(at) => Some(at),
+            Lay::Placed { .. } => None,
+        }
+    }
+
     /// Where its blocks land in its run; none where it lands at no row.
     #[must_use]
     pub fn lines(&self) -> Option<Lines> {
-        let at = self.at?;
+        let at = self.at()?;
         let w = self.span.grid.w.max(1);
         let blocks = if self.span.is_marked() {
             self.span.grid.t * self.span.grid.h * w
@@ -124,6 +141,8 @@ pub enum RunRefusal {
     },
     /// Row `row` is filled twice.
     Overlap { row: u32 },
+    /// Two stills are placed at `(row, col)`.
+    Placed { row: u32, col: u32 },
     /// Its stills' blocks and its marks are `filled` rows, not its `rows`.
     Count { filled: u64, rows: u32 },
     /// The model places its tokens by M-RoPE, by each still's own grid.
@@ -138,6 +157,7 @@ impl RunRefusal {
             RunRefusal::Stride { .. } => "StillsStride",
             RunRefusal::PastRun { .. } => "StillsPastRun",
             RunRefusal::Overlap { .. } => "StillsOverlap",
+            RunRefusal::Placed { .. } => "StillsPlaced",
             RunRefusal::Count { .. } => "StillsCount",
             RunRefusal::Mrope => "StillsMrope",
         }
@@ -174,6 +194,12 @@ impl std::fmt::Display for RunRefusal {
             RunRefusal::Overlap { row } => {
                 write!(f, "{name}: the run's row {row} is filled twice")
             }
+            RunRefusal::Placed { row, col } => {
+                write!(
+                    f,
+                    "{name}: two stills are placed at row {row}, column {col}"
+                )
+            }
             RunRefusal::Count { filled, rows } => write!(
                 f,
                 "{name}: the stills' blocks and the marks fill {filled} rows, not the run's {rows}"
@@ -194,7 +220,7 @@ impl Run {
     /// its rows and only the stills landing in them.
     #[must_use]
     pub fn cuts_by_still(&self) -> bool {
-        self.stills.iter().all(|laid| laid.at.is_some())
+        self.stills.iter().all(|laid| laid.at().is_some())
     }
 
     /// The run of the stills landing in its rows `[from, to)`, the marks
@@ -235,7 +261,7 @@ impl Run {
             rows: span.token_count,
             stills: vec![Laid {
                 span,
-                at: Some(Strided { offset: 0, stride }),
+                lay: Lay::At(Strided { offset: 0, stride }),
             }],
             marks,
         })
@@ -258,12 +284,23 @@ impl Run {
         if stills.iter().any(|laid| laid.span.uses_mrope) {
             return Err(RunRefusal::Mrope);
         }
+        let mut placed: Vec<(u32, u32)> = (stills.iter())
+            .filter_map(|laid| match laid.lay {
+                Lay::Placed { row, col } => Some((row, col)),
+                Lay::At(_) => None,
+            })
+            .collect();
+        placed.sort_unstable();
+        if let Some(w) = placed.windows(2).find(|w| w[0] == w[1]) {
+            let (row, col) = w[0];
+            return Err(RunRefusal::Placed { row, col });
+        }
         // What the guest states is counted before a row is laid: its
         // stills' blocks and its marks fill its rows once each, or it is no
         // run.
         let mut count = (row_ends.len() as u64).saturating_add(ends.len() as u64);
         for (index, laid) in stills.iter().enumerate() {
-            let Some(at) = laid.at else { continue };
+            let Some(at) = laid.at() else { continue };
             let (h, w) = (laid.span.grid.t * laid.span.grid.h, laid.span.grid.w);
             if h > 1 && at.stride < w {
                 return Err(RunRefusal::Stride {
@@ -305,7 +342,7 @@ impl Run {
             Ok(())
         };
         for (index, laid) in stills.iter().enumerate() {
-            let Some(at) = laid.at else { continue };
+            let Some(at) = laid.at() else { continue };
             let (h, w) = (laid.span.grid.t * laid.span.grid.h, laid.span.grid.w);
             for r in 0..h {
                 for c in 0..w {
@@ -483,9 +520,36 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
         // the run marks, which the model fills itself
         // (`inputs.image_marks()`); a still laid at no row lands none.
         let first = m.routes.len();
+        let index = m.runs.last().map_or(0, |&last| last + 1);
+        // A run placing stills: each payload row, its still's place in the
+        // run's mosaic, and the mosaic's extent.
+        let extent =
+            (run.run.stills.iter()).fold(None, |most: Option<(u32, u32)>, laid| match laid.lay {
+                Lay::Placed { row, col } => {
+                    let (rows, cols) = most.unwrap_or((0, 0));
+                    Some((rows.max(row + 1), cols.max(col + 1)))
+                }
+                Lay::At(_) => most,
+            });
+        let placing = extent.is_some() || !m.places.is_empty();
+        if placing && m.places.is_empty() {
+            m.places = vec![-1; 4 * m.payload_rows() as usize];
+        }
         for laid in &run.run.stills {
             let span = &laid.span;
             m.rows.push(span.rows);
+            m.runs.push(index);
+            if placing {
+                let place = match (laid.lay, extent) {
+                    (Lay::Placed { row, col }, Some((rows, cols))) => {
+                        [row, col, rows, cols].map(|n| i32::try_from(n).unwrap_or(i32::MAX))
+                    }
+                    _ => [-1; 4],
+                };
+                for _ in 0..span.rows {
+                    m.places.extend_from_slice(&place);
+                }
+            }
             m.patches.extend_from_slice(&span.payload);
             let g = span.patch_grid;
             m.grids.extend(
@@ -500,7 +564,7 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
                 span.token_count
             };
             for k in 0..blocks {
-                m.routes.push(match laid.at {
+                m.routes.push(match laid.at() {
                     Some(at) => (run.anchor + at.offset + (k / w) * at.stride + k % w) as i32,
                     None => PATCH_ROUTE_DROP,
                 });
@@ -657,7 +721,7 @@ mod tests {
         let rows = local + base * (base + 1) + 1;
         let laid = |span: &Arc<EncodedSpan>, offset, stride| Laid {
             span: Arc::clone(span),
-            at: Some(Strided { offset, stride }),
+            lay: Lay::At(Strided { offset, stride }),
         };
         let stills = vec![
             laid(&tile, 0, wide),
@@ -707,6 +771,40 @@ mod tests {
         past[2] = laid(&whole, local, base + 2);
         assert_eq!(refused(past, &[rows - 1]), "StillsPastRun");
         assert_eq!(refused(Vec::new(), &[]), "StillsEmpty");
+        let placed = |row, col| Laid {
+            span: Arc::clone(&tile),
+            lay: Lay::Placed { row, col },
+        };
+        let mut twice = stills.clone();
+        twice.extend([placed(0, 1), placed(0, 1)]);
+        assert_eq!(refused(twice, &[rows - 1]), "StillsPlaced");
+
+        // Placed stills land at no row; their payload rows carry their
+        // places and the mosaic's extent, the laid ones none.
+        let mut mosaic = stills.clone();
+        mosaic.extend([placed(0, 0), placed(1, 2)]);
+        let run = Run::stated(rows, mosaic, &row_ends, &[rows - 1]).expect("a run");
+        assert!(!run.cuts_by_still());
+        let m = &lane_media(
+            &[BoundRun {
+                lane: 0,
+                anchor: 0,
+                rows,
+                run,
+            }],
+            &[rows],
+            &[0],
+        )[0];
+        let laid_rows: usize = stills.iter().map(|l| l.span.rows as usize).sum();
+        let t = tile.rows as usize;
+        assert_eq!(m.runs, vec![0; stills.len() + 2]);
+        assert_eq!(m.places.len(), 4 * (laid_rows + 2 * t));
+        assert_eq!(m.places[..4], [-1; 4]);
+        assert_eq!(m.places[4 * laid_rows..4 * laid_rows + 4], [0, 0, 2, 3]);
+        assert_eq!(
+            m.places[4 * (laid_rows + t)..4 * (laid_rows + t) + 4],
+            [1, 2, 2, 3]
+        );
     }
 
     fn a_still_s_blocks_route_past_its_marked_rows() {

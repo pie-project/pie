@@ -2460,6 +2460,8 @@ impl Cuda {
                 token_positions: &row.token_positions,
                 marks: &row.marks,
                 ends: &row.ends,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 
