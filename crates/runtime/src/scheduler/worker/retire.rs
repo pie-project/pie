@@ -103,6 +103,38 @@ impl BatchScheduler {
         moved
     }
 
+    /// Fires the lane sent back behind fires of their kv sets sent back
+    /// before: those `behind` names wait behind them, in a batch of their
+    /// own, after every batch held before it; the others go again at
+    /// once, by the next release, ahead of what their pipelines queued.
+    /// No room is waited for either way.
+    #[allow(
+        clippy::vec_box,
+        reason = "the requests go into `HeldForPlacement::requests` as they come"
+    )]
+    pub(super) fn hold_sent_back(
+        held: &mut Vec<HeldForPlacement>,
+        requests: Vec<Box<PendingRequest>>,
+        behind: &[u64],
+    ) {
+        let (wait, go): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .partition(|request| behind.contains(&request.logical_fire_id));
+        for requests in [go, wait] {
+            if !requests.is_empty() {
+                held.push(HeldForPlacement {
+                    chunks: Vec::new(),
+                    requests,
+                    solo: false,
+                    funding: true,
+                    later: Vec::new(),
+                    room_after: None,
+                    held_at: None,
+                });
+            }
+        }
+    }
+
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
@@ -366,6 +398,44 @@ impl BatchScheduler {
                 }
             }
             if let Some(message) = launch_failure {
+                // Sent back by the lane behind a fire of their kv sets sent
+                // back before: nothing ran, and no room was asked for. The
+                // fires it names wait behind that fire in the held queue;
+                // the frame's other fires go again at once, ahead of what
+                // their pipelines queued. Neither holds a token of room, nor
+                // starts a clock, a cut or a give-way.
+                if !retired.behind.is_empty() {
+                    let restored = batch::restore_lanes(
+                        &mut retired.requests,
+                        std::mem::take(&mut retired.unfired),
+                    );
+                    let mut again = Vec::with_capacity(retired.requests.len());
+                    for (request, back) in retired.requests.into_iter().zip(restored) {
+                        if !back {
+                            if !request.completion.is_settled() {
+                                request.completion.reject_unsubmitted(format!(
+                                    "direct launch rejected: {message} (its lanes were not \
+                                     handed back)"
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Some(pipeline) = request.pipeline_id {
+                            frame_policy.unpost(pipeline, request.logical_fire_id);
+                        }
+                        again.push(request);
+                    }
+                    tracing::debug!(
+                        engine_id,
+                        lanes = again.len(),
+                        behind = retired.behind.len(),
+                        %message,
+                        "scheduler: fires sent back behind a fire of their set sent back before"
+                    );
+                    Self::hold_sent_back(held, again, &retired.behind);
+                    progress = true;
+                    continue;
+                }
                 // Refused for where state lies: nothing was read or
                 // written. Its state moves down and its fires go again;
                 // none fails. Refused again for chunks already moved once,
@@ -622,6 +692,7 @@ impl BatchScheduler {
                 batch.state = LaunchState::Failed(refusal.message);
                 batch.placement = refusal.placement;
                 batch.unfired = refusal.unfired;
+                batch.behind = refusal.behind;
             }
         }
     }

@@ -660,6 +660,7 @@ impl BatchScheduler {
             rung_rows: total_tokens.max(carried).max(padded),
             placement: Vec::new(),
             unfired: Vec::new(),
+            behind: Vec::new(),
             wave_slot,
             step_lanes,
         });

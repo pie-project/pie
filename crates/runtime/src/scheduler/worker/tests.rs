@@ -261,6 +261,44 @@ fn worker_every_case() {
     a_launch_waits_for_the_copy_queued_ahead_of_it();
     a_held_fire_holds_its_pipeline_s_later_ones();
     a_single_passed_over_holds_its_pipeline_s_later_launches();
+    a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once();
+}
+
+/// Fire 800 of p is held for room; the lane sent back a frame of 801 of p
+/// (behind 800) and 900 of q. 900 goes again at once, alone, without
+/// waiting for room or for 800; 801 waits behind 800, and does not go out
+/// with 900 again. Once 800 goes, 801 goes after it.
+fn a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once() {
+    let engine = 9_990;
+    let (p, q) = (ProcessId::from_u128(61), ProcessId::from_u128(62));
+    let mut held = vec![held_batch([held_fire(800, p)], Vec::new(), true)];
+    BatchScheduler::hold_sent_back(
+        &mut held,
+        vec![held_fire(801, p), held_fire(900, q)],
+        &[801],
+    );
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(901, q));
+    BatchScheduler::hold_behind(&mut held, &mut pending);
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(fires[&q], [900, 901], "q's go again at once, in order");
+    assert!(!fires.contains_key(&p), "801 waits behind 800");
+    assert_eq!(held.len(), 2, "800, and 801 behind it");
+    // Room comes for 800: it goes, and 801 after it.
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_by_pipeline(&pending)[&p], [800, 801]);
+    assert!(held.is_empty());
 }
 
 /// A single (fired alone) passed over because riders came before it

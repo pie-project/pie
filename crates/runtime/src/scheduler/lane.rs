@@ -25,6 +25,12 @@ use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
 /// before the frame's first step: its steps came back with it.
 const VM_FLUSH_SHORT: &str = "vm memory flush: ";
 
+/// How a refusal reads where the lane sent a frame back unfired behind a
+/// fire of one of its kv sets sent back before
+/// ([`LaunchRefusal::behind`] names the fires it holds back): no room
+/// was asked for.
+pub(super) const BEHIND_SENT_BACK: &str = "behind a fire sent back: ";
+
 /// A frame's fires by the kv set each of their lanes names: the set, the
 /// fire's logical id (its pipeline's submit order) and its completion.
 type SetFire = (
@@ -75,23 +81,27 @@ struct RefusedForRoom {
 
 impl RefusedForRoom {
     /// Why a frame carrying `fires` goes behind fires sent back, if it
-    /// does; if so its fires are sent back with them.
-    fn behind(&mut self, fires: &[SetFire]) -> Option<String> {
+    /// does, and the fires of it that do (a later fire of a set with one
+    /// out): every fire of the frame is sent back, and kept with them, so
+    /// the next fire of another of its sets, already with the lane, waits
+    /// behind it too.
+    fn behind(&mut self, fires: &[SetFire]) -> Option<(String, Vec<u64>)> {
         self.sets.retain(|_, out| {
             out.retain(|_, completion| !completion.is_settled());
             !out.is_empty()
         });
-        let why = fires.iter().find_map(|(set, id, _)| {
-            let (&first, _) = self.sets.get(set)?.first_key_value()?;
-            (*id > first).then(|| {
-                format!(
-                    "{VM_FLUSH_SHORT}kv_pages exhausted: fire {id} goes behind fire {first} of \
-                     its set, refused room"
-                )
+        let first_of = |set| Some(*self.sets.get(set)?.first_key_value()?.0);
+        let fenced: Vec<(u64, u64)> = fires
+            .iter()
+            .filter_map(|(set, id, _)| {
+                let first = first_of(set)?;
+                (*id > first).then_some((*id, first))
             })
-        })?;
+            .collect();
+        let &(id, first) = fenced.first()?;
+        let why = format!("{BEHIND_SENT_BACK}fire {id} goes behind fire {first} of its set");
         self.refused(fires.to_vec());
-        Some(why)
+        Some((why, fenced.into_iter().map(|(id, _)| id).collect()))
     }
 
     fn refused(&mut self, fires: Vec<SetFire>) {
@@ -135,6 +145,10 @@ pub(super) struct LaunchRefusal {
     pub(super) message: String,
     pub(super) placement: Vec<u32>,
     pub(super) unfired: Vec<crate::engine::StepFire>,
+    /// Sent back behind fires of their kv sets sent back before
+    /// ([`BEHIND_SENT_BACK`]), the logical ids of the fires that wait
+    /// behind them; the frame's other fires go again at once.
+    pub(super) behind: Vec<u64>,
 }
 
 impl std::fmt::Debug for LaunchRefusal {
@@ -167,6 +181,7 @@ impl From<String> for LaunchRefusal {
             message,
             placement: Vec::new(),
             unfired: Vec::new(),
+            behind: Vec::new(),
         }
     }
 }
@@ -1458,11 +1473,12 @@ impl Lane {
                     let _in = InCall::new(engine_idx, "a frame's fire".into());
                     let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let fires = fires_by_set(&frame);
-                        if let Some(message) = refused.behind(&fires) {
+                        if let Some((message, behind)) = refused.behind(&fires) {
                             return Err(LaunchRefusal {
                                 message,
                                 placement: Vec::new(),
                                 unfired: std::mem::take(&mut frame.steps),
+                                behind,
                             });
                         }
                         let mut placement = Vec::new();
@@ -1518,6 +1534,7 @@ impl Lane {
                                         message,
                                         placement,
                                         unfired,
+                                        behind: Vec::new(),
                                     }
                                 })
                             }
@@ -2762,9 +2779,11 @@ mod refused_for_room_tests {
                 .behind(std::slice::from_ref(later))
                 .expect("a later fire of its set waits behind it");
             assert!(
-                why.starts_with(VM_FLUSH_SHORT) && why.contains("exhausted"),
-                "{why}"
+                why.0.starts_with(BEHIND_SENT_BACK) && !why.0.contains("exhausted"),
+                "{}",
+                why.0
             );
+            assert_eq!(why.1, [later.1], "it, the one held back");
         }
         assert!(
             refused.behind(&[fire(other, 9)]).is_none(),
@@ -2816,6 +2835,29 @@ mod refused_for_room_tests {
         assert_eq!(posted, (1..=7).collect::<Vec<_>>());
     }
 
+    /// A frame of p's 801 (behind p's 800, sent back) and q's 900 is sent
+    /// back whole, naming 801 alone as held back: q's 900 goes again at
+    /// once. q's 901, already with the lane, waits behind 900, which was
+    /// sent back with the frame; once 900 fires, 901 goes.
+    #[test]
+    fn another_pipeline_s_fire_sent_back_goes_at_once_and_its_next_waits_for_it() {
+        let set = sets(2);
+        let (p, q) = (set[0], set[1]);
+        let mut refused = RefusedForRoom::default();
+        refused.refused(vec![fire(p, 800)]);
+        let (_, behind) = refused
+            .behind(&[fire(p, 801), fire(q, 900)])
+            .expect("801 waits behind 800");
+        assert_eq!(behind, [801], "q's 900 is not held back");
+        assert!(
+            refused.behind(&[fire(q, 901)]).is_some(),
+            "901 waits behind 900"
+        );
+        assert!(refused.behind(&[fire(q, 900)]).is_none(), "900 goes");
+        refused.fired(&[fire(q, 900)]);
+        assert!(refused.behind(&[fire(q, 901)]).is_none(), "901 after it");
+    }
+
     /// A frame the engine refused for where state lies (its chunks to be
     /// moved first) comes back unfired, as one refused room does: a later
     /// fire of its set, already with the lane, waits behind it.
@@ -2826,6 +2868,7 @@ mod refused_for_room_tests {
         let refusal = LaunchRefusal {
             message: "placement".into(),
             placement: vec![3],
+            behind: Vec::new(),
             unfired: vec![crate::engine::StepFire {
                 submission: ::engine::Step {
                     lanes: vec![::engine::Lane::decode(0, 0, 1, 0)],

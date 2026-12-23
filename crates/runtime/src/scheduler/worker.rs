@@ -879,6 +879,9 @@ struct PendingLaunchBatch {
     /// Refused so, its steps as the engine was handed them: the lanes its
     /// requests go again by (`batch::restore_lanes`).
     unfired: Vec<crate::engine::StepFire>,
+    /// Sent back by the lane behind fires sent back before, the fires that
+    /// wait behind them ([`super::lane::LaunchRefusal::behind`]).
+    behind: Vec<u64>,
     /// Pipeline wave slot (`WaveSlot(0)` when `P = 1`, `0..W` when `P > 1`).
     wave_slot: ::engine::wire::WaveSlot,
     /// Per-lane step classification carried for `CohortScheduler` settlement/fault tracking.
