@@ -166,15 +166,13 @@ impl BatchScheduler {
     ) -> bool {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
         for batch in std::mem::take(held) {
-            // Behind an earlier held fire of a pipeline of its, or of a kv
-            // set of its with a lower id, whatever moved for it.
+            // Behind an earlier fire of a pipeline or a kv set of its that
+            // still waits, held or behind a held one, whatever moved for it.
             let behind = waiting.iter().any(|ahead| {
-                batch.requests.iter().any(|request| {
-                    request
-                        .pipeline_id
-                        .is_some_and(|pipeline| ahead.holds(pipeline))
-                        || ahead.holds_set_before(request)
-                })
+                batch
+                    .requests
+                    .iter()
+                    .any(|request| ahead.holds_earlier(request))
             });
             let short_of_room = batch.room_after.is_some_and(|at| {
                 super::LANDED.load(std::sync::atomic::Ordering::Acquire) <= at
@@ -276,10 +274,18 @@ impl BatchScheduler {
     /// of several pipelines: one held after another can carry an earlier
     /// fire of a pipeline than the launches the other holds behind it
     /// (fire 5090 of one batch, 5093 queued behind the other's 5088), or
-    /// each an earlier fire of the other's pipeline. So each pipeline's
-    /// launches are put in its order across the batches, each copy before
-    /// the launch after it it fills for; and those behind a fire of their
-    /// pipeline still held go back, behind it, with what follows them.
+    /// each an earlier fire of the other's pipeline. So the launches are
+    /// put in the order their fires were made, over every pipeline, each
+    /// copy before the launch after it it fills for; and those behind an
+    /// earlier fire of their pipeline or of a kv set of theirs still
+    /// waiting go back, behind it, with what follows them in their
+    /// pipeline. Ordered by pipeline alone, a fire of a set released in a
+    /// batch before another's earlier fire of it would go ahead of it, and
+    /// one asked before a lower one of its set went back would go ahead of
+    /// that. A batch's `later` carries another pipeline's fire on a set of
+    /// a batch still held (812 of one pipeline on S behind 811 of it, with
+    /// 810 of another on S held): released with 811, it would reach the set
+    /// before 810.
     fn in_pipeline_order(
         released: Vec<QueuedItem>,
         waiting: &mut [HeldForPlacement],
@@ -313,68 +319,45 @@ impl BatchScheduler {
         for (pipeline, rest) in copies {
             units.push((Some(pipeline), None, rest));
         }
-        // Each pipeline's launches in its order, in the places its units
-        // stand.
-        let mut places: HashMap<ProcessId, Vec<usize>> = HashMap::new();
-        for (at, (pipeline, fire, _)) in units.iter().enumerate() {
-            if let (Some(pipeline), Some(_)) = (pipeline, fire) {
-                places.entry(*pipeline).or_default().push(at);
-            }
-        }
-        let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
-        for at in places.values() {
-            let mut theirs: Vec<_> = at.iter().filter_map(|&i| slots[i].take()).collect();
-            theirs.sort_by_key(|(_, fire, _)| *fire);
-            for (&i, unit) in at.iter().zip(theirs) {
-                slots[i] = Some(unit);
-            }
-        }
-        // The first fire of each pipeline still held: what is later goes
-        // back behind it.
-        let mut held_from: HashMap<ProcessId, u64> = HashMap::new();
-        for batch in waiting.iter() {
-            let fires = batch
-                .requests
-                .iter()
-                .filter_map(|request| Some((request.pipeline_id?, request.logical_fire_id)))
-                .chain(batch.later.iter().filter_map(|item| match item {
-                    QueuedItem::Launch(launch) => {
-                        Some((launch.pipeline_id?, launch.request.logical_fire_id))
-                    }
-                    _ => None,
-                }));
-            for (pipeline, fire) in fires {
-                held_from
-                    .entry(pipeline)
-                    .and_modify(|first| *first = (*first).min(fire))
-                    .or_insert(fire);
-            }
-        }
+        // Each launch in the order the fires were made, over every
+        // pipeline: a unit is asked once those of lower ids are placed,
+        // gone or gone back, and only lower ids hold it back, so one pass
+        // places all. Copies of no launch stand last, as they came.
+        units.sort_by_key(|(_, fire, _)| (fire.is_none(), *fire));
         let mut go = Vec::new();
-        let mut back: HashSet<ProcessId> = HashSet::new();
-        for (pipeline, fire, unit) in slots.into_iter().flatten() {
-            let behind = pipeline.is_some_and(|pipeline| {
-                back.contains(&pipeline)
-                    || held_from
-                        .get(&pipeline)
-                        .is_some_and(|&first| fire.is_none_or(|fire| fire > first))
+        for (pipeline, fire, unit) in units {
+            let request = unit.iter().rev().find_map(|item| match item {
+                QueuedItem::Launch(launch) => Some(&*launch.request),
+                _ => None,
             });
+            // The last still waiting that holds an earlier fire of its
+            // pipeline or of a set of its.
+            let holder = request.and_then(|request| {
+                waiting
+                    .iter()
+                    .rposition(|batch| batch.holds_earlier(request))
+            });
+            let holds_pipeline = |batch: &HeldForPlacement, pipeline: ProcessId| {
+                batch.holds(pipeline) || batch.holds_later(pipeline)
+            };
+            // Copies of no launch go behind what of their pipeline waits.
+            let behind = holder.is_some()
+                || (fire.is_none()
+                    && pipeline.is_some_and(|pipeline| {
+                        waiting.iter().any(|batch| holds_pipeline(batch, pipeline))
+                    }));
             if !behind {
                 go.extend(unit);
                 continue;
             }
-            let pipeline = pipeline.expect("a unit held back has a pipeline");
-            back.insert(pipeline);
-            let at = waiting
-                .iter()
-                .rposition(|batch| {
-                    batch.holds(pipeline)
-                        || batch
-                            .later
-                            .iter()
-                            .any(|item| pipeline_of(item) == Some(pipeline))
+            let at = holder
+                .or_else(|| {
+                    let pipeline = pipeline?;
+                    waiting
+                        .iter()
+                        .rposition(|batch| holds_pipeline(batch, pipeline))
                 })
-                .expect("a pipeline held from a fire is held by a batch");
+                .expect("a unit held back is held by a batch");
             waiting[at].later.extend(unit);
         }
         go
