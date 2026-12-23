@@ -3499,6 +3499,7 @@ impl Shell {
         {
             let t_pre = std::time::Instant::now();
             crate::kernels_cuda::sizing::validate_footprint(fp)?;
+            crate::kernels_cuda::sizing::reserve_local(fp, false)?;
             tracing::info!(
                 kernels = fp.kernels.len(),
                 calls = fp.calls.len(),
