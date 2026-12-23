@@ -28,6 +28,7 @@ namespace pie::attn::fa2 {
 
 DEFINE_HAS_MEMBER(maybe_mask_indptr)
 DEFINE_HAS_MEMBER(maybe_mask_origin)
+DEFINE_HAS_MEMBER(maybe_ceiling)
 
 template <bool use_custom_mask, bool use_sliding_window, bool use_logits_soft_cap, bool use_alibi>
 struct DefaultAttention : AttentionVariantBase {
@@ -41,6 +42,10 @@ struct DefaultAttention : AttentionVariantBase {
   // `mask_origin + c`. `mask_wide`: its rows read both ways (no causal term).
   uint32_t mask_origin;
   bool mask_wide;
+  // PIE: each row's last key (`Ceiled`'s alone; null elsewhere), its request's
+  // first row's place in it.
+  const int32_t* ceiling;
+  uint32_t q_start;
   uint32_t qo_len, kv_len;
   uint32_t window_left;
   float sm_scale_log2;
@@ -63,6 +68,12 @@ struct DefaultAttention : AttentionVariantBase {
     }
     mask_origin = 0;
     mask_wide = true;
+    ceiling = nullptr;
+    q_start = 0;
+    if constexpr (use_custom_mask && has_maybe_ceiling_v<Params>) {
+      ceiling = params.maybe_ceiling;
+      q_start = ceiling != nullptr ? params.q_indptr[batch_idx] : 0;
+    }
     if constexpr (use_custom_mask) {
       if constexpr (has_maybe_mask_origin_v<Params>) {
         if (params.maybe_mask_origin != nullptr) {
@@ -102,8 +113,11 @@ struct DefaultAttention : AttentionVariantBase {
     if constexpr (use_custom_mask) {
       if (qo_idx >= qo_len || kv_idx >= kv_len) {
         mask = false;
-      } else if (!mask_wide && kv_idx + qo_len > kv_len + qo_idx) {
-        // PIE: a row reads no key after its own (the cache row), whatever its bits.
+      } else if (!mask_wide && kv_idx + qo_len > kv_len + qo_idx &&
+                 (ceiling == nullptr ||
+                  static_cast<int64_t>(kv_idx) > ceiling[q_start + qo_idx])) {
+        // PIE: a row reads no key after its own (the cache row), or after its
+        // ceiling where it has one, whatever its bits.
         mask = false;
       } else if (kv_idx >= mask_origin) {
         // PIE: past the committed boundary the plane speaks, a row of
@@ -140,6 +154,17 @@ struct TwoSided : Base {
            Base::template LogitsMask<Params>(params, batch_idx, qo_idx, kv_idx, qo_head_idx,
                                              kv_head_idx);
   })
+};
+
+// PIE: `Base` under causal rows each of which reads on to its own last key
+// (`params.maybe_ceiling`, at the row's place in `q`) where that lies past its
+// own: a picture's rows, one another. The window still bounds a row below; the
+// kernel lifts its causal bound row by row (`ceiling_ahead`), the tile's
+// iterations to the farthest of its rows'.
+template <class Base>
+struct Ceiled : Base {
+  static constexpr bool ceiled = true;
+  using Base::Base;
 };
 
 };

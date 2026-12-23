@@ -74,6 +74,14 @@ const PATCH_ROUTE_DROP: i32 = -1;
 
 /// A piece `[from, to)`'s routes: each row inside it made relative to
 /// `from`, every other dropped.
+/// A piece `[from, to)`'s picture ends, its own rows': a picture reaching
+/// past the piece ends past its last row, which the backend refuses.
+pub fn clip_ends(ends: &mut [i32], from: u32) {
+    for row in ends.iter_mut().filter(|row| **row >= 0) {
+        *row -= from as i32;
+    }
+}
+
 pub fn clip_routes(routes: &mut [i32], from: u32, to: u32) {
     let (from, to) = (from as i32, to as i32);
     for row in routes {
@@ -145,8 +153,10 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
         } else {
             run.rows
         };
+        let last = (run.anchor + span.block_row(blocks.saturating_sub(1))) as i32;
         for k in 0..blocks {
             m.routes.push((run.anchor + span.block_row(k)) as i32);
+            m.ends.push(last);
         }
         if span.is_marked() {
             let rows = lane_rows.get(m.lane as usize).copied().unwrap_or(0) as usize;
@@ -174,6 +184,7 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
         let owed = m.rows.iter().copied().fold(0usize, |a, r| a + r as usize);
         while m.routes.len() < owed {
             m.routes.push(PATCH_ROUTE_DROP);
+            m.ends.push(PATCH_ROUTE_DROP);
         }
     }
 

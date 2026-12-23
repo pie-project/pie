@@ -330,6 +330,22 @@ impl Input {
             .refined(self.over.clone())
     }
 
+    /// Each token row's last key, in its lane's keys: its picture's last
+    /// row's for a row the tower lands on, its own elsewhere
+    /// ([`RuntimeInput::PictureEnds`]).
+    #[must_use]
+    pub fn picture_ends(&self) -> Value {
+        self.rec
+            .input(
+                RuntimeInput::PictureEnds,
+                Ty::Tensor {
+                    shape: vec![Dim::Tokens],
+                    dtype: Dtype::I32,
+                },
+            )
+            .refined(self.over.clone())
+    }
+
     #[must_use]
     pub fn patch_positions(&self) -> Value {
         self.rec

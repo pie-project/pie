@@ -903,7 +903,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            // (a text row's last key is its own; the runtime refuses this
+            // backend the pictures that read further)
+            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.rotations,
 
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
 

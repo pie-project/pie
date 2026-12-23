@@ -204,16 +204,20 @@ impl Vision {
     }
 
     /// Gemma 3's: a square of `side` (896 for the release's tower, smaller
-    /// for a miniature's), the still stretched to it.
+    /// for a miniature's), the still stretched to it bilinearly, as its
+    /// processor's `resample` states.
     #[must_use]
     pub fn gemma3(side: u32) -> Vision {
-        Vision::marked(
-            Frame::Fixed {
-                height: side,
-                width: side,
-            },
-            ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
-        )
+        Vision {
+            filter: media::Filter::Bilinear,
+            ..Vision::marked(
+                Frame::Fixed {
+                    height: side,
+                    width: side,
+                },
+                ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
+            )
+        }
     }
 
     /// Gemma 4's: 280 soft tokens of 3 x 3 pooled 16-pixel patches.

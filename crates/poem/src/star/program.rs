@@ -1426,6 +1426,12 @@ impl Program {
             traced.facts.image_block = image.as_ref().map(|image| image.block);
             traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
+            traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
+                matches!(
+                    decl.def,
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::PictureEnds)
+                )
+            });
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
         })
