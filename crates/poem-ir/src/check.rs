@@ -228,8 +228,7 @@ fn guest_input(
 /// `[h, w]`: a grid on an input that reads no clip, an empty one, or one
 /// its own `rows` deny (a release bounding it by none, a most below its
 /// voxels, or a count of patches none of the program's token grids cuts it
-/// into). One size, stated twice,
-/// never disagrees.
+/// into). One size, stated twice, never disagrees.
 fn grid_disagrees(
     trace: &Trace,
     name: &str,

@@ -609,8 +609,6 @@ impl Recorder {
         }
     }
 
-    /// The guest input `name` as stated: a read stated alike is the same
-    /// input, one stated otherwise another, which no reading may read beside it.
     /// States the token rows `over` holds for as a pass no fire may cut,
     /// `lanes` of them read whole together, each at most `most` rows where
     /// stated ([`poem_ir::Trace::whole_tokens`]).
@@ -622,6 +620,8 @@ impl Recorder {
         }
     }
 
+    /// The guest input `name` as stated: a read stated alike is the same
+    /// input, one stated otherwise another, which no reading may read beside it.
     pub fn guest(
         &self,
         stated: poem_ir::GuestInput,
