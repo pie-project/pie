@@ -98,6 +98,20 @@ pub fn act_chunks(
         .collect()
 }
 
+/// `rungs`, ascending, each laid in no more than a wider one: where the
+/// packer laid a narrower rung in more, it takes the wider's carve, which
+/// holds its fires too. A fire narrower than the rung it runs at so never
+/// carves past what that rung backs.
+#[must_use]
+pub fn ascending(mut rungs: Vec<(u32, ArenaMap)>) -> Vec<(u32, ArenaMap)> {
+    for at in (1..rungs.len()).rev() {
+        if rungs[at - 1].1.bytes > rungs[at].1.bytes {
+            rungs[at - 1].1 = rungs[at].1.clone();
+        }
+    }
+    rungs
+}
+
 impl Arena {
     /// The arena over the span `[offset, offset + bytes)` of `store`, the
     /// pool's buffer: each rung's `scratch` plane bytes at its top, then its
@@ -452,6 +466,10 @@ mod tests {
             (512, map(3 << 20)),
             (1024, map(2 << 20)),
         ];
+        let laid: Vec<u64> = (ascending(rungs.clone()).iter())
+            .map(|(_, map)| map.bytes >> 20)
+            .collect();
+        assert_eq!(laid, [1, 2, 2]);
         let chunks = act_chunks(&rungs, &[0; 3], &[(0, 0); 3], &[0; 3], 1, 1 << 20);
         assert_eq!(
             chunks.iter().map(|&(t, _)| t).collect::<Vec<_>>(),

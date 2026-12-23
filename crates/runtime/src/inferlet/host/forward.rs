@@ -2654,7 +2654,8 @@ mod tests {
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &matched, &limits, false).unwrap_err();
         assert!(
-            err.contains("indivisible media span")
+            err.starts_with("[never_fits] ")
+                && err.contains("indivisible media span")
                 && err.contains("1024")
                 && err.contains("512")
                 && err.contains("can never fit"),

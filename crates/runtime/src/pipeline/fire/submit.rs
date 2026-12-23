@@ -614,9 +614,20 @@ fn picture_width_refusal(rows: u32, capacity: usize) -> String {
 /// - more voxel clips than `limits.max_clips` (its voxel rows are its
 ///   classes', [`admit_pass_voxels`]).
 ///
-/// Checked before reserving pages so impossible requests fail by name
-/// (client 400) rather than tripping mid-serve fire-size errors.
+/// Checked before reserving pages so impossible requests fail by name,
+/// led by [`crate::planner::NEVER_FITS`] (a client's 400), rather than
+/// tripping mid-serve fire-size errors.
 pub(crate) fn admit_pass_media(
+    req: &crate::engine::FireRequest,
+    matched: &[crate::pipeline::media::BoundRun],
+    limits: &crate::engine::SchedulerLimits,
+    split_rows: bool,
+) -> Result<(), String> {
+    pass_media_fits(req, matched, limits, split_rows)
+        .map_err(|refusal| crate::planner::lead_code(crate::planner::NEVER_FITS, refusal))
+}
+
+fn pass_media_fits(
     req: &crate::engine::FireRequest,
     matched: &[crate::pipeline::media::BoundRun],
     limits: &crate::engine::SchedulerLimits,

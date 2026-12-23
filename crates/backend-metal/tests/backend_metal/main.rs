@@ -30,6 +30,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 mod a_catalog_load_times_no_dense_curve;
 mod a_convolution_answers_its_host_reference;
 mod a_grid_tap_answers_the_host_reference;
+mod a_picture_reads_on_to_its_ceiling;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;

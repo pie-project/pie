@@ -9,14 +9,14 @@
 //! so each from the process's own group (`0::<path>` in
 //! `/proc/self/cgroup`) up to the root `/sys/fs/cgroup` is read: where it
 //! states a numeric `memory.max`, it leaves `memory.max` less its
-//! `memory.current` (less its inactive file pages, `memory.stat`, which the
-//! kernel reclaims before a charge fails). `max` there means no limit, and a group with no
-//! `memory.max` (the root, or one without the memory controller) caps
-//! nothing. A process with no cgroup v2 path is capped by none. Under
-//! cgroup v1 (a container on Docker's cgroupfs driver) the memory
-//! controller's group (`<n>:memory:<path>`, mounted at
+//! `memory.current`, less the page cache in that charge the kernel gives
+//! back before a charge fails ([`Binding::reclaimable`]). `max` there means
+//! no limit, and a group with no `memory.max` (the root, or one without the
+//! memory controller) caps nothing. A process with no cgroup v2 path is
+//! capped by none. Under cgroup v1 (a container on Docker's cgroupfs
+//! driver) the memory controller's group (`<n>:memory:<path>`, mounted at
 //! `/sys/fs/cgroup/memory`) binds alike: `memory.limit_in_bytes` less
-//! `memory.usage_in_bytes` (less `total_inactive_file`).
+//! `memory.usage_in_bytes`, less the same page cache by v1's `total_` names.
 //!
 //! A reading that cannot be taken is refused by name: no `MemAvailable`,
 //! or a group whose `memory.max` or `memory.current` cannot be read as a
@@ -51,11 +51,32 @@ pub struct Binding {
     pub limit: u64,
     /// Its charge (`memory.current`, v1's `memory.usage_in_bytes`).
     pub usage: u64,
-    /// Of the charge, its active file cache: page cache in use, which the
-    /// room does not count reclaimable.
+    /// Of the charge, its file cache on the active list.
     pub active_file: u64,
-    /// Of the charge, its inactive file cache, which the room counts.
+    /// Of the charge, its file cache on the inactive list.
     pub inactive_file: u64,
+    /// Of the charge, its file pages that are not given back at once:
+    /// mapped (v2's `file_mapped`, v1's `total_mapped_file`), dirty
+    /// (`file_dirty`, `total_dirty`) and under writeback (`file_writeback`,
+    /// `total_writeback`), summed.
+    pub held_file: u64,
+}
+
+impl Binding {
+    /// The page cache in the charge the kernel gives back on demand: the
+    /// file pages on its active and inactive lists, less those mapped, dirty
+    /// or under writeback. Shmem sits on the anon lists and mlocked pages on
+    /// the unevictable list, so neither is in the file lists to subtract
+    /// (cgroup-v2.rst, `memory.stat`; cgroup-v1/memory.rst, 5.2). The three
+    /// held counters are type-based and may overlap one another, so each is
+    /// taken whole. Mapped pages are somebody's working set, this process's
+    /// mapped weights among them, so they are never room.
+    #[must_use]
+    pub fn reclaimable(&self) -> u64 {
+        self.active_file
+            .saturating_add(self.inactive_file)
+            .saturating_sub(self.held_file)
+    }
 }
 
 /// Whole MiB, as a reading is told.
@@ -72,14 +93,17 @@ impl std::fmt::Display for Available {
             (Some(room), Some(group)) if room < self.host => write!(
                 f,
                 " (the host has {}; its memory cgroup{} caps the process at its {} limit, \
-                 {} of it in use, {} of that active file cache, which is not counted \
-                 reclaimable, and {} inactive, which is)",
+                 {} of it in use, {} of that page cache the kernel gives back on demand: \
+                 {} active and {} inactive file cache, less {} mapped, dirty or under \
+                 writeback, which is not counted)",
                 mib(self.host),
                 if group.v1 { " (v1)" } else { "" },
                 mib(group.limit),
                 mib(group.usage),
+                mib(group.reclaimable()),
                 mib(group.active_file),
                 mib(group.inactive_file),
+                mib(group.held_file),
             ),
             _ => write!(
                 f,
@@ -161,7 +185,7 @@ fn mem_available(meminfo: &str) -> Option<u64> {
 }
 
 /// How a cgroup hierarchy names a group's memory: its limits, its charge,
-/// and the inactive file pages its `memory.stat` counts.
+/// and the file pages its `memory.stat` counts ([`Binding::reclaimable`]).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 struct Hierarchy {
     /// Where the hierarchy is mounted, under the cgroup root.
@@ -171,6 +195,8 @@ struct Hierarchy {
     charge: &'static str,
     inactive: &'static str,
     active: &'static str,
+    /// The file pages not given back at once: mapped, dirty, writeback.
+    held: [&'static str; 3],
 }
 
 /// cgroup v2: `memory.max`, where its charges fail, or below it
@@ -183,6 +209,7 @@ const V2: Hierarchy = Hierarchy {
     charge: "memory.current",
     inactive: "inactive_file ",
     active: "active_file ",
+    held: ["file_mapped ", "file_dirty ", "file_writeback "],
 };
 
 /// cgroup v1's memory controller (a container under Docker's cgroupfs
@@ -194,6 +221,7 @@ const V1: Hierarchy = Hierarchy {
     charge: "memory.usage_in_bytes",
     inactive: "total_inactive_file ",
     active: "total_active_file ",
+    held: ["total_mapped_file ", "total_dirty ", "total_writeback "],
 };
 
 /// A v1 limit at or past this many bytes is the page counter's ceiling: no
@@ -373,11 +401,10 @@ fn group_room(
         )
     })?;
     let current = number(hierarchy.charge, current.trim())?;
-    // The charge counts the group's page cache; its inactive file pages
-    // are what the kernel reclaims first, before any charge fails, so they
-    // are room (the working set, as container runtimes count it). A group
-    // stating no `memory.stat` reclaims nothing counted here.
-    // Its active file cache is page cache in use: not counted room.
+    // The charge counts the group's page cache, which the kernel reclaims
+    // before any charge fails, active list or inactive: room, less what is
+    // not given back at once ([`Binding::reclaimable`]). A group stating
+    // no `memory.stat` reclaims nothing counted here.
     let stat = file("memory.stat")?.unwrap_or_default();
     let counted = |key: &str| {
         stat.lines()
@@ -386,16 +413,21 @@ fn group_room(
             .transpose()
             .map(Option::unwrap_or_default)
     };
-    let (reclaimable, active_file) = (counted(hierarchy.inactive)?, counted(hierarchy.active)?);
+    let mut held_file = 0u64;
+    for key in hierarchy.held {
+        held_file = held_file.saturating_add(counted(key)?);
+    }
+    let binding = Binding {
+        v1: hierarchy.mount == V1.mount,
+        limit: max,
+        usage: current,
+        active_file: counted(hierarchy.active)?,
+        inactive_file: counted(hierarchy.inactive)?,
+        held_file,
+    };
     Ok(Some((
-        max.saturating_sub(current.saturating_sub(reclaimable)),
-        Binding {
-            v1: hierarchy.mount == V1.mount,
-            limit: max,
-            usage: current,
-            active_file,
-            inactive_file: reclaimable,
-        },
+        max.saturating_sub(current.saturating_sub(binding.reclaimable())),
+        binding,
     )))
 }
 
@@ -468,8 +500,8 @@ mod tests {
     /// A container under cgroup v1 (Docker's cgroupfs driver): the memory
     /// controller's mount is the container's own group, its path in
     /// `/proc/self/cgroup` the host's. Its limit caps the room, less its
-    /// charge past its inactive file pages; one unset (the page counter's
-    /// ceiling) caps nothing.
+    /// charge past its file cache (the hierarchical `total_` lines, not the
+    /// group's own); one unset (the page counter's ceiling) caps nothing.
     #[test]
     fn a_cgroup_v1_memory_limit_caps_it() {
         let own = "3:memory:/docker/0481\n1:name=systemd:/docker/0481\n0::/docker/0481\n";
@@ -485,22 +517,26 @@ mod tests {
             (
                 "/cg/memory/memory.stat",
                 format!(
-                    "inactive_file {GIB}\ntotal_inactive_file {}\ntotal_active_file {}\n",
+                    "inactive_file {GIB}\ntotal_inactive_file {}\ntotal_active_file {}\n\
+                     mapped_file {GIB}\ntotal_mapped_file {}\ntotal_dirty 0\n\
+                     total_writeback 0\n",
                     6 * GIB,
-                    40 * GIB
+                    40 * GIB,
+                    2 * GIB
                 ),
             ),
         ];
         let capped = read(Some(own), &texts).unwrap();
-        assert_eq!(capped.cgroup, Some(50 * GIB));
-        // told, it names the limit and what uses it, its active page cache apart
+        // 94 GiB less 50 charged past 44 of file cache given back
+        assert_eq!(capped.cgroup, Some(88 * GIB));
+        // told, it names the limit and what uses it, the cache given back apart
         let told = capped.to_string();
         for named in [
-            "51200 MiB available",
+            "90112 MiB available",
             "the host has 102400 MiB",
             "its memory cgroup (v1) caps the process at its 96256 MiB limit",
-            "51200 MiB of it in use, 40960 MiB of that active file cache",
-            "6144 MiB inactive",
+            "51200 MiB of it in use, 45056 MiB of that page cache the kernel gives back",
+            "40960 MiB active and 6144 MiB inactive file cache, less 2048 MiB mapped",
         ] {
             assert!(told.contains(named), "{named}: {told}");
         }
@@ -582,9 +618,9 @@ mod tests {
     }
 
     #[test]
-    fn a_cgroups_inactive_page_cache_is_room() {
-        // v6e: 150 GiB capped, 115 GiB charged of which 96 GiB is file cache,
-        // 60 GiB of it inactive: 95 GiB of room, not 35.
+    fn a_cgroups_page_cache_is_room_active_or_inactive() {
+        // 150 GiB capped, 115 GiB charged of which 96 GiB is file cache,
+        // 60 GiB of it inactive: 131 GiB of room, not 35.
         let texts = [
             ("/cg/user.slice/memory.max", format!("{}\n", 150 * GIB)),
             ("/cg/user.slice/memory.current", format!("{}\n", 115 * GIB)),
@@ -599,7 +635,43 @@ mod tests {
                 ),
             ),
         ];
-        assert_eq!(read(Some(OWN), &texts).unwrap().cgroup, Some(95 * GIB));
+        assert_eq!(read(Some(OWN), &texts).unwrap().cgroup, Some(131 * GIB));
+    }
+
+    /// File pages mapped (a load's own weights among them), dirty or under
+    /// writeback are not room; shmem and unevictable pages are on no file
+    /// list, so they take nothing more away.
+    #[test]
+    fn mapped_dirty_and_writeback_pages_are_not_room() {
+        let stat = |mapped: u64, dirty: u64, writeback: u64| {
+            format!(
+                "anon {}\nfile {}\nfile_mapped {}\nfile_dirty {}\nfile_writeback {}\n\
+                 shmem {}\ninactive_file {}\nactive_file {}\nunevictable {}\n",
+                10 * GIB,
+                80 * GIB,
+                mapped,
+                dirty,
+                writeback,
+                3 * GIB,
+                30 * GIB,
+                47 * GIB,
+                2 * GIB,
+            )
+        };
+        let room = |stat: String| {
+            let texts = [
+                ("/cg/user.slice/memory.max", format!("{}\n", 100 * GIB)),
+                ("/cg/user.slice/memory.current", format!("{}\n", 92 * GIB)),
+                ("/cg/user.slice/memory.stat", stat),
+            ];
+            read(Some(OWN), &texts).unwrap().cgroup
+        };
+        // 77 GiB on the file lists, none held: 100 less 15
+        assert_eq!(room(stat(0, 0, 0)), Some(85 * GIB));
+        // 20 GiB of weights mapped, 4 dirty, 1 under writeback
+        assert_eq!(room(stat(20 * GIB, 4 * GIB, GIB)), Some(60 * GIB));
+        // more held than the lists hold leaves the charge whole
+        assert_eq!(room(stat(90 * GIB, 0, 0)), Some(8 * GIB));
     }
 
     #[test]

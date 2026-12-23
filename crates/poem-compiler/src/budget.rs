@@ -389,40 +389,49 @@ pub fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64) -> f64 {
     fits
 }
 
+/// The steps of a doubling of voxel rows [`voxels_within`] weighs: its rows
+/// lie on one grid, each `2^(1/16)` (4.4%) past the last.
+const VOXEL_STEPS: u32 = 16;
+
+/// The most voxel rows [`voxels_within`] weighs.
+const MOST_VOXELS: u32 = 1 << 30;
+
 /// The most voxel rows whose working set `bytes_at` keeps within `room`, the
-/// voxel ceiling a load derives where none is stated. Past the rows the
-/// tokens' working set hides, it grows about linearly in the ceiling: two
-/// probes aim, and a few steps settle.
+/// voxel ceiling a load derives where none is stated; `floor` where not even
+/// those fit. The rows are the widest of one grid from `floor` (each step
+/// [`VOXEL_STEPS`] to a doubling) that fits, found by bisection: a working set
+/// that grows with its rows gives a room more rows, never fewer, and two
+/// rooms a few hundred MiB apart rows a step apart at most.
 pub fn voxels_within(room: u64, floor: u32, bytes_at: impl Fn(u32) -> u64) -> u32 {
-    // The rows `left` bytes hold at `slope` bytes a `probe` rows, the
-    // fraction kept: a slope past what is left still aims part of a probe.
-    let aimed = |left: u64, slope: u64, probe: u32| -> u64 {
-        u64::try_from(u128::from(left) * u128::from(probe) / u128::from(slope.max(1)))
-            .unwrap_or(u64::MAX)
+    let floor = floor.clamp(1, MOST_VOXELS);
+    let rows = |step: u32| -> u32 {
+        let rows = f64::from(floor) * (f64::from(step) / f64::from(VOXEL_STEPS)).exp2();
+        // (the grid's own rows, so a room's answer is one of them)
+        (rows.round() as u32).clamp(floor, MOST_VOXELS)
     };
-    let floor = floor.max(1);
-    let mut probe = floor.max(1 << 12);
-    let mut voxels = loop {
-        let (low, high) = (bytes_at(probe), bytes_at(probe.saturating_mul(2)));
-        if high > room || probe >= 1 << 30 {
-            break match high.checked_sub(low) {
-                Some(slope) if slope > 0 && room > low => {
-                    u32::try_from(u64::from(probe).saturating_add(aimed(room - low, slope, probe)))
-                        .unwrap_or(u32::MAX)
-                }
-                _ => probe,
-            };
-        }
-        if high > low {
-            let more = aimed(room - high, high - low, probe);
-            break u32::try_from((u64::from(probe) * 2).saturating_add(more)).unwrap_or(u32::MAX);
-        }
-        probe *= 2;
+    let fits = |step: u32| bytes_at(rows(step)) <= room;
+    // The last step: the grid's first at the most rows weighed.
+    let last = {
+        let doublings = (f64::from(MOST_VOXELS) / f64::from(floor)).log2();
+        (doublings * f64::from(VOXEL_STEPS)).ceil() as u32
     };
-    while voxels > floor && bytes_at(voxels) > room {
-        voxels = (voxels - voxels / 8).max(floor);
+    if !fits(0) {
+        return floor;
     }
-    voxels
+    if fits(last) {
+        return rows(last);
+    }
+    // `low` fits, `high` does not.
+    let (mut low, mut high) = (0, last);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    rows(low)
 }
 
 /// The state slots a load asks for: `stated`; else 0 where the model's only

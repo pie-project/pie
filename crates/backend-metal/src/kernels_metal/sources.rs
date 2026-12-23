@@ -89,6 +89,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/conv/conv3d.metal")),
     ),
     (
+        "conv/conv3d_mma.metal",
+        include_str!(concat!(source_root!(), "/conv/conv3d_mma.metal")),
+    ),
+    (
         "conv/conv3d_mpp.metal",
         include_str!(concat!(source_root!(), "/conv/conv3d_mpp.metal")),
     ),

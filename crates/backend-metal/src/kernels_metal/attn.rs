@@ -74,6 +74,13 @@ const SDPA_TILED_LSE: [&str; 4] = [
     "sdpa_paged_tiled_lse_bfloat16_d_512",
 ];
 
+const SDPA_CEILED: [&str; 4] = [
+    "sdpa_paged_ceiled_bfloat16_d_64",
+    "sdpa_paged_ceiled_bfloat16_d_128",
+    "sdpa_paged_ceiled_bfloat16_d_256",
+    "sdpa_paged_ceiled_bfloat16_d_512",
+];
+
 // C2c — the packed 4-bit KV reads. A packed kv head is one whole head_dim-block,
 // so the codec block IS the head_dim; the read shaders are stamped per head_dim
 // (mirroring the bf16 SDPA widths) and the dispatch selects by the pool's head
@@ -927,6 +934,69 @@ fn tiled(
                 tiled_grid(op, shape.q_heads, shape.rows)?,
                 [SDPA_THREADS, 1, 1],
             )),
+        &args,
+    )
+}
+
+/// Causal rows, each read on to its `ceiling` where that lies past its own
+/// key (a picture's rows to its last): over a pool stored as it was written.
+#[allow(clippy::too_many_arguments)]
+pub fn ceiled(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    plan: &DecodePlan,
+    ceiling: Tensor,
+    pool: &KvPool,
+    window: Option<u32>,
+    head_dim: u32,
+    sm_scale: f32,
+    o: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.paged";
+    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, pool.keys.dtype, { Bf16 => () });
+    if q8::enabled(pool, head_dim) {
+        return Err(refuse(
+            OP,
+            "no shader reads a q8 pool on to a row's ceiling",
+        ));
+    }
+    if ceiling.rows != q.rows || ceiling.width != 1 || ceiling.dtype != Dtype::I32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} ceilings beside {} rows; each row states one i32",
+                ceiling.rows, q.rows
+            ),
+        ));
+    }
+    let shape = Paged::of(OP, q, pool, window, Front::Causal, head_dim)?;
+    let mut args = vec![
+        q.arg(),
+        pool.keys.arg(),
+        pool.values.arg(),
+        o.arg_mut(),
+        stated(OP, shape.gqa)?.arg(),
+        plan.positions.arg(),
+        plan.request_of_token.arg(),
+        pool.page_indices.arg(),
+        pool.page_indptr.arg(),
+        pool.page_size.arg(),
+        stated(OP, shape.kv_heads)?.arg(),
+        sm_scale.arg(),
+        plan.mask.arg(),
+        plan.mask_stride.arg(),
+        plan.mask_enabled.arg(),
+        shape.window.arg(),
+        ceiling.arg(),
+        stated(OP, shape.rows)?.arg(),
+    ];
+    args.extend(pool.page_args());
+    ctx.fire(
+        Fire::at(FILE, SDPA_CEILED[shape.at]).apply(Grid::of(
+            tiled_grid(OP, shape.q_heads, shape.rows)?,
+            [SDPA_THREADS, 1, 1],
+        )),
         &args,
     )
 }

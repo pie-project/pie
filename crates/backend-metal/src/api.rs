@@ -1320,7 +1320,8 @@ impl Engine for Metal {
             // A piece carries each picture's whole tower input and routes
             // the rows it holds.
             picture_row_cuts: true,
-            picture_ceilings: false,
+            // (no shader reads a q8 pool on to a row's ceiling)
+            picture_ceilings: !shell.tuning().kv_q8(),
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -2038,6 +2039,7 @@ impl Metal {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                ends: &row.ends,
             })
             .collect();
 

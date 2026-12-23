@@ -117,6 +117,16 @@ impl Lane {
         self.decl.inputs.iter().any(|i| i.name == name)
     }
 
+    /// The rows each of its voxel inputs may bind a lane, where it states
+    /// a most.
+    fn most(&self) -> impl Iterator<Item = u32> + '_ {
+        self.decl
+            .inputs
+            .iter()
+            .filter(|i| i.axis == model::InputAxis::Voxel)
+            .filter_map(|i| i.rows.and_then(model::RowCount::most))
+    }
+
     fn width(&self, name: &str) -> Result<usize> {
         self.decl
             .outputs
@@ -308,6 +318,39 @@ fn aligned(rows: &[f32], width: usize, dur: &[usize]) -> Vec<f32> {
     out
 }
 
+/// The most frames one clip holds: the fewest each bound allows, a bound
+/// the rows (`most`) a voxel input binds of `per` rows a frame. None where
+/// no input states one.
+fn longest(bounds: impl IntoIterator<Item = (u32, usize)>) -> Option<usize> {
+    bounds
+        .into_iter()
+        .map(|(most, per)| most as usize / per.max(1))
+        .min()
+}
+
+/// Speech longer than one clip of this load holds: its audio's seconds and
+/// the most one clip speaks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TooLong {
+    pub seconds: f64,
+    pub most: f64,
+}
+
+impl std::fmt::Display for TooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`input` speaks for {:.2} s, past the {:.2} s this load speaks in one clip",
+            self.seconds, self.most
+        )?;
+        if self.most > 0.0 {
+            f.write_str(": a shorter text or a higher speed fits")
+        } else {
+            f.write_str(": its clip holds no frame, so no text fits")
+        }
+    }
+}
+
 /// A phoneme's frames of its duration logits at `speed`: their sigmoids
 /// summed, over the speed, rounded half to even (as `torch.round`), at
 /// least one.
@@ -345,6 +388,9 @@ pub fn tokens(meta: &Meta, phonemes: &str) -> Result<Vec<u32>> {
 /// phoneme's frames over it, as the release divides them), `seed` drawing the
 /// source's phases and noise.
 ///
+/// Speech its frames hold past one clip of this load is not spoken: its
+/// [`TooLong`].
+///
 /// # Errors
 ///
 /// A reading the model lacks, or a fire that fails.
@@ -354,7 +400,7 @@ pub async fn speak(
     voice: usize,
     speed: f64,
     seed: u64,
-) -> Result<Vec<f32>> {
+) -> Result<std::result::Result<Vec<f32>, TooLong>> {
     let pipe = Pipeline::new();
     let tokens = tokens(meta, phonemes)?;
     let n = tokens.len();
@@ -415,6 +461,21 @@ pub async fn speak(
         .map(|logits| frames_of(logits, speed as f32))
         .collect();
     let frames: usize = dur.iter().sum();
+    // A clip's frames bind the prosody's and vocoder's rows one a frame,
+    // the source's a sample each.
+    let (prosody, source, vocoder) = (lane("prosody")?, lane("source")?, lane("vocoder")?);
+    let bounds = [(&prosody, 1), (&source, meta.frame_samples), (&vocoder, 1)]
+        .into_iter()
+        .flat_map(|(lane, per)| lane.most().map(move |most| (most, per)));
+    if let Some(most) = longest(bounds)
+        && frames > most
+    {
+        let seconds = |frames: usize| (frames * meta.frame_samples) as f64 / f64::from(meta.rate);
+        return Ok(Err(TooLong {
+            seconds: seconds(frames),
+            most: seconds(most),
+        }));
+    }
 
     let shared_in = aligned(&d, width, &dur);
     let shared = lane("lstm.shared")?
@@ -426,7 +487,7 @@ pub async fn speak(
         features.extend_from_slice(s_pros);
     }
     let fr = meta.f0_frames;
-    let mut pros = lane("prosody")?
+    let mut pros = prosody
         .clip(
             frames as u32,
             &[("features", &features)],
@@ -449,7 +510,7 @@ pub async fn speak(
         .flat_map(|&v| std::iter::repeat_n(v, per_f0))
         .collect();
     let sines = meta.source.sines(&f0_samples, seed);
-    let excitation = lane("source")?
+    let excitation = source
         .clip(
             samples as u32,
             &[("sines", &sines)],
@@ -485,7 +546,7 @@ pub async fn speak(
         }
     }
     let out_frames = (frames * sf) as u32;
-    let mut bins_out = lane("vocoder")?
+    let mut bins_out = vocoder
         .clip(
             frames as u32,
             &[("features", &feats)],
@@ -501,7 +562,7 @@ pub async fn speak(
     let mut ph = vec![0f32; bins];
     ph.extend(phase);
     let wave = meta.istft.inverse(frames * sf + 1, &mag, &ph);
-    Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect())
+    Ok(Ok(wave.into_iter().map(|x| x.clamp(-1.0, 1.0)).collect()))
 }
 
 #[cfg(test)]
@@ -520,6 +581,35 @@ mod tests {
         assert_eq!(
             aligned(&[1.0, 2.0, 3.0, 4.0], 2, &[2, 1]),
             [1.0, 2.0, 1.0, 2.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn a_clip_holds_the_fewest_frames_its_inputs_bind() {
+        // features a row a frame, sines 600 rows a frame: the sines bind
+        assert_eq!(
+            longest([(25_600, 1), (545_965, 600), (25_600, 1)]),
+            Some(909)
+        );
+        assert_eq!(longest([(512, 1), (512, 600)]), Some(0));
+        // an input stating no most bounds nothing
+        assert_eq!(longest([]), None);
+        let past = TooLong {
+            seconds: 23.55,
+            most: 22.7,
+        };
+        assert_eq!(
+            past.to_string(),
+            "`input` speaks for 23.55 s, past the 22.70 s this load speaks in one clip: a \
+             shorter text or a higher speed fits"
+        );
+        let none = TooLong {
+            seconds: 4.4,
+            most: 0.0,
+        };
+        assert!(
+            none.to_string()
+                .ends_with("its clip holds no frame, so no text fits")
         );
     }
 

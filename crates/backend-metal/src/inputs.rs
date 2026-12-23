@@ -213,6 +213,7 @@ pub struct Handles {
     pub mask_stride: u32,
     pub patches: Option<PatchHandles>,
     pub mrope_positions: Option<Tensor>,
+    pub picture_ends: Option<Tensor>,
     pub rs_replay: Option<Tensor>,
     /// Each lane's carried rows among the extended rows
     /// (`crate::kernels_metal::ssm::Committed::ext_replay`).
@@ -283,6 +284,8 @@ pub struct Fire<'a> {
     pub patches: Option<PatchFire<'a>>,
     pub voxels: Option<VoxelFire<'a>>,
     pub mrope_positions: Option<&'a [i32]>,
+    /// Each token row's last key (`inputs.picture_ends()`).
+    pub picture_ends: Option<&'a [i32]>,
     pub rs_replay: Option<&'a [i32]>,
     pub rs_ext_replay: Option<&'a [i32]>,
     pub rs_commit: Option<&'a [i32]>,
@@ -627,6 +630,7 @@ pub struct Inputs {
     page_tables: Vec<TableAt>,
     patch: Option<PatchAt>,
     mrope: Option<u64>,
+    ends: Option<u64>,
     rs_replay: u64,
     rs_ext_replay: u64,
     rs_commit: u64,
@@ -914,6 +918,7 @@ impl Inputs {
         voxel: Option<VoxelSeat>,
         clips: &[ClipRows],
         mrope: bool,
+        ends: bool,
         seats: &[Seat],
         selections: usize,
         bands: &[u32],
@@ -1028,6 +1033,7 @@ impl Inputs {
             .map(|clip| (take(clip.bytes(), Scales::WHOLE), *clip))
             .collect();
         let mrope = mrope.then(|| take(rows * AXES * 4, Scales::rows(AXES * 4)));
+        let ends = ends.then(|| take(rows * 4, Scales::rows(4)));
         let rs_replay = take(lanes * 4, Scales::lanes(4));
         let rs_ext_replay = take(lanes * 4, Scales::lanes(4));
         let rs_commit = take(lanes * 4, Scales::lanes(4));
@@ -1144,6 +1150,7 @@ impl Inputs {
             page_tables,
             patch,
             mrope,
+            ends,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1194,6 +1201,7 @@ impl Inputs {
             page_tables,
             patch,
             mrope,
+            ends,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1299,7 +1307,7 @@ impl Inputs {
                 at(field);
             }
         }
-        if let Some(field) = mrope {
+        for field in [mrope, ends].into_iter().flatten() {
             at(field);
         }
         let BeamAt {
@@ -1729,6 +1737,26 @@ impl Inputs {
             }
         };
 
+        let picture_ends = match (fire.picture_ends, self.ends) {
+            (None, _) | (_, None) => None,
+            (Some(ends), Some(at)) => {
+                if ends.len() as u64 > u64::from(rows) {
+                    return Err(Fault::Ceiling {
+                        what: "picture ends",
+                        need: ends.len() as u64,
+                        have: u64::from(rows),
+                    });
+                }
+                self.store.write(at, bytes_of(ends))?;
+                Some(i32s(
+                    handles,
+                    self.store.view(),
+                    self.store.at(at),
+                    ends.len() as u32,
+                )?)
+            }
+        };
+
         let mrope_positions = match (fire.mrope_positions, self.mrope) {
             (None, _) | (_, None) => None,
             (Some(triples), Some(at)) => {
@@ -2118,6 +2146,7 @@ impl Inputs {
             mask_stride: stride,
             patches,
             mrope_positions,
+            picture_ends,
             rs_replay: if rs_tables {
                 Some(i32s(
                     handles,
@@ -2334,6 +2363,7 @@ mod rung_tests {
             None,
             &[],
             true,
+            false,
             &[],
             0,
             &[1],
@@ -2400,6 +2430,7 @@ mod rung_tests {
             None,
             &[],
             false,
+            false,
             &[],
             0,
             &[1],
@@ -2425,6 +2456,7 @@ mod rung_tests {
             patches: None,
             voxels: None,
             mrope_positions: None,
+            picture_ends: None,
             rs_replay: None,
             rs_ext_replay: None,
             rs_commit: None,

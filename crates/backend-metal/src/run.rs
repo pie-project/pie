@@ -139,6 +139,8 @@ pub struct FireBindings {
     pub patch_grids: Option<Tensor>,
 
     pub mrope_positions: Option<Tensor>,
+    /// Each token row's last key, `[rows]` i32, where the trace reads it.
+    pub picture_ends: Option<Tensor>,
 
     pub group_of_lane: Option<Tensor>,
     pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
@@ -2357,9 +2359,12 @@ impl<'c> Run<'c> {
         Ok(match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            // (a text row's last key is its own; the runtime refuses this
-            // backend the pictures that read further)
-            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.rotations,
+            Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's picture ends, which it staged none of"
+                ))
+            })?,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.ok_or_else(|| {

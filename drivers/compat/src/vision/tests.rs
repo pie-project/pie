@@ -161,3 +161,65 @@ fn a_frame_is_capped_to_the_blocks_the_engine_reads_of_one_picture() {
     };
     assert_eq!(fixed.capped(1).unwrap(), fixed);
 }
+
+#[test]
+fn a_page_is_cut_and_spelled_as_the_processors_cut_and_spell_it() {
+    let granite = vision_of("turns/granite_docling").unwrap();
+    let tiles = granite.tiles.clone().unwrap();
+    let unlimited = Tiles {
+        side: 640,
+        least: 2,
+        most: 32,
+        per_side: 32,
+        from: 640,
+        spread: None,
+        spelling: tiles.spelling.clone(),
+    };
+    // `(columns, rows)` of transformers' `GraniteDoclingImageProcessor`
+    // (the release's config) and `UnlimitedOcrImageProcessor`.
+    for (h, w, cut, by_unlimited) in [
+        (2200, 1700, (3, 4), Some((3, 4))),
+        (900, 1600, (7, 4), Some((7, 4))),
+        (512, 512, (1, 1), None),
+        (500, 400, (4, 5), None),
+        (1024, 1024, (2, 2), Some((2, 2))),
+        (3000, 9000, (9, 3), Some((9, 3))),
+        (1200, 4000, (10, 3), Some((10, 3))),
+        (800, 2400, (6, 2), Some((3, 1))),
+        (100, 6000, (16, 1), Some((32, 1))),
+        (6000, 100, (1, 16), Some((1, 32))),
+        (1754, 1240, (2, 3), Some((2, 3))),
+        (4000, 6000, (9, 6), Some((6, 4))),
+        (2200, 3400, (6, 4), Some((6, 4))),
+        (640, 640, (1, 1), None),
+        (641, 300, (1, 2), Some((1, 2))),
+        (1080, 1920, (7, 4), Some((7, 4))),
+    ] {
+        assert_eq!(tiles.grid(h, w), Some(cut), "{h} x {w}");
+        assert_eq!(unlimited.grid(h, w), by_unlimited, "{h} x {w}");
+    }
+    // The processor's `replace_image_token`, one pad a run.
+    let spelled = |rows: u32, columns: u32| {
+        let mut text = String::new();
+        for (r, c) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
+            let (before, after) = tiles.spelling.tile(r, c, rows, columns);
+            text += &format!("{before}<image>{after}");
+        }
+        if rows * columns > 1 {
+            text += &format!("{}<image>{}", granite.prefix, granite.suffix);
+        }
+        text
+    };
+    assert_eq!(
+        spelled(1, 1),
+        "<fake_token_around_image><row_1_col_1><image>\n"
+    );
+    assert_eq!(
+        spelled(2, 3),
+        "<fake_token_around_image><row_1_col_1><image><fake_token_around_image><row_1_col_2>\
+         <image><fake_token_around_image><row_1_col_3><image>\n<fake_token_around_image>\
+         <row_2_col_1><image><fake_token_around_image><row_2_col_2><image>\
+         <fake_token_around_image><row_2_col_3><image>\n\n<fake_token_around_image>\
+         <global-img><image><fake_token_around_image>"
+    );
+}

@@ -374,6 +374,10 @@ pub struct RsStore {
     refs: HashMap<RsSlotId, u32>,
     working_sets: GenMap<RsWsMarker, RsEntry>,
     vm_suspended: HashMap<RsWorkingSetId, VmSuspendedRs>,
+    /// The slots of suspended sets a fire on its way still reads (another
+    /// set's, folded on from them), each with its set and how often the sets
+    /// suspended with it name it: suspended once that fire settles.
+    suspending: HashMap<RsSlotId, (RsWorkingSetId, u32)>,
     seq: u64,
     /// Unsettled fires by seq, with the slots each writes and reads.
     inflight: BTreeMap<u64, Touch>,
@@ -707,6 +711,7 @@ impl RsStore {
             refs: HashMap::new(),
             working_sets: GenMap::new(),
             vm_suspended: HashMap::new(),
+            suspending: HashMap::new(),
             seq: 0,
             inflight: BTreeMap::new(),
             last_touch: HashMap::new(),
@@ -1382,6 +1387,7 @@ impl RsStore {
     /// Releases `ws`, returning how many slots it was the last holder of.
     pub fn release_working_set(&mut self, ws: RsWorkingSetId) -> usize {
         self.vm_suspended.remove(&ws);
+        self.suspending.retain(|_, (of, _)| *of != ws);
         let Some(entry) = self.working_sets.remove(ws) else {
             return 0;
         };
@@ -2676,11 +2682,19 @@ impl RsStore {
                 out.wbuf += s.wpages.len() as u32;
             }
         }
-        out
+        // Suspended by the time it is asked for, or not: the room is lent.
+        let leaving = self
+            .suspending
+            .iter()
+            .filter(|(_, (ws, _))| working_sets.contains(ws));
+        let leaving = self.units(leaving.map(|(&id, _)| id));
+        out.add(leaving)
     }
 
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
     /// device credits while keeping logical record / buffer IDs in `VmPool`.
+    /// What a fire on its way still reads goes once that fire settles, and
+    /// is counted here: unpinned before, the fire is refused.
     pub fn vm_suspend(&mut self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
         let mut within_counts: HashMap<RsSlotId, u32> = HashMap::new();
         for &ws in working_sets {
@@ -2691,6 +2705,7 @@ impl RsStore {
             }
         }
         let mut seen = HashSet::new();
+        let mut leaving = Vec::new();
         let mut freed = RsUnits::default();
         for &ws in working_sets {
             let Some(entry) = self.working_sets.get(ws) else {
@@ -2700,7 +2715,9 @@ impl RsStore {
             for id in Self::slots(entry) {
                 let within = within_counts.get(&id).copied().unwrap_or(0);
                 if self.ref_count(id) == within && seen.insert(id) {
-                    if self.slots.owns(id) {
+                    if self.newest_touch(id).is_some() {
+                        leaving.push((id, (ws, within)));
+                    } else if self.slots.owns(id) {
                         susp.slots.push(id);
                     } else if self.wpages.owns(id) {
                         susp.wpages.push(id);
@@ -2722,7 +2739,37 @@ impl RsStore {
                 dst.wpages.extend(susp.wpages);
             }
         }
-        freed
+        let left = self.units(leaving.iter().map(|&(id, _)| id));
+        self.suspending.extend(leaving);
+        freed.add(left)
+    }
+
+    /// Suspends those of `settled`, slots no fire on its way touches any
+    /// more, that [`Self::vm_suspend`] left for a fire to read.
+    fn suspend_settled(&mut self, settled: &[RsSlotId]) {
+        for id in settled {
+            let Some((ws, within)) = self.suspending.remove(id) else {
+                continue;
+            };
+            let named = self
+                .working_sets
+                .get(ws)
+                .is_some_and(|entry| Self::slots(entry).any(|of| of == *id));
+            if !named || self.ref_count(*id) != within {
+                continue;
+            }
+            let dst = self.vm_suspended.entry(ws).or_default();
+            if self.slots.owns(*id) {
+                self.slots.vm_suspend(&[*id]);
+                dst.slots.push(*id);
+            } else if self.wpages.owns(*id) {
+                self.wpages.vm_suspend(&[*id]);
+                dst.wpages.push(*id);
+            } else if self.pages.owns(*id) {
+                self.pages.vm_suspend(&[*id]);
+                dst.pages.push(*id);
+            }
+        }
     }
 
     /// Transfers granted device credits onto VM-suspended RS slots/buffers and
@@ -2754,6 +2801,9 @@ impl RsStore {
                 grant.wpages.len(),
             ));
         }
+        // Not gone yet, and wanted again: it stays.
+        self.suspending
+            .retain(|_, (ws, _)| !working_sets.contains(ws));
         let dummy_s: Vec<_> = grant.slots.drain(..slots.len()).collect();
         let dummy_p: Vec<_> = grant.pages.drain(..pages.len()).collect();
         let dummy_w: Vec<_> = grant.wpages.drain(..wpages.len()).collect();
@@ -3279,6 +3329,7 @@ impl RsStore {
             }
         }
         if !settled.is_empty() {
+            self.suspend_settled(&settled);
             self.unpin_idle_checkpoint_slots(&settled);
         }
     }

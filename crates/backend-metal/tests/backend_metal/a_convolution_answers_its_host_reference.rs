@@ -30,7 +30,8 @@ fn a_convolution_answers_its_host_reference() {
     };
     let handles = Handles::new();
     let pipes = Pipelines::new();
-    // The form every GPU runs, and the tensor-op one where this GPU has it.
+    // The forms of a GPU without tensor ops, and the tensor-op one where this
+    // GPU has it.
     let plain_tuning = backend_metal::chip::tuning("", false);
     let tunings = [plain_tuning.clone(), plain_tuning.with_family(dev.family())];
     let plain = Case {
@@ -56,7 +57,7 @@ fn a_convolution_answers_its_host_reference() {
         },
         Case {
             mode: PadMode::Replicate,
-            channels: [48, 96],
+            channels: [48, 80],
             ..plain
         },
         Case {
@@ -87,7 +88,7 @@ fn a_convolution_answers_its_host_reference() {
             clips: &[[4, 6, 9], [1, 5, 5]],
             ..plain
         },
-        // Channels no tile divides: the form every GPU runs.
+        // Channels no tile divides: the form of an element at a time.
         Case {
             channels: [6, 3],
             ..plain
@@ -193,11 +194,12 @@ fn a_convolution_answers_its_host_reference() {
             )
             .unwrap();
             frame.commit().unwrap();
-            let tiled = tuning.tensor_ops() && c_out.is_multiple_of(32);
-            let file = if tiled {
-                "conv/conv3d_mpp.metal"
-            } else {
-                "conv/conv3d.metal"
+            let file = match tuning.tensor_ops() {
+                true if c_out.is_multiple_of(32) => "conv/conv3d_mpp.metal",
+                false if c_in.is_multiple_of(8) && c_out.is_multiple_of(16) => {
+                    "conv/conv3d_mma.metal"
+                }
+                _ => "conv/conv3d.metal",
             };
             assert_eq!(
                 backend_metal::encode::record_fired(false),

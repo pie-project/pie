@@ -298,3 +298,32 @@ fn the_stale_ref_check_reads_window_ids_through_their_credits() {
         assert!(check(vec![gone]).is_some_and(|why| why.contains(&format!("slot ref {gone}"))));
     }
 }
+
+/// A parked set's record that another set's fire on its way still reads is
+/// suspended once that fire settles: unpinned before, the shard refused the
+/// fire.
+#[test]
+fn a_parked_record_a_fire_reads_goes_once_it_is_read() {
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let key = [1; 32];
+        let parked = warm(&mut rs, 8);
+        assert!(rs.checkpoint(parked, key, None).unwrap());
+        let other = rs.create_working_set(geom());
+        assert!(rs.adopt_checkpoint_checked(other, &key).unwrap().0);
+        let on_its_way = prepare(&mut rs, other, 8).unwrap();
+        rs.drop_cache();
+        rs.release_working_set(other);
+
+        let sets = HashSet::from([parked]);
+        let freed = rs.vm_suspend(&sets);
+        assert!(!freed.is_zero(), "its room is coming");
+        assert!(rs.vm_suspended_units().is_zero(), "read, it stays");
+        assert_eq!(rs.swapped_units(&sets), freed);
+        settle(&mut rs, on_its_way.txn);
+        assert_eq!(rs.vm_suspended_units(), freed, "read, it goes");
+        assert_eq!(rs.swapped_units(&sets), freed);
+    }
+}

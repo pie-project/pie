@@ -159,6 +159,8 @@ pub struct Media<'a> {
     pub positions: &'a [i32],
     pub grids: &'a [i32],
     pub token_positions: &'a [i32],
+    /// Each route, the lane row its picture's last route lands on.
+    pub ends: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -428,6 +430,8 @@ pub struct Shell {
     patch_fold: u32,
     drops_patch_rows: bool,
     states_mrope: bool,
+    /// Whether the trace reads each token row's last key.
+    states_ends: bool,
     feeds: crate::feeds::Feeds,
 
     copies: bool,
@@ -1567,6 +1571,8 @@ impl PreparedLoad<'_> {
             })
         });
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
+        let states_ends = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::PictureEnds)));
 
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
@@ -1649,6 +1655,7 @@ impl PreparedLoad<'_> {
                             voxel_seat,
                             &clip_rows,
                             states_mrope,
+                            states_ends,
                             &seats,
                             selections,
                             &bands,
@@ -2648,6 +2655,7 @@ impl PreparedLoad<'_> {
             patch_fold,
             drops_patch_rows,
             states_mrope,
+            states_ends,
             feeds,
             page_tables,
             copies: false,
@@ -4712,7 +4720,7 @@ fn activation_rungs(
         }
     }
     rungs.push((max, compiled.arena.clone()));
-    Ok(rungs)
+    Ok(crate::arena::ascending(rungs))
 }
 
 /// `f` under an autorelease pool of its own on Apple: what it autoreleases

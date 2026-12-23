@@ -1,6 +1,8 @@
 # How a release of Ternary-Bonsai is read onto the program
 # `models/qwen36_bonsai.poem` makes. Each weight is read under its canonical
 # name, the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   27b_2p5  prism-ml/Ternary-Bonsai-2.5-27B-GGUF@28a7093c Ternary-Bonsai-2.5-27B-PTQ1_0.gguf
 
 load("../models/qwen36_bonsai.poem", "config")
 load("./lib/codec.poem", "held", "read_expr", "read_fused", "read_tensor", "spelled", "notes_leaf", "told")
