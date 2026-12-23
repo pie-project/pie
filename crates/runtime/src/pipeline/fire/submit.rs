@@ -2103,6 +2103,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
             );
             let rs_copy = rs_prepared.state_copy();
             let rstxns = RsTxnsGuard::new(model, engine, rs_prepared.txn);
+            let give_back =
+                super::give_back_of(&stores, parts.iter().map(|part| &part.lease), &rstxns);
             let completion = ctx
                 .resources()
                 .get_mut(&fwd)?
@@ -2133,6 +2135,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     rs_copy,
                     frames[at],
                     adapted,
+                    Some(give_back.clone()),
                 )
                 .err()
                 .map(|error| format!("{error:#}"));
@@ -2151,6 +2154,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             // the checkpoint keeps.
             checkpoints_ahead(&stores, &mut checkpoints_here, &mut parts);
             mark_device_folds(&stores, &completion, &mut parts);
+            super::note_device_folds(&give_back, &parts);
             unsettle(&stores, &completion, &mut parts);
             submitted.push(completion.clone());
             if let Some(reservation) = ticket_reservation {

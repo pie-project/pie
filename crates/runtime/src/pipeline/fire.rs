@@ -327,6 +327,47 @@ impl RsTxnsGuard {
     fn into_inner(mut self) -> Option<rs::RsTxn> {
         self.txn.take()
     }
+
+    fn seqs(&self) -> Vec<u64> {
+        self.txn
+            .as_ref()
+            .map_or_else(Vec::new, |txn| txn.seqs().to_vec())
+    }
+}
+
+/// What a fire gives back while its process is away and it is held out of
+/// the engine ([`crate::scheduler::FireGiveBack`]): its sets' leases and
+/// its recurrent-state writes' touches; its device folds are told once
+/// marked ([`note_device_folds`]).
+fn give_back_of<'a>(
+    stores: &crate::store::registry::Stores,
+    leases: impl IntoIterator<Item = &'a KvFireLease>,
+    rstxns: &RsTxnsGuard,
+) -> std::sync::Arc<crate::scheduler::FireGiveBack> {
+    crate::scheduler::FireGiveBack::new(
+        leases.into_iter().map(KvFireLease::back).collect(),
+        Some(stores.rs.clone()),
+        rstxns.seqs(),
+    )
+}
+
+/// The sets `parts` fold by a count the device computes, marked at the
+/// submit ([`mark_device_folds`]), told to what the fire gives back.
+fn note_device_folds(back: &crate::scheduler::FireGiveBack, parts: &[FireWs]) {
+    let folds: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match &part.fold {
+            Some(FoldAt {
+                by: FoldBy::Settled { rs: Some(rs), .. },
+                ..
+            }) if rs.submitted.is_some() => Some(rs.sets().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if !folds.is_empty() {
+        back.note_folds(folds);
+    }
 }
 
 impl Drop for RsTxnsGuard {
