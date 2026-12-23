@@ -1820,11 +1820,66 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             ))
         }
     };
-    let (net_fit, own) = beside(
+    let (net_fit, mut own) = beside(
         (net_top.as_ref())
             .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
         own_fit,
     );
+    // An input stating its largest (`most`, `made_for`) the own plan does
+    // not seat whole at the full run is seated whole, where a narrower run
+    // does it, at the widest that does; where none does, the run stays
+    // full (a size not reached either way costs no runs). The top stays.
+    // A tiled input is served a tile at a time, its whole never at once:
+    // fewer of its rows seated is fewer tiles a fire, not a size refused.
+    if derive_voxels && refused_own.is_none() {
+        let cut = |own: &Result<(
+            u32,
+            Option<poem_compiler::VoxelLadder>,
+            Vec<VoxelClass>,
+            Seated,
+        )>| {
+            match own {
+                Ok((.., seated)) => (seated.iter())
+                    .find(|(_, stated, at)| {
+                        !matches!(stated, poem_ir::RowCount::Tiled { .. })
+                            && (stated.most())
+                                .is_some_and(|most| at.most().is_none_or(|at| at < most))
+                    })
+                    .and_then(|&(id, ..)| boot.trace.inputs.get(id))
+                    .map(|input| input.name.clone()),
+                Err(_) => None,
+            }
+        };
+        if let Some(input) = cut(&own) {
+            let most_run = anchor_run.load(std::sync::atomic::Ordering::Relaxed);
+            let seating = widest_seating(
+                most_run,
+                crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES,
+                |run| {
+                    anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+                    let refit = own_fit();
+                    let whole = refit.is_ok() && cut(&refit).is_none();
+                    if whole {
+                        own = refit;
+                    }
+                    whole
+                },
+            );
+            match seating {
+                Some(run) => tracing::info!(
+                    "the unfused products are laid in runs of {} MiB a stream, not {} MiB: at {} \
+                     MiB the largest `{input}` this program states is not seated whole",
+                    run >> 20,
+                    most_run >> 20,
+                    most_run >> 20,
+                ),
+                None => {
+                    anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed);
+                    own = own_fit();
+                }
+            }
+        }
+    }
     let net_fit = net_fit.transpose()?;
     let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
     let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
@@ -3846,6 +3901,19 @@ pub(super) struct Baked {
     pub(super) desugared_lane_tokens: bool,
 }
 
+/// The widest run, halving from `most` (`most / 2` first) to no narrower
+/// than `least`, at which `seats` holds; `None` where none does.
+fn widest_seating(most: u64, least: u64, mut seats: impl FnMut(u64) -> bool) -> Option<u64> {
+    let mut run = most;
+    while run > least {
+        run = (run / 2).max(least);
+        if seats(run) {
+            return Some(run);
+        }
+    }
+    None
+}
+
 /// `f` of each of `items`, in their order, over the host's threads: each
 /// item's work its own, none shared.
 /// A class a derived voxel rung fits to its own cost: its growth (its
@@ -5270,6 +5338,27 @@ mod main_seat_tests {
         let rung = crate::voxels::Seat::of(&trace, &ladder).payload_bytes();
         let charged = super::seat_bytes(&trace, &compiled, &ladder);
         assert!(0 < charged && charged * 64 < rung, "{charged} of {rung}");
+    }
+
+    /// A largest size not seated whole at the full run is seated at the
+    /// widest narrower run that seats it, halving no narrower than the
+    /// least: a lane whole at 64 MiB takes 64, not 16; one whole at no run
+    /// takes none, and the run stays full.
+    #[test]
+    fn a_largest_size_takes_the_widest_run_that_seats_it() {
+        let mib = |n: u64| n << 20;
+        let mut tried = Vec::new();
+        let at = super::widest_seating(mib(256), mib(16), |run| {
+            tried.push(run >> 20);
+            run <= mib(64)
+        });
+        assert_eq!((at, tried), (Some(mib(64)), vec![128, 64]));
+        let mut tried = Vec::new();
+        let none = super::widest_seating(mib(256), mib(16), |run| {
+            tried.push(run >> 20);
+            false
+        });
+        assert_eq!((none, tried), (None, vec![128, 64, 32, 16]));
     }
 
     /// A voxel load whose tokens a fire may cut keeps the token rule's top
