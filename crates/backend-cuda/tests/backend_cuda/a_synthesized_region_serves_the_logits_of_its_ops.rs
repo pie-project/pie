@@ -271,16 +271,41 @@ fn deviations(got: &[Vec<f32>], want: &[Vec<f32>]) -> Vec<(f32, f32)> {
 /// near ties break differs from one process to the next, though a process
 /// lands the same logits every time.)
 fn close(got: &[Vec<f32>], want: &[Vec<f32>], carry: &[Vec<f32>], against: &str) {
-    close_within(got, want, carry, against, SPREAD);
+    close_within(got, want, carry, against, SPREAD, Tie::Moved);
 }
 
-/// [`close`] within `share` of each step's spread.
+/// How near the reference's top token the token served in its place may
+/// stand.
+#[derive(Clone, Copy)]
+enum Tie {
+    /// Within twice what the step moved its logits by ([`close`]), or
+    /// twice what the ops in another order move one
+    /// ([`close_past_routing`]).
+    Moved,
+    /// Within one bf16 place at the reference's top logit: the two written
+    /// as near as the logits are written, so a rounding of either picks.
+    /// No figure the run moved: a kernel serving a wrong token by a clear
+    /// lead fails however far its logits strayed within the bound.
+    #[cfg(feature = "cuda")]
+    Place,
+}
+
+/// One bf16 place at `value`'s size: its power of two over the 7 stored
+/// mantissa bits.
+#[cfg(feature = "cuda")]
+fn bf16_place(value: f32) -> f32 {
+    f32::from_bits(value.abs().to_bits() & 0x7f80_0000) / 128.0
+}
+
+/// [`close`] within `share` of each step's spread, its top token held by
+/// `tie`.
 fn close_within(
     got: &[Vec<f32>],
     want: &[Vec<f32>],
     carry: &[Vec<f32>],
     against: &str,
     share: f32,
+    tie: Tie,
 ) {
     let carried = deviations(carry, want);
     for (step, (((deviation, spread), (own, _)), (got, want))) in deviations(got, want)
@@ -301,9 +326,19 @@ fn close_within(
         );
         let (top, picked) = (argmax(want), argmax(got));
         let gap = want[top as usize] - want[picked as usize];
+        let near = match tie {
+            Tie::Moved => 2.0 * deviation,
+            #[cfg(feature = "cuda")]
+            Tie::Place => bf16_place(want[top as usize]),
+        };
         assert!(
-            top == picked || gap <= 2.0 * deviation,
-            "step {step}: token {picked} tops the logits, {against} token {top} by {gap}"
+            top == picked || gap <= near,
+            "step {step}: token {picked} tops the logits, {against} token {top} by {gap} (it \
+             holds {} and {}, the served {} and {}; the step's logits at most {deviation} apart)",
+            want[top as usize],
+            want[picked as usize],
+            got[top as usize],
+            got[picked as usize]
         );
     }
 }
@@ -673,7 +708,13 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
 /// logits 4.3% of that apart over an e4m3 cache. A prefill past every
 /// skeleton's rows (the unfused leg) and one of a few, then the decode
 /// steps, each step's logits within [`close`]'s bound (and a routed
-/// model's within [`close_past_routing`]'s).
+/// model's within [`close_past_routing`]'s), its top token the reference's
+/// or one the reference holds within a bf16 place of it ([`Tie::Place`]):
+/// these miniatures' top two stand a few tenths apart at most steps, inside
+/// what the bound lets each logit move, so a rule of the bound or of what
+/// the step moved would excuse nearly every step's token. What it does not
+/// promise: a step whose logits stray several places within the bound may
+/// still flip a lead of two places, and fails here though its logits pass.
 // No contraction skeleton on ROCm yet.
 #[cfg(feature = "cuda")]
 #[test]
@@ -717,9 +758,16 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
                 if kv == Dtype::Bf16 {
                     bf16_cells.push((prompted, cells));
                     if routed {
-                        close_past_routing(&paged, &ops, &carry, &against);
+                        close_past_routing_within(
+                            &paged,
+                            &ops,
+                            &carry,
+                            &against,
+                            SPREAD,
+                            Tie::Place,
+                        );
                     } else {
-                        close(&paged, &ops, &carry, &against);
+                        close_within(&paged, &ops, &carry, &against, SPREAD, Tie::Place);
                     }
                     continue;
                 }
@@ -737,9 +785,16 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
                     // A cache whose cells no export reads (a windowed
                     // layer 0) is held as its logits are, top token too.
                     _ if routed => {
-                        close_past_routing_within(&paged, &ops, &carry, &against, SPREAD_FP8);
+                        close_past_routing_within(
+                            &paged,
+                            &ops,
+                            &carry,
+                            &against,
+                            SPREAD_FP8,
+                            Tie::Place,
+                        );
                     }
-                    _ => close_within(&paged, &ops, &carry, &against, SPREAD_FP8),
+                    _ => close_within(&paged, &ops, &carry, &against, SPREAD_FP8, Tie::Place),
                 }
             }
         }
@@ -755,16 +810,18 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
 /// than the reference's: a step past the bound with the reference's top
 /// token is let through with a note, a minority of them.
 fn close_past_routing(got: &[Vec<f32>], want: &[Vec<f32>], carry: &[Vec<f32>], against: &str) {
-    close_past_routing_within(got, want, carry, against, SPREAD);
+    close_past_routing_within(got, want, carry, against, SPREAD, Tie::Moved);
 }
 
-/// [`close_past_routing`] within `share` of each step's spread.
+/// [`close_past_routing`] within `share` of each step's spread, its top
+/// token held by `tie`.
 fn close_past_routing_within(
     got: &[Vec<f32>],
     want: &[Vec<f32>],
     carry: &[Vec<f32>],
     against: &str,
     share: f32,
+    tie: Tie,
 ) {
     let carried = deviations(carry, want);
     let mut routed_apart = 0usize;
@@ -784,12 +841,23 @@ fn close_past_routing_within(
         // A tie the ops break themselves is no disagreement: the
         // reference's own top two within what the bound grants each logit
         // past the spread's share, twice what the ops in another order move
-        // one (each of the two may move so, the one up and the other down).
+        // one (each of the two may move so, the one up and the other down);
+        // or, held by place, within the place the logits are written in.
         let gap = want[top as usize] - want[picked as usize];
+        let near = match tie {
+            Tie::Moved => 2.0 * own,
+            #[cfg(feature = "cuda")]
+            Tie::Place => bf16_place(want[top as usize]),
+        };
         assert!(
-            top == picked || gap <= 2.0 * own,
-            "step {step}: token {picked} tops the logits, {against} token {top} by {gap} (the \
-             ops' own carry {own})"
+            top == picked || gap <= near,
+            "step {step}: token {picked} tops the logits, {against} token {top} by {gap} (it \
+             holds {} and {}, the served {} and {}; the step's logits at most {deviation} \
+             apart, the ops' own carry {own})",
+            want[top as usize],
+            want[picked as usize],
+            got[top as usize],
+            got[picked as usize]
         );
         if deviation > bound {
             eprintln!(
