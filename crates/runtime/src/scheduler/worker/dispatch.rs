@@ -263,10 +263,12 @@ impl BatchScheduler {
                     // Nor a framed launch its pipeline queued ahead of it:
                     // what that fire writes (its kv, its rings), this one
                     // reads. It rides once that one's frame has gone.
+                    // Nor one passed over of another pipeline on a kv set
+                    // it names, with a lower id.
                     let behind_copy = launch.pipeline_id.is_some_and(|pipeline| {
                         scan.blocked_lanes.contains(&pipeline)
                             || scan.framed_ahead.contains(&pipeline)
-                    });
+                    }) || scan.behind_passed(&launch.request);
                     if launch.framed {
                         scan.queued_ids.push(launch.fire_id);
                         if let Some(pipeline) = launch.pipeline_id {
@@ -280,8 +282,8 @@ impl BatchScheduler {
                             scan.untracked.push(launch.fire_id);
                             scan.riding.insert(None);
                             scan.solo = true;
-                        } else if let Some(pipeline) = launch.pipeline_id {
-                            scan.framed_ahead.insert(pipeline);
+                        } else {
+                            scan.pass(&launch.request);
                         }
                     } else if scan.solo {
                         // Behind a solo fire: the next batch.
@@ -289,6 +291,8 @@ impl BatchScheduler {
                         // Pieces of different prompts' passes (cut at their
                         // checkpoints) share a fire rather than taking one each.
                         scan.untracked.push(launch.fire_id);
+                    } else {
+                        scan.pass(&launch.request);
                     }
                 }
                 QueuedItem::PreLaunchCopy {

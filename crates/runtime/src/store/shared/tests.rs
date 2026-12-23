@@ -640,6 +640,7 @@ fn one_lane_fire(shape: EngineShape, refs: Vec<u32>) -> crate::engine::FrameFire
             member_lanes: vec![0, 1],
             instances: Vec::new(),
             fire_stamps: Vec::new(),
+            pipelines: Vec::new(),
             lane_sets: Vec::new(),
             shapes: None,
         }],

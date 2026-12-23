@@ -8,31 +8,52 @@ use super::*;
 type Unit = (Option<ProcessId>, Option<u64>, Vec<QueuedItem>);
 
 impl BatchScheduler {
-    /// Fires held for a refused chunk's move whose state has moved go
-    /// again, ahead of what is queued, as fires of their own (no frame):
-    /// their frame went when they were first sent.
     /// Takes out of `pending` what the pipelines of held fires queued behind
-    /// them, launches and the copies that fill what they read: posted ahead
-    /// of the held fires, they would read what those have not written.
+    /// them, launches and the copies that fill what they read, and the
+    /// launches of a kv set a held fire names with a higher id than it
+    /// (another pipeline's of the set): posted ahead of the held fires,
+    /// they would read what those have not written. A launch taken so takes
+    /// its pipeline's copies queued just before it, and its pipeline's
+    /// later ones follow it.
     pub(super) fn hold_behind(held: &mut [HeldForPlacement], pending: &mut PendingQueue) {
         if held.is_empty() {
             return;
         }
-        let holder = |held: &[HeldForPlacement], item: &QueuedItem| {
-            let pipeline = match item {
-                QueuedItem::Launch(launch) => launch.pipeline_id,
-                QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
-                _ => None,
-            }?;
-            held.iter().rposition(|batch| batch.holds(pipeline))
+        let holder = |held: &[HeldForPlacement], item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => held
+                .iter()
+                .rposition(|batch| batch.holds_before(&launch.request)),
+            QueuedItem::PreLaunchCopy {
+                pipeline_id: Some(pipeline),
+                ..
+            } => held
+                .iter()
+                .rposition(|batch| batch.holds(*pipeline) || batch.holds_later(*pipeline)),
+            _ => None,
         };
         if !pending.iter().any(|item| holder(held, item).is_some()) {
             return;
         }
-        let mut kept = VecDeque::with_capacity(pending.len());
+        let mut kept: VecDeque<QueuedItem> = VecDeque::with_capacity(pending.len());
         for item in std::mem::take(&mut pending.items) {
             match holder(held, &item) {
-                Some(at) => held[at].later.push(item),
+                Some(at) => {
+                    if let QueuedItem::Launch(launch) = &item
+                        && let Some(pipeline) = launch.pipeline_id
+                    {
+                        let mut copies = Vec::new();
+                        while let Some(QueuedItem::PreLaunchCopy {
+                            pipeline_id: Some(theirs),
+                            ..
+                        }) = kept.back()
+                            && *theirs == pipeline
+                        {
+                            copies.push(kept.pop_back().expect("a copy stands last"));
+                        }
+                        held[at].later.extend(copies.into_iter().rev());
+                    }
+                    held[at].later.push(item);
+                }
                 None => kept.push_back(item),
             }
         }
@@ -135,6 +156,9 @@ impl BatchScheduler {
         }
     }
 
+    /// Fires held for a refused chunk's move whose state has moved go
+    /// again, ahead of what is queued, as fires of their own (no frame):
+    /// their frame went when they were first sent.
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
@@ -142,14 +166,15 @@ impl BatchScheduler {
     ) -> bool {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
         for batch in std::mem::take(held) {
-            // Behind an earlier held fire of a pipeline of its, whatever
-            // moved for it.
+            // Behind an earlier held fire of a pipeline of its, or of a kv
+            // set of its with a lower id, whatever moved for it.
             let behind = waiting.iter().any(|ahead| {
-                batch
-                    .requests
-                    .iter()
-                    .filter_map(|request| request.pipeline_id)
-                    .any(|pipeline| ahead.holds(pipeline))
+                batch.requests.iter().any(|request| {
+                    request
+                        .pipeline_id
+                        .is_some_and(|pipeline| ahead.holds(pipeline))
+                        || ahead.holds_set_before(request)
+                })
             });
             let short_of_room = batch.room_after.is_some_and(|at| {
                 super::LANDED.load(std::sync::atomic::Ordering::Acquire) <= at

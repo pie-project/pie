@@ -934,6 +934,52 @@ impl HeldForPlacement {
             .iter()
             .any(|request| request.pipeline_id == Some(pipeline))
     }
+
+    /// Whether it holds, among what waits behind its fires, a launch or a
+    /// copy of `pipeline`.
+    fn holds_later(&self, pipeline: ProcessId) -> bool {
+        self.later.iter().any(|item| match item {
+            QueuedItem::Launch(launch) => launch.pipeline_id == Some(pipeline),
+            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id == Some(pipeline),
+            _ => false,
+        })
+    }
+
+    /// Whether `request` waits behind a fire it holds, or one waiting
+    /// behind those, of a kv set it names (another pipeline's of the set,
+    /// a closed one's): one with a lower id. The ids are one counter over
+    /// every pipeline, so a fire waits on a set only for lower ids, and no
+    /// two wait for each other.
+    fn holds_set_before(&self, request: &PendingRequest) -> bool {
+        let later = self.later.iter().filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(&*launch.request),
+            _ => None,
+        });
+        self.requests
+            .iter()
+            .map(|held| &**held)
+            .chain(later)
+            .any(|held| {
+                held.logical_fire_id < request.logical_fire_id
+                    && sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set))
+            })
+    }
+
+    /// Whether `request` waits behind a fire it holds: of its pipeline, or
+    /// earlier of a kv set it names.
+    fn holds_before(&self, request: &PendingRequest) -> bool {
+        request
+            .pipeline_id
+            .is_some_and(|pipeline| self.holds(pipeline) || self.holds_later(pipeline))
+            || self.holds_set_before(request)
+    }
+}
+
+/// The kv sets the lanes of `request` name.
+fn sets_of(
+    request: &PendingRequest,
+) -> impl Iterator<Item = crate::store::kv::page_table::WorkingSetId> + '_ {
+    request.request.lanes.iter().filter_map(|lane| lane.ws)
 }
 
 enum ControlSlotState {
@@ -1023,21 +1069,50 @@ struct QueueScan {
     /// behind its copy.
     untracked: Vec<u64>,
     riding: HashSet<Option<ProcessId>>,
-    /// The pipelines with a framed launch queued: an unframed one behind it
-    /// does not ride ahead of it.
+    /// The pipelines with a framed launch queued, or an unframed one passed
+    /// over: an unframed one behind it does not ride ahead of it.
     framed_ahead: HashSet<ProcessId>,
+    /// The kv sets of the unframed launches passed over, each with the
+    /// lowest id passed: a launch of another pipeline on the set with a
+    /// higher id does not ride ahead of it (it reads what that one
+    /// writes). Empty until one is passed over.
+    passed_sets: HashMap<crate::store::kv::page_table::WorkingSetId, u64>,
     drain_eligible: Vec<u64>,
     /// The rider batch is one fire fired alone ([`QueuedLaunch::solo`]).
     solo: bool,
 }
 
 impl QueueScan {
+    /// Notes `request` passed over: its pipeline's later launches and its
+    /// sets' later ones do not ride ahead of it.
+    fn pass(&mut self, request: &PendingRequest) {
+        if let Some(pipeline) = request.pipeline_id {
+            self.framed_ahead.insert(pipeline);
+        }
+        for set in sets_of(request) {
+            let lowest = self.passed_sets.entry(set).or_insert(u64::MAX);
+            *lowest = (*lowest).min(request.logical_fire_id);
+        }
+    }
+
+    /// Whether `request` names a set a launch with a lower id passed over
+    /// names.
+    fn behind_passed(&self, request: &PendingRequest) -> bool {
+        !self.passed_sets.is_empty()
+            && sets_of(request).any(|set| {
+                self.passed_sets
+                    .get(&set)
+                    .is_some_and(|&lowest| lowest < request.logical_fire_id)
+            })
+    }
+
     fn clear(&mut self) {
         self.queued_ids.clear();
         self.blocked_lanes.clear();
         self.untracked.clear();
         self.riding.clear();
         self.framed_ahead.clear();
+        self.passed_sets.clear();
         self.solo = false;
         self.drain_eligible.clear();
     }

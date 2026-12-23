@@ -26,94 +26,111 @@ use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
 const VM_FLUSH_SHORT: &str = "vm memory flush: ";
 
 /// How a refusal reads where the lane sent a frame back unfired behind a
-/// fire of one of its kv sets sent back before
+/// fire of its pipeline or of one of its kv sets sent back before
 /// ([`LaunchRefusal::behind`] names the fires it holds back): no room
 /// was asked for.
 pub(super) const BEHIND_SENT_BACK: &str = "behind a fire sent back: ";
 
-/// A frame's fires by the kv set each of their lanes names: the set, the
-/// fire's logical id (its pipeline's submit order) and its completion.
-type SetFire = (
-    crate::store::kv::page_table::WorkingSetId,
-    u64,
-    crate::engine::WorkItemCompletion,
-);
+/// What orders a fire behind another: its pipeline (a pipeline's fires
+/// read what its earlier ones write, a step's latents the step before, kv
+/// set or none), and each kv set its lanes name (a set is fired on by more
+/// than one pipeline of a process: the next one reads the pages a closed
+/// one's fires still out write).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Order {
+    Pipeline(crate::scheduler::ProcessId),
+    Set(crate::store::kv::page_table::WorkingSetId),
+}
 
-fn fires_by_set(frame: &crate::engine::FrameFire) -> Vec<SetFire> {
+/// A frame's fire by what orders it: the key, the fire's logical id (one
+/// counter over every pipeline, so ids order fires of a set across them)
+/// and its completion.
+type OrderFire = (Order, u64, crate::engine::WorkItemCompletion);
+
+fn fires_by_order(frame: &crate::engine::FrameFire) -> Vec<OrderFire> {
     let mut fires = Vec::new();
     for step in &frame.steps {
         for (member, (&(id, _), completion)) in
             step.fire_stamps.iter().zip(&step.completions).enumerate()
         {
+            if let Some(Some(pipeline)) = step.pipelines.get(member) {
+                fires.push((Order::Pipeline(*pipeline), id, completion.clone()));
+            }
             let (Some(&from), Some(&to)) = (
                 step.member_lanes.get(member),
                 step.member_lanes.get(member + 1),
             ) else {
                 continue;
             };
+            let mut sets = Vec::new();
             for lane in from..to {
-                if let Some(Some(set)) = step.lane_sets.get(lane as usize) {
-                    fires.push((*set, id, completion.clone()));
+                if let Some(Some(set)) = step.lane_sets.get(lane as usize)
+                    && !sets.contains(set)
+                {
+                    sets.push(*set);
                 }
+            }
+            for set in sets {
+                fires.push((Order::Set(set), id, completion.clone()));
             }
         }
     }
     fires
 }
 
-/// The kv sets with fires sent back unfired for room, each with those
-/// fires: a fire of the set fires only once none earlier is out, so a
-/// frame carrying a later one is refused unfired before any flush, and is
-/// held behind them in its order ([`crate::scheduler::frame`]'s
-/// `admit_post`). Every fire of a frame sent back is kept, the ones sent
-/// back behind another among them, so a fire that comes fresh while the
-/// earlier ones are still on their way back waits too. A fire leaves once
-/// it fires, or ends another way (failed, cancelled: its pipeline is let
-/// go with it). Fires of other sets, another pipeline of the same process
-/// among them, pass: the order is each pipeline's own.
+/// The pipelines and kv sets with fires sent back unfired, each with those
+/// fires: a fire fires only once none earlier of its pipeline or of any of
+/// its sets is out, so a frame carrying a later one is refused unfired
+/// before any flush, and is held behind them in its order
+/// ([`crate::scheduler::frame`]'s `admit_post`). Every fire of a frame sent
+/// back is kept, the ones sent back behind another among them, so a fire
+/// that comes fresh while the earlier ones are still on their way back
+/// waits too. A fire leaves once it fires, or ends another way (failed,
+/// cancelled: its pipeline is let go with it). Fires of other pipelines on
+/// other sets pass. A fire without a pipeline (no pipeline's order holds
+/// it) is ordered by its sets alone.
 #[derive(Default)]
 struct RefusedForRoom {
-    sets: HashMap<
-        crate::store::kv::page_table::WorkingSetId,
-        std::collections::BTreeMap<u64, crate::engine::WorkItemCompletion>,
-    >,
+    out: HashMap<Order, std::collections::BTreeMap<u64, crate::engine::WorkItemCompletion>>,
 }
 
 impl RefusedForRoom {
     /// Why a frame carrying `fires` goes behind fires sent back, if it
-    /// does, and the fires of it that do (a later fire of a set with one
-    /// out): every fire of the frame is sent back, and kept with them, so
-    /// the next fire of another of its sets, already with the lane, waits
-    /// behind it too.
-    fn behind(&mut self, fires: &[SetFire]) -> Option<(String, Vec<u64>)> {
-        self.sets.retain(|_, out| {
+    /// does, and the fires of it that do (a later fire of a pipeline or a
+    /// set with one out): every fire of the frame is sent back, and kept
+    /// with them, so the next fire of another of its pipelines or sets,
+    /// already with the lane, waits behind it too.
+    fn behind(&mut self, fires: &[OrderFire]) -> Option<(String, Vec<u64>)> {
+        self.out.retain(|_, out| {
             out.retain(|_, completion| !completion.is_settled());
             !out.is_empty()
         });
-        let first_of = |set| Some(*self.sets.get(set)?.first_key_value()?.0);
-        let fenced: Vec<(u64, u64)> = fires
+        let first_of = |key| Some(*self.out.get(key)?.first_key_value()?.0);
+        let mut fenced: Vec<(u64, u64)> = fires
             .iter()
-            .filter_map(|(set, id, _)| {
-                let first = first_of(set)?;
+            .filter_map(|(key, id, _)| {
+                let first = first_of(key)?;
                 (*id > first).then_some((*id, first))
             })
             .collect();
         let &(id, first) = fenced.first()?;
-        let why = format!("{BEHIND_SENT_BACK}fire {id} goes behind fire {first} of its set");
+        let why = format!("{BEHIND_SENT_BACK}fire {id} goes behind fire {first}");
+        fenced.sort_unstable();
+        fenced.dedup_by_key(|(id, _)| *id);
         self.refused(fires.to_vec());
         Some((why, fenced.into_iter().map(|(id, _)| id).collect()))
     }
 
-    fn refused(&mut self, fires: Vec<SetFire>) {
-        for (set, id, completion) in fires {
-            self.sets.entry(set).or_default().insert(id, completion);
+    fn refused(&mut self, fires: Vec<OrderFire>) {
+        for (key, id, completion) in fires {
+            self.out.entry(key).or_default().insert(id, completion);
         }
     }
 
     /// What a frame's answer leaves of `fires`: fired, they go; sent back
     /// unfired, before any step ran (refused room at the flush, or by the
     /// engine for where state lies), they are kept, to go again first.
-    fn answered(&mut self, fires: Vec<SetFire>, result: &LaunchResult) {
+    fn answered(&mut self, fires: Vec<OrderFire>, result: &LaunchResult) {
         match result {
             Ok(_) => self.fired(&fires),
             Err(refusal) if !refusal.unfired.is_empty() => self.refused(fires),
@@ -121,12 +138,12 @@ impl RefusedForRoom {
         }
     }
 
-    fn fired(&mut self, fires: &[SetFire]) {
-        for (set, id, _) in fires {
-            if let Some(out) = self.sets.get_mut(set) {
+    fn fired(&mut self, fires: &[OrderFire]) {
+        for (key, id, _) in fires {
+            if let Some(out) = self.out.get_mut(key) {
                 out.remove(id);
                 if out.is_empty() {
-                    self.sets.remove(set);
+                    self.out.remove(key);
                 }
             }
         }
@@ -1472,7 +1489,7 @@ impl Lane {
                 } => {
                     let _in = InCall::new(engine_idx, "a frame's fire".into());
                     let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let fires = fires_by_set(&frame);
+                        let fires = fires_by_order(&frame);
                         if let Some((message, behind)) = refused.behind(&fires) {
                             return Err(LaunchRefusal {
                                 message,
@@ -2753,8 +2770,67 @@ mod refused_for_room_tests {
         (0..n).map(|_| map.insert(())).collect()
     }
 
-    fn fire(set: crate::store::kv::page_table::WorkingSetId, id: u64) -> SetFire {
-        (set, id, crate::engine::WorkItemCompletion::new(id, 0))
+    fn fire(set: crate::store::kv::page_table::WorkingSetId, id: u64) -> OrderFire {
+        (
+            Order::Set(set),
+            id,
+            crate::engine::WorkItemCompletion::new(id, 0),
+        )
+    }
+
+    /// Fire `id` of `pipeline`, its lanes on `sets`: one completion under
+    /// each key, as [`fires_by_order`] makes them.
+    fn of(
+        pipeline: crate::scheduler::ProcessId,
+        sets: &[crate::store::kv::page_table::WorkingSetId],
+        id: u64,
+    ) -> Vec<OrderFire> {
+        let completion = crate::engine::WorkItemCompletion::new(id, 0);
+        std::iter::once(Order::Pipeline(pipeline))
+            .chain(sets.iter().map(|&set| Order::Set(set)))
+            .map(|key| (key, id, completion.clone()))
+            .collect()
+    }
+
+    /// A pipeline's fire N on set A is refused room: its next fire waits
+    /// behind it whether it names another set (a depth decoder's) or none
+    /// (a denoise step's, reading the latents N puts). Another pipeline's
+    /// fire on a set of its own passes.
+    #[test]
+    fn a_pipeline_s_next_fire_waits_behind_its_refused_one_whatever_set_it_names() {
+        let set = sets(3);
+        let (a, b, own) = (set[0], set[1], set[2]);
+        let (p, q) = (
+            crate::scheduler::ProcessId::from_u128(1),
+            crate::scheduler::ProcessId::from_u128(2),
+        );
+        let mut refused = RefusedForRoom::default();
+        refused.refused(of(p, &[a], 10));
+        let (_, behind) = refused.behind(&of(p, &[b], 11)).expect("11 of set b waits");
+        assert_eq!(behind, [11]);
+        assert!(
+            refused.behind(&of(p, &[], 12)).is_some(),
+            "12 of no set waits"
+        );
+        assert!(
+            refused.behind(&of(q, &[own], 13)).is_none(),
+            "q's own passes"
+        );
+    }
+
+    /// A set fired on by another pipeline of its process (the next after
+    /// one closed with fires out): its fire waits behind the closed one's
+    /// fire refused on that set.
+    #[test]
+    fn a_pipeline_on_a_set_another_left_waits_behind_its_refused_fire() {
+        let a = sets(1)[0];
+        let (p, next) = (
+            crate::scheduler::ProcessId::from_u128(1),
+            crate::scheduler::ProcessId::from_u128(3),
+        );
+        let mut refused = RefusedForRoom::default();
+        refused.refused(of(p, &[a], 10));
+        assert!(refused.behind(&of(next, &[a], 14)).is_some());
     }
 
     /// A pipeline's first fire is refused room at its flush while its
@@ -2770,7 +2846,7 @@ mod refused_for_room_tests {
         let set = sets(2);
         let (ours, other) = (set[0], set[1]);
         let mut refused = RefusedForRoom::default();
-        let fires: Vec<SetFire> = (1..=6).map(|id| fire(ours, id)).collect();
+        let fires: Vec<OrderFire> = (1..=6).map(|id| fire(ours, id)).collect();
         assert!(refused.behind(&fires[..1]).is_none());
         refused.refused(vec![fires[0].clone()]);
         let mut posted = Vec::new();
@@ -2811,7 +2887,7 @@ mod refused_for_room_tests {
     fn a_fresh_fire_waits_behind_fires_still_on_their_way_back() {
         let ours = sets(1)[0];
         let mut refused = RefusedForRoom::default();
-        let fires: Vec<SetFire> = (1..=7).map(|id| fire(ours, id)).collect();
+        let fires: Vec<OrderFire> = (1..=7).map(|id| fire(ours, id)).collect();
         refused.refused(vec![fires[0].clone()]);
         for later in &fires[1..6] {
             assert!(refused.behind(std::slice::from_ref(later)).is_some());
@@ -2882,6 +2958,7 @@ mod refused_for_room_tests {
                 member_lanes: Vec::new(),
                 instances: Vec::new(),
                 fire_stamps: Vec::new(),
+                pipelines: Vec::new(),
                 lane_sets: Vec::new(),
                 shapes: None,
             }],

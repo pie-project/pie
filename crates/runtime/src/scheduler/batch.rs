@@ -1005,6 +1005,7 @@ pub(crate) fn build_frame_submission(
                 .iter()
                 .map(|request| (request.logical_fire_id, request.queued))
                 .collect(),
+            pipelines: group.iter().map(|request| request.pipeline_id).collect(),
             lane_sets,
             submission: ::engine::Step {
                 lanes,
