@@ -779,11 +779,7 @@ async fn speak_unmasked(
     let reckoned = meta.duration.frames(&ask.input);
     if turn.len() + reckoned > meta.max_positions {
         return Err(ApiError::openai(
-            format!(
-                "`input` is too long for this model: it speaks in {reckoned} frames beside a                  {}-row turn, and the model reads at most {} positions",
-                turn.len(),
-                meta.max_positions
-            ),
+            past_positions(reckoned, turn.len(), meta.max_positions),
             Some("input"),
         ));
     }
@@ -848,9 +844,27 @@ fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
     ]
 }
 
+/// Why an `input` of `reckoned` frames beside a `turn`-row turn is past the
+/// `positions` the model reads.
+fn past_positions(reckoned: usize, turn: usize, positions: usize) -> String {
+    format!(
+        "`input` is too long for this model: it speaks in {reckoned} frames beside a \
+         {turn}-row turn, and the model reads at most {positions} positions"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_past_the_positions_is_refused_in_one_line() {
+        assert_eq!(
+            past_positions(4000, 120, 4096),
+            "`input` is too long for this model: it speaks in 4000 frames beside a 120-row \
+             turn, and the model reads at most 4096 positions"
+        );
+    }
 
     #[test]
     fn speech_stopped_at_its_cap_is_answered_as_cut() {
