@@ -274,10 +274,14 @@ impl BatchScheduler {
                         }
                     } else if launch.solo {
                         // Fired alone: the first such, and with no rider.
+                        // One passed over holds its pipeline's later
+                        // launches behind it, as a framed one does.
                         if !behind_copy && scan.untracked.is_empty() {
                             scan.untracked.push(launch.fire_id);
                             scan.riding.insert(None);
                             scan.solo = true;
+                        } else if let Some(pipeline) = launch.pipeline_id {
+                            scan.framed_ahead.insert(pipeline);
                         }
                     } else if scan.solo {
                         // Behind a solo fire: the next batch.

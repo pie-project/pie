@@ -260,6 +260,38 @@ fn worker_every_case() {
     a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight();
     a_launch_waits_for_the_copy_queued_ahead_of_it();
     a_held_fire_holds_its_pipeline_s_later_ones();
+    a_single_passed_over_holds_its_pipeline_s_later_launches();
+}
+
+/// A single (fired alone) passed over because riders came before it
+/// holds its pipeline's later launches behind it: they do not ride ahead
+/// of it. With a plain launch of another pipeline, the single N and its
+/// pipeline's plain N + 1 queued, the other goes alone, then N, then N + 1.
+fn a_single_passed_over_holds_its_pipeline_s_later_launches() {
+    let (x, p) = (ProcessId::from_u128(41), ProcessId::from_u128(42));
+    let mut single = QueuedLaunch::new(held_fire(657, p));
+    single.solo = true;
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(656, x));
+    pending.push_back(QueuedItem::Launch(single));
+    pending.push_back(queued_fire(659, p));
+    let mut went = Vec::new();
+    while !pending.is_empty() {
+        let mut cache = ScanCache::default();
+        let scan = BatchScheduler::scan_queue(&mut cache, &pending, false);
+        assert!(!scan.untracked.is_empty(), "something goes");
+        let batch = scan.untracked.clone();
+        let mut kept = VecDeque::new();
+        for item in std::mem::take(&mut pending.items) {
+            match &item {
+                QueuedItem::Launch(launch) if batch.contains(&launch.fire_id) => {}
+                _ => kept.push_back(item),
+            }
+        }
+        pending.replace(kept);
+        went.push(batch);
+    }
+    assert_eq!(went, [vec![656], vec![657], vec![659]]);
 }
 
 /// A fire held for placement holds what its pipeline queued behind it, and
