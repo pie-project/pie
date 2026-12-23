@@ -1,11 +1,14 @@
 //! What the engine's integration tests share: the device gate
 //! ([`require_device`]), a load's boot with the defaults a test states
 //! nothing of ([`boot`]), a miniature's seeded checkpoint
-//! ([`write_planes`]), and the hashes and roundings their fixtures are
-//! seeded by.
+//! ([`write_planes`]), a seeded plane drawn on every core ([`drawn`]), and
+//! the hashes and roundings their fixtures are seeded by.
 
 mod alone;
 mod boot;
+/// Only the joined projection (a `cuda` test) draws its planes so here.
+#[cfg(feature = "cuda")]
+mod drawn;
 #[cfg(feature = "cuda")]
 pub mod miniature;
 #[path = "../../../../backend-gpu/suite/norm_plane.rs"]
@@ -14,6 +17,8 @@ mod planes;
 mod require_device;
 pub use alone::card_alone;
 pub use boot::{POOL, boot};
+#[cfg(feature = "cuda")]
+pub use drawn::{drawn, laid};
 pub use norm_plane::is_norm_plane;
 /// Only the joined projection (a `cuda` test) scales its heads' norms.
 #[cfg(feature = "cuda")]
