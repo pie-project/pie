@@ -1139,13 +1139,13 @@ pub fn merge_lse(
     merge::merge_lse(ctx, o1, lse1, o2, lse2, heads, head_dim, o, lse)
 }
 
-pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32) -> Result<(), Error> {
+pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.softcap";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "logit_softcap_bfloat16" });
     ctx.fire(
         Fire::at("attn/logit_softcap.metal", entry)
             .apply(Grid::of(elementwise(OP, x.width, x.rows)?, [256, 1, 1])),
-        &[x.arg(), x.arg_mut(), cap.arg()],
+        &[x.arg(), y.arg_mut(), cap.arg()],
     )
 }
 

@@ -81,7 +81,8 @@ impl DispatchFused for Run<'_> {
                 "fused.softcap" => {
                     let x = self.tensor(call.req_in(0)).map_err(crate::error::kernel)?;
                     let cap = call.attr(0).as_f32();
-                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap);
+                    let y = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
+                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap, y);
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
