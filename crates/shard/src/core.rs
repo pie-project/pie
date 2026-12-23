@@ -1136,6 +1136,13 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
         } else {
             None
         };
+        if let Some(need) = &guest_need_read
+            && let Err(why) = self.vm_pool.make_room_for(&mut self.driver, need)
+        {
+            // An engine that refuses a move has moved nothing: the takes
+            // find what they find.
+            tracing::warn!("the shard's guest state did not close up: {why}");
+        }
         let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
         for m in mutations {
             match m {

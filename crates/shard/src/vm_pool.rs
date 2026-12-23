@@ -4415,11 +4415,131 @@ impl VmPool {
             .zip(free.iter().copied().filter(|phys| !window.contains(phys)))
             .collect();
         if !moves.is_empty() {
-            let evacuation = Evacuation { moves };
-            engine.evacuate(&evacuation)?;
-            self.table.apply(&evacuation)?;
+            self.move_chunks(engine, moves)?;
         }
         Ok(true)
+    }
+
+    /// Closes the free chunks up by one move: the highest loose chunk of
+    /// guest state into the lowest free one below it, else the lowest placed
+    /// run into the lowest room below it. A run keeps its chunks adjacent and
+    /// its logical ids, and the engine points what is laid in it at its new
+    /// place, as for any chunk moved. Where the room below is shorter than
+    /// the run, it goes by way of a free window elsewhere. Kv and records
+    /// stay where they lie. Whether one moved: each move takes a chunk or a
+    /// run lower, so repeating it ends.
+    fn pack_one(&mut self, engine: &mut dyn DeviceDriver, limit: u32) -> Result<bool> {
+        let free: BTreeSet<u32> = self
+            .free_logical
+            .iter()
+            .filter_map(|&logical| self.table.physical(logical))
+            .filter(|&phys| phys < limit)
+            .collect();
+        let Some(&lowest) = free.first() else {
+            return Ok(false);
+        };
+        let loose = self
+            .open_chunks
+            .iter()
+            .filter(|(_, chunk)| chunk.pinned_run.is_none() && !self.is_state_shape(chunk.shape))
+            .filter_map(|(&logical, _)| Some((self.table.physical(logical)?, logical)))
+            .filter(|&(phys, _)| phys > lowest && phys < limit)
+            .max();
+        if let Some((_, logical)) = loose {
+            self.move_chunks(engine, vec![(logical, lowest)])?;
+            return Ok(true);
+        }
+        let mut placed: Vec<(u32, u32)> = self
+            .open_chunks
+            .values()
+            .filter_map(|chunk| chunk.pinned_run)
+            .filter_map(|(first, len)| Some((self.table.physical(first)?, len)))
+            .filter(|&(start, len)| start + len <= limit)
+            .collect();
+        placed.sort_unstable();
+        placed.dedup();
+        let inside = |at: u32, len: u32| at % self.segment_chunks + len <= self.segment_chunks;
+        let step = placed.into_iter().find_map(|(start, len)| {
+            let own = start..start + len;
+            let to = (lowest..start).find(|&to| {
+                inside(to, len) && (to..to + len).all(|p| own.contains(&p) || free.contains(&p))
+            })?;
+            if to + len <= start {
+                return Some((start, len, None, to));
+            }
+            let by = (0..=limit - len).rev().find(|&by| {
+                inside(by, len) && (by..by + len).all(|p| free.contains(&p) && p >= to + len)
+            })?;
+            Some((start, len, Some(by), to))
+        });
+        let Some((start, len, by, to)) = step else {
+            return Ok(false);
+        };
+        let run: Vec<u32> = (start..start + len)
+            .filter_map(|phys| self.table.logical(phys))
+            .collect();
+        for at in by.into_iter().chain([to]) {
+            self.move_chunks(engine, run.iter().copied().zip(at..).collect())?;
+        }
+        Ok(true)
+    }
+
+    fn move_chunks(&mut self, engine: &mut dyn DeviceDriver, moves: Vec<(u32, u32)>) -> Result<()> {
+        let evacuation = Evacuation { moves };
+        engine.evacuate(&evacuation)?;
+        self.table.apply(&evacuation)
+    }
+
+    /// Lays the free chunks so that a bind's whole `need` stands in them,
+    /// its runs beside one another, before its first part is placed: where
+    /// they hold it by count and lie apart, the guest state placed already
+    /// closes up ([`Self::pack_one`]). Part by part it would come too late, the
+    /// first run taking the room the others would have closed up through.
+    /// Nothing moves where the need stands, where the chunks are too few, or
+    /// where a segment still to commit may hold it.
+    pub fn make_room_for(&mut self, engine: &mut dyn DeviceDriver, need: &GuestNeed) -> Result<()> {
+        if need.runs.is_empty() || !self.supports_pool || !self.kv_pages_may_move() {
+            return Ok(());
+        }
+        let most = self
+            .state_phys_limit()
+            .div_ceil(self.segment_chunks.max(1))
+            .min(self.max_segments);
+        if self.facts.segments.growth != Growth::Fixed && self.committed_segments < most {
+            return Ok(());
+        }
+        let limit = self.committed_phys_limit();
+        while !self.stands(need, limit) {
+            if self.free_chunks_below_limit() < need.chunks() || !self.pack_one(engine, limit)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the free chunks below `limit` hold all of `need` at once, its
+    /// single chunks the lowest and each run in one segment.
+    fn stands(&self, need: &GuestNeed, limit: u32) -> bool {
+        let mut free: BTreeSet<u32> = self
+            .free_logical
+            .iter()
+            .filter_map(|&logical| self.table.physical(logical))
+            .filter(|&phys| phys < limit)
+            .collect();
+        for _ in 0..need.singles {
+            if free.pop_first().is_none() {
+                return false;
+            }
+        }
+        need.runs.iter().all(|(&run, &pieces)| {
+            (0..pieces).all(|_| {
+                let start = free.iter().copied().find(|&start| {
+                    start % self.segment_chunks + run <= self.segment_chunks
+                        && (start..start + run).all(|phys| free.contains(&phys))
+                });
+                start.is_some_and(|start| (start..start + run).all(|phys| free.remove(&phys)))
+            })
+        })
     }
 
     fn alloc_contiguous_chunk_run(
@@ -5573,6 +5693,54 @@ mod tests {
         let (mut pool, eng) = (VmPool::new(), MockPoolEngine::new(total));
         pool.init(&facts, dev_domain(), Some(eng.table.clone()));
         (pool, eng)
+    }
+
+    /// Free chunks that hold a bind's runs by count and lie in pieces around
+    /// the runs placed already: those close up before its first part is
+    /// placed, each whole and where its logical ids say, and the need stands.
+    /// flux2's state as one of two requests gives way to the other: six runs
+    /// of eleven behind a hole of seventeen, and three more asked of what is
+    /// left. A run whose room below is shorter than itself moves too.
+    #[test]
+    fn placed_runs_close_up_for_a_bind_s_whole_need() {
+        for hole in [17, 5] {
+            let (mut pool, mut eng) = init_pool(105, 0, 0, false);
+            let meta = pool.instance_shape.unwrap();
+            let mut events = Vec::new();
+            let mut lay = |pool: &mut VmPool, eng: &mut MockPoolEngine, run| {
+                pool.alloc_contiguous_chunk_run(eng, meta, run, &mut events)
+            };
+            let below = lay(&mut pool, &mut eng, hole).unwrap();
+            let runs: Vec<u32> = (0..6)
+                .map(|_| lay(&mut pool, &mut eng, 11).unwrap())
+                .collect();
+            pool.free_chunk_run(below, hole);
+            let mut need = GuestNeed::default();
+            need.run(11, 3);
+            let limit = pool.committed_phys_limit();
+            assert_eq!(pool.stands(&need, limit), hole == 5, "hole of {hole}");
+            // One run longer than either piece where the hole is short.
+            if hole == 5 {
+                need = GuestNeed::default();
+                need.run(38, 1);
+                assert!(!pool.stands(&need, limit));
+            }
+            pool.make_room_for(&mut eng, &need).unwrap();
+            assert!(pool.stands(&need, limit), "hole of {hole}");
+            for &first in &runs {
+                let start = pool.table.physical(first).unwrap();
+                for at in 0..11 {
+                    let logical = pool.table.logical(start + at).unwrap();
+                    assert_eq!(pool.open_chunks[&logical].pinned_run, Some((first, 11)));
+                    assert_eq!(eng.table.physical(logical), Some(start + at));
+                }
+            }
+            for (&run, &pieces) in &need.runs {
+                for _ in 0..pieces {
+                    lay(&mut pool, &mut eng, run).unwrap();
+                }
+            }
+        }
     }
 
     /// Guest state takes chunks beside kv: binding it lowers the kv the pool
