@@ -52,6 +52,7 @@ pub use global::{
     planner_of, planners, rekey_holders, release, to_end_facts, wake,
 };
 pub use grant::{AllocationGrant, Demand};
+pub(crate) use in_flight::HELD_WHILE;
 pub use in_flight::{FireBehindHeld, FireInFlight, RoomHeldFire};
 pub use pool::{ChunkMap, ChunkStats, PoolPort, RegistryPool, RiseRoom};
 pub use residency_planner::ResidencyPlanner;

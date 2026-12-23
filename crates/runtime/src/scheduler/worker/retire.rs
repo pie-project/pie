@@ -75,6 +75,7 @@ impl BatchScheduler {
                                 back.give();
                             }
                             launch.request.room_held = None;
+                            launch.request.held_since = None;
                         }
                     }
                     held[at].later.push(item);
@@ -190,6 +191,7 @@ impl BatchScheduler {
                 // One sent back behind another with its token of room
                 // gives it up as the held ones do, once its other is taken.
                 launch.request.room_held = None;
+                launch.request.held_since = None;
             }
         }
         // Away, they move no more than fires behind a held one: each takes
@@ -202,6 +204,7 @@ impl BatchScheduler {
                 request.behind_held = Some(planner.fire_behind_held(pid));
             }
             request.room_held = None;
+            request.held_since = None;
             if let Some(back) = &request.give_back {
                 back.give();
             }
@@ -215,6 +218,7 @@ impl BatchScheduler {
             later,
             room_after: None,
             held_at: Some(Instant::now()),
+            for_room: false,
             away: true,
         });
         taken
@@ -379,6 +383,8 @@ impl BatchScheduler {
                     room_after: None,
                     held_at: None,
                     away: false,
+                    // Not held for room: never cut, never timed.
+                    for_room: false,
                 });
             }
         }
@@ -387,13 +393,28 @@ impl BatchScheduler {
     /// Fires held for a refused chunk's move whose state has moved go
     /// again, ahead of what is queued, as fires of their own (no frame):
     /// their frame went when they were first sent.
+    ///
+    /// `flying_since`: when the oldest of the engine's launches in flight
+    /// went.
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
         engine_id: EngineId,
+        flying_since: Option<Instant>,
     ) -> bool {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
+        let asking = crate::store::vm::tracker(engine_id).is_some_and(|tracker| tracker.asking());
         for mut batch in std::mem::take(held) {
+            if cut_for_room(&batch, flying_since, asking) {
+                tracing::debug!(
+                    engine_id,
+                    lanes = batch.requests.len(),
+                    "scheduler: fires refused together for room that stands go again one by one"
+                );
+                batch.solo = true;
+                batch.room_after = None;
+                batch.held_at = None;
+            }
             // Given back, it goes once its leases are granted again: told
             // by its process's resume, else looked at as any held fire.
             if batch.away
@@ -518,6 +539,7 @@ impl BatchScheduler {
                         back.give();
                     }
                     launch.request.room_held = None;
+                    launch.request.held_since = None;
                 }
             }
         }
@@ -791,6 +813,7 @@ impl BatchScheduler {
                             later: Vec::new(),
                             room_after: None,
                             held_at: None,
+                            for_room: false,
                             away: false,
                         });
                         progress = true;
@@ -811,6 +834,8 @@ impl BatchScheduler {
                 // whatever moved, so a wake that never came holds nothing
                 // for good.
                 if retired.placement.is_empty() && message.contains("exhausted") {
+                    // How many fires the engine was handed together.
+                    let fired = retired.requests.len();
                     let restored = batch::restore_lanes(
                         &mut retired.requests,
                         std::mem::take(&mut retired.unfired),
@@ -849,16 +874,32 @@ impl BatchScheduler {
                             %message,
                             "scheduler: a fire short of device room waits for room"
                         );
-                        let cut = refused_only_the_rung(again.len(), &message);
+                        let cut = refused_only_the_rung(fired, &message);
+                        let now = Instant::now();
+                        // The planner hears each refusal as the engine said
+                        // it, one fire's own only where it went alone.
+                        let alone = fired == 1;
+                        // Refused the pool's room alone, a fire goes alone
+                        // until it lands: riding with others it would be
+                        // refused with them, which is no fire's own, and its
+                        // refusal alone would not stand.
+                        let alone_for_room = alone && short_of_the_pool(&message);
+                        for request in &mut again {
+                            request.held_since.get_or_insert(now);
+                            if let Some(room_held) = &request.room_held {
+                                room_held.refused(alone, &message);
+                            }
+                        }
                         held.push(HeldForPlacement {
                             chunks: Vec::new(),
+                            for_room: !cut && refused_the_pool(fired, &message),
                             requests: again,
-                            solo: cut,
+                            solo: cut || alone_for_room,
                             funding: true,
                             later: Vec::new(),
                             room_after: (!cut)
                                 .then(|| super::LANDED.load(std::sync::atomic::Ordering::Acquire)),
-                            held_at: (!cut).then(Instant::now),
+                            held_at: (!cut).then_some(now),
                             away: false,
                         });
                     }
@@ -1160,4 +1201,59 @@ impl BatchScheduler {
 /// rung lacks. One fire past the standing rung alone waits for room as any.
 pub(super) fn refused_only_the_rung(lanes: usize, message: &str) -> bool {
     lanes > 1 && message.contains(&format!("{} exhausted", engine::error::FIRE_RUNG))
+}
+
+/// Whether `lanes` fires refused together were refused the pool's own
+/// room, its chunks or its kv pages: what one of them lacks may be what
+/// another holds, or what none can have, so where the room stands still
+/// they go again one by one ([`BatchScheduler::release_held`]).
+pub(super) fn refused_the_pool(lanes: usize, message: &str) -> bool {
+    lanes > 1 && short_of_the_pool(message)
+}
+
+/// Whether the engine's word names the pool's own room: its chunks, a
+/// contiguous run of them (a wider rung's move), or its kv pages. The
+/// weights' chunks are claimed apart from any fire.
+fn short_of_the_pool(message: &str) -> bool {
+    message
+        .split(" exhausted: wanted ")
+        .next()
+        .and_then(|what| what.rsplit([' ', ':']).next())
+        .is_some_and(|what| ["chunks", "contiguous_chunks", "kv_pages"].contains(&what))
+}
+
+/// Whether a batch refused for the pool's room goes again cut: its fires
+/// are refused for room since [`crate::planner::HELD_WHILE`], landings or
+/// not (room that moves and never suffices), a step in flight too; or none
+/// landed and nothing was given back since it was held,
+/// [`super::ROOM_RETRY`] ago, and nothing of the engine is in flight that
+/// went before its refusal: a long step whose landing may give the room
+/// keeps the batch whole only up to [`crate::planner::HELD_WHILE`], then it
+/// goes cut all the same, once (each fire refused alone after stays alone).
+/// Never while the device is asked
+/// again for the segments it refused: its answer may give the room. That
+/// ask is a pool op of this engine's own lane, answered as it returns, a
+/// refusal or an error too (`planner::pool`'s `back_more`), so it stands
+/// no longer than the lane's other work.
+pub(super) fn cut_for_room(
+    batch: &HeldForPlacement,
+    flying_since: Option<Instant>,
+    asking: bool,
+) -> bool {
+    if !batch.for_room || batch.solo || batch.requests.len() < 2 || asking {
+        return false;
+    }
+    let long = batch
+        .requests
+        .iter()
+        .filter_map(|request| request.held_since)
+        .min()
+        .is_some_and(|since| since.elapsed() >= crate::planner::HELD_WHILE);
+    let still = batch
+        .room_after
+        .is_some_and(|at| super::LANDED.load(std::sync::atomic::Ordering::Acquire) <= at)
+        && batch.held_at.is_some_and(|held| {
+            held.elapsed() >= super::ROOM_RETRY && flying_since.is_none_or(|sent| sent > held)
+        });
+    long || still
 }
