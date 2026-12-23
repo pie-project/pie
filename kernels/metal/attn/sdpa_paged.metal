@@ -704,7 +704,8 @@ template <
     bool WITH_SINK,
     bool KEY_PER_LANE,
     bool WITH_LSE,
-    bool PACKED = false>
+    bool PACKED = false,
+    bool CEILED = false>
 inline void sdpa_paged_tiled_body(
     const device T* queries,
     const device T* k_pages,
@@ -725,6 +726,8 @@ inline void sdpa_paged_tiled_body(
     const int window,
     const device T* sinks,
     device float* lse,
+    // CEILED: each row's last key, read on to past its own.
+    const device int* ceilings,
     const int n_rows,
     const int q_row_pitch,
     const int o_row_pitch,
@@ -804,6 +807,10 @@ inline void sdpa_paged_tiled_body(
   const int  extent   = pie_window_extent(window);
   const int my_start  = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
   const bool masked   = mask_word != 0;
+  int q_last          = q_pos;
+  if constexpr (CEILED) {
+    if (live) q_last = max(q_pos, ceilings[row]);
+  }
 
   U max_score = NEG_INF;
   U sum_exp_score = 0;
@@ -821,6 +828,7 @@ inline void sdpa_paged_tiled_body(
     for (int i = sub; i < sub_hi; i++) {
       const int p = position_ids[row_lo + i];
       kp_hi = max(kp_hi, p);
+      if constexpr (CEILED) kp_hi = max(kp_hi, ceilings[row_lo + i]);
       kp_lo = min(kp_lo, (extent_here > 0 && p >= extent_here) ? (p - extent_here + 1) : 0);
       wide_here = wide_here || (attention_mask_enabled[row_lo + i] & 3u) == 2;
     }
@@ -891,7 +899,7 @@ inline void sdpa_paged_tiled_body(
       const threadgroup T* vbase = vtile + simd_lid * per_lane;
 
       const auto keeps = [&](int kp) {
-        if ((!wide && kp > q_pos) || kp < my_start) return false;
+        if ((!wide && kp > q_last) || kp < my_start) return false;
         if (kp > pie_window_last(window, q_pos, kp)) return false;
         return !masked ||
             pie_mask_admits(attention_mask, attention_mask_stride,
@@ -1030,7 +1038,51 @@ template <typename T, int D, int V = D, bool WITH_SINK = false, bool KEY_PER_LAN
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, nullptr, n_rows,
+      sinks, nullptr, nullptr, n_rows,
+      0, 0,
+      ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
+}
+
+// The tiled read whose causal rows read on to a ceiling: a picture's rows to
+// its last one, the window behind each row as ever.
+template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
+[[kernel]] [[max_total_threads_per_threadgroup(1024)]] void sdpa_paged_ceiled(
+    const device T* queries     [[buffer(0)]],
+    const device T* k_pages     [[buffer(1)]],
+    const device T* v_pages     [[buffer(2)]],
+    device T* out               [[buffer(3)]],
+    const constant int& gqa_factor          [[buffer(4)]],
+    const device int* position_ids          [[buffer(5)]],
+    const device int* req_of_token          [[buffer(6)]],
+    const device uint* kv_page_indices      [[buffer(7)]],
+    const device uint* kv_page_indptr       [[buffer(8)]],
+    const constant int& page_size           [[buffer(9)]],
+    const constant int& n_kv_heads          [[buffer(10)]],
+    const constant float& scale             [[buffer(11)]],
+    const device uchar* attention_mask      [[buffer(12)]],
+    const device uint& attention_mask_stride[[buffer(13)]],
+    const device uint* attention_mask_enabled [[buffer(14)]],
+    const constant int& window                 [[buffer(15)]],
+    const device int* ceilings                  [[buffer(16)]],
+    const constant int& n_rows                 [[buffer(17)]],
+    const constant ulong& k_page_stride [[buffer(18)]],
+    const constant ulong& v_page_stride [[buffer(19)]],
+    const constant ulong& k_offset [[buffer(20)]],
+    const constant ulong& v_offset [[buffer(21)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint3 tpg       [[threadgroups_per_grid]],
+    uint simd_gid   [[simdgroup_index_in_threadgroup]],
+    uint simd_lid   [[thread_index_in_simdgroup]]) {
+  threadgroup T ktile[sdpa_kt<D>() * sdpa_kstride<D, KEY_PER_LANE>()];
+  threadgroup T vtile[sdpa_kt<D>() * D];
+  threadgroup T qtile[sdpa_kq<D, KEY_PER_LANE>()];
+  threadgroup float ptile[sdpa_kp_tile<D, KEY_PER_LANE>()];
+  threadgroup ulong cells[2 * sdpa_kt<D>()];
+  sdpa_paged_tiled_body<T, D, V, false, KEY_PER_LANE, false, false, true>(
+      queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
+      kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
+      attention_mask, attention_mask_stride, attention_mask_enabled, window,
+      nullptr, nullptr, ceilings, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1073,7 +1125,7 @@ template <typename T, int D, int V = D, bool KEY_PER_LANE = false>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, lse, n_rows,
+      sinks, lse, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1123,7 +1175,7 @@ template <typename T, int D, int V = D>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, nullptr, n_rows,
+      sinks, nullptr, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1171,7 +1223,7 @@ template <typename T, int D, int V = D>
       queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
       kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
       attention_mask, attention_mask_stride, attention_mask_enabled, window,
-      sinks, lse, n_rows,
+      sinks, lse, nullptr, n_rows,
       0, 0,
       ktile, vtile, qtile, ptile, cells, tid, tpg, simd_gid, simd_lid);
 }
@@ -1192,6 +1244,22 @@ instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 64, 64, false,
 
 instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 256, 256, false, false)
 instantiate_sdpa_tiled_impl("sdpa_paged_tiled", bfloat16, bfloat, 512, 512, false, false)
+
+#define instantiate_sdpa_ceiled(name, itype, d, kpl)                       \
+  template [[host_name("sdpa_paged_ceiled_" #name "_d_" #d)]]              \
+  [[kernel]] void sdpa_paged_ceiled<itype, d, d, kpl>(                     \
+      const device itype*, const device itype*, const device itype*,       \
+      device itype*, const constant int&, const device int*,               \
+      const device int*, const device uint*, const device uint*,           \
+      const constant int&, const constant int&, const constant float&,     \
+      const device uchar*, const device uint&, const device uint*,        \
+      const constant int&, const device int*, const constant int&,         \
+      PIE_KV_LAYOUT_TYPES uint3, uint3, uint, uint);
+
+instantiate_sdpa_ceiled(bfloat16, bfloat, 64, true)
+instantiate_sdpa_ceiled(bfloat16, bfloat, 128, true)
+instantiate_sdpa_ceiled(bfloat16, bfloat, 256, false)
+instantiate_sdpa_ceiled(bfloat16, bfloat, 512, false)
 
 #define instantiate_sdpa_tiled_lse(fn, name, itype, d, v, kpl)             \
   template [[host_name(fn "_" #name "_d_" #d)]]                            \

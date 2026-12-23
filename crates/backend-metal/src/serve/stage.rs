@@ -1425,6 +1425,35 @@ impl Shell {
             }
         }
 
+        // Each row's last key: its own, a picture's rows its last one's, all
+        // within the fire.
+        let mut picture_ends: Vec<i32> = Vec::new();
+        if self.states_ends {
+            picture_ends.clone_from(&positions);
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                let at = row.row_offset as usize;
+                for (&route, &end) in shot.routes.iter().zip(shot.ends) {
+                    if route < 0 || end < 0 {
+                        continue;
+                    }
+                    if end < route || end as u32 >= row.rows {
+                        return Err(Fault::program(
+                            "serve::prepare",
+                            format!(
+                                "lane {}'s picture reads on to its row {end} from row {route}, \
+                                 past this fire's {} rows of it: a fire holds a picture whole",
+                                row.source, row.rows
+                            ),
+                        ));
+                    }
+                    picture_ends[at + route as usize] += end - route;
+                }
+            }
+        }
+
         let rs_replay: Vec<i32> = rs_plans.iter().map(|plan| plan.replay as i32).collect();
         let rs_commit: Vec<i32> = rs_plans.iter().map(|plan| plan.commit as i32).collect();
         let rs_page_ints = self.inputs[self.arena.current()][0].rs_page_ints();
@@ -1930,6 +1959,7 @@ impl Shell {
                     payloads: &voxel_payloads,
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
+                picture_ends: self.states_ends.then_some(picture_ends.as_slice()),
                 group_of_lane: &group_of_lane,
                 packings: &packing_fires,
             },
@@ -2068,6 +2098,7 @@ impl Shell {
             patch_positions: patch_seats.map(|seats| seats.positions),
             patch_grids: patch_seats.map(|seats| seats.grids),
             mrope_positions: bound.mrope_positions,
+            picture_ends: bound.picture_ends,
             group_of_lane: bound.group_of_lane,
             packings: self
                 .feeds
