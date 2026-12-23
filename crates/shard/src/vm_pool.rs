@@ -6157,6 +6157,7 @@ mod tests {
         pool.instance_shape = pool.kv_shape;
         // Segments of 10 chunks: a run lies inside one.
         (pool.segment_chunks, pool.max_segments) = (10, 4);
+        pool.run_chunks = 10;
         pool.committed_segments = 4;
         pool.boot_weights(&mut eng).unwrap();
         let (meta, before) = (pool.instance_shape.unwrap(), eng.residencies.len());
