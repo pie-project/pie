@@ -686,6 +686,10 @@ impl<D: DeviceDriver> ShardCore<D> {
                 self.run_vm(|vm, d, evs| vm.update_budget(d, device_bytes, yield_ratio, evs))?;
                 Ok(ApplyResult::Unit)
             }
+            ShardMutation::BackMore { chunks } => {
+                self.run_vm(|vm, d, evs| vm.back_more(d, chunks, evs))?;
+                Ok(ApplyResult::Unit)
+            }
             ShardMutation::CapWeightLoan(cap) => Ok(ApplyResult::U64(
                 self.run_vm(|vm, d, _| vm.cap_weight_loan(d, cap))?,
             )),

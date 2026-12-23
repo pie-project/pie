@@ -1191,6 +1191,20 @@ pub trait PoolPort: Send + Sync + 'static {
     fn guest_closes(&self) -> u64 {
         0
     }
+    /// Whether the device refused the pool a segment and is asked for it
+    /// again now, a need being short; it is asked by [`Self::back_more`].
+    fn ask_again(&self) -> bool {
+        false
+    }
+    /// Whether the device was so asked and has not answered.
+    fn asking(&self) -> bool {
+        false
+    }
+    /// Asks it for the room of a need short of `room` whole chunks, `kv`
+    /// pages and `rs`, and calls `then` once it answered.
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let _ = (room, kv, rs, then);
+    }
     /// [`Self::guest_device_pages_of`]'s share no park moves: guest state a
     /// shard placed itself, which leaves the device as its instances close.
     /// `None` where it holds none; 0 where all it holds lies in chunks
@@ -1967,6 +1981,34 @@ impl PoolPort for RegistryPool {
         crate::store::vm::tracker(self.engine).is_some_and(|tracker| {
             tracker.guest_open() <= tracker.guest_chunks_of(pid).unwrap_or(0)
         })
+    }
+
+    fn ask_again(&self) -> bool {
+        crate::rt::has_runtime()
+            && crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.ask_again())
+    }
+
+    fn asking(&self) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.asking())
+    }
+
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let state = crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .map_or(0, |shared| shared.lock().unwrap().chunks_for(rs));
+        let kv = u64::from(kv.div_ceil(self.chunks_as_pages(1).max(1)));
+        let chunks = u32::try_from(room + state + kv).unwrap_or(u32::MAX);
+        let engine = self.engine;
+        crate::rt::spawn(async move {
+            let ask = vec![::engine::wire::ShardMutation::BackMore { chunks }];
+            if let Err(why) = crate::scheduler::pin_vm(engine, ask).await {
+                tracing::warn!(%why, chunks, "the device was not asked for the segments it refused");
+            }
+            if let Some(tracker) = crate::store::vm::tracker(engine) {
+                tracker.answered();
+            }
+            then();
+        });
     }
 
     fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
