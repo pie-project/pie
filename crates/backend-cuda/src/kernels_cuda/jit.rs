@@ -138,6 +138,10 @@ pub(crate) fn runtimeless(op: &'static str) -> Error {
 #[cfg(feature = "cuda")]
 #[derive(Clone, Debug)]
 pub(crate) enum Fault {
+    /// A library that does not load on this machine.
+    Absent {
+        library: &'static str,
+    },
     Device {
         call: &'static str,
         code: i32,
@@ -158,6 +162,7 @@ pub(crate) enum Fault {
 impl core::fmt::Display for Fault {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Absent { library } => write!(f, "`{library}` does not load on this machine"),
             Self::Device { call, code } => write!(f, "`{call}` answered {code}"),
             Self::Compile { unit, log } => write!(f, "`{unit}` would not compile: {log}"),
             Self::Unplaced { name, have, need } => write!(
@@ -177,7 +182,9 @@ impl Fault {
         let detail = self.to_string();
         match self {
             Self::Unplaced { .. } => Error::Unplaced { op, detail },
-            Self::Device { .. } | Self::Compile { .. } => Error::Backend { op, detail },
+            Self::Absent { .. } | Self::Device { .. } | Self::Compile { .. } => {
+                Error::Backend { op, detail }
+            }
         }
     }
 }
