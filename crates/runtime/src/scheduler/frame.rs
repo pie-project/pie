@@ -323,7 +323,14 @@ pub(crate) struct FramePolicy {
     /// its pipeline is refused by name ([`Self::admit_post`]). A close by
     /// a park keeps it, for fires of the lane may still be out or held
     /// for room; it goes when the lane is purged or its owner leaves.
-    posted_through: HashMap<ProcessId, u64>,
+    posted_through: HashMap<ProcessId, Posted>,
+}
+
+/// A pipeline's order record: the last fire posted, and the last landed.
+#[derive(Debug, Default, Clone, Copy)]
+struct Posted {
+    through: u64,
+    landed: Option<u64>,
 }
 
 /// Why a fire posted behind a later one of its pipeline is refused.
@@ -336,14 +343,27 @@ pub(crate) fn out_of_order(pipeline: ProcessId, fire: u64, later: u64) -> String
 
 impl FramePolicy {
     /// Admits `fire` of `pipeline` to the device if no later fire of the
-    /// pipeline has posted before it; else names that later fire.
+    /// pipeline has posted before it, nor landed (a fire taken back,
+    /// refused before any step ran, whose later fire ran meanwhile: that
+    /// one read what this had not written); else names that later fire.
     pub fn admit_post(&mut self, pipeline: ProcessId, fire: u64) -> Result<(), u64> {
-        match self.posted_through.get(&pipeline) {
-            Some(&later) if later > fire => Err(later),
-            _ => {
-                self.posted_through.insert(pipeline, fire);
-                Ok(())
-            }
+        let posted = self.posted_through.entry(pipeline).or_default();
+        if let Some(landed) = posted.landed.filter(|&landed| landed > fire) {
+            return Err(landed);
+        }
+        if posted.through > fire {
+            return Err(posted.through);
+        }
+        posted.through = fire;
+        Ok(())
+    }
+
+    /// Notes that `fire` of `pipeline` ran and landed. A pipeline whose
+    /// record went (its lane purged, its owner gone) has nothing left to
+    /// guard: none is made again.
+    pub fn landed(&mut self, pipeline: ProcessId, fire: u64) {
+        if let Some(posted) = self.posted_through.get_mut(&pipeline) {
+            posted.landed = Some(posted.landed.map_or(fire, |landed| landed.max(fire)));
         }
     }
 
@@ -354,11 +374,12 @@ impl FramePolicy {
     /// most; posted behind a later one it would be refused by name
     /// ([`Self::admit_post`]) though nothing of the later one ran.
     pub fn unpost(&mut self, pipeline: ProcessId, fire: u64) {
-        if let Some(through) = self.posted_through.get_mut(&pipeline)
-            && *through >= fire
+        if let Some(posted) = self.posted_through.get_mut(&pipeline)
+            && posted.through >= fire
         {
             match fire.checked_sub(1) {
-                Some(before) => *through = before,
+                Some(before) => posted.through = before,
+                None if posted.landed.is_some() => posted.through = 0,
                 None => {
                     self.posted_through.remove(&pipeline);
                 }

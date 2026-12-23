@@ -588,6 +588,9 @@ impl BatchScheduler {
                     super::LANDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     for request in &retired.requests {
                         request.completion.mark_native_retired();
+                        if let Some(pipeline) = request.pipeline_id {
+                            frame_policy.landed(pipeline, request.logical_fire_id);
+                        }
                     }
                     // A fire its step resolved as it landed is resolved.
                     crate::engine::completion::settle_batched(|| {

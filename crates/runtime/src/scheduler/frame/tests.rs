@@ -36,6 +36,7 @@ fn frame_every_case() {
     seals_complete_lanes_and_orders_waves_by_slot();
     incomplete_lane_holds_the_seal_until_it_completes();
     a_pipelines_fire_posted_behind_a_later_one_is_refused_by_name();
+    a_fire_taken_back_goes_again_unless_its_later_fire_landed();
     a_lane_closed_by_a_park_keeps_its_order_record();
     fires_sent_back_behind_one_refused_room_go_again_in_order();
     processes_over_the_execution_permits_joining_together_all_finish();
@@ -614,4 +615,38 @@ fn a_lone_arrival_and_a_busy_device_hold_for_no_one() {
         vec![50],
         "without the hold an arrival is not waited for"
     );
+}
+
+/// A fire taken back (refused before any step ran) while its pipeline's
+/// next fire is out: refused too, both go again, in order. Landed instead,
+/// the later fire ran on what the earlier had not written: the earlier is
+/// refused by name, naming the one that landed.
+fn a_fire_taken_back_goes_again_unless_its_later_fire_landed() {
+    let mut policy = FramePolicy::new(2, 64, 4096, None);
+    let (a, b) = (pid(), pid());
+    for lane in [a, b] {
+        assert_eq!(policy.admit_post(lane, 5), Ok(()));
+        assert_eq!(policy.admit_post(lane, 6), Ok(()));
+        policy.unpost(lane, 5);
+    }
+    // a's 6 is sent back behind 5: both go again.
+    policy.unpost(a, 6);
+    assert_eq!(policy.admit_post(a, 5), Ok(()));
+    assert_eq!(policy.admit_post(a, 6), Ok(()));
+    // b's 6 lands: 5 may not go after it.
+    policy.landed(b, 6);
+    assert_eq!(
+        policy.admit_post(b, 5),
+        Err(6),
+        "5 would post after 6, which ran"
+    );
+    assert_eq!(
+        policy.admit_post(b, 7),
+        Ok(()),
+        "the pipeline's next goes on"
+    );
+    // Its owner gone, a fire of it landing after makes no record again.
+    policy.on_process_leave(b);
+    policy.landed(b, 7);
+    assert!(!policy.posted_through.contains_key(&b));
 }
