@@ -118,6 +118,9 @@ pub struct EngineSpec {
     /// A fire may hold some of a picture's rows
     /// ([`::engine::Capabilities::picture_row_cuts`]).
     pub picture_row_cuts: bool,
+    /// A picture's rows may read on to its last
+    /// ([`::engine::Capabilities::picture_ceilings`]).
+    pub picture_ceilings: bool,
 }
 
 impl EngineSpec {
@@ -514,6 +517,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,

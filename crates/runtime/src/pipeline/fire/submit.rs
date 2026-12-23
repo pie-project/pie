@@ -1007,6 +1007,17 @@ pub async fn submit_pass_stamped<C: FireContext>(
         {
             return Ok(Err(refusal));
         }
+        if carries_media
+            && crate::model::model().picture_ceilings()
+            && !spec.as_ref().is_some_and(|spec| spec.picture_ceilings)
+        {
+            return Ok(Err(
+                "pipeline: this model's pictures read their own rows ahead (`attn.paged`'s \
+                 `ceiling`), which this engine's attention does not; it serves the model's \
+                 text alone"
+                    .to_owned(),
+            ));
+        }
         stamp_lane_words(&mut req, &switched, &lanes_of, fire_wide_mask, None);
         let wide = reads_each_other(&req);
         let kv_clock = crate::scheduler::probe::ProbeClock::start();

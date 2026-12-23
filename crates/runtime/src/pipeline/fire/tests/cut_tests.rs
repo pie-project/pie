@@ -5,6 +5,7 @@ fn cut_every_case() {
     a_long_plain_pass_is_cut_on_page_boundaries();
     a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope();
     a_pass_pooling_its_lanes_whole_is_not_cut();
+    a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends();
 }
 
 /// An output pooled over each lane's every row (`tail` `u32::MAX`: a lane's
@@ -259,4 +260,31 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         media.token_positions,
         wide_req.media[0].token_positions[432..3 * to as usize]
     );
+}
+
+/// The rows a lane's pages key end at its first picture, off a page's end:
+/// a cached run stops before a picture, never within it. A piece holding a
+/// picture states each of its rows' last as its own row.
+fn a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends() {
+    let mut req = prefill_lane(0, 200, 16);
+    let matched = [37u32, 120].map(|anchor| crate::pipeline::media::BoundRun {
+        lane: 0,
+        anchor,
+        rows: 16,
+        span: synthetic_media_span(16, 64),
+    });
+    req.media = crate::pipeline::media::lane_media(&matched, &[200], &[0]);
+    assert_eq!(keyed_rows(&req), 37);
+    let mut piece = rows_of_lanes(&req, &[Some((100, 200))], true, 16);
+    apply_piece_media(&mut piece, &matched, 100, 200);
+    let m = &piece.media[0];
+    m.validate(100).expect("the piece's media validates");
+    for (&route, &end) in m.routes.iter().zip(&m.ends) {
+        if route >= 0 {
+            assert_eq!(
+                end, 35,
+                "row {route} of the piece's picture ends at its last"
+            );
+        }
+    }
 }

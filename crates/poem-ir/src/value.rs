@@ -314,6 +314,11 @@ pub enum RuntimeInput {
     /// still's blocks ends, 2 where the still ends, 0 elsewhere (a block's
     /// row, a text row); what a model fills those rows with is its own.
     ImageMarks,
+    /// `[Tokens]` i32: each token row's last key, in its lane's keys: its
+    /// picture's last row's for a picture's own rows (those its tower lands
+    /// on), the row's own elsewhere: what a picture's rows read to where they
+    /// attend one another both ways.
+    PictureEnds,
     PatchPositions,
     ImageGrids,
     RowPermutation {

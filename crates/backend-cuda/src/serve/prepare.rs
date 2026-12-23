@@ -1238,6 +1238,8 @@ impl Shell {
         let mut tokens: Vec<i32> = Vec::with_capacity(rows as usize);
         let mut token_injects: Vec<crate::inputs::TokenInject> = Vec::new();
         let mut positions: Vec<i32> = Vec::with_capacity(rows as usize);
+        // Each row's own key, where the trace reads its last (`picture_ends`).
+        let mut picture_ends: Vec<i32> = Vec::new();
         let mut writes: Vec<Option<(i32, i32)>> = Vec::with_capacity(rows as usize);
         let mut slot_ids: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut fresh: Vec<u32> = Vec::new();
@@ -1726,6 +1728,9 @@ impl Shell {
                     writes.extend(std::iter::repeat_n(None, rows_here));
                 }
             }
+            if self.ends_seat {
+                picture_ends.extend((0..rows_here).map(|at| narrow(u64::from(have) + at as u64)));
+            }
             if !seated.kv_less {
                 let reach = have.saturating_add(row.rows);
                 let set = (seated.set, seated.readable);
@@ -1797,6 +1802,33 @@ impl Shell {
             }
             marks
         };
+        // A picture's rows read on to its last one's key: within the fire,
+        // whose own rows are all a recorded body carries.
+        if self.ends_seat {
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                let at = row.row_offset as usize;
+                for (&route, &end) in shot.routes.iter().zip(shot.ends) {
+                    if route < 0 || end < 0 {
+                        continue;
+                    }
+                    if route as u32 >= row.rows || end as u32 >= row.rows || end < route {
+                        return Err(Fault::program(
+                            "serve::prepare",
+                            format!(
+                                "lane {}'s picture reads on to its row {end} from row {route}, \
+                                 past this fire's {} rows of it: a fire holds a picture whole",
+                                row.source, row.rows
+                            ),
+                        ));
+                    }
+                    let own = picture_ends[at + route as usize];
+                    picture_ends[at + route as usize] = own + (end - route);
+                }
+            }
+        }
         super::btrace::mark("lanes");
         let page_size = u64::from(self.pools.paging().page_size).max(1);
         let kv_less = self.page_tables == 0;
@@ -2722,6 +2754,9 @@ impl Shell {
             if !image_marks.is_empty() {
                 image_marks.resize(carve_rows as usize, 0);
             }
+            if !picture_ends.is_empty() {
+                picture_ends.resize(carve_rows as usize, 0);
+            }
             if any_adapter {
                 pad_adapter_routes(&mut adapter_routes, carve_rows as usize);
             }
@@ -2871,6 +2906,7 @@ impl Shell {
             patch_grids,
             mrope_positions,
             image_marks,
+            picture_ends,
             packings,
             group_masks,
             input_feeds,

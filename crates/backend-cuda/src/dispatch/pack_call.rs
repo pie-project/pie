@@ -119,6 +119,7 @@ pub(crate) struct Paged {
 pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
     let Attn::Paged {
         ahead,
+        ceiling,
         q,
         cache,
         window,
@@ -141,7 +142,7 @@ pub(crate) fn paged_call(op: &Attn, at: Paged) -> Option<BoundCall> {
     Some(BoundCall {
         symbol: "attn.paged".to_owned(),
         alt: 0,
-        ins: vec![Some(*q), Some(*cache), None].into(),
+        ins: vec![Some(*q), Some(*cache), None, *ceiling].into(),
         outs: vec![Some(*o), None].into(),
         attrs: vec![
             BoundAttr::U32(*head_dim),
