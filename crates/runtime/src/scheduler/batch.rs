@@ -1053,6 +1053,7 @@ mod tests {
             frame: None,
             room_held: None,
             behind_held: None,
+            held_since: None,
             give_back: None,
         })
     }
