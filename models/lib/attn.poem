@@ -73,13 +73,14 @@ def index_layernorm_rope(k, positions, norm, eps, bias, rope_dim, theta):
     normed = layernorm(k, norm, bias, eps)
     return index_rope(normed, positions, 1, k.width, rope_dim, theta)
 
-def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head):
+def _paged_sunk(q, p, pages, window, head_dim, kv_heads, sm_scale, sinks, mask, causal, selection, ratio, per_head, ceiling = None):
     use_lse = sinks != None and selection == None
     res = ops.attn.paged(
         q, p, pages, window, head_dim, kv_heads, sm_scale,
         lse = use_lse,
         mask = mask,
         causal = causal,
+        ceiling = ceiling,
         selection = selection,
         ratio = ratio if selection != None else None,
         per_head = per_head and selection != None,
@@ -104,8 +105,13 @@ def attend(
         selection = None,
         ratio = None,
         per_head = False,
-        scores = False):
-    """Unified paged attention with optional non-causal arm, sinks, selection, and score capture."""
+        scores = False,
+        pictures = False):
+    """Unified paged attention with optional non-causal arm, sinks, selection, and score capture.
+    With `pictures`, a picture's rows read one another both ways: each row on
+    to its picture's last (`inputs.picture_ends()`), its window still behind it."""
+    if pictures and (causal != None or selection != None):
+        fail("attend: a picture's rows read on to its last among causal rows, unselected")
     if selection != None and sinks != None:
         fail("attend: attends a selection without sinks; no kernel folds both")
     if selection != None and ratio == None:
@@ -126,6 +132,17 @@ def attend(
             p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
             sel = selection.partition([wide])[1] if selection != None else None
             arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, sel, ratio, per_head))
+    elif pictures:
+        # Only a lane with a picture reads its ceilings: text lanes keep their kernels.
+        masks = inputs.whole_mask() if mask else None
+        q_arms, q_rest = q.partition([fact.media])
+        in_arms, in_rest = inputs.partition([fact.media])
+        if q_arms[0].possible():
+            p = ops.attn.plan(in_arms[0], q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q_arms[0], p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, None, None, False, in_arms[0].picture_ends()))
+        if q_rest.possible():
+            p = ops.attn.plan(in_rest, q_heads, kv_heads, head_dim, window)
+            arms.append(_paged_sunk(q_rest, p, pages, window, head_dim, kv_heads, sm_scale, sinks, masks, True, None, None, False))
     else:
         masks = inputs.whole_mask() if mask else None
         if q.possible():

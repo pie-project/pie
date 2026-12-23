@@ -758,12 +758,19 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     causal = 1 if causal_bool else 0
     # The keys a row reads past its own, where not causal and bounded there.
     ahead = call.attr("ahead", -1)
+    # Each row's last key, where a causal row reads on past its own to it.
+    ceiled = call.has("ceiling")
+    ceiling_arg = IN("ceiling", offset = False) if ceiled else NULL_PTR
     sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
     max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
     is_decode = call.attr("is_decode", call.bucket_rows == 1)
     hnd_layout = call.attr("hnd_layout", call.attr("kv_layout_hnd", False))
     has_mask = call.attr("has_mask", False)
+    # (a ceiling lifts a causal row's bound alone; a stated mask's bits
+    # still say which of the keys up to it a row reads)
+    if ceiled and not causal_bool:
+        return None
     kv_fp8 = call.attr("kv_fp8", False)
     kv_bf16 = call.attr("kv_bf16", not kv_fp8)
     kv_bytes = 1 if kv_fp8 else 2
@@ -993,7 +1000,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # Matches `w=1` `pie_decode_gqa_paged` MMA orientation, cluster fold & tile
     # geometry so speculative verify (`w=2..8`) reproduces greedy `w=1` attention.
     # -----------------------------------------------------------------------
-    if (not is_decode) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
+    if (not is_decode) and (not ceiled) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
         gqa_on = call.tuning("decode_gqa", False)
         gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
         gqa_from_64 = call.tuning("decode_gqa_from_64", 0)
@@ -1111,7 +1118,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     if fa2_hd_ok:
         # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
-        if not is_decode and ahead < 0:
+        if not is_decode and ahead < 0 and not ceiled:
             tc5_pass = _try_prefill_sm100(
                 call, dev, kv_slot, out_slot, sink_slot, lse_slot,
                 hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
@@ -1182,7 +1189,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             need_f32_sink_merge = has_sinks and sink_is_f32
             allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
             force_split = 1 if need_f32_sink_merge else 0
-            if ahead >= 0:
+            if ahead >= 0 or ceiled:
                 # A tile's chunks are counted over the keys behind it alone.
                 if need_f32_sink_merge:
                     return None
@@ -1208,6 +1215,9 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                 arm_var = "TwoSided<::pie::attn::fa2::{}, {}>".format(arm_var, ahead)
             elif window_left >= 0 and not causal_bool:
                 arm_var = "OpenAhead<::pie::attn::fa2::{}>".format(arm_var)
+            if ceiled:
+                # (a causal tile's bounds, lifted row by row to its ceilings)
+                arm_var = "Ceiled<::pie::attn::fa2::{}>".format(arm_var)
             params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
             pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
 
@@ -1268,6 +1278,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                     i32_val(window_left),
                     sm_scale,
                     softcap,
+                    ceiling_arg,
                 ],
             )
             if allow_split == 0:
@@ -1309,13 +1320,13 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
-        key = "paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
+        key = "paged_attn_plan_w{}_c{}_a{}_r{}".format(window_len, causal, ahead, 1 if ceiled else 0),
         source = "paged.cu",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, ceiling_arg],
     )
     work = launch(
         source = "paged.cu",

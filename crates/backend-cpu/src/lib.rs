@@ -1352,6 +1352,7 @@ impl Backend for CpuBackend {
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,

@@ -849,6 +849,7 @@ impl CerebrasEngine {
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             // a stream step's lanes attend each other's rows
             bidirectional_attention: true,
             adapter_attachments: false,

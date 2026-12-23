@@ -987,7 +987,9 @@ impl Forward {
                     width: 1,
                     v: tokens.iter().map(|&t| t as i32).collect(),
                 },
-                Def::Input(RuntimeInput::Positions) => Held::Ints {
+                // (a text row's last key is its own; the runtime refuses this
+                // backend the pictures that read further)
+                Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => Held::Ints {
                     rows: n,
                     width: 1,
                     v: positions.clone(),

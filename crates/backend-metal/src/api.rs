@@ -1245,6 +1245,7 @@ impl Engine for Metal {
             // A piece carries each picture's whole tower input and routes
             // the rows it holds.
             picture_row_cuts: true,
+            picture_ceilings: false,
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),

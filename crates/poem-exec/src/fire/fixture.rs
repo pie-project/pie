@@ -128,6 +128,7 @@ impl Build {
         let o = self.value(Def::Op(node), act(4));
         self.push(
             Attn::Paged {
+                ceiling: None,
                 mask: None,
                 q,
                 plan,

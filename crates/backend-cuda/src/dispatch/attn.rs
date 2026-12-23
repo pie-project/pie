@@ -403,6 +403,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -507,6 +508,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -596,6 +598,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ceiling,
                 ahead,
                 q,
                 plan,
@@ -633,6 +636,11 @@ impl Run<'_> {
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
+                // (ROCm's packs know no ceiling)
+                #[cfg(feature = "rocm")]
+                if ceiling.is_some() {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
+                }
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()
@@ -713,8 +721,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                // (the arms below know no bound ahead of a row)
-                if self.is_device_planned(*plan) || ahead.is_some() {
+                // (the arms below know no bound ahead of a row, nor a ceiling)
+                if self.is_device_planned(*plan) || ahead.is_some() || ceiling.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -824,6 +832,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ceiling: None,
                 ahead,
                 q,
                 plan,
@@ -890,7 +899,7 @@ impl Run<'_> {
                                 let call = poem_ir::BoundCall {
                                     symbol: "attn.paged".to_owned(),
                                     alt: 0,
-                                    ins: vec![Some(*q), Some(*cache), None].into(),
+                                    ins: vec![Some(*q), Some(*cache), None, None].into(),
                                     outs: vec![Some(*o), Some(*lse)].into(),
                                     attrs: vec![
                                         poem_ir::BoundAttr::U32(*head_dim),

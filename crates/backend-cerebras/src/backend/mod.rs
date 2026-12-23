@@ -557,6 +557,7 @@ impl Engine for CerebrasEngine {
             windowed_state: !self.windows.is_empty(),
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: facts.trace().facts.clone(),

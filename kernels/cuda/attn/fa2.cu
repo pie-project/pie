@@ -358,7 +358,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void pie_fa2_prefill_paged(
     uint32_t kv_stride_page,
     int32_t window_left,
     float sm_scale,
-    float softcap) {
+    float softcap,
+    const int32_t* __restrict__ ceiling) {
     extern __shared__ uint8_t smem[];
     auto& smem_storage = reinterpret_cast<typename KTraits::SharedStoragePaged&>(smem);
     const auto* hdr = reinterpret_cast<const PieFa2PrefillPlan*>(step_plan_slab);
@@ -397,6 +398,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void pie_fa2_prefill_paged(
     params.q_indptr = reinterpret_cast<IdType_*>(meta->qo_indptr);
     params.maybe_mask_indptr = reinterpret_cast<int64_t*>(meta->mask_indptr);
     params.maybe_mask_origin = reinterpret_cast<uint32_t*>(meta->mask_origin);
+    params.maybe_ceiling = const_cast<int32_t*>(ceiling);
     params.maybe_q_rope_offset = nullptr;
     params.maybe_alibi_slopes = nullptr;
     params.group_size = uint_fastdiv(group);

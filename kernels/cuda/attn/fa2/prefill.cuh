@@ -1221,6 +1221,25 @@ __device__ __forceinline__ void logits_transform(
   }
 }
 
+// PIE: the keys past its own a `Ceiled` variant's row `q_idx` reads, to its
+// ceiling (`params.maybe_ceiling`, at the row's place in `q`): 0 for a row
+// whose ceiling is its own key or behind it, and for every other variant.
+template <typename KTraits, typename Params>
+__device__ __forceinline__ uint32_t ceiling_ahead(const Params& params, const uint32_t batch_idx,
+                                                  const uint32_t q_idx, const uint32_t qo_len,
+                                                  const uint32_t kv_len) {
+  if constexpr (KTraits::AttentionVariant::ceiled) {
+    if (q_idx >= qo_len) {
+      return 0;
+    }
+    const int64_t own = static_cast<int64_t>(kv_len) - qo_len + q_idx;
+    const int64_t last = params.maybe_ceiling[params.q_indptr[batch_idx] + q_idx];
+    return last > own ? static_cast<uint32_t>(last - own) : 0u;
+  } else {
+    return 0;
+  }
+}
+
 template <typename KTraits, typename Params>
 __device__ __forceinline__ void logits_mask(
     const Params& params, typename KTraits::AttentionVariant variant, const uint32_t batch_idx,
@@ -1234,12 +1253,14 @@ __device__ __forceinline__ void logits_mask(
   using DTypeQKAccum = typename KTraits::DTypeQKAccum;
   constexpr MaskMode MASK_MODE = KTraits::MASK_MODE;
   uint32_t q[NUM_MMA_Q][2], r[NUM_MMA_Q][2];
+  [[maybe_unused]] uint32_t ahead[NUM_MMA_Q][2];
 #pragma unroll
   for (uint32_t mma_q = 0; mma_q < NUM_MMA_Q; ++mma_q) {
 #pragma unroll
     for (uint32_t j = 0; j < 2; ++j) {
       group_size.divmod(qo_packed_idx_base + mma_q * 16 + lane_idx / 4 + 8 * j, q[mma_q][j],
                         r[mma_q][j]);
+      ahead[mma_q][j] = ceiling_ahead<KTraits>(params, batch_idx, q[mma_q][j], qo_len, kv_len);
     }
   }
 
@@ -1253,9 +1274,12 @@ __device__ __forceinline__ void logits_mask(
                                                                     2 * (lane_idx % 4) +
                                                                     8 * (reg_id / 4) + reg_id % 2;
         const uint32_t qo_head_idx = kv_head_idx * group_size + r[mma_q][(reg_id % 4) / 2];
+        // PIE: a causal bound lies `window_right` keys on (`TwoSided`, which
+        // bounds the rest itself), a `Ceiled` row's at its ceiling.
+        const uint32_t past = KTraits::AttentionVariant::window_right + ahead[mma_q][(reg_id % 4) / 2];
         const bool mask =
             (!(MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kMultiItemScoring
-                   ? (kv_idx + qo_len > kv_len + q_idx || (kv_idx >= chunk_end))
+                   ? (kv_idx + qo_len > kv_len + q_idx + past || (kv_idx >= chunk_end))
                    : kv_idx >= chunk_end)) &&
             variant.LogitsMask(params, batch_idx, q_idx, kv_idx, qo_head_idx, kv_head_idx);
         s_frag[mma_q][mma_kv][reg_id] =
@@ -2922,13 +2946,24 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
                         MASK_MODE == MaskMode::kCustom,
                     "a two-sided window masks the tiles past its end");
       constexpr uint32_t window_right = AttentionVariant::window_right;
+      // PIE: a `Ceiled` tile reads on to the farthest of its rows' ceilings.
+      uint32_t tile_ahead = 0;
+      if constexpr (AttentionVariant::ceiled) {
+        static_assert(MASK_MODE == MaskMode::kCausal || MASK_MODE == MaskMode::kCustom,
+                      "a ceiling lifts a causal bound");
+        for (uint32_t q_idx = (qo_tile_idx * CTA_TILE_Q) / group_size; q_idx < qo_upper_bound;
+             ++q_idx) {
+          tile_ahead =
+              max(tile_ahead, ceiling_ahead<KTraits>(params, request_idx, q_idx, qo_len, kv_len));
+        }
+      }
       if constexpr (MASK_MODE != MaskMode::kMultiItemScoring) {
         num_iterations = ceil_div(
             (causal_bound
                  ? min(chunk_size,
                        sub_if_greater_or_zero(
                            kv_len - qo_len + ceil_div(((qo_tile_idx + 1) * CTA_TILE_Q), group_size) +
-                               window_right,
+                               window_right + tile_ahead,
                            chunk_start))
                  : chunk_size),
             CTA_TILE_KV);
