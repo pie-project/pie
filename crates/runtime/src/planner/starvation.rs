@@ -138,12 +138,9 @@ impl ResidencyPlanner {
                 _ => head.kv_need(),
             })
         });
-        let guest = u32::try_from(self.port.guest_device_pages_of(victim)).unwrap_or(u32::MAX);
         let tiers = PlannerError::TiersFull {
             need,
-            held: held_page_count(victim, model, engine)
-                .saturating_sub(super::holdings::swapped_page_count(victim, model, engine))
-                .saturating_add(guest),
+            held: self.device_pages_held(victim),
             device: self.port.device_stats(),
             host: self.port.host_stats(),
             disk: self.port.disk_stats(),
@@ -153,6 +150,15 @@ impl ResidencyPlanner {
         }
         tracing::warn!(pid = %victim, head = ?head, reason = %tiers.lead(format!("planner: {tiers}")), "planner: a process fails: every tier is full");
         true
+    }
+
+    /// The device pages `pid`'s kv and guest state take.
+    pub(super) fn device_pages_held(&self, pid: ProcessId) -> u32 {
+        let (model, engine) = self.port.locus();
+        let guest = u32::try_from(self.port.guest_device_pages_of(pid)).unwrap_or(u32::MAX);
+        held_page_count(pid, model, engine)
+            .saturating_sub(super::holdings::swapped_page_count(pid, model, engine))
+            .saturating_add(guest)
     }
 
     /// Fails `victim` with `error`: each of its waits ends with it (an

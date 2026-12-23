@@ -116,6 +116,15 @@ pub enum PlannerError {
         host: (u32, u32),
         disk: (u32, u32),
     },
+    /// A fire held for room asks more than the pool has beside its own
+    /// process's state: refused in a batch of its own with nobody else moving,
+    /// it would be with every other process gone. In chunks: what it `wanted`,
+    /// what was `available`, and the most all `others` hold.
+    HeldFireAlone {
+        wanted: u32,
+        available: u32,
+        others: u32,
+    },
     /// A newcomer's first ask that fits nowhere: past what the device has
     /// free and what the tiers below could take of the evictions it would
     /// force. Refused by name at admission; admitted processes wait and
@@ -147,6 +156,7 @@ impl PlannerError {
             | PlannerError::RsHog { .. }
             | PlannerError::RunPastPool { .. }
             | PlannerError::PastDevice { .. }
+            | PlannerError::HeldFireAlone { .. }
             | PlannerError::PastRung { .. } => Some(NEVER_FITS),
             _ => None,
         }
@@ -288,6 +298,16 @@ impl std::fmt::Display for PlannerError {
                  in the policy's order, holds {held} no tier below takes, and fails so the others \
                  proceed — try again once they are done",
                 device.0, device.1, host.0, host.1, disk.0, disk.1
+            ),
+            PlannerError::HeldFireAlone {
+                wanted,
+                available,
+                others,
+            } => write!(
+                f,
+                "a fire of this process can never fit beside what the process holds: it asks \
+                 {wanted} chunks of the device pool, where {available} are free and all others \
+                 hold {others} at most — raise [engine.memory] budget_device or ask for less"
             ),
             PlannerError::AdmissionRefused {
                 need,
