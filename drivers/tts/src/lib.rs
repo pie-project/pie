@@ -673,7 +673,8 @@ async fn speak_durations(
     let seed = seed(ask);
     let wave = durations::speak(meta, &ask.input, voice, ask.speed, seed)
         .await
-        .map_err(ApiError::openai_server)?;
+        .map_err(ApiError::openai_server)?
+        .map_err(|long| ApiError::openai(long.to_string(), Some("input")))?;
     let headers = headers(ask, seed);
     Ok(Response::bytes(
         200,
