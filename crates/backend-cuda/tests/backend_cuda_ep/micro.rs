@@ -11,6 +11,8 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 use poem::{Dtype, Platform};
 use poem_ir::Trace;
 
+use crate::drawn::{drawn, laid};
+
 pub const MICRO: &str = "qwen35(experts=32,layers=4,size=a3b)";
 
 /// The group's ranks: `PIE_EP_RANKS` (2, 4 or 8), two by default.
@@ -111,18 +113,20 @@ fn fnv(name: &str) -> u64 {
 }
 
 /// A plane's values, by its name: the same for one rank's whole bank and
-/// a rank's slots cut from it.
+/// a rank's slots cut from it. Drawn on every core ([`drawn`]): the micro's
+/// planes are 1.56 G values, and an unoptimized walk of them on one thread
+/// took two minutes a checkpoint.
 pub fn values(name: &str, count: usize) -> Vec<u16> {
     let norm = crate::norm_plane::is_norm_plane(name);
-    let mut seed = fnv(name);
-    (0..count)
-        .map(|_| {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
-            (value.to_bits() >> 16) as u16
-        })
-        .collect()
+    drawn(fnv(name), count, |seed| value(seed, norm))
+}
+
+/// The bf16 value a step's `seed` draws: near one for a norm's plane,
+/// small otherwise.
+fn value(seed: u64, norm: bool) -> u16 {
+    let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
+    let value = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
+    (value.to_bits() >> 16) as u16
 }
 
 /// `whole`'s planes, every expert of every bank: what each rank of a group
@@ -146,15 +150,11 @@ pub fn write_checkpoint(path: &Path, whole: &Trace) {
         );
         let count: usize = param.shape.iter().product::<u64>() as usize;
         let values = values(&param.name, count);
-        let (leaf, bytes): (_, Vec<u8>) = if wide {
-            let bytes = values
-                .iter()
-                .flat_map(|&v| (u32::from(v) << 16).to_le_bytes())
-                .collect();
+        let (leaf, bytes) = if wide {
+            let bytes = laid(&values, |v| (u32::from(v) << 16).to_le_bytes());
             (ztensor::Leaf::F32, bytes)
         } else {
-            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            (ztensor::Leaf::BF16, bytes)
+            (ztensor::Leaf::BF16, laid(&values, u16::to_le_bytes))
         };
         writer
             .add(param.name.as_str(), param.shape.clone(), leaf, &bytes)
@@ -296,4 +296,24 @@ pub fn checkpoint(whole: &Trace, tag: &str) -> (Scratch, std::path::PathBuf) {
     let path = dir.join("micro.zt");
     write_checkpoint(&path, whole);
     (Scratch(dir), path)
+}
+
+/// A plane drawn on every core holds what one walk of the generator from
+/// its name's seed holds, value for value: the jump to each chunk's start
+/// is the steps before it.
+#[test]
+fn a_plane_drawn_on_every_core_is_the_walk_of_one_thread() {
+    let name = "layers.0.mlp.experts.gate_up";
+    let count = 3 << 20;
+    let mut seed = fnv(name);
+    let walked: Vec<u16> = (0..count)
+        .map(|_| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            value(seed, crate::norm_plane::is_norm_plane(name))
+        })
+        .collect();
+    assert!(
+        values(name, count) == walked,
+        "the drawn plane is the walk's"
+    );
 }
