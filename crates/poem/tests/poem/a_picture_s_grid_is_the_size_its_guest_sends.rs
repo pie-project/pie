@@ -3,10 +3,9 @@
 //! program stating one, the size its meta gives the guest (an `image`'s
 //! crop or resize, cut to its whole `patch`es where it states them, a
 //! `detection`'s `size`, a `frame`), or, where its meta names none, the
-//! size its example resizes to (sam2's `SIDE`) or its release's processor
-//! does (vit: 224). A grid derived otherwise refuses every picture: siglip2
-//! so400m's guest resizes to 384 and cuts the 6 pixels its stem never reads,
-//! sending 378.
+//! size its example resizes to (sam2's `SIDE`). A grid derived otherwise
+//! refuses every picture: siglip2 so400m's guest resizes to 384 and cuts
+//! the 6 pixels its stem never reads, sending 378.
 
 use std::path::{Path, PathBuf};
 
@@ -70,8 +69,6 @@ fn sent(entry: &str, meta: &Json) -> [u32; 2] {
             let side = example_side(&root().join("examples/promptable-segmentation/src/lib.rs"));
             [side, side]
         }
-        // `ViTImageProcessor`'s `size`, at every size of the release.
-        "vit.poem" => [224, 224],
         _ => panic!("`{entry}` states a grid, and names no size its guest sends a picture at"),
     }
 }

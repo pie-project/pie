@@ -29,6 +29,14 @@ fn opened(path: &Path) -> Result<ztensor::Source, Error> {
 
 /// The containers `paths` as one name space: any formats this build reads.
 fn opened_all(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    if let Some((model, beside)) = crate::file::read::release_and_beside(paths) {
+        // A release's own files are the model; a container a user wrote
+        // beside them is read for the names they lack.
+        let beside = (beside.iter())
+            .map(|path| opened(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        return ztensor::Source::beside(opened_all(&model)?, beside).map_err(Error::from);
+    }
     #[cfg(feature = "import")]
     return ztensor_compat::index_all(paths)
         .or_else(|_| ztensor::Source::open_all(paths))

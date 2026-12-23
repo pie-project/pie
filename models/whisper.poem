@@ -335,8 +335,8 @@ def whisper(c):
     # The context it serves, 4096 tokens: the encoder's rows (the memory,
     # `max_src` of a 30 s window) and the decoder's tokens (its prompt and
     # the transcript the route asks for, up to 32 tokens and 16 a second,
-    # 512 of a whole window, past the `max_tgt` its positions index) each
-    # fill a set of their own, and the context holds the larger. Its
+    # stopped within the `max_tgt` its positions index) each fill a set of
+    # their own, and the context holds the larger. Its
     # config's `max_target_positions` (448) bounds the tokens alone, and
     # would read as a context that holds not even the memory.
     meta = {
@@ -355,6 +355,10 @@ def whisper(c):
             "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
             "stops": ["<|endoftext|>"],
             "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
+            # The tokens its decoder's learned position table indexes, the
+            # prompt's among them: a window writes no further, as the
+            # release's `generate` stops at `max_target_positions`.
+            "positions": c.max_tgt,
         },
     }
     return program(s, forward, precisions = precisions, meta = meta)

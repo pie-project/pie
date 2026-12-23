@@ -103,9 +103,15 @@ async fn serve(
         ),
         false => Vec::new(),
     };
-    let seat = model::max_sequence_tokens();
-    for (i, ids) in ids.iter().enumerate() {
-        embeddings::input_fits(i, ids.len() as u32, seat)?;
+    if let Some(text) = text {
+        let most = most_tokens(
+            text.lane.state,
+            model::max_sequence_tokens(),
+            model::max_pass_rows(),
+        );
+        for (i, ids) in ids.iter().enumerate() {
+            embeddings::input_fits(i, ids.len() as u32, most)?;
+        }
     }
     let tokens: u64 = ids.iter().map(|ids| ids.len() as u64).sum();
     let mut vectors = match text {
@@ -282,6 +288,13 @@ fn tokens(
             }
         })
         .collect()
+}
+
+/// The most tokens one text holds (0: unbounded): the `seat` its kv
+/// sequence has, or, where its reading keeps no `state`, the rows one fire
+/// carries (`fire`), as a pass with nothing kept between fires runs in one.
+fn most_tokens(state: bool, seat: u32, fire: u32) -> u32 {
+    if state { seat } else { fire }
 }
 
 /// The most inputs one group holds: its passes are submitted together.
@@ -473,6 +486,15 @@ mod tests {
         let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
             .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
         serde_json::from_str(&program.meta()).expect("meta is JSON")
+    }
+
+    /// A cacheless encoder has no kv sequence to bound a text (seat 0), so
+    /// its fire does; a cached one's text may run in several fires.
+    #[test]
+    fn a_text_is_bounded_by_its_seat_or_its_one_fire() {
+        assert_eq!(most_tokens(false, 0, 512), 512);
+        assert_eq!(most_tokens(true, 32768, 2048), 32768);
+        assert_eq!(most_tokens(true, 0, 2048), 0);
     }
 
     /// Every program `drivers/README.md` routes here states no format or

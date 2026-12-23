@@ -65,7 +65,7 @@ async fn fire(
 ) -> Result<Reserved, String> {
     let sets: Vec<(&KvWorkingSet, Written)> = sets
         .iter()
-        .map(|(set, span)| (*set, Written::Span(span.clone())))
+        .map(|(set, span)| (*set, Written::Span(span.clone(), span.end)))
         .collect();
     let failure = PipelineFailure::default();
     let none = || Ok(rs::RsPlan::Groups(Vec::new()));
@@ -93,4 +93,39 @@ async fn a_lane_past_the_device_alone_is_refused_at_submit() {
     );
     let planner = crate::planner::planner_of(ctx.id).unwrap();
     assert!(!planner.demand_waits(), "nothing parked");
+}
+
+/// A sequence holds its context in tokens: 77 rows of a context of 77 are
+/// taken, and the 78th is refused though the last page has room for it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_context_ends_inside_its_last_page() {
+    let (model, mut stores, mut ctx) = device(93, 40);
+    stores.context = 77;
+    let set = set(model, &stores, 20, 0);
+    let mut ask = async |end: u64| {
+        let sets = [(&set, Written::Span(0..end.div_ceil(PAGE.into()), end))];
+        let failure = PipelineFailure::default();
+        let none = || Ok(rs::RsPlan::Groups(Vec::new()));
+        let id = uuid::Uuid::new_v4();
+        reserve(
+            &mut ctx,
+            (model, 0),
+            &stores,
+            id,
+            &failure,
+            &sets,
+            &[],
+            &[],
+            none,
+        )
+        .await
+        .err()
+    };
+    assert_eq!(ask(77).await, None);
+    let refused = ask(78).await.expect("one past the context");
+    assert!(
+        refused.contains("[context_length_exceeded]")
+            && refused.contains("to 78 tokens, past the 77 tokens one sequence holds"),
+        "{refused}"
+    );
 }

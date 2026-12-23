@@ -1261,7 +1261,7 @@ where
                 max_lanes,
                 max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 // Where the platform states a bound on one submission, a
                 // prompt is cut to the widest laid rung whose step at the
                 // context is admitted under it (`crate::submit`).

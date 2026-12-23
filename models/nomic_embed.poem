@@ -147,11 +147,18 @@ def nomic_embed(c):
     def precisions(target):
         return {"table": compute(target)}
 
+    # The context it serves, where it has a table: the rows of its learned position table, which
+    # are the tokens its release reads (its specials among them). Its
+    # config's `max_position_embeddings` counts the offset's rows past them
+    # too (`pos_offset`: XLM-R's and MPNet's positions start at the padding
+    # id plus one, `create_position_ids_from_input_ids`), and read as a
+    # context it held tokens its table has no row for.
+    meta = published(c) if c.rotary else dict(published(c), context = pos_len)
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = published(c),
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

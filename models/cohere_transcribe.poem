@@ -191,8 +191,8 @@ def cohere_transcribe(c):
     # transcript the route asks for, up to 32 tokens and 16 a second) each
     # fill a set of their own, and the context holds the larger. Its
     # config's `max_seq_len` (1024), which would read as its context,
-    # bounds the tokens its decoder's positions index; the route asks more
-    # of a clip past 61 s, which a context of 4096 served.
+    # bounds the tokens its decoder's positions index, where a transcript
+    # stops (`positions`); a context of 4096 holds a long clip's memory.
     meta = {
         "context": 4096,
         "audio": nemo_hearing(128, normalized = True),
@@ -211,6 +211,9 @@ def cohere_transcribe(c):
             "stops": ["<|endoftext|>"],
             "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in LANGUAGES.items()},
             "default_language": "en",
+            # The tokens its decoder's learned position table indexes, the
+            # prompt's among them: a transcript writes no further.
+            "positions": c.max_pos,
         },
     }
     return program(s, forward, precisions = precisions, meta = meta)
