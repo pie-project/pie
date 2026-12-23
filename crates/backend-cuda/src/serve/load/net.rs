@@ -319,6 +319,35 @@ pub(super) fn lane_carries(
         .collect()
 }
 
+/// Each input stating its most that one fire of the uniform plan carries
+/// less of (`(input, carried, stated, attended)`), what [`lane_carries`]
+/// gives its classes with no prompt's rows beside them (its length is not
+/// known at boot); `attended` where the least is a class attending patches,
+/// which a prompt's rows narrow further.
+pub(super) fn fire_carries(
+    classes: &[super::VoxelClass],
+    rows: &[u32],
+    top: u32,
+    inputs: &[GuestInput],
+) -> Vec<(usize, u64, u64, bool)> {
+    let lanes = lane_carries(classes, rows, top, inputs, &[], 0, true);
+    (inputs.iter().enumerate())
+        .filter_map(|(id, input)| {
+            let stated = u64::from(input.rows?.most()?);
+            let (carried, attended) = (classes.iter().zip(&lanes))
+                .filter(|(class, _)| class.read.contains(&id) && class.input == input.name)
+                .map(|(class, (.., carries))| {
+                    (
+                        *carries,
+                        matches!(class.need, Some(VoxelNeed::PerToken(..))),
+                    )
+                })
+                .min_by_key(|(carries, _)| *carries)?;
+            (carried < stated).then_some((id, carried, stated, attended))
+        })
+        .collect()
+}
+
 /// What the uniform plan seats a lane of each input stating its most, where
 /// that is less (`(input, stated, seated)`, as the stated plan states
 /// its seats to its drivers, so they refuse a larger request by name with
@@ -814,6 +843,87 @@ mod tests {
                 most: 12633,
                 tile: 12633
             }
+        );
+    }
+
+    /// One fire of the uniform plan says what it carries of each input
+    /// short of what its program states: z_image on the L40S at a 32607
+    /// MiB budget, 763427 rows a class, carries 11928 latents of a decode
+    /// growing 64 a latent (a 864² picture whole, a 1024² tile not) and
+    /// 763427 pixels; its denoiser's latents, attending the top's patches,
+    /// it carries whole.
+    #[test]
+    fn a_fire_of_the_uniform_plan_says_what_it_carries() {
+        let input = |name: &str, rows| GuestInput {
+            name: name.into(),
+            rows: Some(rows),
+            lanes: None,
+            grid: None,
+        };
+        let inputs = [
+            input(
+                "latents",
+                RowCount::MultipleUpTo {
+                    multiple: 32,
+                    most: 65536,
+                    sized: true,
+                },
+            ),
+            input(
+                "latents",
+                RowCount::Tiled {
+                    most: 65536,
+                    tile: 16384,
+                },
+            ),
+            input(
+                "pixels",
+                RowCount::Tiled {
+                    most: 4194304,
+                    tile: 1048576,
+                },
+            ),
+        ];
+        let classes = [
+            VoxelClass {
+                growth: (1, 1),
+                input: "latents".into(),
+                ..class(0, Some(VoxelNeed::PerToken(1, 1)), vec![0])
+            },
+            VoxelClass {
+                growth: (64, 1),
+                input: "latents".into(),
+                ..class(
+                    1,
+                    Some(VoxelNeed::Tiled {
+                        most: 65536,
+                        tile: 16384,
+                    }),
+                    vec![1],
+                )
+            },
+            VoxelClass {
+                growth: (1, 1),
+                input: "pixels".into(),
+                ..class(
+                    2,
+                    Some(VoxelNeed::Tiled {
+                        most: 4194304,
+                        tile: 1048576,
+                    }),
+                    vec![2],
+                )
+            },
+        ];
+        let rows = [763427, 763427, 763427];
+        assert_eq!(
+            super::fire_carries(&classes, &rows, 65536, &inputs),
+            vec![(1, 11928, 65536, false), (2, 763427, 4194304, false)]
+        );
+        // a narrower top bounds the denoiser's latents by its patches
+        assert_eq!(
+            super::fire_carries(&classes, &rows, 4096, &inputs)[0],
+            (0, 4096, 65536, true)
         );
     }
 }

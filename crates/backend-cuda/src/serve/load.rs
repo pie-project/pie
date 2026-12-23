@@ -1223,7 +1223,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // the card), the stated fit at the widest rung the room holds is fitted
     // and compared as a load keeping no cache is; only that losing serves
     // the uniform fit.
-    let (tokens, voxels, slots, seated, net_taken, text, weighed, banks) = loop {
+    let (tokens, voxels, slots, seated, net_taken, text, weighed, banks, uniform_carries) = loop {
         // (the stated fit refusing where the uniform fit fits: why, said with it)
         let mut refused_own: Option<String> = None;
         let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
@@ -1779,6 +1779,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // The uniform fit: every voxel class at the one rung of rows `R`
         // that fits beside the uniform top, its working set at the scratch it
         // counts, no input seated past what its program states.
+        // (what one fire of it carries of each input short of what its
+        // program states, said at boot where it is taken)
+        let fire_carries = std::sync::Mutex::new(Vec::new());
         let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
             {
                 let _net = tracing::info_span!("uniform").entered();
@@ -1860,6 +1863,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     &boot.trace.inputs,
                     text_rows,
                 );
+                if let Ok(mut carries) = fire_carries.lock() {
+                    *carries =
+                        net::fire_carries(&classes, &class_rows, *tokens, &boot.trace.inputs);
+                }
                 Ok((
                     rows,
                     voxels,
@@ -2234,8 +2241,18 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
             );
         }
+        // (said where it was taken; a poisoned lock says nothing of it)
+        let uniform_carries = fire_carries.into_inner().unwrap_or_default();
         break (
-            tokens, voxels, slots, seated, net_taken, text, weighed, banks,
+            tokens,
+            voxels,
+            slots,
+            seated,
+            net_taken,
+            text,
+            weighed,
+            banks,
+            uniform_carries,
         );
     };
     let (mut weighed, banks) = match net_top {
@@ -2259,6 +2276,20 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     boot.voxels = voxels;
     boot.slots = slots;
+    if net_taken {
+        for (id, carried, stated, attended) in uniform_carries {
+            tracing::info!(
+                "input `{}`: one fire of this deployment carries {carried} voxels, under the \
+                 {stated} its program states{}",
+                boot.trace.inputs[id].name,
+                if attended {
+                    ", before the rows its prompt takes beside them"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
     for (id, stated, seated) in seated {
         // (a seat under one lane of what the program states: the largest
         // request it carries, said once at boot)
