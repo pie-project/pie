@@ -73,6 +73,7 @@ export type WorkingSet = import('./pie-inferlet-working-set.js').WorkingSet;
 export type Pipeline = import('./pie-inferlet-pipeline.js').Pipeline;
 export type Image = import('./pie-inferlet-media.js').Image;
 export type Audio = import('./pie-inferlet-media.js').Audio;
+export type StillsRun = import('./pie-inferlet-media.js').StillsRun;
 /**
  * The rows one fire of a pass binds, as `program` and the engine count
  * them: `total` against `model.max-pass-rows()`, `widest-lane` (the
@@ -88,7 +89,7 @@ export interface PassRows {
  * One attached media span, borrowed: the pass reads the payload out and
  * the guest keeps its handle, so one decoded image may feed two passes.
  */
-export type MediaSpan = MediaSpanImage | MediaSpanAudio;
+export type MediaSpan = MediaSpanImage | MediaSpanAudio | MediaSpanStills;
 export interface MediaSpanImage {
   tag: 'image',
   val: Image,
@@ -96,6 +97,15 @@ export interface MediaSpanImage {
 export interface MediaSpanAudio {
   tag: 'audio',
   val: Audio,
+}
+/**
+ * One run several stills fill (`stills-run`). An `image` is the
+ * run of that one still at offset 0, laid its own row of tokens
+ * wide, with the marks its model cuts it with.
+ */
+export interface MediaSpanStills {
+  tag: 'stills',
+  val: StillsRun,
 }
 /**
  * A media span and where its run stands: `token-offset` is the row,

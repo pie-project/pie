@@ -454,6 +454,7 @@ def _make_forward() -> types.ModuleType:
     m.StateGeometry = StateGeometry
     m.MediaSpan_Image = lambda v: ("image", v)
     m.MediaSpan_Audio = lambda v: ("audio", v)
+    m.MediaSpan_Stills = lambda v: ("stills", v)
     m.MediaAt = lambda at, span: (at, span)
 
     def submit(on, slots) -> None:
@@ -593,6 +594,10 @@ def _make_media() -> types.ModuleType:
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
     m.Audio = AudioStub
+    m.Strided = lambda offset, stride: (offset, stride)
+    m.LaidStill = lambda still, laid: (still, laid)
+    m.StillsRun = lambda rows, stills, row_ends, ends: (rows, stills, row_ends, ends)
+    m.stills_digest = lambda run: b"\x03\x04"
     return m
 
 

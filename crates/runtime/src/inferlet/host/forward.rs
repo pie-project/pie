@@ -1094,19 +1094,22 @@ impl ProcessCtx {
         lane: u32,
         spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
+        use crate::pipeline::media::Run;
         use pie::inferlet::forward::MediaSpan;
         let lane = match lane_index(lane) {
             Ok(lane) => lane,
             Err(error) => return Ok(Err(error)),
         };
         let mut attached = Vec::with_capacity(spans.len());
-        for at in &spans {
-            let encoded = match &at.span {
+        for (index, at) in spans.iter().enumerate() {
+            let run = match &at.span {
                 MediaSpan::Image(image) => {
-                    let handle: Resource<crate::inferlet::host::media::Image> =
-                        Resource::new_borrow(image.rep());
-                    std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
+                    Run::one(crate::inferlet::host::media::still(self, image)?)
                 }
+                MediaSpan::Stills(run) => match crate::inferlet::host::media::stated(self, run)? {
+                    Ok(run) => run,
+                    Err(refusal) => return Ok(Err(format!("span {index}: {refusal}"))),
+                },
                 MediaSpan::Audio(_) => {
                     return Ok(Err("an audio clip is no span: its model's own readings \
                          take its log-mel, by `audio.to-channel`"
@@ -1115,7 +1118,7 @@ impl ProcessCtx {
             };
             attached.push(crate::pipeline::media::Bound {
                 at: at.token_offset,
-                span: encoded,
+                run,
             });
         }
         let pass = self.ctx().table.get_mut(&this)?;
@@ -2614,7 +2617,7 @@ mod tests {
                 0,
                 vec![crate::pipeline::media::Bound {
                     at: 4,
-                    span: Arc::clone(&huge)
+                    run: crate::pipeline::media::Run::one(Arc::clone(&huge))
                 }]
             ),
             Ok(()),
@@ -2649,7 +2652,7 @@ mod tests {
             lane: 0,
             anchor: 4,
             rows: 1024,
-            span: huge,
+            run: crate::pipeline::media::Run::one(huge),
         }];
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &matched, &limits, false).unwrap_err();

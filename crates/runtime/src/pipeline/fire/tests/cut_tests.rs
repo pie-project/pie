@@ -133,7 +133,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
                 lane: 0,
                 anchor: cursor,
                 rows: 64,
-                span,
+                run: crate::pipeline::media::Run::one(span),
             });
             cursor += 64 + text_gap;
         }
@@ -205,7 +205,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
             lane: 0,
             anchor: 10 + i * 70,
             rows: 64,
-            span: synthetic_media_span(64, 256),
+            run: crate::pipeline::media::Run::one(synthetic_media_span(64, 256)),
         })
         .collect();
     req.media = crate::pipeline::media::lane_media(&matched, &[600], &[0]);
@@ -247,7 +247,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         lane: 0,
         anchor: 20,
         rows: 125,
-        span: synthetic_media_span(125, 500),
+        run: crate::pipeline::media::Run::one(synthetic_media_span(125, 500)),
     }];
     wide_req.media = crate::pipeline::media::lane_media(&wide_matched, &[260], &[0]);
     let wide_spans = media_spans_from_matched(&wide_matched, 0);
@@ -299,7 +299,7 @@ fn a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends() {
         lane: 0,
         anchor,
         rows: 16,
-        span: synthetic_media_span(16, 64),
+        run: crate::pipeline::media::Run::one(synthetic_media_span(16, 64)),
     });
     req.media = crate::pipeline::media::lane_media(&matched, &[200], &[0]);
     assert_eq!(keyed_rows(&req), 37);

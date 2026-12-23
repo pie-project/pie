@@ -132,7 +132,7 @@ pub(super) fn lagging_spans(
         .filter(|run| lanes.contains(&(run.lane as usize)))
         .map(|run| {
             let at = landings[run.lane as usize].start + run.anchor;
-            let lag = run.span.token_count.saturating_sub(run.span.position_span);
+            let lag = run.rows.saturating_sub(run.run.position_span());
             (at, at + run.rows, lag)
         })
         .filter(|&(at, _, lag)| lag > 0 && slots.contains(&u64::from(at)))
@@ -634,7 +634,7 @@ fn pass_media_fits(
     split_rows: bool,
 ) -> Result<(), String> {
     let total_images = if !matched.is_empty() {
-        matched.len()
+        matched.iter().map(|run| run.run.stills.len()).sum()
     } else {
         req.media
             .iter()
@@ -653,11 +653,12 @@ fn pass_media_fits(
         if !split_rows && capacity > 0 && run.rows as usize > capacity {
             return Err(picture_width_refusal(run.rows, capacity));
         }
-        if limits.max_patch_rows > 0 && run.span.rows as usize > limits.max_patch_rows {
+        let patches = run.run.patch_rows();
+        if limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
             return Err(format!(
                 "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
                  fire holds — this request can never fit on this engine",
-                run.span.rows, limits.max_patch_rows
+                patches, limits.max_patch_rows
             ));
         }
     }
@@ -1400,7 +1401,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     run.anchor
                 },
                 rows: run.rows,
-                span: Arc::clone(&run.span),
+                run: Arc::clone(&run.run),
             })
             .collect();
         let lane0_spans = media_spans_from_matched(&matched, supplied);

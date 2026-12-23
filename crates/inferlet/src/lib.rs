@@ -270,5 +270,75 @@ pub mod grammar {
 pub mod media {
     pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
     pub use crate::pie::inferlet::frames::{Filter, Frames, MirrorEdge};
-    pub use crate::pie::inferlet::media::{Audio, Image};
+    pub use crate::pie::inferlet::media::{Audio, Image, LaidStill, StillsRun, Strided};
+
+    /// What one run of a prompt's tokens holds: a still, or several stills
+    /// laid in one run.
+    pub enum Picture {
+        Still(Image),
+        Stills(Stills),
+    }
+
+    /// A run several stills fill (`stills-run`), its stills held: each with
+    /// where its blocks land (`None`, at no row), and the run's rows each
+    /// mark is at.
+    pub struct Stills {
+        pub rows: u32,
+        pub stills: Vec<(Image, Option<Strided>)>,
+        pub row_ends: Vec<u32>,
+        pub ends: Vec<u32>,
+    }
+
+    impl Stills {
+        /// The run as a pass binds it.
+        #[must_use]
+        pub fn run(&self) -> StillsRun<'_> {
+            StillsRun {
+                rows: self.rows,
+                stills: (self.stills.iter())
+                    .map(|(still, laid)| LaidStill { still, laid: *laid })
+                    .collect(),
+                row_ends: self.row_ends.clone(),
+                ends: self.ends.clone(),
+            }
+        }
+    }
+
+    impl From<Image> for Picture {
+        fn from(image: Image) -> Picture {
+            Picture::Still(image)
+        }
+    }
+
+    impl Picture {
+        /// The token rows of its run.
+        #[must_use]
+        pub fn rows(&self) -> u32 {
+            match self {
+                Picture::Still(image) => image.token_count(),
+                Picture::Stills(stills) => stills.rows,
+            }
+        }
+
+        /// Its content hash: the still's, or the run's (every still, where
+        /// each lands, the marks). A key over its rows folds it in.
+        #[must_use]
+        pub fn digest(&self) -> Vec<u8> {
+            match self {
+                Picture::Still(image) => image.digest(),
+                Picture::Stills(stills) => {
+                    crate::pie::inferlet::media::stills_digest(&stills.run())
+                }
+            }
+        }
+
+        /// The span a pass binds for it.
+        #[must_use]
+        pub fn span(&self) -> Span<'_> {
+            match self {
+                Picture::Still(image) => Span::Image(image),
+                Picture::Stills(stills) => Span::Stills(stills.run()),
+            }
+        }
+    }
 }

@@ -8,7 +8,7 @@ use inferlet::pieces::{Mark, Span};
 
 use crate::formats::qwen4::{self as template, Encode, Piece};
 
-pub struct Prompt<P = media::Image> {
+pub struct Prompt<P = media::Picture> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
@@ -53,7 +53,10 @@ fn effort(req: &ChatRequest) -> Result<&'static str, String> {
 
 pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
     let vision = crate::vision::Vision::qwen();
-    build_with(req, encode, |bytes| vision.picture(bytes))
+    build_with(req, encode, |bytes| {
+        let (span, image) = vision.picture(bytes)?;
+        Ok((span, image.into()))
+    })
 }
 
 /// A message's texts, in order.
