@@ -2119,10 +2119,12 @@ impl PreparedLoad<'_> {
                     counts,
                 )?
             };
-            let pick = engine::load::holding_top(&rungs, pick, boot.trace.facts.picture_rows)
-                .map_err(|why| Fault::Device {
-                    call: "the fire top",
-                    why,
+            let pick =
+                engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
+                    Fault::Device {
+                        call: "the fire top",
+                        why,
+                    }
                 })?;
             let asked = budgets.tokens.max_tokens;
             tracing::info!(
