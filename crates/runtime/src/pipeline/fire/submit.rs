@@ -633,7 +633,21 @@ fn pass_media_fits(
     limits: &crate::engine::SchedulerLimits,
     split_rows: bool,
 ) -> Result<(), String> {
-    let total_images = if !matched.is_empty() {
+    if split_rows {
+        // A fire holds some of a run's stills: each must fit one.
+        for laid in matched.iter().flat_map(|run| &run.run.stills) {
+            if limits.max_patch_rows > 0 && laid.span.rows as usize > limits.max_patch_rows {
+                return Err(format!(
+                    "pipeline: a still of {} patch rows exceeds the {} patch rows a fire holds — \
+                     this request can never fit on this engine",
+                    laid.span.rows, limits.max_patch_rows
+                ));
+            }
+        }
+    }
+    let total_images = if split_rows {
+        0
+    } else if !matched.is_empty() {
         matched.iter().map(|run| run.run.stills.len()).sum()
     } else {
         req.media
@@ -654,7 +668,7 @@ fn pass_media_fits(
             return Err(picture_width_refusal(run.rows, capacity));
         }
         let patches = run.run.patch_rows();
-        if limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
+        if !split_rows && limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
             return Err(format!(
                 "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
                  fire holds — this request can never fit on this engine",
@@ -1404,7 +1418,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 run: Arc::clone(&run.run),
             })
             .collect();
-        let lane0_spans = media_spans_from_matched(&matched, supplied);
+        let lane0_spans = media_spans_from_matched(&matched, supplied, split_images);
         let media_caps = spec
             .as_ref()
             .map_or_else(MediaCutCaps::default, |spec| MediaCutCaps {
