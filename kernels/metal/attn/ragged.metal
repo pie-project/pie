@@ -58,6 +58,8 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
 
   device T* out =
       o + (size_t(row) * size_t(num_q_heads) + size_t(head)) * size_t(head_dim);
+  // A row of no segment is another lane's, whose memory this may be.
+  if (segment < 0) return;
   if (end <= begin) {
 
     for (int d = tid; d < head_dim; d += THREADS) {
@@ -366,7 +368,8 @@ template <typename T, int D, int KT, int MASK>
     sub = sub_hi;
   }
 
-  if (!live) return;
+  // A row of no segment is another lane's, whose memory this may be.
+  if (my_segment < 0) return;
 
   device T* op = o + (size_t(my_row) * size_t(n_q_heads) + size_t(q_head)) * size_t(width);
   for (int n = 0; n < DF; n++) {

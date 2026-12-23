@@ -90,6 +90,8 @@ nax_attend(const device bfloat *q, const device bfloat *k, const device bfloat *
   for (short d = 0; d < LANDED; ++d)
     of[d] = 0;
   float maxima[2] = {NONE, NONE}, totals[2] = {0, 0};
+  // A row of no segment is another lane's, whose memory this may be: unwritten.
+  bool ours[2] = {false, false};
   int parity = 0;
 
   const int held = min(16, rows - row0);
@@ -104,8 +106,10 @@ nax_attend(const device bfloat *q, const device bfloat *k, const device bfloat *
     }
     bool mine[2];
 #pragma unroll
-    for (short i = 0; i < 2; ++i)
+    for (short i = 0; i < 2; ++i) {
       mine[i] = sc.y + 8 * i >= sub && sc.y + 8 * i < until;
+      ours[i] = ours[i] || (mine[i] && span.segment >= 0);
+    }
     const bool plain = MASK == kMaskNone && sub == 0 && until == 16;
 
     // One 32-key step from `base`: a generic one drops the scores its rows do
@@ -258,7 +262,7 @@ nax_attend(const device bfloat *q, const device bfloat *k, const device bfloat *
 
 #pragma unroll
   for (short i = 0; i < 2; ++i) {
-    if (row[i] >= rows)
+    if (!ours[i])
       continue;
     const float inverse = totals[i] > 0 ? 1.0f / totals[i] : 0;
     device bfloat *to = o + (ulong(row[i]) * heads + head) * D + share;
