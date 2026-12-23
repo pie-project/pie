@@ -2283,7 +2283,10 @@ impl Pools {
                 Commit::Exhausted { growth, spare } => {
                     let already = self.chunks.committed_segments();
                     let next = stepdown_segments(already, target, growth, spare);
-                    if next <= already && already == 0 {
+                    // Stepping down stands on what is backed: none, or
+                    // segments short of what they reach under the limit
+                    // raised for this fit, back no pool the runtime is told.
+                    if next <= already && (already == 0 || !self.chunks.committed_backed()) {
                         return Err(refuse(&self.pool, Commit::Exhausted { growth, spare }));
                     }
                     if next <= already {
