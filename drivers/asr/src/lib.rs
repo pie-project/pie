@@ -15,8 +15,8 @@
 //!
 //! The route's args: `max_tokens`, the most a pass of a transcript writes
 //! (by default the model's `meta.transcribe.cap`); `chunks_a_pass`, the log-mel
-//! chunks one convolution pass takes (by default the model's
-//! `meta.audio.chunks_a_pass`, else 1).
+//! chunks one convolution pass takes (at most the model's
+//! `meta.audio.chunks_a_pass` and what its stem seats, else 1).
 
 pub mod attended;
 pub mod cap;

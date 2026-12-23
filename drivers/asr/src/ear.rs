@@ -65,7 +65,7 @@ pub fn seated_seconds(clip: &Audio) -> Option<usize> {
 
 /// The whole seconds `most` rows of `width` voxels a lane hold of a clip
 /// of `mels` bands, a frame each `hop` of `rate` samples a second.
-pub(crate) fn seconds_within(most: u32, width: u32, mels: u32, hop: u64, rate: u64) -> usize {
+fn seconds_within(most: u32, width: u32, mels: u32, hop: u64, rate: u64) -> usize {
     let frames = u64::from(most) * u64::from(width) / u64::from(mels.max(1));
     (frames * hop / rate.max(1)) as usize
 }

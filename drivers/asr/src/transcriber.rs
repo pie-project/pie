@@ -54,21 +54,18 @@ impl Transcriber {
     }
 
     /// The longest clip, in whole seconds, one pass of this deployment
-    /// hears: the voxels its stem's input seats of `clip`
-    /// ([`crate::ear::seated_seconds`]), and, for a model that splices its
-    /// audio into its text, the least of that and the audio rows its text
-    /// reads a lane (`rows = most(n)`); none where neither states a most.
+    /// hears: the audio rows its program reads a lane (`rows = most(n)`),
+    /// as this deployment seats them, or, through a stem of its own, the
+    /// voxels its stem's input seats of `clip` ([`crate::ear::seated_seconds`]);
+    /// none where it states no most. A spliced model's stem hears a chunk
+    /// at a time, its seat bounding a pass's chunks alone ([`pass_chunks`]).
     pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
-        let stem = crate::ear::seated_seconds(clip);
         match self {
-            Transcriber::Spliced(s) => {
-                let spoken = (s.spoken.input("audio").ok())
-                    .and_then(|input| input.rows)
-                    .and_then(model::RowCount::most)
-                    .map(|most| s.meta.audio.seconds_of(most));
-                least(spoken, stem)
-            }
-            _ => stem,
+            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
+                Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
+                _ => None,
+            },
+            _ => crate::ear::seated_seconds(clip),
         }
     }
 
@@ -321,9 +318,33 @@ pub struct Spliced {
     stops: Vec<u32>,
     /// The answer's marker, where it is one token.
     mark: Option<u32>,
-    /// Chunks a convolution pass takes, `[count][mels][chunk]`: the
-    /// program's convolution input must hold them.
+    /// Chunks a convolution pass takes, `[count][mels][chunk]`, before
+    /// the stem's seat ([`pass_chunks`]).
     chunks_a_pass: usize,
+}
+
+/// The chunks of `chunk` voxels each one convolution pass takes: the
+/// least of the route's `asked`, the program's `stated` and the whole
+/// chunks the stem's input `name` seats a lane (`seat` voxels), one where
+/// none says; refused where the seat holds no chunk. The stem hears each
+/// chunk alone, so its seat bounds a pass, never the clip.
+pub fn pass_chunks(
+    asked: Option<usize>,
+    stated: Option<usize>,
+    seat: Option<(&str, u64)>,
+    chunk: u64,
+) -> Result<usize> {
+    let mut chunks = asked.into_iter().chain(stated).min().unwrap_or(1).max(1);
+    if let Some((name, voxels)) = seat {
+        let fits = voxels / chunk.max(1);
+        if fits == 0 {
+            return Err(format!(
+                "input `{name}` is seated {voxels} voxels a lane, short of one chunk's {chunk}"
+            ));
+        }
+        chunks = chunks.min(fits as usize);
+    }
+    Ok(chunks)
 }
 
 /// What the model heard: its language and transcript, and their tokens.
@@ -350,7 +371,6 @@ impl Spliced {
     /// where the route says, else as many as its meta states.
     pub fn bind(chunks_a_pass: Option<usize>) -> Result<Spliced> {
         let meta = Meta::bound()?;
-        let chunks_a_pass = chunks_a_pass.or(meta.audio.chunks_a_pass).unwrap_or(1);
         let spelling = &meta.transcribe;
         Ok(Spliced {
             conv: Lane::of("audio.conv")?,
@@ -364,7 +384,7 @@ impl Spliced {
                 .map(|s| one(s))
                 .collect::<Result<_>>()?,
             mark: one(spelling.mark()).ok(),
-            chunks_a_pass: chunks_a_pass.max(1),
+            chunks_a_pass: pass_chunks(chunks_a_pass, meta.audio.chunks_a_pass, None, 1)?,
             meta,
         })
     }
@@ -377,9 +397,17 @@ impl Spliced {
         let width = self.conv.width("features")? as usize;
         let full = frames / chunk;
         let tail = frames % chunk;
+        let input = self.conv.input_on(model::InputAxis::Voxel)?;
+        let seat = input.rows.and_then(model::RowCount::most).map(|most| {
+            (
+                input.name.as_str(),
+                u64::from(most) * u64::from(input.width),
+            )
+        });
+        let a_pass = pass_chunks(Some(self.chunks_a_pass), None, seat, (mels * chunk) as u64)?;
         let mut pieces: Vec<(usize, usize)> = (0..full)
-            .step_by(self.chunks_a_pass)
-            .map(|c| ((full - c).min(self.chunks_a_pass), chunk))
+            .step_by(a_pass)
+            .map(|c| ((full - c).min(a_pass), chunk))
             .collect();
         if tail > 0 {
             pieces.push((1, tail));
@@ -633,47 +661,48 @@ impl Kv<'_> {
     }
 }
 
-/// The least of the seconds `a` and `b` bound, none where neither does.
-pub fn least(a: Option<usize>, b: Option<usize>) -> Option<usize> {
-    a.into_iter().chain(b).min()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// qwen3_asr on an L40S served the net's seat: `mel` at 608661 voxels a
-    /// lane of 128 bands, 47 s, where its spliced rows state 1200 s. A 60 s
-    /// clip is cut to the seat on either path, never refused by the host
-    /// for its length.
+    /// qwen3_asr on an L40S served the net's seat: `mel` at 608661 voxels
+    /// a lane, 47 chunks of a second at 128 bands, where it states 500. A
+    /// pass takes 47 chunks; a seat of 30 chunks, 30; the clip is bound by
+    /// its text's rows alone, a 60 s clip one piece.
     #[test]
-    fn a_clip_past_its_stems_seat_is_cut_to_it_on_either_path() {
-        let stem = crate::ear::seconds_within(608_661, 1, 128, 160, 16_000);
-        assert_eq!(stem, 47);
+    fn a_stems_seat_bounds_a_pass_never_the_clip() {
+        let chunk = 128 * 100;
+        let seat = |voxels| Some(("mel", voxels));
+        assert_eq!(
+            pass_chunks(None, Some(500), seat(608_661), chunk).unwrap(),
+            47
+        );
+        assert_eq!(
+            pass_chunks(None, Some(30), seat(30 * chunk), chunk).unwrap(),
+            30
+        );
+        assert_eq!(
+            pass_chunks(Some(900), Some(500), seat(30 * chunk), chunk).unwrap(),
+            30
+        );
+        assert_eq!(pass_chunks(Some(900), Some(500), None, chunk).unwrap(), 500);
+        assert_eq!(
+            pass_chunks(Some(10), Some(500), seat(608_661), chunk).unwrap(),
+            10
+        );
+        assert_eq!(pass_chunks(None, None, None, chunk).unwrap(), 1);
+        let short = pass_chunks(None, Some(500), seat(chunk - 1), chunk).unwrap_err();
+        assert!(short.to_string().contains("input `mel`"), "{short}");
+
         let clip = vec![0.5f32; 60 * 16_000];
         let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
-        // Spliced: the least of its text's 1200 s and the stem's seat.
-        // Attended: the stem's seat alone.
-        for (path, seated) in [
-            ("spliced", least(Some(1200), Some(stem))),
-            ("attended", Some(stem)),
-        ] {
-            assert_eq!(seated, Some(47), "{path}");
-            let span = crate::cut::Span {
-                rate: 16_000,
-                largest: None,
-                seated: seated.map(|s| s as f64),
-                context: None,
-            };
-            let pieces = span.pieces(clip.len(), read).unwrap();
-            assert_eq!(pieces.len(), 2, "{path}: {pieces:?}");
-            assert!(
-                pieces.iter().all(|p| p.len() <= 47 * 16_000),
-                "{path}: {pieces:?}"
-            );
-        }
-        assert_eq!(least(None, Some(47)), Some(47));
-        assert_eq!(least(None, None), None);
+        let span = crate::cut::Span {
+            rate: 16_000,
+            largest: None,
+            seated: Some(1200.0),
+            context: None,
+        };
+        assert_eq!(span.pieces(clip.len(), read).unwrap().len(), 1);
     }
 
     /// A pass that wrote all the tokens its room held, and no stop, stopped
