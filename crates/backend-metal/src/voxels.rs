@@ -28,6 +28,57 @@ pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// The tokens of one lane whose every voxel input states its picture's one
+/// size (`grid = [h, w]`): the patches of those pictures, together. A fire
+/// that holds fewer serves none of them; 0 where no such lane attends its
+/// patches.
+pub fn whole_pictures(trace: &Trace) -> u64 {
+    use poem_ir::Operands as _;
+    let mut sized = Vec::new();
+    let mut cut = Vec::new();
+    for (at, decl) in trace.values.iter().enumerate() {
+        let voxels = match decl.def {
+            Def::Input(RuntimeInput::Guest { id, .. }) => {
+                let grid = trace.inputs.get(id as usize).and_then(|input| input.grid);
+                grid.map(|[h, w]| (&mut sized, u64::from(h) * u64::from(w)))
+            }
+            Def::Input(RuntimeInput::TokenGrid { p }) => {
+                Some((&mut cut, p.iter().copied().map(u64::from).product()))
+            }
+            _ => None,
+        };
+        if let Some((held, voxels)) = voxels {
+            held.push((ValueId(at as u32), voxels));
+        }
+    }
+    if sized.is_empty() || cut.is_empty() {
+        return 0;
+    }
+    let mut reads = Vec::new();
+    let readers: Vec<(&poem_ir::Node, Vec<ValueId>)> = (trace.nodes.iter())
+        .map(|node| {
+            reads.clear();
+            node.op.inputs(&mut reads);
+            (node, reads.clone())
+        })
+        .collect();
+    // A trace whose readings do not resolve is refused by the compiler.
+    let classes = poem_ir::resolve_classes(trace).map_or(Vec::new(), |table| table.classes);
+    (classes.iter().flat_map(|class| &class.words))
+        .filter_map(|&word| {
+            let read = |id: ValueId| {
+                (readers.iter()).any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+            };
+            let patch = cut.iter().find(|(id, _)| read(*id))?.1;
+            let voxels: u64 = (sized.iter().filter(|(id, _)| read(*id)))
+                .map(|(_, voxels)| voxels)
+                .sum();
+            Some(voxels.div_ceil(patch.max(1)))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The rows a fire of each class reading voxel input `id` carries at most.
 fn reader_rows(trace: &Trace, plan: &CompiledModel, id: u32) -> impl Iterator<Item = u64> {
     (trace.values.iter().enumerate())

@@ -970,10 +970,12 @@ impl Engine for Metal {
         // a refused load serves nothing.
         let mut budgets = budgets;
         // A pass its program states is never cut (a guided pair at the
-        // largest picture) is one fire: the top offered holds it, and
-        // narrows below as any other. A narrower fire asked is kept.
+        // largest picture) is one fire, and so is a picture of the one size
+        // its program reads: the top offered holds them, and narrows below
+        // as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass = crate::voxels::uncut_pass(&trace.inputs);
+            let pass =
+                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
             budgets.max_tokens = budgets.max_tokens.max(pass);
         }
