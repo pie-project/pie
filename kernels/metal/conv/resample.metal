@@ -230,7 +230,6 @@ template <typename T>
 
   int base = 0;
   int found = -1;
-  int plane = 1;
   int at = 0;
   for (uint l = 0; l < clips; ++l) {
     const SpatialClip c = clip_at(grid, int(l));
@@ -238,7 +237,6 @@ template <typename T>
     if (int(row) < at + rows) {
       base = at;
       found = int(l);
-      plane = clip_plane(c);
       break;
     }
     at += rows;
@@ -252,12 +250,9 @@ template <typename T>
     cache[at_out] = static_cast<T>(0.0f);
     return;
   }
-  // A slot is `[frames][plane][channels]`, cut into pieces of whole frames.
-  const uint f = (row - uint(base)) / uint(plane);
-  const ulong frame = ulong(plane) * ulong(channels);
-  cache[at_out] =
-      pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map), f,
-                     frame)[local - ulong(f) * frame];
+  // A slot is `[frames][plane][channels]`, cut into pieces of whole voxels.
+  cache[at_out] = pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map),
+                                 row - uint(base), ulong(channels))[col];
 }
 
 template <typename T>
@@ -312,9 +307,8 @@ template <typename T>
                       * size_t(channels)
                   + size_t(col)];
   }
-  const ulong frame = ulong(plane) * ulong(channels);
-  pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map), uint(f),
-                 frame)[local - ulong(f) * frame] = value;
+  pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map), uint(local_row),
+                 ulong(channels))[col] = value;
 }
 
 #define instantiate_cache_gather(name, itype)                              \

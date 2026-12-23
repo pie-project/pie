@@ -26,7 +26,7 @@ pub(crate) struct Unserved {
 /// read. The walks' own arms for these say so: "No kernel here: named at
 /// load too (`dispatch::unserved`)".
 pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
-    use poem_ir::{Attn, Conv, Linear, Operands as _, Operation};
+    use poem_ir::{Attn, Linear, Operands as _, Operation};
     let refused = |op: &Operation| {
         matches!(
             op,
@@ -62,7 +62,7 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
                         shared: Some(_),
                         ..
                     }
-            ) | Operation::Conv(Conv::Conv3d { cache: Some(_), .. })
+            )
         )
     };
     let past: Vec<_> = trace.nodes.iter().filter(|n| refused(&n.op)).collect();
@@ -86,8 +86,7 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
 #[cfg(test)]
 mod tests {
     /// A model that answers nothing without an op no kernel here runs is
-    /// told from one some of whose readings need none, and from one with no
-    /// such op.
+    /// told from one with no such op.
     #[test]
     fn a_load_names_the_op_it_cannot_run() {
         let unserved = |name: &str| {
@@ -97,7 +96,6 @@ mod tests {
         };
         let grouped = Some(("linear.moe_route", false));
         assert_eq!(unserved("deepseek3-bf16-kv-bf16"), grouped);
-        assert_eq!(unserved("wan2-bf16-kv-bf16"), Some(("conv.conv3d", true)));
-        assert_eq!(unserved("sd15-bf16-kv-bf16"), None);
+        assert_eq!(unserved("wan2-bf16-kv-bf16"), None);
     }
 }

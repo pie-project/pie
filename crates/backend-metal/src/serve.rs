@@ -2907,20 +2907,6 @@ impl Shell {
         self.pools.record(seated.record, seated.lane.slot)
     }
 
-    /// The physical slot a lane's one-piece state sits in.
-    fn state_id(&self, seated: &Seated<'_>) -> Result<u32> {
-        let record = self.record_of(seated)?;
-        if record.len() != 1 {
-            return Err(Fault::Unbound {
-                what: format!(
-                    "a frame-cache seat of a record cut into {} pieces",
-                    record.len()
-                ),
-            });
-        }
-        Ok(record[0])
-    }
-
     /// What this load timed, each by name; empty where it measured nothing.
     #[must_use]
     pub fn measured_at_load(&self) -> &[String] {

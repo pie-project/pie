@@ -159,8 +159,8 @@ pub fn conv3d(
     if rows_out == 0 {
         return Ok(());
     }
-    let tile = mpp_tile(tuning, c_in, c_out, conv.depthwise).filter(|_| cache.is_none());
-    let mma = cache.is_none() && mma(tuning, c_in, c_out, conv.depthwise);
+    let tile = mpp_tile(tuning, c_in, c_out, conv.depthwise);
+    let mma = mma(tuning, c_in, c_out, conv.depthwise);
     let (fire, channels, rows) = match tile {
         Some((n, k)) => (mpp_fire(n, k), n, MPP_ROWS),
         None if mma => (Fire::at(MMA_FILE, "conv3d_mma"), MMA_TILE, MMA_TILE),

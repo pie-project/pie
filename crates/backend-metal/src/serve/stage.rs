@@ -1764,7 +1764,7 @@ impl Shell {
         }
 
         let mut voxel_grid: Vec<i32> = Vec::new();
-        let mut voxel_slots: Vec<i32> = Vec::new();
+        let mut voxel_slots: Vec<Vec<i32>> = vec![Vec::new(); widths.len()];
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
@@ -1798,7 +1798,12 @@ impl Shell {
                         narrow(u64::from(offset)),
                     ]);
                     let seated = &lanes[row.source as usize];
-                    voxel_slots.push(self.state_id(seated)? as i32);
+                    let ids = self.pools.band_ids(&self.record_of(seated)?);
+                    let mut at = 0usize;
+                    for (band, &width) in voxel_slots.iter_mut().zip(&widths) {
+                        band.extend_from_slice(&ids[at..at + width as usize]);
+                        at += width as usize;
+                    }
                     let voxels = boxed[0].saturating_mul(boxed[1]).saturating_mul(boxed[2]);
                     offset = offset.saturating_add(voxels);
                     if let Some(p) = token_patch {
@@ -1976,7 +1981,7 @@ impl Shell {
                 voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
-                    slots: &voxel_slots,
+                    slots: &voxel_slots.concat(),
                     inputs: &voxel_ids,
                     payloads: &voxel_payloads,
                 }),

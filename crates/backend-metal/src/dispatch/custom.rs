@@ -810,6 +810,70 @@ impl Run<'_> {
             })
     }
 
+    /// A causal convolution whose first taps read the frames its clips'
+    /// sequences carry, and leaves them its own last ones.
+    fn carried_conv3d(
+        &mut self,
+        [x, grid, w, y_grid, y]: [poem_ir::ValueId; 5],
+        bias: Option<poem_ir::ValueId>,
+        state: poem_ir::ValueId,
+        conv: crate::kernels_metal::conv::conv3d::Conv3d,
+        bases: [u32; 2],
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::conv;
+        let refuse = |detail: String| crate::kernels_metal::Error::Backend {
+            op: "conv.conv3d",
+            detail,
+        };
+        let frames = conv.pad[0];
+        let [xt, clips] = [self.tensor(x)?, self.tensor(grid)?];
+        let pool = self.recurrent(state)?;
+        let slots = self.clip_slots(state)?.ok_or_else(|| {
+            refuse("no lane of the fire staged the clip slots its frame cache is read by".into())
+        })?;
+        // (counted from the grid's first clip, as its kernels count)
+        let rows = (bases[0].saturating_add(xt.rows)).saturating_mul(frames);
+        let held = self.carried_frames(rows, xt.width)?.ok_or_else(|| {
+            refuse(format!(
+                "this load reserved no {rows}x{} carried frames",
+                xt.width
+            ))
+        })?;
+        conv::resample::cache_gather(
+            self.ctx(),
+            pool.state,
+            slots,
+            pool.segments,
+            clips,
+            frames,
+            held,
+        )?;
+        conv::conv3d::conv3d(
+            self.ctx(),
+            self.tuning(),
+            xt,
+            clips,
+            self.tensor(w)?,
+            bias.map(|bias| self.tensor(bias)).transpose()?,
+            Some(held),
+            conv,
+            self.tensor(y_grid)?,
+            self.tensor(y)?,
+            bases,
+        )?;
+        conv::resample::cache_store(
+            self.ctx(),
+            xt,
+            held,
+            slots,
+            pool.segments,
+            clips,
+            frames,
+            pool.state,
+            bases[0],
+        )
+    }
+
     /// Window-major `rows` start at the first clip's: a cut of them is no
     /// window of a fire-wide grid's.
     fn whole_windows(
@@ -931,13 +995,26 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
-                // No kernel here: named at load too (`dispatch::unserved`).
-                if cache.is_some() {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "conv.conv3d (with a frame cache)",
-                    });
-                }
                 let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
+                let conv = conv::conv3d::Conv3d {
+                    k: *k,
+                    stride: *stride,
+                    pad: *pad,
+                    pad_back: *pad_back,
+                    causal_t: *causal_t,
+                    pad_mode: *pad_mode,
+                    dilation: *dilation,
+                    depthwise: *depthwise,
+                };
+                if let Some(state) = cache {
+                    return self.carried_conv3d(
+                        [*x, *grid, *w, *y_grid, *y],
+                        *bias,
+                        *state,
+                        conv,
+                        bases,
+                    );
+                }
                 // The tiled forms are the host's: a manifest knows no GPU's.
                 let (c_in, c_out) = (self.tensor(*x)?.width, self.tensor(*y)?.width);
                 let tuning = self.tuning();
@@ -979,16 +1056,7 @@ impl Run<'_> {
                     self.tensor(*w)?,
                     bias.map(|bias| self.tensor(bias)).transpose()?,
                     None,
-                    conv::conv3d::Conv3d {
-                        k: *k,
-                        stride: *stride,
-                        pad: *pad,
-                        pad_back: *pad_back,
-                        causal_t: *causal_t,
-                        pad_mode: *pad_mode,
-                        dilation: *dilation,
-                        depthwise: *depthwise,
-                    },
+                    conv,
                     self.tensor(*y_grid)?,
                     self.tensor(*y)?,
                     bases,
@@ -1187,14 +1255,15 @@ impl Run<'_> {
                 let x = self.tensor(*x)?;
                 let grid = self.tensor(*grid)?;
                 let pool = self.recurrent(*cache)?;
-                let slots = self
-                    .clip_slots()?
-                    .ok_or(crate::kernels_metal::Error::Backend {
-                        op: "conv.cache_store",
-                        detail: "a frame-cache store needs the fire's clip slot table, which no \
+                let slots =
+                    self.clip_slots(*cache)?
+                        .ok_or(crate::kernels_metal::Error::Backend {
+                            op: "conv.cache_store",
+                            detail:
+                                "a frame-cache store needs the fire's clip slot table, which no \
                              lane of it staged"
-                            .to_string(),
-                    })?;
+                                    .to_string(),
+                        })?;
                 conv::resample::cache_store(
                     self.ctx(),
                     x,

@@ -385,8 +385,9 @@ pub fn unwindows(
     )
 }
 
-/// `segments`: the slab's segment table ([`crate::kernels_metal::StateMap`]); a slot is
-/// `[frames][plane][channels]` and its pieces are whole frames.
+/// `segments`: the slab's segment table ([`crate::kernels_metal::StateMap`]); a slot, a row
+/// of `slab`, is `[frames][plane][channels]` and its pieces are whole voxels. `slot_ids`: a
+/// clip's piece ids a row.
 pub fn cache_gather(
     ctx: &Ctx<'_>,
     slab: Tensor,
@@ -408,22 +409,20 @@ pub fn cache_gather(
     let clips = super::clips_of(OP, grid)?;
     let frames = nonzero(OP, "cached frames", frames)?;
     let channels = nonzero(OP, "channels", cache.width)?;
-    if slab.width != channels {
+    if !slab.width.is_multiple_of(channels) {
         return Err(refuse(
             OP,
             format!(
-                "the gathered rectangle is {channels} wide and the slab {}",
+                "the gathered rectangle is {channels} wide and a slot {} elements",
                 slab.width
             ),
         ));
     }
-    if slot_ids.dtype != Dtype::I32
-        || u64::from(slot_ids.rows) * u64::from(slot_ids.width) < u64::from(clips)
-    {
+    if slot_ids.dtype != Dtype::I32 || slot_ids.rows < clips {
         return Err(refuse(
             OP,
             format!(
-                "the slot table is {} x {} {:?}, and this gather names one slot per clip \
+                "the slot table is {} x {} {:?}, and this gather names one record per clip \
                  of {clips}",
                 slot_ids.rows, slot_ids.width, slot_ids.dtype
             ),
@@ -432,7 +431,7 @@ pub fn cache_gather(
     if cache.rows == 0 {
         return Ok(());
     }
-    let stride = nonzero(OP, "the slot's rows", slab.rows)? * channels;
+    let stride = nonzero(OP, "a slot's elements", slab.width)?;
     ctx.fire(
         Fire::at(FILE, "cache_gather_bfloat16").apply(grid_of(OP, channels, cache.rows)?),
         &[
@@ -475,22 +474,20 @@ pub fn cache_store(
     let clips = super::clips_of(OP, grid)?;
     let frames = nonzero(OP, "cached frames", frames)?;
     let channels = nonzero(OP, "channels", x.width)?;
-    if cache.width != channels || slab.width != channels {
+    if cache.width != channels || !slab.width.is_multiple_of(channels) {
         return Err(refuse(
             OP,
             format!(
-                "the input is {channels} wide and the cache/slab are {}/{}",
+                "the input is {channels} wide, the cache {} and a slot {} elements",
                 cache.width, slab.width
             ),
         ));
     }
-    if slot_ids.dtype != Dtype::I32
-        || u64::from(slot_ids.rows) * u64::from(slot_ids.width) < u64::from(clips)
-    {
+    if slot_ids.dtype != Dtype::I32 || slot_ids.rows < clips {
         return Err(refuse(
             OP,
             format!(
-                "the slot table is {} x {} {:?}, and this store names one slot per clip \
+                "the slot table is {} x {} {:?}, and this store names one record per clip \
                  of {clips}",
                 slot_ids.rows, slot_ids.width, slot_ids.dtype
             ),
@@ -499,7 +496,7 @@ pub fn cache_store(
     if cache.rows == 0 {
         return Ok(());
     }
-    let stride = nonzero(OP, "the slot's rows", slab.rows)? * channels;
+    let stride = nonzero(OP, "a slot's elements", slab.width)?;
     ctx.fire(
         Fire::at(FILE, "cache_store_bfloat16").apply(grid_of(OP, channels, cache.rows)?),
         &[

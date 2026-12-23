@@ -131,6 +131,9 @@ pub struct Scratch {
     /// A channel attention's softmaxes: a row a clip's channel.
     channels: Option<Room>,
 
+    /// The frames a causal convolution carries, gathered for a fire's clips.
+    frames: Option<Room>,
+
     ple: Vec<PleHash>,
 
     capacity: Vec<u32>,
@@ -413,6 +416,24 @@ impl Scratch {
                 Room::lay(&mut 0, clips * width, dim, Dtype::F32)
             });
 
+        // A frame of cache a row of the input at most: a clip is a frame long
+        // or longer.
+        let frames = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Conv(poem_ir::Conv::Conv3d {
+                    x,
+                    pad,
+                    cache: Some(_),
+                    ..
+                }) => {
+                    let x = of(*x)?;
+                    Some(u64::from(x.rows) * u64::from(pad[0]) * u64::from(x.width))
+                }
+                _ => None,
+            })
+            .max()
+            .map(|elems| Room::lay(&mut 0, elems, 1, Dtype::Bf16));
+
         let union = precast
             .map_or(0, |r| r.at + r.bytes())
             .max(partials.map_or(0, |r| r.at + r.bytes()))
@@ -421,7 +442,8 @@ impl Scratch {
             .max(index.map_or(0, |r| r.at + r.bytes()))
             .max(spatial.map_or(0, |r| r.at + r.bytes()))
             .max(distances.map_or(0, |r| r.at + r.bytes()))
-            .max(channels.map_or(0, |r| r.at + r.bytes()));
+            .max(channels.map_or(0, |r| r.at + r.bytes()))
+            .max(frames.map_or(0, |r| r.at + r.bytes()));
         // A copy carries each gathered row's mask word and mask row where a
         // fire can stage masks (`dispatch::copy`): a row of every key, a
         // whole number of words (`mask::stage`).
@@ -484,6 +506,7 @@ impl Scratch {
             spatial,
             distances,
             channels,
+            frames,
             ple,
             capacity: crate::arena::capacities(map),
             routers,
@@ -514,6 +537,7 @@ impl Scratch {
             self.spatial,
             self.distances,
             self.channels,
+            self.frames,
         ]
         .into_iter()
         .chain(routed)
@@ -603,6 +627,15 @@ impl Scratch {
             }
             .bind(handles, &self.plane),
         )
+    }
+
+    pub fn frames(&self, handles: &Handles, rows: u32, width: u32) -> Option<Result<Tensor>> {
+        let room = Room {
+            rows,
+            width,
+            ..self.frames?
+        };
+        (room.bytes() <= self.frames?.bytes()).then(|| room.bind(handles, &self.plane))
     }
 
     pub fn channels(&self, handles: &Handles, rows: u32, width: u32) -> Option<Result<Tensor>> {

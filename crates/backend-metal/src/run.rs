@@ -2124,6 +2124,14 @@ impl<'c> Run<'c> {
         self.fire.rs.clone()
     }
 
+    /// The band whose piece ids state row `id` is read through.
+    fn band_of(&self, id: ValueId) -> Option<usize> {
+        match &self.values[id.0 as usize].def {
+            Def::Cache(row) => self.caches.band_of.get(*row as usize).copied().flatten(),
+            _ => None,
+        }
+    }
+
     /// Where this window's prompt scans land the state as of rows inside a
     /// lane, when a lane of the fire snapshots.
     /// The snapshot table of the state `state` reads: its band's, each
@@ -2133,14 +2141,10 @@ impl<'c> Run<'c> {
         state: ValueId,
     ) -> Ran<Option<crate::kernels_metal::ssm::Snapshots>> {
         let lane0 = self.window()?.span.lane_offset;
-        let band = match &self.values[state.0 as usize].def {
-            Def::Cache(row) => self.caches.band_of.get(*row as usize).copied().flatten(),
-            _ => None,
-        };
         Ok(self
             .fire
             .rs_snap_bands
-            .get(band.unwrap_or(0))
+            .get(self.band_of(state).unwrap_or(0))
             .copied()
             .or(self.fire.rs_snaps)
             .map(|table| crate::kernels_metal::ssm::Snapshots { table, lane0 }))
@@ -2287,9 +2291,13 @@ impl<'c> Run<'c> {
         ) && self.arena.0.get(id.0 as usize).copied().flatten().is_some()
     }
 
-    /// The fire's clip slots cut to this window's clips, indexed as its grids index lanes.
-    pub(crate) fn clip_slots(&self) -> Ran<Option<Tensor>> {
-        let Some(slots) = self.fire.voxels.as_ref().map(|voxels| voxels.slots) else {
+    /// The piece ids of state row `id` that each clip's lane carries, cut to
+    /// this window's clips, indexed as its grids index lanes.
+    pub(crate) fn clip_slots(&self, id: ValueId) -> Ran<Option<Tensor>> {
+        let (Some(voxels), Some(band)) = (&self.fire.voxels, self.band_of(id)) else {
+            return Ok(None);
+        };
+        let Some(&slots) = voxels.slots.get(band) else {
             return Ok(None);
         };
         let seated = self.window()?;
@@ -2835,6 +2843,18 @@ impl<'c> Run<'c> {
             .map_err(|fault| {
                 run_fault(format!(
                     "the precast plane this load reserved does not mint: {fault}"
+                ))
+            })
+    }
+
+    pub(crate) fn carried_frames(&self, rows: u32, width: u32) -> Ran<Option<Tensor>> {
+        self.table.set(None);
+        self.scratch
+            .frames(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the carried frames this load reserved do not mint: {fault}"
                 ))
             })
     }

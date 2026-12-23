@@ -62,9 +62,7 @@ template <typename T>
   in.off -= x_base;
   const SpatialVoxel v = unravel(og, fire_row - og.off);
 
-  int planes = 0;
-  for (int j = 0; j < l; ++j) planes += clip_plane(clip_at(grid, j));
-  const int cache_base = planes * g.pt;
+  const int cache_base = conv_cache_base(g, grid, l);
 
   const int taps = g.kt * g.kh * g.kw;
   float acc = 0.0f;

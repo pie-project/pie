@@ -240,7 +240,8 @@ pub struct VoxelHandles {
     pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
-    pub slots: Tensor,
+    /// Each band's piece ids, a row a clip (`Pools::bands`).
+    pub slots: Vec<Tensor>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1031,7 +1032,7 @@ impl Inputs {
             } else {
                 0
             },
-            slots: take(seat.clips * 4, Scales::WHOLE),
+            slots: take(seat.clips * width * 4, Scales::WHOLE),
             seat,
         });
         let clips: Vec<(u64, ClipRows)> = (clips.iter())
@@ -1913,7 +1914,11 @@ impl Inputs {
                             0
                         },
                     ),
-                    ("voxel clip slots", staged.slots.len() as u64, seat.clips),
+                    (
+                        "voxel clip slots",
+                        staged.slots.len() as u64,
+                        clips * u64::from(self.bands.iter().sum::<u32>()),
+                    ),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1976,7 +1981,13 @@ impl Inputs {
                             Dtype::I32,
                         )
                     }),
-                    slots: i32s(handles, self.store.view(), self.store.at(at.slots), clips32)?,
+                    slots: bands(
+                        handles,
+                        self.store.view(),
+                        self.store.at(at.slots),
+                        &self.bands,
+                        clips32,
+                    )?,
                 })
             }
         };

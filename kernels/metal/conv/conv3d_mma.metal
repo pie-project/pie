@@ -23,6 +23,7 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
     const device int* grid            [[buffer(1)]],
     const device bfloat* w            [[buffer(2)]],
     const device float* bias          [[buffer(3)]],
+    const device bfloat* cache        [[buffer(4)]],
     device bfloat* o                  [[buffer(5)]],
     const device int* o_grid          [[buffer(6)]],
     const constant int& c_in          [[buffer(7)]],
@@ -40,6 +41,7 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
     const constant int& replicate     [[buffer(19)]],
     const constant int& clips         [[buffer(20)]],
     const constant int& rows_out      [[buffer(21)]],
+    const constant int& has_cache     [[buffer(22)]],
     const constant uint& has_bias     [[buffer(23)]],
     const constant int& x_base        [[buffer(24)]],
     const constant int& o_base        [[buffer(25)]],
@@ -55,7 +57,7 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
   g.st = st; g.sh = sh; g.sw = sw;
   g.pt = pt; g.ph = ph; g.pw = pw;
   g.causal = causal; g.replicate = replicate;
-  g.clips = clips; g.rows_out = rows_out; g.has_cache = 0;
+  g.clips = clips; g.rows_out = rows_out; g.has_cache = has_cache;
   g.dt = dt; g.dh = dh; g.dw = dw;
 
   // A threadgroup's four tiles stand two by two.
@@ -71,6 +73,7 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
   SpatialClip in[R];
   SpatialVoxel v[R];
   bool lies[R];
+  int cache_base[R];
   for (int r = 0; r < R; ++r) {
     const int landed = first + r * 8 + row;
     SpatialClip og;
@@ -79,6 +82,7 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
     if (lies[r]) {
       in[r] = clip_at(grid, clip);
       in[r].off -= x_base;
+      cache_base[r] = conv_cache_base(g, grid, clip);
       v[r] = unravel(og, landed + o_base - og.off);
     }
   }
@@ -95,9 +99,10 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
     for (int r = 0; r < R; ++r) {
       bool from_cache = false;
       const int source =
-          lies[r] ? conv_tap_row(g, in[r], v[r], 0, it, rest / kw, rest % kw, from_cache) : -1;
+          lies[r] ? conv_tap_row(g, in[r], v[r], cache_base[r], it, rest / kw, rest % kw, from_cache)
+                  : -1;
       held[r] = source >= 0;
-      voxel[r] = x + size_t(max(source, 0)) * c_in + at;
+      voxel[r] = (from_cache ? cache : x) + size_t(max(source, 0)) * c_in + at;
     }
     const device bfloat* slab[C];
     for (int c = 0; c < C; ++c)
