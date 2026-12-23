@@ -1,4 +1,4 @@
-use image::{ExtendedColorType, ImageEncoder};
+use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
 
 const JPEG_QUALITY: u8 = 92;
 
@@ -18,9 +18,22 @@ pub fn jpeg(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The picture `bytes` hold, as RGB, turned upright as its EXIF orientation
+/// says (JPEG, PNG `eXIf`, WebP): what `ImageOps.exif_transpose` makes of it.
 pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("still decode failed on {} bytes: {e}", bytes.len()))?;
+    let failed =
+        |e: image::ImageError| format!("still decode failed on {} bytes: {e}", bytes.len());
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| failed(e.into()))?
+        .into_decoder()
+        .map_err(failed)?;
+    // Broken EXIF over sound pixels reads as Pillow reads it: as it lies.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
+    img.apply_orientation(orientation);
     let rgb = img.to_rgb8();
     let (width, height) = (rgb.width(), rgb.height());
     if width == 0 || height == 0 {
@@ -404,6 +417,7 @@ mod tests {
         a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
         jpeg_and_webp_carry_the_same_picture();
         a_jpeg_decodes_to_the_bytes_pillow_reads();
+        a_picture_turns_upright_as_its_exif_says();
     }
 
     fn a_png_decodes_back_to_the_pixels_it_encoded() {
@@ -550,6 +564,56 @@ mod tests {
         let (rgb, w, h) = decode(&JPEG).expect("a JPEG decodes");
         assert_eq!((w, h), (16, 8));
         assert_eq!(rgb, PILLOW);
+    }
+
+    /// A 3 x 2 PNG of six shades carrying each EXIF orientation in an `eXIf`
+    /// chunk, and the shades Pillow's `ImageOps.exif_transpose` lays out.
+    fn a_picture_turns_upright_as_its_exif_says() {
+        let upright: [&[&[u8]]; 8] = [
+            &[&[0, 1, 2], &[3, 4, 5]],
+            &[&[2, 1, 0], &[5, 4, 3]],
+            &[&[5, 4, 3], &[2, 1, 0]],
+            &[&[3, 4, 5], &[0, 1, 2]],
+            &[&[0, 3], &[1, 4], &[2, 5]],
+            &[&[3, 0], &[4, 1], &[5, 2]],
+            &[&[5, 2], &[4, 1], &[3, 0]],
+            &[&[2, 5], &[1, 4], &[0, 3]],
+        ];
+        let shades: Vec<u8> = (0..6u8).flat_map(|i| [i * 40; 3]).collect();
+        let plain = png(&shades, 3, 2).expect("six shades encode");
+        for (k, want) in (1u8..).zip(upright) {
+            // A big-endian TIFF of one entry: orientation, a short, `k`.
+            let mut exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+            exif.extend([k, 0, 0, 0, 0, 0, 0]);
+            let mut chunk = b"eXIf".to_vec();
+            chunk.extend(&exif);
+            // After the signature and the header, ahead of the pixels.
+            let mut bytes = plain[..33].to_vec();
+            bytes.extend(u32::try_from(exif.len()).unwrap().to_be_bytes());
+            bytes.extend(&chunk);
+            bytes.extend(crc32(&chunk).to_be_bytes());
+            bytes.extend(&plain[33..]);
+            let (rgb, w, h) = decode(&bytes).expect("an oriented png decodes");
+            let got: Vec<Vec<u8>> = rgb
+                .chunks(3 * w as usize)
+                .map(|row| row.iter().step_by(3).map(|v| v / 40).collect())
+                .collect();
+            assert_eq!(
+                (got.len(), w),
+                (want.len(), want[0].len() as u32),
+                "orientation {k}"
+            );
+            assert_eq!(got, want, "orientation {k}");
+            assert_eq!(h as usize, want.len());
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |c, &b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1))
+            })
+        })
     }
 
     fn jpeg_and_webp_carry_the_same_picture() {
