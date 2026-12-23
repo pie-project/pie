@@ -87,6 +87,8 @@ mod a_pixel_shuffle_past_two_to_the_31_elements_still_binds;
 mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_that_does_not_commit_folds_no_state;
+#[cfg(feature = "cuda")]
+mod a_ragged_attention_leaves_the_rows_of_no_group_alone;
 mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;
