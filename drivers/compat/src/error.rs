@@ -45,6 +45,19 @@ pub fn shortage(message: &str) -> bool {
             .any(|code| message.contains(&format!("[{code}] ")))
 }
 
+/// The code the runtime (`planner::error::CONTEXT_EXCEEDED`) and a
+/// prefill's guest (`inferlet::step::prompt_fits`) lead the refusal of a
+/// prompt past the context with.
+pub const CONTEXT_CODE: &str = "context_length_exceeded";
+
+/// Whether a host failure is a request past the context one sequence holds:
+/// the request's to shorten, so a 400 with its own text, which names the
+/// limit.
+#[must_use]
+pub fn past_context(message: &str) -> bool {
+    message.contains(&format!("[{CONTEXT_CODE}] "))
+}
+
 impl ApiError {
     pub fn new(status: u16, body: Value) -> Self {
         Self { status, body }
@@ -80,10 +93,16 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in OpenAI's error shape: a 503 where the host
-    /// had no room for the request just now ([`shortage`]), else a 500.
+    /// A host's failure in OpenAI's error shape: a 400 where the request is
+    /// past the context ([`past_context`]), a 503 where the host had no room
+    /// for it just now ([`shortage`]), else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        if past_context(&message) {
+            let mut error = Self::openai(message, None);
+            error.body["error"]["code"] = CONTEXT_CODE.into();
+            return error;
+        }
         let (status, kind) = if shortage(&message) {
             (503, "overloaded_error")
         } else {
@@ -103,11 +122,14 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in Anthropic's error shape: a 529
-    /// `overloaded_error` where the host had no room ([`shortage`]), else a
-    /// 500 `api_error`.
+    /// A host's failure in Anthropic's error shape: a 400 where the request
+    /// is past the context ([`past_context`]), a 529 `overloaded_error`
+    /// where the host had no room ([`shortage`]), else a 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        if past_context(&message) {
+            return Self::anthropic(message);
+        }
         let (status, kind) = if shortage(&message) {
             (529, "overloaded_error")
         } else {
@@ -127,11 +149,15 @@ impl ApiError {
         )
     }
 
-    /// A server-side failure in Gemini's shape: a 503 `UNAVAILABLE` where
-    /// the host had no room ([`shortage`]), else a 500 `INTERNAL`.
+    /// A host's failure in Gemini's shape: a 400 `INVALID_ARGUMENT` where
+    /// the request is past the context ([`past_context`]), a 503
+    /// `UNAVAILABLE` where the host had no room ([`shortage`]), else a 500
+    /// `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
-        if shortage(&message) {
+        if past_context(&message) {
+            Self::gemini(400, "INVALID_ARGUMENT", message)
+        } else if shortage(&message) {
             Self::gemini(503, "UNAVAILABLE", message)
         } else {
             Self::gemini(500, "INTERNAL", message)
@@ -181,6 +207,17 @@ mod tests {
             ApiError::openai_server("pipeline: forward failed").status,
             500
         );
+    }
+
+    #[test]
+    fn a_request_past_the_context_is_a_400_in_every_shape() {
+        let past = "pipeline: frame slot 0: [context_length_exceeded] past the 1000 tokens";
+        let chat = ApiError::openai_server(past);
+        assert_eq!((chat.status, chat.message()), (400, past));
+        assert_eq!(chat.body["error"]["type"], "invalid_request_error");
+        assert_eq!(chat.body["error"]["code"], CONTEXT_CODE);
+        assert_eq!(ApiError::anthropic_server(past).status, 400);
+        assert_eq!(ApiError::gemini_server(past).status, 400);
     }
 
     /// The planner's shortage refusals are a wait the client makes by

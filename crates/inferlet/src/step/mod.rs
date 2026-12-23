@@ -457,21 +457,36 @@ pub struct Run {
 /// prompt in pieces and refuses only the piece that crosses: those before it
 /// run on the device for nothing, with every other request behind them. Every
 /// prefill here asks this first. The tokens generated after the prompt are not
-/// counted: they run as far as the sequence goes.
+/// counted: [`answer_room`] says how many there may be.
 ///
 /// # Errors
 ///
 /// It does not fit. The refusal leads with the code the host's own refusal
 /// leads with (`[context_length_exceeded]`, `runtime::planner::lead_code`),
-/// which the gateway answers as a 400 for the context length.
+/// which a chat route answers as a 400 (`compat::ApiError`).
 pub fn prompt_fits(tokens: usize) -> Result<()> {
-    fits(tokens, model::max_sequence_tokens())
+    answer_room(tokens).map(|_| ())
 }
 
-/// [`prompt_fits`] a sequence of `most` tokens, 0 where no engine bounds one.
-fn fits(tokens: usize, most: u32) -> Result<()> {
-    if most == 0 || tokens <= most as usize {
-        return Ok(());
+/// The most tokens generated after a prompt of `tokens`: each but the last
+/// is fed back into the prompt's sequence, so an answer that reaches this
+/// many has filled it, and ends there for its length.
+///
+/// # Errors
+///
+/// The prompt itself does not fit ([`prompt_fits`]).
+pub fn answer_room(tokens: usize) -> Result<usize> {
+    room(tokens, model::max_sequence_tokens())
+}
+
+/// [`answer_room`] in a sequence of `most` tokens, 0 where no engine bounds
+/// one.
+fn room(tokens: usize, most: u32) -> Result<usize> {
+    if most == 0 {
+        return Ok(usize::MAX);
+    }
+    if let Some(left) = (most as usize).checked_sub(tokens) {
+        return Ok(left + 1);
     }
     Err(format!(
         "[context_length_exceeded] the prompt is {tokens} tokens, past the {most} tokens \
@@ -868,6 +883,15 @@ pub fn stopped(error: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_fills_the_sequence_and_takes_one_token_more() {
+        assert_eq!(room(900, 1000), Ok(101));
+        assert_eq!(room(1000, 1000), Ok(1));
+        assert_eq!(room(1001, 0), Ok(usize::MAX));
+        let past = room(1001, 1000).unwrap_err();
+        assert!(past.starts_with("[context_length_exceeded] ") && past.contains("1000"));
+    }
 
     #[test]
     fn a_scored_row_reads_its_own_slice_of_the_flat_alternatives() {
