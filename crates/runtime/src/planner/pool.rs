@@ -783,6 +783,12 @@ pub trait PoolPort: Send + Sync + 'static {
     fn reclaim_idle(&self, short: IdleShort) -> IdleReclaim;
     /// Called until it frees nothing, without freeing them.
     fn reclaimable_idle(&self) -> u32;
+    /// The most chunks that would come free with every process but `pid` gone,
+    /// idle cache and guest state too: `u32::MAX` where that is not known.
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let _ = pid;
+        u32::MAX
+    }
     /// Takes `pid`'s fires held for room back out of their batches, what its
     /// pipelines queued behind them too, their leases given back; they go
     /// again once it is resident again. How many, 0 where none was held.
@@ -1831,6 +1837,21 @@ impl PoolPort for RegistryPool {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
             .map_or(u32::MAX, |shared| shared.lock().unwrap().state_chunks_now())
+    }
+
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
+            return u32::MAX;
+        };
+        let Some(shared) = stores.shared.clone() else {
+            return u32::MAX;
+        };
+        // Its own as they pack at best, and the guest state a shard states,
+        // whose ever: neither figure says too little is others'.
+        let own = self.own_chunks(&stores, &shared, pid);
+        let used = shared.lock().unwrap().used_state_chunks();
+        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.stated().1);
+        used.saturating_sub(own).saturating_add(guest)
     }
 
     fn state_chunks_most(&self) -> u32 {
