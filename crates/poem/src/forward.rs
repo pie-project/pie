@@ -519,14 +519,6 @@ impl Input {
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
         );
         assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
-        assert!(
-            lanes.is_none()
-                || matches!(
-                    rows,
-                    Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::Exact(_))
-                ),
-            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
-        );
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
             axis == InputAxis::Voxel
@@ -543,6 +535,10 @@ impl Input {
             "input `{name}` pads a clip's patches, and reads no clip"
         );
         assert!(
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Tiled { .. })),
+            "input `{name}` reads a clip in tiles, and reads no clip"
+        );
+        assert!(
             axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
@@ -550,6 +546,15 @@ impl Input {
             let [h, w] = grid?;
             h.checked_mul(w).map(poem_ir::RowCount::Most)
         });
+        // (after the grid's rows: a grid states a lane's rows as `rows` does)
+        assert!(
+            lanes.is_none()
+                || matches!(
+                    rows,
+                    Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::Exact(_))
+                ),
+            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
+        );
         self.rec
             .guest(poem_ir::GuestInput { rows, ..stated }, dtype, axis, width)
             .refined(self.over.clone())
