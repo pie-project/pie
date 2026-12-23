@@ -1425,6 +1425,7 @@ impl BatchScheduler {
                 &mut refused_once,
                 engine_id,
             );
+            progress |= Self::reject_ended_held(&mut held_for_placement, &terminated_processes);
             Self::hold_behind(&mut held_for_placement, &mut pending);
             progress |= Self::release_held(&mut held_for_placement, &mut pending, engine_id);
             progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);

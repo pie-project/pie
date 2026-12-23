@@ -609,3 +609,156 @@ fn crossed_held_batches_release_each_pipeline_in_its_order() {
     assert!(!fires.contains_key(&q), "q's 4 waits behind its 2");
     assert_eq!(later_fires(&held[0]), [4]);
 }
+
+/// Fire `fire` of `pipeline`, of process `process`, held.
+fn held_fire_of(fire: u64, pipeline: ProcessId, process: ProcessId) -> Box<PendingRequest> {
+    let mut request = held_fire(fire, pipeline);
+    request.process_id = Some(process);
+    request
+}
+
+/// A held fire of an ended process, by its process or its pipeline, leaves
+/// its batch failed unfired, with what its pipeline queued behind it: its
+/// process's teardown waits for it before it gives its leases back. The
+/// others held beside it keep their order and go again at once.
+#[test]
+fn a_held_fire_of_an_ended_process_leaves_its_batch() {
+    let engine = 9_991;
+    let pid = |n: u128| ProcessId::from_u128(n);
+    // Ten pipelines, one process each; 0x05 and 0x0e are refused.
+    let pipelines: Vec<ProcessId> = (0x05..=0x0f).filter(|n| *n != 0x07).map(pid).collect();
+    let process = |pipeline: ProcessId| pid(0x100 + pipeline.as_u128());
+    let (dead, dead_late) = (pid(0x05), pid(0x0e));
+    let fire = |at: usize| 60 + at as u64;
+    let mut held = vec![
+        held_batch(
+            pipelines[..5]
+                .iter()
+                .enumerate()
+                .map(|(at, p)| held_fire_of(fire(at), *p, process(*p))),
+            vec![QueuedItem::Launch(QueuedLaunch::new(held_fire_of(
+                113,
+                dead,
+                process(dead),
+            )))],
+            true,
+        ),
+        held_batch(
+            pipelines[5..]
+                .iter()
+                .enumerate()
+                .map(|(at, p)| held_fire_of(fire(5 + at), *p, process(*p))),
+            Vec::new(),
+            true,
+        ),
+        held_batch(
+            vec![held_fire_of(200, dead_late, process(dead_late))],
+            Vec::new(),
+            true,
+        ),
+    ];
+    let completions: Vec<_> = held
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .requests
+                .iter()
+                .map(|request| (request.pipeline_id, request.completion.clone()))
+                .chain(batch.later.iter().filter_map(|item| match item {
+                    QueuedItem::Launch(launch) => {
+                        Some((launch.pipeline_id, launch.completion.clone()))
+                    }
+                    _ => None,
+                }))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut pending = PendingQueue::default();
+    // Short of room, nothing goes, and nothing ended: all stay held.
+    assert!(!BatchScheduler::reject_ended_held(
+        &mut held,
+        &HashSet::new()
+    ));
+    assert!(!BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(held.len(), 3);
+
+    // Refused by name: the process is terminated (by its process id) ...
+    let mut ended = HashSet::from([process(dead)]);
+    // ... and a client gone, said for its lane (by its pipeline id).
+    ended.insert(dead_late);
+    assert!(BatchScheduler::reject_ended_held(&mut held, &ended));
+    assert_eq!(held.len(), 2, "the batch of only an ended fire goes");
+    for (pipeline, completion) in &completions {
+        let gone = *pipeline == Some(dead) || *pipeline == Some(dead_late);
+        assert_eq!(completion.is_settled(), gone, "{pipeline:?}");
+    }
+    assert!(
+        held.iter().all(|batch| batch.later.is_empty()),
+        "what the ended pipeline queued behind its fire leaves with it"
+    );
+    // The others go again at once: the room may be there now.
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert!(held.is_empty());
+    let fires = fires_by_pipeline(&pending);
+    assert!(!fires.contains_key(&dead) && !fires.contains_key(&dead_late));
+    assert_eq!(fires.len(), 8, "the eight alive pipelines");
+    assert!(fires.values().all(|fires| fires.len() == 1));
+}
+
+/// A client gone while its fire is held, and a fire in flight when its
+/// process ended and refused for room after: the Terminate the process's
+/// end posts names it, and the next pass takes its held fire out, so the
+/// other process's fire goes alone.
+#[test]
+fn a_fire_held_after_its_process_left_leaves_too() {
+    let engine = 9_990;
+    let (gone, stays) = (ProcessId::from_u128(0x71), ProcessId::from_u128(0x72));
+    let mut terminated = HashSet::new();
+    let leave = |terminated: &mut HashSet<ProcessId>, pid| {
+        BatchScheduler::enqueue_item(
+            &mut PendingQueue::default(),
+            terminated,
+            &mut InFlightControls::default(),
+            &HashMap::new(),
+            refused_limits(),
+            16,
+            &mut false,
+            &mut CohortScheduler::new(1, 1, 1, 1),
+            SchedulerItem::PipelineLeave(pid, None, LeaveKind::Terminate, None),
+        );
+    };
+    let ours = held_fire_of(1, ProcessId::from_u128(0x81), gone);
+    let theirs = held_fire_of(2, ProcessId::from_u128(0x82), stays);
+    let (ours_done, theirs_done) = (ours.completion.clone(), theirs.completion.clone());
+    // The client disconnects: its process ends while nothing of it is held.
+    leave(&mut terminated, gone);
+    // Its fire, in flight then, comes back refused for room beside another.
+    let mut held = vec![held_batch(vec![ours, theirs], Vec::new(), true)];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::reject_ended_held(&mut held, &terminated));
+    assert!(
+        ours_done.is_settled(),
+        "failed unfired, its teardown goes on"
+    );
+    assert!(!theirs_done.is_settled());
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_by_pipeline(&pending)
+            .into_values()
+            .collect::<Vec<_>>(),
+        [vec![2]],
+        "the other goes at once, alone"
+    );
+}
