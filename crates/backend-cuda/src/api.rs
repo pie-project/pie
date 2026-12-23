@@ -1066,7 +1066,8 @@ impl Engine for Cuda {
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
             picture_row_cuts: false,
-            picture_ceilings: true,
+            // (ROCm's packs know no ceiling)
+            picture_ceilings: cfg!(not(feature = "rocm")),
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
