@@ -74,6 +74,12 @@ pub trait Now {
     /// The device as its measurements depend on it: vendor, device id and
     /// driver version.
     fn on(&self) -> String;
+    /// The id the committed measured profile of `device` is filed under
+    /// ([`crate::measured_name`]): the device's own, and what else tells two
+    /// devices of one name apart.
+    fn filed(&self, device: &str) -> String {
+        crate::id_of(device)
+    }
     /// The version of the method that measures `what` (a `[rates]` key), or
     /// `None` where this build measures no such thing.
     fn method(&self, what: &str) -> Option<u32>;

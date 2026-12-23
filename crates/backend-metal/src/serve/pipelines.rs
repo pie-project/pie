@@ -41,7 +41,7 @@ impl Shell {
             .collect();
         format!(
             "metal|{}|emitter {}|kernels {kernels:016x}|tuning {:016x}|picks {:016x}",
-            crate::stored::measured_on(self.device.name()),
+            crate::stored::measured_on(self.device.name(), self.device.cores()),
             eta_compiler::codegen::metal::METAL_M1_EMITTER_VERSION,
             // What routes beside the picks: not the tuning's Debug, which
             // names the profile's source, so a measured boot and the

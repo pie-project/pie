@@ -29,7 +29,8 @@ pub struct Shelf {
 /// hand-written decision profiles.
 pub const MEASURED_SUFFIX: &str = ".measured.toml";
 
-/// The file name a committed measured profile of `device` is filed under.
+/// The file name a committed measured profile of `device` is filed under,
+/// or of the id it is filed by ([`crate::rates::Now::filed`]).
 #[must_use]
 pub fn measured_name(device: &str) -> String {
     format!("{}{MEASURED_SUFFIX}", id_of(device))
@@ -137,7 +138,10 @@ impl Shelf {
                 }
             }
         }
-        layers.extend(self.committed(device));
+        layers.extend(match now {
+            Some(now) => self.committed(&now.filed(device)),
+            None => self.committed(device),
+        });
         layers.extend(self.user(device, profiles));
         match now {
             Some(now) => registry.resolve_keyed(&layers, facts, now),

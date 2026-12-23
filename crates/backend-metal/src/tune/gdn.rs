@@ -165,7 +165,7 @@ pub(crate) fn at_load(
         };
         let stored = profile::rates::Rates {
             kernel_curves: Some(fresh),
-            measured_on: Some(crate::stored::measured_on(&name)),
+            measured_on: Some(crate::stored::measured_on(&name, device.cores())),
             ..profile::rates::Rates::default()
         };
         if let Err(why) = engine::rates::save_rates(&save, &stored) {
