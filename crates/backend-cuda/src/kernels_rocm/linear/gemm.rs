@@ -364,8 +364,9 @@ pub(crate) fn stream_slabs(
     workspace_mb: u32,
     widest: u64,
     products: &[(u32, u64)],
+    run: u64,
 ) -> [(&'static str, u64, crate::dispatch::Laid); 1] {
-    let _ = (widest, products);
+    let _ = (widest, products, run);
     // (hipBLASLt's workspace is taken by the lane: `scratch_shared`)
     [(
         LT_WORKSPACE,
@@ -377,6 +378,13 @@ pub(crate) fn stream_slabs(
 /// The slabs a kernel runs in pieces of whatever is laid of them: none on
 /// ROCm.
 pub(crate) const ADAPTIVE: &[&str] = &[];
+
+/// The run the unfused leg's products are laid at a stream, and the least
+/// it is halved to: no ROCm kernel runs a product in pieces of a slab
+/// ([`ADAPTIVE`]), so neither sizes one; stated as CUDA states them.
+pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// See [`UNFUSED_BYTES`].
+pub(crate) const ANCHOR_WORKING_BYTES: u64 = 16 << 20;
 
 /// The slabs a product of `m` rows over a `[n, k]` plane of 128-wide FP8
 /// blocks lays a stream: its rows' e4m3 codes and their block scales

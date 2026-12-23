@@ -894,10 +894,14 @@ impl Asked {
 
 /// What of a device its kernels' scratch is sized by: the workspace its
 /// products' cuBLASLt takes a stream (`workspace_mb`, MiB), and the walk
-/// its gated-delta scans take (`gdn`, [`crate::kernels_cuda::ssm_walk`]).
+/// its gated-delta scans take (`gdn`, [`crate::kernels_cuda::ssm_walk`]),
+/// and the run the unfused leg's products are laid at a stream
+/// (`anchor_run`, bytes: `gemm::UNFUSED_BYTES`, less only where a stated
+/// size would otherwise be lost).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kernels {
     pub(super) workspace_mb: u32,
+    pub(super) anchor_run: u64,
     pub(super) gdn: crate::kernels_cuda::ssm_walk::GdnDevice,
 }
 
@@ -1103,6 +1107,7 @@ pub(super) fn voxel_slabs(
                     kernels.workspace_mb,
                     widest,
                     &shapes,
+                    kernels.anchor_run,
                 )
             })
             .into_iter()
@@ -1484,7 +1489,7 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
         .map(|(name, bytes, _)| (name, bytes))
         .chain(
             products(trace)
-                .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest, &[]))
+                .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest, &[], 0))
                 .into_iter()
                 .flatten()
                 .map(|(name, bytes, _)| (name, bytes)),
@@ -1691,7 +1696,7 @@ mod slab_tests {
     }
 
     /// A slab its kernel runs in pieces of is laid at what the fit counted
-    /// of it (its working run), not at the most the walk's
+    /// of it (the run it chose, here the least), not at the most the walk's
     /// fires asked: what is laid is what was counted.
     #[cfg(feature = "cuda")]
     #[test]
@@ -1815,6 +1820,7 @@ mod slab_tests {
     #[cfg(feature = "device")]
     const L40S: super::Kernels = super::Kernels {
         workspace_mb: 8,
+        anchor_run: crate::kernels_cuda::linear::gemm::UNFUSED_BYTES as u64,
         gdn: L40S_GDN,
     };
 
@@ -1899,12 +1905,12 @@ mod slab_tests {
     }
 
     /// The unfused leg's products run in pieces of whatever is laid of
-    /// them: the fit counts that slab at a working run (16 MiB of its
-    /// widest product's rows, or the whole product where less), not the 256
-    /// MiB a stream it takes at most, however much room is left.
+    /// them: the fit counts that slab at the run it is given (main's 256
+    /// MiB of its widest product's rows, or the whole product where less;
+    /// 16 MiB at the least), and a narrower run counts less.
     #[cfg(feature = "cuda")]
     #[test]
-    fn a_slab_run_in_pieces_is_counted_at_a_working_run() {
+    fn a_slab_run_in_pieces_is_counted_at_its_run() {
         use crate::kernels_cuda::linear::gemm::{ANCHOR_PRODUCTS, ANCHOR_WORKING_BYTES};
         let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
         let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
@@ -1922,30 +1928,39 @@ mod slab_tests {
                     &poem_compiler::DeviceProfile::default(),
                 )
                 .unwrap_or_else(|why| panic!("{}: {why}", row.name));
-                let anchors: Vec<u64> = super::voxel_slabs(
-                    &trace,
-                    &compiled,
-                    &budgets,
-                    &packs,
-                    L40S,
-                    0,
-                    &Default::default(),
-                )
-                .into_iter()
-                .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
-                .map(|(_, bytes)| bytes)
-                .collect();
-                assert!(!anchors.is_empty(), "{}: no products' slab", row.name);
-                for &bytes in &anchors {
+                let anchors = |anchor_run: u64| -> Vec<u64> {
+                    let kernels = super::Kernels { anchor_run, ..L40S };
+                    super::voxel_slabs(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        kernels,
+                        0,
+                        &Default::default(),
+                    )
+                    .into_iter()
+                    .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
+                    .map(|(_, bytes)| bytes)
+                    .collect()
+                };
+                let (most, least) = (anchors(L40S.anchor_run), anchors(ANCHOR_WORKING_BYTES));
+                assert!(!least.is_empty(), "{}: no products' slab", row.name);
+                for (&most, &least) in most.iter().zip(&least) {
                     // (its rows are far narrower than 8 MiB: a run of them
-                    // fills most of the working run)
+                    // fills most of the run)
                     assert!(
-                        bytes <= ANCHOR_WORKING_BYTES && bytes * 2 >= ANCHOR_WORKING_BYTES,
-                        "{}: counted {bytes} bytes, not a working run",
+                        least <= ANCHOR_WORKING_BYTES && least * 2 >= ANCHOR_WORKING_BYTES,
+                        "{}: counted {least} bytes, not a working run",
+                        row.name
+                    );
+                    assert!(
+                        most > least && most <= L40S.anchor_run,
+                        "{}: counted {most} bytes at main's run",
                         row.name
                     );
                 }
-                anchors.len()
+                least.len()
             },
         );
         assert!(!counted.is_empty());

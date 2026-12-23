@@ -16,23 +16,26 @@ pub(crate) mod cublas;
 
 /// The plane an anchored region's unfused leg lands its products in.
 pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
-/// The most scratch the unfused leg's products take at once.
-#[cfg(feature = "device")]
+/// The most scratch the unfused leg's products take at once: the run a
+/// stream's slab is laid at, as main lays it, unless a stated size would
+/// otherwise be lost.
 pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
-/// What the unfused leg's products need to work, a stream: a run that fills
-/// 16 MiB of f32 products (4M of them) takes far longer than the launch
-/// that starts it, so a wider run hardly speeds a product, where a run of a
-/// row each would launch once a row. A sixteenth of [`UNFUSED_BYTES`].
+/// The least run the unfused leg's products are laid at, a stream, where a
+/// stated size would be lost at [`UNFUSED_BYTES`]: a run that fills 16 MiB
+/// of f32 products (4M of them) still takes longer than the launch that
+/// starts it, where a run of a row each would launch once a row. Each run
+/// is a launch, and a node of every body that captures it: haru's widest
+/// token body is 14212 nodes at this run, 1340 at [`UNFUSED_BYTES`].
 pub(crate) const ANCHOR_WORKING_BYTES: u64 = 16 << 20;
 /// A bias of zeros, one a column: the twin's, its products already biased.
 pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
 /// cuBLASLt's workspace, one a stream.
 pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
 
-/// The slabs a product asks one a stream: the unfused leg's products at
-/// what it needs to work, a run of whole rows within
-/// [`ANCHOR_WORKING_BYTES`] of the widest of `products` (each its rows and
-/// its weight's rows; `cublas::unfused` takes up to [`UNFUSED_BYTES`]), a
+/// The slabs a product asks one a stream: the unfused leg's products, a
+/// run of whole rows within `run` bytes of the widest of `products` (each
+/// its rows and its weight's rows; `cublas::unfused` takes up to
+/// [`UNFUSED_BYTES`] and runs a wider product in runs of what is laid), a
 /// zero bias as wide as the widest product (`widest` bf16 columns), and
 /// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
 /// counts beside the slabs a dispatch states at its rows.
@@ -41,10 +44,11 @@ pub(crate) fn stream_slabs(
     workspace_mb: u32,
     widest: u64,
     products: &[(u32, u64)],
+    run: u64,
 ) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
     use crate::dispatch::Laid;
     let anchored = (products.iter())
-        .map(|&(m, wide)| rows_within(ANCHOR_WORKING_BYTES, m, wide))
+        .map(|&(m, wide)| rows_within(run, m, wide))
         .max()
         .unwrap_or(0);
     [
@@ -55,7 +59,7 @@ pub(crate) fn stream_slabs(
 }
 /// The slabs a kernel runs in pieces of whatever is laid of them (the
 /// unfused leg's products, `cublas::unfused`, runs a product in runs of the
-/// rows its slab holds): a fit counts each at what it needs to work
+/// rows its slab holds): a fit counts each at the run it chose
 /// ([`stream_slabs`]), and it is laid at that, whatever a walk asks.
 pub(crate) const ADAPTIVE: &[&str] = &[ANCHOR_PRODUCTS];
 

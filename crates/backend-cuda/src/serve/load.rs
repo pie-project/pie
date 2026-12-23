@@ -44,13 +44,14 @@ const CODE_DIR: &str = crate::disk::CODE_OBJECTS;
 /// What of `device` the voxel fit's ledger sizes its kernels' scratch by
 /// ([`room::Kernels`]): its products' workspace, and the walk a chunked
 /// gated-delta fire takes on it (ROCm's one walk reads none of it).
-fn kernels_of(device: &crate::device::Context) -> room::Kernels {
+fn kernels_of(device: &crate::device::Context, anchor_run: u64) -> room::Kernels {
     #[cfg(not(feature = "rocm"))]
     let gdn = crate::kernels_cuda::ssm::gdn_device(device.ctx());
     #[cfg(feature = "rocm")]
     let gdn = crate::kernels_cuda::ssm_walk::GdnDevice::default();
     room::Kernels {
         workspace_mb: device.ctx().tuning().gemm_workspace_mb(),
+        anchor_run,
         gdn,
     }
 }
@@ -661,7 +662,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
-    let kernels = kernels_of(&device);
+    // The run the unfused leg's products are laid at a stream: main's
+    // (`gemm::UNFUSED_BYTES`), halved toward `gemm::ANCHOR_WORKING_BYTES`
+    // only where the voxel fit's own plan would otherwise refuse the card.
+    let most_run = crate::kernels_cuda::linear::gemm::UNFUSED_BYTES as u64;
+    let anchor_run = std::sync::atomic::AtomicU64::new(most_run);
+    let kernels = kernels_of(&device, most_run);
+    let kernels_at = || room::Kernels {
+        anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        ..kernels
+    };
     let snapshots = snapshots_of(&boot.trace, &device);
     // (`net`: the scratch main counts, [`net::voxel_scratch`], for the
     // net's fit; to be deleted with it in 5b). The fit asks one fire's
@@ -697,7 +707,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     &compiled,
                     &budgets,
                     &packs,
-                    kernels,
+                    kernels_at(),
                     snapshots,
                     &stated_asks,
                 )
@@ -750,7 +760,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let laid_memo: std::sync::Mutex<std::collections::HashMap<LaidKey, Laid>> =
         std::sync::Mutex::default();
     let laid_by = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool| -> Laid {
-        let key = LaidKey::of(tokens, voxels, net);
+        let key = LaidKey::of(
+            tokens,
+            voxels,
+            net,
+            anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        );
         if let Some(laid) = laid_memo
             .lock()
             .ok()
@@ -980,7 +995,29 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // on anything a request can be refused on, or refuses, is served this.
     // (the tops weigh their fires on the card, so they are weighed in turn;
     // the fits below are the host's alone, side by side: [`beside`])
-    let (net_top, own_top) = (derive_voxels.then(|| top_of(true)), top_of(false));
+    let (net_top, mut own_top) = (derive_voxels.then(|| top_of(true)), top_of(false));
+    // A stated size the own plan would lose at main's run (it refuses the
+    // card) is kept, where it can be, at the widest narrower run that holds
+    // it, no narrower than the least (`gemm::ANCHOR_WORKING_BYTES`).
+    if derive_voxels {
+        let least = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
+        let mut run = most_run;
+        while matches!(own_top, Err(Fault::Card(_))) && run > least {
+            run = (run / 2).max(least);
+            anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+            own_top = top_of(false);
+        }
+        match &own_top {
+            Ok(_) if run < most_run => tracing::info!(
+                "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the voxel \
+                 fit's own plan refuses the card at any wider run",
+                run >> 20,
+                most_run >> 20,
+            ),
+            Ok(_) => {}
+            Err(_) => anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
     let net_top = match net_top {
         Some(top) => {
             let (tokens, weighed, after_weights, banks, room_line) = top?;
@@ -2136,6 +2173,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
         least,
         netted: net_taken,
         banks_beside: banks > 0,
@@ -2186,6 +2224,7 @@ impl Shell {
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            anchor_run,
             least,
             netted,
             banks_beside,
@@ -3271,7 +3310,7 @@ impl Shell {
                 &shell.compiled,
                 &shell.budgets,
                 &shell.packs,
-                kernels_of(&shell.device),
+                kernels_of(&shell.device, anchor_run),
                 shell.rs_snapshots(),
                 &room::Asked::default(),
             );
@@ -3324,7 +3363,7 @@ impl Shell {
                     &shell.compiled,
                     &shell.budgets,
                     &shell.packs,
-                    kernels_of(&shell.device),
+                    kernels_of(&shell.device, anchor_run),
                     shell.rs_snapshots(),
                     &room::Asked::default(),
                 );
@@ -3351,11 +3390,24 @@ impl Shell {
                 // (a slab its kernel runs in pieces of is laid at its count,
                 // short of what the walk's fires asked: the only slab laid
                 // below its walk)
-                let in_pieces: usize = (walked_slabs.iter().zip(&laid))
-                    .filter(|((key, _), _)| {
+                let short: Vec<(&str, usize, usize, usize)> = (walked_slabs.iter().zip(&laid))
+                    .filter(|((key, walked), (_, laid))| {
                         crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(&key.name)
+                            && laid < walked
                     })
-                    .map(|((_, walked), (_, laid))| walked.saturating_sub(*laid))
+                    .map(|((key, walked), (_, laid))| (key.name, key.scope, *laid, *walked))
+                    .collect();
+                // (each by name: what is laid, what the walk asked, and the
+                // most pieces a product the walk ran in one runs in)
+                for &(name, stream, laid, asked) in &short {
+                    tracing::info!(
+                        "slab `{name}` on stream {stream:#x}: laid {laid} bytes, the walk asked \
+                         {asked}; a product the walk ran in one runs in up to {} pieces",
+                        asked.div_ceil(laid.max(1)),
+                    );
+                }
+                let in_pieces: usize = (short.iter())
+                    .map(|&(_, _, laid, asked)| asked - laid)
                     .sum();
                 tracing::info!(
                     "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB, \
@@ -3686,6 +3738,9 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// The run the unfused leg's products are laid at a stream
+    /// ([`room::Kernels::anchor_run`]).
+    pub(super) anchor_run: u64,
     /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
     /// the inputs as seated fire a lane; 0 for a load seating none.
     pub(super) least: u32,
@@ -3983,11 +4038,18 @@ struct LaidKey {
     tokens: u32,
     voxels: Option<(u32, Vec<u32>, u32, Vec<u32>)>,
     net: bool,
+    anchor_run: u64,
 }
 
 impl LaidKey {
-    fn of(tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool) -> LaidKey {
+    fn of(
+        tokens: u32,
+        voxels: &Option<poem_compiler::VoxelLadder>,
+        net: bool,
+        anchor_run: u64,
+    ) -> LaidKey {
         LaidKey {
+            anchor_run,
             tokens,
             voxels: voxels.as_ref().map(|ladder| {
                 let poem_compiler::VoxelLadder {
