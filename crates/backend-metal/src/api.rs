@@ -445,6 +445,7 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
                 .max_tokens
                 .saturating_mul(block.saturating_pow(2))
                 .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
