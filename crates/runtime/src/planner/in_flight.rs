@@ -35,6 +35,21 @@ pub(crate) const FIRE_PROGRESS: Duration = crate::pipeline::fire::SEAT_WAIT;
 /// (`scheduler::worker::ROOM_RETRY`), which room on its way serves.
 pub(super) const HELD_WHILE: Duration = Duration::from_millis(250);
 
+/// The chunks a refused fire wanted and those available, of the engine's word
+/// for it: the pool's own, or those a wider rung lacks, which it counts the
+/// same. Pages count in another unit, and a missing run of chunks says
+/// nothing of how many are free.
+fn chunks_short(why: &str) -> Option<(u32, u32)> {
+    let (what, counts) = why.split_once(" exhausted: wanted ")?;
+    let what = what.rsplit([' ', ':']).next()?;
+    if !["chunks", "fire_rung"].contains(&what) {
+        return None;
+    }
+    let (wanted, rest) = counts.split_once(", ")?;
+    let available = rest.split(' ').next()?;
+    Some((wanted.parse().ok()?, available.parse().ok()?))
+}
+
 /// A held fire's last refusal, in a batch of its own ([`RoomHeldFire::refused`]).
 #[derive(Clone, Copy)]
 pub(super) struct RefusedAlone {
@@ -202,14 +217,7 @@ impl RoomHeldFire {
         let Some(planner) = self.planner.upgrade() else {
             return;
         };
-        // Of chunks alone: pages count in another unit.
-        let short = why
-            .split_once("chunks exhausted: wanted ")
-            .and_then(|(_, counts)| counts.split_once(", "))
-            .and_then(|(wanted, rest)| {
-                let available = rest.split(' ').next()?;
-                Some((wanted.parse().ok()?, available.parse().ok()?))
-            });
+        let short = chunks_short(why);
         planner.with_inner(|inner| {
             if let Some(proc) = inner.procs.get_mut(&self.pid) {
                 proc.refused_alone.retain(|of| of.fire != self.id);
@@ -476,5 +484,30 @@ impl Drop for FireInFlight {
         {
             planner.fire_landed(self.pid);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_count_of_chunks_says_what_a_refused_fire_lacks() {
+        for (resource, short) in [
+            ("chunks", Some((7, 1))),
+            ("fire_rung", Some((7, 1))),
+            ("contiguous_chunks", None),
+            ("scratch_chunks", None),
+            ("kv_pages", None),
+        ] {
+            let why = ::engine::Error::Exhausted {
+                resource,
+                wanted: 7,
+                available: 1,
+            };
+            assert_eq!(chunks_short(&why.to_string()), short, "{why}");
+            assert_eq!(chunks_short(&format!("vm flush: {why}")), short, "{why}");
+        }
+        assert_eq!(chunks_short("the device was lost"), None);
     }
 }
