@@ -203,10 +203,13 @@ def clip(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
+    # The context it serves: the rows of the text encoder's position table,
+    # past which the release refuses a text.
     # How a picture is sized: scaled, aspect kept, to the release's side,
     # then that square cut from its center (bicubic, as the processor
     # resamples); `vision` makes the class token's row past its patches.
     meta = {
+        "context": c.max_pos,
         "image": {
             "resize": {"shortest_edge": c.image_size},
             "crop": {"height": c.image_size, "width": c.image_size},

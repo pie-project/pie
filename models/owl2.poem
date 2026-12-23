@@ -235,8 +235,11 @@ def owl2(c):
 
     # What a detector guest runs by: the still it reads (padded square
     # with `pad`, resized to `size`, normalized), the readings, and the
-    # outputs it reads.
+    # outputs it reads. The context it serves: the rows of the text
+    # encoder's position table, past which the release refuses a query. Its
+    # config states no length.
     meta = {
+        "context": c.t_max_pos,
         "detection": {
             "size": c.image_size,
             "patch_size": c.patch,

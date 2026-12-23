@@ -206,8 +206,13 @@ def siglip2(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
-    # How a picture is sized: stretched to the release's square.
+    # The context it serves: the rows of the text encoder's position table,
+    # past which the release refuses a text. Its config states no length. A
+    # text shorter is padded to the whole of it, as the towers were trained
+    # (the embed driver's `siglip` format). How a picture is sized: stretched
+    # to the release's square.
     meta = {
+        "context": c.max_pos,
         "image": {
             "resize": {"height": c.image_size, "width": c.image_size},
             "filter": c.resample,

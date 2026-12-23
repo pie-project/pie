@@ -24,6 +24,7 @@ mod a_read_resizes_a_table_as_torch_does;
 mod a_split_must_cover_its_row;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod a_tensor_kept_permuted_is_read_in_its_own_order;
+mod a_text_reading_a_position_table_serves_a_context_within_it;
 mod a_value_is_held_unless_its_part_is_served;
 mod a_vocoder_s_kernels_land_as_torch_computes_them;
 mod a_weight_is_read_at_one_compute_dtype;
