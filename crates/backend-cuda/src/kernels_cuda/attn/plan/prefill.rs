@@ -111,11 +111,22 @@ pub fn partial_rows(tile: u32, num_qo_heads: u32, num_kv_heads: u32) -> u64 {
     u64::from(tile.div_ceil(group))
 }
 
+/// The most query rows a captured split's partials hold over its replays, each
+/// row counted once a chunk of its prefix, as `o_indptr` lays them. A split into more than one
+/// chunk has at most `items` work items, each a tile of `tile_rows` rows;
+/// past them every prefix is one chunk, and the partials are the `rows`
+/// themselves. The padding beside them writes nothing.
+fn split_rows(items: u64, tile_rows: u64, rows: u32) -> u64 {
+    (items * tile_rows).max(u64::from(rows))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Schedule {
     pub split_kv: bool,
     pub new_batch_size: u32,
     pub padded_batch_size: usize,
+    /// The query rows a split's partials hold ([`split_rows`]).
+    pub split_rows: u64,
     pub cta_tile_q: u32,
     pub kv_chunk_size: u64,
     pub request_indices: Vec<i32>,
@@ -269,6 +280,15 @@ pub fn schedule(op: &'static str, req: &Request<'_>, device: &Device) -> Result<
             .filter(|&n| n <= i32::MAX as u32)
             .ok_or_else(|| refuse(op, "the split's work items do not fit the device's i32"))?,
         padded_batch_size,
+        split_rows: if req.enable_cuda_graph {
+            split_rows(
+                u64::from(max_batch_size_if_split),
+                partial_rows(cta_tile_q, req.num_qo_heads, req.num_kv_heads),
+                req.total_num_rows,
+            )
+        } else {
+            u64::from(o_indptr.last().copied().unwrap_or(0).unsigned_abs())
+        },
         cta_tile_q,
         kv_chunk_size: kv_chunk_size_in_pages * u64::from(req.page_size),
         request_indices,
@@ -323,15 +343,14 @@ fn layout(
     let mut floats = AlignedAllocator::new(op, float_space);
     if sched.split_kv {
         let heads = u64::from(req.num_qo_heads);
-        let rows = partial_rows(sched.cta_tile_q, req.num_qo_heads, req.num_kv_heads);
         let head_dim = u64::from(req.head_dim);
         info.v_offset = Some(floats.alloc(
-            (heads * padded as u64 * rows * head_dim * 4) as usize,
+            (heads * sched.split_rows * head_dim * 4) as usize,
             16,
             "batch_prefill_tmp_v",
         )?);
         info.s_offset = Some(floats.alloc(
-            (heads * padded as u64 * rows * 4) as usize,
+            (heads * sched.split_rows * 4) as usize,
             16,
             "batch_prefill_tmp_s",
         )?);
@@ -453,7 +472,13 @@ mod tests {
     fn the_partials_hold_every_row_the_split_writes() {
         for (q_heads, kv_heads, head_dim) in [(16, 2, 512), (16, 8, 256), (32, 8, 128), (8, 8, 64)]
         {
-            for qo in [vec![1u32; 64], vec![1, 7, 300, 1, 33], vec![2048]] {
+            for qo in [
+                vec![1u32; 64],
+                vec![1; 255],
+                vec![9; 200],
+                vec![1, 7, 300, 1, 33],
+                vec![2048],
+            ] {
                 for graph in [true, false] {
                     let qo_indptr: Vec<i32> = std::iter::once(0)
                         .chain(qo.iter().scan(0, |at, len| {
