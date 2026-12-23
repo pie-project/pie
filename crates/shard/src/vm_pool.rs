@@ -4405,9 +4405,16 @@ impl VmPool {
     /// `limit` that then empties and needs no move, or one below `below`
     /// whose live slots move into free slots of its shape there (`true`:
     /// relocated after), counting as room the idle slots of other chunks,
-    /// whose state then goes too. Read before anything goes, so a move
-    /// copies out only what opens its chunks, and none where they cannot
-    /// all open.
+    /// the most first, whose state then goes too. Read before anything
+    /// goes, so a move copies out only what opens its chunks, and none where
+    /// they cannot all open.
+    ///
+    /// Each choice reads the other chunks of a shape once, ranked, with
+    /// running sums of their idle slots and of their pages' bytes, so a
+    /// candidate's cost is a bound read from sums: exact for pages, and
+    /// low only by the records it shares with others, whose bytes count
+    /// once. Candidates are costed exactly (and the tiers asked) in the
+    /// order of their bounds, until a bound passes the best cost found.
     fn idle_chunks_to_open(
         &self,
         limit: u32,
@@ -4425,23 +4432,92 @@ impl VmPool {
                 .get(logical)
                 .filter(|chunk| chunk.pinned_run.is_none())
         };
-        // Each chunk's idle slots, by what frees them.
+        // Each chunk's idle slots, by what frees them, and the chunks each
+        // action frees slots in.
         let mut idle: HashMap<u32, Vec<ChunkReclaim>> = self
             .chunk_reclaim_actions()
             .into_iter()
             .filter(|(logical, _)| open(logical).is_some())
             .collect();
+        let mut frees_in: HashMap<ChunkReclaim, Vec<u32>> = HashMap::new();
+        for (&logical, held) in &idle {
+            for &action in held {
+                let chunks = frees_in.entry(action).or_default();
+                if !chunks.contains(&logical) {
+                    chunks.push(logical);
+                }
+            }
+        }
         let mut room: HashMap<ShapeId, usize> = HashMap::new();
         for (&logical, chunk) in &self.open_chunks {
             if chunk.pinned_run.is_none() && below_it(logical) {
                 *room.entry(chunk.shape).or_default() += chunk.free_indices.len();
             }
         }
-        let mut planned: BTreeSet<ChunkReclaim> = BTreeSet::new();
+        // The bytes a page's or a record's state is, split as dropped or
+        // swapped; records are listed, to be counted once.
+        let page_bytes = |held: &[ChunkReclaim]| {
+            let (mut swap, mut drop, mut records) = (0u64, 0u64, false);
+            for &(droppable, _, kind, _) in held {
+                if kind == PageKind::Record {
+                    records = true;
+                    continue;
+                }
+                let bytes = self
+                    .shape_for_kind(kind)
+                    .map_or(0, |meta| self.shapes_by_id[&meta.id].slot_bytes);
+                if droppable {
+                    drop += bytes;
+                } else {
+                    swap += bytes;
+                }
+            }
+            (swap, drop, records)
+        };
+        let record_bytes = |id: u32| match self.records.get(&id) {
+            Some(RecordState::UnpinnedResident { pieces, .. }) => pieces
+                .iter()
+                .map(|(shape, slots)| self.shapes_by_id[shape].slot_bytes * slots.len() as u64)
+                .sum(),
+            _ => 0,
+        };
+        // Bytes swapped, bytes dropped, live slots moved, the chunk.
+        type Cost = (u64, u64, usize, u32);
         let mut opens = Vec::new();
         while opens.len() < wanted {
-            let mut best: Option<(u64, u64, usize, u32)> = None;
-            let mut best_actions = BTreeSet::new();
+            // Per shape, the chunks below whose idle slots are room for
+            // another's live ones: the most slots first, with running sums.
+            #[derive(Default)]
+            struct Ranked {
+                order: Vec<u32>,
+                at: HashMap<u32, usize>,
+                slots: Vec<usize>,
+                swap: Vec<u64>,
+                drop: Vec<u64>,
+            }
+            let mut ranked: HashMap<ShapeId, Ranked> = HashMap::new();
+            let mut listed: Vec<(ShapeId, usize, u32)> = idle
+                .iter()
+                .filter(|&(&other, held)| !held.is_empty() && below_it(other))
+                .filter_map(|(&other, held)| open(&other).map(|o| (o.shape, held.len(), other)))
+                .collect();
+            listed.sort_unstable_by_key(|&(_, slots, other)| std::cmp::Reverse((slots, other)));
+            for (shape, slots, other) in listed {
+                let r = ranked.entry(shape).or_insert_with(|| Ranked {
+                    slots: vec![0],
+                    swap: vec![0],
+                    drop: vec![0],
+                    ..Ranked::default()
+                });
+                let (swap, drop, _) = page_bytes(&idle[&other]);
+                r.at.insert(other, r.order.len());
+                r.order.push(other);
+                r.slots.push(r.slots[r.order.len() - 1] + slots);
+                r.swap.push(r.swap[r.order.len() - 1] + swap);
+                r.drop.push(r.drop[r.order.len() - 1] + drop);
+            }
+            // Each candidate: its bound, and how many of the ranked it reads.
+            let mut bounds: Vec<(Cost, usize)> = Vec::new();
             for (&logical, held) in &idle {
                 let Some(chunk) = open(&logical) else {
                     continue;
@@ -4458,7 +4534,6 @@ impl VmPool {
                 if live > 0 && (phys >= limit || !movable(chunk.shape)) {
                     continue;
                 }
-                let mut actions: BTreeSet<ChunkReclaim> = held.iter().copied().collect();
                 // Its own free slots leave with it: no room for its live ones.
                 let own = if below_it(logical) {
                     chunk.free_indices.len()
@@ -4470,54 +4545,104 @@ impl VmPool {
                     .copied()
                     .unwrap_or(0)
                     .saturating_sub(own);
-                let mut short = live.saturating_sub(free);
-                if short > 0 {
-                    let mut others: Vec<(usize, u32)> = idle
+                let short = live.saturating_sub(free);
+                let (mut swap, mut drop, records) = page_bytes(held);
+                if records {
+                    let mut ids: Vec<(bool, u32)> = held
                         .iter()
-                        .filter(|&(&other, held)| {
-                            other != logical
-                                && !held.is_empty()
-                                && below_it(other)
-                                && open(&other).is_some_and(|o| o.shape == chunk.shape)
-                        })
-                        .map(|(&other, held)| (held.len(), other))
+                        .filter(|a| a.2 == PageKind::Record)
+                        .map(|a| (a.0, a.3))
                         .collect();
-                    others.sort_unstable_by(|a, b| b.cmp(a));
-                    for (slots, other) in others {
-                        if short == 0 {
-                            break;
+                    ids.sort_unstable();
+                    ids.dedup();
+                    for (droppable, id) in ids {
+                        if droppable {
+                            drop += record_bytes(id);
+                        } else {
+                            swap += record_bytes(id);
                         }
-                        actions.extend(idle[&other].iter().copied());
-                        short = short.saturating_sub(slots);
                     }
-                    if short > 0 {
+                }
+                let mut read = 0;
+                if short > 0 {
+                    let Some(r) = ranked.get(&chunk.shape) else {
                         continue;
+                    };
+                    // Read past itself, its own slots not counted.
+                    let me = r.at.get(&logical).copied();
+                    let without = |m: usize, sums: &[usize]| match me {
+                        Some(p) if m > p => sums[m] - sums[p + 1] + sums[p],
+                        _ => sums[m],
+                    };
+                    // The fewest read that make up the room it lacks.
+                    let n = r.order.len();
+                    if without(n, &r.slots) < short {
+                        continue;
+                    }
+                    let (mut m, mut hi) = (0, n);
+                    while m < hi {
+                        let mid = (m + hi) / 2;
+                        if without(mid, &r.slots) >= short {
+                            hi = mid;
+                        } else {
+                            m = mid + 1;
+                        }
+                    }
+                    let bytes = |sums: &[u64]| match me {
+                        Some(p) if m > p => sums[m] - sums[p + 1] + sums[p],
+                        _ => sums[m],
+                    };
+                    swap += bytes(&r.swap);
+                    drop += bytes(&r.drop);
+                    read = m;
+                }
+                bounds.push(((swap, drop, live, logical), read));
+            }
+            bounds.sort_unstable();
+            let mut best: Option<(Cost, BTreeSet<ChunkReclaim>)> = None;
+            for (bound, read) in bounds {
+                if best.as_ref().is_some_and(|(key, _)| bound > *key) {
+                    break;
+                }
+                let logical = bound.3;
+                let mut actions: BTreeSet<ChunkReclaim> = idle[&logical].iter().copied().collect();
+                if read > 0 {
+                    let shape = self.open_chunks[&logical].shape;
+                    for &other in ranked[&shape].order[..read]
+                        .iter()
+                        .filter(|&&o| o != logical)
+                    {
+                        actions.extend(idle[&other].iter().copied());
                     }
                 }
                 let Some((swap, drop)) = self.chunk_reclaim_cost(&actions) else {
                     continue;
                 };
-                let key = (swap, drop, live, logical);
-                if best.is_none_or(|old| key < old) {
-                    best = Some(key);
-                    best_actions = actions;
+                let key = (swap, drop, bound.2, logical);
+                if best.as_ref().is_none_or(|(old, _)| key < *old) {
+                    best = Some((key, actions));
                 }
             }
-            let Some((.., live, logical)) = best else {
+            let Some(((.., live, logical), actions)) = best else {
                 break;
             };
-            let actions = std::mem::take(&mut best_actions);
             let chunk = &self.open_chunks[&logical];
             if below_it(logical) {
                 let left = room.entry(chunk.shape).or_default();
                 *left = left.saturating_sub(chunk.free_indices.len());
             }
             idle.remove(&logical);
-            planned.extend(actions.iter().copied());
             // What goes frees its slots in the chunks that stay: room.
-            for (&other, held) in &mut idle {
+            let touched: BTreeSet<u32> = actions
+                .iter()
+                .flat_map(|action| frees_in.get(action).into_iter().flatten().copied())
+                .collect();
+            for other in touched {
+                let Some(held) = idle.get_mut(&other) else {
+                    continue;
+                };
                 let before = held.len();
-                held.retain(|action| !planned.contains(action));
+                held.retain(|action| !actions.contains(action));
                 if below_it(other) {
                     *room.entry(self.open_chunks[&other].shape).or_default() += before - held.len();
                 }
