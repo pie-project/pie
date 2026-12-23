@@ -363,6 +363,11 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
     context: engine::load::ContextRule::Fits,
 };
 
+/// The tokens offered a load whose clips' program states no most a lane: what
+/// a video of 81 frames of 832x480 takes (32,760), and a quarter more. The
+/// fit narrows it to the device's room.
+const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
+
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
     LoadBudgets {
@@ -977,7 +982,12 @@ impl Engine for Metal {
             let pass =
                 crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
-            budgets.max_tokens = budgets.max_tokens.max(pass);
+            // A clip whose program states no most a lane is read whole too:
+            // its fire is as wide as the room leaves, to this top.
+            let unbounded =
+                (trace.inputs.iter()).any(|input| input.rows == Some(poem_ir::RowCount::Unbounded));
+            let clip = if unbounded { UNBOUNDED_CLIP_TOKENS } else { 0 };
+            budgets.max_tokens = budgets.max_tokens.max(pass).max(clip);
         }
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
