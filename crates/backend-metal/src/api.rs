@@ -77,6 +77,8 @@ pub struct Metal {
     next_fire: u64,
     next_frame: u64,
     sink: Option<engine::CompletionSink>,
+    #[cfg(target_vendor = "apple")]
+    fault_sink: Option<engine::DeviceFaultSink>,
     pending: Option<(FrameId, Vec<PendingStep>)>,
     /// The adapter id each instance's lanes route by.
     adapters: BTreeMap<InstanceId, u32>,
@@ -154,6 +156,8 @@ impl Metal {
             next_fire: 1,
             next_frame: 1,
             sink: None,
+            #[cfg(target_vendor = "apple")]
+            fault_sink: None,
             pending: None,
             adapters: BTreeMap::new(),
             live: engine::live::Live::armed(),
@@ -210,6 +214,25 @@ impl Metal {
         self.shell
             .as_ref()
             .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))
+    }
+
+    #[allow(unsafe_code)]
+    fn finish_release(&self, released: crate::error::Result<()>) -> EngineResult<()> {
+        #[cfg(target_vendor = "apple")]
+        if let Err(
+            error @ Fault::Device {
+                call: "updateBufferMappings",
+                ..
+            },
+        ) = &released
+        {
+            if let Some(tell) = &self.fault_sink {
+                tell(error.to_string());
+            }
+            // SAFETY: end this worker without unwinding through Metal drops.
+            unsafe { libc::_exit(2) }
+        }
+        released.map_err(fault)
     }
 
     fn loaded_mut(&mut self) -> EngineResult<&mut Shell> {
@@ -1504,6 +1527,11 @@ impl engine::Completion for Metal {
         self.sink = Some(sink);
     }
 
+    #[cfg(target_vendor = "apple")]
+    fn on_device_fault(&mut self, sink: engine::DeviceFaultSink) {
+        self.fault_sink = Some(sink);
+    }
+
     /// Commits the epilogues of every landed step (their sink was told from
     /// the completion handler) before the runtime takes their channels.
     fn publish_landed(&mut self) -> EngineResult<()> {
@@ -1769,7 +1797,8 @@ impl engine::Pool for Metal {
     }
 
     fn release(&mut self, segments: u32) -> EngineResult<()> {
-        self.loaded_mut()?.release_segments(segments).map_err(fault)
+        let released = self.loaded_mut()?.release_segments(segments);
+        self.finish_release(released)
     }
 
     fn set_rung(&mut self, from: u32, to: u32) -> EngineResult<()> {
@@ -1781,7 +1810,8 @@ impl engine::Pool for Metal {
     }
 
     fn release_span(&mut self, segments: u32) -> EngineResult<()> {
-        self.loaded_mut()?.release_span(segments).map_err(fault)
+        let released = self.loaded_mut()?.release_span(segments);
+        self.finish_release(released)
     }
 
     fn evacuate(&mut self, evacuation: &engine::chunk::Evacuation) -> EngineResult<()> {
