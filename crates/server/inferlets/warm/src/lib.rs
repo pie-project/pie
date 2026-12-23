@@ -14,7 +14,7 @@
 //! the ids it decoded.
 
 use inferlet::eta::prelude::*;
-use inferlet::model::{InputAxis, RowCount};
+use inferlet::model::{InputAxis, MultipleUpTo, RowCount};
 use inferlet::pie::inferlet::types::Dtype as Wit;
 use inferlet::step;
 use serde::Deserialize;
@@ -43,7 +43,10 @@ fn zeros(pass: &ForwardPass, lane: u32, _start: u32, rows: u32) -> inferlet::Res
             InputAxis::Row => {
                 let rows = match decl.rows {
                     Some(RowCount::Exact(n)) => n,
-                    Some(RowCount::Multiple(n)) if n > 0 => rows.div_ceil(n) * n,
+                    Some(
+                        RowCount::Multiple(n)
+                        | RowCount::MultipleUpTo(MultipleUpTo { multiple: n, .. }),
+                    ) if n > 0 => rows.div_ceil(n) * n,
                     _ => rows,
                 };
                 filled([rows, decl.width], decl.dtype)

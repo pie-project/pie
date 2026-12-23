@@ -60,10 +60,9 @@ impl Transcriber {
     /// none where it states no most.
     pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
         match self {
-            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
-                Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
-                _ => None,
-            },
+            Transcriber::Spliced(s) => (s.spoken.input("audio").ok()?.rows)
+                .and_then(model::RowCount::most)
+                .map(|most| s.meta.audio.seconds_of(most)),
             _ => crate::ear::seated_seconds(clip),
         }
     }
