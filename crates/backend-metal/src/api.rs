@@ -1332,6 +1332,8 @@ impl Engine for Metal {
             guest_cost: engine::GuestCost::default(),
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // Each ring is laid at its own size (`capacity + 1` cells).
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: engine::stated_frames(shell.frames_in_flight())?,
             steps: engine::StatedSteps::default(),

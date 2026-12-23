@@ -764,6 +764,7 @@ impl Engine for Xla {
             // A beam group's finish reads its chosen beam's list
             // (`Engine::beam_list`, BEAM-PAGE-LISTS §6.6).
             host_ops: engine::HostOps { beam_list: true },
+            ring_cells: None,
             // the staging ring's slots less the one being written
             frames_in_flight: engine::stated_frames(
                 (shell.staging_facts().ring_slots as usize).saturating_sub(1),

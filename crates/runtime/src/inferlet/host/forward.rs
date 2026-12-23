@@ -1456,6 +1456,24 @@ impl ProcessCtx {
                     decls.len()
                 )));
             }
+            // A ring past the engines' is the guest's to shorten: no
+            // channel a request takes is past it (`scheduler::channel_capacity`).
+            if let Some(cells) = crate::scheduler::ring_cells()
+                && let Some((dense, decl)) = decls
+                    .iter()
+                    .enumerate()
+                    .find(|(_, decl)| u64::from(decl.capacity) + 1 > u64::from(cells))
+            {
+                return Ok(Err(format!(
+                    "pipeline: channel {dense} declares a capacity of {}, a ring of {} cells, \
+                     and this engine's channel rings hold {cells}: declare at most {} \
+                     (`model::channel_capacity` is {})",
+                    decl.capacity,
+                    u64::from(decl.capacity) + 1,
+                    cells - 1,
+                    crate::scheduler::channel_capacity()
+                )));
+            }
             let channel_reps = channels.iter().map(Resource::rep).collect::<Vec<_>>();
             let geometry = |pick: fn(&StateBinding) -> Option<u32>| state.as_ref().and_then(pick);
             let expected = [

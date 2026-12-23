@@ -187,6 +187,16 @@ pub struct Capabilities {
     /// engine runs.
     pub frames_in_flight: u32,
 
+    /// The most cells one channel's ring holds on this engine (a channel of
+    /// capacity `c` takes `c + 1`), where its rings are cut to a fixed
+    /// stride; `None` where each ring is laid at its own size. The runtime
+    /// opens no channel past it: the host cover, and with it the capacity
+    /// a request's channels take ([`crate::runahead::Runahead::most_cover`]),
+    /// is held to what fits, and a guest's own channel past it is refused
+    /// by name at its pipeline's open.
+    #[serde(default)]
+    pub ring_cells: Option<u32>,
+
     /// The mixed fires (prompt rows beside one-row decode lanes) the load
     /// serves without building a program: the runtime's cutter composes no
     /// other ([`MixedLanes::fits`]).

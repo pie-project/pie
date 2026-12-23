@@ -1081,6 +1081,9 @@ impl Engine for Cuda {
             guest_cost: engine::GuestCost::default(),
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // The full/empty bytes are cut `MAX_RING` apart per slot: a ring
+            // of more cells would address its neighbour's (`program::endpoint`).
+            ring_cells: Some(crate::kernels_cuda::runtime::channel::MAX_RING),
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: u32::from(
                 engine::runahead::Runahead::of(frames_in_flight).frames_in_flight,
