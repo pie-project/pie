@@ -1382,12 +1382,7 @@ impl Plane {
                 // Its own state claimed where the rebind names it, before a
                 // table is pointed or laid there: onto another live
                 // instance's is refused by name, the instance as it stood.
-                let held = OwnSlots {
-                    instance: instance.clone(),
-                    // A run of chunks is never moved to slots: it stands.
-                    chunks: bound.held.chunks,
-                    rings: rings.clone(),
-                };
+                let held = bound.held.moved(instance, rings);
                 let scratch_place = if matches!(scratch, engine::ScratchPlace::None) {
                     &bound.scratch_place
                 } else {
@@ -2252,6 +2247,29 @@ struct OwnSlots {
     rings: Vec<engine::program::RingSlots>,
 }
 
+impl OwnSlots {
+    /// These where a rebind names `instance` and `rings`. What lies in a run
+    /// of chunks stands, the rebind naming it no place: it is still this
+    /// instance's to claim.
+    fn moved(&self, instance: &[u32], rings: &[engine::program::RingSlots]) -> OwnSlots {
+        let named = |ring: &engine::program::RingSlots| {
+            let channel = ring.channel;
+            (rings.iter())
+                .any(|to| to.channel == channel && (to.chunks.is_some() || !to.slots.is_empty()))
+        };
+        let stand = (self.rings.iter()).filter(|ring| ring.chunks.is_some() && !named(ring));
+        OwnSlots {
+            instance: instance.to_vec(),
+            chunks: self.chunks,
+            rings: (rings.iter())
+                .filter(|to| to.chunks.is_some() || !to.slots.is_empty())
+                .chain(stand)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// The pool-global byte runs an instance's own state takes: each of its
 /// `Instance` slots, each `Channel` slot or chunk of a ring it holds itself, and its
 /// scratch's pieces. The pair's state is its group's, claimed apart
@@ -2464,6 +2482,48 @@ mod tests {
     }
 
     mod scratch;
+
+    /// A ring in a run of whole chunks stands, its cells as written, through
+    /// a rebind that names slots and gives it none.
+    #[test]
+    fn a_chunk_held_ring_stands_through_a_rebind_of_no_slots() {
+        let context = Context::bind().expect("a Metal device");
+        let pools = Pools::guests_only(&context, CHUNK, GUEST_CHUNKS).expect("a pool");
+        let shape = ChannelShape {
+            capacity: 1,
+            numel: (CHUNK / 4) as usize,
+            dtype: eta_ir::types::Dtype::I32,
+        };
+        let run = shape.cell_count() as u32;
+        let ring = engine::RingSlots {
+            chunks: Some((3, run)),
+            ..Default::default()
+        };
+        let mut plane = Plane::new();
+        let id = ChannelId(1);
+        plane
+            .register_channel(id, shape, &pools, &ring)
+            .expect("a ring in chunks opens");
+        let cell = vec![7u8; shape.cell_stride()];
+        let held_ring = plane.channels[&id].clone();
+        held_ring.write_cell(1, &cell).expect("a cell");
+        plane
+            .rebind_slots(&pools, &engine::Rebind::Channel { id, slots: vec![] })
+            .expect("it stands where it lies");
+        let mut read = vec![0u8; cell.len()];
+        held_ring
+            .with_cells(|cells| cells.read(1, &mut read))
+            .expect("the cell");
+        assert_eq!(read, cell);
+
+        let held = OwnSlots {
+            instance: vec![],
+            chunks: Some((9, 1)),
+            rings: vec![ring.clone()],
+        };
+        let moved = held.moved(&[], &[engine::RingSlots::default()]);
+        assert_eq!((moved.chunks, moved.rings), (Some((9, 1)), vec![ring]));
+    }
 
     #[test]
     fn a_wide_grouped_bind_keeps_each_lanes_own_cells() {

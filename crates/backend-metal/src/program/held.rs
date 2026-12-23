@@ -733,8 +733,13 @@ impl Cells {
     }
 
     /// Moves a pooled ring to where `ring` places it: its run of chunks, or
-    /// its slots, one a span, in order.
+    /// its slots, one a span, in order. A ring in a run of chunks that `ring`
+    /// gives no place stands where it lies: a rebind that names slots alone
+    /// says nothing of it.
     pub fn retarget(&mut self, pools: &Pools, ring: &engine::RingSlots) -> Result<()> {
+        if ring.chunks.is_none() && ring.slots.is_empty() && self.lies_in_chunks() {
+            return self.rebind(pools);
+        }
         if let Some((first, run)) = ring.chunks {
             let span = &mut self.spans[0];
             span.place = Place::Chunks {
@@ -780,6 +785,11 @@ impl Cells {
             .iter_mut()
             .zip(slots)
             .try_for_each(|(span, &slot)| span.retarget(pools, slot))
+    }
+
+    /// Whether the ring lies in a run of whole chunks.
+    fn lies_in_chunks(&self) -> bool {
+        matches!(self.spans[0].place, Place::Chunks { .. })
     }
 
     #[must_use]
