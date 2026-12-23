@@ -24,8 +24,10 @@ const FORMATS: &[&str] = &[
     "qwen3_vl",
     "qwen3_next",
     "qwen35",
+    "qwen35_small",
     "qwen38",
     "qwen38_max",
+    "ornith15",
     "nanbeige43",
 ];
 

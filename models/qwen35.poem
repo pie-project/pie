@@ -894,7 +894,7 @@ SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_next", "ornith1p5_397b": "qwen38_max"}
+FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_next", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
 
 def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

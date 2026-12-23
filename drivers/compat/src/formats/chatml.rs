@@ -81,7 +81,7 @@ impl ToolSyntax {
 
 /// Where the ChatML releases differ, as a route's `args` state
 /// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// default_system, default_tools_system, trims, later_systems }`.
+/// think_default, default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -94,6 +94,11 @@ pub struct Variant {
     /// A thinking request's cue ends inside an open `<think>\n`; without it
     /// (Qwen3-Next) the model opens its own block.
     pub think_cue: bool,
+    /// A request that says neither thinks (not Qwen 3.5's smallest, which
+    /// think only where asked to).
+    pub think_default: bool,
+    /// The template refuses a request that asks not to think (Qwen3.8 Max).
+    pub always_thinks: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
@@ -157,16 +162,19 @@ const FORMATS: &[Named] = &[
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
-    // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
-    ("qwen38", || Variant {
-        preserve_thinking: true,
-        reasoning_effort: true,
+    ("qwen35_small", || Variant {
+        think_default: false,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }),
-    // Ornith 1.5's too.
+    // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
+    ("qwen38", qwen38),
     ("qwen38_max", || Variant {
+        always_thinks: true,
+        ..qwen38()
+    }),
+    ("ornith15", || Variant {
         preserve_thinking: true,
-        tools: ToolSyntax::Json,
         ..qwen35()
     }),
     ("nanbeige43", || Variant {
@@ -185,12 +193,22 @@ fn qwen35() -> Variant {
         tools: ToolSyntax::Xml,
         reasoning_effort: false,
         think_cue: true,
+        think_default: true,
+        always_thinks: false,
         thinks: true,
         default_system: None,
         default_tools_system: None,
         trims: true,
         later_systems: true,
         vision: None,
+    }
+}
+
+fn qwen38() -> Variant {
+    Variant {
+        preserve_thinking: true,
+        reasoning_effort: true,
+        ..qwen35()
     }
 }
 
@@ -226,6 +244,7 @@ impl Variant {
             (variant.think_cue, variant.preserve_thinking) = (false, false);
         }
         args.flag("think_cue", &mut variant.think_cue)?;
+        args.flag("think_default", &mut variant.think_default)?;
         args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;
@@ -969,10 +988,10 @@ mod tests {
         };
         let model = |format: &str| json!({ "format": format });
         assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
-        let over = json!({"tools": "json", "reasoning_effort": false, "trims": true});
+        let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
             Variant::stated(&model("qwen38"), &over),
-            Variant::stated(&model("qwen38_max"), &json!({}))
+            Variant::stated(&model("ornith15"), &json!({}))
         );
         // A template told it knows no block cues and keeps none.
         let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();

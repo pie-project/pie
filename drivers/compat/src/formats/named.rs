@@ -20,10 +20,12 @@ use super::{
 /// Every chat format, `<driver>/<format>`.
 pub const NAMES: &[&str] = &[
     "chatml/nanbeige43",
+    "chatml/ornith15",
     "chatml/qwen25",
     "chatml/qwen25_vl",
     "chatml/qwen3",
     "chatml/qwen35",
+    "chatml/qwen35_small",
     "chatml/qwen38",
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
@@ -34,6 +36,7 @@ pub const NAMES: &[&str] = &[
     "deepseek/r1_distill",
     "deepseek/v3",
     "deepseek/v4",
+    "deepseek/v41",
     "gemma/gemma2",
     "gemma/gemma3",
     "gemma/gemma4",
