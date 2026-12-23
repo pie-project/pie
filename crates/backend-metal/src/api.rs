@@ -987,6 +987,9 @@ impl Engine for Metal {
         // kernel scratch plane, the token inputs), taken off the fit's room
         // once a load laid it past one buffer.
         let mut uncounted = 0u64;
+        // The most fitted voxel rows may take, once the state lacked room
+        // beside those of the fit before.
+        let mut most_voxels = u64::MAX;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
         let least_sequence = demand(page_size.max(1)).map_err(fault)?;
@@ -998,13 +1001,14 @@ impl Engine for Metal {
             charge.admit()
         };
         let mut shell = loop {
-            let (mut prepared, patch_rows) = loop {
+            let (mut prepared, patch_rows, voxels) = loop {
                 // What a fire may lay beside the weights and one sequence:
                 // the frame caches a load fits (no stated slots) take the
                 // other half, and the span lies in one buffer.
                 let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
                 let room = if slots == 0 { beside / 2 } else { beside };
-                let mut fitted = crate::voxels::fit(
+                let room = room.min(most_voxels);
+                let (mut fitted, voxels) = crate::voxels::fit(
                     &trace,
                     poem_compiler::Budgets {
                         tokens: bake_budgets(&budgets, &trace),
@@ -1064,7 +1068,7 @@ impl Engine for Metal {
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || (!fits && fire_admission(0).is_err())
                 {
-                    break (prepared, patch_rows);
+                    break (prepared, patch_rows, voxels);
                 }
                 tracing::warn!(
                     "the arena scratch for {} forward tokens ({} bytes) does not fit beside the \
@@ -1110,8 +1114,31 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
-                    cut = Some(short);
+                // The rows, not the tokens, fill the room: fitted again to
+                // what leaves the state its own, before any fire narrows.
+                Err(
+                    Fault::FitShort(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    })
+                    | Fault::DoesNotFit { needed, room, .. },
+                ) if voxels.min(most_voxels) > 0 => {
+                    // A segment more: the span ends on a whole one.
+                    let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
+                    most_voxels = voxels.min(most_voxels).saturating_sub(lacked);
+                    tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
+                }
+                Err(
+                    Fault::FitShort(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    })
+                    | Fault::DoesNotFit { needed, room, .. },
+                ) if narrower < budgets.max_tokens => {
+                    cut = Some(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    });
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
                 }
@@ -1137,6 +1164,20 @@ impl Engine for Metal {
                 }
                 Err(other) => {
                     let mut error = fault(other);
+                    // The budget its least takes: fitted voxel rows are at
+                    // their floor here, and the pool ends on whole segments.
+                    if let Error::DoesNotFit {
+                        needed,
+                        room,
+                        detail,
+                    } = &mut error
+                        && let Some(budget) = residency.device.budget
+                    {
+                        let least = budget
+                            + needed.saturating_sub(*room)
+                            + crate::store::pool::SEGMENT_BYTES;
+                        detail.push_str(&format!("; a budget of {least} bytes holds it"));
+                    }
                     if let Error::DoesNotFit { detail, .. } = &mut error
                         && memory.system_wide
                         && memory.used > 0

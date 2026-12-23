@@ -2123,7 +2123,25 @@ impl PreparedLoad<'_> {
             can_ring: weight_caches.iter().all(|cache| cache.fileless().is_none()),
             adapter_plane: weights.widest_bank_plane(),
         };
-        let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
+        // What no file fills lies in the pool whole: a pool short of its
+        // state is short of that too, told at once.
+        let whole_bytes: u64 = weight_caches
+            .iter()
+            .filter(|cache| cache.fileless().is_some())
+            .map(|cache| u64::from(cache.shape.count) * cache.shape.slot_bytes)
+            .sum();
+        let (mut paging, mut pool_bytes, mut layout) =
+            room(tables_chunks).lay().map_err(|fault| match fault {
+                Fault::FitShort(short) if whole_bytes > 0 => Fault::DoesNotFit {
+                    needed: short.least + whole_bytes,
+                    room: short.room,
+                    why: format!(
+                        "{short}; the tables this load computes rather than reads take \
+                         {whole_bytes} bytes more"
+                    ),
+                },
+                fault => fault,
+            })?;
         // A fitted context the lay shortened, laid again at that context
         // over the weights already placed, keeping the ruled top when it
         // still fits. The load stages its inputs at that context. Not where the
@@ -2207,6 +2225,18 @@ impl PreparedLoad<'_> {
             let chunks = |cache: &crate::store::streamed::Cache| {
                 cache.shape.count.div_ceil(cache.shape.per_chunk.max(1))
             };
+            // Rows fitted to the room leave the state its working set beside
+            // what no file fills.
+            let fitted = (boot.voxels.as_ref()).is_some_and(|ladder| !ladder.class_rows.is_empty());
+            let stands = |paging, layout: &crate::store::layout::Layout| {
+                let held = u32::try_from(whole_bytes.div_ceil(rows.chunk_bytes.max(1)));
+                let held = held
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(rows.sequence_chunks(paging));
+                !fitted
+                    || whole_bytes == 0
+                    || held <= layout.bottom_chunks().saturating_sub(layout.tables)
+            };
             let whole = |ring: &[bool], layout: &crate::store::layout::Layout| {
                 let kept: Vec<(u32, u32)> = weight_caches
                     .iter()
@@ -2231,9 +2261,27 @@ impl PreparedLoad<'_> {
             let mut next = by_size.into_iter();
             // The shapes ringed whatever the pool seats are laid first.
             let mut forced = ring.iter().any(|ringed| *ringed);
-            while forced || !whole(&ring, &layout) {
+            while forced || !whole(&ring, &layout) || !stands(paging, &layout) {
                 if !forced {
                     let Some(at) = next.next() else { break };
+                    let cache = &weight_caches[at];
+                    // No file fills its slots: it is seated whole or the
+                    // load is short, by what the pool lacks of it beside
+                    // one working set.
+                    if cache.fileless().is_some() {
+                        let held = chunks(cache).saturating_add(rows.sequence_chunks(paging));
+                        let bottom = layout.bottom_chunks().saturating_sub(layout.tables);
+                        return Err(Fault::DoesNotFit {
+                            needed: u64::from(held) * rows.chunk_bytes,
+                            room: u64::from(bottom) * rows.chunk_bytes,
+                            why: format!(
+                                "{} and one working set take {held} chunks of {} bytes, and the \
+                                 pool holds {bottom}; a serving artifact, read rather than \
+                                 computed at load, needs a part of the table alone",
+                                cache.shape.name, rows.chunk_bytes
+                            ),
+                        });
+                    }
                     ring[at] = true;
                 }
                 forced = false;

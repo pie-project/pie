@@ -105,7 +105,8 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
 /// tokens are patches of its voxels at the patches a fire of the token top
 /// covers, one whose input states a lane's rows at one lane whole (more
 /// lanes are more fires). Where they pass the room the token top halves, no
-/// further than `least`, then they shrink together. A class that states
+/// further than `least`, then they shrink together, at the top that keeps
+/// the most. With the bytes the fitted rows take, 0 where none were fitted. A class that states
 /// nothing is sized to half the room: nothing says what it needs, and the
 /// rest is the cache's.
 pub fn fit(
@@ -115,9 +116,9 @@ pub fn fit(
     room: u64,
     frames: u64,
     least: u32,
-) -> Result<Budgets> {
+) -> Result<(Budgets, u64)> {
     let Some(ladder) = budgets.voxels.clone().filter(|l| l.max_voxels == 0) else {
-        return Ok(budgets);
+        return Ok((budgets, 0));
     };
     let floor = ladder.max_clips.max(1);
     let plan = poem_compiler::compile_axes(
@@ -171,17 +172,30 @@ pub fn fit(
         rungs.push(next);
     }
     rungs.reverse();
-    let top = poem_compiler::split_tokens_and_voxels(&rungs, |tokens| {
+    let mut top = poem_compiler::split_tokens_and_voxels(&rungs, |tokens| {
         bytes(tokens, rows(tokens, 1.0, floor)) <= room
     })
     .unwrap_or(budgets.tokens.max_tokens);
-    let scale = poem_compiler::scale_within(room, |s| bytes(top, rows(top, s, floor)));
+    let scale_at =
+        |tokens| poem_compiler::scale_within(room, |s| bytes(tokens, rows(tokens, s, floor)));
+    let mut scale = scale_at(top);
+    // A wider top whose cut rows hold more of its tokens' patches: a
+    // narrower one saves a wide decoder's rows next to nothing.
+    let held = |top: u32, scale: f64| f64::from(top) * scale;
+    let narrowest = top;
+    for &wider in rungs.iter().filter(|&&rung| rung > narrowest) {
+        let at = scale_at(wider);
+        if held(wider, at) > held(top, scale) {
+            (top, scale) = (wider, at);
+        }
+    }
     let unstated = if silent {
         poem_compiler::voxels_within(room / 2, floor, |n| bytes(top, rows(top, scale, n)))
     } else {
         floor
     };
     let fitted = rows(top, scale, unstated);
+    let taken = bytes(top, fitted.clone());
     tracing::info!(
         tokens = top,
         rows = ?fitted.class_rows,
@@ -193,7 +207,7 @@ pub fn fit(
         budgets.tokens = crate::top::bounded(&budgets.tokens, top);
     }
     budgets.voxels = Some(fitted);
-    Ok(budgets)
+    Ok((budgets, taken))
 }
 
 #[cfg(test)]
