@@ -175,12 +175,19 @@ fn regions_side_by_side_share_no_bytes() {
             if let Some(ladder) = VoxelLadder::of(&trace, Some(4096), None, 4) {
                 budgets = budgets.with_voxels(ladder);
             }
-            let compiled = compile_axes(&trace, &budgets, &forking()).ok()?;
+            let compiled = compile_axes(&trace, &budgets, &forking())
+                .map_err(|why| format!("{}: does not compile: {why}", row.name))?;
             let forked = compiled.regions.iter().any(|region| region.stream != 0);
-            Some((row.name.clone(), forked, hazards(&trace, &compiled)))
+            Ok((row.name.clone(), forked, hazards(&trace, &compiled)))
         },
     );
-    let checked: Vec<_> = checked.into_iter().flatten().collect();
+    let (checked, refused): (Vec<_>, Vec<_>) = checked.into_iter().partition(Result::is_ok);
+    let refused: Vec<String> = refused.into_iter().filter_map(Result::err).collect();
+    assert!(
+        refused.is_empty(),
+        "a program the sweep cannot compile is one it checks nothing of: {refused:#?}"
+    );
+    let checked: Vec<_> = checked.into_iter().filter_map(Result::ok).collect();
     assert!(
         checked.iter().filter(|(_, forked, _)| *forked).count() > 10,
         "few programs fork at this bucket, so the sweep checks little"
