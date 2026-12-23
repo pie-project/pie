@@ -3682,7 +3682,19 @@ impl VmPool {
             .total_chunks
             .min(self.budget_chunks)
             .saturating_sub(target_top);
-        self.evacuate_above(engine, new_limit, events)?;
+        // Refused for room, the rung says so: the fires asking it fit the
+        // one standing apart, and go so rather than wait for the room.
+        self.evacuate_above(engine, new_limit, events)
+            .map_err(|err| match err {
+                Error::Exhausted {
+                    wanted, available, ..
+                } => Error::Exhausted {
+                    resource: engine::error::FIRE_RUNG,
+                    wanted,
+                    available,
+                },
+                err => err,
+            })?;
         if self.supports_pool {
             engine.set_rung(old_tokens, target_tokens)?;
         }
@@ -6920,5 +6932,59 @@ mod tests {
             "the chunk is not given back"
         );
         assert_eq!(pool.record_chunks_relocated(), 0);
+    }
+
+    /// A flush places its pages and then asks a wider rung: 2,052 rows
+    /// where 2,048 stand, the widest rung two chunks more than the pool
+    /// has free. The rung is refused for room by its own name, the pages
+    /// placed before it stand pinned, and the rung standing still serves
+    /// every fire within it.
+    #[test]
+    fn a_rung_refused_for_room_says_so_and_what_its_flush_placed_stands() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        pool.facts.act_chunks = vec![(1024, 0), (2048, 0), (2234, 2)];
+        pool.set_current_rung_idx(1);
+        let mut ev = Vec::new();
+        let mut placed = Vec::new();
+        for page in 1.. {
+            if pool
+                .alloc_pages(&mut eng, PageKind::Kv, &[page], &mut ev)
+                .is_err()
+            {
+                break;
+            }
+            placed.push(page);
+        }
+        assert!(placed.len() > 4, "{placed:?}");
+        let refused = pool.ensure_fire_tokens(&mut eng, 2052, &mut ev);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Exhausted {
+                    resource: engine::error::FIRE_RUNG,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        for &page in &placed {
+            assert!(matches!(
+                pool.page_get(PageKind::Kv, page),
+                Some(PageState::Pinned { .. })
+            ));
+        }
+        assert_eq!(pool.max_fire_tokens(), 2048);
+        for rows in [1, 1024, 2048] {
+            assert_eq!(
+                pool.ensure_fire_tokens(&mut eng, rows, &mut ev).unwrap(),
+                2048
+            );
+        }
+        // From 1,024 standing, every lane of the batch still fits alone.
+        pool.set_current_rung_idx(0);
+        assert_eq!(
+            pool.ensure_fire_tokens(&mut eng, 1024, &mut ev).unwrap(),
+            1024
+        );
     }
 }

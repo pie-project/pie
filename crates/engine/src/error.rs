@@ -6,6 +6,12 @@ use std::fmt;
 /// the text is wrapped on the way, as its own to change.
 pub const REQUEST_REFUSED: &str = "invalid_request";
 
+/// The resource an [`Error::Exhausted`] names where a fire's rows need a
+/// wider activation rung than stands and the pool cannot make the room
+/// for it: the fires it carries fit the rung standing apart, where
+/// together they do not.
+pub const FIRE_RUNG: &str = "fire_rung";
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
