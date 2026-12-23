@@ -173,17 +173,21 @@ pub fn readouts_per_lane(trace: &Trace) -> u32 {
 /// float lane reading out every row it carries reads out. That is a row
 /// input's `exactly(n)` or `most(n)` rows, or a voxel input's stated
 /// patches and the rows after them. A voxel input's `most(n)` bounds the
-/// voxels a lane reads in, not the rows it reads out. 0 where no input
-/// bounds its rows.
+/// voxels a lane reads in, not the rows it reads out. An input whose rows
+/// reach a kv cache is a kv lane's (a speech prompt's encoder rows in a
+/// decoder): such a lane reads out its readout rows, not every row it
+/// carries, so its rows are not counted. 0 where no input bounds its rows.
 #[must_use]
 pub fn lane_readouts(trace: &Trace) -> u32 {
     use poem_ir::{InputAxis, RowCount, RuntimeInput};
     trace
         .values
         .iter()
-        .filter_map(|decl| match decl.def {
+        .enumerate()
+        .filter_map(|(at, decl)| match decl.def {
             Def::Input(RuntimeInput::Guest { id, axis, .. }) => {
-                Some((axis, trace.inputs.get(id as usize)?.rows?))
+                let rows = trace.inputs.get(id as usize)?.rows?;
+                (!reaches_kv(trace, at)).then_some((axis, rows))
             }
             _ => None,
         })
@@ -200,6 +204,53 @@ pub fn lane_readouts(trace: &Trace) -> u32 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Whether the value at `at` flows (through ops and merges) into an op that
+/// reads or writes a kv cache: the lanes binding it are a kv class's.
+fn reaches_kv(trace: &Trace, at: usize) -> bool {
+    let kv = |value: ValueId| {
+        matches!(
+            trace.values.get(value.0 as usize).map(|decl| &decl.def),
+            Some(Def::Cache(row)) if matches!(
+                trace.caches.get(*row as usize),
+                Some(poem_ir::CacheRow::Kv { .. })
+            )
+        )
+    };
+    let mut reached = vec![false; trace.values.len()];
+    reached[at] = true;
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    loop {
+        let mut grew = false;
+        for (v, decl) in trace.values.iter().enumerate() {
+            if !reached[v]
+                && let Def::Merge(arms) = &decl.def
+                && arms.iter().any(|(arm, _)| reached[arm.0 as usize])
+            {
+                reached[v] = true;
+                grew = true;
+            }
+        }
+        for node in &trace.nodes {
+            inputs.clear();
+            node.op.inputs(&mut inputs);
+            if !inputs.iter().any(|v| reached[v.0 as usize]) {
+                continue;
+            }
+            outputs.clear();
+            node.op.outputs(&mut outputs);
+            if inputs.iter().chain(&outputs).any(|&v| kv(v)) {
+                return true;
+            }
+            for v in &outputs {
+                grew |= !std::mem::replace(&mut reached[v.0 as usize], true);
+            }
+        }
+        if !grew {
+            return false;
+        }
+    }
 }
 
 /// A readout plane whose row is at most this wide (a velocity or hidden
