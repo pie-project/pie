@@ -1367,6 +1367,27 @@ mod tests {
         }
     }
 
+    /// A ragged attention reads the fire's whole planes, so it runs every row
+    /// of them, whichever window fires it.
+    #[test]
+    fn a_ragged_attention_runs_the_fires_rows_not_its_windows() {
+        let mut call = CallSnapshot::default();
+        for slot in ["q", "k", "v", "o"] {
+            call.dtypes.insert(slot.into(), Dtype::Bf16);
+            call.cols.insert(slot.into(), 256);
+            call.rows.insert(slot.into(), 256);
+        }
+        for (name, attr) in [
+            ("head_dim", BoundAttr::U32(128)),
+            ("kv_heads", BoundAttr::U32(2)),
+            ("sm_scale", BoundAttr::F32(1.0)),
+            ("fire_rows", BoundAttr::U32(288)),
+        ] {
+            call.attrs.insert(name.into(), attr);
+        }
+        assert_eq!(launched("attn.ragged", call).lanes[1], 288 / 32);
+    }
+
     #[test]
     fn metal_tp_and_embed_vocab_shard_resolve_via_manifest() {
         let f_copy =

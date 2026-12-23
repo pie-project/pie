@@ -678,6 +678,9 @@ def _metal_attn_ragged(call, dev):
         return None
     if call.rows("o") != rows or call.cols("o") != q_w:
         return None
+    # The operands are the fire's whole planes, whatever window fires the op:
+    # so are the rows the grid runs, or a window past row 0 leaves its last.
+    fire_rows = call.attr("fire_rows", rows)
     q_heads = q_w // head_dim
     if q_heads % kv_heads != 0:
         return None
@@ -705,7 +708,7 @@ def _metal_attn_ragged(call, dev):
         return launch(
             source = "ragged.metal",
             entry = "ragged_mma_bfloat16_d_{}_{}".format(head_dim, mask_kind),
-            grid = [q_heads, max(1, (rows + 31) // 32), 1],
+            grid = [q_heads, max(1, (fire_rows + 31) // 32), 1],
             block = [128, 1, 1],
             args = [
                 IN_WIDE("q"),
@@ -719,7 +722,7 @@ def _metal_attn_ragged(call, dev):
                 sm_scale,
                 m0,
                 m1,
-                i32_val(rows),
+                i32_val(fire_rows),
                 NULL_PTR,
                 NULL_PTR,
             ],
@@ -735,7 +738,7 @@ def _metal_attn_ragged(call, dev):
     return launch(
         source = "ragged.metal",
         entry = "ragged_scalar_bfloat16_d_{}_{}".format(w_tag, mask_kind),
-        grid = [q_heads, rows, 1],
+        grid = [q_heads, fire_rows, 1],
         block = [128, 1, 1],
         args = [
             IN_WIDE("q"),
@@ -762,7 +765,7 @@ kernel(
     stage = "pre",
     ins = ["q", "k", "v", "q_indptr", "kv_indptr", "bias"],
     outs = ["o"],
-    attrs = ["head_dim", "kv_heads", "sm_scale", "mask_kind", "max_len"],
+    attrs = ["head_dim", "kv_heads", "sm_scale", "mask_kind", "max_len", "fire_rows"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _metal_attn_ragged),
     ],

@@ -1084,6 +1084,7 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::F32(*sm_scale),
                                 poem_ir::BoundAttr::Str("none".to_owned()),
                                 poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
                             ],
                             crate::plugins::PrimitiveMeta::default(),
                         )? {
@@ -1118,6 +1119,7 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::F32(*sm_scale),
                                 poem_ir::BoundAttr::Str("bias".to_owned()),
                                 poem_ir::BoundAttr::U32(*max_len),
+                                poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
                             ],
                             crate::plugins::PrimitiveMeta::default(),
                         )? {
