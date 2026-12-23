@@ -341,6 +341,7 @@ fn build_model(
                 picture_ceilings: g.caps.picture_ceilings,
                 guest_cost: g.caps.guest_cost,
                 frames_in_flight: g.caps.frames_in_flight,
+                ring_cells: g.caps.ring_cells,
                 device_geometry_port_mask: g.caps.ports,
                 host_ops: g.caps.host_ops,
                 facts: g.caps.facts.clone(),
