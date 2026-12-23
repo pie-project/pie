@@ -85,8 +85,11 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
 
 #[cfg(test)]
 mod tests {
+    use poem_ir::Operands as _;
+
     /// A model that answers nothing without an op no kernel here runs is
-    /// told from one with no such op.
+    /// told from one some of whose readings need none, and from one with no
+    /// such op.
     #[test]
     fn a_load_names_the_op_it_cannot_run() {
         let unserved = |name: &str| {
@@ -97,5 +100,38 @@ mod tests {
         let grouped = Some(("linear.moe_route", false));
         assert_eq!(unserved("deepseek3-bf16-kv-bf16"), grouped);
         assert_eq!(unserved("wan2-bf16-kv-bf16"), None);
+
+        let mut trace = poem::pattern::template(|p| {
+            let x = p.rows("x", 8);
+            poem::ops::elemwise::silu(&x);
+            poem::ops::elemwise::silu(&x);
+        })
+        .trace;
+        (trace.facts.declare("reading", &["product", "plain"])).expect("a switch");
+        for (at, value) in ["product", "plain"].into_iter().enumerate() {
+            let mut landed = Vec::new();
+            trace.nodes[at].op.outputs(&mut landed);
+            trace.nodes[at].guard = trace.facts.switch("reading", value);
+            trace.outputs.push(poem_ir::Output {
+                name: value.into(),
+                value: landed[0],
+                grid: None,
+                planes: vec![],
+            });
+        }
+        let mut read = Vec::new();
+        trace.nodes[0].op.inputs(&mut read);
+        trace.nodes[0].op = poem_ir::Linear::BatchedMatmul {
+            act: read[0],
+            w: read[0],
+            heads: 1,
+            k: 8,
+            n: 8,
+            w_transposed: false,
+            y: trace.outputs[0].value,
+        }
+        .into();
+        let found = super::unserved(&trace).map(|found| (found.op, found.some_served));
+        assert_eq!(found, Some(("linear.batched_matmul", true)));
     }
 }
