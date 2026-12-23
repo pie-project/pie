@@ -82,6 +82,7 @@ mod a_padded_row_writes_nothing;
 mod a_patch_over_f32_columns_moves_them_exactly;
 #[cfg(feature = "cuda")]
 mod a_peft_cover_and_many_adapters_match_cpu;
+mod a_picture_reads_on_to_its_ceiling;
 mod a_pixel_shuffle_past_two_to_the_31_elements_still_binds;
 mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;

@@ -95,6 +95,7 @@ fn fire_still(
         grids: &grids,
         token_positions: &[],
         marks: &[],
+        ends: &image.routes,
     }];
     shell.open(slot).expect("the slot opens");
     let out = shell

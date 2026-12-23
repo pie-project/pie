@@ -232,6 +232,8 @@ pub struct EngineConfig {
     pub rs_snapshots: u32,
     /// [`::engine::Capabilities::picture_row_cuts`].
     pub picture_row_cuts: bool,
+    /// [`::engine::Capabilities::picture_ceilings`].
+    pub picture_ceilings: bool,
     /// What a guest stage's cost is held to
     /// ([`::engine::Capabilities::guest_cost`]).
     pub guest_cost: ::engine::GuestCost,
@@ -979,6 +981,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     codegen_backend: None,
                     pp_stages: 1,
                     picture_row_cuts: d.picture_row_cuts,
+                    picture_ceilings: d.picture_ceilings,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,

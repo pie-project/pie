@@ -1043,6 +1043,8 @@ pub struct Inputs {
     mrope_bytes: u64,
     marks: Option<u64>,
     marks_bytes: u64,
+    ends: Option<u64>,
+    ends_bytes: u64,
     seats: Vec<SeatAt>,
     lane_of_row: u64,
     group_of_lane: u64,
@@ -1250,6 +1252,7 @@ impl Inputs {
         patch: Option<PatchSeat>,
         mrope: bool,
         marks: bool,
+        ends: bool,
         seats: &[Seat],
         selections: usize,
         masked: bool,
@@ -1458,6 +1461,7 @@ impl Inputs {
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
         let marks = marks.then(|| take(rows * 4));
+        let ends = ends.then(|| take(rows * 4));
         let runs = runs.max(1);
         let floats_of = plan_floats(
             budget,
@@ -1549,6 +1553,8 @@ impl Inputs {
             mrope_bytes: if mrope.is_some() { rows * AXES * 4 } else { 0 },
             marks,
             marks_bytes: if marks.is_some() { rows * 4 } else { 0 },
+            ends,
+            ends_bytes: if ends.is_some() { rows * 4 } else { 0 },
             seats,
             lane_of_row,
             group_of_lane,
@@ -2151,6 +2157,26 @@ impl Inputs {
             AXES as u32,
             Dtype::I32,
         ))
+    }
+
+    /// Each token row's last key (`inputs.picture_ends()`), `[rows]` i32.
+    pub fn stage_picture_ends(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        ends: &[i32],
+    ) -> Result<Tensor> {
+        let need = ends.len() as u64 * 4;
+        let have = self.ends_bytes;
+        let Some(at) = self.ends.filter(|_| need <= have) else {
+            return Err(crate::error::Fault::Ceiling {
+                what: "bytes of the picture ends this load reserved",
+                need,
+                have,
+            });
+        };
+        let base = self.store.ptr();
+        self.store.stage(stream, at, bytes_of(ends))?;
+        Ok(Tensor::new(base + at, ends.len() as u32, 1, Dtype::I32))
     }
 
     /// Each token row's image mark (`inputs.image_marks()`), `[rows]` i32.

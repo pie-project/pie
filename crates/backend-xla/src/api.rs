@@ -753,6 +753,7 @@ impl Engine for Xla {
             windowed_state: shell.serves_windowed_state(),
             rs_snapshots: shell.snapshots(),
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),

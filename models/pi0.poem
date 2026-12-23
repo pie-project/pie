@@ -14,12 +14,14 @@ load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm")
 load("./lib/sizes.poem", "sized")
 
 # PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
-# and segmentation tokens, its ends and image placeholder pinned where
-# PaliGemma's processor spells them, `<bos>` before a text as it adds it.
+# and segmentation tokens and its ends, `<bos>` before a text as it adds it.
 # `lerobot/pi0_base` ships no tokenizer: PaliGemma's `tokenizer.json` is set
-# beside its weights.
+# beside its weights. Its ids are the 257152 rows of the token table; the
+# file's `<image>` past them (257152) is no id of this model's: its release
+# embeds a picture's rows beside the prompt's (lerobot `embed_prefix`,
+# openpi `Pi0.embed_prefix`), and its prompt holds no `<image>`.
 TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 257153,
+    vocab = 257152,
     prepend = "none",
     unk_id = 3,
     specials = {
@@ -27,7 +29,6 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<eos>": 1,
         "<bos>": 2,
         "<unk>": 3,
-        "<image>": 257152,
     },
     roles = {"bos": "<bos>"},
 )

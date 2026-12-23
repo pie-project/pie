@@ -151,6 +151,7 @@ pub(crate) static OPS: &[Op] = &[
             "extent",
             "log_scaling",
             "ahead",
+            "ceiling",
         ],
         call: |a, heap| {
             let q: Value = a.next()?;
@@ -171,6 +172,7 @@ pub(crate) static OPS: &[Op] = &[
             let extent: Option<u32> = a.next()?;
             let log_scaling: Option<(u32, f32)> = a.next()?;
             let ahead: Option<u32> = a.next()?;
+            let ceiling: Option<Value> = a.next()?;
             let opts = ops::attn::PagedOpts {
                 window,
                 lse: lse.unwrap_or(false),
@@ -178,6 +180,7 @@ pub(crate) static OPS: &[Op] = &[
                 causal: causal.unwrap_or(true),
                 ahead,
                 floor: floor.as_ref(),
+                ceiling: ceiling.as_ref(),
                 selection: selection.as_ref(),
                 ratio,
                 per_head: per_head.unwrap_or(false),

@@ -131,6 +131,12 @@ pub struct Capabilities {
     #[serde(default)]
     pub picture_row_cuts: bool,
 
+    /// The engine's attention reads a picture's rows on to its last
+    /// (`attn.paged`'s `ceiling`). A model whose pictures read so
+    /// ([`poem_ir::Facts::picture_ceilings`]) has them refused elsewhere.
+    #[serde(default)]
+    pub picture_ceilings: bool,
+
     #[serde(default)]
     pub bidirectional_attention: bool,
 

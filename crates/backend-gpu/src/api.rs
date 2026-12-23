@@ -1307,6 +1307,7 @@ where
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),

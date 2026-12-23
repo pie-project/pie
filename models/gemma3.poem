@@ -97,6 +97,8 @@ def attention(c, is_global, kv):
             window = win,
             mask = True,
             scores = is_global,
+            # A picture's rows read one another both ways, on every layer.
+            pictures = getattr(c, "vision", None) != None,
         )
         return s.o(o)
 

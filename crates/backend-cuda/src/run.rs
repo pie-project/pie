@@ -435,6 +435,8 @@ pub struct FireBindings {
     pub mrope_positions: Option<Tensor>,
     /// Each token row's image mark, `[rows]` i32, where the trace reads it.
     pub image_marks: Option<Tensor>,
+    /// Each token row's last key, `[rows]` i32, where the trace reads it.
+    pub picture_ends: Option<Tensor>,
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
     /// Each voxel input the fire feeds, by id.
@@ -2513,6 +2515,7 @@ impl<'c> Run<'c> {
                 RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
                 RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
                 RuntimeInput::ImageMarks => self.fire.image_marks.is_some(),
+                RuntimeInput::PictureEnds => self.fire.picture_ends.is_some(),
                 RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
                 RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
                 RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
@@ -2638,6 +2641,12 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads this fire's image marks, which this load reserved no \
+                     stream for"
+                )
+            }),
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.unwrap_or_else(|| {
+                panic!(
+                    "value {at} reads this fire's picture ends, which this load reserved no \
                      stream for"
                 )
             }),

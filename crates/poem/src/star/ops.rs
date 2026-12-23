@@ -2566,6 +2566,15 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "picture_ends",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.picture_ends", || inputs.picture_ends())?)
+        },
+    },
+    Op {
+        module: "inputs",
         name: "patch_positions",
         params: &["inputs"],
         call: |a, heap| {

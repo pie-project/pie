@@ -29,11 +29,12 @@ pub enum Attn {
         plan: ValueId,
     },
     /// Unified paged attention over a request's KV cache (`causal`, optional
-    /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, `window`,
-    /// and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
+    /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, per-row
+    /// `ceiling`, `window`, and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
     ///
     /// The row at position `p` reads the keys from `p - window + 1` (from the
-    /// first where `window` is None) up to `p` where `causal`, up to
+    /// first where `window` is None) up to `p` where `causal` (to its
+    /// `ceiling` where that lies past `p`), up to
     /// `p + ahead` where not, and up to the last key its lane holds where not
     /// causal and `ahead` is None.
     Paged {
@@ -51,6 +52,12 @@ pub enum Attn {
         bias: Option<ValueId>,
         #[input(I32)]
         floor: Option<ValueId>,
+        /// Each row's last key, where past its own: a causal row reads on to
+        /// it (a picture's row to its picture's end, `inputs.picture_ends()`),
+        /// its window bounding it below as ever.
+        #[input(I32)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ceiling: Option<ValueId>,
         /// The row's own key and those behind it: `window` keys in all.
         window: Option<u32>,
         head_dim: u32,

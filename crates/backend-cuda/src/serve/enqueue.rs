@@ -343,6 +343,7 @@ struct Staged {
     voxels: Option<crate::voxels::Handles>,
     mrope: Option<crate::kernels_cuda::Tensor>,
     marks: Option<crate::kernels_cuda::Tensor>,
+    ends: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
     slots: std::sync::Arc<SlotTable>,
@@ -586,6 +587,14 @@ impl FireCtx<'_> {
             Some(
                 self.inputs
                     .stage_image_marks(self.device.stream(), &p.image_marks)?,
+            )
+        };
+        let ends = if p.picture_ends.is_empty() {
+            None
+        } else {
+            Some(
+                self.inputs
+                    .stage_picture_ends(self.device.stream(), &p.picture_ends)?,
             )
         };
         let group_masks = self.inputs.stage_group_masks(
@@ -867,6 +876,7 @@ impl FireCtx<'_> {
             voxels,
             mrope,
             marks,
+            ends,
             group_masks,
             inputs,
             slots,
@@ -954,6 +964,7 @@ impl FireCtx<'_> {
             patch_grids: staged.patches.as_ref().map(|seats| seats.grids),
             mrope_positions: staged.mrope,
             image_marks: staged.marks,
+            picture_ends: staged.ends,
             grid: staged.voxels.as_ref().map(|seats| seats.grid),
             token_grid: staged.voxels.as_ref().and_then(|seats| seats.token_grid),
             voxels: staged

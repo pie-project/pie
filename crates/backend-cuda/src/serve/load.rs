@@ -3007,6 +3007,12 @@ impl Shell {
                 poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
             )
         });
+        let ends_seat = boot.trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                poem_ir::Def::Input(poem_ir::RuntimeInput::PictureEnds)
+            )
+        });
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
@@ -3055,6 +3061,7 @@ impl Shell {
             patch_seat,
             mrope_seat,
             marks_seat,
+            ends_seat,
             &feeds.seats(),
             feeds.selections.len(),
             !mask_read.is_empty() || !wide.is_empty(),
@@ -3207,6 +3214,7 @@ impl Shell {
             patch_seat,
             mrope_seat,
             marks_seat,
+            ends_seat,
             drops_patch_rows,
             towered: compiled_towered,
             patch_fold,

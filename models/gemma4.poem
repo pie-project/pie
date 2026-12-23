@@ -54,6 +54,10 @@ def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
     head_dim = c.global_head_dim if is_global else c.head_dim
     kv_heads = c.global_kv_heads if is_global else c.kv_heads
     win = None if is_global else c.window
+    # A picture's rows read one another both ways on a sliding layer, where
+    # the size's pictures do so.
+    t = getattr(c, "vision", None)
+    pictures = not is_global and t != None and getattr(t, "both_ways", False)
     theta = c.theta_global if is_global else c.theta_local
     q_w = c.q_heads * head_dim
     kv_w = kv_heads * head_dim
@@ -98,6 +102,7 @@ def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
                 window = win,
                 mask = True,
                 scores = is_global,
+                pictures = pictures,
             )
         return s.o(a)
 
@@ -758,7 +763,10 @@ SIZES = {
         softcap = 30.0,
         norm_eps = 1e-6,
         # No tower: 48-pixel patches embedded straight onto the trunk.
+        # Its pictures read one another both ways on sliding layers
+        # (`use_bidirectional_attention: "vision"`).
         vision = struct(
+            both_ways = True,
             embedder = True,
             hidden = 3840,
             patch = 48,
@@ -791,6 +799,7 @@ SIZES = {
         norm_eps = 1e-6,
         moe = struct(experts = 128, top_k = 8, inter = 704),
         vision = struct(
+            both_ways = True,
             depth = 27,
             hidden = 1152,
             heads = 16,
@@ -844,6 +853,7 @@ SIZES = {
         softcap = 30.0,
         norm_eps = 1e-6,
         vision = struct(
+            both_ways = True,
             depth = 27,
             hidden = 1152,
             heads = 16,

@@ -203,6 +203,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
@@ -268,6 +269,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -334,6 +336,7 @@ impl Run<'_> {
             // landed where the row's sinks read it (Inkling 2's), else not
             // (Inkling 1's).
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -369,6 +372,7 @@ impl Run<'_> {
                 lse.map(|lse| self.tensor(lse)).transpose()?,
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -448,6 +452,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // A selection's arm reads no per-lane mask: a lane stating
                 // one on a class reading it in no other arm is refused
@@ -482,6 +487,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -551,6 +557,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
                 ahead,
                 kv_heads: _,
                 causal,
@@ -586,6 +593,7 @@ impl Run<'_> {
                 &|rows, width| self.partials_for(rows, width),
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
@@ -640,6 +648,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
                 ahead,
                 kv_heads: _,
                 causal,
@@ -675,6 +684,7 @@ impl Run<'_> {
                 self.tuning(),
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,

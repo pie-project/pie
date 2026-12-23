@@ -76,16 +76,20 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
         let lane = u32::try_from(rows / lanes).unwrap_or(u32::MAX).max(1);
         let seated = match input.rows {
             Some(RowCount::Most(most)) => RowCount::Most(most.min(lane)),
-            Some(RowCount::Unbounded(most)) => {
-                RowCount::Most(most.map_or(lane, |most| most.min(lane)))
-            }
+            // What refuses nothing by its statement serves what is seated.
+            Some(RowCount::Sized(_) | RowCount::Unbounded) => RowCount::Most(lane),
             Some(RowCount::Tiled { most, tile }) => RowCount::Tiled {
                 most: most.min(lane),
                 tile,
             },
-            Some(RowCount::MultipleUpTo { multiple, most }) => RowCount::MultipleUpTo {
+            Some(RowCount::MultipleUpTo {
                 multiple,
-                most: most.min(lane),
+                most,
+                sized,
+            }) => RowCount::MultipleUpTo {
+                multiple,
+                most: if sized { lane } else { most.min(lane) } / multiple.max(1) * multiple,
+                sized: false,
             },
             _ => continue,
         };
@@ -230,16 +234,18 @@ mod tests {
             stated(RowCount::Most(100), None),
             stated(RowCount::Most(5000), Some(2)),
             stated(tiled(5000), None),
-            stated(RowCount::Unbounded(None), None),
+            stated(RowCount::Unbounded, None),
+            stated(RowCount::Sized(100), None),
             stated(RowCount::Exact(7), None),
         ];
-        state_seats(&mut inputs, &[0, 1, 2, 3, 4].map(|id| (id, 1000)));
+        state_seats(&mut inputs, &[0, 1, 2, 3, 4, 5].map(|id| (id, 1000)));
         assert_eq!(
             inputs.map(|input| input.rows.unwrap()),
             [
                 RowCount::Most(100),
                 RowCount::Most(500),
                 tiled(1000),
+                RowCount::Most(1000),
                 RowCount::Most(1000),
                 RowCount::Exact(7),
             ]

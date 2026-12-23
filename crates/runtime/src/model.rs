@@ -458,6 +458,11 @@ impl Model {
         self.facts.split_picture_rows
     }
 
+    /// The model's pictures read their own rows ahead (`inputs.picture_ends()`).
+    pub(crate) fn picture_ceilings(&self) -> bool {
+        self.facts.picture_ceilings
+    }
+
     /// The names the model gives its tokenizers, those it was started without
     /// among them: none for a model that reads no text.
     pub fn tokenizer_names(&self) -> impl Iterator<Item = &String> {
