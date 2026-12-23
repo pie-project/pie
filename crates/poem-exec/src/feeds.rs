@@ -670,7 +670,11 @@ pub fn lane_classes(
                         .filter(|(_, readers)| readers.contains(class))
                         .map(|(rows, _)| *rows)
                         .max();
-                    let most = stated.map(|whole| whole.most).max().flatten();
+                    // (the longest stated, none where one states no length:
+                    // it reads all a lane's rows)
+                    let most = stated
+                        .map(|whole| whole.most)
+                        .try_fold(0, |longest, most| most.map(|most| longest.max(most)));
                     lanes.map(|lanes| poem_ir::WholePass {
                         lanes,
                         positions: table.or(most),
