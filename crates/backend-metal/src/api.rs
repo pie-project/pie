@@ -1023,6 +1023,7 @@ impl Engine for Metal {
                     },
                     &DeviceProfile::default(),
                     room.min(one_buffer.saturating_sub(uncounted)),
+                    beside / 4,
                     u64::from(frames_in_flight.max(1)),
                     MIN_FITTED_FORWARD_TOKENS,
                 )
@@ -1123,10 +1124,10 @@ impl Engine for Metal {
                         least: needed,
                     })
                     | Fault::DoesNotFit { needed, room, .. },
-                ) if voxels.min(most_voxels) > 0 => {
+                ) if voxels > 0 && voxels <= most_voxels => {
                     // A segment more: the span ends on a whole one.
                     let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
-                    most_voxels = voxels.min(most_voxels).saturating_sub(lacked);
+                    most_voxels = voxels.saturating_sub(lacked);
                     tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
                 }
                 Err(

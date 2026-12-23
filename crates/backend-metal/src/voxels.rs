@@ -5,6 +5,7 @@
 
 use poem_compiler::arena::voxel_ceilings;
 use poem_compiler::{Budgets, CompiledModel, DeviceProfile, VoxelLadder};
+use poem_exec::feeds::VoxelNeed;
 use poem_ir::{Def, RuntimeInput, Trace, ValueId};
 
 use crate::error::Result;
@@ -110,12 +111,14 @@ pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
 /// further than `least`, then they shrink together, at the top that keeps
 /// the most. With the bytes the fitted rows take, 0 where none were fitted. A class that states
 /// nothing is sized to half the room: nothing says what it needs, and the
-/// rest is the cache's.
+/// rest is the cache's. One its program lets be read in tiles takes `tiled`
+/// bytes at most, and never less than a tile.
 pub fn fit(
     trace: &Trace,
     mut budgets: Budgets,
     profile: &DeviceProfile,
     room: u64,
+    tiled: u64,
     frames: u64,
     least: u32,
 ) -> Result<(Budgets, u64)> {
@@ -133,24 +136,10 @@ pub fn fit(
     )?;
     let needs = poem_exec::feeds::voxel_needs(trace, &plan);
     let silent = needs.iter().any(|class| class.need.is_none());
-    // Each class's widest voxel value rows: its need of a fire of `tokens`,
-    // `scale` of it, grown; `unstated` for a class that states none.
-    let rows = |tokens: u32, scale: f64, unstated: u32| {
-        let mut rows = vec![0u32; plan.classes.classes.len()];
-        for class in &needs {
-            let (n, d) = plan
-                .voxel_growth
-                .get(class.class)
-                .copied()
-                .unwrap_or((1, 1));
-            rows[class.class] = class.need.map_or(unstated, |need| {
-                let grown = (need.voxels(tokens, 1) * u64::from(n)).div_ceil(u64::from(d.max(1)));
-                u32::try_from((grown as f64 * scale) as u64)
-                    .unwrap_or(u32::MAX)
-                    .max(1)
-            });
-        }
-        ladder.clone().with_class_rows(rows)
+    let grown = |class: usize, rows: u64| {
+        let (n, d) = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+        let grown = (rows * u64::from(n)).div_ceil(u64::from(d.max(1)));
+        u32::try_from(grown).unwrap_or(u32::MAX).max(1)
     };
     let bytes = |tokens: u32, at: VoxelLadder| {
         let at = Budgets {
@@ -165,6 +154,44 @@ pub fn fit(
             plan.arena.bytes.saturating_add(staged * frames)
         })
     };
+    // The rows each class read in tiles is held between: a tile, and what
+    // `tiled` bytes hold.
+    let tiles: Vec<Option<(u32, u32)>> = (needs.iter())
+        .map(|class| {
+            let Some(VoxelNeed::Tiled { most, tile }) = class.need else {
+                return None;
+            };
+            let (most, tile) = (grown(class.class, most), grown(class.class, tile));
+            let alone = |rows: u32| {
+                let mut at = vec![1u32; plan.classes.classes.len()];
+                at[class.class] = rows;
+                bytes(least, ladder.clone().with_class_rows(at))
+            };
+            let tile = tile.min(most);
+            let cap = if alone(most) <= tiled {
+                most
+            } else {
+                poem_compiler::voxels_within(tiled, tile, alone).min(most)
+            };
+            Some((tile, cap))
+        })
+        .collect();
+    // Each class's widest voxel value rows: its need of a fire of `tokens`,
+    // `scale` of it, grown; `unstated` for a class that states none.
+    let rows = |tokens: u32, scale: f64, unstated: u32| {
+        let mut rows = vec![0u32; plan.classes.classes.len()];
+        for (class, tiles) in needs.iter().zip(&tiles) {
+            let scaled = |rows: u32| ((f64::from(rows) * scale) as u32).max(1);
+            rows[class.class] = match (class.need, tiles) {
+                (_, &Some((tile, cap))) => scaled(cap).max(tile),
+                (Some(need), None) => scaled(grown(class.class, need.voxels(tokens, 1))),
+                (None, None) => unstated,
+            };
+        }
+        ladder.clone().with_class_rows(rows)
+    };
+    // (the room is no less than the tiles take: the rest share it)
+    let room = room.max(bytes(least, rows(least, 0.0, floor)));
     let mut rungs = vec![budgets.tokens.max_tokens];
     while let Some(next) = rungs
         .last()
@@ -253,5 +280,31 @@ mod tests {
                 RowCount::Exact(7),
             ]
         );
+    }
+
+    /// A decode its program reads in tiles is seated between a tile and what
+    /// its share holds, and leaves the denoiser, which no tile cuts, whole.
+    #[test]
+    fn a_class_read_in_tiles_is_held_to_its_share_and_no_other_is() {
+        const GB: u64 = 1 << 30;
+        let trace = poem_compiler::catalog::parse("z_image-bf16-kv-bf16")
+            .expect("the catalog holds it")
+            .trace(poem_ir::Platform::Metal);
+        let seated = |tiled: u64| {
+            let budgets = Budgets {
+                voxels: VoxelLadder::of(&trace, None, None, 1),
+                ..Budgets::of(poem_compiler::Budget::new(1, 4096))
+            };
+            let profile = DeviceProfile::default();
+            let (fitted, _) = fit(&trace, budgets, &profile, 100 * GB, tiled, 1, 512).unwrap();
+            fitted.voxels.unwrap().class_rows
+        };
+        let (whole, cut, least) = (seated(100 * GB), seated(4 * GB), seated(0));
+        assert!(least <= cut && cut < whole, "{whole:?} {cut:?} {least:?}");
+        for ((&whole, &cut), &least) in whole.iter().zip(&cut).zip(&least) {
+            assert!(least <= cut && cut <= whole);
+            // a tile is a quarter of its largest picture
+            assert!(least == whole || least == whole / 4, "{least} of {whole}");
+        }
     }
 }
