@@ -53,8 +53,9 @@ impl Cap {
     /// less (a long prompt), a clip that fits beside its prompt with a slot
     /// and a token to spare is heard whole (none: no bound), its
     /// transcript what room is left, rather than in slivers; one that does
-    /// not is cut at that bound, where it is a second, and refused, naming
-    /// the room, where it is none.
+    /// not is refused, naming the context, the prompt's tokens and the
+    /// longest prompt that leaves pieces of [`SHORTEST`](crate::cut::SHORTEST)
+    /// seconds: pieces of a second or a few would cut most words in two.
     pub fn seconds_beside(
         self,
         room: usize,
@@ -69,12 +70,20 @@ impl Cap {
         if prompt + clip_rows + 2 <= room {
             return Ok(None);
         }
-        if seconds > 0 {
-            return Ok(Some(seconds));
-        }
+        let shortest = crate::cut::SHORTEST as usize;
+        let room_for = (0..prompt)
+            .rev()
+            .find(|&p| self.seconds_within(room, p + 1 + per_second, per_second) >= shortest);
+        let shorter = match room_for {
+            Some(p) => {
+                format!("a prompt of at most {p} tokens leaves room for pieces of {shortest} s")
+            }
+            None => format!("no prompt leaves room for pieces of {shortest} s"),
+        };
         Err(format!(
-            "the prompt is {prompt} tokens and the clip {clip_rows} audio rows: past the \
-             {room}-token context this model serves, with no room left for a transcript"
+            "the prompt is {prompt} tokens and the clip {clip_rows} audio rows, past the \
+             {room}-token context this model serves, and beside the prompt a piece of it \
+             would be {seconds} s: {shorter}"
         ))
     }
 }
@@ -125,12 +134,16 @@ mod tests {
         // but the clip fits whole and writes into the 506 left.
         assert_eq!(Cap::Most(512).seconds_beside(4096, 3550, 13, 39), Ok(None));
         assert_eq!(Cap::Most(512).seconds_beside(4096, 3580, 13, 39), Ok(None));
-        // A long clip past the room beside a long prompt: cut where a
-        // second fits, refused where none does.
-        assert_eq!(
-            Cap::Most(512).seconds_beside(4096, 3550, 13, 900),
-            Ok(Some(1))
-        );
+        // A 69 s clip past the room beside that prompt: not 69 pieces of a
+        // second each, but refused, naming the context and the prompt that
+        // leaves 10 s pieces: (4096 - 1 - 13 - 512 - 130).
+        let refused = Cap::Most(512)
+            .seconds_beside(4096, 3550, 13, 900)
+            .unwrap_err();
+        assert!(refused.contains("4096-token context"), "{refused}");
+        assert!(refused.contains("prompt is 3550 tokens"), "{refused}");
+        assert!(refused.contains("at most 3440 tokens"), "{refused}");
+        assert_eq!(Cap::Most(512).seconds_within(4096, 3440 + 1 + 13, 13), 10);
         assert_eq!(within(512, 4096, 3550 + 39), 506);
         // Stopped at that room, short of the release's cap: a cut, never a
         // whole transcript.
