@@ -3101,6 +3101,159 @@
         }
       }
     },
+    "deepseek/v41": {
+      "bos": {
+        "literal": "<｜begin▁of▁sentence｜>"
+      },
+      "stops": [
+        "<｜end▁of▁sentence｜>"
+      ],
+      "optional_stops": [
+        "<|EOT|>"
+      ],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜System｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜></think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜></think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "gemma/gemma2": {
       "bos": {
         "literal": "<bos>"

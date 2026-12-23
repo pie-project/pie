@@ -36,6 +36,7 @@ pub const NAMES: &[&str] = &[
     "deepseek/r1_distill",
     "deepseek/v3",
     "deepseek/v4",
+    "deepseek/v41",
     "gemma/gemma2",
     "gemma/gemma3",
     "gemma/gemma4",
