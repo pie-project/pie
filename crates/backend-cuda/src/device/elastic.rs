@@ -985,6 +985,10 @@ pub struct Range {
     /// The bytes from the range's start a committed segment backs at most:
     /// past them a segment backs nothing ([`Range::limit`]).
     limit: u64,
+    /// The bytes from the range's start the committed segments back: as
+    /// far as they reach under the limit they were backed at, which a
+    /// limit raised since leaves short of what they reach under it.
+    backed: u64,
     /// The most bytes the committed segments have backed, the held spans
     /// apart.
     segment_high: u64,
@@ -1022,6 +1026,7 @@ impl Range {
             committed: 0,
             held: Vec::new(),
             limit: u64::MAX,
+            backed: 0,
             segment_high: 0,
             parted: (u64::MAX, 0),
             deferred: !mapped_on_demand(),
@@ -1129,11 +1134,8 @@ impl Range {
     /// The bytes the committed segments back, the held span apart.
     #[must_use]
     pub fn segment_bytes_committed(&self) -> u64 {
-        let bottom = (u64::from(self.committed) * self.segment_bytes)
-            .min(self.arena.max_bytes)
-            .min(self.limit);
         self.arena
-            .units_of(&Want::Ranges(laid(bottom, self.parted).to_vec()))
+            .units_of(&Want::Ranges(laid(self.backed, self.parted).to_vec()))
             .len() as u64
             * self.arena.map_unit
     }
@@ -1155,10 +1157,24 @@ impl Range {
         self.arena.span(offset, len)
     }
 
+    /// The bytes from the range's start `segments` segments reach under
+    /// the limit of now.
+    fn bottom(&self, segments: u32) -> u64 {
+        (u64::from(segments) * self.segment_bytes)
+            .min(self.arena.max_bytes)
+            .min(self.limit)
+    }
+
+    /// Whether the committed segments back all they reach under the limit
+    /// of now: not where it was raised since and nothing backed the rest.
+    #[must_use]
+    pub fn committed_backed(&self) -> bool {
+        self.backed >= self.bottom(self.committed)
+    }
+
     /// What the range backs with `segments` committed and `held` held.
     fn wanted(&self, segments: u32, held: &[(u64, u64)]) -> Want {
-        let bytes = self.arena.max_bytes.min(self.limit);
-        let bottom = (u64::from(segments) * self.segment_bytes).min(bytes);
+        let bottom = self.bottom(segments);
         Want::Ranges(
             laid(bottom, self.parted)
                 .into_iter()
@@ -1261,20 +1277,37 @@ impl Range {
         }
         if outcome == Commit::Committed {
             self.held = held;
+            // What the committed segments reach under the limit of now is
+            // backed with the span.
+            let before = self.backed;
+            self.backed = before.max(self.bottom(self.committed));
+            self.fill_unwritten(before, self.backed)?;
         }
         Ok(outcome)
     }
 
-    /// Backs the first `segments` segments; those already backed stay.
+    /// Backs the first `segments` segments, under the limit of now; those
+    /// already backed stay, and so do the segments committed past
+    /// `segments`. A limit raised since the committed ones were backed has
+    /// them back the rest, at the same count; nothing is asked of the pool
+    /// where all they reach is backed, and a lowered limit gives nothing
+    /// back ([`Range::release_segments`] does). More segments than the
+    /// range holds is refused.
     pub fn commit_segments(&mut self, pool: &mut PhysicalPool, segments: u32) -> Result<Commit> {
         // A size-only walk backs nothing (`crate::sizing`).
         if crate::sizing::active() {
             return Ok(Commit::Committed);
         }
-        let segments = segments.min(self.segments());
-        if segments <= self.committed {
-            return Ok(Commit::Committed);
+        if segments > self.segments() {
+            return Err(Fault::program(
+                "device::elastic",
+                format!(
+                    "a commit of {segments} segments, of a range of {}",
+                    self.segments()
+                ),
+            ));
         }
+        let segments = segments.max(self.committed);
         let want = self.wanted(segments, &self.held);
         let mut targets = [Target {
             arena: &mut self.arena,
@@ -1282,34 +1315,36 @@ impl Range {
         }];
         let outcome = commit_atomically(pool, &mut targets)?;
         if outcome == Commit::Committed {
-            let bottom = |segments: u32| {
-                (u64::from(segments) * self.segment_bytes)
-                    .min(self.arena.max_bytes)
-                    .min(self.limit)
-            };
-            let before = bottom(self.committed);
-            let after = bottom(segments);
+            let before = self.backed;
+            let after = self.bottom(segments).max(before);
+            self.backed = after;
             self.committed = segments;
             self.segment_high = self.segment_high.max(self.segment_bytes_committed());
-            // `unwritten-nan`: what the segments back anew holds NaN until a
-            // kernel writes it.
-            // (A flat range's one allocation is filled whole as it is made.)
-            if crate::serve::diag::on().unwritten_nan && mapped_on_demand() {
-                let [low, high] = laid(after, self.parted);
-                let [was_low, was_high] = laid(before, self.parted);
-                // Each piece grows at its end, from what it held.
-                for ((at, len), (_, was)) in [(low, was_low), (high, was_high)] {
-                    if len > was {
-                        crate::device::fill_span(
-                            self.span(at + was, len - was)?,
-                            usize::try_from(len - was).unwrap_or(0),
-                            0xFF,
-                        )?;
-                    }
-                }
-            }
+            self.fill_unwritten(before, after)?;
         }
         Ok(outcome)
+    }
+
+    /// `unwritten-nan`: what the segments back anew, from `before` bytes
+    /// of them to `after`, holds NaN until a kernel writes it. (A flat
+    /// range's one allocation is filled whole as it is made.)
+    fn fill_unwritten(&self, before: u64, after: u64) -> Result<()> {
+        if after <= before || !crate::serve::diag::on().unwritten_nan || !mapped_on_demand() {
+            return Ok(());
+        }
+        let [low, high] = laid(after, self.parted);
+        let [was_low, was_high] = laid(before, self.parted);
+        // Each piece grows at its end, from what it held.
+        for ((at, len), (_, was)) in [(low, was_low), (high, was_high)] {
+            if len > was {
+                crate::device::fill_span(
+                    self.span(at + was, len - was)?,
+                    usize::try_from(len - was).unwrap_or(0),
+                    0xFF,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Gives back every segment past the first `segments`: the units only
@@ -1325,6 +1360,7 @@ impl Range {
             .target_units(&self.wanted(segments, &self.held))?;
         self.arena.shrink_to(pool, &keep);
         self.committed = segments;
+        self.backed = self.backed.min(self.bottom(segments));
         Ok(())
     }
 
@@ -1333,6 +1369,7 @@ impl Range {
     pub fn release_all(&mut self, pool: &mut PhysicalPool) {
         self.arena.shrink_to(pool, &[]);
         self.committed = 0;
+        self.backed = 0;
         self.held.clear();
     }
 
@@ -1350,6 +1387,7 @@ impl Range {
     pub fn unhold(&mut self) {
         debug_assert!(self.flat_allocated());
         self.committed = 0;
+        self.backed = 0;
         self.held.clear();
     }
 }
@@ -1604,6 +1642,7 @@ mod tests {
             committed: 0,
             held: Vec::new(),
             limit: u64::MAX,
+            backed: 0,
             segment_high: 0,
             parted: (u64::MAX, 0),
             deferred: false,
@@ -1683,6 +1722,120 @@ mod tests {
         assert!(range.part(2 * SEGMENT * CHUNK, CHUNK).is_ok());
     }
 
+    /// Marks `chunks` of `range` backed, as the device's maps leave them.
+    #[cfg(not(feature = "device"))]
+    fn mapped(range: &mut Range, chunks: std::ops::Range<usize>) {
+        for unit in chunks {
+            range.arena.units[unit] = Some(1);
+        }
+    }
+
+    /// A warm-up backs segment 0 under a limit of 29 of its 68 chunks; the
+    /// fit raises the limit to the segment's end and asks the one segment
+    /// again: the 39 chunks past the old limit are asked of the pool, not
+    /// answered as backed (the runtime then placed pages in them, unbacked).
+    /// Once they are, the same ask asks nothing; a lowered limit gives
+    /// nothing back; more segments than the range holds are refused.
+    // A device build reads the card for the pool's room at a commit.
+    #[cfg(not(feature = "device"))]
+    #[test]
+    fn a_limit_raised_at_the_same_count_backs_the_rest() {
+        const CHUNK: u64 = LOGICAL_PAGE_BYTES;
+        let mut range = reserved(200 * CHUNK, 68 * CHUNK, CHUNK);
+        let mut pool = PhysicalPool::stated(1000 * CHUNK);
+        range.limit(29 * CHUNK);
+        mapped(&mut range, 0..29);
+        assert_eq!(
+            range.commit_segments(&mut pool, 1).unwrap(),
+            super::Commit::Committed
+        );
+        assert!(range.committed_backed());
+        assert_eq!(range.segment_bytes_committed(), 29 * CHUNK);
+        // The fit raises the limit; the pool has no spare page.
+        range.limit(68 * CHUNK);
+        assert!(
+            !range.committed_backed(),
+            "29 of 68 chunks back the segment"
+        );
+        assert_eq!(range.segment_bytes_committed(), 29 * CHUNK);
+        assert!(pool.try_reserve(1000));
+        pool.mark_committed(1000);
+        assert_eq!(
+            range.commit_segments(&mut pool, 1).unwrap(),
+            super::Commit::Exhausted {
+                growth: 39,
+                spare: 0
+            },
+            "the chunks past the old limit are asked"
+        );
+        // Asked for fewer than are committed, still all of the committed.
+        assert!(matches!(
+            range.commit_segments(&mut pool, 0).unwrap(),
+            super::Commit::Exhausted { growth: 39, .. }
+        ));
+        // Backed, the same ask asks nothing of the pool.
+        mapped(&mut range, 29..68);
+        assert_eq!(
+            range.commit_segments(&mut pool, 1).unwrap(),
+            super::Commit::Committed
+        );
+        assert!(range.committed_backed());
+        assert_eq!(range.segment_bytes_committed(), 68 * CHUNK);
+        assert_eq!(pool.committed_pages(), 1000);
+        // A lowered limit at the same count gives nothing back.
+        range.limit(10 * CHUNK);
+        assert_eq!(
+            range.commit_segments(&mut pool, 1).unwrap(),
+            super::Commit::Committed
+        );
+        assert_eq!(range.committed_segments(), 1);
+        assert_eq!(range.segment_bytes_committed(), 68 * CHUNK);
+        assert!((0..68).all(|unit| !range.arena.unbacked(unit)));
+        assert!(
+            range
+                .commit_segments(&mut pool, range.segments() + 1)
+                .is_err()
+        );
+    }
+
+    /// A fit that keeps chunks back (stated past fitted) asks only the
+    /// segments wholly under the fitted chunks, here one of 68, while the
+    /// pool is stated into segment 2: the limit raised to the stated chunks
+    /// has that segment backed whole, and the span held at the boundary
+    /// backs it too where it is held first.
+    // A device build reads the card for the pool's room at a commit.
+    #[cfg(not(feature = "device"))]
+    #[test]
+    fn a_pool_stated_past_its_fit_backs_its_first_segment_whole() {
+        const CHUNK: u64 = LOGICAL_PAGE_BYTES;
+        let (fitted, stated) = (100u64, 140u64);
+        let mut range = reserved(200 * CHUNK, 68 * CHUNK, CHUNK);
+        let mut pool = PhysicalPool::stated(1000 * CHUNK);
+        range.limit(29 * CHUNK);
+        mapped(&mut range, 0..29);
+        range.commit_segments(&mut pool, 1).unwrap();
+        range.limit(stated * CHUNK);
+        assert_eq!(fitted / 68, 1, "one segment wholly under the fitted chunks");
+        assert!(pool.try_reserve(1000));
+        pool.mark_committed(1000);
+        assert!(matches!(
+            range.commit_segments(&mut pool, 1).unwrap(),
+            super::Commit::Exhausted { growth: 39, .. }
+        ));
+        // Backed by the boundary's hold instead, the segment counts backed.
+        mapped(&mut range, 29..68);
+        mapped(&mut range, 136..140);
+        assert_eq!(
+            range
+                .hold(&mut pool, 136 * CHUNK, 4 * CHUNK, false)
+                .unwrap(),
+            super::Commit::Committed
+        );
+        assert!(range.committed_backed());
+        assert_eq!(range.segment_bytes_committed(), 68 * CHUNK);
+    }
+
+    #[test]
     fn a_partial_page_is_a_whole_page() {
         assert_eq!(pages_for_bytes(0), 0);
         assert_eq!(pages_for_bytes(1), 1);
