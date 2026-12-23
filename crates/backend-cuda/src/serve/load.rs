@@ -1162,35 +1162,41 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             _ => false,
         }
     };
-    let (net_top, mut own_top) = (
-        derive_voxels.then(|| top_of(true, false)),
+    // A stated size the stated plan would lose at the full run (it refuses the
+    // card) is kept, where it can be, at the widest narrower run that holds
+    // it, no narrower than the least (`gemm::ANCHOR_WORKING_BYTES`).
+    let at_run = |mut own_top: Result<_>, cut: bool| {
+        anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed);
+        if derive_voxels {
+            let least = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
+            let mut run = most_run;
+            while matches!(own_top, Err(Fault::Card(_))) && run > least {
+                run = (run / 2).max(least);
+                anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+                own_top = top_of(false, cut);
+            }
+            match &own_top {
+                Ok(_) if run < most_run => tracing::info!(
+                    "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the \
+                     stated fit refuses the card at any wider run",
+                    run >> 20,
+                    most_run >> 20,
+                ),
+                Ok(_) => {}
+                Err(_) => anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed),
+            }
+        }
+        own_top
+    };
+    let net_top = derive_voxels.then(|| top_of(true, false));
+    let mut own_top = at_run(
         match tried {
             Some(top) if cut => top,
             _ => top_of(false, false),
         },
+        cut,
     );
-    // A stated size the stated plan would lose at the full run (it refuses the
-    // card) is kept, where it can be, at the widest narrower run that holds
-    // it, no narrower than the least (`gemm::ANCHOR_WORKING_BYTES`).
-    if derive_voxels {
-        let least = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
-        let mut run = most_run;
-        while matches!(own_top, Err(Fault::Card(_))) && run > least {
-            run = (run / 2).max(least);
-            anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
-            own_top = top_of(false, cut);
-        }
-        match &own_top {
-            Ok(_) if run < most_run => tracing::info!(
-                "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the \
-                 stated fit refuses the card at any wider run",
-                run >> 20,
-                most_run >> 20,
-            ),
-            Ok(_) => {}
-            Err(_) => anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed),
-        }
-    }
+    let mut cut = cut;
     let net_top = match net_top {
         Some(top) => {
             let (tokens, weighed, after_weights, banks, room_line) = top?;
@@ -1198,44 +1204,50 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         None => None,
     };
-    // (the stated fit refusing where the uniform fit fits: why, said with it)
-    let mut refused_own: Option<String> = None;
-    let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
-        (Ok(top), _) => top,
-        (Err(Fault::Card(why)), Some(net)) => {
-            refused_own = Some(why);
-            net.clone()
-        }
-        (Err(fault), _) => return Err(fault),
-    };
-    // The derived voxel rung's room is still the configured share of the
-    // card past the weights (`engine.working_set_percent`), less one
-    // sequence's cache.
-    let share = after_weights / 100 * u64::from(engine.working_set_percent);
-    // (shared: a picture's lane short of its whole grows it, from the
-    // cache, by what it misses; see the split)
-    let voxel_room = std::sync::atomic::AtomicU64::new({
-        let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
-        let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
-        share.min(after_weights.saturating_sub(cache))
-    });
-    let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
-    // One sequence of `tokens`' cache, and a picture's prompts: its texts'
-    // sequences summed (none where it reads no text whole), each at its
-    // stated length, else the served context, past which no text encoder's
-    // sequence runs (`texts`).
-    let sequence = |tokens: u32| -> Result<u64> {
-        let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
-        crate::store::least_sequence_bytes(&boot.trace, paging)
-    };
-    let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
-        lengths
-            .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
-            .transpose()
-    };
-    // (the text the stated fit's whole lane rides at, once it is fitted)
-    let own_riding = std::sync::atomic::AtomicU64::new(0);
-    let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
+    // The token rule's top is a candidate, not a decision: where the stated
+    // fit at it is not taken (the uniform fit serves more, or it refuses
+    // the card), the stated fit at the widest rung the room holds is fitted
+    // and compared as a load keeping no cache is; only that losing serves
+    // the uniform fit.
+    let (tokens, voxels, slots, seated, net_taken, text, weighed, banks) = loop {
+        // (the stated fit refusing where the uniform fit fits: why, said with it)
+        let mut refused_own: Option<String> = None;
+        let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
+            (Ok(top), _) => top,
+            (Err(Fault::Card(why)), Some(net)) => {
+                refused_own = Some(why);
+                net.clone()
+            }
+            (Err(fault), _) => return Err(fault),
+        };
+        // The derived voxel rung's room is still the configured share of the
+        // card past the weights (`engine.working_set_percent`), less one
+        // sequence's cache.
+        let share = after_weights / 100 * u64::from(engine.working_set_percent);
+        // (shared: a picture's lane short of its whole grows it, from the
+        // cache, by what it misses; see the split)
+        let voxel_room = std::sync::atomic::AtomicU64::new({
+            let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+            let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
+            share.min(after_weights.saturating_sub(cache))
+        });
+        let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
+        // One sequence of `tokens`' cache, and a picture's prompts: its texts'
+        // sequences summed (none where it reads no text whole), each at its
+        // stated length, else the served context, past which no text encoder's
+        // sequence runs (`texts`).
+        let sequence = |tokens: u32| -> Result<u64> {
+            let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
+            crate::store::least_sequence_bytes(&boot.trace, paging)
+        };
+        let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
+            lengths
+                .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
+                .transpose()
+        };
+        // (the text the stated fit's whole lane rides at, once it is fitted)
+        let own_riding = std::sync::atomic::AtomicU64::new(0);
+        let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
@@ -1677,135 +1689,37 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     );
     Ok((tokens, voxels, stated_classes, seated))
     };
-    // A fit as the load serves it: the cache room it leaves, the sequences
-    // it seats and the clips a fire carries (fitted to that room where the
-    // profile states no slots), and what a request can be refused on under
-    // it ([`net::Served`]).
-    type Seated = Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)>;
-    let served_of = |tokens: u32,
-                     mut voxels: Option<poem_compiler::VoxelLadder>,
-                     working: &dyn Fn(u32, &Option<poem_compiler::VoxelLadder>) -> u64,
-                     after_weights: u64,
-                     classes: &[VoxelClass],
-                     seated: &Seated,
-                     seat: Option<u32>,
-                     text: u64| {
-        let room = {
-            let seat = voxels.as_ref().map_or(0, |_| seat_of(tokens, &voxels));
-            after_weights
-                .saturating_sub(working(tokens, &voxels))
-                .saturating_sub(seat)
-        };
-        let slots = if boot.slots == 0 {
-            poem_compiler::fit_frame_slots(
-                &boot.trace,
-                voxels.as_mut(),
-                room,
-                engine::fit::least_state_slots(1),
-                boot.runahead.frames_in_flight,
-            )
-        } else {
-            boot.slots
-        };
-        let rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
-            let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
-            (0..count)
-                .map(|class| {
-                    (ladder.class_rows.get(class).copied())
-                        .filter(|&rows| rows > 0)
-                        .unwrap_or(ladder.max_voxels)
-                })
-                .collect()
-        });
-        let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated, text);
-        let served = net::Served {
-            readings: net::readings(
-                classes,
-                &lanes,
-                &boot.trace.inputs,
-                tokens,
-                match lane_tokens(classes, &boot.trace.inputs, LANE_SCALE) {
-                    0 => 0,
-                    patches => patches + text,
-                },
-                seat,
-            ),
-            lanes,
-            slots,
-            clips: voxels.as_ref().map_or(0, |ladder| ladder.max_clips),
-            context: boot.context,
-            room,
-        };
-        (voxels, slots, served)
-    };
-    // The uniform fit: every voxel class at the one rung of rows `R`
-    // that fits beside the uniform top, its working set at the scratch it
-    // counts, no input seated past what its program states.
-    let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
-        {
-            let _net = tracing::info_span!("uniform").entered();
-            let (classes, _, lengths, _, silent_passes, text, bounds) = classes_at(*tokens)?;
-            let lengths = texts(&lengths);
-            let share = after_weights / 100 * u64::from(engine.working_set_percent);
-            let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
-            let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
-            let room = share.min(after_weights.saturating_sub(cache));
-            let ladder = voxels.clone().ok_or_else(|| {
-                Fault::program("serve::load", "a derived voxel fit states no ladder")
-            })?;
-            let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
-                let at = Some(bounded(ladder.clone().at(rows), &bounds, &classes));
-                net_working(*tokens, &at).saturating_add(seat_of(*tokens, &at))
-            })
-            .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
-            // (what the uniform plan's fire lays of its scratch, counted or not: the
-            // load's ledger at the uniform top and rows)
-            let at = Some(bounded(ladder.at(rows), &bounds, &classes));
-            let counted = net_working(*tokens, &at);
-            // (and the extras both plans take once armed, which the uniform fit's
-            // working set does not count: what it is compared by is what
-            // the uniform plan really leaves, its bodies held 0)
-            let extras = laid_by(*tokens, &at, true).map_or(0, |(.., extras)| extras);
-            let laid = match working(*tokens, &at) {
-                u64::MAX => counted.saturating_add(extras),
-                laid => laid,
+        // A fit as the load serves it: the cache room it leaves, the sequences
+        // it seats and the clips a fire carries (fitted to that room where the
+        // profile states no slots), and what a request can be refused on under
+        // it ([`net::Served`]).
+        type Seated = Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)>;
+        let served_of = |tokens: u32,
+                         mut voxels: Option<poem_compiler::VoxelLadder>,
+                         working: &dyn Fn(u32, &Option<poem_compiler::VoxelLadder>) -> u64,
+                         after_weights: u64,
+                         classes: &[VoxelClass],
+                         seated: &Seated,
+                         seat: Option<u32>,
+                         text: u64| {
+            let room = {
+                let seat = voxels.as_ref().map_or(0, |_| seat_of(tokens, &voxels));
+                after_weights
+                    .saturating_sub(working(tokens, &voxels))
+                    .saturating_sub(seat)
             };
-            // (the uniform plan's lane carries its text whole beside its patches: the
-            // most its denoiser's input states, else the context)
-            let text_rows = lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
-            let (voxels, slots, mut served) = served_of(
-                *tokens,
-                at,
-                &net_working,
-                *after_weights,
-                &classes,
-                &Vec::new(),
-                Some(boot.context),
-                text_rows,
-            );
-            // (what the pool takes of the uniform plan: its claim, as the uniform fit's
-            // own pool step sees it, before the scratch it leaves uncounted)
-            let claimed = served.room.saturating_sub(extras);
-            served.room = net::left_by_uniform(served.room, laid, counted);
-            let stated: Vec<(String, u32)> = (silent_passes.iter())
-                .filter_map(|pass| pass.stated.clone())
-                .collect();
-            served
-                .readings
-                .extend(net::whole_readings(&stated, *tokens));
-            // What fewer pages could turn away ([`net::pages_bar`]): a
-            // picture's prompts, its texts' lengths summed (each stated, or
-            // the context), a clip; else the uniform plan's sequences at the context.
-            // (the longest text a lane reads, which a plan cut short of it
-            // holds no request of: its prompts, each stated or the context)
-            let prompt = (picture_prompts(lengths.clone(), text, boot.context))
-                .and_then(|prompts| prompts.into_iter().max())
-                .unwrap_or(boot.context);
-            let picture = picture_of(picture_prompts(lengths, text, boot.context).as_deref())?;
-            let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
-            // (what the uniform plan seats a lane of each stated input, told its
-            // drivers where the uniform fit is taken, as the stated plan is)
-            let class_rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
+            let slots = if boot.slots == 0 {
+                poem_compiler::fit_frame_slots(
+                    &boot.trace,
+                    voxels.as_mut(),
+                    room,
+                    engine::fit::least_state_slots(1),
+                    boot.runahead.frames_in_flight,
+                )
+            } else {
+                boot.slots
+            };
+            let rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
                 let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
                 (0..count)
                     .map(|class| {
@@ -1815,352 +1729,475 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     })
                     .collect()
             });
-            let seated = net::uniform_seated(
-                &classes,
-                &class_rows,
-                *tokens,
-                &boot.trace.inputs,
-                text_rows,
-            );
-            Ok((
-                rows,
-                voxels,
+            let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated, text);
+            let served = net::Served {
+                readings: net::readings(
+                    classes,
+                    &lanes,
+                    &boot.trace.inputs,
+                    tokens,
+                    match lane_tokens(classes, &boot.trace.inputs, LANE_SCALE) {
+                        0 => 0,
+                        patches => patches + text,
+                    },
+                    seat,
+                ),
+                lanes,
                 slots,
-                served,
-                picture,
-                sequences,
-                silent_passes,
-                stated,
-                seated,
-                claimed,
-                prompt,
-                text_rows,
-            ))
-        }
-    };
-    let (net_fit, mut own) = beside(
-        (net_top.as_ref())
-            .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
-        own_fit,
-    );
-    // An input stating its largest (`most`, `made_for`) the stated plan does
-    // not seat whole at the full run is seated whole, where a narrower run
-    // does it, at the widest that does; where none does, the run stays
-    // full (a size not reached either way costs no runs). The top stays.
-    // A tiled input is served a tile at a time, its whole never at once:
-    // fewer of its rows seated is fewer tiles a fire, not a size refused.
-    if derive_voxels && refused_own.is_none() {
-        let cut = |own: &Result<(
-            u32,
-            Option<poem_compiler::VoxelLadder>,
-            Vec<VoxelClass>,
-            Seated,
-        )>| {
-            match own {
-                Ok((.., seated)) => (seated.iter())
-                    .find(|(_, stated, at)| {
-                        !matches!(stated, poem_ir::RowCount::Tiled { .. })
-                            && (stated.most())
-                                .is_some_and(|most| at.most().is_none_or(|at| at < most))
-                    })
-                    .and_then(|&(id, ..)| boot.trace.inputs.get(id))
-                    .map(|input| input.name.clone()),
-                Err(_) => None,
+                clips: voxels.as_ref().map_or(0, |ladder| ladder.max_clips),
+                context: boot.context,
+                room,
+            };
+            (voxels, slots, served)
+        };
+        // The uniform fit: every voxel class at the one rung of rows `R`
+        // that fits beside the uniform top, its working set at the scratch it
+        // counts, no input seated past what its program states.
+        let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
+            {
+                let _net = tracing::info_span!("uniform").entered();
+                let (classes, _, lengths, _, silent_passes, text, bounds) = classes_at(*tokens)?;
+                let lengths = texts(&lengths);
+                let share = after_weights / 100 * u64::from(engine.working_set_percent);
+                let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+                let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
+                let room = share.min(after_weights.saturating_sub(cache));
+                let ladder = voxels.clone().ok_or_else(|| {
+                    Fault::program("serve::load", "a derived voxel fit states no ladder")
+                })?;
+                let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
+                    let at = Some(bounded(ladder.clone().at(rows), &bounds, &classes));
+                    net_working(*tokens, &at).saturating_add(seat_of(*tokens, &at))
+                })
+                .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
+                // (what the uniform plan's fire lays of its scratch, counted or not: the
+                // load's ledger at the uniform top and rows)
+                let at = Some(bounded(ladder.at(rows), &bounds, &classes));
+                let counted = net_working(*tokens, &at);
+                // (and the extras both plans take once armed, which the uniform fit's
+                // working set does not count: what it is compared by is what
+                // the uniform plan really leaves, its bodies held 0)
+                let extras = laid_by(*tokens, &at, true).map_or(0, |(.., extras)| extras);
+                let laid = match working(*tokens, &at) {
+                    u64::MAX => counted.saturating_add(extras),
+                    laid => laid,
+                };
+                // (the uniform plan's lane carries its text whole beside its patches: the
+                // most its denoiser's input states, else the context)
+                let text_rows = lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
+                let (voxels, slots, mut served) = served_of(
+                    *tokens,
+                    at,
+                    &net_working,
+                    *after_weights,
+                    &classes,
+                    &Vec::new(),
+                    Some(boot.context),
+                    text_rows,
+                );
+                // (what the pool takes of the uniform plan: its claim, as the uniform fit's
+                // own pool step sees it, before the scratch it leaves uncounted)
+                let claimed = served.room.saturating_sub(extras);
+                served.room = net::left_by_uniform(served.room, laid, counted);
+                let stated: Vec<(String, u32)> = (silent_passes.iter())
+                    .filter_map(|pass| pass.stated.clone())
+                    .collect();
+                served
+                    .readings
+                    .extend(net::whole_readings(&stated, *tokens));
+                // What fewer pages could turn away ([`net::pages_bar`]): a
+                // picture's prompts, its texts' lengths summed (each stated, or
+                // the context), a clip; else the uniform plan's sequences at the context.
+                // (the longest text a lane reads, which a plan cut short of it
+                // holds no request of: its prompts, each stated or the context)
+                let prompt = (picture_prompts(lengths.clone(), text, boot.context))
+                    .and_then(|prompts| prompts.into_iter().max())
+                    .unwrap_or(boot.context);
+                let picture = picture_of(picture_prompts(lengths, text, boot.context).as_deref())?;
+                let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
+                // (what the uniform plan seats a lane of each stated input, told its
+                // drivers where the uniform fit is taken, as the stated plan is)
+                let class_rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
+                    let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
+                    (0..count)
+                        .map(|class| {
+                            (ladder.class_rows.get(class).copied())
+                                .filter(|&rows| rows > 0)
+                                .unwrap_or(ladder.max_voxels)
+                        })
+                        .collect()
+                });
+                let seated = net::uniform_seated(
+                    &classes,
+                    &class_rows,
+                    *tokens,
+                    &boot.trace.inputs,
+                    text_rows,
+                );
+                Ok((
+                    rows,
+                    voxels,
+                    slots,
+                    served,
+                    picture,
+                    sequences,
+                    silent_passes,
+                    stated,
+                    seated,
+                    claimed,
+                    prompt,
+                    text_rows,
+                ))
             }
         };
-        if let Some(input) = cut(&own) {
-            let most_run = anchor_run.load(std::sync::atomic::Ordering::Relaxed);
-            let seating = widest_seating(
-                most_run,
-                crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES,
-                |run| {
-                    anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
-                    let refit = own_fit();
-                    let whole = refit.is_ok() && cut(&refit).is_none();
-                    if whole {
-                        own = refit;
-                    }
-                    whole
-                },
-            );
-            match seating {
-                Some(run) => tracing::info!(
-                    "the unfused products are laid in runs of {} MiB a stream, not {} MiB: at {} \
+        let (net_fit, mut own) = beside(
+            (net_top.as_ref())
+                .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
+            own_fit,
+        );
+        // An input stating its largest (`most`, `made_for`) the stated plan does
+        // not seat whole at the full run is seated whole, where a narrower run
+        // does it, at the widest that does; where none does, the run stays
+        // full (a size not reached either way costs no runs). The top stays.
+        // A tiled input is served a tile at a time, its whole never at once:
+        // fewer of its rows seated is fewer tiles a fire, not a size refused.
+        if derive_voxels && refused_own.is_none() {
+            let cut = |own: &Result<(
+                u32,
+                Option<poem_compiler::VoxelLadder>,
+                Vec<VoxelClass>,
+                Seated,
+            )>| {
+                match own {
+                    Ok((.., seated)) => (seated.iter())
+                        .find(|(_, stated, at)| {
+                            !matches!(stated, poem_ir::RowCount::Tiled { .. })
+                                && (stated.most())
+                                    .is_some_and(|most| at.most().is_none_or(|at| at < most))
+                        })
+                        .and_then(|&(id, ..)| boot.trace.inputs.get(id))
+                        .map(|input| input.name.clone()),
+                    Err(_) => None,
+                }
+            };
+            if let Some(input) = cut(&own) {
+                let most_run = anchor_run.load(std::sync::atomic::Ordering::Relaxed);
+                let seating = widest_seating(
+                    most_run,
+                    crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES,
+                    |run| {
+                        anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+                        let refit = own_fit();
+                        let whole = refit.is_ok() && cut(&refit).is_none();
+                        if whole {
+                            own = refit;
+                        }
+                        whole
+                    },
+                );
+                match seating {
+                    Some(run) => tracing::info!(
+                        "the unfused products are laid in runs of {} MiB a stream, not {} MiB: at {} \
                      MiB the largest `{input}` this program states is not seated whole",
-                    run >> 20,
-                    most_run >> 20,
-                    most_run >> 20,
-                ),
-                None => {
-                    anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed);
-                    own = own_fit();
+                        run >> 20,
+                        most_run >> 20,
+                        most_run >> 20,
+                    ),
+                    None => {
+                        anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed);
+                        own = own_fit();
+                    }
                 }
             }
         }
-    }
-    let net_fit = net_fit.transpose()?;
-    let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
-    let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
-    // One working set as the pool counts it ([`Pools::working_set`]): its
-    // whole chunks, backed in the map units the state pool's range takes,
-    // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
-    // A fit is a candidate where the server starts on it ([`net::seats`]).
-    let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
-    let one_set_at = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
-        let paging = Paging::of(boot.page_size, context, boot.slots, 1)?;
-        crate::store::least_sequence_backed(
-            &boot.trace,
-            paging,
-            &budgets_at(&budget_at(tokens), voxels),
-            boot.knobs.diagnostics.chunk_bytes,
-            if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
-                &[]
-            } else {
-                boot.residency.cached_experts()
-            },
-            !boot.knobs.dense_weights(),
-            unit,
-            after_weights,
-        )
-    };
-    // The context a plan leaving the pool `room` holds one sequence at, as
-    // the pool seats it ([`net::held_context`]): the load's, or one the
-    // model declares cut to what the room holds, down to one page (the
-    // window's and a page, where the rows are read through one). 0 where
-    // the server does not start on it.
-    let pages = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
-    let shortest = if boot.context_declared {
-        crate::store::window_of(&boot.trace)?
-            .map_or(1, |window| u64::from(window / boot.page_size.max(1)) + 1)
-    } else {
-        pages
-    };
-    let held = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, room: u64| {
-        // (a sequence is admitted for no more than the context, its last
-        // page part empty where that is no whole number of pages:
-        // `Paging::admits`)
-        net::held_context(room, pages, shortest, boot.page_size, |at| {
-            let context = u32::try_from(at * u64::from(boot.page_size)).unwrap_or(u32::MAX);
-            Ok(one_set_at(tokens, voxels, context.min(boot.context))?.bytes)
-        })
-        .map(|held| held.min(boot.context))
-    };
-    // (one working set at the shortest context the server may start at)
-    let least = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
-        let context = u32::try_from(shortest * u64::from(boot.page_size)).unwrap_or(u32::MAX);
-        one_set_at(tokens, voxels, context.min(boot.context))
-            .map(|set| (context.min(boot.context), set))
-    };
-    let mib = |bytes: u64| bytes >> 20;
-    // (and the text a seated lane rides at beside its patches)
-    // Each rank fits by its own room, and the ranks of a group agree on
-    // no choice between the fits: a group's ranks take the uniform fit
-    // without comparing, each by its own room, as a token load's ranks do.
-    let across = boot.world.size > 1 || boot.expert.size > 1;
-    let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
-        (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
-            tracing::info!(
-                "a group of {} tensor and {} expert ranks takes the uniform fit, every voxel \
+        let net_fit = net_fit.transpose()?;
+        let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
+        let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
+        // One working set as the pool counts it ([`Pools::working_set`]): its
+        // whole chunks, backed in the map units the state pool's range takes,
+        // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
+        // A fit is a candidate where the server starts on it ([`net::seats`]).
+        let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
+        let one_set_at =
+            |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
+                let paging = Paging::of(boot.page_size, context, boot.slots, 1)?;
+                crate::store::least_sequence_backed(
+                    &boot.trace,
+                    paging,
+                    &budgets_at(&budget_at(tokens), voxels),
+                    boot.knobs.diagnostics.chunk_bytes,
+                    if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                        &[]
+                    } else {
+                        boot.residency.cached_experts()
+                    },
+                    !boot.knobs.dense_weights(),
+                    unit,
+                    after_weights,
+                )
+            };
+        // The context a plan leaving the pool `room` holds one sequence at, as
+        // the pool seats it ([`net::held_context`]): the load's, or one the
+        // model declares cut to what the room holds, down to one page (the
+        // window's and a page, where the rows are read through one). 0 where
+        // the server does not start on it.
+        let pages = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
+        let shortest = if boot.context_declared {
+            crate::store::window_of(&boot.trace)?
+                .map_or(1, |window| u64::from(window / boot.page_size.max(1)) + 1)
+        } else {
+            pages
+        };
+        let held = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, room: u64| {
+            // (a sequence is admitted for no more than the context, its last
+            // page part empty where that is no whole number of pages:
+            // `Paging::admits`)
+            net::held_context(room, pages, shortest, boot.page_size, |at| {
+                let context = u32::try_from(at * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+                Ok(one_set_at(tokens, voxels, context.min(boot.context))?.bytes)
+            })
+            .map(|held| held.min(boot.context))
+        };
+        // (one working set at the shortest context the server may start at)
+        let least = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
+            let context = u32::try_from(shortest * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+            one_set_at(tokens, voxels, context.min(boot.context))
+                .map(|set| (context.min(boot.context), set))
+        };
+        let mib = |bytes: u64| bytes >> 20;
+        // (and the text a seated lane rides at beside its patches)
+        // Each rank fits by its own room, and the ranks of a group agree on
+        // no choice between the fits: a group's ranks take the uniform fit
+        // without comparing, each by its own room, as a token load's ranks do.
+        let across = boot.world.size > 1 || boot.expert.size > 1;
+        let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
+            (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
+                tracing::info!(
+                    "a group of {} tensor and {} expert ranks takes the uniform fit, every voxel \
                  class at {r} rows beside a {net_tokens} token top: its ranks agree on no \
                  choice between the fits",
-                boot.world.size,
-                boot.expert.size,
-            );
-            (
-                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
-            )
-        }
-        (
-            Ok((tokens, voxels, classes, seated)),
-            Some((
-                r,
-                net_voxels,
-                net_slots,
-                uniform,
-                picture,
-                sequences,
-                silent_passes,
-                stated,
-                net_seated,
-                claimed,
-                prompt,
-                net_text,
-            )),
-        ) => {
-            let (voxels, slots, mut ours) = served_of(
-                tokens,
-                voxels,
-                &working,
-                after_weights,
-                &classes,
-                &seated,
-                None,
-                riding,
-            );
-            ours.readings.extend(net::whole_readings(&stated, tokens));
-            let lane = match lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE) {
-                0 => 0,
-                patches => patches + riding,
-            };
-            let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
-            tracing::info!(
-                "the stated fit serves {ours:?}; the uniform fit ({r} rows a class) {uniform:?}; \
-                 the cache room's bar {} MiB",
-                bar >> 20
-            );
-            let uniform_held = held(net_tokens, &net_voxels, claimed)?;
-            let own_held = held(tokens, &voxels, ours.room)?;
-            let seats = net::seats(Some(own_held), uniform_held, prompt);
-            // (why the other fit lost: it starts no server, or holds less of
-            // the prompt)
-            let short = |held: u32,
-                         room: u64,
-                         of: u32,
-                         at: &Option<poem_compiler::VoxelLadder>|
-             -> Result<String> {
-                Ok(if held == 0 {
-                    let (context, set) = least(of, at)?;
-                    format!(
-                        "it leaves the pool {} MiB, under the {} MiB one working set at a \
-                         {context}-token context takes of it to start ({} chunks, in {} MiB map \
-                         units)",
-                        mib(room),
-                        mib(set.bytes),
-                        set.chunks,
-                        mib(unit),
-                    )
-                } else {
-                    format!(
-                        "it holds one sequence at a {held}-token context, under the {prompt} \
-                         tokens its prompts take"
-                    )
-                })
-            };
-            if seats == net::Seats::Uniform {
-                tracing::warn!(
-                    "the stated fit is not taken: {}; this load is served the uniform fit, \
-                     every voxel class at {r} rows beside a {net_tokens} token top, one sequence \
-                     at a {uniform_held}-token context",
-                    short(own_held, ours.room, tokens, &voxels)?,
+                    boot.world.size,
+                    boot.expert.size,
                 );
                 (
                     net_tokens, net_voxels, net_slots, net_seated, true, net_text,
                 )
-            } else if seats == net::Seats::Stated {
-                tracing::warn!(
-                    "the uniform fit is no candidate: {}; this load is served the stated fit, \
-                     one sequence at a {own_held}-token context",
-                    short(uniform_held, claimed, net_tokens, &net_voxels)?,
+            }
+            (
+                Ok((tokens, voxels, classes, seated)),
+                Some((
+                    r,
+                    net_voxels,
+                    net_slots,
+                    uniform,
+                    picture,
+                    sequences,
+                    silent_passes,
+                    stated,
+                    net_seated,
+                    claimed,
+                    prompt,
+                    net_text,
+                )),
+            ) => {
+                let (voxels, slots, mut ours) = served_of(
+                    tokens,
+                    voxels,
+                    &working,
+                    after_weights,
+                    &classes,
+                    &seated,
+                    None,
+                    riding,
                 );
-                (tokens, voxels, slots, seated, false, riding)
-            } else if seats == net::Seats::Neither {
-                let (context, set) = least(tokens, &voxels)?;
-                return Err(Fault::Card(format!(
-                    "{room_line}: neither fit leaves the pool what one working set takes of it \
+                ours.readings.extend(net::whole_readings(&stated, tokens));
+                let lane = match lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE) {
+                    0 => 0,
+                    patches => patches + riding,
+                };
+                let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
+                tracing::info!(
+                    "the stated fit serves {ours:?}; the uniform fit ({r} rows a class) {uniform:?}; \
+                 the cache room's bar {} MiB",
+                    bar >> 20
+                );
+                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                let own_held = held(tokens, &voxels, ours.room)?;
+                let seats = net::seats(Some(own_held), uniform_held, prompt);
+                // (why the other fit lost: it starts no server, or holds less of
+                // the prompt)
+                let short = |held: u32,
+                             room: u64,
+                             of: u32,
+                             at: &Option<poem_compiler::VoxelLadder>|
+                 -> Result<String> {
+                    Ok(if held == 0 {
+                        let (context, set) = least(of, at)?;
+                        format!(
+                            "it leaves the pool {} MiB, under the {} MiB one working set at a \
+                         {context}-token context takes of it to start ({} chunks, in {} MiB map \
+                         units)",
+                            mib(room),
+                            mib(set.bytes),
+                            set.chunks,
+                            mib(unit),
+                        )
+                    } else {
+                        format!(
+                            "it holds one sequence at a {held}-token context, under the {prompt} \
+                         tokens its prompts take"
+                        )
+                    })
+                };
+                if seats == net::Seats::Uniform {
+                    tracing::warn!(
+                        "the stated fit is not taken: {}; this load is served the uniform fit, \
+                     every voxel class at {r} rows beside a {net_tokens} token top, one sequence \
+                     at a {uniform_held}-token context",
+                        short(own_held, ours.room, tokens, &voxels)?,
+                    );
+                    (
+                        net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                    )
+                } else if seats == net::Seats::Stated {
+                    tracing::warn!(
+                        "the uniform fit is no candidate: {}; this load is served the stated fit, \
+                     one sequence at a {own_held}-token context",
+                        short(uniform_held, claimed, net_tokens, &net_voxels)?,
+                    );
+                    (tokens, voxels, slots, seated, false, riding)
+                } else if seats == net::Seats::Neither {
+                    let (context, set) = least(tokens, &voxels)?;
+                    return Err(Fault::Card(format!(
+                        "{room_line}: neither fit leaves the pool what one working set takes of it \
                      to start: one sequence at a {context}-token context takes {} MiB ({} \
                      chunks, in {} MiB map units), and the stated fit leaves {} MiB beside \
                      its {tokens}-token top, the uniform fit's {} MiB; {}{} MiB more of the card seats it",
-                    mib(set.bytes),
-                    set.chunks,
-                    mib(unit),
-                    mib(ours.room),
-                    mib(claimed),
-                    if boot.context_declared {
-                        ""
-                    } else {
-                        "a shorter context, or "
-                    },
-                    mib(set.bytes.saturating_sub(ours.room)).max(1),
-                )));
-            } else {
-                let silent = net::silent(&boot.trace);
-                let silent_passes: Vec<&WholePass> = (silent_passes.iter())
-                    .filter(|pass| pass.stated.is_none())
-                    .collect();
-                let lower = if !silent_passes.is_empty()
-                    && silent_pass_nets(tokens, net_tokens, boot.context)
-                {
-                    let classes: Vec<String> = silent_passes
-                        .iter()
-                        .map(|pass| format!("class {}", pass.class))
-                        .collect();
-                    Some(format!(
-                        "{} fire a token pass whole stating neither its lanes nor its length, which \
-                     its {tokens} token top, under the uniform fit's {net_tokens}, could refuse",
-                        classes.join(", ")
-                    ))
-                } else if silent.is_empty() {
-                    net::worse(&ours, &uniform, bar)
-                        .map(|lower| format!("it serves less than the uniform fit: {lower}"))
+                        mib(set.bytes),
+                        set.chunks,
+                        mib(unit),
+                        mib(ours.room),
+                        mib(claimed),
+                        if boot.context_declared {
+                            ""
+                        } else {
+                            "a shorter context, or "
+                        },
+                        mib(set.bytes.saturating_sub(ours.room)).max(1),
+                    )));
                 } else {
-                    Some(format!(
-                        "its program states no rows a lane of {}, so what a request is refused on \
+                    let silent = net::silent(&boot.trace);
+                    let silent_passes: Vec<&WholePass> = (silent_passes.iter())
+                        .filter(|pass| pass.stated.is_none())
+                        .collect();
+                    let lower = if !silent_passes.is_empty()
+                        && silent_pass_nets(tokens, net_tokens, boot.context)
+                    {
+                        let classes: Vec<String> = silent_passes
+                            .iter()
+                            .map(|pass| format!("class {}", pass.class))
+                            .collect();
+                        Some(format!(
+                            "{} fire a token pass whole stating neither its lanes nor its length, which \
+                     its {tokens} token top, under the uniform fit's {net_tokens}, could refuse",
+                            classes.join(", ")
+                        ))
+                    } else if silent.is_empty() {
+                        net::worse(&ours, &uniform, bar)
+                            .map(|lower| format!("it serves less than the uniform fit: {lower}"))
+                    } else {
+                        Some(format!(
+                            "its program states no rows a lane of {}, so what a request is refused on \
                      there is not compared",
-                        silent.join(", ")
-                    ))
-                };
-                match lower {
-                    None => (tokens, voxels, slots, seated, false, riding),
-                    Some(lower) => {
-                        tracing::warn!(
-                            "the stated fit is not taken: {lower}; this load is served the uniform fit, \
+                            silent.join(", ")
+                        ))
+                    };
+                    match lower {
+                        None => (tokens, voxels, slots, seated, false, riding),
+                        Some(lower) => {
+                            tracing::warn!(
+                                "the stated fit is not taken: {lower}; this load is served the uniform fit, \
                          every voxel class at {r} rows beside a {} token top",
-                            net_tokens
-                        );
-                        (
-                            net_tokens, net_voxels, net_slots, net_seated, true, net_text,
-                        )
+                                net_tokens
+                            );
+                            (
+                                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                            )
+                        }
                     }
                 }
             }
-        }
-        (
-            Err(Fault::Card(why)),
-            Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
-        ) => {
-            let uniform_held = held(net_tokens, &net_voxels, claimed)?;
-            if net::seats(None, uniform_held, boot.context) == net::Seats::Neither {
-                let (context, set) = least(net_tokens, &net_voxels)?;
-                return Err(Fault::Card(format!(
-                    "{why}; and the uniform fit leaves the pool {} MiB, under the {} MiB \
+            (
+                Err(Fault::Card(why)),
+                Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
+            ) => {
+                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                if net::seats(None, uniform_held, boot.context) == net::Seats::Neither {
+                    let (context, set) = least(net_tokens, &net_voxels)?;
+                    return Err(Fault::Card(format!(
+                        "{why}; and the uniform fit leaves the pool {} MiB, under the {} MiB \
                      one sequence at a {context}-token context takes of it to start ({} chunks, \
                      in {} MiB map units); {}{} MiB more of the card seats it",
-                    mib(claimed),
-                    mib(set.bytes),
-                    set.chunks,
-                    mib(unit),
-                    if boot.context_declared {
-                        ""
-                    } else {
-                        "a shorter context, or "
-                    },
-                    mib(set.bytes.saturating_sub(claimed)).max(1),
-                )));
-            }
-            tracing::warn!(
-                "the stated fit refuses this card where the uniform fit fits ({why}); this load is \
+                        mib(claimed),
+                        mib(set.bytes),
+                        set.chunks,
+                        mib(unit),
+                        if boot.context_declared {
+                            ""
+                        } else {
+                            "a shorter context, or "
+                        },
+                        mib(set.bytes.saturating_sub(claimed)).max(1),
+                    )));
+                }
+                tracing::warn!(
+                    "the stated fit refuses this card where the uniform fit fits ({why}); this load is \
                  served the uniform fit, every voxel class at {r} rows beside a {} \
                  token top",
-                net_tokens
+                    net_tokens
+                );
+                (
+                    net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                )
+            }
+            (Ok((tokens, voxels, classes, seated)), None) => {
+                let (voxels, slots, _) = served_of(
+                    tokens,
+                    voxels,
+                    &working,
+                    after_weights,
+                    &classes,
+                    &seated,
+                    None,
+                    riding,
+                );
+                (tokens, voxels, slots, seated, false, riding)
+            }
+            (Err(fault), _) => return Err(fault),
+        };
+        if refits_at_widest(cut, net_taken) {
+            tracing::warn!(
+                "the stated fit at the token rule's top of {tokens} is not taken (the uniform fit \
+             serves more, or it refuses the card): the stated fit at the widest rung the room \
+             holds is fitted and compared"
             );
-            (
-                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
-            )
+            cut = false;
+            own_top = at_run(top_of(false, false), false);
+            continue;
         }
-        (Ok((tokens, voxels, classes, seated)), None) => {
-            let (voxels, slots, _) = served_of(
-                tokens,
-                voxels,
-                &working,
-                after_weights,
-                &classes,
-                &seated,
-                None,
-                riding,
+        if !net_taken && derive_voxels && !boot.trace.caches.is_empty() {
+            tracing::info!(
+                "the stated fit is taken at a {tokens}-token top, {}",
+                if cut {
+                    "the token rule's"
+                } else {
+                    "the widest rung the room holds"
+                }
             );
-            (tokens, voxels, slots, seated, false, riding)
         }
-        (Err(fault), _) => return Err(fault),
+        break (
+            tokens, voxels, slots, seated, net_taken, text, weighed, banks,
+        );
     };
     let (mut weighed, banks) = match net_top {
         Some((_, weighed, _, banks, _)) if net_taken => (weighed, banks),
@@ -4012,6 +4049,15 @@ fn takes_token_top(top: u32, floor: u32, inputs: &[poem_ir::GuestInput]) -> bool
     top >= floor && !(inputs.iter()).any(|input| input.rows == Some(poem_ir::RowCount::Unbounded))
 }
 
+/// Whether the stated fit at the token rule's top (`cut`), not taken
+/// beside the uniform fit (`uniform_taken`: it serves less, or refuses the
+/// card), is fitted again at the widest rung the room holds before the
+/// uniform fit is served: the token top is a candidate, and costs no load
+/// its stated fit.
+fn refits_at_widest(cut: bool, uniform_taken: bool) -> bool {
+    cut && uniform_taken
+}
+
 /// The fewest rows a fire top of `tokens` keeps for the inputs as seated:
 /// its [`fire_floor`], and a lane of them (`patches`, [`lane_tokens`] at
 /// the whole of the seats, and the `text` riding beside them; none where a
@@ -5433,6 +5479,30 @@ mod main_seat_tests {
     /// `unbounded()`), keeps the widest rung the room holds.
     #[test]
     fn a_cut_load_takes_the_token_top_only_where_it_holds_its_lanes_whole() {
+        // clip on the L40S: the token top of 30049 holds its 512-row floor
+        // (its picture is no patch lane), but the stated fit there seats
+        // `pixels` at 30770176 voxels a lane against the uniform fit's
+        // 67108864: it serves less, and the stated fit at the widest rung
+        // is fitted and compared before the uniform fit is served
+        let served = |pixels: u64| super::net::Served {
+            lanes: Vec::new(),
+            readings: vec![("`pixels`".into(), pixels)],
+            slots: 64,
+            clips: 64,
+            context: 77,
+            room: 30 << 30,
+        };
+        let lost = super::net::worse(&served(30_770_176), &served(67_108_864), 0);
+        assert!(
+            lost.as_deref().is_some_and(|lost| lost.contains("pixels")),
+            "{lost:?}"
+        );
+        assert!(super::refits_at_widest(true, lost.is_some()));
+        // haru's stated fit at its token top serves as much: it is taken
+        let held = super::net::worse(&served(67_108_864), &served(67_108_864), 0);
+        assert!(!super::refits_at_widest(true, held.is_some()));
+        // a load at the widest rung already is compared once, as before
+        assert!(!super::refits_at_widest(false, true));
         let input = |rows| poem_ir::GuestInput {
             name: String::new(),
             rows: Some(rows),
