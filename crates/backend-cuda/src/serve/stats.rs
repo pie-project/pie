@@ -565,6 +565,20 @@ impl Shell {
         self.pools.copy_slot(self.device.stream(), src, dst)
     }
 
+    /// Moves a record within the device ([`crate::store::Pools::move_record`]):
+    /// what a fold left ahead of the runtime's count goes with it, from its
+    /// old key to its new, and stays under neither key it no longer has.
+    pub fn move_record(&mut self, from: &[u32], to: &[u32]) -> crate::Result<()> {
+        let (old, new) = self.pools.move_record(self.device.stream(), from, to)?;
+        if old != new {
+            match self.rs_ahead.remove(&old) {
+                Some(at) => self.rs_ahead.insert(new, at),
+                None => self.rs_ahead.remove(&new),
+            };
+        }
+        Ok(())
+    }
+
     /// Copies whole slots of `shape`, `(src, dst)`, on the stream ahead of
     /// the fire that reads or writes `dst`.
     pub fn copy_whole_slots(

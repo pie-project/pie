@@ -1292,12 +1292,11 @@ impl Pools {
         Ok(CacheTable(table))
     }
 
-    pub fn clear(&mut self, slot: u32) -> Result<()> {
-        self.zero_slot(None, slot)
-    }
-
+    /// Zeroes the record `slot` names on `stream`: behind every fire and
+    /// every move queued there, so no copy still reading a slot it takes
+    /// over (a record moved out of it, [`Self::move_record`]) reads zeros.
     pub fn clear_on(&mut self, stream: *mut core::ffi::c_void, slot: u32) -> Result<()> {
-        self.zero_slot(Some(stream), slot)
+        self.zero_slot(stream, slot)
     }
 
     /// Copies the record `src` names onto the one `dst` names, slot for
@@ -1324,6 +1323,66 @@ impl Pools {
             )?;
         }
         Ok(())
+    }
+
+    /// Moves a record within the device from the slots `from` to the slots
+    /// `to`, both its pieces in the record's order (its rings', then its
+    /// state's): the pieces that differ are copied on `stream`, behind every
+    /// fire enqueued and ahead of the next, and the record is named by `to`
+    /// from then on. Nothing waits for the copy: the order is the stream's.
+    /// Whatever writes a slot of `from` once it is another's (a record
+    /// zeroed, kv written, a move to or from the host tier) is queued on
+    /// that stream or waits on an event of it, so the copy has read it
+    /// first. What was kept under `from`'s name (its pieces, the
+    /// state slot naming it) is forgotten, so a record that takes `from`'s
+    /// first slot next is named by its own pieces alone. Answers the keys
+    /// the record had and has: `from`'s first slot and `to`'s.
+    pub fn move_record(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        from: &[u32],
+        to: &[u32],
+    ) -> Result<(u32, u32)> {
+        let want = self.record_pieces() as usize;
+        let (Some(&from_key), Some(&to_key)) = (from.first(), to.first()) else {
+            return Err(Fault::program(
+                "store::state",
+                "a record moved with no pieces",
+            ));
+        };
+        if !self.chunks.by_refs() || from.len() != want || to.len() != want {
+            return Err(Fault::program(
+                "store::state",
+                format!(
+                    "a record moved by {} and {} slot refs, and this load's takes {want} \
+                     named by refs",
+                    from.len(),
+                    to.len()
+                ),
+            ));
+        }
+        if !self.state_row(from_key)? {
+            return Ok((from_key, to_key));
+        }
+        self.seat_record(to)?;
+        // A record moving to or from the host tier lands first.
+        self.fence_all_swaps(stream)?;
+        for (piece, (&src, &dst)) in from.iter().zip(to).enumerate() {
+            if src == dst {
+                continue;
+            }
+            let (kind, bytes) = self.piece_kind(piece)?;
+            crate::device::copy_d2d(
+                stream,
+                self.chunks.span(kind, dst, 0, bytes)?,
+                self.chunks.span(kind, src, 0, bytes)?,
+                usize::try_from(bytes).unwrap_or(0),
+            )?;
+        }
+        self.records.remove(&from_key);
+        self.record_names.retain(|_, key| *key != from_key);
+        let key = self.name_record(to)?;
+        Ok((from_key, key))
     }
 
     /// The shapes a record spans, in its pieces' order: its rings', then
@@ -2349,7 +2408,7 @@ impl Pools {
         Ok(out)
     }
 
-    fn zero_slot(&mut self, stream: Option<*mut core::ffi::c_void>, slot: u32) -> Result<()> {
+    fn zero_slot(&mut self, stream: *mut core::ffi::c_void, slot: u32) -> Result<()> {
         if !self.state_row(slot)? {
             return Ok(());
         }
@@ -2358,10 +2417,7 @@ impl Pools {
             let (kind, bytes) = self.piece_kind(at)?;
             let at = self.chunks.span(kind, piece, 0, bytes)?;
             let len = usize::try_from(bytes).unwrap_or(0);
-            match stream {
-                Some(stream) => crate::device::zero_span_on(stream, at, len)?,
-                None => crate::device::zero_span(at, len)?,
-            }
+            crate::device::zero_span_on(stream, at, len)?;
         }
         Ok(())
     }
