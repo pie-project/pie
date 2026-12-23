@@ -191,9 +191,9 @@ async fn answer(
             }
         };
         said_cut(&hearing.cuts);
-        match (hearing.live, hearing.cuts.first()) {
-            (true, Some(cut)) => sse.send_json(None, &format::cut_short(cut.tokens)),
-            _ => sse.send_json(None, &format::done(&transcript(hearing.heard))),
+        match kept_short(&hearing, a_second) {
+            Some(event) => sse.send_json(None, &event),
+            None => sse.send_json(None, &format::done(&transcript(hearing.heard))),
         }
         return Ok(sse.finish());
     }
@@ -207,6 +207,25 @@ async fn answer(
     let (content_type, body) = format::body(ask.task, ask.format, &transcript(hearing.heard));
     headers.push(("content-type".to_string(), content_type.to_string()));
     Ok(Response::bytes(200, &headers, &body))
+}
+
+/// The event a stream of `hearing` ends with in place of its transcript
+/// where any piece of it was kept short of its audio, in one piece or
+/// several; none where all of it was heard. Whether the same request
+/// without streaming hears more is said: only a lone piece sent as it was
+/// written, long enough to halve ([`cut::SHORTEST`] seconds of
+/// `a_second` samples).
+fn kept_short(hearing: &Hearing, a_second: f64) -> Option<serde_json::Value> {
+    let said = format::cut(&hearing.cuts, a_second)?;
+    if hearing.cuts.iter().all(|cut| cut.tokens == 0) {
+        return Some(format::cut_short(
+            &format!("{said}: too short a clip for this model to write a token"),
+            false,
+        ));
+    }
+    let again = hearing.live
+        && matches!(&hearing.cuts[..], [cut] if cut.piece.len() as f64 >= cut::SHORTEST * a_second);
+    Some(format::cut_short(&said, again))
 }
 
 /// A piece of a clip kept short of its audio: its pass stopped for want of
@@ -307,6 +326,53 @@ fn seed() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_kept_short_in_any_piece_ends_with_its_cut() {
+        let message = |event: Option<serde_json::Value>| {
+            event.map(|e| e["error"]["message"].as_str().unwrap().to_string())
+        };
+        let hearing = |cuts: Vec<Cut>, live| Hearing {
+            heard: heard("words", !cuts.is_empty()),
+            cuts,
+            live,
+        };
+        // 10 samples a second. Two pieces, the second kept short: the
+        // stream does not end as if all were heard.
+        let two = hearing(
+            vec![Cut {
+                piece: 60..90,
+                tokens: 7,
+            }],
+            false,
+        );
+        let said = message(kept_short(&two, 10.0)).expect("a cut is sent");
+        assert!(said.contains("start=6.00s length=3.00s tokens=7"), "{said}");
+        assert!(!said.contains("without streaming"), "{said}");
+        // A lone piece under 10 s is not halved without streaming either.
+        let short = hearing(
+            vec![Cut {
+                piece: 0..3,
+                tokens: 0,
+            }],
+            true,
+        );
+        let said = message(kept_short(&short, 10.0)).expect("a cut is sent");
+        assert!(!said.contains("without streaming"), "{said}");
+        assert!(said.contains("too short a clip for this model"), "{said}");
+        // A lone piece of 10 s or more is.
+        let long = hearing(
+            vec![Cut {
+                piece: 0..100,
+                tokens: 90,
+            }],
+            true,
+        );
+        let said = message(kept_short(&long, 10.0)).expect("a cut is sent");
+        assert!(said.contains("without streaming"), "{said}");
+        // All heard: the transcript ends it.
+        assert_eq!(kept_short(&hearing(Vec::new(), false), 10.0), None);
+    }
 
     #[test]
     fn a_route_states_its_args_by_name() {
