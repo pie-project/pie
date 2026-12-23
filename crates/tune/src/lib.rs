@@ -489,11 +489,15 @@ fn cover_identity(key: &str) -> Vec<&str> {
 /// again.
 #[must_use]
 pub fn covers_over(cache: &Path, on: &str, committed: &[&str]) -> Option<String> {
+    // A cover of another key's version is found by no boot: none carried.
     let names = |entry: &serde_json::Value| {
         entry
             .get("key")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| key.split('|').any(|part| part == on))
+            .is_some_and(|key| {
+                key.split('|').next() == Some(runtime::bootstrap::COVER_KEY_VERSION)
+                    && key.split('|').any(|part| part == on)
+            })
     };
     let key_of = |v: &serde_json::Value| {
         v.get("key")
@@ -1021,5 +1025,35 @@ mod committed_tests {
                 );
             }
         }
+    }
+
+    /// An export carries the home's covers of this key's version only: one
+    /// kept before covers had to settle (no version) is found by no boot,
+    /// so none is carried, nor a committed one of it.
+    #[test]
+    fn an_export_carries_no_cover_of_the_last_version() {
+        let dir = std::env::temp_dir().join(format!("pie-tune-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cover")).expect("the cover dir");
+        let version = runtime::bootstrap::COVER_KEY_VERSION;
+        let rest = "engine|a device|m|sampler s|frame 2|depth 2|context 64";
+        let entry = |key: &str, cover: usize| {
+            serde_json::json!({"key": key, "cover": cover, "frame_us": 1.0, "turnaround_us": 2.0})
+                .to_string()
+        };
+        std::fs::write(dir.join("cover/old.json"), entry(rest, 35)).expect("writes");
+        assert_eq!(covers_of(&dir, "a device"), None);
+        let committed = format!("[{}]", entry(rest, 35));
+        assert_eq!(covers_over(&dir, "a device", &[&committed]), None);
+        std::fs::write(
+            dir.join("cover/new.json"),
+            entry(&format!("{version}|{rest}"), 1),
+        )
+        .expect("writes");
+        let carried = covers_of(&dir, "a device").expect("the settled cover is carried");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&carried).expect("a list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["cover"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1270,6 +1270,7 @@ mod tests {
             frames_in_flight: 1,
             mixed_lanes: MixedLanes::default(),
             host_ops: HostOps::default(),
+            ring_cells: None,
             steps: StatedSteps::default(),
             pages_per_lane: false,
             hold_for_arrivals: false,
