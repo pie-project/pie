@@ -1072,7 +1072,10 @@ impl Engine for Cuda {
             rs_verbs: true,
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole: a model whose text reads its pictures causally
+            // (`split_rows`) has them cut across fires.
+            picture_row_cuts: true,
             // (ROCm's packs know no ceiling)
             picture_ceilings: cfg!(not(feature = "rocm")),
             bidirectional_attention: true,

@@ -11,6 +11,28 @@ pub(super) struct MediaSpan {
     pub(super) patch_rows: u32,
     /// The stills it carries.
     pub(super) images: u32,
+    /// Where a still of a run cut by still lands, its rows the pass's;
+    /// none for a run held whole.
+    pub(super) lines: Option<crate::pipeline::media::Lines>,
+}
+
+impl MediaSpan {
+    fn touches(&self, from: u32, to: u32) -> bool {
+        match self.lines {
+            Some(lines) => lines.touches(i64::from(from), i64::from(to)),
+            None => self.start < to && from < self.end,
+        }
+    }
+
+    /// The first of its rows at `row` or past it.
+    fn first_from(&self, row: u32) -> Option<u32> {
+        match self.lines {
+            Some(lines) => lines
+                .first_from(i64::from(row))
+                .and_then(|at| u32::try_from(at).ok()),
+            None => (self.end > row).then_some(self.start.max(row)),
+        }
+    }
 }
 
 /// Per-fire media caps respected when cutting a single-lane pass with media
@@ -23,24 +45,41 @@ pub(super) struct MediaCutCaps {
 }
 
 /// Builds sorted lane-0 [`MediaSpan`]s from `matched` after `supplied` prefix
-/// rows were mapped in from KV cache.
+/// rows were mapped in from KV cache: a span a still where the pass is cut
+/// by still (`split`) and its run's stills each land at rows of their own.
 pub(super) fn media_spans_from_matched(
     matched: &[crate::pipeline::media::BoundRun],
     supplied: u32,
+    split: bool,
 ) -> Vec<MediaSpan> {
-    let mut spans: Vec<MediaSpan> = matched
-        .iter()
-        .filter(|run| run.lane == 0 && run.rows > 0)
-        .map(|run| {
-            let start = run.anchor.saturating_sub(supplied);
-            MediaSpan {
-                start,
-                end: start.saturating_add(run.rows),
-                patch_rows: run.run.patch_rows(),
-                images: u32::try_from(run.run.stills.len()).unwrap_or(u32::MAX),
+    let mut spans: Vec<MediaSpan> = Vec::new();
+    for run in matched.iter().filter(|run| run.lane == 0 && run.rows > 0) {
+        let start = run.anchor.saturating_sub(supplied);
+        if split && run.run.cuts_by_still() {
+            let by = i64::from(run.anchor) - i64::from(supplied);
+            for laid in &run.run.stills {
+                let Some(lines) = laid.lines().map(|l| l.shifted(by)) else {
+                    continue;
+                };
+                let first = lines.first_from(0).unwrap_or(0);
+                spans.push(MediaSpan {
+                    start: u32::try_from(first).unwrap_or(0),
+                    end: u32::try_from(lines.end().max(0)).unwrap_or(u32::MAX),
+                    patch_rows: laid.span.rows,
+                    images: 1,
+                    lines: Some(lines),
+                });
             }
-        })
-        .collect();
+            continue;
+        }
+        spans.push(MediaSpan {
+            start,
+            end: start.saturating_add(run.rows),
+            patch_rows: run.run.patch_rows(),
+            images: u32::try_from(run.run.stills.len()).unwrap_or(u32::MAX),
+            lines: None,
+        });
+    }
     spans.sort_by_key(|s| (s.start, s.end));
     spans
 }
@@ -76,6 +115,7 @@ fn media_spans_from_req(req: &crate::engine::FireRequest) -> Vec<MediaSpan> {
                 end,
                 patch_rows,
                 images: 1,
+                lines: None,
             });
         }
     }
@@ -223,7 +263,60 @@ pub(super) fn host_cuts_from_with_media(
             .copied()
             .find(|s| !caps.split_rows && s.start < pos && pos < s.end)
     };
-    while from < rows {
+    while from < rows && caps.split_rows {
+        let row_limit = if share > 0 {
+            from.saturating_add(share).min(rows)
+        } else {
+            rows
+        };
+        // The stills in the order the rows from `from` reach them; the
+        // piece ends before the first that its caps do not hold.
+        let mut reached: Vec<(u32, MediaSpan)> = (spans.iter())
+            .filter_map(|s| Some((s.first_from(from).filter(|&at| at < row_limit)?, *s)))
+            .collect();
+        reached.sort_by_key(|&(at, _)| at);
+        let mut media_limit = rows;
+        let (mut imgs, mut patches) = (0u32, 0u32);
+        for (at, span) in reached {
+            let next_imgs = imgs.saturating_add(span.images);
+            let next_patches = patches.saturating_add(span.patch_rows);
+            let over = (caps.max_images > 0 && next_imgs > caps.max_images)
+                || (caps.max_patch_rows > 0 && next_patches > caps.max_patch_rows);
+            if over && imgs > 0 {
+                media_limit = at;
+                break;
+            }
+            imgs = next_imgs;
+            patches = next_patches;
+        }
+        let hard_limit = row_limit.min(media_limit);
+        if hard_limit >= rows {
+            break;
+        }
+        let limit = hard_limit.min(tail);
+        if limit <= from {
+            break;
+        }
+        // The latest cut no still straddles, so none is computed twice:
+        // the end of a still the piece holds, or the limit itself; else
+        // the limit off a page's end, the stills it straddles carried again.
+        let straddles =
+            |cut: u32| (spans.iter()).any(|s| s.touches(from, cut) && s.touches(cut, u32::MAX));
+        let aligned = ((held + limit) / page * page).saturating_sub(held);
+        let to = (spans.iter())
+            .filter(|s| s.touches(from, limit))
+            .map(|s| s.end)
+            .chain([limit])
+            .filter(|&cut| from < cut && cut <= limit && !straddles(cut))
+            .max()
+            .unwrap_or(if aligned > from { aligned } else { limit });
+        if to >= rows {
+            break;
+        }
+        ends.push(to);
+        from = to;
+    }
+    while from < rows && !caps.split_rows {
         let row_limit = if share > 0 {
             from.saturating_add(share).min(rows)
         } else {
@@ -437,7 +530,8 @@ pub(crate) fn rows_of_lanes(
     req
 }
 
-/// Keep only the towers the piece `[from, to)` routes rows of, each whole.
+/// Keep only the stills whose blocks land in the piece `[from, to)`, each
+/// tower input whole, and route the rows it holds.
 /// [`rows_of_lanes`] already sliced the M-RoPE positions and marks.
 pub(super) fn apply_piece_media(
     piece_req: &mut crate::engine::FireRequest,
@@ -448,7 +542,15 @@ pub(super) fn apply_piece_media(
     let piece_matched: Vec<crate::pipeline::media::BoundRun> = matched
         .iter()
         .filter(|run| run.lane == 0 && run.anchor < to && from < run.anchor + run.rows)
-        .cloned()
+        .map(|run| {
+            let anchor = i64::from(run.anchor);
+            crate::pipeline::media::BoundRun {
+                run: run
+                    .run
+                    .landing_in(i64::from(from) - anchor, i64::from(to) - anchor),
+                ..run.clone()
+            }
+        })
         .collect();
     let mut media = crate::pipeline::media::lane_media(&piece_matched, &[], &[]);
     if let Some(media) = media.first_mut() {

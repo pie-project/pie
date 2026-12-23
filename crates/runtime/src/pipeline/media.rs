@@ -24,6 +24,75 @@ pub struct Laid {
     pub at: Option<Strided>,
 }
 
+/// The rows a still's blocks land at: `count` lines of `width` rows, the
+/// first at `at`, each `stride` past the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lines {
+    pub at: i64,
+    pub stride: u32,
+    pub width: u32,
+    pub count: u32,
+}
+
+impl Lines {
+    fn line(&self, r: u32) -> (i64, i64) {
+        let a = self.at + i64::from(r) * i64::from(self.stride);
+        (a, a + i64::from(self.width))
+    }
+
+    /// Whether a row of `[from, to)` is one of them.
+    #[must_use]
+    pub fn touches(&self, from: i64, to: i64) -> bool {
+        (0..self.count).any(|r| {
+            let (a, b) = self.line(r);
+            a < to && from < b
+        })
+    }
+
+    /// The first of them at `row` or past it.
+    #[must_use]
+    pub fn first_from(&self, row: i64) -> Option<i64> {
+        (0..self.count).find_map(|r| {
+            let (a, b) = self.line(r);
+            (b > row).then_some(a.max(row))
+        })
+    }
+
+    /// One past the last of them.
+    #[must_use]
+    pub fn end(&self) -> i64 {
+        self.line(self.count.saturating_sub(1)).1
+    }
+
+    #[must_use]
+    pub const fn shifted(self, by: i64) -> Lines {
+        Lines {
+            at: self.at + by,
+            ..self
+        }
+    }
+}
+
+impl Laid {
+    /// Where its blocks land in its run; none where it lands at no row.
+    #[must_use]
+    pub fn lines(&self) -> Option<Lines> {
+        let at = self.at?;
+        let w = self.span.grid.w.max(1);
+        let blocks = if self.span.is_marked() {
+            self.span.grid.t * self.span.grid.h * w
+        } else {
+            self.span.token_count
+        };
+        Some(Lines {
+            at: i64::from(at.offset),
+            stride: at.stride,
+            width: w.min(blocks),
+            count: blocks.div_ceil(w),
+        })
+    }
+}
+
 /// One run of `rows` tokens its stills fill, each row a still's block or
 /// one of `marks` (`(row, mark)`, ascending): the rows the program itself
 /// makes.
@@ -121,6 +190,34 @@ impl std::fmt::Display for RunRefusal {
 impl std::error::Error for RunRefusal {}
 
 impl Run {
+    /// Its stills, each laid at rows of its own: a fire may hold some of
+    /// its rows and only the stills landing in them.
+    #[must_use]
+    pub fn cuts_by_still(&self) -> bool {
+        self.stills.iter().all(|laid| laid.at.is_some())
+    }
+
+    /// The run of the stills landing in its rows `[from, to)`, the marks
+    /// kept: itself where every still does.
+    #[must_use]
+    pub fn landing_in(self: &Arc<Run>, from: i64, to: i64) -> Arc<Run> {
+        if !self.cuts_by_still() {
+            return Arc::clone(self);
+        }
+        let stills: Vec<Laid> = (self.stills.iter())
+            .filter(|laid| laid.lines().is_some_and(|l| l.touches(from, to)))
+            .cloned()
+            .collect();
+        if stills.len() == self.stills.len() {
+            return Arc::clone(self);
+        }
+        Arc::new(Run {
+            rows: self.rows,
+            stills,
+            marks: self.marks.clone(),
+        })
+    }
+
     /// The run of one still: at offset 0, laid its own row of tokens wide,
     /// with the marks its model cuts it with.
     #[must_use]

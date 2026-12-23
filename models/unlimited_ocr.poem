@@ -56,12 +56,15 @@ TOKENIZER = tokenizer.byte_bpe(
 def image(v):
     """How a still is cut: into `v.patch`-pixel patches, `v.block`² of them
     a token, each row of tokens closed by a newline row and the still by a
-    separator row; its one view, `v.grid` patches a side."""
+    separator row; its one view, `v.grid` patches a side. The text reads
+    its picture causally, so a fire may hold some of a page's rows and the
+    stills landing in them."""
     side = v.grid // v.block
     return media.image(
         patch = v.patch,
         block = v.block,
         mrope = False,
+        split_rows = True,
         mean = [0.5, 0.5, 0.5],
         std = [0.5, 0.5, 0.5],
         row_end = 1,
@@ -350,7 +353,12 @@ def vision_tower(v, out_dim):
         dt = s.projector.bias.dtype
         segments = inputs.patch_segments()
         pos = inputs.patch_positions()
-        x = ops.gather.pixels(inputs.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        # A fire's pictures: a row of four 640-pixel tiles, an A-series
+        # page's upright or lying (a wider row is read a token line at a
+        # time).
+        tile = 640 // v.patch
+        pixels = inputs.pixels(patch_w, rows = made_for(4 * tile * tile))
+        x = ops.gather.pixels(pixels, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
         ids, weights = ops.gather.grid_taps(pos, inputs.image_grids(), segments, "bilinear", v.grid)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.sam_pos, cells), s.patch_embed(x))
         _, ph, pw = ops.gather.split_cols(pos.cast(dtype.f32), [1, 1, 1])
