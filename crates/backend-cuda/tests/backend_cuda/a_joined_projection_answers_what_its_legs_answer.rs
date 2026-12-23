@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::fnv;
+use crate::common::{drawn, fnv, laid};
 use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
 use poem::{Dtype, Join, Platform, Request};
@@ -84,9 +84,8 @@ fn scratch_root() -> &'static Path {
 /// flips: its joined trace answered 6 apart over a spread of 10 with its
 /// qkv write fused and with it unfused.
 ///
-/// Each value is the next step of one generator seeded by the name; a
-/// chunk starts at its first value's step, jumped to, so the chunks fill
-/// on every core the values one walk would.
+/// Each value is the next step of one generator seeded by the name, drawn
+/// on every core ([`drawn`]).
 fn values(name: &str, count: usize) -> Vec<u16> {
     let norm = crate::common::is_norm_plane(name);
     let scale = if crate::common::is_qk_norm_plane(name) {
@@ -94,68 +93,15 @@ fn values(name: &str, count: usize) -> Vec<u16> {
     } else {
         1.0
     };
-    let seed = fnv(name);
-    let mut plane = vec![0u16; count];
-    in_parallel(&mut plane, 1, |at, chunk| {
-        let (times, plus) = steps(at as u64);
-        let mut seed = seed.wrapping_mul(times).wrapping_add(plus);
-        for slot in chunk {
-            seed = seed.wrapping_mul(STEP).wrapping_add(1);
-            let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
-            let value = if norm {
-                scale * (1.0 + 0.05 * unit)
-            } else {
-                0.08 * unit
-            };
-            *slot = (value.to_bits() >> 16) as u16;
-        }
-    });
-    plane
-}
-
-/// The generator's multiplier: a step takes `seed` to `seed * STEP + 1`.
-const STEP: u64 = 6_364_136_223_846_793_005;
-
-/// `n` steps of the generator as one, `seed * times + plus`: the step's
-/// powers by squaring, each composed in where `n` has its bit.
-fn steps(mut n: u64) -> (u64, u64) {
-    let (mut times, mut plus) = (1u64, 0u64);
-    let (mut power, mut power_plus) = (STEP, 1u64);
-    while n > 0 {
-        if n & 1 == 1 {
-            times = times.wrapping_mul(power);
-            plus = plus.wrapping_mul(power).wrapping_add(power_plus);
-        }
-        power_plus = power_plus.wrapping_mul(power).wrapping_add(power_plus);
-        power = power.wrapping_mul(power);
-        n >>= 1;
-    }
-    (times, plus)
-}
-
-/// `fill` over `out` a chunk to each core, told where (in `unit`s of
-/// `out`) its chunk starts: a plane is some GB, and a debug build walks
-/// it a value at a time.
-fn in_parallel<T: Send>(out: &mut [T], unit: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let per = (out.len() / unit).div_ceil(cores).max(1 << 16) * unit;
-    let fill = &fill;
-    std::thread::scope(|scope| {
-        for (at, chunk) in out.chunks_mut(per).enumerate() {
-            scope.spawn(move || fill(at * per / unit, chunk));
-        }
-    });
-}
-
-/// `plane`'s values laid as bytes, `W` to a value by `lay`.
-fn laid<const W: usize>(plane: &[u16], lay: impl Fn(u16) -> [u8; W] + Sync) -> Vec<u8> {
-    let mut bytes = vec![0u8; plane.len() * W];
-    in_parallel(&mut bytes, W, |at, chunk| {
-        for (value, out) in plane[at..].iter().zip(chunk.as_chunks_mut::<W>().0) {
-            *out = lay(*value);
-        }
-    });
-    bytes
+    drawn(fnv(name), count, |seed| {
+        let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
+        let value = if norm {
+            scale * (1.0 + 0.05 * unit)
+        } else {
+            0.08 * unit
+        };
+        (value.to_bits() >> 16) as u16
+    })
 }
 
 /// `trace`'s planes, a joined one its legs' values (`joins`) one after the
