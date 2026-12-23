@@ -922,11 +922,12 @@ impl Run<'_> {
                     });
                 }
                 let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
-                // The tensor-op form is the host's: a manifest knows no GPU's.
+                // The tiled forms are the host's: a manifest knows no GPU's.
                 let (c_in, c_out) = (self.tensor(*x)?.width, self.tensor(*y)?.width);
-                let tensor_ops =
-                    conv::conv3d::mpp_tile(self.tuning(), c_in, c_out, *depthwise).is_some();
-                if !tensor_ops
+                let tuning = self.tuning();
+                let tiled = conv::conv3d::mpp_tile(tuning, c_in, c_out, *depthwise).is_some()
+                    || conv::conv3d::mma(tuning, c_in, c_out, *depthwise);
+                if !tiled
                     && self.try_conv_primitive(
                         "conv.conv3d",
                         vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)],
