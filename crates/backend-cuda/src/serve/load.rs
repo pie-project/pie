@@ -1812,10 +1812,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     Some(boot.context),
                     text_rows,
                 );
-                // (what the pool takes of the uniform plan: its claim, as the uniform fit's
-                // own pool step sees it, before the scratch it leaves uncounted)
-                let claimed = served.room.saturating_sub(extras);
+                // (what the pool is left of the uniform plan once its fire lays its whole
+                // scratch, counted or not, and the extras both plans take once armed: the
+                // room the load really gives the pool, which decides whether it starts)
                 served.room = net::left_by_uniform(served.room, laid, counted);
+                let pool = served.room;
                 let stated: Vec<(String, u32)> = (silent_passes.iter())
                     .filter_map(|pass| pass.stated.clone())
                     .collect();
@@ -1861,7 +1862,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     silent_passes,
                     stated,
                     seated,
-                    claimed,
+                    pool,
                     prompt,
                     text_rows,
                 ))
@@ -2025,7 +2026,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     silent_passes,
                     stated,
                     net_seated,
-                    claimed,
+                    pool,
                     prompt,
                     net_text,
                 )),
@@ -2051,7 +2052,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                  the cache room's bar {} MiB",
                     bar >> 20
                 );
-                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                let uniform_held = held(net_tokens, &net_voxels, pool)?;
                 let own_held = held(tokens, &voxels, ours.room)?;
                 let seats = net::seats(Some(own_held), uniform_held, prompt);
                 // (why the other fit lost: it starts no server, or holds less of
@@ -2093,7 +2094,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     tracing::warn!(
                         "the uniform fit is no candidate: {}; this load is served the stated fit, \
                      one sequence at a {own_held}-token context",
-                        short(uniform_held, claimed, net_tokens, &net_voxels)?,
+                        short(uniform_held, pool, net_tokens, &net_voxels)?,
                     );
                     (tokens, voxels, slots, seated, false, riding)
                 } else if seats == net::Seats::Neither {
@@ -2107,7 +2108,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         set.chunks,
                         mib(unit),
                         mib(ours.room),
-                        mib(claimed),
+                        mib(pool),
                         if boot.context_declared {
                             ""
                         } else {
@@ -2159,16 +2160,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             }
             (
                 Err(Fault::Card(why)),
-                Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
+                Some((r, net_voxels, net_slots, .., net_seated, pool, _, net_text)),
             ) => {
-                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                let uniform_held = held(net_tokens, &net_voxels, pool)?;
                 if net::seats(None, uniform_held, boot.context) == net::Seats::Neither {
                     let (context, set) = least(net_tokens, &net_voxels)?;
                     return Err(Fault::Card(format!(
                         "{why}; and the uniform fit leaves the pool {} MiB, under the {} MiB \
                      one sequence at a {context}-token context takes of it to start ({} chunks, \
                      in {} MiB map units); {}{} MiB more of the card seats it",
-                        mib(claimed),
+                        mib(pool),
                         mib(set.bytes),
                         set.chunks,
                         mib(unit),
@@ -2177,7 +2178,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         } else {
                             "a shorter context, or "
                         },
-                        mib(set.bytes.saturating_sub(claimed)).max(1),
+                        mib(set.bytes.saturating_sub(pool)).max(1),
                     )));
                 }
                 tracing::warn!(

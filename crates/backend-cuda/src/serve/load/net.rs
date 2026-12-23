@@ -468,13 +468,14 @@ pub(super) fn held_context(
 /// Which fit may serve, by the context each holds one sequence at
 /// ([`held_context`]: 0 where the server does not start on it): the stated
 /// fit's, or `None` where it refuses the card, and the uniform fit's (of
-/// its claim, as its own pool step sees it, before the scratch
-/// [`left_by_uniform`] takes out). A fit the server starts on is a
-/// candidate, and neither is refused only where neither starts. Of two
-/// that start, one holding `prompt` (the longest text a lane of the
-/// program reads, or the context where it states none) goes before one
-/// that does not, and of two that hold it neither, the longer context;
-/// [`worse`] compares two that hold it both.
+/// the room [`left_by_uniform`] leaves the pool, once its fire lays the
+/// scratch it does not count and the extras: what the load gives the
+/// pool). A fit the server starts on is a candidate, and neither is
+/// refused only where neither starts. Of two that start, one holding
+/// `prompt` (the longest text a lane of the program reads, or the context
+/// where it states none) goes before one that does not, and of two that
+/// hold it neither, the longer context; [`worse`] compares two that hold
+/// it both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Seats {
     /// Both fits hold the prompt, or both the same context short of it:
@@ -601,11 +602,9 @@ mod tests {
     /// Of two fits that start, one holding the program's prompt goes before
     /// one cut short of it, and of two short of it the longer context: a
     /// fit cut to one page (16 tokens) loses to one holding a 512-token
-    /// prompt, either way round. The uniform plan is tested by what its pool
-    /// step sees, its claim before the scratch it leaves uncounted: a load
-    /// whose stated fit refuses the card is served the uniform plan where
-    /// that starts; one whose uniform plan's room past that scratch is 0
-    /// and its claim enough is compared as before.
+    /// prompt, either way round. A load whose stated fit refuses the card
+    /// is served the uniform plan where that starts; a uniform plan whose
+    /// scratch left uncounted takes its whole room leaves the pool nothing.
     #[test]
     fn a_fit_cut_short_of_the_prompt_loses_to_one_holding_it() {
         use super::{Seats, left_by_uniform, seats};
@@ -764,5 +763,27 @@ mod tests {
             0,
         );
         assert_eq!(seated[0], (0, inputs[0].rows.unwrap(), RowCount::Most(512)));
+    }
+
+    /// The uniform fit is weighed by the room its pool is really left:
+    /// wan2 at 21604 MiB on the L40S, every voxel class at 512 rows beside
+    /// an 11586-token top, leaves 3139 MiB beside the scratch it counts,
+    /// 3094 MiB of it past the extras; its fire lays 804 MiB of scratch it
+    /// does not count and 45 MiB of extras, and leaves the pool 2290 MiB,
+    /// under the 2976 MiB one working set at its 4096-token context takes:
+    /// no candidate, where by its claim it held the whole context.
+    #[test]
+    fn the_uniform_fit_is_weighed_by_the_room_its_pool_is_left() {
+        const MIB: u64 = 1 << 20;
+        let left = super::left_by_uniform(3139 * MIB, (804 + 45) * MIB, 0);
+        assert_eq!(left, 2290 * MIB);
+        let set = |pages: u64| Ok(pages * 2976 * MIB / 256);
+        assert_eq!(super::held_context(left, 256, 256, 16, set).unwrap(), 0);
+        assert_eq!(
+            super::held_context((3139 - 45) * MIB, 256, 256, 16, set).unwrap(),
+            4096
+        );
+        assert_eq!(super::seats(Some(0), 0, 512), super::Seats::Neither);
+        assert_eq!(super::seats(Some(4096), 0, 512), super::Seats::Stated);
     }
 }
