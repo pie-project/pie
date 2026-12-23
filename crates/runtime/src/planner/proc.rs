@@ -105,6 +105,11 @@ pub(super) struct Proc {
     pub(super) roles_short_gives: Option<u64>,
     /// Its bind's last serve and what came of it ([`BindTries`]).
     pub(super) bind_tries: Option<BindTries>,
+    /// The room its bind began to wait in, refused there.
+    pub(super) bind_waits_from: Option<BindRoomNow>,
+    /// The free chunks and runs its bind was last sent on for want of
+    /// another move, and the fires landed by then.
+    pub(super) bind_sent: Option<(u32, u32, u64)>,
     /// The length its last unpark refusal named, and the free runs of that
     /// length (within the state budget) then: it goes again on runs only
     /// once more of them stand. A count of room given back moved with every refused
@@ -317,6 +322,8 @@ impl Proc {
             roles_free_short_at: 0,
             roles_short_gives: None,
             bind_tries: None,
+            bind_waits_from: None,
+            bind_sent: None,
             roles_short_runs: None,
             roles_short_free: None,
             roles_short_quiet: false,

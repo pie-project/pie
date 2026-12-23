@@ -3153,3 +3153,43 @@ async fn a_bind_refused_the_room_it_is_served_sleeps_until_the_room_changes() {
     settle().await;
     bind.await.expect("served in the end");
 }
+
+/// A bind waits for the most it opens, which beside what it holds itself may
+/// never stand free, though its small parts would go into chunks open
+/// already: with nothing else to move it is sent on what room there is, once
+/// for each room it has not been refused in.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_with_no_other_move_is_sent_on_the_room_there_is() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let pool = Arc::new(BindRoomPool::new(8, 0..0, 64));
+    pool.free.lock().extend([0, 1]);
+    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let sent = Arc::new(AtomicU32::new(0));
+    let (p, tries, room) = (planner.clone(), sent.clone(), pool.clone());
+    // It asks four chunks, and three hold it.
+    let bind = crate::rt::spawn(async move {
+        while room.free.lock().len() < 3 {
+            p.wait_bind_room(pid, 1, 4, 0).await.expect("sent");
+            tries.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let settle = async || {
+        for _ in 0..200 {
+            planner.poke();
+            crate::rt::yield_now().await;
+        }
+    };
+    settle().await;
+    assert_eq!(sent.load(Ordering::Relaxed), 0, "refused in this room");
+    pool.free.lock().push(2);
+    pool.gives.fetch_add(1, Ordering::Relaxed);
+    planner.pages_freed();
+    settle().await;
+    assert_eq!(sent.load(Ordering::Relaxed), 1);
+    futures::FutureExt::now_or_never(bind)
+        .expect("bound")
+        .unwrap();
+}

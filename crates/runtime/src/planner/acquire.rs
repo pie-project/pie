@@ -905,6 +905,7 @@ impl ResidencyPlanner {
                 {
                     proc.bind_room = None;
                     if let Some(now) = now {
+                        proc.bind_waits_from = Some(now);
                         match &mut proc.bind_tries {
                             Some(tries) if tries.need == need => tries.asked_again(now),
                             tries => *tries = None,
@@ -1009,6 +1010,45 @@ impl ResidencyPlanner {
             self.port.guest_free_runs(run.max(1)),
             self.port.room_gives(),
         )
+    }
+
+    /// Serves the bind at `key` whatever stands free, where the room is
+    /// another than it was refused in: once for the same free chunks and
+    /// runs until a fire lands, since the count of gives moves by what the
+    /// planner itself takes and gives back. Whether it was sent.
+    pub(super) fn send_bind_anyway(self: &Arc<Self>, key: EntryKey) -> bool {
+        let waits = self.with_inner(|inner| {
+            let waiter = inner.queue.get(&inner.locate(key)?)?;
+            let WaitKind::BindRoom {
+                run,
+                rise: None,
+                idle: None,
+                served: false,
+                withdrawn: false,
+                ..
+            } = waiter.kind
+            else {
+                return None;
+            };
+            Some((waiter.pid, run))
+        });
+        let Some((pid, run)) = waits else {
+            return false;
+        };
+        let now = self.bind_room_now(run);
+        let landed = self.stats.fires_landed.load(Ordering::Acquire);
+        let send = !self.bind_refused_here(key, run)
+            && self.with_inner(|inner| {
+                inner.procs.get_mut(&pid).is_some_and(|proc| {
+                    let sent = Some((now.0, now.1, landed));
+                    let other = proc.bind_waits_from.is_some_and(|from| from != now);
+                    other && std::mem::replace(&mut proc.bind_sent, sent) != sent
+                })
+            });
+        if send {
+            self.serve_bind_room(key);
+        }
+        send
     }
 
     /// Whether the bind waiting at `key` was refused this very room when

@@ -309,7 +309,8 @@ pub struct VmPool {
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
     /// The kv capacity (pages) last stated in a `CapacityChanged`.
-    reported_kv_target: Option<u32>,
+    /// The kv target and the open guest chunks last stated.
+    reported_kv_target: Option<(u32, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
@@ -1635,6 +1636,7 @@ impl VmPool {
         ShardEvent::CapacityChanged {
             target_capacity_pages,
             guest_chunks,
+            guest_open: self.guest_chunks_used(),
             pinned_pages: self.pinned_kv_pages(),
             max_fire_tokens: self.max_fire_tokens(),
             pressure,
@@ -1651,7 +1653,7 @@ impl VmPool {
         if !self.initialized || self.kv_shape.is_none() {
             return None;
         }
-        let target = self.target_kv_capacity_pages();
+        let target = (self.target_kv_capacity_pages(), self.guest_chunks_used());
         if self.reported_kv_target == Some(target) {
             return None;
         }

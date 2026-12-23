@@ -27,11 +27,6 @@ impl ResidencyPlanner {
     /// the victim's need there, the checks that kept it from the picks).
     /// Whether one was failed or suspended.
     pub(super) fn fail_tiers_full(self: &Arc<Self>, chosen: Option<ProcessId>) -> bool {
-        let tiers = PlannerError::TiersFull {
-            device: self.port.device_stats(),
-            host: self.port.host_stats(),
-            disk: self.port.disk_stats(),
-        };
         // Who holds room a failure frees: device kv or guest state. A
         // process holding none (one not admitted yet, at a gate before its
         // first ask) frees nothing failed, and its wait is no planner wait
@@ -45,6 +40,7 @@ impl ResidencyPlanner {
                 held_page_count(pid, model, engine)
                     > super::holdings::swapped_page_count(pid, model, engine)
                     || self.port.guest_pages_of(pid) > 0
+                    || self.port.guest_fixed_pages_of(pid).is_some()
             })
             .collect();
         // Before anyone fails, every resident's move is read against the
@@ -136,6 +132,22 @@ impl ResidencyPlanner {
             "planner: tiers_full census: the victim's move against each tier's room"
         );
         let head = self.with_inner(|inner| inner.unmet_head().map(|(_, head)| head.pid));
+        let need = self.with_inner(|inner| {
+            inner.unmet_head().map_or(0, |(_, head)| match head.kind {
+                WaitKind::BindRoom { pages, .. } => pages,
+                _ => head.kv_need(),
+            })
+        });
+        let guest = u32::try_from(self.port.guest_device_pages_of(victim)).unwrap_or(u32::MAX);
+        let tiers = PlannerError::TiersFull {
+            need,
+            held: held_page_count(victim, model, engine)
+                .saturating_sub(super::holdings::swapped_page_count(victim, model, engine))
+                .saturating_add(guest),
+            device: self.port.device_stats(),
+            host: self.port.host_stats(),
+            disk: self.port.disk_stats(),
+        };
         if !self.end_process(victim, tiers, None) {
             return false;
         }
@@ -264,8 +276,13 @@ impl ResidencyPlanner {
         // Its move takes below its kv pages and the guest state it still
         // holds on the device (live parts park to the host, else the disk
         // tier's slot file; [`crate::store::roles`]).
-        let need = pages.saturating_add(u32::try_from(guest_device).unwrap_or(u32::MAX));
-        let fits = need <= room.pages;
+        // What the shard placed stays whatever moves: with nothing beside it
+        // to move, its eviction gives no room.
+        let fixed = self.port.guest_fixed_pages_of(victim);
+        let need = pages.saturating_add(
+            u32::try_from(guest_device.saturating_sub(fixed.unwrap_or(0))).unwrap_or(u32::MAX),
+        );
+        let fits = need <= room.pages && (fixed.is_none() || need > 0);
         let (device_free, device_total) = self.port.device_stats();
         let (host_free, host_total) = self.port.host_stats();
         let (disk_free, disk_total) = self.port.disk_stats();

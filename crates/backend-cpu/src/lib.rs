@@ -1291,6 +1291,7 @@ impl Backend for CpuBackend {
         self.emit(ShardEvent::CapacityChanged {
             target_capacity_pages: self.target_capacity_pages,
             guest_chunks: 0,
+            guest_open: 0,
             pinned_pages: 0,
             max_fire_tokens: self.max_fire_tokens,
             pressure: 0.0,
@@ -1588,6 +1589,7 @@ impl CpuBackend {
                     self.emit(ShardEvent::CapacityChanged {
                         target_capacity_pages: self.target_capacity_pages,
                         guest_chunks: 0,
+                        guest_open: 0,
                         pinned_pages: pinned,
                         max_fire_tokens: self.max_fire_tokens,
                         pressure: yield_ratio.clamp(0.0, 1.0),

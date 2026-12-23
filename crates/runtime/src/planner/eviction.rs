@@ -966,10 +966,29 @@ impl ResidencyPlanner {
             }
             // No move goes below: every candidate's move found no room on
             // the tiers below and nothing is in flight that frees any.
-            let tier_full = (host_short || !unhostable.is_empty() || blocked)
-                && self.with_inner(|inner| inner.truly_wedged())
+            // What a bind waits for is the most it opens: its small parts may
+            // go into chunks open already, and beside what it holds itself so
+            // much may never stand free. With no other move it is sent on the
+            // room there is, once that is another than refused it.
+            if self.with_inner(|inner| inner.truly_wedged()) && self.send_bind_anyway(victims.head)
+            {
+                self.plan_ended(
+                    victims.head,
+                    "no other move: the bind is sent on the room there is",
+                    host_short,
+                    &unhostable,
+                );
+                self.note_short(victims.head, 0, 0);
+                return;
+            }
+            // A resident whose guest state no tier below takes is no pick by
+            // its chunks either: they are read as none a move empties.
+            let none_lands =
+                || !residents.is_empty() && residents.iter().all(|&pid| !self.victim_room(pid).0);
+            let tier_full = self.with_inner(|inner| inner.truly_wedged())
                 && !self.port.readers_hold()
-                && !self.waits_on_policy();
+                && !self.waits_on_policy()
+                && (host_short || !unhostable.is_empty() || blocked || none_lands());
             // Before anyone fails, the device's room after a compaction:
             // where moving chunks stands the head's runs, a compaction is
             // asked and no one fails (the simulation's Metal seed 44: 445
