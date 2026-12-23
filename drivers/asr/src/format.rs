@@ -146,15 +146,21 @@ pub fn cut(cuts: &[crate::Cut], a_second: f64) -> Option<String> {
     (!said.is_empty()).then(|| said.join("; "))
 }
 
-/// A streamed transcript cut short: its one pass stopped for want of room
-/// after `tokens` tokens, past what the stream had sent.
-pub fn cut_short(tokens: usize) -> serde_json::Value {
+/// A streamed transcript kept short of its audio: `said`, what [`cut`]
+/// says of its cuts; `again`, whether the same request without streaming
+/// hears more of it (its one piece halved, where it is long enough).
+pub fn cut_short(said: &str, again: bool) -> serde_json::Value {
+    let again = if again {
+        "; the same request without streaming hears that piece again in halves"
+    } else {
+        ""
+    };
     json!({"type": "error", "error": {
         "type": "server_error",
         "code": "transcript_cut",
         "message": format!(
-            "the transcript was cut at {tokens} tokens, the most one pass of this model writes; \
-             the same request without streaming returns all of it"
+            "the transcript was kept short of its audio, a pass stopping at the most tokens \
+             this model writes ({said}){again}"
         ),
     }})
 }
