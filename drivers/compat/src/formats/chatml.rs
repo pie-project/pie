@@ -174,7 +174,6 @@ const FORMATS: &[Named] = &[
     // Ornith 1.5's too.
     ("qwen38_max", || Variant {
         preserve_thinking: true,
-        tools: ToolSyntax::Json,
         ..qwen35()
     }),
     ("nanbeige43", || Variant {
@@ -979,7 +978,7 @@ mod tests {
         };
         let model = |format: &str| json!({ "format": format });
         assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
-        let over = json!({"tools": "json", "reasoning_effort": false, "trims": true});
+        let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
             Variant::stated(&model("qwen38"), &over),
             Variant::stated(&model("qwen38_max"), &json!({}))
