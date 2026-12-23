@@ -73,15 +73,20 @@ impl Transcriber {
     /// and the transcript it may write: a model that splices its audio
     /// into its text's sequence; none for a decoder whose memory is a
     /// stream of its own, or where the engine sets no context.
+    ///
+    /// # Errors
+    ///
+    /// `clip` does not fit beside the prompt at all.
     pub fn context_seconds(
         &self,
+        clip: &Audio,
         context: &str,
         language: Option<&str>,
         max_tokens: Option<usize>,
-    ) -> Option<usize> {
+    ) -> std::result::Result<Option<usize>, String> {
         match self {
-            Transcriber::Spliced(s) => s.context_seconds(context, language, max_tokens),
-            _ => None,
+            Transcriber::Spliced(s) => s.context_seconds(clip, context, language, max_tokens),
+            _ => Ok(None),
         }
     }
 
@@ -422,24 +427,26 @@ impl Spliced {
 
     /// See [`Transcriber::context_seconds`]. A second's rows are left
     /// spare for a clip's partial last chunk, and a slot past the
-    /// transcript, as [`Spliced::transcribe`] reserves it.
+    /// transcript, as [`Spliced::transcribe`] reserves it; where no piece
+    /// fits beside the whole cap, a clip that fits is heard whole
+    /// ([`Cap::seconds_beside`](crate::cap::Cap::seconds_beside)).
     fn context_seconds(
         &self,
+        clip: &Audio,
         context: &str,
         language: Option<&str>,
         max_tokens: Option<usize>,
-    ) -> Option<usize> {
+    ) -> std::result::Result<Option<usize>, String> {
         let room = model::max_sequence_tokens() as usize;
         if room == 0 {
-            return None;
+            return Ok(None);
         }
         let (head, tail) = self.frame(context, language);
-        let per_second = self
-            .meta
-            .audio
-            .audio_tokens(self.meta.audio.frames_a_second());
+        let audio = &self.meta.audio;
+        let per_second = audio.audio_tokens(audio.frames_a_second());
+        let rows = audio.audio_tokens(clip.frames() as usize);
         let cap = max_tokens.map_or(self.meta.transcribe.cap, crate::cap::Cap::Most);
-        Some(cap.seconds_within(room, head.len() + tail.len() + 1 + per_second, per_second))
+        cap.seconds_beside(room, head.len() + tail.len(), per_second, rows)
     }
 
     /// The prompt's tokens before and after the clip's: the request's
@@ -475,6 +482,8 @@ impl Spliced {
         let most = sampling
             .max_tokens
             .unwrap_or_else(|| spelling.cap.tokens(clip.seconds(), n as usize));
+        // Within the context: a long prompt leaves a clip what room is left.
+        let most = crate::cap::within(most, model::max_sequence_tokens() as usize, n as usize);
 
         let ws = WorkingSet::new();
         ws.reserve(n + most as u32 + 1)

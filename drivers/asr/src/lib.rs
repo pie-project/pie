@@ -118,6 +118,11 @@ async fn answer(
     let context = ask.prompt.as_deref().unwrap_or_default();
 
     let language = language.as_deref();
+    // The longest piece the context holds beside the prompt; a clip that
+    // does not fit beside it at all is the prompt's to shorten.
+    let context_bound = program
+        .context_seconds(&clip, context, language, args.max_tokens)
+        .map_err(|why| ApiError::openai(why, Some("prompt")))?;
     let transcript = |heard: transcriber::Heard| Transcript {
         text: heard.text,
         language: heard.language,
@@ -128,10 +133,7 @@ async fn answer(
     // Each piece of the clip heard on its own, the whole where it is one.
     let hear = async |live: bool, on_text: &mut dyn FnMut(&str)| -> Result<Hearing, String> {
         let whole = 0..clip.length() as usize;
-        let span = cut::Span::bound(
-            program.seated_seconds(&clip),
-            program.context_seconds(context, language, args.max_tokens),
-        )?;
+        let span = cut::Span::bound(program.seated_seconds(&clip), context_bound)?;
         let read = |start: usize, len: usize| clip.samples(start as u32, len as u32);
         let pieces = match &span {
             Some(span) => span.pieces(whole.len(), read)?,
