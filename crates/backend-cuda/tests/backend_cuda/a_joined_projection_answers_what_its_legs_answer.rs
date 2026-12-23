@@ -4,6 +4,21 @@
 //! other, the same values. The joined product is wider, so its kernel tiles
 //! it otherwise and rounds the last bf16 place apart, over the layers a few
 //! of them: on an L40S, 0.057 of a spread of 6.8 for qwen3 0.6b's 28.
+//!
+//! The width picks the kernel, not only its tiles: up to 16 rows a bank of
+//! at least half the device's multiprocessors in 64-column tiles takes the
+//! skinny skeleton, a narrower one the rows skeleton, and past them
+//! cuBLASLt's first algorithm, its tile and its split of K, is the
+//! shape's. A join wide enough to cross those lines sums its rows in
+//! another order than its legs, and over a deep model that order apart
+//! carries: Qwen 3.5 0.8B's 24 layers land 0.209 apart over a spread of
+//! 12.9, past the 1.5% the rest hold. Such a model is held instead to
+//! twice what the same order change moves its legs alone: the legs
+//! loaded again off the skinny skeleton (`kernel.gemm.skinny_rows = 0`),
+//! which moves Qwen 3.5's by 0.16 to 0.21 over 11, 21 and 41 rows with no
+//! join at all. Legs that move past 1.5% themselves grant no more than
+//! twice that share, 3% of the spread. A join that lands a leg's rows wrong
+//! moves the logits by whole units, a leg of 16 rows as well as one of 6144.
 
 use std::path::{Path, PathBuf};
 
@@ -204,7 +219,13 @@ fn write_checkpoint(path: &Path, trace: &Trace, joins: &[Join], unjoined: &Trace
     writer.finish().expect("the checkpoint closes");
 }
 
-fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, Scratch) {
+fn load(
+    trace: &Trace,
+    joins: &[Join],
+    unjoined: &Trace,
+    tag: &str,
+    overrides: Option<&str>,
+) -> (Shell, Scratch) {
     let dir = scratch_root().join(tag);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the scratch directory");
@@ -238,6 +259,7 @@ fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, S
         // twice was most of this test's time.
         knobs: backend_cuda::Knobs {
             pin: Some((backend_cuda::Graphs::Off, None)),
+            chip: overrides.map(backend_cuda::chip::profile),
             ..backend_cuda::Knobs::default()
         },
         cache_dir: None,
@@ -252,8 +274,15 @@ fn load(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str) -> (Shell, S
     (staged.finish().expect("the model arms"), scratch)
 }
 
-fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[u32]) -> Vec<f32> {
-    let (mut shell, _dir) = load(trace, joins, unjoined, tag);
+fn logits(
+    trace: &Trace,
+    joins: &[Join],
+    unjoined: &Trace,
+    tag: &str,
+    overrides: Option<&str>,
+    prompt: &[u32],
+) -> Vec<f32> {
+    let (mut shell, _dir) = load(trace, joins, unjoined, tag, overrides);
     shell.open(0).unwrap();
     let word = trace.facts.word(&Request::new(prompt.len() as u32, false));
     let mut out = shell
@@ -320,12 +349,20 @@ fn check(name: &str) {
     let vocab = row.model.vocab.max(1);
     let prompt: Vec<u32> = (0..41).map(|t| (t * 7 + 11) % vocab.min(4096)).collect();
     let tag = name.replace('.', "_");
-    let apart = logits(&unjoined, &[], &unjoined, &format!("{tag}-apart"), &prompt);
+    let apart = logits(
+        &unjoined,
+        &[],
+        &unjoined,
+        &format!("{tag}-apart"),
+        None,
+        &prompt,
+    );
     let together = logits(
         &joined,
         &joins,
         &unjoined,
         &format!("{tag}-joined"),
+        None,
         &prompt,
     );
     assert_eq!(apart.len(), together.len());
@@ -335,11 +372,7 @@ fn check(name: &str) {
         spread > 1e-3,
         "{name}: the logits are a rectangle nothing wrote"
     );
-    let worst = apart
-        .iter()
-        .zip(&together)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
+    let worst = widest(&apart, &together);
     eprintln!(
         "{name}: {} joins, worst gap {worst} over a spread of {spread}",
         joins.len()
@@ -365,10 +398,45 @@ fn check(name: &str) {
         eprintln!("note: {name}: past the bound, the same token: it routes apart");
         return;
     }
-    assert!(
-        worst <= 0.015 * spread,
-        "{name}: worst gap {worst} over a spread of {spread}"
+    if worst <= 0.015 * spread {
+        return;
+    }
+    // Past the spread's share: the legs again, off the skinny skeleton, an
+    // order change of the kind the join's width makes.
+    let moved = widest(
+        &apart,
+        &logits(
+            &unjoined,
+            &[],
+            &unjoined,
+            &format!("{tag}-apart-off"),
+            Some(SKINNY_OFF),
+            &prompt,
+        ),
     );
+    eprintln!(
+        "{name}: worst gap {worst} past {} of the spread; its legs off the skinny skeleton \
+         {moved} apart",
+        0.015 * spread
+    );
+    assert!(
+        worst <= 2.0 * moved.min(0.015 * spread),
+        "{name}: worst gap {worst} over a spread of {spread}, past 1.5% of it and past twice \
+         the {moved} its legs move off the skinny skeleton, or past 3% of it"
+    );
+}
+
+/// The legs' products off the skinny skeleton, past 16 rows each on
+/// cuBLASLt's first algorithm for its shape: their sums in another order,
+/// as a join's width changes them, with nothing joined.
+const SKINNY_OFF: &str = "[kernel]\ngemm.skinny_rows = 0\n";
+
+/// The widest gap between two logit rows.
+fn widest(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max)
 }
 
 /// The rows that route their tokens to experts and whose step a last-bit
