@@ -1600,6 +1600,9 @@ impl Inputs {
         };
 
         let stride = fire.mask.map_or(0, |staged| staged.stride);
+        // A fire of no mask binds a byte a row nothing reads, so a window cuts
+        // it as it does one of a mask.
+        let mask_row = crate::mask::row_bytes(stride).max(1);
         if u64::from(stride) > u64::from(self.mask_stride) {
             return Err(Fault::Ceiling {
                 what: "key positions in one mask row",
@@ -2101,12 +2104,10 @@ impl Inputs {
                 handles.bind(
                     self.store.view(),
                     self.store.at(self.mask_planes),
-                    u64::from(rows) * crate::mask::row_bytes(stride),
+                    u64::from(rows) * mask_row,
                 )?,
                 rows,
-                u32::try_from(crate::mask::row_bytes(stride))
-                    .unwrap_or(u32::MAX)
-                    .max(1),
+                u32::try_from(mask_row).unwrap_or(u32::MAX),
                 Dtype::U8,
             ),
             mask_enabled: Tensor::new(
