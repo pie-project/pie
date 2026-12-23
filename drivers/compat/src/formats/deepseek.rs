@@ -185,6 +185,9 @@ pub enum Unanswered {
     /// As a turn of its own, an empty cue that thinks in none after it
     /// (V3.2).
     Cued,
+    /// In one turn with the next, a blank line between them (V4 and
+    /// V4.1).
+    Joined,
 }
 
 /// Where the DeepSeek releases differ, as a route's `args` state it:
@@ -213,12 +216,16 @@ const FORMATS: &[(&str, Variant)] = &[
     ),
     (
         "v4",
-        Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None),
+        Variant {
+            unanswered: Unanswered::Joined,
+            ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
+        },
     ),
     (
         "v41",
         Variant {
             system_turn: true,
+            unanswered: Unanswered::Joined,
             ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
         },
     ),

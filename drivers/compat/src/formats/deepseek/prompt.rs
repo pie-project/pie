@@ -95,16 +95,25 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
-                    let turn = if seen_user {
-                        t.user(&m.content)
-                    } else {
-                        t.first_user(&m.content)
+                    let run = match t.variant.unanswered {
+                        Unanswered::Joined => (messages[at..].iter())
+                            .take_while(|m| m.role == Role::User)
+                            .count(),
+                        Unanswered::Turn | Unanswered::Cued => 1,
                     };
-                    if !m.images.is_empty() {
+                    let run = &messages[at..at + run];
+                    if run.iter().any(|m| !m.images.is_empty()) {
                         return Err("this model reads no pictures".into());
                     }
-                    tokens.extend(turn);
+                    let texts: Vec<&str> = run.iter().map(|m| &*m.content).collect();
+                    let text = texts.join("\n\n");
+                    tokens.extend(if seen_user {
+                        t.user(&text)
+                    } else {
+                        t.first_user(&text)
+                    });
                     seen_user = true;
+                    at += run.len() - 1;
                     let next = messages.get(at + 1);
                     if t.variant.unanswered == Unanswered::Cued
                         && next.is_some_and(|m| m.role == Role::User)
@@ -200,14 +209,18 @@ mod tests {
             .collect()
     }
 
-    /// As `encoding_dsv32.py` writes it.
+    /// As `encoding_dsv32.py` and `encoding_dsv4.py` write them.
     #[test]
-    fn a_user_message_with_no_answer_is_cued_by_v3_2() {
+    fn a_user_message_with_no_answer_is_cued_by_v3_2_and_joined_to_the_next_by_v4() {
         let user = |text: &str| Message::text(Role::User, text);
         let req = ChatRequest::new(vec![user("hi"), user("there")]);
         assert_eq!(
             spelled("v32", &req),
             "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think><｜User｜>there<｜Assistant｜><think>"
+        );
+        assert_eq!(
+            spelled("v4", &req),
+            "<｜begin▁of▁sentence｜><｜User｜>hi\n\nthere<｜Assistant｜><think>"
         );
     }
 
