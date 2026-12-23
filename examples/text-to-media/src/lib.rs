@@ -125,7 +125,10 @@ fn encode(
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
-            Some(model::RowCount::Multiple(n)) => len.next_multiple_of(n),
+            Some(
+                model::RowCount::Multiple(n)
+                | model::RowCount::MultipleUpTo(model::MultipleUpTo { multiple: n, .. }),
+            ) => len.next_multiple_of(n),
             Some(rows) => {
                 return Err(format!(
                     "the prompt is {len} tokens and `context` takes {rows:?} rows"

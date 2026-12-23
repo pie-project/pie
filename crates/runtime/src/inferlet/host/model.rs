@@ -47,10 +47,15 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
         // seat as its most: until then a guest reads no bound)
         rows: input.rows.and_then(|rows| match rows {
             poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
-            // (a padded input's clips are held to its most as they are
-            // bound, by the input's name)
-            poem_ir::RowCount::Multiple(n)
-            | poem_ir::RowCount::MultipleUpTo { multiple: n, .. } => Some(RowCount::Multiple(n)),
+            poem_ir::RowCount::Multiple(n) => Some(RowCount::Multiple(n)),
+            // (a padded input bounded: the guest reads both, its clips held
+            // to its most by the input's name)
+            poem_ir::RowCount::MultipleUpTo { multiple, most } => {
+                Some(RowCount::MultipleUpTo(pie::inferlet::model::MultipleUpTo {
+                    multiple,
+                    most,
+                }))
+            }
             // A tiled input's driver reads what one fire of it seats; its
             // tiles are the model's meta's.
             poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
@@ -198,6 +203,44 @@ pub(crate) fn prefill_share(budget: usize, live: usize, page: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// A padded input its program bounds (`most(n, multiple = m)`) reaches
+    /// the guest as both, not as its multiple alone.
+    #[test]
+    fn a_padded_input_bounded_reaches_the_guest_with_its_most() {
+        use super::pie::inferlet::model::{MultipleUpTo, RowCount};
+        let input = |rows| poem_ir::InputDecl {
+            name: "latents".into(),
+            axis: poem_ir::InputAxis::Voxel,
+            width: 64,
+            dtype: poem_ir::Dtype::F32,
+            rows: Some(rows),
+            grid: None,
+            mask: 0,
+            readers: Vec::new(),
+        };
+        let seen = super::input_decl(&input(poem_ir::RowCount::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+        }));
+        assert!(
+            matches!(
+                seen.rows,
+                Some(RowCount::MultipleUpTo(MultipleUpTo {
+                    multiple: 32,
+                    most: 16384
+                }))
+            ),
+            "{:?}",
+            seen.rows
+        );
+        let seen = super::input_decl(&input(poem_ir::RowCount::Multiple(32)));
+        assert!(
+            matches!(seen.rows, Some(RowCount::Multiple(32))),
+            "{:?}",
+            seen.rows
+        );
+    }
+
     #[test]
     fn a_prefill_chunk_stops_at_the_rows_the_engine_prefers() {
         let limits = |max_forward_tokens, prefill_rows| crate::engine::SchedulerLimits {

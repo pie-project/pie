@@ -55,9 +55,7 @@ impl<'de> Deserialize<'de> for Conv {
 pub fn seated_seconds(clip: &Audio) -> Option<usize> {
     let conv = Lane::of("audio.conv").ok()?;
     let input = conv.input_on(model::InputAxis::Voxel).ok()?;
-    let Some(model::RowCount::Most(most)) = input.rows else {
-        return None;
-    };
+    let most = input.rows.and_then(model::RowCount::most)?;
     let meta = model::meta_value().ok()?;
     let audio = meta.get("audio")?;
     let rate = audio.get("rate")?.as_u64()?;

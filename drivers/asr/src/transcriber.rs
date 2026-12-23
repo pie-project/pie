@@ -62,10 +62,10 @@ impl Transcriber {
         let stem = crate::ear::seated_seconds(clip);
         match self {
             Transcriber::Spliced(s) => {
-                let spoken = match s.spoken.input("audio").ok().and_then(|input| input.rows) {
-                    Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
-                    _ => None,
-                };
+                let spoken = (s.spoken.input("audio").ok())
+                    .and_then(|input| input.rows)
+                    .and_then(model::RowCount::most)
+                    .map(|most| s.meta.audio.seconds_of(most));
                 least(spoken, stem)
             }
             _ => stem,
