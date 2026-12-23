@@ -638,17 +638,30 @@ impl Shell {
                 let (row, held) = row_of(at, output.decl.readout)?;
                 (at_row(u64::from(row)), width, dtype, width, held)
             }
-            poem_ir::InputAxis::Voxel if output.grid.is_some() => {
-                let (offset, width, dtype) = self.grid_seat(prepared, at, out)?;
-                (offset, width, dtype, width, Self::lane_voxels(prepared, at))
+            // An output on a scaled voxel axis (a decoder's pixels) holds its
+            // lane's voxels at its own scale.
+            poem_ir::InputAxis::Voxel => {
+                let shape = match self.trace.values.get(output.values[0].0 as usize) {
+                    Some(poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor { shape, .. },
+                        ..
+                    }) => shape.first(),
+                    _ => None,
+                };
+                let (num, den) = shape.and_then(|dim| dim.voxel_scale()).unwrap_or((1, 1));
+                let (first, held) = poem_ir::value::scaled_span(
+                    num,
+                    den,
+                    Self::first_voxel(prepared, at),
+                    Self::lane_voxels(prepared, at),
+                );
+                let seat = if output.grid.is_some() {
+                    self.grid_seat(prepared, at, out)?.0
+                } else {
+                    at_row(u64::from(first))
+                };
+                (seat, width, dtype, width, held)
             }
-            poem_ir::InputAxis::Voxel => (
-                at_row(u64::from(Self::first_voxel(prepared, at))),
-                width,
-                dtype,
-                width,
-                Self::lane_voxels(prepared, at),
-            ),
         })
     }
 
@@ -1871,7 +1884,7 @@ impl Shell {
             .unwrap_or(plane);
         if readout_rows.len() as u64 > readouts_ceiling {
             return Err(Fault::Ceiling {
-                what: "rows one fire reads logits for",
+                what: "rows one fire reads out through its readout plane",
                 need: readout_rows.len() as u64,
                 have: readouts_ceiling,
             });
