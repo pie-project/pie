@@ -52,6 +52,50 @@ pub fn clip_rows(trace: &Trace, plan: &CompiledModel) -> Vec<ClipRows> {
         .collect()
 }
 
+/// A tiling its op lays a fire's clips out by, the rules its grid is derived
+/// by, and the classes whose rows it computes over.
+pub struct Tiled {
+    rules: Vec<poem_ir::GridRule>,
+    tiling: poem_ir::Tiling,
+    classes: Vec<bool>,
+}
+
+impl Tiled {
+    /// Whether a clip of `extent` in a request of `class` pads within the
+    /// share this tiling's rows are carved at; one an earlier rule refuses,
+    /// or of a class it computes no row of, meets no window here.
+    #[must_use]
+    pub fn admits(&self, class: usize, extent: [u32; 3]) -> bool {
+        let runs = self.classes.get(class).copied().unwrap_or(true);
+        let boxed = (self.rules.iter()).try_fold(extent, |extent, rule| rule.out_extent(extent));
+        !runs || boxed.is_none_or(|extent| self.tiling.admits(extent))
+    }
+}
+
+/// Every tiling of `trace` whose grid derives from the fire's, as
+/// `grid_chain` walks it.
+pub fn tilings(
+    trace: &Trace,
+    plan: &CompiledModel,
+    grid_chain: &dyn Fn(ValueId) -> Option<Vec<poem_ir::GridRule>>,
+) -> Vec<Tiled> {
+    use poem_ir::{Conv, Operation};
+    (trace.nodes.iter())
+        .filter_map(|node| match &node.op {
+            Operation::Conv(
+                Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+            ) => Some(Tiled {
+                rules: grid_chain(*grid)?,
+                tiling: *tiling,
+                classes: (plan.classes.classes.iter())
+                    .map(|class| class.words.iter().any(|&word| node.guard.holds(word)))
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Each voxel input's id and the rows every class reading it serves: the
 /// fewest of theirs, for a clip one reads another reads too.
 pub fn seats(trace: &Trace, plan: &CompiledModel) -> Vec<(u32, u64)> {

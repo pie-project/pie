@@ -64,13 +64,7 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
                         shared: Some(_),
                         ..
                     }
-            ) | Operation::Conv(
-                Conv::ResizeBilinear { .. }
-                    | Conv::MaxDown { .. }
-                    | Conv::Windows { .. }
-                    | Conv::Unwindows { .. }
-                    | Conv::Conv3d { cache: Some(_), .. }
-            )
+            ) | Operation::Conv(Conv::Conv3d { cache: Some(_), .. })
         )
     };
     let past: Vec<_> = trace.nodes.iter().filter(|n| refused(&n.op)).collect();

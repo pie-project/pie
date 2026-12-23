@@ -216,6 +216,175 @@ pub fn avg_down(
     )
 }
 
+/// Refuses planes of another type than bf16, and an op that changes the
+/// width.
+fn same_bf16(op: &'static str, x: Tensor, y: Tensor) -> Result<(), Error> {
+    for t in [x, y] {
+        if t.dtype != Dtype::Bf16 {
+            return Err(Error::DtypeUnsupported { op, dtype: t.dtype });
+        }
+    }
+    if x.width != y.width {
+        return Err(refuse(
+            op,
+            format!("{} channels into {}: it keeps them", x.width, y.width),
+        ));
+    }
+    Ok(())
+}
+
+pub fn resize_bilinear(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    grid: Tensor,
+    align_corners: bool,
+    o_grid: Tensor,
+    y: Tensor,
+    bases: [u32; 2],
+) -> Result<(), Error> {
+    const OP: &str = "conv.resize_bilinear";
+    same_bf16(OP, x, y)?;
+    let clips = super::clip_pair(OP, grid, o_grid)?;
+    if y.rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(FILE, "resize_bilinear").apply(grid_of(OP, y.width, y.rows)?),
+        &[
+            x.arg(),
+            grid.arg(),
+            y.arg_mut(),
+            o_grid.arg(),
+            y.width.arg(),
+            clips.arg(),
+            u32::from(align_corners).arg(),
+            bases[0].arg(),
+            bases[1].arg(),
+        ],
+    )
+}
+
+pub fn max_down(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    grid: Tensor,
+    factor: [u32; 3],
+    o_grid: Tensor,
+    y: Tensor,
+    bases: [u32; 2],
+) -> Result<(), Error> {
+    const OP: &str = "conv.max_down";
+    same_bf16(OP, x, y)?;
+    let clips = super::clip_pair(OP, grid, o_grid)?;
+    for r in factor {
+        nonzero(OP, "the block's side", r)?;
+    }
+    if y.rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(FILE, "max_down").apply(grid_of(OP, y.width, y.rows)?),
+        &[
+            x.arg(),
+            grid.arg(),
+            y.arg_mut(),
+            o_grid.arg(),
+            y.width.arg(),
+            clips.arg(),
+            factor[0].arg(),
+            factor[1].arg(),
+            factor[2].arg(),
+            bases[0].arg(),
+            bases[1].arg(),
+        ],
+    )
+}
+
+/// `x_base`: `x`'s row 0 in `grid`'s fire-wide rows; `y`'s rows and
+/// `indptr`'s start at the first clip's.
+pub fn windows(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    grid: Tensor,
+    size: [u32; 2],
+    y: Tensor,
+    indptr: Tensor,
+    x_base: u32,
+) -> Result<(), Error> {
+    const OP: &str = "conv.windows";
+    same_bf16(OP, x, y)?;
+    let clips = super::clips_of(OP, grid)?;
+    if indptr.dtype != Dtype::I32 || indptr.width != 1 {
+        return Err(refuse(
+            OP,
+            format!(
+                "the windows' bounds are {} wide {:?}, and a row's is one i32",
+                indptr.width, indptr.dtype
+            ),
+        ));
+    }
+    if indptr.rows > 0 {
+        ctx.fire(
+            Fire::at(FILE, "window_bounds").apply(Grid::of([indptr.rows, 1, 1], [32, 1, 1])),
+            &[
+                grid.arg(),
+                indptr.arg_mut(),
+                clips.arg(),
+                size[0].arg(),
+                size[1].arg(),
+            ],
+        )?;
+    }
+    if y.rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(FILE, "windows").apply(grid_of(OP, y.width, y.rows)?),
+        &[
+            x.arg(),
+            grid.arg(),
+            y.arg_mut(),
+            y.width.arg(),
+            clips.arg(),
+            size[0].arg(),
+            size[1].arg(),
+            x_base.arg(),
+        ],
+    )
+}
+
+/// `y_base`: `y`'s row 0 in `grid`'s fire-wide rows; `x`'s rows start at the
+/// first clip's.
+pub fn unwindows(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    grid: Tensor,
+    size: [u32; 2],
+    y: Tensor,
+    y_base: u32,
+) -> Result<(), Error> {
+    const OP: &str = "conv.unwindows";
+    same_bf16(OP, x, y)?;
+    let clips = super::clips_of(OP, grid)?;
+    if y.rows == 0 {
+        return Ok(());
+    }
+    ctx.fire(
+        Fire::at(FILE, "unwindows").apply(grid_of(OP, y.width, y.rows)?),
+        &[
+            x.arg(),
+            grid.arg(),
+            y.arg_mut(),
+            y.width.arg(),
+            clips.arg(),
+            size[0].arg(),
+            size[1].arg(),
+            y_base.arg(),
+            x.rows.arg(),
+        ],
+    )
+}
+
 /// `segments`: the slab's segment table ([`crate::kernels_metal::StateMap`]); a slot is
 /// `[frames][plane][channels]` and its pieces are whole frames.
 pub fn cache_gather(

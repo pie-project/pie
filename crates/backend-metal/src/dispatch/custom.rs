@@ -810,6 +810,21 @@ impl Run<'_> {
             })
     }
 
+    /// Window-major `rows` start at the first clip's: a cut of them is no
+    /// window of a fire-wide grid's.
+    fn whole_windows(
+        &self,
+        op: &poem_ir::Conv,
+        grid: poem_ir::ValueId,
+        rows: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use poem_ir::Operands as _;
+        match self.grid_base(grid, rows)? {
+            0 => Ok(()),
+            _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+        }
+    }
+
     fn spatial(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::conv;
         use poem_ir::Conv;
@@ -1281,19 +1296,65 @@ impl Run<'_> {
                     base,
                 )
             }
-            // No kernel here: named at load too (`dispatch::unserved`).
-            Conv::ResizeBilinear { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "conv.resize_bilinear",
-            }),
-            Conv::MaxDown { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "conv.max_down",
-            }),
-            Conv::Windows { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: "conv.windows" })
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => conv::resample::resize_bilinear(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                *align_corners,
+                self.tensor(*y_grid)?,
+                self.tensor(*y)?,
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => conv::resample::max_down(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                *factor,
+                self.tensor(*y_grid)?,
+                self.tensor(*y)?,
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                self.whole_windows(op, *grid, *y)?;
+                conv::resample::windows(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*grid)?,
+                    tiling.size,
+                    self.tensor(*y)?,
+                    self.tensor(*indptr)?,
+                    self.grid_base(*grid, *x)?,
+                )
             }
-            Conv::Unwindows { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "conv.unwindows",
-            }),
+            Conv::Unwindows { x, grid, tiling, y } => {
+                self.whole_windows(op, *grid, *x)?;
+                conv::resample::unwindows(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*grid)?,
+                    tiling.size,
+                    self.tensor(*y)?,
+                    self.grid_base(*grid, *y)?,
+                )
+            }
         }
     }
 }

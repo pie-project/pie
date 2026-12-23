@@ -1780,6 +1780,17 @@ impl Shell {
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
+                    if !(self.tilings.iter()).all(|tiled| tiled.admits(row.class as usize, *boxed))
+                    {
+                        let [t, h, w] = boxed;
+                        return Err(Fault::Program {
+                            at: "voxel grid",
+                            why: format!(
+                                "a {t}x{h}x{w} clip pads to more whole windows than its rows \
+                                 are laid for (use extents whose padding stays within them)"
+                            ),
+                        });
+                    }
                     voxel_grid.extend_from_slice(&[
                         narrow(u64::from(boxed[0])),
                         narrow(u64::from(boxed[1])),

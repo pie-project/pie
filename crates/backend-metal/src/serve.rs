@@ -381,6 +381,8 @@ pub struct Shell {
     outputs: Vec<poem_exec::feeds::ClassOutput>,
     /// Each voxel output's walk from the port grid to its own.
     grid_chains: Vec<Option<Vec<poem_ir::GridRule>>>,
+    /// What a fire's clips are laid in windows by.
+    tilings: Vec<crate::voxels::Tiled>,
     /// Where a capturing lane's score rows lie ([`CaptureLayout`]), when the
     /// trace reads scores out.
     capture: Option<CaptureLayout>,
@@ -1723,6 +1725,7 @@ impl PreparedLoad<'_> {
             .iter()
             .map(|out| out.grid.and_then(&grid_chain))
             .collect();
+        let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's
         // product is the hidden state its `Collective::Send` hands on.
         let has_pp_send = boot.trace.nodes.iter().any(|n| {
@@ -2653,6 +2656,7 @@ impl PreparedLoad<'_> {
             last_capture: CaptureRows::default(),
             outputs,
             grid_chains,
+            tilings,
             arms: Arms::of(arms),
             airborne: Airborne::new(),
             inflight: VecDeque::new(),

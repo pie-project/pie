@@ -336,3 +336,213 @@ instantiate_cache_gather(bfloat16, bfloat)
       const constant uint&, const device ulong*, uint2);
 
 instantiate_cache_store(bfloat16, bfloat)
+
+// torch's bilinear source along an axis of `n_in` read at `o` of `n_out`:
+// the two taps and the far one's weight.
+inline void bilinear_taps(int n_in, int n_out, int o, bool align,
+                          thread int& lo, thread int& hi, thread float& f) {
+  float src;
+  if (align) {
+    src = n_out > 1 ? float(o) * float(n_in - 1) / float(n_out - 1) : 0.0f;
+  } else {
+    src = max((float(o) + 0.5f) * float(n_in) / float(n_out) - 0.5f, 0.0f);
+  }
+  lo = min(int(src), n_in - 1);
+  hi = min(lo + 1, n_in - 1);
+  f = src - float(lo);
+}
+
+// Each frame's plane resampled bilinearly onto `o_grid`'s extent, the frames
+// kept.
+[[kernel]] void resize_bilinear(
+    const device bfloat* x            [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device bfloat* y                  [[buffer(2)]],
+    const device int* o_grid          [[buffer(3)]],
+    const constant uint& channels     [[buffer(4)]],
+    const constant uint& clips        [[buffer(5)]],
+    const constant uint& align        [[buffer(6)]],
+    const constant uint& x_base       [[buffer(7)]],
+    const constant uint& y_base       [[buffer(8)]],
+    uint2 tid                         [[thread_position_in_grid]]) {
+  const size_t e = size_t(tid.y) * channels + tid.x;
+  SpatialClip og;
+  const int fire_row = int(tid.y) + int(y_base);
+  const int l = clip_of(o_grid, int(clips), fire_row, og);
+  if (l < 0) {
+    y[e] = 0.0bf;
+    return;
+  }
+  SpatialClip ig = clip_at(grid, l);
+  ig.off -= int(x_base);
+  if (ig.h <= 0 || ig.w <= 0 || og.t > ig.t) {
+    y[e] = 0.0bf;
+    return;
+  }
+  const SpatialVoxel o = unravel(og, fire_row - og.off);
+  int h0, h1, w0, w1;
+  float a, b;
+  bilinear_taps(ig.h, og.h, o.h, align != 0, h0, h1, a);
+  bilinear_taps(ig.w, og.w, o.w, align != 0, w0, w1, b);
+  const device bfloat* from = x + tid.x;
+  const float x00 = float(from[size_t(ravel(ig, o.t, h0, w0)) * channels]);
+  const float x01 = float(from[size_t(ravel(ig, o.t, h0, w1)) * channels]);
+  const float x10 = float(from[size_t(ravel(ig, o.t, h1, w0)) * channels]);
+  const float x11 = float(from[size_t(ravel(ig, o.t, h1, w1)) * channels]);
+  const float top = x00 + (x01 - x00) * b;
+  const float bottom = x10 + (x11 - x10) * b;
+  y[e] = bfloat(top + (bottom - top) * a);
+}
+
+// Each channel's largest value over its `r1 x r2 x r3` block (`avg_down`'s
+// box): a clip's time axis padded at its front to whole blocks, a padded
+// frame holding nothing the max reads.
+[[kernel]] void max_down(
+    const device bfloat* x            [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device bfloat* y                  [[buffer(2)]],
+    const device int* o_grid          [[buffer(3)]],
+    const constant uint& channels     [[buffer(4)]],
+    const constant uint& clips        [[buffer(5)]],
+    const constant int& r1            [[buffer(6)]],
+    const constant int& r2            [[buffer(7)]],
+    const constant int& r3            [[buffer(8)]],
+    const constant uint& x_base       [[buffer(9)]],
+    const constant uint& y_base       [[buffer(10)]],
+    uint2 tid                         [[thread_position_in_grid]]) {
+  const size_t e = size_t(tid.y) * channels + tid.x;
+  SpatialClip og;
+  const int fire_row = int(tid.y) + int(y_base);
+  const int l = clip_of(o_grid, int(clips), fire_row, og);
+  if (l < 0) {
+    y[e] = 0.0bf;
+    return;
+  }
+  SpatialClip ig = clip_at(grid, l);
+  ig.off -= int(x_base);
+  const SpatialVoxel o = unravel(og, fire_row - og.off);
+  const int pad_t = (r1 - ig.t % r1) % r1;
+  float best = -INFINITY;
+  for (int t = max(o.t * r1 - pad_t, 0); t < (o.t + 1) * r1 - pad_t; ++t) {
+    for (int h = o.h * r2; h < (o.h + 1) * r2; ++h) {
+      for (int w = o.w * r3; w < (o.w + 1) * r3; ++w) {
+        best = max(best, float(x[size_t(ravel(ig, t, h, w)) * channels + tid.x]));
+      }
+    }
+  }
+  y[e] = bfloat(best);
+}
+
+// A tiling of each frame's plane into `wh x ww` windows (an axis of 0: one
+// window across it), padded at the bottom and right to whole windows: the
+// window-major rows run clip by clip, frame by frame, window by window, each
+// window's rows in raster order (`poem_ir::Tiling`).
+struct Tiles {
+  int wh;
+  int ww;
+  int nh;
+  int nw;
+
+  int windows(SpatialClip g) const { return g.t * nh * nw; }
+  int per() const { return wh * ww; }
+};
+
+inline Tiles tiles_of(SpatialClip g, int wh, int ww) {
+  Tiles s;
+  s.wh = wh > 0 ? wh : g.h;
+  s.ww = ww > 0 ? ww : g.w;
+  s.nh = s.wh > 0 ? (g.h + s.wh - 1) / s.wh : 0;
+  s.nw = s.ww > 0 ? (g.w + s.ww - 1) / s.ww : 0;
+  return s;
+}
+
+// `x`'s raster rows window-major, a padding row (or a row past every clip's)
+// zero. `y`'s rows start at the first clip's.
+[[kernel]] void windows(
+    const device bfloat* x            [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device bfloat* y                  [[buffer(2)]],
+    const constant uint& channels     [[buffer(3)]],
+    const constant uint& clips        [[buffer(4)]],
+    const constant int& wh            [[buffer(5)]],
+    const constant int& ww            [[buffer(6)]],
+    const constant uint& x_base       [[buffer(7)]],
+    uint2 tid                         [[thread_position_in_grid]]) {
+  const size_t e = size_t(tid.y) * channels + tid.x;
+  y[e] = 0.0bf;
+  int local = int(tid.y);
+  for (uint l = 0; l < clips; ++l) {
+    const SpatialClip g = clip_at(grid, int(l));
+    const Tiles s = tiles_of(g, wh, ww);
+    const int rows = s.windows(g) * s.per();
+    if (local < rows) {
+      const int window = local / s.per();
+      const int in = local % s.per();
+      const int at = window % (s.nh * s.nw);
+      const int h = at / s.nw * s.wh + in / s.ww;
+      const int w = at % s.nw * s.ww + in % s.ww;
+      if (h < g.h && w < g.w) {
+        const int src = ravel(g, window / (s.nh * s.nw), h, w) - int(x_base);
+        y[e] = x[size_t(src) * channels + tid.x];
+      }
+      return;
+    }
+    local -= rows;
+  }
+}
+
+// Each window's first window-major row, then the end of the last, repeated
+// to the bounds' end.
+[[kernel]] void window_bounds(
+    const device int* grid            [[buffer(0)]],
+    device int* indptr                [[buffer(1)]],
+    const constant uint& clips        [[buffer(2)]],
+    const constant int& wh            [[buffer(3)]],
+    const constant int& ww            [[buffer(4)]],
+    uint k                            [[thread_position_in_grid]]) {
+  int base = 0;
+  int local = int(k);
+  for (uint l = 0; l < clips; ++l) {
+    const SpatialClip g = clip_at(grid, int(l));
+    const Tiles s = tiles_of(g, wh, ww);
+    const int here = min(local, s.windows(g));
+    base += here * s.per();
+    local -= here;
+    if (local == 0) break;
+  }
+  indptr[k] = base;
+}
+
+// `windows`' inverse: each raster row of `grid` from its window-major row,
+// the padding dropped.
+[[kernel]] void unwindows(
+    const device bfloat* x            [[buffer(0)]],
+    const device int* grid            [[buffer(1)]],
+    device bfloat* y                  [[buffer(2)]],
+    const constant uint& channels     [[buffer(3)]],
+    const constant uint& clips        [[buffer(4)]],
+    const constant int& wh            [[buffer(5)]],
+    const constant int& ww            [[buffer(6)]],
+    const constant uint& y_base       [[buffer(7)]],
+    const constant uint& x_rows       [[buffer(8)]],
+    uint2 tid                         [[thread_position_in_grid]]) {
+  const size_t e = size_t(tid.y) * channels + tid.x;
+  SpatialClip g;
+  const int fire_row = int(tid.y) + int(y_base);
+  const int l = clip_of(grid, int(clips), fire_row, g);
+  if (l < 0) {
+    y[e] = 0.0bf;
+    return;
+  }
+  int base = 0;
+  for (int k = 0; k < l; ++k) {
+    const SpatialClip before = clip_at(grid, k);
+    const Tiles s = tiles_of(before, wh, ww);
+    base += s.windows(before) * s.per();
+  }
+  const Tiles s = tiles_of(g, wh, ww);
+  const SpatialVoxel v = unravel(g, fire_row - g.off);
+  const int window = (v.t * s.nh + v.h / s.wh) * s.nw + v.w / s.ww;
+  const int src = base + window * s.per() + v.h % s.wh * s.ww + v.w % s.ww;
+  y[e] = uint(src) < x_rows ? x[size_t(src) * channels + tid.x] : 0.0bf;
+}
