@@ -1925,6 +1925,16 @@ impl engine::Tiers for Metal {
         self.loaded_mut()?.copy_slots(copy).map_err(fault)
     }
 
+    fn move_record(
+        &mut self,
+        domain: engine::MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<()> {
+        let shell = self.loaded_mut()?;
+        shell.move_record(domain, from, to).map_err(fault)
+    }
+
     fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
         let _ = slots;
         Err(no_host_slots())
