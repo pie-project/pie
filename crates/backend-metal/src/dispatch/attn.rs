@@ -102,6 +102,7 @@ impl Run<'_> {
             }
             // No Metal kernel runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
+            // No kernel here: refused at load too (`dispatch::unserved`).
             Attn::RelPos { .. } | Attn::Channel { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
@@ -980,6 +981,7 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
+            // No kernel here: refused at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,

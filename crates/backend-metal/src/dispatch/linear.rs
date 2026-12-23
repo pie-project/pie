@@ -1198,6 +1198,7 @@ impl Run<'_> {
             // tcgen05 GEMMs.
             // Inkling's: sink experts past the routed top-k, always taken.
             // A pick limited to its best groups of experts no kernel here takes.
+            // No kernel here: refused at load too (`dispatch::unserved`).
             Linear::MoeRoute {
                 groups: Some(_), ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
@@ -1244,6 +1245,7 @@ impl Run<'_> {
                     self.tensor(*weights)?,
                 )
             }
+            // No kernel here: refused at load too (`dispatch::unserved`).
             Linear::BatchedMatmul { .. }
             | Linear::MixHeads { .. }
             | Linear::Matmul {
