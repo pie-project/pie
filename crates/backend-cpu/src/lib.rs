@@ -587,7 +587,7 @@ impl CpuBackend {
             if removed >= excess {
                 break;
             }
-            if state == PageState::Unpinned(UnpinMode::Droppable) {
+            if matches!(state, PageState::Unpinned(mode) if mode.is_idle()) {
                 to_evict.entry(kind).or_default().push(page);
                 removed += 1;
             }

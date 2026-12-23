@@ -1374,7 +1374,7 @@ mod tests {
                     }
                     ShardMutation::UnpinPages { kind, pages, mode } => {
                         self.pinned.retain(|p| !pages.contains(p));
-                        if mode == UnpinMode::Droppable
+                        if mode.is_idle()
                             && let Some(s) = &self.sink
                         {
                             s(ShardEvent::EvictedDroppable { kind, pages });
