@@ -426,8 +426,8 @@ impl Shell {
         // A lane's row of an output, and how many rows from it are the
         // lane's own: for one gathered at the readout rows, its first among
         // them and its readout rows; for one written over every token row,
-        // its first named row and the lane's rows from there, else its last
-        // row alone.
+        // its first named row and the lane's rows from there, else its rows
+        // from the first.
         let row_of = |lane: usize, gathered: bool| -> Result<(u32, u32)> {
             let owned = lane_rows.get(lane).copied().unwrap_or(0);
             if owned == 0 {
@@ -450,24 +450,18 @@ impl Shell {
                     prepared.readout_count.get(lane).copied().unwrap_or(0),
                 ));
             }
-            let last = first_row[lane] + owned - 1;
-            match prepared.lanes.get(lane).and_then(|seated| seated.readout) {
-                None => Ok((last, 1)),
-                Some(rows) => {
-                    for &row in rows {
-                        if row >= owned {
-                            return Err(Fault::Ceiling {
-                                what: "rows in the lane a readout names",
-                                need: u64::from(row) + 1,
-                                have: u64::from(owned),
-                            });
-                        }
-                    }
-                    Ok(rows
-                        .first()
-                        .map_or((last, 1), |&row| (first_row[lane] + row, owned - row)))
-                }
+            let named = (prepared.lanes.get(lane))
+                .and_then(|seated| seated.readout)
+                .unwrap_or_default();
+            if let Some(&row) = named.iter().find(|&&row| row >= owned) {
+                return Err(Fault::Ceiling {
+                    what: "rows in the lane a readout names",
+                    need: u64::from(row) + 1,
+                    have: u64::from(owned),
+                });
             }
+            let first = named.first().copied().unwrap_or(0);
+            Ok((first_row[lane] + first, owned - first))
         };
         let mut staged = Vec::with_capacity(prepared.attachments.len());
         for attached in prepared.attachments.iter().filter(|a| !a.adapter_only) {
