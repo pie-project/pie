@@ -1333,6 +1333,40 @@ mod tests {
         );
     }
 
+    /// The first launch `symbol`'s manifest configures for `call`.
+    fn launched(symbol: &str, mut call: CallSnapshot) -> Fire {
+        let packs = LoadedMetalPacks::builtin();
+        let spec = (packs.specs.iter())
+            .find(|spec| spec.symbol == symbol)
+            .expect("the symbol's spec");
+        let KernelImpl::PoemConfigure(cfg) = &spec.impl_ else {
+            panic!("{symbol} is configured by its manifest");
+        };
+        call.symbol = symbol.into();
+        let plan = eval_configure_variants(cfg, &call, &metal_dev_snapshot())
+            .expect("it evaluates")
+            .expect("it matches");
+        let PassOp::Launch(first) = &plan.passes[0] else {
+            panic!("a launch");
+        };
+        launch_pass_to_metal_fire(first)
+    }
+
+    /// The modulation's vectors are read in the element they ride.
+    #[test]
+    fn a_modulation_is_read_at_its_own_dtype() {
+        for (m, entry) in [
+            (Dtype::F32, "modulate_bfloat16_f32"),
+            (Dtype::Bf16, "modulate_bfloat16"),
+        ] {
+            let mut call = CallSnapshot::default();
+            call.dtypes.insert("x".into(), Dtype::Bf16);
+            call.dtypes.insert("m".into(), m);
+            call.cols.insert("x".into(), 128);
+            assert_eq!(launched("fused.modulate", call).entrypoint, entry);
+        }
+    }
+
     #[test]
     fn metal_tp_and_embed_vocab_shard_resolve_via_manifest() {
         let f_copy =
