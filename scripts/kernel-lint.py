@@ -292,7 +292,9 @@ def stray_symbols(crate):
 
 
 METAL_HOST_NAME = re.compile(r'host_name\(\s*((?:"[^"]*"\s*)+)\)')
-METAL_PLAIN = re.compile(r"(?m)^\s*(?:\[\[kernel\]\]|kernel)\s+void\s+(\w+)\s*\(")
+METAL_PLAIN = re.compile(
+    r"(?m)^\s*(?:\[\[\s*kernel\b[^\]]*\]\](?:\s*\[\[[^\]]*\]\])*|kernel)\s+void\s+(\w+)\s*\("
+)
 METAL_FILE = re.compile(r'const ([A-Z_0-9]+): &str = "([a-z_0-9/]+\.metal)";')
 METAL_LAUNCH = re.compile(r'Fire::at\(\s*(?:"([^"]+)"|([A-Z_0-9]+))\s*,\s*"([^"]+)"')
 
@@ -566,7 +568,7 @@ def listed(text):
 
 KERNEL_HEAD = re.compile(
     r"(?:__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s*)?void"
-    r"|\[\[\s*kernel\s*\]\]\s+void)\s+(\w+)\s*\("
+    r"|\[\[\s*kernel\b[^\]]*\]\](?:\s*\[\[[^\]]*\]\])*\s+void)\s+(\w+)\s*\("
 )
 
 
