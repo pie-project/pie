@@ -289,6 +289,8 @@ pub struct VmPool {
     committed_segments: u32,
     max_segments: u32,
     segment_chunks: u32,
+    /// The chunks a run of chunks may lie across (`ChunkFacts::run_chunks`).
+    run_chunks: u32,
     budget_chunks: u32,
     base_device_bytes: Option<u64>,
     yield_ratio: f32,
@@ -399,6 +401,7 @@ impl VmPool {
             committed_segments: 0,
             max_segments: 0,
             segment_chunks: 1,
+            run_chunks: 1,
             budget_chunks: 0,
             base_device_bytes: None,
             yield_ratio: 0.0,
@@ -746,6 +749,7 @@ impl VmPool {
         }
 
         self.segment_chunks = facts.segment_chunks.max(1);
+        self.run_chunks = facts.run_chunks.max(self.segment_chunks);
         self.committed_segments = facts.segments.committed;
         self.max_segments = facts.segments.max.max(facts.segments.committed);
         let held = if facts.chunk_bytes > 0 {
@@ -1132,6 +1136,7 @@ impl VmPool {
             chunk_bytes: self.facts.chunk_bytes.max(1),
             total_chunks,
             segment_chunks: total_chunks,
+            run_chunks: 0,
             segments: SegmentFacts {
                 committed: 1,
                 max: 1,
@@ -3987,7 +3992,7 @@ impl VmPool {
     ) -> Option<(u32, BTreeSet<ChunkReclaim>, ChunkRunCost)> {
         let mut best = None;
         for start in 0..=limit.checked_sub(run)? {
-            if start % self.segment_chunks > self.segment_chunks - run {
+            if start % self.run_chunks > self.run_chunks - run {
                 continue;
             }
             let mut loans = 0;
@@ -4115,7 +4120,7 @@ impl VmPool {
         }
         let mut best: Option<(u32, Vec<u32>)> = None;
         for start in 0..=limit.saturating_sub(run) {
-            if start % self.segment_chunks > self.segment_chunks.saturating_sub(run) {
+            if start % self.run_chunks > self.run_chunks.saturating_sub(run) {
                 continue;
             }
             let window = start..start + run;
@@ -4181,8 +4186,16 @@ impl VmPool {
                 })
                 .count() as u64,
         };
-        if run == 0 || run > self.segment_chunks {
+        if run == 0 {
             return Err(exhausted(self));
+        }
+        // No room given back makes this one: refused for good, never waited for.
+        let most = self.run_chunks.min(self.facts.total_chunks);
+        if run > most {
+            return Err(Error::Impossible(format!(
+                "a run of {run} adjacent chunks of guest state, where this load's pool holds \
+                 one of at most {most}"
+            )));
         }
         let (start_phys, actions, _) = loop {
             let limit = self.committed_phys_limit();
@@ -5620,6 +5633,19 @@ mod tests {
         let mut pool = VmPool::new();
         pool.init(&facts, dev_domain(), None);
         (pool, eng)
+    }
+
+    /// A run longer than a segment lies across those of one buffer; one no
+    /// buffer holds is refused as impossible, never as short of room.
+    #[test]
+    fn a_run_lies_across_the_segments_of_a_buffer() {
+        let (mut pool, mut eng) = lending_pool_with(16, Vec::new());
+        pool.run_chunks = 8;
+        let meta = pool.shapes_by_id[&ShapeId(0)];
+        let mut run = |n| pool.alloc_contiguous_chunk_run(&mut eng, meta, n, &mut Vec::new());
+        assert_eq!(run(5).expect("chunks 1 to 5"), 1);
+        assert_eq!(run(7).expect("past chunk 8, where a buffer ends"), 8);
+        assert!(matches!(run(9), Err(Error::Impossible(_))));
     }
 
     /// Weights of 17 chunks fit the pool's 19 with two to spare: held where

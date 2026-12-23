@@ -125,6 +125,7 @@ impl<I: PoolId> ShapePool<I> {
             chunk_bytes: slot_bytes,
             total_chunks: capacity,
             segment_chunks: 1,
+            run_chunks: 0,
             committed_segments: capacity,
             reserved_chunks: 0,
             shapes: vec![SlotShape {
@@ -988,6 +989,7 @@ impl Seats {
                 chunk_bytes: 0,
                 total_chunks: capacity,
                 segment_chunks: capacity.max(1),
+                run_chunks: 0,
                 committed_segments: u32::from(capacity > 0),
                 reserved_chunks: 0,
                 shapes: vec![SlotShape {

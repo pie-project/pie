@@ -248,15 +248,14 @@ impl SlotPool {
     }
 
     /// The longest run of adjacent chunks any arrangement of the pool lays
-    /// for state: inside one segment, past the reserved chunks, below the
+    /// for state: inside one range of them, past the reserved chunks, below the
     /// narrowest rung's activation. A run longer is never laid, whatever
     /// moves.
     #[must_use]
     pub fn longest_run_most(&self) -> u32 {
         let limit = self.total.saturating_sub(self.act_chunks(0));
-        (0..self.segments.count())
-            .map(|segment| {
-                let range = self.segments.range(segment);
+        (self.segments.run_ranges())
+            .map(|range| {
                 range
                     .end
                     .min(limit)
