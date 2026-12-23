@@ -100,12 +100,53 @@ impl Run<'_> {
                     self.requests()?,
                 )
             }
-            // No Metal kernel runs relative-position attention yet: refused by name, never
-            // read as a plain attention over the clip.
-            // No kernel here: refused at load too (`dispatch::unserved`).
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                let held = self.tensor(*q)?;
+                let rows = attn::rel_pos::table_rows(held.rows, *chunks);
+                let tables = self.distances(rows, held.width)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!(
+                            "this load reserved no distance tables of {rows}x{}",
+                            held.width
+                        ),
+                    }
+                })?;
+                attn::rel_pos::attention(
+                    self.ctx(),
+                    attn::rel_pos::Planes {
+                        q: held,
+                        k: self.tensor(*k)?,
+                        v: self.tensor(*v)?,
+                        grid: self.tensor(*grid)?,
+                        rel_k: self.tensor(*rel_k)?,
+                        bias_u: self.tensor(*bias_u)?,
+                        bias_v: self.tensor(*bias_v)?,
+                        tables,
+                        o: self.tensor(*o)?,
+                    },
+                    *heads,
+                    *sm_scale,
+                    *base,
+                    *chunks,
+                    self.grid_base(*grid, *q)?,
+                )
             }
+            // No kernel here: refused at load too (`dispatch::unserved`).
+            Attn::Channel { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::Voxel {
                 q,
                 k,

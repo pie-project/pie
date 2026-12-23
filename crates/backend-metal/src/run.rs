@@ -2839,6 +2839,18 @@ impl<'c> Run<'c> {
             })
     }
 
+    pub(crate) fn distances(&self, rows: u32, width: u32) -> Ran<Option<[Tensor; 2]>> {
+        self.table.set(None);
+        self.scratch
+            .distances(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the distance tables this load reserved do not mint: {fault}"
+                ))
+            })
+    }
+
     pub(crate) fn spatial_moments(&self, clips: u32, groups: u32) -> Ran<Option<(Tensor, Tensor)>> {
         self.table.set(None);
         self.scratch
