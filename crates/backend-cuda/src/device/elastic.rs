@@ -71,6 +71,15 @@ pub fn ceiling_of(total: u64, held: u64, allowance: engine::Allowance) -> u64 {
 /// card does not move the room; the card's free bytes still bound it.
 #[must_use]
 pub fn room_under(ceiling: u64, free: u64, total: u64) -> u64 {
+    // Under a stated budget the room is the budget less what this process
+    // put down, the card's free bytes bounding it: no other process's
+    // figure, frozen or now, is in it ([`budget_room`]).
+    #[cfg(feature = "device")]
+    if let (Some(budget), Some(charged)) =
+        (crate::device::card::budget(), crate::device::own::charged())
+    {
+        return budget_room(budget, charged, free);
+    }
     #[cfg(feature = "device")]
     let in_use = crate::device::own::in_use(free, total);
     #[cfg(not(feature = "device"))]
@@ -78,6 +87,20 @@ pub fn room_under(ceiling: u64, free: u64, total: u64) -> u64 {
     ceiling
         .min(total)
         .saturating_sub(in_use)
+        .min(free)
+        .saturating_sub(safety_floor_bytes())
+}
+
+/// What a load under a stated `budget` may still take while it holds
+/// `charged` bytes of the card against it ([`crate::device::own::charged`])
+/// and the card has `free` bytes free, past the driver's safety floor.
+/// Another process's bytes enter only through `free`: one that was on the
+/// card when the load began and has gone since takes nothing from the
+/// budget, and one that stays bounds the room by what it leaves free.
+#[must_use]
+pub fn budget_room(budget: u64, charged: u64, free: u64) -> u64 {
+    budget
+        .saturating_sub(charged)
         .min(free)
         .saturating_sub(safety_floor_bytes())
 }
@@ -1428,6 +1451,48 @@ fn allocation_granularity(device: i32) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{Arena, LOGICAL_PAGE_BYTES, PhysicalPool, Range, pages_for_bytes};
+
+    /// A GigaChat4 boot under a 32 GiB budget on a card of 45459 MiB began
+    /// while the worker before it still held 28207 MiB, given back before
+    /// the weights landed. The room is the budget less this process's 438
+    /// MiB, whoever was there: 29003 MiB live past its 3262 MiB of weights,
+    /// as the boot before it read (the room read off the card less that
+    /// worker's frozen bytes was 13032).
+    #[test]
+    fn a_budget_is_not_charged_for_a_neighbour_gone_since() {
+        const MIB: u64 = 1 << 20;
+        let (card, budget, own, weights) = (45459 * MIB, 32768 * MIB, 438 * MIB, 3262 * MIB);
+        // Another agent's 434 MiB stayed on the card throughout.
+        let free = card - own - 434 * MIB;
+        let room = super::budget_room(budget, own, free);
+        assert_eq!(room, budget - own - super::safety_floor_bytes());
+        assert!(
+            room - weights >= 29003 * MIB,
+            "{} MiB live",
+            (room - weights) >> 20
+        );
+    }
+
+    /// A neighbour that stays bounds the room by what it leaves free, and
+    /// one that leaves gives the budget back, never more than it.
+    #[test]
+    fn a_neighbour_that_stays_bounds_the_budget_by_the_card() {
+        const MIB: u64 = 1 << 20;
+        let (card, budget, own, neighbour) = (45459 * MIB, 32768 * MIB, 438 * MIB, 28207 * MIB);
+        let floor = super::safety_floor_bytes();
+        let free = card - own - neighbour;
+        assert_eq!(super::budget_room(budget, own, free), free - floor);
+        assert_eq!(
+            super::budget_room(budget, own, card - own),
+            budget - own - floor,
+            "gone, the budget is the bound"
+        );
+        assert_eq!(
+            super::budget_room(budget, budget + MIB, card),
+            0,
+            "past the budget, nothing more"
+        );
+    }
 
     #[test]
     fn elastic_every_case() {
