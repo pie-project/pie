@@ -550,6 +550,36 @@ pub fn wait_value(stream: *mut c_void, word: u64, value: u32) -> Result<()> {
     }
 }
 
+/// Writes `value` to the 32-bit word at device address `word` (mapped host
+/// memory a host thread reads) once what `stream` has before it is done,
+/// its writes to host memory seen first.
+pub fn write_value(stream: *mut c_void, word: u64, value: u32) -> Result<()> {
+    #[cfg(feature = "device")]
+    {
+        use crate::device::dr;
+        #[cfg(feature = "cuda")]
+        let flags =
+            dr::CUstreamWriteValue_flags::CU_STREAM_WRITE_VALUE_DEFAULT as core::ffi::c_uint;
+        #[cfg(feature = "rocm")]
+        let flags = 0;
+        // SAFETY: `word` is a live device-visible address of mapped host
+        // memory the caller holds while the stream may write it.
+        let code = unsafe { dr::cuStreamWriteValue32_v2(stream.cast(), word, value, flags) };
+        if code != dr::CUresult::CUDA_SUCCESS {
+            return Err(Fault::Device {
+                call: "cuStreamWriteValue32_v2",
+                code: code as i32,
+            });
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (stream, word, value);
+        Err(Fault::Runtimeless)
+    }
+}
+
 pub fn host_fn_on(stream: *mut c_void, work: Box<dyn FnOnce() + Send + 'static>) -> Result<()> {
     #[cfg(feature = "device")]
     {
