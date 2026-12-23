@@ -141,7 +141,8 @@ pub async fn generate(
     let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
     let audio = inferlet::model::audio()?
         .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
-    let (stated_steps, stated_guidance) = sampling()?;
+    let stated = sampling()?;
+    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
         .steps
         .or(stated_steps)
@@ -152,17 +153,34 @@ pub async fn generate(
         inferlet::model::Guidance::Cfg => guidance != 1.0,
         inferlet::model::Guidance::Unguided if guidance == 1.0 => false,
         inferlet::model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
 
     let (hop, c) = (space.temporal_compression.max(1), space.channels);
     let wanted = (req.seconds * audio.sample_rate as f32).round().max(1.0) as u32;
     let frames = wanted.div_ceil(hop);
+    // A clip past the frames the decoder states it reads a lane is the
+    // request's to fix: a 400 naming both, before any pass.
+    let vae = lane("vae.decode", "latents")?;
+    for input in vae.inputs.iter().filter(|i| i.name == "latents") {
+        if let Some(most) = input.rows.and_then(inferlet::model::RowCount::most)
+            && frames > most
+        {
+            return Err(invalid(
+                format!(
+                    "these `seconds` are {frames} latent frames; this model's `vae.decode` \
+                     reads at most {most}: ask for fewer `seconds`"
+                ),
+                "seconds",
+            )
+            .into());
+        }
+    }
+
+    if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, frames).await?;
 
     // The denoiser's lanes, one a stream it states: the one reading
@@ -212,7 +230,6 @@ pub async fn generate(
     let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;
 
     // The latent decoded: one clip of `frames` frames.
-    let vae = lane("vae.decode", "latents")?;
     let decode = ForwardPass::new();
     on(&decode, 0, "vae.decode", "latents")?;
     let ws = WorkingSet::new();

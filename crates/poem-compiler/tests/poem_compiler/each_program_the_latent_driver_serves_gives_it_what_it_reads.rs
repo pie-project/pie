@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{Def, InputAxis, Platform, RuntimeInput};
+use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
 const BOUND: [&str; 9] = [
@@ -419,6 +419,48 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     }
 }
 
+/// A size a program states its release samples a plain request at (`sampling.size`) is one it
+/// serves: whole latents, none past what a lane of its `latents` reads at most, so that a
+/// plain request is never the one refused.
+#[test]
+fn each_stated_size_is_one_the_program_reads() {
+    let mut stating = Vec::new();
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED) {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let Some(size) = meta.pointer("/sampling/size") else {
+            continue;
+        };
+        let side = |key: &str| {
+            size[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{entry}: {size}"))
+        };
+        let (width, height) = (side("width"), side("height"));
+        let f = meta["latent"]["spatial_compression"]
+            .as_u64()
+            .expect("a picture's compression");
+        assert!(
+            width % f == 0 && height % f == 0,
+            "{entry}: its stated {width}x{height} is no whole latent of {f} pixels"
+        );
+        let cells = u32::try_from((width / f) * (height / f)).expect("cells");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for input in trace.inputs.iter().filter(|i| i.name == "latents") {
+            let most = input.rows.and_then(RowCount::most);
+            assert!(
+                most.is_none_or(|most| cells <= most),
+                "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
+                 its `latents` reads"
+            );
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(stating, ["sd15(size=base)"]);
+}
+
 /// A video denoiser the driver's samplers bind as they bind a picture's: one lane a stream.
 const VIDEO: [&str; 1] = ["minimax_h3(size=fl2va)"];
 
@@ -508,5 +550,167 @@ fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
     assert_eq!(
         meta(&opened("krea2(size=12b)"))["text"],
         serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
+    );
+}
+
+/// qwen_image's one attention a lane's stated mask reaches reads its prompt's rows alone, as
+/// queries and as keys: the driver states a mask over the text rows (causal) and none over a
+/// picture's, whose rows attend their whole group unmasked, so no mask of a group's every row by
+/// every row is ever laid.
+#[test]
+fn qwen_image_states_its_mask_over_its_text_rows_alone() {
+    let entry = "qwen_image(size=2p1)";
+    let trace = opened(entry)
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let text = (trace.facts.table.iter())
+        .position(|fact| {
+            *fact
+                == poem_ir::Fact::Switch {
+                    name: "stream".into(),
+                    value: "context".into(),
+                }
+        })
+        .expect("qwen_image switches its `context` stream");
+    let bit = 1u32 << text;
+    let select = |id: poem_ir::ValueId| match &trace.values[id.0 as usize].def {
+        Def::Input(RuntimeInput::Geometry {
+            kind: poem_ir::GeomKind::GroupIndptr { select },
+        }) => *select,
+        other => panic!("{entry}: a ragged attention's bounds are {other:?}"),
+    };
+    // (whether a selection holds the text rows: 1, none of them: 0)
+    let reads_text = |s: poem_ir::Selection| (s.mask & bit != 0).then_some(s.value & bit != 0);
+    let mut stated = 0;
+    for node in &trace.nodes {
+        let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+            q_indptr,
+            kv_indptr,
+            mask,
+            ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        let (q, kv) = (
+            reads_text(select(*q_indptr)),
+            reads_text(select(*kv_indptr)),
+        );
+        if *mask == poem_ir::RaggedMask::Stated {
+            stated += 1;
+            assert_eq!(
+                (q, kv),
+                (Some(true), Some(true)),
+                "{entry}: its stated mask reaches past its text rows"
+            );
+        } else {
+            assert_eq!(
+                q,
+                Some(false),
+                "{entry}: an unmasked attention's queries hold text rows"
+            );
+        }
+    }
+    assert!(
+        stated > 0,
+        "{entry}: no attention reads its lanes' stated mask"
+    );
+}
+
+/// The multiple of a picture's side its program reads (`latent.size_multiple`, in pixels; a
+/// latent's, `spatial_compression`, where it states none) is the one its denoiser's grids need:
+/// each grid it reads group bounds at (`GroupIndptrAt`'s `down`) and each patch it cuts the
+/// latents into tokens by (`TokenGrid`'s `p`) divides each side of the latents, so that a size
+/// the driver names as drawn is one the host does not refuse as indivisible. A patch in time is
+/// the clip's frame grid's, apart.
+#[test]
+fn each_stated_size_multiple_is_the_one_its_grids_need() {
+    let lcm = |a: u32, b: u32| {
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        a / x * b
+    };
+    let mut stating = Vec::new();
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED).chain(&APART) {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let mut grid = 1;
+        for decl in &trace.values {
+            if let Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { down, .. },
+            }) = &decl.def
+            {
+                assert_eq!(
+                    down[0], 1,
+                    "{entry}: a grid divided in time ({down:?}) is not stated"
+                );
+                assert_eq!(
+                    down[1], down[2],
+                    "{entry}: a grid divided unevenly ({down:?})"
+                );
+                grid = lcm(grid, down[1]);
+            }
+            if let Def::Input(RuntimeInput::TokenGrid { p }) = &decl.def {
+                assert_eq!(p[1], p[2], "{entry}: a patch cut unevenly ({p:?})");
+                grid = lcm(grid, p[1]);
+            }
+        }
+        let latent = &meta["latent"];
+        let f = latent["spatial_compression"].as_u64();
+        let stated = latent.get("size_multiple").map(|m| {
+            m.as_u64()
+                .unwrap_or_else(|| panic!("{entry}: `size_multiple` is pixels, not {m}"))
+        });
+        if grid == 1 {
+            assert!(
+                stated.is_none() || stated == f,
+                "{entry}: it states a size multiple {stated:?} its grids do not need"
+            );
+            continue;
+        }
+        let f = f.expect("a picture's compression");
+        assert_eq!(
+            stated,
+            Some(f * u64::from(grid)),
+            "{entry}: its denoiser reads grids of {grid} latents, of {f} pixels"
+        );
+        if let Some(size) = meta.pointer("/sampling/size") {
+            for key in ["width", "height"] {
+                let side = size[key].as_u64().expect("a side");
+                assert_eq!(
+                    side % (f * u64::from(grid)),
+                    0,
+                    "{entry}: its stated {size}"
+                );
+            }
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(
+        stating,
+        [
+            "flux(size=dev)",
+            "flux(size=schnell)",
+            "flux2(size=dev).poem",
+            "flux2(size=klein_4b).poem",
+            "flux2(size=klein_9b).poem",
+            "flux3(size=klein)",
+            "krea2(size=12b)",
+            "p_image(size=oss)",
+            "sd15(size=base)",
+            "sd35(size=large)",
+            "sdxl(size=base_1p0)",
+            "z_image(size=turbo)",
+            "wan2(size=t2v_1p3b)",
+            "hunyuan_video(size=13b)",
+            "kandinsky_sr(size=2p0)",
+            "wan2(size=t2v_a14b)",
+            "wan2(size=ti2v_5b)",
+        ]
     );
 }

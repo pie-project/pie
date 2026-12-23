@@ -85,6 +85,7 @@ RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, 
 # results are of types this does not spell, or their packages' spelling keeps
 # an order or a default the op's own signature does not.
 BY_HAND = {
+    "inputs::input",
     "attn::kv_append",
     "attn::paged",
     "conv::conv3d",
@@ -95,8 +96,8 @@ BY_HAND = {
     "gather::slice",
     "gather::split_qkv_padded",
     "gather::transpose",
-    "inputs::input",
     "inputs::readout_attention",
+    "inputs::tokens",
     "inputs::route_hints",
     "linear::einsum",
     "linear::matmul",
@@ -105,8 +106,7 @@ BY_HAND = {
 }
 
 # Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
-# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`, the
-# `grid` of `inputs.input`), or
+# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`), or
 # composites `models/lib/elemwise.poem` spells (`add_bias`, `hadamard`).
 NOT_BOUND = {
     "elemwise::add_bias",
@@ -117,12 +117,11 @@ NOT_BOUND = {
     "elemwise::mul_scalar",
     "gather::gather_rows",
     "gather::split_rows",
-    "inputs::input_on_grid",
 }
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by
 # hand in `src/star/forward.rs`, `recorder` not at all.
-NOT_GENERATED = ["recorder", "on", "partition"]
+NOT_GENERATED = ["recorder", "on", "partition", "input_passed", "tokens_passed"]
 
 
 def split(params):

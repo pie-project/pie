@@ -236,13 +236,13 @@ pub fn steps_required() -> ApiError {
 /// this deployment carries (`max`, `model.max-pass-rows()`), or more in one
 /// lane than a lane's seat holds (`seat`, `model.max-sequence-tokens()`; 0:
 /// unbounded), naming the figures: a request too large for the deployment,
-/// not a server fault.
+/// not a server fault. (Its driver names the size that is drawn.)
 pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiError> {
     if total > max {
         return Err(invalid(
             format!(
                 "this `size` denoises {total} rows in one pass; this deployment carries at \
-                 most {max}: ask for a smaller `size`"
+                 most {max}"
             ),
             "size",
         ));
@@ -251,12 +251,93 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
         return Err(invalid(
             format!(
                 "this `size` denoises {widest} rows in one picture; a sequence of this \
-                 deployment holds at most {seat}: ask for a smaller `size`"
+                 deployment holds at most {seat}"
             ),
             "size",
         ));
     }
     Ok(())
+}
+
+/// The largest picture a model's meta states (`largest`): its latents, its
+/// pixels, the source stating it, and whether its release's code refuses a
+/// larger one (`enforced`) or it is its makers' word, past which a
+/// deployment serves what its rows hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Largest<'a> {
+    pub latents: u32,
+    pub pixels: u64,
+    pub source: &'a str,
+    pub enforced: bool,
+}
+
+/// A 400 for a size whose `voxels` latents a lane are past the `most` the
+/// model's `reading` reads a lane (its `latents` input's `most`), naming
+/// both: a request too large for the model, not a server fault (its driver
+/// names the size that is drawn). `largest` is the largest picture its meta
+/// states: the model's own bound where its release's code refuses past it,
+/// else this deployment's seat is.
+pub fn voxels_fit(
+    reading: &str,
+    voxels: u32,
+    most: u32,
+    largest: Option<Largest<'_>>,
+) -> Result<(), ApiError> {
+    if voxels <= most {
+        return Ok(());
+    }
+    let bound = match largest {
+        // The deployment seats less than the release documents: the room
+        // its card leaves past the model's token top.
+        Some(Largest {
+            latents,
+            pixels,
+            source,
+            enforced,
+        }) if most < latents => format!(
+            "this deployment's `{reading}` seats at most {most}, what its card's room leaves \
+             past the model's token top (the {} {latents}, a picture of {}: {source})",
+            if enforced {
+                "release documents"
+            } else {
+                "makers state"
+            },
+            picture(pixels)
+        ),
+        // Its makers' largest refuses nothing: what this deployment lays
+        // a lane for does.
+        Some(Largest {
+            latents,
+            pixels,
+            source,
+            enforced: false,
+        }) => format!(
+            "this deployment's `{reading}` seats at most {most}, what it lays a lane for (its \
+             makers state {latents}, a picture of {}: {source}; its release refuses none \
+             larger)",
+            picture(pixels)
+        ),
+        Some(Largest { source, .. }) => format!(
+            "this model's `{reading}` reads at most {most} (its largest picture, as {source} \
+             states it)"
+        ),
+        None => format!("this model's `{reading}` reads at most {most}"),
+    };
+    Err(invalid(
+        format!("this `size` is {voxels} latents a picture; {bound}"),
+        "size",
+    ))
+}
+
+/// `pixels` as a picture's size: its side where it is a square's, else
+/// its megapixels.
+fn picture(pixels: u64) -> String {
+    let side = pixels.isqrt();
+    if side * side == pixels {
+        format!("{side}x{side} pixels")
+    } else {
+        format!("{:.1} megapixels", pixels as f64 / 1e6)
+    }
 }
 
 /// The reply: each PNG as `b64_json`, and the trace where one was asked for.
@@ -290,6 +371,76 @@ mod tests {
             assert!(figures.iter().all(|f| message.contains(f)), "{message}");
             assert_eq!(refused.body["error"]["param"], "size");
         }
+    }
+
+    #[test]
+    fn a_picture_past_the_latents_a_reading_reads_is_refused_naming_both() {
+        assert_eq!(voxels_fit("denoise", 16384, 16384, None), Ok(()));
+        let message = |refused: Result<(), ApiError>| {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.body["error"]["param"], "size");
+            refused.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        // past the release's own bound: it names the release's source
+        let largest = |enforced| {
+            Some(Largest {
+                latents: 16384,
+                pixels: 1048576,
+                source: "the card",
+                enforced,
+            })
+        };
+        let release = message(voxels_fit("vae.decode", 16641, 16384, largest(true)));
+        assert!(
+            [
+                "16641",
+                "16384",
+                "vae.decode",
+                "the card",
+                "largest picture"
+            ]
+            .iter()
+            .all(|f| release.contains(f)),
+            "{release}"
+        );
+        // past what this deployment seats, under the release's: it names
+        // both, the deployment's room first
+        let seated = message(voxels_fit("vae.decode", 9000, 8192, largest(true)));
+        assert!(
+            [
+                "9000",
+                "8192",
+                "16384",
+                "1024x1024 pixels",
+                "the card",
+                "this deployment",
+                "token top"
+            ]
+            .iter()
+            .all(|f| seated.contains(f)),
+            "{seated}"
+        );
+        // past its makers' largest, which its release does not refuse: the
+        // deployment's seat bounds it, named as its, not the model's
+        let sized = message(voxels_fit("denoise", 25600, 16384, largest(false)));
+        assert!(
+            [
+                "25600",
+                "16384",
+                "this deployment",
+                "makers state",
+                "1024x1024 pixels",
+                "refuses none larger"
+            ]
+            .iter()
+            .all(|f| sized.contains(f)),
+            "{sized}"
+        );
+        assert!(!sized.contains("this model's"), "{sized}");
     }
 
     #[test]

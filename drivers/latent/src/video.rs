@@ -41,8 +41,11 @@
 //! that appends rows of its own (`latent.decode_streams`, a stream's name
 //! to its row count) is handed each stream's ids `0..n` in a lane of that
 //! stream, grouped with the clip's ([`decode_streams`]); `pixels` is read
-//! from the clip's lane. A sample beside the clip is denoised and not yet
-//! decoded: the clip is returned silent.
+//! from the clip's lane. A frame wider than one fire of the decode seats
+//! is decoded a tile at a time, every pass of the clip a tile, where the
+//! model's meta states its release's tiling ([`crate::tile`]). A sample
+//! beside the clip is denoised and not yet decoded: the clip is returned
+//! silent.
 
 use compat::{ApiError, images};
 use inferlet::frames::{Frames, ImageFormat};
@@ -51,7 +54,7 @@ use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
 
 pub use crate::sampler::{Sample, Shape};
-use crate::{Failed, lane, on, sampler, sampling};
+use crate::{Failed, MORE_MEMORY, SizeStep, lane, most_below, on, sampler, sampling, tile};
 
 /// The size a request that names none gets: Wan's and LTX's 480p.
 pub const DEFAULT_SIZE: (u32, u32) = (832, 480);
@@ -83,7 +86,8 @@ pub struct VideoRequest {
     pub reply: Reply,
 }
 
-fn invalid(message: impl Into<String>, param: &str) -> ApiError {
+/// A 400 naming `param` as the request's to fix.
+pub(crate) fn invalid(message: impl Into<String>, param: &str) -> ApiError {
     ApiError::openai(message, Some(param))
 }
 
@@ -163,6 +167,26 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     })
 }
 
+/// The latent cells of a clip of `lt` latent frames of `latents` (`size`
+/// pixels a frame): a 400 on `size` past what a `u32` counts.
+fn clip_cells(
+    lt: u32,
+    (lw, lh): (u32, u32),
+    (width, height): (u32, u32),
+) -> std::result::Result<u32, ApiError> {
+    lt.checked_mul(lh)
+        .and_then(|n| n.checked_mul(lw))
+        .ok_or_else(|| {
+            invalid(
+                format!(
+                    "a clip of {lt} latent frames at {width}x{height} is past what a latent \
+                     counts; ask for a smaller `size` or fewer `frames`"
+                ),
+                "size",
+            )
+        })
+}
+
 /// How a clip's pixel frames map to its latent frames: its first
 /// `first_frames` to `first_latents`, then each `frame_period` more to
 /// `latent_period` more. A clip is `first_frames + k·frame_period` frames,
@@ -213,10 +237,133 @@ impl FrameGrid {
                 .div_ceil(self.frame_period),
             None => DEFAULT_LATENT_FRAMES.div_ceil(self.latent_period),
         };
-        Ok((
-            self.first_frames + periods * self.frame_period,
-            self.first_latents + periods * self.latent_period,
+        self.checked_at(periods).ok_or_else(|| {
+            invalid(
+                format!(
+                    "a clip of {} frames is past what this model's frame grid counts; ask for \
+                     fewer `frames`",
+                    frames.unwrap_or(0)
+                ),
+                "frames",
+            )
+        })
+    }
+
+    /// The clip `periods` periods past the first frames: its pixel frames
+    /// and latent frames, at most `u32::MAX` each (a clip [`Self::clip`]
+    /// admits, and any shorter, counts exactly).
+    #[must_use]
+    pub fn at(&self, periods: u32) -> (u32, u32) {
+        self.checked_at(periods).unwrap_or((u32::MAX, u32::MAX))
+    }
+
+    /// [`Self::at`], `None` past what a `u32` counts.
+    fn checked_at(&self, periods: u32) -> Option<(u32, u32)> {
+        let count = |first: u32, period: u32| periods.checked_mul(period)?.checked_add(first);
+        Some((
+            count(self.first_frames, self.frame_period)?,
+            count(self.first_latents, self.latent_period)?,
         ))
+    }
+
+    /// The periods past the first frames of a clip of `latents` latent
+    /// frames on this grid.
+    #[must_use]
+    pub fn periods(&self, latents: u32) -> u32 {
+        latents.saturating_sub(self.first_latents) / self.latent_period.max(1)
+    }
+}
+
+/// The refusal of a clip `asked` periods long at `latents` (its width and
+/// height in latents; `size` as asked, in pixels), where
+/// `refusal` (a clip `k` periods long at a size: the loop's refusal of it,
+/// `None` where it fits) refuses it: [`too_long`], of the most periods that
+/// fit at this size, or, where not even the shortest clip does, of the
+/// largest size in its shape the shortest fits at
+/// ([`SizeStep::largest_in_shape`]). Off the grid, the sizes beside it on
+/// the grid that are drawn at its length are named first
+/// ([`SizeStep::on_grid`]).
+fn clip_refusal(
+    grid: &FrameGrid,
+    (step, size, latents): (SizeStep, (u32, u32), (u32, u32)),
+    asked: u32,
+    default: bool,
+    mut refusal: impl FnMut(u32, (u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    // Off the grid: the sizes beside it drawn at its length, else the one
+    // short of it, judged in its place.
+    let latents = match step.on_grid(size, latents, |at| Ok(refusal(asked, at)?.is_none()))? {
+        Ok(at) => at,
+        Err(refused) => return Ok(Some(refused)),
+    };
+    let Some(refused) = refusal(asked, latents)? else {
+        return Ok(None);
+    };
+    let most = most_below(asked, |k| Ok(refusal(k, latents)?.is_none()))?;
+    let largest = match most {
+        Some(_) => None,
+        None => step.largest_in_shape(latents, |at| refusal(0, at))?,
+    };
+    Ok(Some(too_long(
+        grid,
+        size,
+        grid.at(asked).0,
+        default,
+        most,
+        largest.map(|at| step.named(at)),
+        (step.smallest(latents), &refused),
+    )))
+}
+
+/// The 400 for a clip of `frames` frames at `size` that no fire of this
+/// deployment carries (`refused`, the loop's refusal of it): the most
+/// frames that fit at this size, on `frames`, where `most` periods do
+/// (`default`: the clip a request naming no `frames` gets); else, on
+/// `size`, that no clip of this size fits, and the `largest` size in its
+/// shape the shortest clip fits at, or, where not even the `smallest`
+/// does, that no size would and more memory would.
+fn too_long(
+    grid: &FrameGrid,
+    (width, height): (u32, u32),
+    frames: u32,
+    default: bool,
+    most: Option<u32>,
+    largest: Option<String>,
+    (smallest, refused): (String, &ApiError),
+) -> ApiError {
+    let why = refused.message();
+    let shortest = grid.at(0).0;
+    match (most, largest) {
+        (Some(periods), _) => {
+            let fit = grid.at(periods).0;
+            let asked = if default {
+                format!("the clip a request naming no `frames` gets is {frames}")
+            } else {
+                format!("this one is {frames}")
+            };
+            invalid(
+                format!(
+                    "this deployment denoises a clip of at most {fit} frames at {width}x{height}; \
+                     {asked}: ask for at most {fit} `frames`"
+                ),
+                "frames",
+            )
+        }
+        (None, Some(largest)) => invalid(
+            format!(
+                "no clip of {width}x{height} fits this deployment, not even its shortest, of \
+                 {shortest} frames; it draws a clip of {shortest} frames at most {largest} in \
+                 this shape: ask for a `size` of at most {largest}"
+            ),
+            "size",
+        ),
+        (None, None) => invalid(
+            format!(
+                "this deployment serves no clip of this model, not even {shortest} frames at \
+                 {smallest} ({why}): {MORE_MEMORY}"
+            ),
+            "size",
+        ),
     }
 }
 
@@ -275,9 +422,8 @@ fn stated_count(key: &str) -> std::result::Result<Option<u32>, String> {
 
 /// Refuses a clip of `latents` latent frames, `width` x `height`, that the
 /// model's decode is not stated to make as one: more latent frames than it
-/// decodes at once (`decode_frames`), or a side past its `decode_pixels`
-/// (beyond them a decode tiles and blends, which it does not). Neither
-/// stated, no limit.
+/// decodes at once (`decode_frames`), or a side past its `decode_pixels`.
+/// Neither stated, no limit.
 pub fn within_decode(
     latents: u32,
     width: u32,
@@ -492,9 +638,13 @@ pub async fn generate(
         stated_count("decode_pixels")?,
     )?;
     let (lh, lw) = (height / sc, width / sc);
-    let cells = lt * lh * lw;
+    let cells = clip_cells(lt, (lw, lh), (width, height))?;
+    // (a size the model's grid does not divide is refused with the sizes
+    // beside it that are drawn, by the size check before the loop)
+    let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
 
-    let (stated_steps, stated_guidance) = sampling()?;
+    let stated = sampling()?;
+    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
     let steps = req
         .steps
         .or(stated_steps)
@@ -505,27 +655,29 @@ pub async fn generate(
         model::Guidance::Cfg => guidance != 1.0,
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
+    if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, cells).await?;
 
     // The denoiser's streams that bind inputs, those it conditions on first;
     // a stream that reads a latent of its own is a sample ([`sample_of`]).
     // A stream beside the clip is as long as the clip at the model's rate.
     let model_fps = model_fps.unwrap_or(DEFAULT_FPS);
-    let mut streams = sampler::streams(|name, decl| {
-        let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
-            .map(|i| (i.name.as_str(), i.axis, i.width))
-            .collect();
-        let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
-        let rows = stated_stream_rows(name, frames, model_fps)?;
-        sample_of(name, &inputs, &outputs, [lt, lh, lw], rows)
-    })?;
+    let lay = |frames: u32, lt: u32, (lw, lh): (u32, u32)| {
+        sampler::streams(|name, decl| {
+            let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
+                .map(|i| (i.name.as_str(), i.axis, i.width))
+                .collect();
+            let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
+            let rows = stated_stream_rows(name, frames, model_fps)?;
+            sample_of(name, &inputs, &outputs, [lt, lh, lw], rows)
+        })
+    };
+    let streams = lay(frames, lt, (lw, lh))?;
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
     let mut texts = vec![req.prompt.as_str()];
@@ -534,12 +686,45 @@ pub async fn generate(
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
     // A stream conditioning on a value nothing here makes is left out.
-    streams.retain(|stream| {
-        let inputs: Vec<&str> = stream.decl.inputs.iter().map(|i| i.name.as_str()).collect();
-        let made = |name: &str| made.first().is_some_and(|m| m.contains_key(name));
-        !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
-    });
-    streams.sort_by_key(|s| s.sample.is_some());
+    let kept = |mut streams: Vec<sampler::Stream>| {
+        streams.retain(|stream| {
+            let inputs: Vec<&str> = stream.decl.inputs.iter().map(|i| i.name.as_str()).collect();
+            let made = |name: &str| made.first().is_some_and(|m| m.contains_key(name));
+            !left_out(&stream.name, stream.sample.is_some(), &inputs, made)
+        });
+        streams.sort_by_key(|s| s.sample.is_some());
+        streams
+    };
+    let streams = kept(streams);
+    // A clip longer than this deployment denoises at this size is the
+    // request's to fix: a 400 naming the most frames it does, found by the
+    // check the loop refuses by ([`sampler::refusal`]), its passes built
+    // and split as the loop's for each length tried; or, where none does,
+    // that no clip of this size fits.
+    let mut readings: Vec<String> = (0..sched.steps()).map(|i| sched.reading(i)).collect();
+    readings.dedup();
+    let refused = |streams: &[sampler::Stream],
+                   cells: u32|
+     -> std::result::Result<Option<ApiError>, Failed> {
+        let d = sampler::Denoise {
+            streams,
+            made: &made,
+            items: 1,
+            seed: req.seed,
+            sched: &sched,
+            cells,
+            guidance,
+            cfg,
+            constants: Vec::new(),
+            zeroed: Vec::new(),
+        };
+        for reading in &readings {
+            if let Some(refused) = sampler::refusal(&d, reading)? {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(None)
+    };
     let clip_at = streams
         .iter()
         .position(|s| {
@@ -552,6 +737,42 @@ pub async fn generate(
             )
         })
         .ok_or("`denoise` reads no `latents` of voxels")?;
+    // A clip whose decode one fire seats neither whole nor a tile at a time
+    // is refused as one its denoiser carries not ([`crate::decode_refusal`]):
+    // its widest pass's latent frames, a tile of each.
+    let vae = lane("vae.decode", &streams[clip_at].name)?;
+    let one_fire = (vae.inputs.iter())
+        .find(|i| i.name == "latents")
+        .and_then(|i| i.rows.and_then(model::RowCount::most));
+    let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
+    let least = stated_count("decode_frames")?.unwrap_or(0);
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
+        let widest = (decode_passes(vae.state, l, f, grid, least).iter())
+            .map(|&(latent, _)| latent)
+            .max()
+            .unwrap_or(1);
+        crate::decode_refusal(tiling, one_fire, widest, w * h)
+    };
+    let asked = grid.periods(lt);
+    let refusal = clip_refusal(
+        &grid,
+        (step, (width, height), (lw, lh)),
+        asked,
+        req.frames.is_none(),
+        |k, (w, h)| {
+            if let Some(refused) = unseated(grid.at(k), (w, h)) {
+                return Ok(Some(refused));
+            }
+            if (k, (w, h)) == (asked, (lw, lh)) {
+                return refused(&streams, cells);
+            }
+            let (f, l) = grid.at(k);
+            refused(&kept(lay(f, l, (w, h))?), l * h * w)
+        },
+    )?;
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
+    }
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -576,8 +797,6 @@ pub async fn generate(
         .sample
         .as_ref()
         .map_or(0, |s| s.shape.rows_and_width().1);
-    let vae = lane("vae.decode", &clip.name)?;
-    let ws = WorkingSet::new();
     // The rows the decode appends that the program embeds by id, a lane a
     // stream beside the clip's in its group; where any lane carries state,
     // each binds a set of its own.
@@ -588,7 +807,6 @@ pub async fn generate(
     for (name, _) in &appended {
         stateful |= lane("vae.decode", name)?.state;
     }
-    let sets: Vec<WorkingSet> = (0..appended.len()).map(|_| WorkingSet::new()).collect();
     let (ids, indptr) = appended.iter().fold(
         (Vec::new(), vec![0u32, 0]),
         |(mut ids, mut indptr), (_, n)| {
@@ -597,10 +815,16 @@ pub async fn generate(
             (ids, indptr)
         },
     );
-    let j = Channel::new([1], dtype::u32).queued();
-    // A pass of `latent` latent frames from the one `j` holds (the first:
-    // from 0), reading out `pixel` frames.
-    let decode = |head: bool,
+    // A pass of `latent` latent frames of `tile` from the one `j` holds (the
+    // first: from 0), reading out `pixel` frames, its state in `ws` and
+    // `sets`. Each decode of a clip (a tile's) counts its frames in its own
+    // `j`: the head's put is taken by the pass after it, so none is left for
+    // the next tile's.
+    let decode = |j: Channel,
+                  ws: &WorkingSet,
+                  sets: &[WorkingSet],
+                  tile: tile::Tile,
+                  head: bool,
                   (latent, pixel): (u32, u32)|
      -> std::result::Result<(ForwardPass, Channel), Failed> {
         let pass = ForwardPass::new();
@@ -615,10 +839,21 @@ pub async fn generate(
             pass.embed(&Channel::from(ids.clone()), &Channel::from(indptr.clone()))?;
         }
         if stateful {
-            let lanes: Vec<&WorkingSet> = std::iter::once(&ws).chain(&sets).collect();
+            let lanes: Vec<&WorkingSet> = std::iter::once(ws).chain(sets).collect();
             pass.state(&lanes, StateGeometry::default())?;
         }
-        let part = Channel::new([latent, lh, lw, c], dtype::f32).queued();
+        let (th, tw) = (tile.height, tile.width);
+        let whole = (th, tw) == (lh, lw);
+        // The tile's cells of a frame, by index, where it is less than the
+        // frame: a seed the prologue reads.
+        let cells = (!whole).then(|| {
+            Channel::from(
+                (tile.top..tile.top + th)
+                    .flat_map(|y| (tile.left..tile.left + tw).map(move |x| y * lw + x))
+                    .collect::<Vec<u32>>(),
+            )
+        });
+        let part = Channel::new([latent, th, tw, c], dtype::f32).queued();
         pass.input(0, "latents", &part)?;
         pass.prologue(move || {
             let from = if head {
@@ -627,17 +862,26 @@ pub async fn generate(
                 j.take()
             };
             // A pass past the clip's last frame repeats it.
-            let rows = gather(
-                reshape(x.read(), [lt, lh * lw * c]),
-                min_elem(
-                    &iota(latent) + &broadcast(&from, [latent]),
-                    broadcast(Tensor::constant([lt - 1]), [latent]),
-                ),
+            let at = min_elem(
+                &iota(latent) + &broadcast(&from, [latent]),
+                broadcast(Tensor::constant([lt - 1]), [latent]),
             );
-            part.put(reshape(rows, [latent, lh, lw, c]));
+            let rows = if let Some(cells) = cells {
+                let n = th * tw;
+                let first = &broadcast(reshape(at, [latent, 1]), [latent, n])
+                    * &broadcast(Tensor::constant([lh * lw]), [latent, n]);
+                let cells = broadcast(reshape(cells.read(), [1, n]), [latent, n]);
+                gather(
+                    reshape(x.read(), [lt * lh * lw, c]),
+                    reshape(&first + &cells, [latent * n]),
+                )
+            } else {
+                gather(reshape(x.read(), [lt, lh * lw * c]), at)
+            };
+            part.put(reshape(rows, [latent, th, tw, c]));
             j.put(&from + latent);
         });
-        let rows = pixel * height * width;
+        let rows = pixel * th * sc * tw * sc;
         let pixels = Channel::new([rows, 3], dtype::f32);
         pass.epilogue(move || {
             part.take();
@@ -645,15 +889,80 @@ pub async fn generate(
         });
         Ok((pass, pixels))
     };
-    let plan = decode_passes(
-        vae.state,
-        lt,
-        frames,
-        grid,
-        stated_count("decode_frames")?.unwrap_or(0),
-    );
-    let head = decode(true, plan[0])?;
-    let rest = plan.get(1).map(|&p| decode(false, p)).transpose()?;
+    let plan = decode_passes(vae.state, lt, frames, grid, least);
+    // Past what one fire of the decode seats, a clip its meta states tiled
+    // is decoded a tile at a time, as its release tiles it: at the
+    // release's tile, not the largest the fire seats as a picture's is
+    // ([`tile::Tiling::seated`]), since each tile's decode keeps its causal
+    // state across the clip's frames, and that state's seat is not yet
+    // known to grow with the tile.
+    let widest = plan.iter().map(|&(latent, _)| latent).max().unwrap_or(1);
+    let tiling = tiling.filter(|_| one_fire.is_some_and(|most| widest * lh * lw > most));
+    if let Some(tiling) = tiling {
+        if let Some(refused) = crate::decode_refusal(Some(tiling), one_fire, widest, lh * lw) {
+            return Err(refused.into());
+        }
+        let mut clip_pixels = tile::Pixels {
+            frames: frames as usize,
+            height: height as usize,
+            width: width as usize,
+            colours: 3,
+            values: vec![0.0; (frames * height * width * 3) as usize],
+        };
+        let mut above: Option<Vec<tile::Pixels>> = None;
+        for row in tiling.tiles(lh, lw) {
+            let mut decoded = Vec::with_capacity(row.len());
+            for &t in &row {
+                // Each tile its own decode, its state from none.
+                let ws = WorkingSet::new();
+                let sets: Vec<WorkingSet> =
+                    (0..appended.len()).map(|_| WorkingSet::new()).collect();
+                let j = Channel::new([1], dtype::u32).queued();
+                let mut values = Vec::new();
+                for (i, &(latent, pixel)) in plan.iter().enumerate() {
+                    let (pass, pixels) = decode(j, &ws, &sets, t, i == 0, (latent, pixel))?;
+                    pass.submit(&pipe)?;
+                    values.extend(pixels.take_host::<Vec<f32>>().await?);
+                    pixels.release();
+                }
+                j.release();
+                decoded.push(tile::Pixels {
+                    frames: frames as usize,
+                    height: (t.height * sc) as usize,
+                    width: (t.width * sc) as usize,
+                    colours: 3,
+                    values,
+                });
+            }
+            above = Some(tile::blend_row(
+                &tiling,
+                &row,
+                above.as_deref(),
+                decoded,
+                &mut clip_pixels,
+            ));
+        }
+        pipe.close();
+        let frames =
+            inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
+        return Ok(Clip {
+            frames,
+            reply: req.reply,
+        });
+    }
+    let ws = WorkingSet::new();
+    let sets: Vec<WorkingSet> = (0..appended.len()).map(|_| WorkingSet::new()).collect();
+    let whole = tile::Tile {
+        top: 0,
+        left: 0,
+        height: lh,
+        width: lw,
+    };
+    let j = Channel::new([1], dtype::u32).queued();
+    let head = decode(j, &ws, &sets, whole, true, plan[0])?;
+    let rest = (plan.get(1))
+        .map(|&p| decode(j, &ws, &sets, whole, false, p))
+        .transpose()?;
     let mut parts = Vec::with_capacity(plan.len());
     for (i, &(_, pixel)) in plan.iter().enumerate() {
         let (pass, pixels) = match &rest {
@@ -833,6 +1142,158 @@ mod tests {
         );
         let why = decode_streams(named(&[("registers", 5)]), |_| false).unwrap_err();
         assert!(why.contains("`registers`"), "{why}");
+    }
+
+    #[test]
+    fn a_clip_too_long_names_the_most_frames_that_fit_or_that_none_does() {
+        // Wan's grid at 832x480: 30x52 patches a latent frame, beside 512
+        // context rows; a fire carries at most `max` rows.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let rows = |k: u32, (w, h): (u32, u32)| grid.at(k).1 * w * h + 512;
+        let asked = grid.periods(21); // 81 frames
+        let check = |max: u32, default: bool| {
+            let mut probes = 0;
+            let at = (SizeStep { sc: 16, grid: 1 }, (832, 480), (52, 30));
+            let refusal = clip_refusal(&grid, at, asked, default, |k, size| {
+                probes += 1;
+                let rows = rows(k, size);
+                Ok((rows > max)
+                    .then(|| images::rows_fit(rows, rows, max, 0).expect_err("past the fire")))
+            });
+            (refusal.ok().flatten(), probes)
+        };
+        // Fits: no refusal, one check.
+        let (refusal, probes) = check(40_000, false);
+        assert!(refusal.is_none());
+        assert_eq!(probes, 1);
+        // Fits with fewer: the count named is the longest clip that fits,
+        // one more period past it does not; a handful of checks.
+        let (refusal, probes) = check(20_000, true);
+        let refusal = refusal.expect("81 frames past 20000 rows");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("frames")));
+        assert!(
+            refusal.message().contains("at most 45 frames at 832x480"),
+            "{}",
+            refusal.message()
+        );
+        assert!(
+            refusal.message().contains("no `frames` gets is 81"),
+            "{}",
+            refusal.message()
+        );
+        assert!(rows(grid.periods(12), (52, 30)) <= 20_000);
+        assert!(rows(grid.periods(13), (52, 30)) > 20_000);
+        assert!(probes <= 7, "{probes} checks");
+        // Fits none: the size is to blame, no count named; the largest
+        // size in its shape the shortest clip fits at is, in pixels: 29x16
+        // patches of 16 pixels (464 rows and the context's 512), as 30x17
+        // (510) are past 1000.
+        let (refusal, _) = check(1_000, false);
+        let refusal = refusal.expect("not even one frame");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        for said in ["no clip of 832x480 fits", "at most 464x256 in this shape"] {
+            assert!(refusal.message().contains(said), "{}", refusal.message());
+        }
+        // Fits none at any size: memory would, no size named.
+        let (refusal, _) = check(500, false);
+        let refusal = refusal.expect("not even one patch");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        for said in ["serves no clip", "budget_device", "not a smaller `size`"] {
+            assert!(refusal.message().contains(said), "{}", refusal.message());
+        }
+    }
+
+    #[test]
+    fn a_clip_its_untiled_decode_cannot_seat_is_refused_by_the_size_it_draws() {
+        // wan2 ti2v_5b: no decode tile stated, one fire of its decode seats
+        // 3520 latents; 1280x1280 at 16 pixels a latent is 80x80 (6400).
+        // Refused before any step, naming the largest square it decodes
+        // whole: 59x59 (3481) latents, 944x944.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let at = (SizeStep { sc: 16, grid: 1 }, (1280, 1280), (80, 80));
+        let refusal = clip_refusal(&grid, at, grid.periods(21), false, |_, (w, h)| {
+            Ok(crate::decode_refusal(None, Some(3520), 1, w * h))
+        })
+        .ok()
+        .flatten()
+        .expect("6400 latents past a 3520 seat");
+        assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+        assert!(
+            refusal.message().contains("at most 944x944 in this shape"),
+            "{}",
+            refusal.message()
+        );
+        // Within the seat, a frame at a time: drawn.
+        assert!(crate::decode_refusal(None, Some(3520), 1, 3520).is_none());
+        // Three latent frames a pass decoded whole: 3 x 1200 past 3520.
+        let said = crate::decode_refusal(None, Some(3520), 3, 1200).map(|r| r.message().to_owned());
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "this deployment seats 3520 latents a decode, less than 3 frames of 1200, decoded whole"
+            )
+        );
+    }
+
+    #[test]
+    fn a_clip_off_its_grid_names_only_the_sizes_beside_it_that_are_drawn() {
+        // A grid of 2 latents of 8 pixels; a fire seating `seat` latents a
+        // frame. 840x472 is 105x59 latents: 832x464 and 848x480 beside it.
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        let step = SizeStep { sc: 8, grid: 2 };
+        let said = |seat: u32| {
+            clip_refusal(
+                &grid,
+                (step, (840, 472), (105, 59)),
+                0,
+                false,
+                |_, (w, h)| {
+                    assert!(w % 2 == 0 && h % 2 == 0, "{w}x{h} off the grid");
+                    Ok((w * h > seat).then(|| invalid("past the seat", "size")))
+                },
+            )
+            .ok()
+            .flatten()
+            .map(|r| r.message().to_owned())
+            .expect("off its grid")
+        };
+        assert!(said(1_000_000).ends_with("ask for a `size` of 832x464 or 848x480"));
+        assert!(said(104 * 58).ends_with("ask for a `size` of 832x464"));
+        // Neither: the largest drawn in its shape, not a neighbour.
+        let none = said(2000);
+        assert!(none.contains("at most "), "{none}");
+        assert!(!none.contains("ask for a `size` of 832x464"), "{none}");
+        assert!(!none.contains("848x480"), "{none}");
+    }
+
+    #[test]
+    fn a_clip_past_what_a_u32_counts_is_refused_not_wrapped() {
+        // 4·(2^32/4) frames past the first: the frame count wraps.
+        let refused = WAN.clip(Some(u32::MAX)).expect_err("past a u32");
+        assert_eq!((refused.status, refused.param()), (400, Some("frames")));
+        assert_eq!(WAN.clip(Some(81)).ok(), Some((81, 21)));
+        // 21 latent frames of 2^16 x 2^16 latents: past a u32.
+        let refused = clip_cells(21, (1 << 16, 1 << 16), (1 << 19, 1 << 19)).expect_err("wraps");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        assert_eq!(
+            clip_cells(21, (104, 60), (832, 480)).ok(),
+            Some(21 * 104 * 60)
+        );
     }
 
     #[test]

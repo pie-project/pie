@@ -410,6 +410,24 @@ pub struct Trace {
     /// reads.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub drafting: std::collections::BTreeSet<String>,
+    /// The token passes no fire may cut, where the program states them
+    /// (`arm.tokens(lanes = k)`): the rows each is read on, and the lanes one
+    /// pass of it carries whole (a prompt a bidirectional encoder reads, a
+    /// guided pair read together).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whole_tokens: Vec<WholeTokens>,
+}
+
+/// A token pass no fire may cut ([`Trace::whole_tokens`]): its lanes are
+/// read whole, together, on the rows `over` holds for, each at most `most`
+/// rows where the program states its length (an encoder reading no position
+/// table: T5's 512).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeTokens {
+    pub over: Guard,
+    pub lanes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<u32>,
 }
 
 impl Trace {
@@ -538,6 +556,12 @@ pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
+    /// The lanes of it one pass carries that is never cut (a guided pair:
+    /// the conditional and the unconditional, read together), where the
+    /// program states them: each such input's rows, as `rows` states them,
+    /// that many times over, are what one fire must hold together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
     /// The `[h, w]` every picture of a voxel input is, where the program
     /// reads one size alone (a fixed position table); others are refused
     /// by the input's name.
@@ -553,8 +577,16 @@ pub enum RowCount {
     Multiple(u32),
     /// At most this many a lane, the most the program serves: a voxel
     /// input's clips' voxels, or a row input's rows (which a float lane
-    /// reads out whole). More are refused by the input's name.
+    /// reads out whole). More are refused by the input's name: the most its
+    /// release's code reads.
     Most(u32),
+    /// A voxel input's clips, a lane's need sized at this many voxels, as
+    /// `Most`: the largest its makers state, where its release's code
+    /// refuses none larger. Nothing refuses a clip past it by the
+    /// statement; a deployment that seats it states its seat as its `Most`
+    /// (what one lane can use of the class as laid), one that does not
+    /// serves what its own rows hold.
+    Sized(u32),
     /// A voxel input's clips' patches and `rows` rows after them, which the
     /// program makes from their index (a class token, registers); exactly
     /// `patches` patches where it states them (a fixed position table).
@@ -562,6 +594,56 @@ pub enum RowCount {
         rows: u32,
         patches: Option<u32>,
     },
+    /// A voxel input's clips, a fire of it reading at most `most` voxels a
+    /// lane: the program states the largest clip a lane of it reads, a
+    /// deployment what one fire of it seats (at least `tile`). A clip past
+    /// what one fire seats is read in tiles of at most `tile` voxels, a fire
+    /// each, whose outputs the driver blends as the model's meta states.
+    Tiled {
+        most: u32,
+        tile: u32,
+    },
+    /// A voxel input a lane reads of what its stated needs leave: each
+    /// deployment seats it from the room they leave, at least the smallest
+    /// clip the program's convolutions read, and states the seat as its
+    /// `Most`: its release states no most a lane.
+    Unbounded,
+    /// A voxel input's clips of at most `most` voxels a lane, as `Most`,
+    /// whose patches the guest pads to the fewest that are a multiple of
+    /// `multiple`, as `Multiple`; `sized`: `most` is its makers' largest, as
+    /// `Sized`, which refuses nothing.
+    MultipleUpTo {
+        multiple: u32,
+        most: u32,
+        sized: bool,
+    },
+}
+
+impl RowCount {
+    /// The most voxels a fire of a lane reads, where the input states it
+    /// (`most(n)`, a padded one's, a tiled input's one-fire bound, and
+    /// `made_for(n)`): what a lane's need is sized at.
+    #[must_use]
+    pub fn most(self) -> Option<u32> {
+        match self {
+            RowCount::Most(n)
+            | RowCount::Sized(n)
+            | RowCount::Tiled { most: n, .. }
+            | RowCount::MultipleUpTo { most: n, .. } => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The most a lane may bind, past which it is refused by the input's
+    /// name: the input's `most`, but where it is its makers' largest
+    /// (`made_for(n)`), which refuses nothing.
+    #[must_use]
+    pub fn refused_past(self) -> Option<u32> {
+        match self {
+            RowCount::Sized(_) | RowCount::MultipleUpTo { sized: true, .. } => None,
+            rows => rows.most(),
+        }
+    }
 }
 
 /// `readers` are the lane words, under `mask`, whose class reads the input.
@@ -621,6 +703,28 @@ pub struct LaneClass {
     /// A voxel lane of it attends as one token row per patch of its voxels.
     #[serde(default)]
     pub patch: Option<[u32; 3]>,
+    /// The voxel rows one fire of it carries at most, where it reads voxels:
+    /// the load's voxel rung over the class's growth (its widest voxel value
+    /// over the voxels it reads), each class its own. A fire of several
+    /// voxel classes carries no more than the least of theirs.
+    #[serde(default)]
+    pub voxel_rows: Option<u64>,
+    /// The token pass of it no fire may cut, where its program states one
+    /// (`Trace::whole_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<WholePass>,
+}
+
+/// A class's token pass no fire may cut: `lanes` lanes of it read whole
+/// together, each at most `positions` rows where the class reads a position
+/// table (plbert's 512) or its program states the pass's length (T5's 512);
+/// `None` where neither bounds it, and then the pass floors nothing past its
+/// lanes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholePass {
+    pub lanes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<u32>,
 }
 
 /// `mask` covers the word bits that tell the classes apart.

@@ -342,6 +342,10 @@ pub struct Seat {
     pub slot: u32,
     pub have: u32,
     pub rows: u32,
+    /// The lane's classes read no kv cache and no recurrent state
+    /// (`engine::Lane::kv_less`): its rows land in no slot, so it lays no
+    /// pages, reads none, and no slot's context bounds it.
+    pub kv_less: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -387,6 +391,20 @@ pub fn geometry_with(paging: &Paging, seats: &[Seat], tables: &[&[u32]]) -> Resu
     out.indptr.push(0);
 
     for (lane, seat) in seats.iter().enumerate() {
+        if seat.kv_less {
+            // No page, a length of none, and its rows written nowhere: page
+            // and offset -1, as a fire's padding rows, which every append
+            // skips.
+            out.indptr
+                .push(narrow(out.indices.len() as u64, "kv indptr")?);
+            out.last_page_len.push(0);
+            out.kv_len.push(0);
+            out.write_page
+                .extend(std::iter::repeat_n(-1, seat.rows as usize));
+            out.write_offset
+                .extend(std::iter::repeat_n(-1, seat.rows as usize));
+            continue;
+        }
         let table = tables.get(lane).copied().unwrap_or(&[]);
         let after = u64::from(seat.have) + u64::from(seat.rows);
         let pages = after.div_ceil(u64::from(paging.page_size)).max(1);
@@ -541,6 +559,9 @@ mod tests {
         a_sequence_past_its_slots_pages_is_refused_rather_than_wrapped();
         a_windowed_table_reads_the_null_page_behind_the_window();
         a_held_sequence_holds_its_window_and_no_fire_past_it();
+        a_kv_less_seat_wider_than_the_context_lays_no_pages();
+        a_kv_less_seat_between_two_kv_seats_leaves_theirs_as_they_were();
+        a_kv_seat_past_the_context_still_faults_naming_it();
     }
 
     fn a_held_sequence_holds_its_window_and_no_fire_past_it() {
@@ -565,6 +586,7 @@ mod tests {
             slot: 0,
             have: 70,
             rows: 1,
+            kv_less: false,
         };
         let table = [4, 3, 2, 1, 0];
         assert_eq!(
@@ -589,6 +611,7 @@ mod tests {
                 slot: 1,
                 have: 0,
                 rows: 20,
+                kv_less: false,
             }],
         )
         .expect("one lane of 20 rows pages");
@@ -614,6 +637,7 @@ mod tests {
                 slot: 0,
                 have: 20,
                 rows: 1,
+                kv_less: false,
             }],
         )
         .expect("one decode row pages");
@@ -636,6 +660,7 @@ mod tests {
                 slot: 0,
                 have: 60,
                 rows: 8,
+                kv_less: false,
             }],
         );
         assert!(
@@ -648,6 +673,77 @@ mod tests {
                 })
             ),
             "a slot that overruns its block must name the numbers: {refusal:?}"
+        );
+    }
+
+    fn seat(slot: u32, have: u32, rows: u32, kv_less: bool) -> Seat {
+        Seat {
+            slot,
+            have,
+            rows,
+            kv_less,
+        }
+    }
+
+    fn a_kv_less_seat_wider_than_the_context_lays_no_pages() {
+        // 100 rows against a 64-token slot: a lane reading no kv lands none.
+        let g = geometry(&paging(), &[seat(0, 0, 100, true)]).expect("a kv-less lane seats");
+        assert_eq!(g.indptr, vec![0, 0]);
+        assert!(g.indices.is_empty());
+        assert_eq!(g.kv_len, vec![0]);
+        assert_eq!(g.last_page_len, vec![0]);
+        assert_eq!(g.write_page, vec![-1; 100], "its rows are written nowhere");
+        assert_eq!(g.write_offset, vec![-1; 100]);
+    }
+
+    fn a_kv_less_seat_between_two_kv_seats_leaves_theirs_as_they_were() {
+        let (first, last) = (seat(1, 0, 20, false), seat(2, 30, 3, false));
+        let alone = geometry(&paging(), &[first, last]).expect("two kv lanes page");
+        let mixed = geometry(&paging(), &[first, seat(0, 0, 100, true), last])
+            .expect("a kv-less lane between them seats");
+        assert_eq!(
+            mixed.indices, alone.indices,
+            "the kv lanes' pages, bit for bit"
+        );
+        assert_eq!(
+            mixed.indptr,
+            vec![
+                alone.indptr[0],
+                alone.indptr[1],
+                alone.indptr[1],
+                alone.indptr[2]
+            ]
+        );
+        assert_eq!(mixed.kv_len, vec![alone.kv_len[0], 0, alone.kv_len[1]]);
+        assert_eq!(
+            mixed.last_page_len,
+            vec![alone.last_page_len[0], 0, alone.last_page_len[1]]
+        );
+        let rows = |g: &Geometry, of: &[(usize, usize)]| -> (Vec<i32>, Vec<i32>) {
+            of.iter()
+                .flat_map(|&(from, to)| from..to)
+                .map(|row| (g.write_page[row], g.write_offset[row]))
+                .unzip()
+        };
+        assert_eq!(
+            rows(&mixed, &[(0, 20), (120, 123)]),
+            rows(&alone, &[(0, 23)])
+        );
+        assert_eq!(rows(&mixed, &[(20, 120)]), (vec![-1; 100], vec![-1; 100]));
+    }
+
+    fn a_kv_seat_past_the_context_still_faults_naming_it() {
+        let refusal = geometry(&paging(), &[seat(0, 0, 100, true), seat(1, 0, 100, false)]);
+        assert!(
+            matches!(
+                refusal,
+                Err(Fault::Ceiling {
+                    what: "kv tokens in one slot",
+                    need: 100,
+                    have: 64,
+                })
+            ),
+            "{refusal:?}"
         );
     }
 }

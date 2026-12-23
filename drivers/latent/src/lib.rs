@@ -14,12 +14,14 @@
 //! a `vae.encode` pass for each reference picture, the one denoise loop
 //! ([`sampler`]) over each picture's latent, a clip of one frame (picture
 //! `i` seeded `seed + i`; its group the prompt's lane, the latent's, and a
-//! `reference` lane a picture), the VAE's decode, and each picture back as
-//! a PNG. An edit that names no `size` is the size of its first picture as
-//! the model reads it. A denoiser whose latent space states
-//! `guidance = "cfg"` is guided free of a classifier where the request's
-//! `guidance` is past 1 (one that states `"embedded"` reads `guidance`
-//! itself): each picture denoised beside the empty prompt (zeros where a
+//! `reference` lane a picture), the VAE's decode (past what one fire of it
+//! seats, a tile at a time where the model's meta states its release's
+//! tiling: [`tile`]), and each picture back as a PNG. An edit that names
+//! no `size` is the size of its first picture as the model reads it. A
+//! denoiser whose latent space states `guidance = "cfg"` is guided free of
+//! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
+//! itself; a request naming no `steps` or `guidance` samples at its
+//! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
 //! prompt's inputs go, where its latent space says `negative = "zeros"`).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
 //! in pixels. With `trace: true` the reply carries what was handed the
@@ -36,6 +38,7 @@ use compat::formats::latent as template;
 mod audio;
 mod reference;
 mod sampler;
+mod tile;
 mod video;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
@@ -115,7 +118,10 @@ fn encode(
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
-            Some(model::RowCount::Multiple(n)) => len.next_multiple_of(n),
+            Some(
+                model::RowCount::Multiple(n)
+                | model::RowCount::MultipleUpTo(model::MultipleUpTo { multiple: n, .. }),
+            ) => len.next_multiple_of(n),
             Some(rows) => {
                 return Err(format!(
                     "the prompt is {len} tokens and `context` takes {rows:?} rows"
@@ -190,17 +196,51 @@ fn encode(
     Ok(out)
 }
 
-/// The release's sampler defaults the model's meta states (`sampling`:
-/// `steps`, `guidance`), each where it states it.
-fn sampling() -> std::result::Result<(Option<u32>, Option<f32>), String> {
-    let meta = inferlet::model::meta_value()?;
-    let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
-    Ok((
-        at("steps")
-            .and_then(|v| v.as_u64())
-            .and_then(|v| u32::try_from(v).ok()),
-        at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
-    ))
+/// The release's sampler defaults the model's meta states (`sampling`),
+/// each where it states it: what its pipeline samples a request naming
+/// none of them at.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Sampling {
+    steps: Option<u32>,
+    guidance: Option<f32>,
+    /// `size`, `{"width", "height"}` in pixels: read by pictures.
+    size: Option<(u32, u32)>,
+}
+
+impl Sampling {
+    fn of(meta: &serde_json::Value) -> std::result::Result<Sampling, String> {
+        let at = |key: &str| meta.get("sampling").and_then(|s| s.get(key)).cloned();
+        let size = match at("size") {
+            None => None,
+            Some(size) => {
+                let side = |key: &str| {
+                    (size.get(key))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&v| v > 0)
+                };
+                let (Some(width), Some(height)) = (side("width"), side("height")) else {
+                    return Err(format!(
+                        "`sampling.size` is `{{\"width\", \"height\"}}` in pixels, not {size}"
+                    ));
+                };
+                Some((width, height))
+            }
+        };
+        Ok(Sampling {
+            steps: at("steps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok()),
+            guidance: at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
+            size,
+        })
+    }
+}
+
+/// What the bound model's meta states of its release's sampling
+/// ([`Sampling::of`]).
+fn sampling() -> std::result::Result<Sampling, String> {
+    Sampling::of(&inferlet::model::meta_value()?)
 }
 
 /// What the model's latent decodes to, read from its facts in this one
@@ -280,16 +320,332 @@ async fn serve(
     }
 }
 
+/// A picture's step count and guidance: the request's, else its release's
+/// the meta states (`stated`, `sampling`: what its pipeline samples a plain
+/// request at). A distilled model's pinned schedule (`pinned` sigmas)
+/// counts its own steps, which a stated count does not override; guidance
+/// none names nor states is 1, unguided.
+fn picture_sampling(
+    steps: Option<u32>,
+    guidance: Option<f32>,
+    pinned: u32,
+    stated: Sampling,
+) -> std::result::Result<(u32, f32), ApiError> {
+    let steps = match (steps, pinned, stated.steps) {
+        (Some(steps), _, _) => steps,
+        (None, 1.., _) => pinned,
+        (None, 0, Some(stated)) => stated,
+        (None, 0, None) => return Err(images::steps_required()),
+    };
+    Ok((steps, guidance.or(stated.guidance).unwrap_or(1.0)))
+}
+
+/// A picture's size: the request's where it names one, else its release's
+/// the meta states (`sampling.size`), else the API's default.
+fn picture_size(req: &images::ImageRequest, stated: Sampling) -> (u32, u32) {
+    match (req.sized, stated.size) {
+        (true, _) => (req.width, req.height),
+        (false, Some(size)) => size,
+        (false, None) => images::DEFAULT_SIZE,
+    }
+}
+
+/// The most `k`, fewer than `asked`, that `fits`, as what `k` sizes grows
+/// with it: bisected, a check a halving; `None` where not even `0` fits.
+fn most_below(
+    asked: u32,
+    mut fits: impl FnMut(u32) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<u32>, Failed> {
+    if asked == 0 || !fits(0)? {
+        return Ok(None);
+    }
+    // `lo` fits, `hi` does not.
+    let (mut lo, mut hi) = (0, asked);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(Some(lo))
+}
+
+/// The largest picture `meta` states (`largest`: its `pixels`, `source`, and
+/// `enforced`, whether its release's code refuses a larger one), its latents
+/// at the meta's compression; `None` where it states none.
+fn largest_stated(
+    meta: &serde_json::Value,
+) -> std::result::Result<Option<images::Largest<'_>>, String> {
+    let Some(largest) = meta.get("largest").filter(|l| l.is_object()) else {
+        return Ok(None);
+    };
+    let pixels = largest["pixels"].as_u64().ok_or_else(|| {
+        format!(
+            "`largest.pixels` is a count of pixels, not {}",
+            largest["pixels"]
+        )
+    })?;
+    let source = largest["source"]
+        .as_str()
+        .ok_or_else(|| format!("`largest.source` names a source, not {}", largest["source"]))?;
+    let enforced = largest["enforced"].as_bool().ok_or_else(|| {
+        format!(
+            "`largest.enforced` says whether its release's code refuses a larger picture, not {}",
+            largest["enforced"]
+        )
+    })?;
+    let f = meta
+        .pointer("/latent/spatial_compression")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    Ok(Some(images::Largest {
+        latents: u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX),
+        pixels,
+        source,
+        enforced,
+    }))
+}
+
+/// The sizes a program draws a picture at: `sc` pixels a latent, and each
+/// side a multiple of `grid` latents (its `latent.size_multiple`, in pixels:
+/// the grids its denoiser reads group bounds at and the patch it cuts tokens
+/// by; a latent where it states none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SizeStep {
+    sc: u32,
+    grid: u32,
+}
+
+impl SizeStep {
+    /// The model's, of its meta and `sc` pixels a latent.
+    fn of(meta: &serde_json::Value, sc: u32) -> std::result::Result<SizeStep, String> {
+        let grid = match meta.pointer("/latent/size_multiple") {
+            None => 1,
+            Some(stated) => stated
+                .as_u64()
+                .and_then(|m| u32::try_from(m).ok())
+                .filter(|&m| m > 0 && m % sc == 0)
+                .map(|m| m / sc)
+                .ok_or_else(|| {
+                    format!("`latent.size_multiple` is pixels, a multiple of {sc}, not {stated}")
+                })?,
+        };
+        Ok(SizeStep { sc, grid })
+    }
+
+    /// A side's step in pixels.
+    fn pixels(self) -> u32 {
+        self.sc * self.grid
+    }
+
+    /// `latents` as pixels: `WIDTHxHEIGHT`.
+    fn named(self, (w, h): (u32, u32)) -> String {
+        format!("{}x{}", w * self.sc, h * self.sc)
+    }
+
+    /// The latents a picture asked at `asked` pixels is judged at: `latents`
+    /// where the grid divides them; else, where `drawn` admits either size
+    /// on the grid short of and past them, the refusal naming its step and
+    /// those it admits (`Err`); else the size short of them, which the
+    /// caller refuses by what it does draw.
+    fn on_grid(
+        self,
+        asked: (u32, u32),
+        (w, h): (u32, u32),
+        mut drawn: impl FnMut((u32, u32)) -> std::result::Result<bool, Failed>,
+    ) -> std::result::Result<std::result::Result<(u32, u32), ApiError>, Failed> {
+        let g = self.grid;
+        if w % g == 0 && h % g == 0 {
+            return Ok(Ok((w, h)));
+        }
+        let below = ((w / g).max(1) * g, (h / g).max(1) * g);
+        let above = (w.next_multiple_of(g), h.next_multiple_of(g));
+        let mut named = Vec::new();
+        for at in [below, above] {
+            if drawn(at)? {
+                named.push(self.named(at));
+            }
+        }
+        if named.is_empty() {
+            return Ok(Ok(below));
+        }
+        let step = self.pixels();
+        Ok(Err(video::invalid(
+            format!(
+                "this model draws a picture whose sides are multiples of {step} pixels; {}x{} \
+                 was asked: ask for a `size` of {}",
+                asked.0,
+                asked.1,
+                named.join(" or ")
+            ),
+            "size",
+        )))
+    }
+
+    /// The latents `(width, height)` of a picture in the shape of `latents`
+    /// (each side a multiple of the grid), `long` grids along its longer
+    /// side: the other scaled as it, rounded down to a grid, at least one
+    /// (`latents` itself at its own longer side).
+    fn in_shape(self, (w, h): (u32, u32), long: u32) -> (u32, u32) {
+        let g = self.grid;
+        let scaled = |side: u32, of: u32| {
+            u32::try_from(u64::from(long) * u64::from(side / g) / u64::from((of / g).max(1)))
+                .unwrap_or(u32::MAX)
+                .max(1)
+        };
+        let (w, h) = if w >= h {
+            (long, scaled(h, w))
+        } else {
+            (scaled(w, h), long)
+        };
+        (w * g, h * g)
+    }
+
+    /// The largest picture in the shape of `latents` (which `refusal`
+    /// refuses) that `refusal` (a picture of those latents: the checks that
+    /// admit it, `None` where it is drawn) admits, its longer side bisected
+    /// in grids: the most pixels in that shape, as a side's grids grow with
+    /// it; `None` where not even the smallest, one grid along its longer
+    /// side, is.
+    fn largest_in_shape(
+        self,
+        latents: (u32, u32),
+        mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+    ) -> std::result::Result<Option<(u32, u32)>, Failed> {
+        let long = latents.0.max(latents.1) / self.grid;
+        let most = most_below(long.saturating_sub(1), |k| {
+            Ok(refusal(self.in_shape(latents, k + 1))?.is_none())
+        })?;
+        Ok(most.map(|k| self.in_shape(latents, k + 1)))
+    }
+
+    /// The smallest picture in the shape of `latents`, as pixels.
+    fn smallest(self, latents: (u32, u32)) -> String {
+        self.named(self.in_shape(latents, 1))
+    }
+}
+
+/// The refusal of a decode of `frames` frames of `latents` latents each,
+/// that one fire seating `seat` latents (its program's) reads neither whole
+/// nor, where the model's meta tiles it (`tiling`), a tile at a time; `None`
+/// where it reads it either way, or nothing bounds it.
+pub(crate) fn decode_refusal(
+    tiling: Option<tile::Tiling>,
+    seat: Option<u32>,
+    frames: u32,
+    latents: u32,
+) -> Option<ApiError> {
+    let most = seat?;
+    let whole = frames.saturating_mul(latents);
+    let of = match frames {
+        1 => String::new(),
+        _ => format!("{frames} frames of "),
+    };
+    let why = match tiling {
+        Some(tiling) if tiling.seats(most, whole, frames) => return None,
+        Some(tiling) => format!("{of}a tile of {}", tiling.latents()),
+        None if whole <= most => return None,
+        // (no tiling stated: it decodes whole, or not at all)
+        None => format!("{of}{latents}, decoded whole"),
+    };
+    Some(video::invalid(
+        format!("this deployment seats {most} latents a decode, less than {why}"),
+        "size",
+    ))
+}
+
+/// The 400 for a guidance asked of a model whose release samples without
+/// it (`latent.guidance` `none`).
+pub(crate) fn unguided(guidance: f32) -> ApiError {
+    video::invalid(
+        format!(
+            "this model's release samples without guidance (`latent.guidance` `none`); \
+             guidance {guidance} asks for it: ask for `guidance` 1, or name none"
+        ),
+        "guidance",
+    )
+}
+
+/// The 400 for `steps` past the most the model's schedule holds (`most`,
+/// [`inferlet::latent::most_steps`]); `None` where it holds them, or
+/// states no bound.
+pub(crate) fn steps_refusal(steps: u32, most: Option<u32>) -> Option<ApiError> {
+    let most = most.filter(|&most| steps > most)?;
+    Some(video::invalid(
+        format!(
+            "{steps} steps were asked: this model's schedule holds at most {most}; ask for \
+             at most {most} `steps`"
+        ),
+        "steps",
+    ))
+}
+
+/// What a deployment that draws not even the smallest size answers with:
+/// no `size` would, more memory would.
+const MORE_MEMORY: &str =
+    "more memory would ([engine.memory] budget_device, or a larger card), not a smaller `size`";
+
+/// The refusal of a picture asked at `asked` pixels (`default`: the size a
+/// request naming no `size` gets, its release's or its first picture's),
+/// drawn at `latents`, where `refusal` ([`SizeStep::largest_in_shape`])
+/// refuses it: off `step`'s grid, the sizes beside it on the grid that are
+/// drawn ([`SizeStep::on_grid`]); else the largest size in its shape that
+/// is drawn, in pixels, each side a multiple of the step; else, where not
+/// even the smallest is, that no size is.
+fn size_refusal(
+    step: SizeStep,
+    asked: (u32, u32),
+    default: bool,
+    latents: (u32, u32),
+    mut refusal: impl FnMut((u32, u32)) -> std::result::Result<Option<ApiError>, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    let latents = match step.on_grid(asked, latents, |at| Ok(refusal(at)?.is_none()))? {
+        Ok(latents) => latents,
+        Err(refused) => return Ok(Some(refused)),
+    };
+    let Some(refused) = refusal(latents)? else {
+        return Ok(None);
+    };
+    let (width, height) = asked;
+    let asked = if default {
+        format!("this request names no `size`, and gets {width}x{height}")
+    } else {
+        format!("{width}x{height} was asked")
+    };
+    let message = match step.largest_in_shape(latents, refusal)? {
+        Some(most) => {
+            let most = step.named(most);
+            format!(
+                "this deployment draws at most {most} in this shape; {asked}: ask for a `size` \
+                 of at most {most}"
+            )
+        }
+        None => format!(
+            "this deployment serves no picture of this model, not even {} ({}); {asked}: \
+             {MORE_MEMORY}",
+            step.smallest(latents),
+            refused.message()
+        ),
+    };
+    Ok(Some(ApiError::openai(message, Some("size"))))
+}
+
 async fn serve_image(
     incoming: &Incoming,
     http: &inferlet::Request,
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let req = if is_form(http) {
+    let mut req = if is_form(http) {
         images::parse_form(http.header("content-type").unwrap_or_default(), &http.body)?
     } else {
         images::parse(&incoming.body)?
     };
+    let stated = sampling().map_err(ApiError::openai_server)?;
+    // (an edit naming no size still takes its first picture's)
+    (req.width, req.height) = picture_size(&req, stated);
     // Each picture the request edits, laid out as the model reads it.
     let pictures = if req.references.is_empty() {
         reference::Pictures {
@@ -306,12 +662,8 @@ async fn serve_image(
     let pinned = model::schedule()
         .map_err(ApiError::openai_server)?
         .map_or(0, |fact| fact.pinned_sigmas.len() as u32);
-    let steps = match req.steps {
-        Some(steps) => steps,
-        None if pinned > 0 => pinned,
-        None => return Err(images::steps_required().into()),
-    };
-    let (pngs, trace) = generate(&req, &pictures, template, steps)
+    let (steps, guidance) = picture_sampling(req.steps, req.guidance, pinned, stated)?;
+    let (pngs, trace) = generate(&req, &pictures, template, steps, guidance)
         .await
         .map_err(Failed::into_error)?;
     let trace = trace
@@ -412,6 +764,7 @@ async fn generate(
     pictures: &reference::Pictures,
     template: &PromptTemplate,
     steps: u32,
+    guidance: f32,
 ) -> std::result::Result<(Vec<Vec<u8>>, Option<Trace>), Failed> {
     // An edit that names no size makes its lone picture's canvas and
     // answers the picture's window of it.
@@ -428,12 +781,27 @@ async fn generate(
         Some(first) if !req.sized => (first.width(), first.height()),
         _ => (req.width, req.height),
     };
+    let asked = (width, height);
     let width = (width / sc).max(1) * sc;
     let height = (height / sc).max(1) * sc;
     let (lh, lw) = (height / sc, width / sc);
     let lat = [1, lh, lw, c];
     let n = lh * lw;
+    // (a size the model's grid does not divide is refused with the sizes
+    // beside it that are drawn, by the size check before the loop)
+    let meta = inferlet::meta::meta_value()?;
+    let step = SizeStep::of(&meta, sc)?;
+    // A reference picture this deployment encodes neither whole nor a tile
+    // a fire is refused before anything is encoded or denoised.
+    for (i, picture) in pictures.iter().enumerate() {
+        if let Some(refused) = reference::refusal(i, picture)? {
+            return Err(refused.into());
+        }
+    }
 
+    if let Some(refused) = steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
     let sched = SamplingSchedule::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0); // where the last step lands
@@ -441,20 +809,65 @@ async fn generate(
     // Each picture a clip of one frame, beside its prompt's `context` lane.
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
+    let vae = lane("vae.decode", "latents")?;
+    // A size past the latents a reading reads a lane is the request's to
+    // fix. The bound is what this deployment seats (its input's `most`);
+    // where the meta states the largest picture, its latents and source are
+    // named beside it, and whether its release refuses past it
+    // ([`images::voxels_fit`]).
+    let release = largest_stated(&meta)?;
+    // A decode its meta states tiled reads a picture past what one fire of
+    // it seats a tile a fire, so only its denoiser bounds the picture.
+    let tiling = tile::Tiling::stated(&meta, sc)?;
+    let mut one_fire = None;
+    let mut bounds = Vec::new();
+    for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
+        for input in decl.inputs.iter().filter(|i| i.name == "latents") {
+            if let Some(most) = input.rows.and_then(model::RowCount::most) {
+                if reading == "vae.decode" {
+                    one_fire = Some(most);
+                    if tiling.is_some() {
+                        continue;
+                    }
+                }
+                bounds.push((reading, most));
+            }
+        }
+    }
+    // A size on the grid past what a reading seats is refused before the
+    // prompt is encoded, by those seats alone; the fire's rows, which the
+    // prompt's make, are judged with them before the loop (as is a size off
+    // the grid, whose neighbours are named only where both admit them).
+    let seated = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+        for &(reading, most) in &bounds {
+            if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(decode_refusal(tiling, one_fire, 1, w * h))
+    };
+    if lw % step.grid == 0
+        && lh % step.grid == 0
+        && let Some(refused) = size_refusal(step, asked, !req.sized, (lw, lh), seated)?
+    {
+        return Err(refused.into());
+    }
+    // One seating less than a tile draws only what it decodes whole
+    // ([`decode_refusal`], a size's check below).
+    let tiled = tiling.filter(|_| one_fire.is_some_and(|most| n > most));
+    // Its tile is the largest one fire seats, the release's at least.
+    let tiled = tiled
+        .zip(one_fire)
+        .map(|(tiling, most)| tiling.seated(most, lh, lw));
     if !context.inputs.iter().any(|i| i.name == "context") {
         return Err("`denoise` reads no `context`".into());
     }
-    let guidance = req.guidance.unwrap_or(1.0);
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
         model::Guidance::Cfg => guidance > 1.0,
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
-            return Err(format!(
-                "this model's release samples without guidance (`latent.guidance` `none`); \
-                 guidance {guidance} asks for it"
-            )
-            .into());
+            return Err(crate::unguided(guidance).into());
         }
     };
     let mut streams = vec![
@@ -514,7 +927,7 @@ async fn generate(
                 decl: ref_lane.clone(),
                 sample: None,
                 given: vec![
-                    ("latents".into(), reference::encode(&pipe, picture)?),
+                    ("latents".into(), reference::encode(&pipe, picture).await?),
                     (reference::STREAM.into(), Channel::from([k as f32])),
                 ],
             });
@@ -538,6 +951,52 @@ async fn generate(
             .flat_map(|s| &s.decl.inputs)
             .map(|i| i.name.clone())
             .collect();
+    }
+    // A picture larger than this deployment draws is the request's to fix:
+    // a 400 naming the largest size in its shape that it does draw, found by
+    // the checks that admit it (the latents each reading seats, its decode
+    // whole or a tile a fire, and the loop's refusal of its fires' rows,
+    // [`sampler::refusal`]) for each size tried; or, where none is, that no
+    // size would and more memory would.
+    let mut readings: Vec<String> = (0..sched.steps()).map(|i| sched.reading(i)).collect();
+    readings.dedup();
+    let shape = |streams: &mut [sampler::Stream], lat: [u32; 4]| {
+        for sample in streams.iter_mut().filter_map(|s| s.sample.as_mut()) {
+            sample.shape = sampler::Shape::Clip(lat);
+        }
+    };
+    let refusal = size_refusal(step, asked, !req.sized, (lw, lh), |(w, h)| {
+        for &(reading, most) in &bounds {
+            if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
+                return Ok(Some(refused));
+            }
+        }
+        if let Some(refused) = decode_refusal(tiling, one_fire, 1, w * h) {
+            return Ok(Some(refused));
+        }
+        shape(&mut streams, [1, h, w, c]);
+        let d = sampler::Denoise {
+            streams: &streams,
+            made: &made,
+            items: req.n,
+            seed: req.seed,
+            sched: &sched,
+            cells: w * h,
+            guidance,
+            cfg,
+            constants: Vec::new(),
+            zeroed: Vec::new(),
+        };
+        for reading in &readings {
+            if let Some(refused) = sampler::refusal(&d, reading)? {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(None)
+    })?;
+    shape(&mut streams, lat);
+    if let Some(refusal) = refusal {
+        return Err(refusal.into());
     }
     let denoised = sampler::denoise(
         &pipe,
@@ -564,7 +1023,6 @@ async fn generate(
         .map(|item| item[1].ok_or("a picture's latent"))
         .collect::<std::result::Result<_, _>>()?;
 
-    let vae = lane("vae.decode", "latents")?;
     // The decoder's pixels are RGB, then any channel it reads out past them
     // (an alpha), which a picture here leaves out.
     let colours = (vae.outputs.iter().find(|o| o.name == "pixels")).map_or(0, |o| o.width);
@@ -573,6 +1031,24 @@ async fn generate(
     }
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
+        if let Some(tiling) = tiled {
+            let mut picture = decode_tiled(
+                &pipe,
+                &tiling,
+                x,
+                [lh, lw, c],
+                vae.state,
+                colours,
+                &mut trace,
+            )
+            .await?;
+            // (tiled as whole, an edit naming no size answers its window)
+            if let Some((left, top, w, h)) = window {
+                picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
+            }
+            pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+            continue;
+        }
         let ws = WorkingSet::new();
         let pass = ForwardPass::new();
         on(&pass, 0, "vae.decode", "latents")?;
@@ -616,6 +1092,95 @@ async fn generate(
     Ok((pngs, trace))
 }
 
+/// A picture's latent `x` (`[height, width, channels]` latents) decoded a
+/// tile at a time as the model's meta states its release tiles it
+/// ([`tile`]): each tile a fire of `vae.decode`, read back and blended
+/// into its neighbours, the picture made of the blend.
+async fn decode_tiled(
+    pipe: &Pipeline,
+    tiling: &tile::Tiling,
+    x: Channel,
+    [lh, lw, c]: [u32; 3],
+    stateful: bool,
+    colours: u32,
+    trace: &mut Option<Trace>,
+) -> std::result::Result<inferlet::frames::Frames, Failed> {
+    let sc = tiling.scale;
+    let (height, width) = (lh * sc, lw * sc);
+    let mut picture = tile::Pixels {
+        frames: 1,
+        height: height as usize,
+        width: width as usize,
+        colours: 3,
+        values: vec![0.0; (height * width * 3) as usize],
+    };
+    let mut above: Option<Vec<tile::Pixels>> = None;
+    for row in tiling.tiles(lh, lw) {
+        let mut decoded = Vec::with_capacity(row.len());
+        for t in &row {
+            let ws = WorkingSet::new();
+            let pass = ForwardPass::new();
+            on(&pass, 0, "vae.decode", "latents")?;
+            if stateful {
+                pass.state(&[&ws], StateGeometry::default())?;
+            }
+            let (th, tw) = (t.height, t.width);
+            // The tile's cells, by index: a seed the prologue reads.
+            let cells = Channel::from(
+                (t.top..t.top + th)
+                    .flat_map(|y| (t.left..t.left + tw).map(move |x| y * lw + x))
+                    .collect::<Vec<u32>>(),
+            );
+            let part = Channel::new([th, tw, c], dtype::f32).queued();
+            pass.input(0, "latents", &part)?;
+            pass.prologue(move || {
+                part.put(reshape(
+                    gather(reshape(x.read(), [lh * lw, c]), cells.read()),
+                    [th, tw, c],
+                ));
+            });
+            let rows = th * sc * tw * sc;
+            let pixels = Channel::new([rows, 3], dtype::f32);
+            pass.epilogue(move || {
+                part.take();
+                let read = intrinsics::output_rows(0, "pixels", rows);
+                pixels.put(if colours == 3 {
+                    read
+                } else {
+                    transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+                });
+            });
+            pass.submit(pipe)?;
+            if let Some(trace) = trace {
+                trace.passes.push("vae.decode".into());
+            }
+            decoded.push(tile::Pixels {
+                frames: 1,
+                height: (th * sc) as usize,
+                width: (tw * sc) as usize,
+                colours: 3,
+                values: pixels.take_host::<Vec<f32>>().await?,
+            });
+            pixels.release();
+            cells.release();
+        }
+        above = Some(tile::blend_row(
+            tiling,
+            &row,
+            above.as_deref(),
+            decoded,
+            &mut picture,
+        ));
+    }
+    Ok(inferlet::frames::Frames::from_rgb8(
+        &picture.rgb8(),
+        width,
+        height,
+        1,
+        24.0,
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -631,6 +1196,316 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_plain_picture_request_samples_at_what_the_release_states() {
+        // a program stating its release's sampling: a request naming
+        // neither takes it, one naming either keeps its own
+        let stated = Sampling {
+            steps: Some(50),
+            guidance: Some(7.5),
+            size: Some((512, 512)),
+        };
+        assert_eq!(picture_sampling(None, None, 0, stated), Ok((50, 7.5)));
+        assert_eq!(
+            picture_sampling(Some(4), Some(1.0), 0, stated),
+            Ok((4, 1.0))
+        );
+        let plain = images::parse(&serde_json::json!({"prompt": "x"})).expect("a request");
+        assert_eq!(picture_size(&plain, stated), (512, 512));
+        let sized = images::parse(&serde_json::json!({"prompt": "x", "size": "768x512"}))
+            .expect("a request");
+        assert_eq!(picture_size(&sized, stated), (768, 512));
+        // one stating nothing answers as before: no steps is a 400, no
+        // guidance unguided, no size the API's
+        let none = Sampling::default();
+        let why = picture_sampling(None, None, 0, none).unwrap_err();
+        assert!(
+            why.message().contains("`steps` is required"),
+            "{}",
+            why.message()
+        );
+        assert_eq!(picture_sampling(Some(30), None, 0, none), Ok((30, 1.0)));
+        assert_eq!(picture_size(&plain, none), images::DEFAULT_SIZE);
+        // a pinned schedule counts its own steps over a stated count
+        assert_eq!(picture_sampling(None, None, 4, stated), Ok((4, 7.5)));
+        // the meta states a size as its width and height, or it is refused
+        let of =
+            |sampling: serde_json::Value| Sampling::of(&serde_json::json!({"sampling": sampling}));
+        assert_eq!(
+            of(serde_json::json!({"size": {"width": 512, "height": 512}})).map(|s| s.size),
+            Ok(Some((512, 512)))
+        );
+        assert!(of(serde_json::json!({"size": 512})).is_err());
+        assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
+    }
+
+    #[test]
+    fn a_picture_past_its_makers_largest_is_refused_at_the_seat_with_the_size_drawn() {
+        // sdxl's makers state 1024x1024 (128x128 latents, 16384), which its
+        // release refuses nothing past; a deployment seating 25600 latents
+        // (160x160) draws 1280x1280, and refuses 1536x1536 at its seat,
+        // naming the largest size it draws, not its makers' largest.
+        let makers = images::Largest {
+            latents: 16384,
+            pixels: 1024 * 1024,
+            source: "its makers",
+            enforced: false,
+        };
+        let step = SizeStep { sc: 8, grid: 8 };
+        let check = |asked: (u32, u32)| {
+            let latents = (asked.0 / step.sc, asked.1 / step.sc);
+            size_refusal(step, asked, false, latents, |(w, h)| {
+                Ok(images::voxels_fit("denoise", w * h, 25600, Some(makers)).err())
+            })
+            .ok()
+            .flatten()
+        };
+        assert!(
+            check((1280, 1280)).is_none(),
+            "1280x1280 is past n, within the seat"
+        );
+        let refused = check((1536, 1536)).expect("past the seat");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        let said = refused.message();
+        assert!(
+            said.contains("draws at most 1280x1280 in this shape; 1536x1536 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("1024x1024"), "{said}");
+    }
+
+    #[test]
+    fn a_picture_too_large_names_the_largest_size_drawn_in_its_shape_in_pixels() {
+        // `sc` pixels a latent; a denoiser seating `seat` latents a picture,
+        // and a fire carrying `fire` rows (a picture's latents beside 77
+        // context rows, twice under guidance).
+        let check = |step: SizeStep, asked: (u32, u32), seat: u32, fire: u32| {
+            let mut probes = 0;
+            let latents = (asked.0 / step.sc, asked.1 / step.sc);
+            let refusal = size_refusal(step, asked, false, latents, |(w, h)| {
+                probes += 1;
+                assert!(
+                    w % step.grid == 0 && h % step.grid == 0,
+                    "{w}x{h} off the grid"
+                );
+                Ok(images::voxels_fit("denoise", w * h, seat, None)
+                    .and_then(|()| images::rows_fit(2 * (w * h + 77), w * h + 77, fire, 0))
+                    .err())
+            });
+            (refusal.ok().flatten(), probes)
+        };
+        let message = |refusal: Option<ApiError>| {
+            let refusal = refusal.expect("a refusal");
+            assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+            refusal.message().to_owned()
+        };
+        let meta = |m: serde_json::Value| serde_json::json!({"latent": {"size_multiple": m}});
+        let latent = SizeStep { sc: 8, grid: 1 };
+        // Fits: no refusal, one check.
+        let (refusal, probes) = check(latent, (1024, 576), 9216, 65536);
+        assert!(refusal.is_none());
+        assert_eq!(probes, 1);
+        // Fits smaller in 16:9: 1024x576 (128x72 latents, 9216) is drawn,
+        // 129x72 (9288) is past the seat; named in pixels, a handful of
+        // checks. The most pixels in the shape: a side's latents grow with
+        // the other's.
+        let (refusal, probes) = check(latent, (2048, 1152), 9216, 65536);
+        let said = message(refusal);
+        assert!(
+            said.contains("draws at most 1024x576 in this shape; 2048x1152 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("latents"), "{said}");
+        assert!(probes <= 10, "{probes} checks");
+        // Its sides swapped, the size named is too, width first.
+        let said = message(check(latent, (1152, 2048), 9216, 65536).0);
+        assert!(said.contains("at most 576x1024 in this shape"), "{said}");
+        // The same where a fire's rows bound it: 2*(w*h+77) <= 10000 at
+        // 94x52 (4888 latents), not at 95x53.
+        let said = message(check(latent, (2048, 1152), 9216, 10_000).0);
+        assert!(said.contains("at most 752x416 in this shape"), "{said}");
+        // sd15's: a UNet halving three times reads its groups at grids of 8
+        // latents, so a side is a multiple of 64 pixels. A seat just past
+        // 504x504 (63x63 latents, 3969) names 448x448, not 504x504 (which
+        // its grid refuses), as 512x512 (4096) is past it.
+        let unet = SizeStep { sc: 8, grid: 8 };
+        let said = message(check(unet, (1024, 1024), 3970, 65536).0);
+        assert!(said.contains("at most 448x448 in this shape"), "{said}");
+        // ... and 504x504 asked is refused as off its grid, naming the two
+        // sizes beside it that are drawn: both where the seat holds them,
+        // 448x448 alone where it does not hold 512x512.
+        let said = message(check(unet, (504, 504), 65536, 65536).0);
+        assert_eq!(
+            said,
+            "this model draws a picture whose sides are multiples of 64 pixels; 504x504 was \
+             asked: ask for a `size` of 448x448 or 512x512"
+        );
+        let said = message(check(unet, (504, 504), 3970, 65536).0);
+        assert!(said.ends_with("ask for a `size` of 448x448"), "{said}");
+        assert!(check(unet, (512, 512), 4096, 65536).0.is_none());
+        // sd15 at 1100x1100 on a seat of 512x512 (4096 latents): neither
+        // 1088x1088 nor 1152x1152 is drawn, so neither is named; the size
+        // it does draw is.
+        let said = message(check(unet, (1100, 1100), 4096, 65536).0);
+        assert!(
+            said.contains("draws at most 512x512 in this shape; 1100x1100 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("1088") && !said.contains("1152"), "{said}");
+        // Fits none: not even one grid's picture; memory would.
+        let said = message(check(latent, (2048, 1152), 9216, 100).0);
+        for figure in [
+            "serves no picture",
+            "8x8",
+            "budget_device",
+            "not a smaller `size`",
+        ] {
+            assert!(said.contains(figure), "{said}");
+        }
+        let said = message(check(unet, (1024, 1024), 3970, 100).0);
+        assert!(said.contains("not even 64x64"), "{said}");
+        // flux2's: its denoiser cuts a token of 2x2 latents, so a side is a
+        // multiple of 16 pixels. A 784x784 edit on a seat that holds 31x31
+        // latents (961, 248x248) and not 32x32 names 240x240, not 248x248
+        // (whose odd latents its patch refuses).
+        let flux2 = SizeStep::of(&meta(16.into()), 8).expect("flux2's step");
+        assert_eq!(flux2, SizeStep { sc: 8, grid: 2 });
+        let said = message(check(flux2, (784, 784), 1000, 65536).0);
+        assert!(said.contains("at most 240x240 in this shape"), "{said}");
+        let said = message(check(flux2, (248, 248), 65536, 65536).0);
+        assert!(
+            said.ends_with(
+                "multiples of 16 pixels; 248x248 was asked: ask for a `size` of 240x240 or 256x256"
+            ),
+            "{said}"
+        );
+        // z_image's patch is flux2's (8 pixels a latent, 16 a side's step);
+        // qwen_image's is one latent of 16 pixels, stating none. Each names
+        // a multiple of 16: 62x62 and 63x63 latents of a seat of 3970.
+        let z_image = SizeStep::of(&meta(16.into()), 8).expect("z_image's step");
+        let qwen_image = SizeStep::of(&serde_json::json!({}), 16).expect("qwen_image's step");
+        assert_eq!((z_image.pixels(), qwen_image.pixels()), (16, 16));
+        let said = message(check(z_image, (1024, 1024), 3970, 65536).0);
+        assert!(said.contains("at most 496x496 in this shape"), "{said}");
+        let said = message(check(qwen_image, (1024, 1024), 3970, 65536).0);
+        assert!(said.contains("at most 1008x1008 in this shape"), "{said}");
+        // A stated step is pixels, a multiple of a latent's.
+        assert_eq!(SizeStep::of(&meta(64.into()), 8), Ok(unet));
+        assert_eq!(SizeStep::of(&serde_json::json!({}), 8), Ok(latent));
+        assert!(SizeStep::of(&meta(60.into()), 8).is_err());
+    }
+
+    #[test]
+    fn a_decode_seating_less_than_a_tile_draws_only_what_it_decodes_whole() {
+        // qwen's tile: 16 latents a side (256), at 16 pixels a latent.
+        let qwen = tile::Tiling {
+            tile: 16,
+            stride: 12,
+            blend: 64,
+            scale: 16,
+        };
+        let check = |seat: u32| {
+            size_refusal(
+                SizeStep { sc: 16, grid: 1 },
+                (1024, 1024),
+                false,
+                (64, 64),
+                |(w, h)| Ok(decode_refusal(Some(qwen), Some(seat), 1, w * h)),
+            )
+            .ok()
+            .flatten()
+            .map(|refusal| {
+                assert_eq!((refusal.status, refusal.param()), (400, Some("size")));
+                refusal.message().to_owned()
+            })
+        };
+        // A seat of a tile or more reads it a tile a fire: drawn.
+        assert_eq!(check(256), None);
+        // Less: what it decodes whole, at most 2x2 latents of 8, is named
+        // as the size, before anything is denoised.
+        let said = check(8).expect("past the seat, no tile");
+        assert!(said.contains("draws at most 32x32 in this shape"), "{said}");
+        // Not even one latent: no size would, memory would.
+        let said = check(0).expect("no latent seated");
+        for figure in [
+            "serves no picture of this model, not even 16x16",
+            "seats 0 latents a decode, less than a tile of 256",
+            "budget_device",
+            "not a smaller `size`",
+        ] {
+            assert!(said.contains(figure), "{said}");
+        }
+        // A clip's decode: its widest pass's frames of a tile each.
+        assert!(decode_refusal(Some(qwen), Some(1024), 4, 64 * 64).is_none());
+        let said =
+            decode_refusal(Some(qwen), Some(1000), 4, 64 * 64).map(|r| r.message().to_owned());
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "this deployment seats 1000 latents a decode, less than 4 frames of a tile of 256"
+            )
+        );
+        // Nothing bounds it: no refusal of its own.
+        assert!(decode_refusal(Some(qwen), None, 1, 64 * 64).is_none());
+        assert!(decode_refusal(None, None, 1, 64 * 64).is_none());
+    }
+
+    #[test]
+    fn steps_past_the_schedule_and_guidance_on_an_unguided_model_are_the_requests_to_fix() {
+        // sdxl's schedule row: 64 columns (SCHEDULE_WIDTH), 63 steps and
+        // the terminal 0.
+        let refused = steps_refusal(100, Some(63)).expect("100 past 63");
+        assert_eq!((refused.status, refused.param()), (400, Some("steps")));
+        assert!(
+            refused.message().contains("holds at most 63"),
+            "{}",
+            refused.message()
+        );
+        assert!(steps_refusal(63, Some(63)).is_none());
+        assert!(steps_refusal(100, None).is_none());
+        let refused = unguided(3.5);
+        assert_eq!((refused.status, refused.param()), (400, Some("guidance")));
+        assert!(
+            refused.message().contains("guidance 3.5 asks for it"),
+            "{}",
+            refused.message()
+        );
+    }
+
+    #[test]
+    fn a_padded_input_bounded_reaches_the_driver_as_its_most() {
+        // z_image's denoiser: `most(16384, multiple = 32)`, its latents of
+        // 8 pixels in tokens of 2x2. Read as its most, 3072x2048 (384x256
+        // latents) is refused by its seat, naming the largest size in its
+        // shape the seat holds, before the prompt is encoded.
+        let rows = model::RowCount::MultipleUpTo(model::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+        });
+        assert_eq!(rows.most(), Some(16384));
+        assert_eq!(model::RowCount::Most(16384).most(), Some(16384));
+        assert_eq!(model::RowCount::Multiple(32).most(), None);
+        let most = rows.most().expect("a most");
+        let refused = size_refusal(
+            SizeStep { sc: 8, grid: 2 },
+            (3072, 2048),
+            false,
+            (384, 256),
+            |(w, h)| Ok(images::voxels_fit("denoise", w * h, most, None).err()),
+        )
+        .ok()
+        .flatten()
+        .expect("98304 latents past 16384");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        assert!(
+            refused
+                .message()
+                .contains("draws at most 1248x832 in this shape"),
+            "{}",
+            refused.message()
+        );
+    }
 
     #[test]
     fn a_latent_is_a_clips_a_waveforms_or_a_pictures() {

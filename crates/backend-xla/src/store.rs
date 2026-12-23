@@ -1092,6 +1092,7 @@ impl Pools {
             // The sink lies past the stated range: the runtime never names it.
             total_chunks: self.sink_chunk(),
             segment_chunks: self.sink_chunk(),
+            run_chunks: 0,
             segments: SegmentFacts {
                 committed: 1,
                 max: 1,

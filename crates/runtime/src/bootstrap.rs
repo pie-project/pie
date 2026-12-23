@@ -608,15 +608,31 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let float_lanes = engine_configs
         .first()
         .is_some_and(|engine| engine.classes.classes.iter().any(|class| !class.reads_kv));
-    let classes = engine_configs
+    let mut classes = engine_configs
         .first()
         .map(|engine| engine.classes.clone())
         .unwrap_or_default();
-    if engine_configs
-        .iter()
-        .any(|engine| engine.classes != classes)
-    {
-        anyhow::bail!("the engines of one model run different classes; they run different traces");
+    // One trace's classes on every engine; a voxel class carries what every
+    // engine's rung holds, each engine fitting its own.
+    let unrunged = |classes: &poem_ir::LaneClasses| {
+        let mut classes = classes.clone();
+        for class in &mut classes.classes {
+            class.voxel_rows = None;
+        }
+        classes
+    };
+    for engine in &engine_configs {
+        if unrunged(&engine.classes) != unrunged(&classes) {
+            anyhow::bail!(
+                "the engines of one model run different classes; they run different traces"
+            );
+        }
+        for (class, theirs) in classes.classes.iter_mut().zip(&engine.classes.classes) {
+            class.voxel_rows = match (class.voxel_rows, theirs.voxel_rows) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
     }
     model::register(
         name.clone(),
@@ -1860,6 +1876,8 @@ mod tests {
             reads_state: false,
             embeds: false,
             wide: false,
+            voxel_rows: None,
+            whole: None,
             outputs: outputs
                 .iter()
                 .map(|name| OutputDecl {

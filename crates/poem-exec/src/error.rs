@@ -35,6 +35,16 @@ impl Error {
             Self::Kernel(_) => None,
         }
     }
+
+    /// Whether the refusal is a number its lane's request states
+    /// ([`Fault::requests_own`]).
+    #[must_use]
+    pub const fn requests_own(&self) -> bool {
+        match self {
+            Self::Fire(fault) => fault.requests_own(),
+            Self::Kernel(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {

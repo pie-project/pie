@@ -205,6 +205,56 @@ pub fn solver() -> Result<Solver, String> {
     Solver::of(&meta_value()?)
 }
 
+/// Where a sample's noise starts against its grid's first flow sigma `s`
+/// (`σ / (1 + σ)` of an epsilon schedule's `σ`), as the release's
+/// scheduler config spaces its timesteps (`sampling.timestep_spacing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// At the sigma, `noise · s`: a flow from pure noise (`s` = 1), and
+    /// timesteps spaced `trailing` or `linspace`, or none stated.
+    Sigma,
+    /// At unit variance, `noise · sqrt(s² + (1 - s)²)`: timesteps spaced
+    /// `leading`, whose first sits short of the last trained one, its
+    /// sample still part signal (an epsilon scheduler's
+    /// `init_noise_sigma`, `sqrt(σ² + 1)`, read as a flow's).
+    UnitVariance,
+}
+
+impl Start {
+    /// The start `meta` states (`sampling.timestep_spacing`).
+    ///
+    /// # Errors
+    ///
+    /// A spacing other than `leading`, `trailing` and `linspace`.
+    pub fn of(meta: &Value) -> Result<Start, String> {
+        match at(meta, &["sampling", "timestep_spacing"]).map(|v| v.as_str()) {
+            None | Some(Some("trailing" | "linspace")) => Ok(Start::Sigma),
+            Some(Some("leading")) => Ok(Start::UnitVariance),
+            Some(other) => Err(format!(
+                "`sampling.timestep_spacing` is `leading`, `trailing` or `linspace`, not {other:?}"
+            )),
+        }
+    }
+
+    /// The noise's scale at the first flow sigma `s`.
+    #[must_use]
+    pub fn scale(self, s: f32) -> f32 {
+        match self {
+            Start::Sigma => s,
+            Start::UnitVariance => (s * s + (1.0 - s) * (1.0 - s)).sqrt(),
+        }
+    }
+}
+
+/// Where the bound model's samples start ([`Start::of`]).
+///
+/// # Errors
+///
+/// As [`meta_value`] and [`Start::of`].
+pub fn start() -> Result<Start, String> {
+    Start::of(&meta_value()?)
+}
+
 /// A prompt as the text reading `reading` writes it: tokenized by the
 /// model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
 /// `tokens` ids, its output `output` read out: only the row of its last
@@ -686,6 +736,29 @@ mod meta_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_leading_schedule_starts_at_unit_variance_and_a_flow_at_its_sigma() {
+        let of = |meta: Value| Start::of(&meta);
+        assert_eq!(of(json!({})), Ok(Start::Sigma));
+        let spaced = |s: &str| of(json!({"sampling": {"timestep_spacing": s}}));
+        assert_eq!(spaced("trailing"), Ok(Start::Sigma));
+        assert_eq!(spaced("leading"), Ok(Start::UnitVariance));
+        assert!(spaced("karras").is_err());
+        // a flow from pure noise starts at it either way
+        assert_eq!(Start::UnitVariance.scale(1.0), 1.0);
+        // diffusers' own at sdxl's 4 leading steps (t = 751 of 1000,
+        // scaled-linear betas): its first sigma 4.1166983 and
+        // `init_noise_sigma` 4.236414, in the flow's space over 1 + σ
+        let sigma = 4.116_698_3_f32;
+        let s = sigma / (1.0 + sigma);
+        assert!((Start::UnitVariance.scale(s) - 4.236_414 / (1.0 + sigma)).abs() < 1e-6);
+        // and at 50 (t = 981): 13.120416 and 13.158469
+        let sigma = 13.120_416_f32;
+        let at_50 = sigma / (1.0 + sigma);
+        assert!((Start::UnitVariance.scale(at_50) - 13.158_469 / (1.0 + sigma)).abs() < 1e-6);
+        assert_eq!(Start::Sigma.scale(s), s);
+    }
 
     #[test]
     fn a_stated_pad_pads_to_its_multiple_and_no_further_than_the_most_tokens() {

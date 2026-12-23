@@ -16,6 +16,9 @@ pub struct Seat {
     pub inputs: Vec<poem_exec::feeds::Seat>,
     pub token_patch: Option<[u32; 3]>,
     pub class_patches: Vec<Option<[u32; 3]>>,
+    /// Each class's voxel rows a fire carries (`poem_ir::LaneClass::voxel_rows`),
+    /// by class; empty, every class the seat's rows.
+    pub class_rows: Vec<Option<u64>>,
 }
 
 /// Where each voxel input's rows lie in a payload of `rows` rows: one
@@ -47,10 +50,29 @@ impl Seat {
         regions(&self.inputs, self.rows).1
     }
 
+    /// The seat over `classes`: each class's patch and voxel rows, the seat
+    /// holding the widest class's rows.
     #[must_use]
-    pub fn with_class_patches(mut self, class_patches: Vec<Option<[u32; 3]>>) -> Self {
-        self.class_patches = class_patches;
+    pub fn with_classes(mut self, classes: &poem_ir::LaneClasses) -> Self {
+        self.class_patches = classes.classes.iter().map(|c| c.patch).collect();
+        self.class_rows = classes.classes.iter().map(|c| c.voxel_rows).collect();
+        if let Some(widest) = self.class_rows.iter().flatten().max() {
+            self.rows = *widest;
+        }
         self
+    }
+
+    /// The voxel rows a fire of `lanes` carries: the least of its voxel
+    /// lanes' classes' rows, the seat's where it states none.
+    #[must_use]
+    pub fn rows_for(&self, lanes: &[LaneRow]) -> u64 {
+        lanes
+            .iter()
+            .filter(|lane| lane.voxels > 0)
+            .filter_map(|lane| self.class_rows.get(lane.class as usize).copied().flatten())
+            .min()
+            .unwrap_or(self.rows)
+            .min(self.rows)
     }
 
     #[must_use]
@@ -75,6 +97,7 @@ impl Seat {
             inputs: poem_exec::feeds::voxel_inputs(trace),
             token_patch,
             class_patches: Vec::new(),
+            class_rows: Vec::new(),
         }
     }
 }
@@ -144,6 +167,8 @@ pub struct Tables {
     /// Each voxel input the fire feeds, in the order first fed.
     pub fed: Vec<Fed>,
     pub rows: u64,
+    /// The voxel rows a fire of its lanes' classes carries ([`Seat::rows_for`]).
+    pub ceiling: u64,
     /// Each clip's lane in the fire ([`Handles::clip_lanes`]).
     pub clip_lanes: Vec<i32>,
 }
@@ -279,6 +304,7 @@ impl Tables {
             token_grid,
             fed: inputs,
             rows: voxels_total as u64,
+            ceiling: seat.rows_for(lanes),
             clip_lanes,
         })
     }
@@ -336,11 +362,12 @@ impl Store {
             });
         }
         let rows = tables.rows;
-        if rows > self.seat.rows {
+        let have = tables.ceiling.min(self.seat.rows);
+        if rows > have {
             return Err(Fault::Ceiling {
-                what: "voxel rows",
+                what: "voxel rows of the fire's classes",
                 need: rows,
-                have: self.seat.rows,
+                have,
             });
         }
         let base = self.buffer.ptr();

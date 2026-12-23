@@ -100,6 +100,33 @@ pub fn choose(
         .map_err(|refused| Fault::Residency(refused.to_string()))
 }
 
+/// The widest feasible rung of `rungs`: a load that seats a voxel axis fires
+/// a clip's patches in one pass, which nothing chunks and no context bounds,
+/// so its rungs are not weighed as a prompt's are. Where none lies in a
+/// buffer of `one_buffer` bytes, how far the narrowest is past it.
+pub fn widest(rungs: &[RungFacts], one_buffer: u64) -> Result<TopRung> {
+    rungs
+        .iter()
+        .filter(|rung| rung.infeasible.is_none())
+        .max_by_key(|rung| rung.tokens)
+        .map(|rung| TopRung {
+            tokens: rung.tokens,
+            lanes: rung.lanes,
+            span_bytes: rung.span_bytes,
+            why: engine::load::TopWhy::OnlyFeasible,
+        })
+        .ok_or_else(|| {
+            let refused = (rungs.iter())
+                .filter_map(|rung| Some((rung.tokens, rung.span_bytes, rung.infeasible?)))
+                .collect();
+            let narrowest = rungs.iter().map(|rung| rung.span_bytes).min().unwrap_or(0);
+            Fault::SpanPast {
+                over: narrowest.saturating_sub(one_buffer).max(1),
+                why: engine::load::NoRung { refused }.to_string(),
+            }
+        })
+}
+
 pub use poem_exec::top::bounded;
 
 #[cfg(test)]
@@ -171,6 +198,18 @@ mod tests {
                 .contains("1024 tokens (span 300 MiB): past one buffer"),
             "{err}"
         );
+    }
+
+    /// Of rungs weighed by nothing the widest one buffer binds is taken, a
+    /// wider one past it left out; none binding is refused by name.
+    #[test]
+    fn a_voxel_load_takes_the_widest_rung_one_buffer_binds() {
+        let rungs = [candidate(1, 10), candidate(1024, 150), candidate(2048, 300)];
+        let top = widest(&rung_facts(&rungs, MIB, 256, 200), 200 * MIB).unwrap();
+        assert_eq!((top.tokens, top.span_bytes), (1024, 150 * MIB));
+        let err = widest(&rung_facts(&rungs[2..], MIB, 256, 200), 200 * MIB).unwrap_err();
+        assert!(err.to_string().contains("2048 tokens"), "{err}");
+        assert!(matches!(err, Fault::SpanPast { over, .. } if over == 100 * MIB));
     }
 
     /// Inkling-2-Mini's experts are routed banks whether this engine streams

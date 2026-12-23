@@ -65,7 +65,7 @@ pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    Platform, RaggedAxisDecl, RowCount, Split, Trace, gate_up_row,
+    Platform, RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

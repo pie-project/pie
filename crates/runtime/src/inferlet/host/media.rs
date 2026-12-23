@@ -14,13 +14,17 @@ pub struct Image {
     pub span: Arc<EncodedSpan>,
 }
 
-/// A clip as its model hears it: its log-mel, `[mels][frames]` row-major.
+/// A clip as its model hears it: its log-mel, `[mels][frames]` row-major;
+/// and its samples as decoded, at the model's rate, and that hearing, so a
+/// span of them is heard as a clip of its own ([`Audio::piece`]).
 #[derive(Clone, Debug)]
 pub struct Audio {
     pub mel: Arc<Vec<f32>>,
     pub mels: u32,
     pub frames: u32,
     pub seconds: f64,
+    pub samples: Arc<Vec<f32>>,
+    pub hearing: Hearing,
 }
 
 /// What a model hears a clip as, as its program's `meta.audio` states it.
@@ -198,7 +202,13 @@ fn normalization(audio: &serde_json::Value) -> Result<media::mel::Normalization,
 
 /// `bytes`, a WAV file, as `hearing` hears it.
 pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
-    let mut samples = media::clip::wav(bytes, hearing.rate).map_err(|f| f.to_string())?;
+    let samples = media::clip::wav(bytes, hearing.rate).map_err(|f| f.to_string())?;
+    hear_samples(Arc::new(samples), hearing)
+}
+
+/// `clip`, samples at `hearing`'s rate, as `hearing` hears them.
+fn hear_samples(clip: Arc<Vec<f32>>, hearing: Hearing) -> Result<Audio, String> {
+    let mut samples = clip.to_vec();
     let seconds = samples.len() as f64 / f64::from(hearing.rate);
     if hearing.pad_to > 0 && !samples.is_empty() {
         samples.resize(samples.len().next_multiple_of(hearing.pad_to), 0.0);
@@ -216,6 +226,8 @@ pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
             mel: Arc::new(samples),
             mels: 1,
             seconds,
+            samples: clip,
+            hearing,
         });
     };
     let (mel, frames) = media::mel::log_mel(&samples, spec);
@@ -232,6 +244,8 @@ pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
         mels: spec.mels as u32,
         frames: frames as u32,
         seconds,
+        samples: clip,
+        hearing,
     })
 }
 
@@ -268,6 +282,30 @@ impl Audio {
             }
         }
         Ok(out)
+    }
+
+    /// The span of `len` samples from `start`, refused where it is no part
+    /// of the clip.
+    fn span(&self, start: u32, len: u32) -> Result<std::ops::Range<usize>, String> {
+        let (start, len) = (start as usize, len as usize);
+        let total = self.samples.len();
+        if len == 0 || start + len > total {
+            return Err(format!(
+                "audio: {len} samples from {start} are no part of the clip's {total}"
+            ));
+        }
+        Ok(start..start + len)
+    }
+
+    /// `len` of its samples from `start`, as decoded.
+    pub fn samples(&self, start: u32, len: u32) -> Result<Vec<f32>, String> {
+        Ok(self.samples[self.span(start, len)?].to_vec())
+    }
+
+    /// The samples `start..start + len` heard as a clip of their own.
+    pub fn piece(&self, start: u32, len: u32) -> Result<Audio, String> {
+        let span = self.span(start, len)?;
+        hear_samples(Arc::new(self.samples[span].to_vec()), self.hearing)
     }
 
     #[must_use]
@@ -457,6 +495,32 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
         Ok(self.ctx().table.get(&this)?.seconds)
     }
 
+    async fn length(&mut self, this: Resource<Audio>) -> Result<u32> {
+        Ok(self.ctx().table.get(&this)?.samples.len() as u32)
+    }
+
+    async fn samples(
+        &mut self,
+        this: Resource<Audio>,
+        start: u32,
+        len: u32,
+    ) -> Result<Result<Vec<f32>, String>> {
+        Ok(self.ctx().table.get(&this)?.samples(start, len))
+    }
+
+    async fn piece(
+        &mut self,
+        this: Resource<Audio>,
+        start: u32,
+        len: u32,
+    ) -> Result<Result<Resource<Audio>, String>> {
+        let piece = self.ctx().table.get(&this)?.piece(start, len);
+        Ok(match piece {
+            Ok(audio) => Ok(self.ctx().table.push(audio)?),
+            Err(why) => Err(why),
+        })
+    }
+
     async fn to_channel(
         &mut self,
         this: Resource<Audio>,
@@ -503,6 +567,21 @@ mod tests {
         a_clip_is_heard_as_its_spec_states();
         runs_are_cut_band_by_band();
         a_hearing_is_read_from_the_meta();
+        a_piece_is_heard_as_a_clip_of_its_own();
+    }
+
+    fn a_piece_is_heard_as_a_clip_of_its_own() {
+        let audio = hear(&wav(4800), SPEC).unwrap();
+        assert_eq!(audio.samples.len(), 4800);
+        let piece = audio.piece(1600, 1600).unwrap();
+        assert_eq!((piece.mels, piece.frames), (8, 10));
+        assert!((piece.seconds - 0.1).abs() < 1e-9);
+        assert_eq!(*piece.samples, audio.samples(1600, 1600).unwrap());
+        // Heard alone: its first frame is no frame of the whole's.
+        let alone = hear_samples(piece.samples.clone(), SPEC).unwrap();
+        assert_eq!(piece.mel, alone.mel);
+        assert!(audio.piece(4000, 1600).unwrap_err().contains("no part"));
+        assert!(audio.samples(0, 0).is_err());
     }
 
     fn a_hearing_is_read_from_the_meta() {
@@ -601,6 +680,8 @@ mod tests {
             mels: 2,
             frames: 6,
             seconds: 0.0,
+            samples: Arc::new(Vec::new()),
+            hearing: SPEC,
         };
         // Band 0 is 0..6, band 1 is 6..12: two runs of 2 from frame 1.
         assert_eq!(

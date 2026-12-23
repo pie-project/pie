@@ -1,6 +1,8 @@
 //! A model's lane by its reading (and stream): what it takes and writes,
-//! a pass switched to it, one fire of it over bound inputs, and the one
-//! token a marker encodes to.
+//! a pass switched to it, one fire of it over bound inputs, the one
+//! token a marker encodes to, and where a causal prefill is cut into fires.
+
+use core::ops::Range;
 
 use eta_dsl::{IntoConst, Shape};
 
@@ -171,6 +173,18 @@ pub fn one(text: &str) -> Result<u32> {
     }
 }
 
+/// The fires a causal prefill of `rows` rows over a kv cache is cut into,
+/// in order, each at most `most` rows (`model::max_pass_rows()`; 0 bounds
+/// none): a row attends only to those before it, so the prompt may be cut
+/// anywhere.
+pub fn prefill_cuts(rows: u32, most: u32) -> Vec<Range<u32>> {
+    let most = if most == 0 { rows.max(1) } else { most };
+    (0..rows)
+        .step_by(most as usize)
+        .map(|from| from..from.saturating_add(most).min(rows))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +250,19 @@ mod tests {
         let dims = |name| lane.clip_shape(3, name, 12).map(|s| s.dims().to_vec());
         assert_eq!(dims("mel"), Ok(vec![3, 1, 1, 4]));
         assert_eq!(dims("x"), Ok(vec![3, 4]));
+    }
+
+    /// A prefill within one fire is one piece; a longer one is cut every
+    /// `most` rows, its last piece the rest; none is no piece.
+    // The cuts are ranges of rows: one in a list is one piece, not its rows.
+    #[allow(clippy::single_range_in_vec_init)]
+    #[test]
+    fn a_causal_prefill_is_cut_every_fire() {
+        assert_eq!(prefill_cuts(0, 8), vec![]);
+        assert_eq!(prefill_cuts(15, 0), vec![0..15]);
+        assert_eq!(prefill_cuts(15, 15), vec![0..15]);
+        assert_eq!(prefill_cuts(15, 8), vec![0..8, 8..15]);
+        assert_eq!(prefill_cuts(16, 8), vec![0..8, 8..16]);
+        assert_eq!(prefill_cuts(5, 2), vec![0..2, 2..4, 4..5]);
     }
 }

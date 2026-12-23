@@ -169,7 +169,9 @@ def mask_decoder(c):
 
         # The image: its embeddings plus `no_mask` (no mask prompt), and the
         # position of each row's cell on the `side x side` grid.
-        image = img.input("image", dtype.bf16, "row", d)
+        # (the tokens read the whole frame's embeddings in one pass, never
+        # cut: its `side x side` cells)
+        image = img.input("image", dtype.bf16, "row", d, rows = most(side * side))
         k = add_bias(s.no_mask_embed, image)
         ipos = fill_like(image, 0.0) + img.positions().cast(dtype.f32)
         row = (ipos * (1.0 / side)).floor()
@@ -252,7 +254,10 @@ def memory_attention(c):
         is_mem = fact.switch("stream", "memory")
         mem_arm, cur_arm = arm.on(is_mem), arm.on(~is_mem)
         mem = mem_arm.input("memory", dtype.bf16, "row", c.mem_kv_dim)
-        y = cur_arm.input("features", dtype.bf16, "row", c.mem_dim)
+        # (a frame's cells read one another in one pass, never cut: its
+        # embedding grid's, `image_size / 16` a side)
+        side = c.image_size // 16
+        y = cur_arm.input("features", dtype.bf16, "row", c.mem_dim, rows = most(side * side))
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         cur_g = struct(perm = cur_arm.row_permutation(), csr = cur_arm.group_indptr())
         for layer in s.layers:
@@ -379,9 +384,10 @@ def vision_backbone(c):
         pos = ops.gather.embed(arm.positions(), s.pos_embed, side * side)
         tgrid = arm.token_grid(stem)
         grid = arm.grid()
-        # A lane reads one picture of its position table's grid, `image_size`
-        # a side, as the release's code resizes every picture to it
-        # (`SAM2Transforms`); one of another size is refused.
+        # A lane reads one picture of its position table's grid, the
+        # release's side square: the release's code resizes every picture
+        # to it (`SAM2Transforms`, its `image_size`). The grid states its
+        # voxels, the most a lane reads.
         x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side * stem[1], side * stem[2]])
         x, grid = s.patch_embed(x, grid, shape_patch)
         x = residual_add(ops.conv.unpatchify(pos, tgrid, [1, 1, 1], grid), x)
@@ -427,7 +433,9 @@ def mask_upscaler(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.bf16, "voxel", 4 * d)
+        # A lane reads one frame's embedding cells, 16 pixels each way.
+        side = c.image_size // 16
+        packed = arm.input("features", dtype.bf16, "voxel", 4 * d, rows = most(side * side))
         src_f, s1_u, s0_u = ops.gather.split_cols(packed, [d, d, 2 * d])
         h, g1 = s.up1(src_f, grid)
         s1_full, _ = ops.conv.pixel_shuffle(s1_u, grid, [1, 2, 2])
@@ -473,7 +481,8 @@ def memory_encoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("mask_and_feat", dtype.bf16, "voxel", 1 + d)
+        # A lane reads one frame's mask and features at its pixels.
+        packed = arm.input("mask_and_feat", dtype.bf16, "voxel", 1 + d, rows = most(c.image_size * c.image_size))
         m, f = ops.gather.split_cols(packed, 1)
         mg, fg = grid, grid
         for dc, ln in zip(s.down_convs, s.down_lns):

@@ -7940,6 +7940,7 @@ impl<B: Serve> Shell<B> {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             });
             kv_less.push(seated.kv_less);
 
@@ -10724,9 +10725,9 @@ struct Counting<'a> {
 }
 
 impl poem_exec::fire::Sink for Counting<'_> {
-    fn region_begin(&mut self, region: &poem_compiler::Region) {
+    fn region_begin(&mut self, index: u32, region: &poem_compiler::Region) {
         self.began = self.names.dispatched();
-        self.cursor.region_begin(region);
+        self.cursor.region_begin(index, region);
     }
 
     fn region_end(&mut self, region: &poem_compiler::Region) {

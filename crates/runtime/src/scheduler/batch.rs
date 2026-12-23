@@ -49,6 +49,10 @@ pub(crate) struct RequestCapacityUsage {
     /// The voxel clips and voxel rows carried in `FireRequest::voxels`.
     pub(crate) clips: usize,
     pub(crate) voxel_rows: usize,
+    /// The voxel rows a fire of its voxel lanes' classes carries at most
+    /// (`pipeline::fire::voxel_ceiling`); 0 where it carries none, or no
+    /// model is registered (a scheduler built in a test).
+    pub(crate) voxel_ceiling: usize,
     /// The recurrent-state snapshots its lanes land inside the fire
     /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
     /// holds ([`snapshot_cap`]), else it walks with no recorded body.
@@ -71,6 +75,16 @@ pub(crate) fn mask_bits<'a>(lanes: impl IntoIterator<Item = &'a ::engine::fire::
             usize::try_from(rows.saturating_mul(buffer.saturating_add(rows))).unwrap_or(usize::MAX)
         })
         .fold(0usize, usize::saturating_add)
+}
+
+/// The voxel rows a step of members of ceilings `a` and `b` carries: the
+/// least stated (0: none states one, no bound).
+fn least_ceiling(a: usize, b: usize) -> usize {
+    match (a, b) {
+        (0, 0) => usize::MAX,
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -100,6 +114,14 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         .iter()
         .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
+    // Admission refused a voxel lane of no class (`admit_pass_voxels`).
+    let voxel_ceiling = crate::model::registered()
+        .and_then(|model| {
+            crate::pipeline::fire::voxel_ceiling(&req.request, model.classes())
+                .ok()
+                .flatten()
+        })
+        .map_or(0, |rows| usize::try_from(rows).unwrap_or(usize::MAX));
 
     RequestCapacityUsage {
         forward_requests,
@@ -113,6 +135,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         patch_rows,
         clips,
         voxel_rows,
+        voxel_ceiling,
         snapshots: req
             .request
             .lanes
@@ -204,10 +227,16 @@ impl AdmissionLimits {
                 req.instance_id.0, usage.clips, self.limits.max_clips
             ));
         }
-        if self.limits.max_voxel_rows > 0 && usage.voxel_rows > self.limits.max_voxel_rows {
-            return Some(format!(
-                "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
-                req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
+        // The same refusal as admission's (`pipeline::fire::admit_pass_voxels`),
+        // led by its code: the request is too large for this deployment.
+        if usage.voxel_ceiling > 0 && usage.voxel_rows > usage.voxel_ceiling {
+            return Some(crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "forward request of instance {} carries {} voxel rows, exceeding the {} a \
+                     fire of its classes holds",
+                    req.instance_id.0, usage.voxel_rows, usage.voxel_ceiling
+                ),
             ));
         }
         // Lanes stating masks past what the engine's staging holds a fire:
@@ -385,6 +414,8 @@ pub(crate) struct StepGroup {
     patch_rows: usize,
     clips: usize,
     voxel_rows: usize,
+    /// The least of its members' voxel ceilings (0: none carries voxels).
+    voxel_ceiling: usize,
     /// The snapshots its members land: no more than [`snapshot_cap`].
     snapshots: usize,
     /// The mask bits its members' lanes stating masks stage.
@@ -546,9 +577,11 @@ impl StepGroup {
             && (limits.max_clips == 0
                 || self.forward_requests == 0
                 || self.clips.saturating_add(usage.clips) <= limits.max_clips)
-            && (limits.max_voxel_rows == 0
-                || self.forward_requests == 0
-                || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // A fire of several voxel classes carries the least of their rows.
+            && (self.forward_requests == 0
+                || usage.voxel_rows == 0
+                || self.voxel_rows.saturating_add(usage.voxel_rows)
+                    <= least_ceiling(self.voxel_ceiling, usage.voxel_ceiling))
             // The masks the engine's staging holds a fire: a member stating
             // more goes in a step after.
             && (limits.max_mask_bits == 0
@@ -625,6 +658,12 @@ impl StepGroup {
         self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
+        if usage.voxel_ceiling > 0 {
+            self.voxel_ceiling = match self.voxel_ceiling {
+                0 => usage.voxel_ceiling,
+                held => held.min(usage.voxel_ceiling),
+            };
+        }
         self.snapshots = self.snapshots.saturating_add(usage.snapshots);
         self.mask_bits = self.mask_bits.saturating_add(usage.mask_bits);
         if self.replay_rungs.is_none() {
@@ -647,7 +686,7 @@ impl StepGroup {
             || (limits.max_images > 0 && self.images >= limits.max_images)
             || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
             || (limits.max_clips > 0 && self.clips >= limits.max_clips)
-            || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
+            || (self.voxel_ceiling > 0 && self.voxel_rows >= self.voxel_ceiling)
             || (limits.max_mask_bits > 0 && self.mask_bits >= limits.max_mask_bits)
     }
 }
@@ -1037,7 +1076,6 @@ mod tests {
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         }
@@ -1051,6 +1089,7 @@ mod tests {
         a_step_reads_out_no_more_rows_than_the_load_reserved();
         a_step_seats_the_clips_of_one_word();
         a_float_lane_no_plane_bounds_reads_out_past_the_sequence_readouts();
+        a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name();
     }
 
     /// Where the program carves a plane at its readouts ceiling, a float
@@ -1133,6 +1172,136 @@ mod tests {
         assert!(plain.accepts(&clips(1, 0x20), limits(), 16));
         assert!(!plain.push(&clips(1, 0x20), limits(), 16));
         assert!(!plain.accepts(&clips(2, 0x10), limits(), 16));
+    }
+
+    /// A voxel class seated at what its program states, not at a voxel for
+    /// each clip a fire carries, holds fewer rows than a fire of every clip:
+    /// requests whose clips together pass its rows go in steps of their own,
+    /// one each where one more would pass them, though the load's clips
+    /// would seat them all; a request past the rows by itself, one clip or
+    /// several, is refused by name at admission, its pass too. The class's
+    /// rows are the registered model's, so the case runs in a process of its
+    /// own ([`crate::model::register_classes`]).
+    #[test]
+    fn requests_past_a_voxel_class_rows_go_in_steps_of_their_own() {
+        const CHILD: &str = "PIE_BATCH_VOXEL_CLASS_ROWS";
+        if std::env::var_os(CHILD).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scheduler::batch::tests::requests_past_a_voxel_class_rows_go_in_steps_of_their_own",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
+        let (word, rows) = (0x10, 1000);
+        let classes = poem_ir::LaneClasses {
+            mask: 0xff,
+            classes: vec![poem_ir::LaneClass {
+                words: vec![word],
+                reads_kv: false,
+                reads_state: false,
+                embeds: false,
+                wide: false,
+                outputs: Vec::new(),
+                patch: None,
+                voxel_rows: Some(rows),
+                whole: None,
+            }],
+        };
+        crate::model::register_classes(classes.clone());
+        let clips = |instance: u64, clips: &[[u32; 3]]| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![0], 0, Vec::new());
+            lane.lane.word = word;
+            lane.lane.kv_less = true;
+            let request = FireRequest {
+                lanes: vec![lane],
+                voxels: vec![::engine::fire::StepVoxels {
+                    lane: 0,
+                    clips: clips.to_vec(),
+                    payload: Vec::new(),
+                    input: 0,
+                }],
+                ..FireRequest::default()
+            };
+            pending(request, InstanceId(instance))
+        };
+        // the load's clips seat four a fire; the class's rows, three of these
+        let seated = SchedulerLimits {
+            max_clips: 4,
+            ..limits()
+        };
+        let clip = [1, 10, 30];
+        let mut step = StepGroup::default();
+        assert!(!step.push(&clips(1, &[clip]), seated, 16));
+        for at in 2..=3 {
+            assert!(step.accepts(&clips(at, &[clip]), seated, 16));
+            assert!(!step.push(&clips(at, &[clip]), seated, 16));
+        }
+        assert!(
+            !step.accepts(&clips(4, &[clip]), seated, 16),
+            "a fourth clip passes the class's rows: it goes in a step after"
+        );
+        let mut after = StepGroup::default();
+        assert!(after.accepts(&clips(4, &[clip]), seated, 16));
+        assert!(!after.push(&clips(4, &[clip]), seated, 16));
+        // a step at the class's rows is full
+        let mut full = StepGroup::default();
+        assert!(full.push(&clips(5, &[[1, 20, 50]]), seated, 16));
+        // past the rows alone: refused by name, as one clip or as several
+        let admission = AdmissionLimits::new(seated, 16);
+        assert_eq!(
+            admission.single_request_limit_error(&clips(6, &[clip])),
+            None
+        );
+        for past in [
+            clips(7, &[[1, 40, 30]]),
+            clips(8, &[[1, 20, 30], [1, 20, 30]]),
+        ] {
+            let refused = admission
+                .single_request_limit_error(&past)
+                .expect("a request past the class's rows is refused");
+            assert!(
+                refused.starts_with("[never_fits] ")
+                    && refused.contains("1200 voxel rows, exceeding the 1000"),
+                "{refused}"
+            );
+        }
+        let pass = |request: &PendingRequest| {
+            crate::pipeline::fire::admit_pass_voxels(&request.request, &classes)
+        };
+        assert_eq!(pass(&clips(9, &[clip])), Ok(()));
+        let one = pass(&clips(10, &[[1, 40, 30]])).unwrap_err();
+        assert!(one.contains("indivisible voxel clip"), "{one}");
+        let several = pass(&clips(11, &[[1, 20, 30], [1, 20, 30]])).unwrap_err();
+        assert!(several.contains("1200 voxel rows"), "{several}");
+    }
+
+    /// A pass no fire may cut (a cacheless encoder's lane, which the host
+    /// never cuts: `pipeline::fire::separable_rows`) past the tokens one
+    /// fire carries is refused by name at admission, never cut.
+    fn a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name() {
+        let mut lane = crate::engine::fire::lane_of(0, vec![1; 100], 0, Vec::new());
+        lane.kv_less = true;
+        lane.readout = ::engine::fire::Readout::Rows(vec![0]);
+        let request = pending(FireRequest::one(lane), InstanceId(1));
+        let refused = AdmissionLimits::new(limits(), 16)
+            .single_request_limit_error(&request)
+            .expect("a pass past the top is refused");
+        assert!(
+            refused.contains("100 forward tokens, exceeding engine limit 64"),
+            "{refused}"
+        );
     }
 
     /// Where the program carves no plane at its readouts ceiling (a DiT's

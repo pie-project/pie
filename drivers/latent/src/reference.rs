@@ -20,7 +20,8 @@
 //! makes the canvas and answers the picture's window of it
 //! ([`Layout::fit_alone`]). It is read by the `vae.encode` reading into the
 //! latent `[1, h, w, channels]` its lane binds, in `[-1, 1]` as the frames
-//! seam puts it.
+//! seam puts it: past what one fire of it seats, a tile at a time where the
+//! model's meta states its release's tiled encode ([`encode`]).
 
 use compat::ApiError;
 use compat::image::Picture;
@@ -29,7 +30,7 @@ use inferlet::latent::prelude::*;
 use inferlet::media::{Filter, Frames, MirrorEdge};
 use serde_json::Value;
 
-use crate::{Failed, lane, on};
+use crate::{Failed, MORE_MEMORY, lane, on, tile, video};
 
 /// The stream a picture is read in, and the input its place is bound as.
 pub const STREAM: &str = "reference";
@@ -286,16 +287,80 @@ pub async fn pictures(
     Ok(out)
 }
 
+/// What one fire of the model's encode (`vae`) seats of a picture's pixels
+/// (its program's `pixels` input's most), and the tiling its meta states
+/// past it, in latents of `sc` pixels.
+fn encode_seat(
+    vae: &model::LaneDecl,
+    sc: u32,
+) -> std::result::Result<(Option<u32>, Option<tile::Tiling>), Failed> {
+    let one_fire = (vae.inputs.iter())
+        .filter(|i| i.name == "pixels")
+        .find_map(|i| i.rows.and_then(model::RowCount::most));
+    let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
+    Ok((one_fire, tiling))
+}
+
+/// Why an encode seating `seat` pixels a fire reads a picture of `pixels`
+/// neither whole nor a tile (`tiling`, `sc` pixels a latent) a fire; `None`
+/// where it reads it either way, or nothing bounds it.
+fn unseated(
+    seat: Option<u32>,
+    tiling: Option<tile::Tiling>,
+    sc: u32,
+    pixels: u32,
+) -> Option<String> {
+    let (tiling, most) = tiling.zip(seat)?;
+    (!tiling.seats(most, pixels, sc * sc)).then(|| {
+        format!(
+            "this deployment seats {most} pixels an encode, less than a tile of {}",
+            tiling.latents() * sc * sc
+        )
+    })
+}
+
+/// The refusal of the request's `i`th picture (as laid out), where this
+/// deployment's encode reads it neither whole nor a tile a fire: no size
+/// would, more memory would. Asked before anything is encoded or denoised.
+pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiError>, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let sc = space.spatial_compression.max(1);
+    let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
+    let (width, height) = (picture.width(), picture.height());
+    Ok(unseated(one_fire, tiling, sc, width * height).map(|why| {
+        video::invalid(
+            format!(
+                "image {i}: this deployment encodes no reference picture of {width}x{height} \
+                 ({why}); {MORE_MEMORY}"
+            ),
+            "image",
+        )
+    }))
+}
+
 /// A picture's latent, `[1, h, w, channels]`, filled by a `vae.encode`
-/// pass on `pipe`.
-pub fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
+/// pass on `pipe`; past what one fire of it seats, where the model's meta
+/// states its release's tiled encode (`latent.encode_tile`), a tile a fire
+/// ([`tile`]).
+pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
     let space = model::latent()?.ok_or("this model states no latent space")?;
     let (sc, c) = (space.spatial_compression.max(1), space.channels);
     let (width, height) = (picture.width(), picture.height());
     let (lh, lw) = (height / sc, width / sc);
     let vae = lane("vae.encode", "latents")?;
+    let (one_fire, tiling) = encode_seat(&vae, sc)?;
+    if let Some(refused) = unseated(one_fire, tiling, sc, width * height) {
+        return Err(refused.into());
+    }
     let all = Channel::seeded([1, height * width * 3], dtype::f32);
     all.set_frames(picture)?;
+    if let (Some(tiling), Some(most)) = (tiling, one_fire)
+        && height * width > most
+    {
+        // Its tile is the largest one fire seats, the release's at least.
+        let tiling = tiling.seated(most / (sc * sc), lh, lw);
+        return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
+    }
     let pass = ForwardPass::new();
     on(&pass, 0, "vae.encode", "latents")?;
     let ws = WorkingSet::new();
@@ -317,6 +382,80 @@ pub fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel,
     });
     pass.submit(pipe)?;
     Ok(latent)
+}
+
+/// `encode` a tile a fire: each tile's pixels encoded alone, its latents
+/// read back, blended into the tile above it and the one left of it, and
+/// cropped to its stride, as the release's `tiled_encode` does.
+async fn encode_tiled(
+    pipe: &Pipeline,
+    tiling: &tile::Tiling,
+    all: Channel,
+    [height, width]: [u32; 2],
+    [sc, c]: [u32; 2],
+    stateful: bool,
+) -> std::result::Result<Channel, Failed> {
+    let (lh, lw) = (height / sc, width / sc);
+    let mut latent = tile::Pixels {
+        frames: 1,
+        height: lh as usize,
+        width: lw as usize,
+        colours: c as usize,
+        values: vec![0.0; (lh * lw * c) as usize],
+    };
+    let mut above: Option<Vec<tile::Pixels>> = None;
+    for row in tiling.tiles(lh, lw) {
+        let mut encoded = Vec::with_capacity(row.len());
+        for t in &row {
+            let ws = WorkingSet::new();
+            let pass = ForwardPass::new();
+            on(&pass, 0, "vae.encode", "latents")?;
+            if stateful {
+                pass.state(&[&ws], StateGeometry::default())?;
+            }
+            let (ph, pw) = (t.height * sc, t.width * sc);
+            let (top, left) = (t.top * sc, t.left * sc);
+            // The tile's pixels, by index: a seed the prologue reads.
+            let cells = Channel::from(
+                (top..top + ph)
+                    .flat_map(|y| (left..left + pw).map(move |x| y * width + x))
+                    .collect::<Vec<u32>>(),
+            );
+            let pixels = Channel::new([1, ph, pw, 3], dtype::f32).queued();
+            pass.input(0, "pixels", &pixels)?;
+            pass.prologue(move || {
+                pixels.put(reshape(
+                    gather(reshape(all.read(), [height * width, 3]), cells.read()),
+                    [1, ph, pw, 3],
+                ));
+            });
+            let rows = t.height * t.width;
+            let out = Channel::new([rows, c], dtype::f32);
+            pass.epilogue(move || {
+                pixels.take();
+                out.put(intrinsics::output_rows(0, "pixels", rows));
+            });
+            pass.submit(pipe)?;
+            encoded.push(tile::Pixels {
+                frames: 1,
+                height: t.height as usize,
+                width: t.width as usize,
+                colours: c as usize,
+                values: out.take_host::<Vec<f32>>().await?,
+            });
+            out.release();
+            cells.release();
+        }
+        above = Some(tile::blend_row(
+            tiling,
+            &row,
+            above.as_deref(),
+            encoded,
+            &mut latent,
+        ));
+    }
+    all.release();
+    Ok(Channel::from_shaped([1, lh, lw, c], latent.values))
 }
 
 #[cfg(test)]

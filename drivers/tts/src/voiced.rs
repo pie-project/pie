@@ -26,7 +26,9 @@ pub struct Vocoder {
 
 /// What a model prompted by a reference voice states: the reference's
 /// part, the velocity's reading, the times' reading (by default
-/// `schedule`), how it samples, its vocoder and the rate it speaks at.
+/// `schedule`), how it samples, its vocoder, the rate it speaks at, and
+/// the most frames a clip is sampled in (its release's cap, the
+/// vocoder's rows stated by the same).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Meta {
     pub reference: ReferenceMeta,
@@ -36,6 +38,7 @@ pub struct Meta {
     pub sampling: Sampling,
     pub vocoder: Vocoder,
     pub rate: u32,
+    pub max_frames: usize,
 }
 
 fn schedule_reading() -> String {
@@ -108,8 +111,15 @@ impl Voiced {
     ///
     /// # Errors
     ///
-    /// Frames past the rows one pass binds or one of its outputs reads out.
+    /// Frames past the model's `max_frames`, the rows one pass binds, or the
+    /// rows one of its outputs reads out.
     pub fn fits(&self, frames: usize) -> Result<()> {
+        if frames > self.meta.max_frames {
+            return Err(format!(
+                "the model samples a clip in at most {} frames",
+                self.meta.max_frames
+            ));
+        }
         let rows = 2 * frames;
         let binds = inferlet::model::max_pass_rows() as usize;
         if binds > 0 && rows > binds {
@@ -276,6 +286,7 @@ mod tests {
     fn a_model_speaks_by_a_reference_voice_where_its_meta_states_one() {
         let meta = serde_json::json!({
             "rate": 24000,
+            "max_frames": 65536,
             "reference": {
                 "text": "text_embed",
                 "mel": {"bins": 100, "n_fft": 1024, "hop": 256, "floor": 1e-5},
@@ -304,6 +315,7 @@ mod tests {
             ),
             (32, -1.0, "schedule")
         );
+        assert_eq!(m.max_frames, 65536);
         assert!(!m.sampling.zero_star);
         assert!(
             Meta::of(&serde_json::json!({"flow": {}}))

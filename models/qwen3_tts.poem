@@ -234,10 +234,20 @@ def codec_prenet(c, dense):
 
     return module(s, forward)
 
+# The most frames a clip speaks: the release's generation config's
+# `max_new_tokens` (`Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice@85e237c12c02`,
+# `generation_config.json:11`).
+MAX_FRAMES = 8192
+
+# How the codec decodes a clip, in frames: a first piece, then a piece every
+# so many, each behind frames already decoded.
+PACING = {"context": 10, "first": 18, "every": 20}
+
 def codec_decoder(c, dense):
     """A clip of the transformer's frames, time along its frames, up to
     24 kHz: each transposed conv a causal conv into the rate's phases, then
-    shuffled out along time."""
+    shuffled out along time. A clip is one piece of `PACING` and the frames
+    before it."""
     last = c.codec_width // 16
     s = struct(
         upsamplers = [codec_upsampler(c, u, dense) for u in range(len(c.codec_up))],
@@ -251,7 +261,7 @@ def codec_decoder(c, dense):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("frames", dtype.bf16, "voxel", c.codec_pre)
+        x = arm.input("frames", dtype.bf16, "voxel", c.codec_pre, rows = most(PACING["context"] + max(PACING["first"], PACING["every"])))
         for u in s.upsamplers:
             x, grid = u(x, grid)
         x = s.first(x, grid)
@@ -385,7 +395,7 @@ def qwen3_tts(c):
         },
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "every": 20},
+        "pacing": PACING,
         "speakers": {
             "serena": {"id": 3066},
             "vivian": {"id": 3065},
@@ -417,7 +427,7 @@ def qwen3_tts(c):
             "text_bos": "<tts_text_bos>",
             "text_eos": "<tts_text_eod>",
         },
-        "max_frames": 8192,
+        "max_frames": MAX_FRAMES,
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
         "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.0},
     }

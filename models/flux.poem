@@ -170,7 +170,8 @@ def denoiser(c):
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        # A lane's latents, 8 pixels a side to one: the largest picture's at most.
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
@@ -205,7 +206,7 @@ def flux(c, kv = dtype.bf16):
         dit = denoiser(c),
         te = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
         clip = clip_encoder(c.clip_vocab, c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_layers, c.clip_max_pos, c.clip_eps, kv),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = made_for(c.largest // 64), pixels = made_for(c.largest)),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = T5_TOKENIZER,
     )
@@ -231,9 +232,17 @@ def flux(c, kv = dtype.bf16):
         s,
         forward,
         meta = published(c, {
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": 8 * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
@@ -247,11 +256,22 @@ def flux(c, kv = dtype.bf16):
         }),
     )
 
+# The largest picture every FLUX.1 variant serves, in pixels: stated for the
+# model, not enforced (its code only floors a side to 16, flux@802fb471
+# src/flux/cli.py:168-169). BFL's announcement of the family says "All FLUX.1
+# model variants support a diverse range of aspect ratios and resolutions in
+# 0.1 and 2.0 megapixels"; 2.0 MP is read as 2 MiP, so a 16:9 picture at the
+# limit, snapped to 16 (1920x1088), fits.
+LARGEST = 2 * 1024 * 1024
+LARGEST_SOURCE = "bfl.ai/announcements/24-08-01-bfl (All FLUX.1 model variants: 0.1 to 2.0 megapixels)"
+
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # FLUX.1 [dev]: a 12B rectified-flow MMDiT, 19 double- and 38 single-stream
     # blocks, guidance-distilled, over CLIP-L and T5-XXL.
     "dev": struct(
+        largest = LARGEST,
+        largest_source = LARGEST_SOURCE,
         layers = 24,
         vocab = 32128,
         dim = 3072,
@@ -299,6 +319,8 @@ SIZES = {
     ),
     # FLUX.1 [schnell]: FLUX.1's 12B MMDiT, timestep-distilled to few steps.
     "schnell": struct(
+        largest = LARGEST,
+        largest_source = LARGEST_SOURCE,
         layers = 24,
         vocab = 32128,
         dim = 3072,

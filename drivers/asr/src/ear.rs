@@ -45,6 +45,31 @@ impl<'de> Deserialize<'de> for Conv {
     }
 }
 
+/// The longest clip, in whole seconds, one pass of the stem (`audio.conv`)
+/// hears as this deployment seats it: its voxel input's most a lane
+/// (`rows = most(n)`, which a load states as what it seats), in frames of
+/// `clip`'s bands, at the frames a second its model hears (`meta.audio`:
+/// `rate` over `hop`, a frame a sample where it states none); none where
+/// the stem states no most. Not `clip`'s own frames over its seconds: a
+/// clip padded to a window (`pad_to`) has the window's frames.
+pub fn seated_seconds(clip: &Audio) -> Option<usize> {
+    let conv = Lane::of("audio.conv").ok()?;
+    let input = conv.input_on(model::InputAxis::Voxel).ok()?;
+    let most = input.rows.and_then(model::RowCount::most)?;
+    let meta = model::meta_value().ok()?;
+    let audio = meta.get("audio")?;
+    let rate = audio.get("rate")?.as_u64()?;
+    let hop = audio.get("hop").and_then(|h| h.as_u64()).unwrap_or(1);
+    Some(seconds_within(most, input.width, clip.mels(), hop, rate))
+}
+
+/// The whole seconds `most` rows of `width` voxels a lane hold of a clip
+/// of `mels` bands, a frame each `hop` of `rate` samples a second.
+fn seconds_within(most: u32, width: u32, mels: u32, hop: u64, rate: u64) -> usize {
+    let frames = u64::from(most) * u64::from(width) / u64::from(mels.max(1));
+    (frames * hop / rate.max(1)) as usize
+}
+
 /// The rows left of `len` frames after `convs`.
 pub fn after_convs(convs: &[Conv], len: usize) -> usize {
     convs.iter().fold(len, |l, c| {
@@ -182,6 +207,28 @@ mod tests {
 
     fn convs(c: serde_json::Value) -> Vec<Conv> {
         serde_json::from_value(c).unwrap()
+    }
+
+    /// A deployment seating less of a stem's input than its program
+    /// states cuts a clip at what it seats: Nemotron's 128-band log-mel at
+    /// 100 frames a second, seated at 4214047 voxels a lane of the 399 s
+    /// its program states, hears 329 s a pass; wav2vec2's samples, a band
+    /// and a frame each, 148 s of 2375085.
+    #[test]
+    fn a_stem_seated_short_of_its_program_hears_what_it_seats() {
+        assert_eq!(seconds_within(4214047, 1, 128, 160, 16000), 329);
+        assert_eq!(seconds_within(2375085, 1, 1, 1, 16000), 148);
+        assert_eq!(seconds_within(5107200, 1, 128, 160, 16000), 399);
+    }
+
+    /// Whisper's mel picture is a row of 80 bands a frame, every clip padded
+    /// to its 30 s window: its 3000 rows hear 30 s, whatever the clip's
+    /// length, so a 5.9 s clip is heard whole and not cut at 5 s (its
+    /// padded frames over its own seconds), the rest heard as a window of
+    /// silence.
+    #[test]
+    fn a_clip_padded_to_its_window_is_seated_the_window() {
+        assert_eq!(seconds_within(3000, 80, 80, 160, 16000), 30);
     }
 
     #[test]

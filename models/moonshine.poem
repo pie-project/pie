@@ -32,10 +32,21 @@ SPECIALS = {
     "</s>": 2,
 }
 
+# The samples a second of its audio holds.
+RATE = 16000
+
+# The stem's convolutions over a clip's samples: kernel, stride and padding.
+CONVS = [[127, 64, 0], [7, 3, 0], [3, 2, 0]]
+
+def stem_rows(samples):
+    """The rows the stem makes of `samples` samples, through each of
+    `CONVS`."""
+    for kernel, stride, pad in CONVS:
+        samples = (samples + 2 * pad - kernel) // stride + 1
+    return samples
+
 def audio_stem(c):
-    s_conv1 = conv([127, 1, 1], [64, 1, 1], [0, 0, 0])
-    s_conv2 = conv([7, 1, 1], [3, 1, 1], [0, 0, 0])
-    s_conv3 = conv([3, 1, 1], [2, 1, 1], [0, 0, 0])
+    s_conv1, s_conv2, s_conv3 = [conv([k, 1, 1], [st, 1, 1], [p, 0, 0]) for k, st, p in CONVS]
     s = struct(
         conv1 = conv3d(1, c.d_model, 127),
         gn_w = weight([c.d_model], dtype.f32),
@@ -46,7 +57,7 @@ def audio_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", 1)
+        x = arm.input("audio", dtype.bf16, "voxel", 1, rows = most(c.largest * RATE))
         x, grid = s.conv1(x, grid, s_conv1)
         x = x.cast(dtype.f32).tanh().cast(dtype.bf16)
         x = ops.conv.group_norm(x, grid, 1, s.gn_w, s.gn_b, c.eps, False)
@@ -103,7 +114,7 @@ def moonshine_encoder(c):
     def forward(s, arm):
         positions = arm.positions()
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("features", dtype.bf16, "row", c.d_model)
+        y = arm.input("features", dtype.bf16, "row", c.d_model, rows = most(stem_rows(c.largest * RATE)))
         for layer in s.layers:
             y = layer(y, positions, g)
         h = s.final_norm(y)
@@ -207,26 +218,32 @@ def moonshine(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    # The context it serves, 4096 tokens: the encoder's rows (the memory,
-    # the stem's, 2665 of its longest clip, 64 s) and the decoder's tokens
-    # (its prompt and the transcript the route asks for, up to 32 tokens
-    # and 16 a second, past its release's 6.5) each fill a set of their
-    # own, and the context holds the larger. Its config's
+    # Its release's generate, as its model card writes it:
+    # `token_limit_factor = 6.5 / sampling_rate`, `max_length =
+    # int(seq_lens * token_limit_factor)`, the prompt counted.
+    a_second = 6.5
+
+    # The context it serves: the encoder's rows (the memory, the stem's of
+    # its longest clip) and the decoder's tokens (its prompt and the
+    # transcript its release caps, then the stop) each fill a set of their
+    # own, and the context holds the larger, 2665 tokens. Its config's
     # `max_position_embeddings` (194) reads as a context, and is none: it
     # holds not even a 6 s clip's memory, and the decoder's positions are
     # rotary, which Transformers computes for any length (its `generate`
     # only warns past 194; the release writes 405 tokens of a 62 s clip).
     meta = {
-        "context": 4096,
+        "context": max(stem_rows(c.largest * RATE), int(c.largest * a_second) + 1),
         "audio": {
-            "rate": 16000,
+            "rate": RATE,
             "features": "samples",
+            "largest": c.largest,
             "grid": "depth",
-            "convs": [[127, 64, 0], [7, 3, 0], [3, 2, 0]],
+            "convs": CONVS,
         },
         "transcribe": {
             "prompt": ["<s>"],
             "stops": ["</s>"],
+            "cap": {"a_second": a_second},
             "languages": {"en": {"token": "", "name": "English"}},
             "default_language": "en",
         },
@@ -248,6 +265,10 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
         tokenizer_vocab = 32768,
+        # The longest clip one pass hears, in seconds: its release's
+        # `transcribe.py`, "Moonshine models support audio segments that are
+        # between 0.1s and 64s in a single transcribe call".
+        largest = 64,
     ),
     # Moonshine base (`UsefulSensors/moonshine-base`).
     "base": struct(
@@ -262,6 +283,10 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
         tokenizer_vocab = 32768,
+        # The longest clip one pass hears, in seconds: its release's
+        # `transcribe.py`, "Moonshine models support audio segments that are
+        # between 0.1s and 64s in a single transcribe call".
+        largest = 64,
     ),
 }
 

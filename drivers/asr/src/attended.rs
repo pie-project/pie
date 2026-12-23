@@ -33,17 +33,19 @@ pub struct Prompting {
     pub prompt: Vec<String>,
     /// The tokens that end the transcript.
     pub stops: Vec<String>,
+    /// The most tokens a window's transcript writes, as the release caps
+    /// it.
+    pub cap: crate::cap::Cap,
+    /// The tokens the decoder's learned position table indexes, the
+    /// prompt's among them, where it has one.
+    #[serde(default)]
+    pub positions: Option<usize>,
     /// The languages it transcribes, by ISO-639 code.
     pub languages: BTreeMap<String, Spoken>,
     /// The language of a request that says none; where unstated, the model
     /// names it at the prompt's first `{language}`.
     #[serde(default)]
     pub default_language: Option<String>,
-    /// The rows the decoder's learned position table holds, where it has
-    /// one: its prompt's and its transcript's tokens together, the most a
-    /// window writes, as its release stops there.
-    #[serde(default)]
-    pub positions: Option<usize>,
 }
 
 /// A language the model transcribes.
@@ -63,15 +65,6 @@ impl Prompting {
             .iter()
             .find(|(c, l)| c.eq_ignore_ascii_case(code) || l.name.eq_ignore_ascii_case(code))
             .map(|(c, _)| c.as_str())
-    }
-
-    /// The most tokens a window writes past a prompt of `prompt` tokens:
-    /// what it is asked, within what the position table leaves past the
-    /// prompt (where it has one).
-    pub fn most_tokens(&self, asked: usize, prompt: usize) -> usize {
-        self.positions.map_or(asked, |positions| {
-            asked.min(positions.saturating_sub(prompt))
-        })
     }
 }
 
@@ -204,19 +197,22 @@ impl Attended {
             language: language.map(str::to_string),
             text: String::new(),
             tokens: Vec::new(),
+            capped: false,
         };
         let mut sent = String::new();
         let mut start = 0;
         while start < frames {
             let len = chunk.min(frames - start);
             let (memory, _) = self.hear(clip, start, len, &pipe).await?;
+            let seconds = clip.seconds() * f64::from(len) / f64::from(frames);
             // Windows join as the model writes them: a token carries its
             // own leading space where its language spaces words.
             let lead = heard.text.clone();
-            let (code, tokens) = self
+            let (code, tokens, capped) = self
                 .decode(
                     &memory,
                     heard.language.as_deref(),
+                    seconds,
                     sampling,
                     &pipe,
                     &mut |raw| {
@@ -229,6 +225,7 @@ impl Attended {
                 )
                 .await?;
             heard.language = heard.language.or(code);
+            heard.capped |= capped;
             let text = model::decode(&tokens).map_err(|e| format!("decode: {e:?}"))?;
             heard.text.push_str(&text);
             heard.tokens.extend(tokens);
@@ -244,16 +241,18 @@ impl Attended {
     }
 
     /// The transcript's tokens of one window, the encoder's rows `memory`,
-    /// and the code of its language where the model named it. `on_text`
-    /// hears the transcript so far after each token.
+    /// the code of its language where the model named it, and whether it
+    /// stopped for want of room ([`crate::transcriber::capped`]).
+    /// `on_text` hears the transcript so far after each token.
     async fn decode(
         &self,
         memory: &[f32],
         language: Option<&str>,
+        seconds: f64,
         sampling: Sampling,
         pipe: &Pipeline,
         on_text: &mut dyn FnMut(&str),
-    ) -> Result<(Option<String>, Vec<u32>)> {
+    ) -> Result<(Option<String>, Vec<u32>, bool)> {
         let marker = match language {
             Some(code) => Some(
                 *self
@@ -263,10 +262,16 @@ impl Attended {
             ),
             None => None,
         };
-        let most = self
-            .meta
-            .transcribe
-            .most_tokens(sampling.max_tokens, self.prompt.len());
+        let asked = sampling
+            .max_tokens
+            .unwrap_or_else(|| self.meta.transcribe.cap.tokens(seconds, self.prompt.len()));
+        let context = Some(model::max_sequence_tokens() as usize).filter(|&c| c > 0);
+        let most = most_tokens(
+            asked,
+            self.prompt.len(),
+            context,
+            self.meta.transcribe.positions,
+        );
         let slots = self.prompt.len() as u32 + most as u32 + 1;
         let seated = self.decoder.seat(memory, slots, self.stops[0])?;
 
@@ -309,7 +314,8 @@ impl Attended {
                 }
             })
             .await?;
-        Ok((code, out))
+        let capped = crate::transcriber::capped(out.len(), most, sampling.max_tokens);
+        Ok((code, out, capped))
     }
 
     /// The tokens of the prompt's `pieces`, `language` at each `{language}`
@@ -325,24 +331,65 @@ impl Attended {
     }
 }
 
+/// The most tokens a pass writes past a prompt of `prompt` tokens: what it
+/// is asked (the route's, else its release's cap), within what the
+/// engine's `context` leaves beside the prompt and the stop, and what the
+/// decoder's learned position table (`positions`) leaves past the prompt.
+fn most_tokens(
+    asked: usize,
+    prompt: usize,
+    context: Option<usize>,
+    positions: Option<usize>,
+) -> usize {
+    let within_context = context.map_or(asked, |c| c.saturating_sub(prompt + 1));
+    let within_table = positions.map_or(asked, |p| p.saturating_sub(prompt));
+    asked.min(within_context).min(within_table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Whisper on its context (1500) and table (448), its prompt 4 tokens:
+    /// its release's 224, and a route's 1000 stopped where the table ends;
+    /// Moonshine's (no table) where the context leaves.
+    #[test]
+    fn a_transcript_writes_within_its_context_and_its_position_table() {
+        assert_eq!(most_tokens(224, 4, Some(1500), Some(448)), 224);
+        assert_eq!(most_tokens(1000, 4, Some(1500), Some(448)), 444);
+        assert_eq!(most_tokens(5000, 1, Some(2665), None), 2663);
+        assert_eq!(most_tokens(50, 1, None, None), 50);
+    }
+
     /// Whisper's, as `models/whisper.poem` states it.
-    fn whisper() -> Meta {
-        serde_json::from_value(serde_json::json!({
+    fn whisper_json() -> serde_json::Value {
+        serde_json::json!({
             "audio": {"rate": 16000, "mels": 80, "n_fft": 400, "hop": 160, "pad_to": 480000,
                       "chunk": 3000, "grid": "channels", "convs": [[3, 1, 1], [3, 2, 1]]},
             "transcribe": {
                 "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
                 "stops": ["<|endoftext|>"],
+                "cap": {"most": 224},
                 "languages": {"en": {"token": "<|en|>", "name": "English"},
                               "fr": {"token": "<|fr|>", "name": "French"}},
                 "positions": 448,
             },
-        }))
-        .unwrap()
+        })
+    }
+
+    fn whisper() -> Meta {
+        serde_json::from_value(whisper_json()).unwrap()
+    }
+
+    #[test]
+    fn a_model_that_states_no_cap_is_refused() {
+        assert_eq!(whisper().transcribe.cap, crate::cap::Cap::Most(224));
+        let mut meta = whisper_json();
+        meta["transcribe"].as_object_mut().unwrap().remove("cap");
+        let why = serde_json::from_value::<Meta>(meta)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("cap"), "{why}");
     }
 
     #[test]
@@ -360,20 +407,5 @@ mod tests {
         assert_eq!(p.language("french"), Some("fr"));
         assert_eq!(p.language("de"), None);
         assert_eq!(p.default_language, None);
-    }
-
-    /// A window writes no token past its decoder's position table, its
-    /// prompt's 4 among the 448, as the release's `generate` stops: a
-    /// 30 s window's 512 asked stop at 444; what fits is asked as is.
-    #[test]
-    fn a_window_writes_within_its_position_table() {
-        let p = whisper().transcribe;
-        assert_eq!(p.most_tokens(512, 4), 444);
-        assert_eq!(p.most_tokens(100, 4), 100);
-        let unbounded = Prompting {
-            positions: None,
-            ..p
-        };
-        assert_eq!(unbounded.most_tokens(5000, 4), 5000);
     }
 }

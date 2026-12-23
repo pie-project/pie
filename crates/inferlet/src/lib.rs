@@ -105,15 +105,31 @@ pub mod vocoder;
 pub mod model {
     pub use crate::meta::{
         AudioSpace, BlockDrafter, Condition, CutSpan, Encoding, Guidance, LatentSpace,
-        ScheduleFact, ScheduleKind, Solver, StreamShift, TextCut, TextPad, audio, conditions,
-        draft_block, draft_depth, latent, meta_value, schedule, solver, text_cut, text_pad,
+        ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
+        conditions, draft_block, draft_depth, latent, meta_value, schedule, solver, start,
+        text_cut, text_pad,
     };
     pub use crate::pie::inferlet::model::{
-        InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,
-        frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows, max_picture_blocks,
-        max_sequence_tokens, meta, name, output_vocab_size, rs_state_size, run_ahead_window,
-        switches,
+        InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
+        channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows,
+        max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size, rs_state_size,
+        run_ahead_window, switches,
     };
+
+    impl RowCount {
+        /// The most rows (a voxel input's voxels) a lane of the input
+        /// binds, where its program states a bound: `most(n)`, or a padded
+        /// input's `multiple-up-to`.
+        #[must_use]
+        pub fn most(self) -> Option<u32> {
+            match self {
+                RowCount::Most(most) | RowCount::MultipleUpTo(MultipleUpTo { most, .. }) => {
+                    Some(most)
+                }
+                RowCount::Exact(_) | RowCount::Multiple(_) | RowCount::PatchesPlus(_) => None,
+            }
+        }
+    }
 
     /// What a lane under these `(name, value)` switches binds.
     pub fn lane_of(switches: &[(&str, &str)]) -> Result<LaneDecl, String> {

@@ -5,6 +5,38 @@ use poem_ir::{Conv, GridRule};
 
 use crate::run::Run;
 
+/// The slab a causal convolution gathers the frames it carries over into.
+use crate::kernels_cuda::conv::FRAME_CACHE;
+
+/// The bytes a causal convolution over `rows` rows of `width` bf16 channels
+/// asks for the `frames` frames it carries over: `frames` rows a row of
+/// its input, as a fire whose clips are each a frame long carries. What
+/// its dispatch asks, so what a size-only walk lays and a voxel fit counts
+/// ([`stated_scratch`]).
+#[must_use]
+pub(crate) fn frame_cache_bytes(rows: u32, frames: u32, width: u32) -> u64 {
+    u64::from(rows) * u64::from(frames) * u64::from(width) * 2
+}
+
+/// The named scratch slabs a convolution's dispatch asks, each slab's
+/// bytes, at the rows (`rows`) and widths (`width`) of its values: none
+/// where it asks none.
+pub(crate) fn stated_scratch(
+    op: &Conv,
+    rows: &dyn Fn(poem_ir::ValueId) -> u32,
+    width: &dyn Fn(poem_ir::ValueId) -> u32,
+) -> Vec<(&'static str, u64)> {
+    match op {
+        Conv::Conv3d {
+            x,
+            pad,
+            cache: Some(_),
+            ..
+        } => vec![(FRAME_CACHE, frame_cache_bytes(rows(*x), pad[0], width(*x)))],
+        _ => Vec::new(),
+    }
+}
+
 impl DispatchConv for Run<'_> {
     fn dispatch(&mut self, op: &Conv) -> Result<(), KernelError> {
         self.conv(op).map_err(crate::error::kernel)
@@ -293,7 +325,7 @@ impl Run<'_> {
                     }
                         })?;
                 let rows = x.rows.saturating_mul(frames);
-                let bytes = u64::from(rows) * u64::from(x.width) * 2;
+                let bytes = frame_cache_bytes(x.rows, frames, x.width);
                 let scratch =
                     conv::frame_cache(self.ctx(), usize::try_from(bytes).unwrap_or(usize::MAX))?
                         as u64;
@@ -410,19 +442,8 @@ impl Run<'_> {
                 if let Some(packs) = self.loaded_packs()
                     && packs.has_primitive("conv.upsample")
                 {
-                    let call = poem_ir::BoundCall {
-                        symbol: "conv.upsample".to_owned(),
-                        alt: 0,
-                        ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
-                        outs: vec![Some(*y)].into(),
-                        attrs: vec![
-                            poem_ir::BoundAttr::U32(factor[0]),
-                            poem_ir::BoundAttr::U32(factor[1]),
-                            poem_ir::BoundAttr::U32(factor[2]),
-                            poem_ir::BoundAttr::Bool(*keep_first_frame),
-                        ]
-                        .into(),
-                    };
+                    let call = super::pack_call::conv_call(op, &|v| self.tensor(v).rows)
+                        .expect("an upsample binds a pack call");
                     match packs.try_dispatch_primitive(
                         self,
                         &call,
@@ -457,6 +478,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
+                    let _ = (factor, keep_first_frame);
                     Err(crate::kernels_cuda::Error::Unsupported {
                         op: "conv.upsample",
                     })
@@ -1032,5 +1054,49 @@ impl Run<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::star::{Knobs, Program, Source};
+    use poem_ir::{Conv, Operation};
+
+    /// Wan 2.1's causal VAE states the frame cache each of its causal
+    /// convolutions gathers into: its carried frames' rows a row of its
+    /// input at the input's width, bf16, under the slab's own name; a
+    /// convolution carrying nothing states none.
+    #[test]
+    fn a_causal_convolution_states_its_frame_cache() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let args = poem::Args::parse(["size=t2v_1p3b"]).unwrap();
+        let trace = Program::open_with_args(&Source::dir(&models), "wan2.poem", &args)
+            .unwrap()
+            .trace("wan2.poem", poem::Platform::Cuda, &Knobs::default())
+            .unwrap();
+        let width = |value: poem_ir::ValueId| {
+            trace.values[value.0 as usize]
+                .ty
+                .row_shape()
+                .map_or(0, |(_, width)| u32::try_from(width).unwrap())
+        };
+        let (mut cached, mut plain) = (0, 0);
+        for node in &trace.nodes {
+            let Operation::Conv(op @ Conv::Conv3d { x, pad, cache, .. }) = &node.op else {
+                continue;
+            };
+            let stated = super::stated_scratch(op, &|_| 1000, &width);
+            if cache.is_some() {
+                cached += 1;
+                let bytes = 1000 * u64::from(pad[0]) * u64::from(width(*x)) * 2;
+                assert!(bytes > 0);
+                assert_eq!(stated, [(super::FRAME_CACHE, bytes)]);
+                assert_eq!(super::frame_cache_bytes(1000, pad[0], width(*x)), bytes);
+            } else {
+                plain += 1;
+                assert!(stated.is_empty());
+            }
+        }
+        assert!(cached > 0 && plain > 0, "{cached} cached, {plain} plain");
     }
 }

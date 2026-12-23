@@ -141,6 +141,99 @@ fn mel_bank(rate: u32, mels: usize, bins: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The powers of the first `n / 2 + 1` bins of real frames of `n` samples,
+/// two frames a transform: a mixed-radix FFT over `n`'s prime factors.
+struct Powers {
+    n: usize,
+    factors: Vec<usize>,
+    /// `e^(-2πi k / n)`.
+    turn: Vec<[f64; 2]>,
+    packed: Vec<[f64; 2]>,
+    bins: Vec<[f64; 2]>,
+}
+
+impl Powers {
+    fn of(n: usize) -> Self {
+        let (mut factors, mut rest, mut p) = (Vec::new(), n, 2);
+        while rest > 1 {
+            if rest.is_multiple_of(p) {
+                factors.push(p);
+                rest /= p;
+            } else {
+                p += 1;
+            }
+        }
+        let turn = (0..n)
+            .map(|k| {
+                let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                [a.cos(), -a.sin()]
+            })
+            .collect();
+        Self {
+            n,
+            factors,
+            turn,
+            packed: vec![[0.0; 2]; n],
+            bins: vec![[0.0; 2]; n],
+        }
+    }
+
+    /// The powers of the packed frames, the real parts' and the imaginary
+    /// parts', each `n / 2 + 1` long.
+    fn of_packed(&mut self, first: &mut [f64], second: &mut [f64]) {
+        transform(
+            &self.packed,
+            1,
+            &mut self.bins,
+            &self.factors,
+            &self.turn,
+            &mut Vec::new(),
+        );
+        for (k, (a, b)) in first.iter_mut().zip(second).enumerate() {
+            let [zr, zi] = self.bins[k];
+            let [cr, ci] = self.bins[(self.n - k) % self.n];
+            *a = ((zr + cr).powi(2) + (zi - ci).powi(2)) / 4.0;
+            *b = ((zi + ci).powi(2) + (cr - zr).powi(2)) / 4.0;
+        }
+    }
+}
+
+/// The transform of every `stride`-th of `x` into `out`, whose length is
+/// the product of `factors`; `turn` is the whole transform's.
+fn transform(
+    x: &[[f64; 2]],
+    stride: usize,
+    out: &mut [[f64; 2]],
+    factors: &[usize],
+    turn: &[[f64; 2]],
+    terms: &mut Vec<[f64; 2]>,
+) {
+    let Some((&p, factors)) = factors.split_first() else {
+        out[0] = x[0];
+        return;
+    };
+    let m = out.len() / p;
+    for (q, part) in out.chunks_exact_mut(m).enumerate() {
+        transform(&x[q * stride..], stride * p, part, factors, turn, terms);
+    }
+    for k in 0..m {
+        terms.clear();
+        terms.extend((0..p).map(|q| {
+            let ([a, b], [c, d]) = (out[q * m + k], turn[q * k * stride]);
+            [a * c - b * d, a * d + b * c]
+        }));
+        for r in 0..p {
+            let mut sum = terms[0];
+            for (q, &[a, b]) in terms.iter().enumerate().skip(1) {
+                let [c, d] = turn[(q * r % p) * m * stride];
+                sum[0] += a * c - b * d;
+                sum[1] += a * d + b * c;
+            }
+            out[r * m + k] = sum;
+        }
+    }
+}
+
 /// The log-mel of `samples`, at `spec.rate`, `[mels][frames]` row-major,
 /// and the frame count: one a `hop`.
 #[must_use]
@@ -184,12 +277,6 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
             None => 0.0,
         })
         .collect();
-    let (cos, sin): (Vec<f64>, Vec<f64>) = (0..n_fft)
-        .map(|i| {
-            let a = 2.0 * std::f64::consts::PI * i as f64 / n_fft as f64;
-            (a.cos(), a.sin())
-        })
-        .unzip();
     let bank = mel_bank(rate, mels, bins);
     // Each filter's nonzero span, so a frame only sums where it weighs.
     let spans: Vec<(usize, usize)> = bank
@@ -214,26 +301,23 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
         f64::from(samples[j.clamp(0, last.max(0)) as usize])
     };
     let mut out = vec![0f32; mels * frames];
-    let mut frame = vec![0f64; n_fft];
-    let mut power = vec![0f64; bins];
+    let mut powers = Powers::of(n_fft);
+    let mut pair = [vec![0f64; bins], vec![0f64; bins]];
     for t in 0..frames {
-        let start = (t * hop) as isize - half;
-        for (i, x) in frame.iter_mut().enumerate() {
-            *x = at(start + i as isize) * window[i];
-        }
-        for (k, p) in power.iter_mut().enumerate() {
-            let (mut re, mut im) = (0f64, 0f64);
-            let mut w = 0;
-            for x in &frame {
-                re += x * cos[w];
-                im -= x * sin[w];
-                w += k;
-                if w >= n_fft {
-                    w -= n_fft;
-                }
+        if t % 2 == 0 {
+            let start = (t * hop) as isize - half;
+            let next = if t + 1 < frames { 1.0 } else { 0.0 };
+            for (i, x) in powers.packed.iter_mut().enumerate() {
+                let i_at = start + i as isize;
+                *x = [
+                    at(i_at) * window[i],
+                    next * at(i_at + hop as isize) * window[i],
+                ];
             }
-            *p = re * re + im * im;
+            let [first, second] = &mut pair;
+            powers.of_packed(first, second);
         }
+        let power = &pair[t % 2];
         for (m, (filter, &(lo, hi))) in bank.iter().zip(&spans).enumerate() {
             let e: f64 = filter[lo..hi]
                 .iter()
@@ -278,10 +362,38 @@ mod tests {
 
     #[test]
     fn mel_every_case() {
+        the_powers_are_the_transforms();
         a_tone_is_loudest_in_the_band_holding_its_pitch();
         a_normalized_band_has_zero_mean_and_unit_deviation();
         a_nemo_log_mel_is_the_parakeet_extractors();
         a_clip_of_samples_is_normalized_as_wav2vec2s_extractor();
+    }
+
+    /// Two frames' powers, by the sum that defines them, over a power of
+    /// two, a mixed size and an odd one.
+    fn the_powers_are_the_transforms() {
+        for n in [512usize, 400, 45] {
+            let frame = |f: f64| (0..n).map(move |i| (i as f64 * f).sin() + 0.3 * f);
+            let mut powers = Powers::of(n);
+            for (at, pair) in powers.packed.iter_mut().zip(frame(0.7).zip(frame(2.1))) {
+                *at = [pair.0, pair.1];
+            }
+            let mut got = [vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]];
+            let [first, second] = &mut got;
+            powers.of_packed(first, second);
+            for (f, got) in [0.7, 2.1].into_iter().zip(&got) {
+                for (k, &got) in got.iter().enumerate() {
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (i, x) in frame(f).enumerate() {
+                        let a = 2.0 * std::f64::consts::PI * (i * k % n) as f64 / n as f64;
+                        re += x * a.cos();
+                        im -= x * a.sin();
+                    }
+                    let want: f64 = re * re + im * im;
+                    assert!((got - want).abs() < 1e-8, "{n} {f} {k}: {got} {want}");
+                }
+            }
+        }
     }
 
     /// `ParakeetFeatureExtractor`'s figures (torch's STFT, 8 bands) of a

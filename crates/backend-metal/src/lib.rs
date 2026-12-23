@@ -49,6 +49,7 @@ pub mod stored;
 pub mod top;
 pub mod tp;
 pub mod tune;
+pub(crate) mod voxels;
 pub mod weights;
 pub mod window;
 

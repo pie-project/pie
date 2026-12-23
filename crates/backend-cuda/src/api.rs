@@ -283,7 +283,11 @@ fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     // A program overreaching its attachment refuses every lane it spans.
     if let Fault::Overreach {
@@ -1048,7 +1052,6 @@ impl Engine for Cuda {
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
-                max_voxel_rows: shell.voxel_limits().1,
                 mask_bits: shell.mask_bits(),
             },
             has_lora: true,
@@ -2640,6 +2643,7 @@ mod tests {
             cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
             ragged_axes: Vec::new(),
         }
     }

@@ -5,6 +5,7 @@ mod staged;
 pub use self::staged::*;
 mod measure;
 use self::measure::*;
+mod net;
 use poem_compiler::arena::{LiveSlot, Peak};
 use poem_compiler::{Budget, Budgets, CompiledModel, DeviceProfile};
 
@@ -39,6 +40,38 @@ const TOKENS_FLOOR: u32 = 1024;
 const CODE_DIR: &str = crate::disk::CUBINS;
 #[cfg(feature = "rocm")]
 const CODE_DIR: &str = crate::disk::CODE_OBJECTS;
+
+/// What of `device` the voxel fit's ledger sizes its kernels' scratch by
+/// ([`room::Kernels`]): its products' workspace, and the walk a chunked
+/// gated-delta fire takes on it (ROCm's one walk reads none of it).
+fn kernels_of(device: &crate::device::Context, anchor_run: u64) -> room::Kernels {
+    #[cfg(not(feature = "rocm"))]
+    let gdn = crate::kernels_cuda::ssm::gdn_device(device.ctx());
+    #[cfg(feature = "rocm")]
+    let gdn = crate::kernels_cuda::ssm_walk::GdnDevice::default();
+    room::Kernels {
+        workspace_mb: device.ctx().tuning().gemm_workspace_mb(),
+        anchor_run,
+        gdn,
+    }
+}
+
+/// The snapshot rows a lane of `trace` lands in a fire on `device`
+/// ([`crate::store::rs::snapshots`]): what the recurrent pool reserves for
+/// and the voxel fit prices the scans' chunk slots at.
+fn snapshots_of(trace: &poem_ir::Trace, device: &crate::device::Context) -> u32 {
+    crate::store::rs::snapshots(trace, |k_dim| {
+        #[cfg(not(feature = "rocm"))]
+        {
+            crate::kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
+        }
+        #[cfg(feature = "rocm")]
+        {
+            let _ = (device, k_dim);
+            true
+        }
+    })
+}
 
 pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // A load lays its own buffers from its first, whatever this thread
@@ -552,9 +585,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         after_weights,
     );
     tracing::info!("{room_line}");
-    let (mut banks, banks_said) = room::beside(boot, after_weights)?;
-    let mut after_weights = after_weights - banks;
-    let mut room_line = format!("{room_line}{banks_said}");
+    let (banks, banks_said) = room::beside(boot, after_weights)?;
+    let after_weights = after_weights - banks;
+    let room_line = format!("{room_line}{banks_said}");
     // A declared context is the model's, not the operator's: it is served at
     // the longest one sequence of which takes half the room this line leaves
     // (this process's context and modules already out of it), and the fit
@@ -629,9 +662,30 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
-    let laid = |tokens: u32,
-                voxels: &Option<poem_compiler::VoxelLadder>|
-     -> std::result::Result<(u64, u32), String> {
+    // The run the unfused leg's products are laid at a stream: the full
+    // (`gemm::UNFUSED_BYTES`), halved toward `gemm::ANCHOR_WORKING_BYTES`
+    // only where the stated plan would otherwise refuse the card.
+    let most_run = crate::kernels_cuda::linear::gemm::UNFUSED_BYTES as u64;
+    let anchor_run = std::sync::atomic::AtomicU64::new(most_run);
+    let kernels = kernels_of(&device, most_run);
+    let kernels_at = || room::Kernels {
+        anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        ..kernels
+    };
+    let snapshots = snapshots_of(&boot.trace, &device);
+    // (`net`: the scratch the uniform fit counts, [`net::voxel_scratch`]).
+    // The fit asks one fire's
+    // working set many times over at the same tokens and class rows (the
+    // floor, the rungs, the share, the room left, the uniform fit's): each is
+    // laid once, remembered by what it is laid of; each pack call its
+    // ledger asks, once at each rows it is asked at; and the side streams'
+    // arena, the same at each top past their rows, once at each rows.
+    let stated_asks = room::Asked::default();
+    let carves = poem_compiler::Carves::default();
+    let lay = |tokens: u32,
+               voxels: &Option<poem_compiler::VoxelLadder>,
+               net: bool|
+     -> std::result::Result<(u64, u32, u64, u64), String> {
         let windowed = Paging::of(boot.page_size, boot.context, boot.slots, 1)
             .ok()
             .and_then(|paging| {
@@ -640,34 +694,115 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .unwrap_or(u64::MAX);
         let budget = budget_at(tokens);
         let budgets = budgets_at(&budget, voxels);
-        let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, &profile)
-            .map_err(|e| e.to_string())?;
-        let bytes = compiled
-            .arena_bytes()
-            .saturating_add(voxel_scratch(&boot.trace, &compiled, &budgets, &packs))
-            .saturating_add(
-                crate::inputs::attention_workspace_bytes(
-                    &budget,
-                    engine.fire_lanes_of(budget.max_lanes),
-                    boot.page_size,
-                    &facts,
-                    &device_info,
-                    toggles,
-                    &crate::exports::schedule_streams(&boot.trace, &compiled),
-                )
-                .map_err(|e| e.to_string())?,
-            )
-            .saturating_add(crate::inputs::index_scores_bytes(
+        let compiled =
+            poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)
+                .map_err(|e| e.to_string())?;
+        let arena = compiled.arena_bytes();
+        let scratch = if net {
+            net::voxel_scratch(&boot.trace, &compiled, &budgets, &packs)
+        } else {
+            voxel_scratch(
                 &boot.trace,
-                tokens,
-                boot.context,
-            ))
+                &compiled,
+                &budgets,
+                &packs,
+                kernels_at(),
+                snapshots,
+                &stated_asks,
+            )
+        };
+        let attention = crate::inputs::attention_workspace_bytes(
+            &budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            boot.page_size,
+            &facts,
+            &device_info,
+            toggles,
+            &crate::exports::schedule_streams(&boot.trace, &compiled),
+        )
+        .map_err(|e| e.to_string())?;
+        let scores = crate::inputs::index_scores_bytes(&boot.trace, tokens, boot.context);
+        let bytes = arena
+            .saturating_add(scratch)
+            .saturating_add(attention)
+            .saturating_add(scores)
             .saturating_add(windowed);
+        // What else a fire of the voxel fit's plans takes once the weights
+        // are down and arming has fired them, counted alike in both plans:
+        // the planes its dense gemms decode (bounded by their stated
+        // formats), the readout's indices (eight bytes a lane and row), the
+        // recurrences' extended run (`store::rs::extended_run_bytes`). The
+        // graph bodies are not counted: both plans arm the same bodies, out
+        // of the same room. The inputs' reserve and the lane arenas (a few
+        // hundred MiB) are laid after the fit from what it does not know,
+        // alike for both plans, and are not counted. The stated plan is
+        // sized beside them; the uniform plan keeps its working set, and
+        // only what it is compared by drops by them.
+        let extras = if derive_voxels {
+            fit_extras(&boot.trace, &compiled, budget.max_lanes, tokens)
+                .map_err(|e| e.to_string())?
+        } else {
+            0
+        };
+        let bytes = if net {
+            bytes
+        } else {
+            bytes.saturating_add(extras)
+        };
         let launches = u32::try_from(compiled.template().len()).unwrap_or(u32::MAX);
-        Ok((bytes, launches))
+        let seat = (voxels.as_ref()).map_or(0, |ladder| seat_bytes(&boot.trace, &compiled, ladder));
+        if boot.knobs.diagnostics.arm_trace && derive_voxels {
+            eprintln!(
+                "[arm-trace] fit term at {tokens} tokens ({}, {} rows): arena {} MiB, scratch {} \
+                 MiB, attention {} MiB, index scores {} MiB, windowed {} MiB, extras {} MiB, \
+                 seat {} MiB",
+                if net { "uniform" } else { "stated" },
+                voxels.as_ref().map_or(0, |ladder| ladder.max_voxels),
+                arena >> 20,
+                scratch >> 20,
+                attention >> 20,
+                scores >> 20,
+                windowed >> 20,
+                extras >> 20,
+                seat >> 20,
+            );
+        }
+        Ok((bytes, launches, seat, extras))
     };
+    type Laid = std::result::Result<(u64, u32, u64, u64), String>;
+    let laid_memo: std::sync::Mutex<std::collections::HashMap<LaidKey, Laid>> =
+        std::sync::Mutex::default();
+    let laid_by = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, net: bool| -> Laid {
+        let key = LaidKey::of(
+            tokens,
+            voxels,
+            net,
+            anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if let Some(laid) = laid_memo
+            .lock()
+            .ok()
+            .and_then(|memo| memo.get(&key).cloned())
+        {
+            return laid;
+        }
+        let laid = lay(tokens, voxels, net);
+        if let Ok(mut memo) = laid_memo.lock() {
+            memo.insert(key, laid.clone());
+        }
+        laid
+    };
+    let laid =
+        |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| laid_by(tokens, voxels, false);
     let working = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
-        laid(tokens, voxels).map_or(u64::MAX, |(bytes, _)| bytes)
+        laid(tokens, voxels).map_or(u64::MAX, |(bytes, ..)| bytes)
+    };
+    // The voxel inputs' rows a fire of `tokens` at `voxels` lays.
+    let seat_of = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
+        laid(tokens, voxels).map_or(u64::MAX, |(_, _, seat, _)| seat)
+    };
+    let net_working = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| -> u64 {
+        laid_by(tokens, voxels, true).map_or(u64::MAX, |(bytes, ..)| bytes)
     };
     // The fire top, the ruling's (`crate::top`, `engine::load::fire_top`):
     // of every bucket of the asked lattice (to the context), each spanning
@@ -675,228 +810,1471 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // room the card has after the weight tier. The bodies are priced when
     // they arm, ahead of the cache rows' fill (`store::holds`), and a card
     // that holds none of them past the rung is refused there by name.
-    let weighed;
-    let tokens = {
-        let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
-        let mut candidates = Vec::new();
-        // Each rung's plan compiles apart from every other's: a lattice to
-        // a long context is dozens of them, laid side by side.
-        let asked_rungs = budget_at(asked_tokens).buckets;
-        let plans = side_by_side(&asked_rungs, |&rung| laid(rung, &voxels));
-        for (rung, plan) in asked_rungs.into_iter().zip(plans) {
-            let plan = plan.map_err(|why| crate::top::no_plan(&why));
-            let sequence =
-                crate::store::least_sequence_bytes(&boot.trace, paging.windowed(window, rung))?;
-            candidates.push(crate::top::Candidate {
-                tokens: rung,
-                plan,
-                beside: sequence,
+    // (`net`: the uniform fit's top, beside the scratch it counts)
+    // A derived rung fits each class reading voxels to its own cost: its
+    // values carve at rows of its own (`VoxelLadder::class_rows`, its widest
+    // voxel value's), so a class whose rows cost little (a VAE's decode, a
+    // few channels a pixel) is not held to the rows of one whose rows cost
+    // much (a diffusion transformer's), nor that one sized to the other's.
+    // Each is seated for what its program states a fire of it reads
+    // (`poem_exec::feeds::voxel_needs`: the patches the fire's tokens are,
+    // the rows its voxel input states, or what a class it reads from or
+    // feeds needs), grown; one that states nothing is fitted from what they
+    // leave, its floor a voxel a clip, grown ([`clip_floor`]).
+    // (and the length each pass its program reads whole states, where it
+    // states one: a picture's texts)
+    // (and the bytes the staged inputs' seats take a row and a lane)
+    // (and the token classes firing a pass whole, [`whole_passes`])
+    // (and the text a picture's denoiser reads beside its patches,
+    // [`denoiser_text`])
+    type ClassesAt = (
+        Vec<VoxelClass>,
+        u32,
+        Vec<Option<u32>>,
+        (u64, u64),
+        Vec<WholePass>,
+        Option<Option<u32>>,
+        Vec<u32>,
+    );
+    let classes_compiled = |tokens: u32| -> Result<ClassesAt> {
+        Ok(match voxels.as_ref() {
+            Some(ladder) if derive_voxels => {
+                let budgets = budgets_at(&budget_at(tokens), &voxels);
+                let plan = poem_compiler::compile_axes_remembering(
+                    &boot.trace,
+                    &budgets,
+                    &profile,
+                    &carves,
+                )?;
+                let needs = poem_exec::feeds::voxel_needs(&boot.trace, &plan);
+                let classes = poem_exec::feeds::lane_classes(&boot.trace, &plan, &[]);
+                let uncut = uncut_tokens(&classes, boot.context);
+                let wholes: Vec<poem_ir::WholePass> = (classes.classes.iter())
+                    .filter(|class| class.voxel_rows.is_none())
+                    .filter_map(|class| class.whole)
+                    .collect();
+                let lengths: Vec<Option<u32>> = (wholes.iter())
+                    .map(|whole| whole.positions.map(|rows| rows.min(boot.context)))
+                    .collect();
+                let fitted = classes
+                    .classes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, class)| class.voxel_rows.is_some())
+                    .map(|(class, _)| {
+                        let (n, d) = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+                        let stated = needs.iter().find(|need| need.class == class);
+                        let need = stated.and_then(|need| need.need);
+                        VoxelClass {
+                            class,
+                            growth: (n, d),
+                            floor: clip_floor(ladder.max_clips, (n, d), need.is_some()),
+                            need,
+                            input: stated.map_or_else(String::new, |need| need.input.clone()),
+                            read: stated.map_or_else(Vec::new, |need| {
+                                need.read.iter().map(|&id| id as usize).collect()
+                            }),
+                        }
+                    })
+                    .collect::<Vec<VoxelClass>>();
+                let seats = Feeds::of(&boot.trace, &plan).seats();
+                let staged = seats.iter().fold((0u64, 0u64), |(rows, lanes), seat| {
+                    if seat.per_lane() {
+                        (rows, lanes + seat.row_bytes())
+                    } else {
+                        (rows + seat.row_bytes(), lanes)
+                    }
+                });
+                let silent = whole_passes(&boot.trace, &plan, &classes);
+                let text = denoiser_text(&boot.trace, &plan, &classes);
+                let bounds = class_bounds(&boot.trace, (&plan, &budgets), &classes, &packs);
+                (fitted, uncut, lengths, staged, silent, text, bounds)
+            }
+            _ => (
+                Vec::new(),
+                0,
+                Vec::new(),
+                (0, 0),
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
+        })
+    };
+    // (each top's classes compiled once: a fit asks them at a top again
+    // at each run it weighs, and nothing but the top makes them)
+    let classes_memo: std::sync::Mutex<std::collections::HashMap<u32, ClassesAt>> =
+        std::sync::Mutex::default();
+    let classes_at = |tokens: u32| -> Result<ClassesAt> {
+        if let Some(at) = (classes_memo.lock().ok()).and_then(|memo| memo.get(&tokens).cloned()) {
+            return Ok(at);
+        }
+        let at = classes_compiled(tokens)?;
+        if let Ok(mut memo) = classes_memo.lock() {
+            memo.insert(tokens, at.clone());
+        }
+        Ok(at)
+    };
+    let texts = |lengths: &[Option<u32>]| -> Option<Vec<u32>> {
+        (!lengths.is_empty()).then(|| {
+            (lengths.iter())
+                .map(|length| length.unwrap_or(boot.context))
+                .collect()
+        })
+    };
+    // A voxel load whose tokens a fire may cut (one keeping a kv or state
+    // cache, its prompt fired over as many fires as it takes) gains little
+    // from a top past what its lanes prefill together, and every row of it
+    // costs the arena, the scratch and twice the recurrences' replay. Its
+    // stated plan takes the top a token load of the same profile and model
+    // gets (the profile's fire top, else the estimate) where that already
+    // holds every voxel class's lane whole as its program states it, the
+    // pass no fire cuts beside them, and no voxel input is seated from what
+    // the top or the room leaves (`unbounded()`): such an input's seat is
+    // the top's, and a narrower top seats less of it. Every other load, and
+    // one keeping no cache (each request fired whole), keeps the widest
+    // rung the room holds, as the uniform plan does.
+    let top_of = |net: bool,
+                  cut: bool|
+     -> Result<(u32, Option<crate::top::Weighed>, u64, u64, String)> {
+        let (mut after_weights, mut banks, mut room_line) =
+            (after_weights, banks, room_line.clone());
+        // (the uniform fit's lines said under its span, apart from the stated fit's)
+        let _net = net.then(|| tracing::info_span!("uniform").entered());
+        let weighed;
+        let tokens = {
+            let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+            let mut candidates = Vec::new();
+            // Each rung's plan compiles apart from every other's: a lattice to
+            // a long context is dozens of them, laid side by side.
+            let asked_rungs = budget_at(asked_tokens).buckets;
+            let plans = side_by_side(&asked_rungs, |&rung| {
+                laid_by(rung, &voxels, net).map(|(bytes, launches, ..)| (bytes, launches))
             });
-        }
-        // Banks held beside the fires that leave no rung room for one
-        // sequence are streamed instead: the fires are sized in the room
-        // as it is, and the banks take what the pool has past them.
-        let fits = |live: u64| {
-            candidates.iter().any(|candidate| {
-                candidate
-                    .plan
-                    .is_ok_and(|(span, _)| span.saturating_add(candidate.beside) <= live)
-            })
-        };
-        if banks > 0 && !fits(after_weights) && fits(after_weights + banks) {
-            tracing::info!(
-                "the weight cache streams its routed banks ({} MiB): held beside the fires, \
-                 they would leave no rung room for one sequence",
-                banks >> 20
-            );
-            after_weights += banks;
-            banks = 0;
-            room_line = room_line.replace(&banks_said, "");
-        }
-        // The lanes one fire carries (`Shell::fire_lanes`): the runtime
-        // fires a wider wave as fires of this many, and a rung's check fire
-        // (`RungFacts::check_fire`) lays its rows over them.
-        let fire_lanes = engine.fire_lanes_of(boot.budget.max_lanes);
-        let rungs = crate::top::rung_facts(
-            &candidates,
-            boot.budget.max_lanes,
-            fire_lanes,
-            after_weights,
-            |rows| rows,
-        );
-        let counts = crate::top::counts(&boot.trace)?;
-        // A card on which no rung fits beside one sequence is refused by
-        // name, with the room it had: too small for this load as stated.
-        let refused = |fault| match fault {
-            Fault::Card(why) => Fault::Card(format!(
-                "{room_line}; one sequence at {} tokens takes {} MiB beside a fire: {why}",
-                boot.context,
-                candidates.first().map_or(0, |c| c.beside) >> 20,
-            )),
-            fault => fault,
-        };
-        let choice = crate::top::choose(
-            &rungs,
-            after_weights,
-            prompt_rows,
-            &chip.rates(),
-            crate::top::shape(&chip)?,
-            device.name(),
-            &counts,
-        );
-        let top_tokens = if let Some(asked) = stated_top {
-            let top = crate::top::stated(&rungs, asked).map_err(refused)?;
-            if voxel_floor {
+            for (rung, plan) in asked_rungs.into_iter().zip(plans) {
+                let plan = plan.map_err(|why| crate::top::no_plan(&why));
+                let sequence =
+                    crate::store::least_sequence_bytes(&boot.trace, paging.windowed(window, rung))?;
+                candidates.push(crate::top::Candidate {
+                    tokens: rung,
+                    plan,
+                    beside: sequence,
+                });
+            }
+            // Banks held beside the fires that leave no rung room for one
+            // sequence are streamed instead: the fires are sized in the room
+            // as it is, and the banks take what the pool has past them.
+            let fits = |live: u64| {
+                candidates.iter().any(|candidate| {
+                    candidate
+                        .plan
+                        .is_ok_and(|(span, _)| span.saturating_add(candidate.beside) <= live)
+                })
+            };
+            if banks > 0 && !fits(after_weights) && fits(after_weights + banks) {
                 tracing::info!(
-                    "top rung {top}: a voxel load fires a clip's patches in one pass, so the \
+                    "the weight cache streams its routed banks ({} MiB): held beside the fires, \
+                 they would leave no rung room for one sequence",
+                    banks >> 20
+                );
+                after_weights += banks;
+                banks = 0;
+                room_line = room_line.replace(&banks_said, "");
+            }
+            // The lanes one fire carries (`Shell::fire_lanes`): the runtime
+            // fires a wider wave as fires of this many, and a rung's check fire
+            // (`RungFacts::check_fire`) lays its rows over them.
+            let fire_lanes = engine.fire_lanes_of(boot.budget.max_lanes);
+            let rungs = crate::top::rung_facts(
+                &candidates,
+                boot.budget.max_lanes,
+                fire_lanes,
+                after_weights,
+                |rows| rows,
+            );
+            let counts = crate::top::counts(&boot.trace)?;
+            // A card on which no rung fits beside one sequence is refused by
+            // name, with the room it had: too small for this load as stated.
+            let refused = |fault| match fault {
+                Fault::Card(why) => Fault::Card(format!(
+                    "{room_line}; one sequence at {} tokens takes {} MiB beside a fire: {why}",
+                    boot.context,
+                    candidates.first().map_or(0, |c| c.beside) >> 20,
+                )),
+                fault => fault,
+            };
+            let choice = crate::top::choose(
+                &rungs,
+                after_weights,
+                prompt_rows,
+                &chip.rates(),
+                crate::top::shape(&chip)?,
+                device.name(),
+                &counts,
+            );
+            // (the stated plan of a load whose tokens a fire may
+            // cut takes its top as a token load does, where it holds
+            // its lanes whole: [`takes_token_top`])
+            let stated_top = if cut {
+                (engine.fire_rows > 0).then_some(engine.fire_rows)
+            } else {
+                stated_top
+            };
+            let top_tokens = if let Some(asked) = stated_top {
+                let top = crate::top::stated(&rungs, asked).map_err(refused)?;
+                if voxel_floor && !cut {
+                    tracing::info!(
+                        "top rung {top}: a voxel load fires a clip's patches in one pass, so the \
                      profile's fire top of {} rows (`engine.fire_rows`) is its floor; the \
                      widest rung the room holds up to {asked}; the estimate is not weighed",
-                    engine.fire_rows
-                );
-            } else {
-                tracing::info!(
-                    "top rung {top}: the device's profile states a fire top of {asked} rows \
-                     (`engine.fire_rows`); the estimate is not weighed"
-                );
-            }
-            weighed = choice.ok().map(|(_, estimate)| crate::top::Weighed {
-                rungs: rungs.clone(),
-                estimate,
-                live: after_weights,
-                fire_top: top,
-            });
-            top
-        } else {
-            match choice {
-                // A load that skips measuring (`[engine] measure = false`) on a
-                // card whose layers state no rate this model is weighed by: its
-                // fire top is the narrowest rung a decode fire takes, a prompt
-                // chunked to it; said by name.
-                Err(engine::load::Refused::NoRates { key, .. })
-                    if boot.knobs.measuring == engine::rates::Measuring::Skip =>
-                {
-                    let rung = crate::top::narrowest(&rungs, fire_lanes).map_err(refused)?;
+                        engine.fire_rows
+                    );
+                } else {
                     tracing::info!(
-                        "skipped: the roofline `[rates] {key}` (`[engine] measure = false`, no layer \
+                        "top rung {top}: the device's profile states a fire top of {asked} rows \
+                     (`engine.fire_rows`); the estimate is not weighed"
+                    );
+                }
+                weighed = choice.ok().map(|(_, estimate)| crate::top::Weighed {
+                    rungs: rungs.clone(),
+                    estimate,
+                    live: after_weights,
+                    fire_top: top,
+                });
+                top
+            } else {
+                match choice {
+                    // A load that skips measuring (`[engine] measure = false`) on a
+                    // card whose layers state no rate this model is weighed by: its
+                    // fire top is the narrowest rung a decode fire takes, a prompt
+                    // chunked to it; said by name.
+                    Err(engine::load::Refused::NoRates { key, .. })
+                        if boot.knobs.measuring == engine::rates::Measuring::Skip =>
+                    {
+                        let rung = crate::top::narrowest(&rungs, fire_lanes).map_err(refused)?;
+                        tracing::info!(
+                            "skipped: the roofline `[rates] {key}` (`[engine] measure = false`, no layer \
                          states it): the fire top is {rung}, the narrowest rung a decode fire of \
                          {fire_lanes} lanes takes, a prompt chunked to it"
-                    );
-                    weighed = None;
-                    rung
+                        );
+                        weighed = None;
+                        rung
+                    }
+                    Err(why) => return Err(refused(Fault::Card(why.to_string()))),
+                    Ok((top, estimate)) => {
+                        // Which pricing the estimate gave the dense matmuls, said
+                        // once: the waves of the kernels hipBLASLt states, or the
+                        // measured curve as timed and why its solutions went unread.
+                        #[cfg(feature = "rocm")]
+                        tracing::info!(
+                            "the matmuls weighed by {}",
+                            crate::kernels_cuda::hip::lt_kernel::pricing()
+                        );
+                        tracing::info!(
+                            "{}",
+                            engine::load::line_of(
+                                &top,
+                                top.tokens,
+                                top.span_bytes,
+                                after_weights,
+                                chip.tuned()
+                            )
+                        );
+                        weighed = Some(crate::top::Weighed {
+                            rungs: rungs.clone(),
+                            estimate,
+                            live: after_weights,
+                            fire_top: top.tokens,
+                        });
+                        top.tokens
+                    }
                 }
-                Err(why) => return Err(refused(Fault::Card(why.to_string()))),
-                Ok((top, estimate)) => {
-                    // Which pricing the estimate gave the dense matmuls, said
-                    // once: the waves of the kernels hipBLASLt states, or the
-                    // measured curve as timed and why its solutions went unread.
-                    #[cfg(feature = "rocm")]
-                    tracing::info!(
-                        "the matmuls weighed by {}",
-                        crate::kernels_cuda::hip::lt_kernel::pricing()
-                    );
-                    tracing::info!(
-                        "{}",
-                        engine::load::line_of(
-                            &top,
-                            top.tokens,
-                            top.span_bytes,
-                            after_weights,
-                            chip.tuned()
-                        )
-                    );
-                    weighed = Some(crate::top::Weighed {
-                        rungs: rungs.clone(),
-                        estimate,
-                        live: after_weights,
-                        fire_top: top.tokens,
-                    });
-                    top.tokens
+            };
+            let picture_rows = boot.trace.facts.picture_rows;
+            let held = engine::load::holding(&rungs, top_tokens, picture_rows)
+                .map_err(|why| refused(Fault::Card(why)))?;
+            if held != top_tokens {
+                tracing::info!(
+                    "top rung {held}, not {top_tokens}: the model reads a still of {} token rows \
+                     in one fire",
+                    picture_rows.unwrap_or(0)
+                );
+            }
+            let top_tokens = held;
+            let widest = crate::top::widest(&rungs).unwrap_or(top_tokens);
+            match boot.knobs.every_rung {
+                None => top_tokens,
+                // Past the top (`engine::load::check::laid_top`), so a top set
+                // too low shows in the check.
+                Some(super::EveryRung::PastTop) => {
+                    let lattice: Vec<u32> = rungs.iter().map(|r| r.tokens).collect();
+                    engine::load::check::laid_top(&lattice, top_tokens).min(widest)
                 }
+                Some(super::EveryRung::To(_)) => widest,
             }
         };
-        let picture_rows = boot.trace.facts.picture_rows;
-        let held = engine::load::holding(&rungs, top_tokens, picture_rows)
-            .map_err(|why| refused(Fault::Card(why)))?;
-        if held != top_tokens {
-            tracing::info!(
-                "top rung {held}, not {top_tokens}: the model reads a still of {} token rows \
-                 in one fire",
-                picture_rows.unwrap_or(0)
-            );
-        }
-        let top_tokens = held;
-        let widest = crate::top::widest(&rungs).unwrap_or(top_tokens);
-        match boot.knobs.every_rung {
-            None => top_tokens,
-            // Past the top (`engine::load::check::laid_top`), so a top set
-            // too low shows in the check.
-            Some(super::EveryRung::PastTop) => {
-                let lattice: Vec<u32> = rungs.iter().map(|r| r.tokens).collect();
-                engine::load::check::laid_top(&lattice, top_tokens).min(widest)
-            }
-            Some(super::EveryRung::To(_)) => widest,
-        }
+        Ok((tokens, weighed, after_weights, banks, room_line))
     };
     // Every rank of a tensor-parallel group fires one sequence of steps over
     // one lattice: ranks that each measured their own device can choose
     // different tops, so all take the least.
-    // SAFETY: the boot's communicator is held by the engine for the life of
-    // the shell it loads.
-    let tokens = match unsafe { boot.comm.as_ref() }.and_then(crate::comm::Comm::quiet) {
-        Some(quiet) => {
-            let agreed = quiet.least(tokens)?;
-            if agreed != tokens {
-                tracing::info!(
-                    "the group's ranks agree on a fire top of {agreed}: this rank's own was {tokens}"
-                );
+    let agree = |tokens: u32| -> Result<u32> {
+        // SAFETY: the boot's communicator is held by the engine for the life
+        // of the shell it loads.
+        match unsafe { boot.comm.as_ref() }.and_then(crate::comm::Comm::quiet) {
+            Some(quiet) => {
+                let agreed = quiet.least(tokens)?;
+                if agreed != tokens {
+                    tracing::info!(
+                        "the group's ranks agree on a fire top of {agreed}: this rank's own was \
+                         {tokens}"
+                    );
+                }
+                Ok(agreed)
             }
-            agreed
+            None => Ok(tokens),
         }
-        None => tokens,
     };
-    // The derived voxel rung's room is still the configured share of the
-    // card past the weights (`engine.working_set_percent`).
-    let share = after_weights / 100 * u64::from(engine.working_set_percent);
-    let voxels = match voxels.clone() {
-        Some(ladder) if derive_voxels => {
-            let floor = ladder.max_clips;
+    // The uniform fit ([`net`]): its top beside the scratch it counts and
+    // every voxel class at the one rung of rows `R` that fits beside it. A load whose stated fit serves less
+    // on anything a request can be refused on, or refuses, is served this.
+    // (the tops weigh their fires on the card, so they are weighed in turn;
+    // the fits below are the host's alone, side by side: [`beside`])
+    let tried = (derive_voxels && !boot.trace.caches.is_empty()).then(|| top_of(false, true));
+    let cut = {
+        match &tried {
+            Some(Ok((tokens, ..))) => {
+                let tokens = *tokens;
+                let (classes, uncut, stated_lengths, _, passes, text, _) =
+                    classes_at(asked_tokens)?;
+                let riding = lane_text(
+                    texts(&stated_lengths).as_deref(),
+                    &passes,
+                    text,
+                    boot.context,
+                );
+                let patches = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+                let floor =
+                    seats_floor(asked_tokens, boot.budget.max_lanes, uncut, patches, riding);
+                let takes = takes_token_top(tokens, floor, &boot.trace.inputs);
+                if takes {
+                    tracing::info!(
+                        "top rung {tokens}: the token rule's, as this load's tokens a fire may \
+                         cut: it holds the {floor} rows no fire of it cuts (a lane of its \
+                         picture or clip with its text, a row a lane, the pass no fire cuts)"
+                    );
+                } else {
+                    tracing::info!(
+                        "top rung: not the token rule's {tokens}, as this load's tokens a fire \
+                         may cut: it holds less than the {floor} rows no fire of it cuts, or a \
+                         voxel input is seated from what the top leaves; the widest rung the \
+                         room holds is taken"
+                    );
+                }
+                takes
+            }
+            _ => false,
+        }
+    };
+    // A stated size the stated plan would lose at the full run (it refuses the
+    // card) is kept, where it can be, at the widest narrower run that holds
+    // it, no narrower than the least (`gemm::ANCHOR_WORKING_BYTES`).
+    let at_run = |mut own_top: Result<_>, cut: bool| {
+        anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed);
+        if derive_voxels {
+            let least = crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES;
+            let mut run = most_run;
+            while matches!(own_top, Err(Fault::Card(_))) && run > least {
+                run = (run / 2).max(least);
+                anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+                own_top = top_of(false, cut);
+            }
+            match &own_top {
+                Ok(_) if run < most_run => tracing::info!(
+                    "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the \
+                     stated fit refuses the card at any wider run",
+                    run >> 20,
+                    most_run >> 20,
+                ),
+                Ok(_) => {}
+                Err(_) => anchor_run.store(most_run, std::sync::atomic::Ordering::Relaxed),
+            }
+        }
+        own_top
+    };
+    let net_top = derive_voxels.then(|| top_of(true, false));
+    let mut own_top = at_run(
+        match tried {
+            Some(top) if cut => top,
+            _ => top_of(false, false),
+        },
+        cut,
+    );
+    let mut cut = cut;
+    let net_top = match net_top {
+        Some(top) => {
+            let (tokens, weighed, after_weights, banks, room_line) = top?;
+            Some((agree(tokens)?, weighed, after_weights, banks, room_line))
+        }
+        None => None,
+    };
+    // The token rule's top is a candidate, not a decision: where the stated
+    // fit at it is not taken (the uniform fit serves more, or it refuses
+    // the card), the stated fit at the widest rung the room holds is fitted
+    // and compared as a load keeping no cache is; only that losing serves
+    // the uniform fit.
+    let (tokens, voxels, slots, seated, net_taken, text, weighed, banks) = loop {
+        // (the stated fit refusing where the uniform fit fits: why, said with it)
+        let mut refused_own: Option<String> = None;
+        let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
+            (Ok(top), _) => top,
+            (Err(Fault::Card(why)), Some(net)) => {
+                refused_own = Some(why);
+                net.clone()
+            }
+            (Err(fault), _) => return Err(fault),
+        };
+        // The derived voxel rung's room is still the configured share of the
+        // card past the weights (`engine.working_set_percent`), less one
+        // sequence's cache.
+        let share = after_weights / 100 * u64::from(engine.working_set_percent);
+        // (a picture's lane short of its whole grows a fit's room from it,
+        // from the cache, by what it misses; see the split)
+        let configured_room = {
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
-            let room = share.min(after_weights.saturating_sub(cache));
-            let fitted = poem_compiler::voxels_within(room, floor, |rows| {
-                let at = ladder.clone().at(rows);
-                let seat = crate::voxels::Seat::of(&boot.trace, &at).payload_bytes();
-                working(tokens, &Some(at)).saturating_add(seat)
+            share.min(after_weights.saturating_sub(cache))
+        };
+        // One sequence of `tokens`' cache, and a picture's prompts: its texts'
+        // sequences summed (none where it reads no text whole), each at its
+        // stated length, else the served context, past which no text encoder's
+        // sequence runs (`texts`).
+        let sequence = |tokens: u32| -> Result<u64> {
+            let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
+            crate::store::least_sequence_bytes(&boot.trace, paging)
+        };
+        let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
+            lengths
+                .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
+                .transpose()
+        };
+        // (the text the stated fit's whole lane rides at, once it is fitted)
+        let own_riding = std::sync::atomic::AtomicU64::new(0);
+        let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
+    if let Some(why) = &refused_own {
+        return Err(Fault::Card(why.clone()));
+    }
+    // (each fit starts from the configured share, whatever a fit at
+    // another run grew it to: the room a run is given is its own)
+    let voxel_room = std::sync::atomic::AtomicU64::new(configured_room);
+    let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
+    let (fitted_classes, uncut, stated_lengths, staged, passes, text, bounds) =
+        classes_at(tokens)?;
+    let lengths = texts(&stated_lengths);
+    // The uniform seat (`uniform_seat`): every class at the one rung of rows they
+    // all fit together beside the asked top. It ranks right after the hard
+    // floor: each class is held to it, a stated one to its need where that
+    // is less, before any share or wider top takes the room, so nothing a
+    // load served before the classes' own fits is lost through any class.
+    let fitted_classes = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && !fitted_classes.is_empty() => {
+            let seat = uniform_seat(voxels_room(), ladder, |at| {
+                let at = Some(at.clone());
+                working(tokens, &at).saturating_add(seat_of(tokens, &at))
             });
             tracing::info!(
-                "the voxel rung derived: {fitted} rows of the widest voxel \
-                 value fit the working set beside {tokens} tokens"
+                "voxel fit: each class holds at least {seat} rows (its need where less), the \
+                 rung every class fits at together beside the {tokens}-token top"
             );
-            Some(ladder.at(fitted))
+            held_to(&fitted_classes, seat, tokens, &bounds)
+        }
+        _ => fitted_classes,
+    };
+    // A class's rows at the fire top `tokens`: what one lane of it needs,
+    // grown, where it states a need; else its floor. A lane's is what every
+    // class is seated for before any grows: a fire of more lanes than its
+    // rows hold is one of fewer lanes, more fires. Past it a class grows to
+    // what a fire of every lane (`clips`) needs, as the room holds.
+    let clips = voxels.as_ref().map_or(1, |ladder| ladder.max_clips);
+    let rows_of = |classes: &[VoxelClass], tokens: u32| -> Vec<u32> {
+        let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
+        let mut rows = vec![0; count];
+        for c in classes {
+            rows[c.class] = (c.rows_needed(tokens, 1).unwrap_or(c.floor)).min(bound(&bounds, c.class));
+        }
+        rows
+    };
+    // A class whose need is a lane's own (a picture's or a clip's,
+    // `VoxelNeed::PerLane`) is seated at one share `k / LANE_SCALE` of what
+    // its program states, every such class at the same one (one picture,
+    // one clip: each reads of the same one), and the token top with it: a
+    // lane of that share is the tokens of each class attending its patches
+    // (`VoxelNeed::PerToken`) over the input of that name, so the share is
+    // the widest whose own lane's tokens and its classes fit the room
+    // together, and the top the widest rung beside it. A class reading a
+    // tiled input (`VoxelNeed::Tiled`, a VAE read a tile a fire) is seated
+    // for a tile in that fit, whatever the share, and the top is then the
+    // rung a lane of the share needs, not wider: what the room leaves
+    // beside them seats one fire of it, so a lane within that is read in one
+    // fire, as untiled, and one past it a tile a fire. Where the program
+    // bounds no lane's tokens (no input a token class reads states its
+    // most: a denoiser of a clip of any size), the top is the widest
+    // rung, as untiled, and a tiled class is seated as an untiled one.
+    let per_lane = fitted_classes.iter().any(|c| {
+        matches!(
+            c.need,
+            Some(
+                poem_exec::feeds::VoxelNeed::PerLane(_) | poem_exec::feeds::VoxelNeed::Tiled { .. }
+            )
+        )
+    });
+    let tiled = (fitted_classes.iter())
+        .any(|c| matches!(c.need, Some(poem_exec::feeds::VoxelNeed::Tiled { .. })));
+    let seated_at = |k: u64, fire: u64| -> Vec<VoxelClass> {
+        (fitted_classes.iter())
+            .map(|c| c.lane_scaled(k, fire, LANE_SCALE, u64::from(uncut)))
+            .collect()
+    };
+    // (a text stating no length rides at the context, else at what the
+    // top leaves of it beside a whole lane's patches: [`riding_beside`]; a
+    // text its denoiser reads beside its patches as well, [`lane_text`])
+    let unstated = ((stated_lengths.iter()).any(Option::is_none)
+        && !(passes.iter()).any(|pass| pass.rows && pass.stated.is_some()))
+        || text == Some(None);
+    let riding = std::sync::atomic::AtomicU64::new(lane_text(
+        lengths.as_deref(),
+        &passes,
+        text,
+        boot.context,
+    ));
+    let patches_of = |k: u64| lane_tokens(&fitted_classes, &boot.trace.inputs, k);
+    let lane_tokens = |k: u64| match patches_of(k) {
+        0 => 0,
+        patches => patches + riding.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    let voxel_bytes = |tokens: u32, ladder: &poem_compiler::VoxelLadder, rows: &[u32]| {
+        let at = Some(ladder.clone().with_class_rows(rows.to_vec()));
+        working(tokens, &at).saturating_add(seat_of(tokens, &at))
+    };
+    // The most rows `class` holds beside a fire of `tokens`, every other
+    // class at what it needs (or its floor); 0 where the room holds not
+    // even its own.
+    let fit_class = |classes: &[VoxelClass],
+                     tokens: u32,
+                     ladder: &poem_compiler::VoxelLadder,
+                     class: &VoxelClass| {
+        let floors = rows_of(classes, tokens);
+        let least = floors[class.class];
+        let rows_with = |rows: u32| {
+            let mut at = floors.clone();
+            at[class.class] = rows;
+            at
+        };
+        let fitted = poem_compiler::voxels_within(voxels_room(), least, |rows| {
+            voxel_bytes(tokens, ladder, &rows_with(rows))
+        });
+        let exhausted =
+            fitted <= least && voxel_bytes(tokens, ladder, &rows_with(fitted)) > voxels_room();
+        if exhausted { 0 } else { fitted }
+    };
+    // Where the program bounds no lane's tokens, the top is what bounds a
+    // lane, and a tiled class is seated as an untiled one is, one fire of
+    // it a lane's share: a lane past that is read a tile a fire.
+    let bounded = lane_tokens(LANE_SCALE) > 0;
+    let tiled = tiled && bounded;
+    let at_share = |k: u64| seated_at(k, if tiled { 0 } else { k });
+    // The token top splits the room with the voxel classes in one fit: it
+    // is the widest rung whose fire leaves every class what it needs at it,
+    // all together; a card that holds that at no rung is refused by name.
+    let split = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && fitted_classes.iter().any(|c| c.need.is_some()) => {
+            // The top never trades its hard floor ([`fire_floor`]): a row
+            // for each lane the load admits, and the widest token pass no
+            // fire cuts ([`uncut_tokens`]); a narrower one would refuse what
+            // the load served before the voxels' share.
+            let least = fire_floor(tokens, boot.budget.max_lanes, uncut);
+            tracing::info!(
+                "the fire top holds at least {least} tokens: a row for each of its {} lanes, \
+                 and the {uncut}-token pass no fire cuts (a token pass its program states whole, \
+                 up to its context or position table)",
+                boot.budget.max_lanes,
+            );
+            let mut rungs: Vec<u32> = (budget_at(tokens).buckets.into_iter())
+                .chain([tokens])
+                .filter(|&rung| rung >= least)
+                .collect();
+            rungs.sort_unstable();
+            rungs.dedup();
+            // A picture's lane of the stated most not seated whole in the
+            // configured share grows the room by what it misses, no more,
+            // from the cache, which keeps at least the pages its fire's
+            // prompts take ([`net::pages_bar`]) and its staged inputs'
+            // seats at that rung, and one sequence at the served context;
+            // where nothing is missing, nothing moves.
+            // (A lane whose tokens its program does not bound has no whole
+            // to seat: its top and share are not tied.)
+            let whole_at = |rung: u32| voxel_bytes(rung, ladder, &rows_of(&at_share(LANE_SCALE), rung));
+            let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
+            // (never under one sequence at the served context, which the
+            // configured room keeps too: a long prompt within it is served)
+            let floor_at = |picture: u64, rung: u32, lane: u64| -> Result<u64> {
+                Ok(net::pages_bar(Some(picture), ladder.max_clips, rung, lane, 0)
+                    .saturating_add(u64::from(rung) * staged.0 + lanes * staged.1)
+                    .max(sequence(boot.context)?))
+            };
+            let picture =
+                picture_of(picture_prompts(lengths.clone(), text, boot.context).as_deref())?;
+            // A text stating no length rides at the context where a whole
+            // lane seats beside it, else at what the widest rung seating a
+            // whole lane's patches leaves beside them.
+            if let Some(picture) = picture
+                && per_lane
+                && bounded
+                && unstated
+            {
+                let context = riding.load(std::sync::atomic::Ordering::Relaxed);
+                let patches = patches_of(LANE_SCALE);
+                let rides = riding_beside(patches, context, &rungs, |rung| {
+                    let whole = whole_at(rung);
+                    Ok(whole <= voxels_room()
+                        || grown_room(
+                            voxels_room(),
+                            whole,
+                            after_weights,
+                            floor_at(picture, rung, patches + context)?,
+                        )
+                        .is_some())
+                })?;
+                if rides < context {
+                    tracing::info!(
+                        "voxel fit: a picture's text states no length, and a whole lane of \
+                         its {patches} patches and the {context} rows the context holds of it \
+                         is seated at no rung: its text keeps {rides} rows, and its largest \
+                         picture is what seats beside them"
+                    );
+                }
+                riding.store(rides, std::sync::atomic::Ordering::Relaxed);
+            }
+            if per_lane
+                && bounded
+                && let Some(picture) = picture
+                && let Some(&rung) =
+                    (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(LANE_SCALE))
+            {
+                let whole = whole_at(rung);
+                let floor = floor_at(picture, rung, lane_tokens(LANE_SCALE))?;
+                if let Some(grown) = grown_room(configured_room, whole, after_weights, floor) {
+                    tracing::info!(
+                        "voxel fit: a lane of the stated most is seated whole beside a {rung} \
+                         token fire in {} MiB, {} MiB past the configured share: the room grows \
+                         by that from the cache, which keeps {} MiB (its fire's prompts and its \
+                         staged inputs)",
+                        whole >> 20,
+                        (grown - configured_room) >> 20,
+                        floor >> 20,
+                    );
+                    voxel_room.store(grown, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let (share, top) = share_and_top(&rungs, per_lane, &lane_tokens, |rung, k| {
+                voxel_bytes(rung, ladder, &rows_of(&at_share(k), rung)) <= voxels_room()
+            });
+            let beside_top = at_share(share);
+            let rows_at = |tokens: u32| rows_of(&beside_top, tokens);
+            let holds = |rung: u32| voxel_bytes(rung, ladder, &rows_at(rung)) <= voxels_room();
+            // (a tiled load whose program bounds a lane's tokens has the
+            // rung its share's lane needs for its top: the room past it
+            // seats one fire of its tiled classes)
+            let needed = (rungs.iter()).find(|&&rung| u64::from(rung) >= lane_tokens(share));
+            let top = match needed {
+                Some(&needed) if tiled && per_lane && holds(needed) => Some(needed),
+                _ => top,
+            };
+            if let Some(&least) = rungs.first()
+                && top == Some(least)
+                && !holds(least)
+            {
+                return Err(Fault::Card(format!(
+                    "{room_line}: the voxel classes' rows at the narrowest fire top, {least} \
+                     tokens, take {} MiB of the {} MiB voxel room ({}); this card cannot seat \
+                     them",
+                    voxel_bytes(least, ladder, &rows_at(least)) >> 20,
+                    voxels_room() >> 20,
+                    VoxelClass::said(&beside_top, &rows_at(least)),
+                )));
+            }
+            top.inspect(|&top| {
+                if top != tokens {
+                    tracing::info!(
+                        "top rung {top} of {tokens}: the {} whose fire leaves every voxel \
+                         class what it needs ({}), a lane's own seated at {share}/{LANE_SCALE} \
+                         of what its program states ({} tokens a lane of it)",
+                        if tiled {
+                            "narrowest a lane of it needs"
+                        } else {
+                            "widest"
+                        },
+                        VoxelClass::said(&beside_top, &rows_at(top)),
+                        lane_tokens(share),
+                    );
+                }
+            })
+        }
+        _ => None,
+    };
+    let tokens = agree(split.unwrap_or(tokens))?;
+    // Each class whose need is a lane's own is seated from the room the top
+    // leaves: all at the widest share `k / LANE_SCALE` of what their program
+    // states that the room holds beside the top (one picture, one clip:
+    // every such class reads of the same one). Below the whole of it, the
+    // deployment's bound on each voxel input stating `most(n)` is that
+    // share of it, said and stated on the load's inputs, so a lane past it
+    // is refused by its input's name with the deployment's figure.
+    let lane_share = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && per_lane => widest_lane_share(|k| {
+            lane_tokens(k) <= u64::from(tokens)
+                && voxel_bytes(tokens, ladder, &rows_of(&at_share(k), tokens)) <= voxels_room()
+        }),
+        _ => LANE_SCALE,
+    };
+    if lane_share == 0 && lane_tokens(LANE_SCALE) > 0 {
+        return Err(Fault::Card(format!(
+            "{room_line}: beside a {tokens}-token top, the {} MiB voxel room seats no share of \
+             a lane its program states ({}); this card cannot serve one",
+            voxels_room() >> 20,
+            VoxelClass::said(&fitted_classes, &rows_of(&fitted_classes, tokens)),
+        )));
+    }
+    // A tiled input's one fire is seated from what the room leaves beside
+    // the top and the lane's share: at least a tile, at most the share (a
+    // lane within it is read in one fire, as an untiled one is).
+    let fire_share = match voxels.as_ref() {
+        Some(ladder) if derive_voxels && tiled => widest_lane_share(|d| {
+            d <= lane_share
+                && voxel_bytes(tokens, ladder, &rows_of(&seated_at(lane_share, d), tokens))
+                    <= voxels_room()
+        }),
+        _ => lane_share,
+    };
+    // (each as its program states it, for what the boot says of it)
+    let stated_classes = fitted_classes.clone();
+    let fitted_classes = seated_at(lane_share, fire_share);
+    let seated = seated_inputs(&boot.trace.inputs, lane_share, fire_share, u64::from(uncut));
+    if per_lane {
+        tracing::info!(
+            "voxel fit: a lane seated at s = {lane_share}/{LANE_SCALE} ({:.1}%) of what its \
+             program states, beside a {tokens}-token top; one lane of it fires {} tokens",
+            lane_share as f64 * 100.0 / LANE_SCALE as f64,
+            lane_tokens(lane_share),
+        );
+        if lane_share < LANE_SCALE {
+            tracing::warn!(
+                "voxel fit: a lane's stated needs are seated short of the whole: the fire top's \
+                 hard floor of {} tokens (a row for each of its {} lanes, and the passes no \
+                 fire cuts) and the lanes it serves take the rest of the room{}",
+                fire_floor(tokens, boot.budget.max_lanes, uncut),
+                boot.budget.max_lanes,
+                if lane_share == 0 {
+                    "; no share of one is seated, each voxel input is held to what the classes \
+                     leave"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
+    for (id, stated, seated) in &seated {
+        let name = &boot.trace.inputs[*id].name;
+        match (stated, seated) {
+            (poem_ir::RowCount::Tiled { most: n, .. }, poem_ir::RowCount::Tiled { most, tile }) => {
+                tracing::info!(
+                    "voxel input `{name}`: one fire of it seats {most} voxels a lane of the {n} its \
+                 program states, what the room leaves beside the {tokens}-token top; a lane past \
+                 it is read a tile of at most {tile} a fire, to the {} the lane's share seats",
+                    u64::from(*n) * lane_share / LANE_SCALE
+                )
+            }
+            _ => tracing::info!(
+                "voxel input `{name}`: this deployment seats {} voxels a lane of the {} its \
+                 program states, what the room leaves beside the {tokens}-token top",
+                seated.most().unwrap_or(0),
+                stated.most().unwrap_or(0),
+            ),
+        }
+    }
+    let voxels = match voxels.clone() {
+        Some(ladder) if derive_voxels => {
+            // A class that states what a fire of it reads carries no more:
+            // rows past it are room no fire of it fills, left to the classes
+            // that can.
+            let fitted = side_by_side(&fitted_classes, |class| {
+                fit_class(&fitted_classes, tokens, &ladder, class)
+            });
+            let floors = rows_of(&fitted_classes, tokens);
+            let mut rows = floors.clone();
+            for (class, fitted) in fitted_classes.iter().zip(fitted) {
+                let most = bound(&bounds, class.class);
+                if class.floor > most {
+                    return Err(Fault::Card(format!(
+                        "{room_line}: voxel class {} (`{}`) is held to {} rows, past the {most} \
+                         its kernels take in one fire",
+                        class.class, class.input, class.floor,
+                    )));
+                }
+                if fitted == 0 {
+                    return Err(Fault::Card(format!(
+                        "{room_line}: voxel class {} (`{}`) is left no room for its least \
+                         rows, {}, beside the others' ({}); this card cannot seat it",
+                        class.class,
+                        class.input,
+                        floors[class.class],
+                        VoxelClass::said(&fitted_classes, &floors),
+                    )));
+                }
+                let need = class.rows_needed(tokens, clips).unwrap_or(u32::MAX);
+                if let Some(lane) = class.rows_needed(tokens, 1)
+                    && most < lane
+                {
+                    tracing::warn!(
+                        "voxel class {} (`{}`) is seated at most {most} rows, what its kernels \
+                         take in one fire, under the {lane} a lane of its program states: a \
+                         clip past them is refused",
+                        class.class,
+                        class.input,
+                    );
+                }
+                rows[class.class] = fitted.min(need).min(most).max(floors[class.class]);
+            }
+            for class in fitted_classes.iter().filter(|c| c.need.is_none()) {
+                let stated = (stated_classes.iter())
+                    .find(|c| c.class == class.class)
+                    .and_then(|c| c.need);
+                match stated {
+                    // (a stated need seated at no share of a lane)
+                    Some(need) => tracing::warn!(
+                        "voxel class {} (`{}`) is seated at no share of the {} voxels a lane \
+                         its program states: the room beside the {tokens}-token top leaves \
+                         it what the other classes leave, {} rows, and a clip past them is \
+                         refused",
+                        class.class,
+                        class.input,
+                        need.voxels(tokens, 1),
+                        rows[class.class]
+                    ),
+                    None => tracing::warn!(
+                        "voxel class {} (`{}`) states no rows a fire of it reads: it is sized \
+                         from what the classes that do leave, {} rows, and a clip past them is \
+                         refused; its program should state `most` on that input",
+                        class.class,
+                        class.input,
+                        rows[class.class]
+                    ),
+                }
+            }
+            // Each fitted beside the others' needs: where together they
+            // pass the room, all take the widest common scale that fits
+            // (`scale_within`), each at least what it needs.
+            let scaled = |s: f64| {
+                let mut at = rows.clone();
+                for c in &fitted_classes {
+                    at[c.class] = ((f64::from(rows[c.class]) * s) as u32).max(floors[c.class]);
+                }
+                at
+            };
+            let s = scale_within(voxels_room(), |s| {
+                voxel_bytes(tokens, &ladder, &scaled(s))
+            });
+            if s < 1.0 {
+                tracing::info!(
+                    "the voxel classes fitted apart pass the room together: each takes {s:.4} \
+                     of its rows past what it needs"
+                );
+                rows = scaled(s);
+            }
+            tracing::info!(
+                "the voxel rows derived, each class's widest voxel value beside {tokens} \
+                 tokens: {}",
+                VoxelClass::said(&fitted_classes, &rows)
+            );
+            Some(ladder.with_class_rows(rows))
         }
         voxels => voxels,
     };
-    let cache_room = (boot.slots == 0).then(|| {
-        let seat = voxels.as_ref().map_or(0, |ladder| {
-            crate::voxels::Seat::of(&boot.trace, ladder).payload_bytes()
-        });
-        after_weights
-            .saturating_sub(working(tokens, &voxels))
-            .saturating_sub(seat)
-    });
+    own_riding.store(
+        riding.load(std::sync::atomic::Ordering::Relaxed),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok((tokens, voxels, stated_classes, seated))
+    };
+        // A fit as the load serves it: the cache room it leaves, the sequences
+        // it seats and the clips a fire carries (fitted to that room where the
+        // profile states no slots), and what a request can be refused on under
+        // it ([`net::Served`]).
+        type Seated = Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)>;
+        let served_of = |tokens: u32,
+                         mut voxels: Option<poem_compiler::VoxelLadder>,
+                         working: &dyn Fn(u32, &Option<poem_compiler::VoxelLadder>) -> u64,
+                         after_weights: u64,
+                         classes: &[VoxelClass],
+                         seated: &Seated,
+                         seat: Option<u32>,
+                         text: u64| {
+            let room = {
+                let seat = voxels.as_ref().map_or(0, |_| seat_of(tokens, &voxels));
+                after_weights
+                    .saturating_sub(working(tokens, &voxels))
+                    .saturating_sub(seat)
+            };
+            let slots = if boot.slots == 0 {
+                poem_compiler::fit_frame_slots(
+                    &boot.trace,
+                    voxels.as_mut(),
+                    room,
+                    engine::fit::least_state_slots(1),
+                    boot.runahead.frames_in_flight,
+                )
+            } else {
+                boot.slots
+            };
+            let rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
+                let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
+                (0..count)
+                    .map(|class| {
+                        (ladder.class_rows.get(class).copied())
+                            .filter(|&rows| rows > 0)
+                            .unwrap_or(ladder.max_voxels)
+                    })
+                    .collect()
+            });
+            let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated, text);
+            let served = net::Served {
+                readings: net::readings(
+                    classes,
+                    &lanes,
+                    &boot.trace.inputs,
+                    tokens,
+                    match lane_tokens(classes, &boot.trace.inputs, LANE_SCALE) {
+                        0 => 0,
+                        patches => patches + text,
+                    },
+                    seat,
+                ),
+                lanes,
+                slots,
+                clips: voxels.as_ref().map_or(0, |ladder| ladder.max_clips),
+                context: boot.context,
+                room,
+            };
+            (voxels, slots, served)
+        };
+        // The uniform fit: every voxel class at the one rung of rows `R`
+        // that fits beside the uniform top, its working set at the scratch it
+        // counts, no input seated past what its program states.
+        let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
+            {
+                let _net = tracing::info_span!("uniform").entered();
+                let (classes, _, lengths, _, silent_passes, text, bounds) = classes_at(*tokens)?;
+                let lengths = texts(&lengths);
+                let share = after_weights / 100 * u64::from(engine.working_set_percent);
+                let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
+                let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
+                let room = share.min(after_weights.saturating_sub(cache));
+                let ladder = voxels.clone().ok_or_else(|| {
+                    Fault::program("serve::load", "a derived voxel fit states no ladder")
+                })?;
+                let rows = poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
+                    let at = Some(bounded(ladder.clone().at(rows), &bounds, &classes));
+                    net_working(*tokens, &at).saturating_add(seat_of(*tokens, &at))
+                })
+                .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
+                // (what the uniform plan's fire lays of its scratch, counted or not: the
+                // load's ledger at the uniform top and rows)
+                let at = Some(bounded(ladder.at(rows), &bounds, &classes));
+                let counted = net_working(*tokens, &at);
+                // (and the extras both plans take once armed, which the uniform fit's
+                // working set does not count: what it is compared by is what
+                // the uniform plan really leaves, its bodies held 0)
+                let extras = laid_by(*tokens, &at, true).map_or(0, |(.., extras)| extras);
+                let laid = match working(*tokens, &at) {
+                    u64::MAX => counted.saturating_add(extras),
+                    laid => laid,
+                };
+                // (the uniform plan's lane carries its text whole beside its patches: the
+                // most its denoiser's input states, else the context)
+                let text_rows = lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
+                let (voxels, slots, mut served) = served_of(
+                    *tokens,
+                    at,
+                    &net_working,
+                    *after_weights,
+                    &classes,
+                    &Vec::new(),
+                    Some(boot.context),
+                    text_rows,
+                );
+                // (what the pool takes of the uniform plan: its claim, as the uniform fit's
+                // own pool step sees it, before the scratch it leaves uncounted)
+                let claimed = served.room.saturating_sub(extras);
+                served.room = net::left_by_uniform(served.room, laid, counted);
+                let stated: Vec<(String, u32)> = (silent_passes.iter())
+                    .filter_map(|pass| pass.stated.clone())
+                    .collect();
+                served
+                    .readings
+                    .extend(net::whole_readings(&stated, *tokens));
+                // What fewer pages could turn away ([`net::pages_bar`]): a
+                // picture's prompts, its texts' lengths summed (each stated, or
+                // the context), a clip; else the uniform plan's sequences at the context.
+                // (the longest text a lane reads, which a plan cut short of it
+                // holds no request of: its prompts, each stated or the context)
+                let prompt = (picture_prompts(lengths.clone(), text, boot.context))
+                    .and_then(|prompts| prompts.into_iter().max())
+                    .unwrap_or(boot.context);
+                let picture = picture_of(picture_prompts(lengths, text, boot.context).as_deref())?;
+                let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
+                // (what the uniform plan seats a lane of each stated input, told its
+                // drivers where the uniform fit is taken, as the stated plan is)
+                let class_rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
+                    let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
+                    (0..count)
+                        .map(|class| {
+                            (ladder.class_rows.get(class).copied())
+                                .filter(|&rows| rows > 0)
+                                .unwrap_or(ladder.max_voxels)
+                        })
+                        .collect()
+                });
+                let seated = net::uniform_seated(
+                    &classes,
+                    &class_rows,
+                    *tokens,
+                    &boot.trace.inputs,
+                    text_rows,
+                );
+                Ok((
+                    rows,
+                    voxels,
+                    slots,
+                    served,
+                    picture,
+                    sequences,
+                    silent_passes,
+                    stated,
+                    seated,
+                    claimed,
+                    prompt,
+                    text_rows,
+                ))
+            }
+        };
+        let (net_fit, mut own) = beside(
+            (net_top.as_ref())
+                .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
+            own_fit,
+        );
+        // An input stating its largest (`most`, `made_for`) the stated plan does
+        // not seat whole at the full run is seated whole, where a narrower run
+        // does it, at the widest that does; where none does, the run stays
+        // full (a size not reached either way costs no runs). The top stays.
+        // A tiled input is served a tile at a time, its whole never at once:
+        // fewer of its rows seated is fewer tiles a fire, not a size refused.
+        if derive_voxels && refused_own.is_none() {
+            let cut = |own: &Result<(
+                u32,
+                Option<poem_compiler::VoxelLadder>,
+                Vec<VoxelClass>,
+                Seated,
+            )>| {
+                match own {
+                    Ok((.., seated)) => (seated.iter())
+                        .find(|(_, stated, at)| {
+                            !matches!(stated, poem_ir::RowCount::Tiled { .. })
+                                && (stated.most())
+                                    .is_some_and(|most| at.most().is_none_or(|at| at < most))
+                        })
+                        .and_then(|&(id, ..)| boot.trace.inputs.get(id))
+                        .map(|input| input.name.clone()),
+                    Err(_) => None,
+                }
+            };
+            if let Some(input) = cut(&own) {
+                use std::sync::atomic::Ordering::Relaxed;
+                let most_run = anchor_run.load(Relaxed);
+                // (what a fit leaves beside its plan, the text its lane
+                // rides at, restored with the fit the search keeps)
+                let mut kept = (most_run, own_riding.load(Relaxed));
+                let seating = widest_seating(
+                    most_run,
+                    crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES,
+                    |run| {
+                        anchor_run.store(run, Relaxed);
+                        let refit = own_fit();
+                        let whole = refit.is_ok() && cut(&refit).is_none();
+                        if whole {
+                            own = refit;
+                            kept = (run, own_riding.load(Relaxed));
+                        }
+                        whole
+                    },
+                );
+                let (run, rides) = kept;
+                anchor_run.store(run, Relaxed);
+                own_riding.store(rides, Relaxed);
+                // (where none seats it, the fit at the full run stands, as fitted)
+                if let Some(run) = seating {
+                    tracing::info!(
+                        "the unfused products are laid in runs of {} MiB a stream, not {} MiB: at {} \
+                         MiB the largest `{input}` this program states is not seated whole",
+                        run >> 20,
+                        most_run >> 20,
+                        most_run >> 20,
+                    );
+                }
+            }
+        }
+        let net_fit = net_fit.transpose()?;
+        let net_tokens = net_top.as_ref().map_or(0, |top| top.0);
+        let riding = own_riding.load(std::sync::atomic::Ordering::Relaxed);
+        // One working set as the pool counts it ([`Pools::working_set`]): its
+        // whole chunks, backed in the map units the state pool's range takes,
+        // at a fit's top and rows ([`crate::store::least_sequence_backed`]).
+        // A fit is a candidate where the server starts on it ([`net::seats`]).
+        let unit = crate::device::elastic::map_unit_on(boot.ordinal, after_weights)?;
+        let one_set_at =
+            |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, context: u32| {
+                // (as the pool lays it: its windowed rows read through their
+                // window, a fire of the top's rows past it, the lanes seated)
+                let paging = pool_paging(
+                    (boot.page_size, context, boot.slots, 1),
+                    window,
+                    tokens,
+                    boot.budget.max_lanes,
+                    engine.window_spare,
+                )?;
+                crate::store::least_sequence_backed(
+                    &boot.trace,
+                    paging,
+                    &budgets_at(&budget_at(tokens), voxels),
+                    boot.knobs.diagnostics.chunk_bytes,
+                    if boot.knobs.weight_pin() == super::WeightPin::UntabledExperts {
+                        &[]
+                    } else {
+                        boot.residency.cached_experts()
+                    },
+                    !boot.knobs.dense_weights(),
+                    unit,
+                    after_weights,
+                )
+            };
+        // The context a plan leaving the pool `room` holds one sequence at, as
+        // the pool seats it ([`net::held_context`]): the load's, or one the
+        // model declares cut to what the room holds, down to one page (the
+        // window's and a page, where the rows are read through one). 0 where
+        // the server does not start on it.
+        let pages = u64::from(boot.context.div_ceil(boot.page_size.max(1)));
+        let shortest = if boot.context_declared {
+            crate::store::window_of(&boot.trace)?
+                .map_or(1, |window| u64::from(window / boot.page_size.max(1)) + 1)
+        } else {
+            pages
+        };
+        let held = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>, room: u64| {
+            // (a sequence is admitted for no more than the context, its last
+            // page part empty where that is no whole number of pages:
+            // `Paging::admits`)
+            net::held_context(room, pages, shortest, boot.page_size, |at| {
+                let context = u32::try_from(at * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+                Ok(one_set_at(tokens, voxels, context.min(boot.context))?.bytes)
+            })
+            .map(|held| held.min(boot.context))
+        };
+        // (one working set at the shortest context the server may start at)
+        let least = |tokens: u32, voxels: &Option<poem_compiler::VoxelLadder>| {
+            let context = u32::try_from(shortest * u64::from(boot.page_size)).unwrap_or(u32::MAX);
+            one_set_at(tokens, voxels, context.min(boot.context))
+                .map(|set| (context.min(boot.context), set))
+        };
+        let mib = |bytes: u64| bytes >> 20;
+        // (and the text a seated lane rides at beside its patches)
+        // Each rank fits by its own room, and the ranks of a group agree on
+        // no choice between the fits: a group's ranks take the uniform fit
+        // without comparing, each by its own room, as a token load's ranks do.
+        let across = boot.world.size > 1 || boot.expert.size > 1;
+        let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
+            (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
+                tracing::info!(
+                    "a group of {} tensor and {} expert ranks takes the uniform fit, every voxel \
+                 class at {r} rows beside a {net_tokens} token top: its ranks agree on no \
+                 choice between the fits",
+                    boot.world.size,
+                    boot.expert.size,
+                );
+                (
+                    net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                )
+            }
+            (
+                Ok((tokens, voxels, classes, seated)),
+                Some((
+                    r,
+                    net_voxels,
+                    net_slots,
+                    uniform,
+                    picture,
+                    sequences,
+                    silent_passes,
+                    stated,
+                    net_seated,
+                    claimed,
+                    prompt,
+                    net_text,
+                )),
+            ) => {
+                let (voxels, slots, mut ours) = served_of(
+                    tokens,
+                    voxels,
+                    &working,
+                    after_weights,
+                    &classes,
+                    &seated,
+                    None,
+                    riding,
+                );
+                ours.readings.extend(net::whole_readings(&stated, tokens));
+                let lane = match lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE) {
+                    0 => 0,
+                    patches => patches + riding,
+                };
+                let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
+                tracing::info!(
+                    "the stated fit serves {ours:?}; the uniform fit ({r} rows a class) {uniform:?}; \
+                 the cache room's bar {} MiB",
+                    bar >> 20
+                );
+                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                let own_held = held(tokens, &voxels, ours.room)?;
+                let seats = net::seats(Some(own_held), uniform_held, prompt);
+                // (why the other fit lost: it starts no server, or holds less of
+                // the prompt)
+                let short = |held: u32,
+                             room: u64,
+                             of: u32,
+                             at: &Option<poem_compiler::VoxelLadder>|
+                 -> Result<String> {
+                    Ok(if held == 0 {
+                        let (context, set) = least(of, at)?;
+                        format!(
+                            "it leaves the pool {} MiB, under the {} MiB one working set at a \
+                         {context}-token context takes of it to start ({} chunks, in {} MiB map \
+                         units)",
+                            mib(room),
+                            mib(set.bytes),
+                            set.chunks,
+                            mib(unit),
+                        )
+                    } else {
+                        format!(
+                            "it holds one sequence at a {held}-token context, under the {prompt} \
+                         tokens its prompts take"
+                        )
+                    })
+                };
+                if seats == net::Seats::Uniform {
+                    tracing::warn!(
+                        "the stated fit is not taken: {}; this load is served the uniform fit, \
+                     every voxel class at {r} rows beside a {net_tokens} token top, one sequence \
+                     at a {uniform_held}-token context",
+                        short(own_held, ours.room, tokens, &voxels)?,
+                    );
+                    (
+                        net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                    )
+                } else if seats == net::Seats::Stated {
+                    tracing::warn!(
+                        "the uniform fit is no candidate: {}; this load is served the stated fit, \
+                     one sequence at a {own_held}-token context",
+                        short(uniform_held, claimed, net_tokens, &net_voxels)?,
+                    );
+                    (tokens, voxels, slots, seated, false, riding)
+                } else if seats == net::Seats::Neither {
+                    let (context, set) = least(tokens, &voxels)?;
+                    return Err(Fault::Card(format!(
+                        "{room_line}: neither fit leaves the pool what one working set takes of it \
+                     to start: one sequence at a {context}-token context takes {} MiB ({} \
+                     chunks, in {} MiB map units), and the stated fit leaves {} MiB beside \
+                     its {tokens}-token top, the uniform fit's {} MiB; {}{} MiB more of the card seats it",
+                        mib(set.bytes),
+                        set.chunks,
+                        mib(unit),
+                        mib(ours.room),
+                        mib(claimed),
+                        if boot.context_declared {
+                            ""
+                        } else {
+                            "a shorter context, or "
+                        },
+                        mib(set.bytes.saturating_sub(ours.room)).max(1),
+                    )));
+                } else {
+                    let silent = net::silent(&boot.trace);
+                    let silent_passes: Vec<&WholePass> = (silent_passes.iter())
+                        .filter(|pass| pass.stated.is_none())
+                        .collect();
+                    let lower = if !silent_passes.is_empty()
+                        && silent_pass_nets(tokens, net_tokens, boot.context)
+                    {
+                        let classes: Vec<String> = silent_passes
+                            .iter()
+                            .map(|pass| format!("class {}", pass.class))
+                            .collect();
+                        Some(format!(
+                            "{} fire a token pass whole stating neither its lanes nor its length, which \
+                     its {tokens} token top, under the uniform fit's {net_tokens}, could refuse",
+                            classes.join(", ")
+                        ))
+                    } else if silent.is_empty() {
+                        net::worse(&ours, &uniform, bar)
+                            .map(|lower| format!("it serves less than the uniform fit: {lower}"))
+                    } else {
+                        Some(format!(
+                            "its program states no rows a lane of {}, so what a request is refused on \
+                     there is not compared",
+                            silent.join(", ")
+                        ))
+                    };
+                    match lower {
+                        None => (tokens, voxels, slots, seated, false, riding),
+                        Some(lower) => {
+                            tracing::warn!(
+                                "the stated fit is not taken: {lower}; this load is served the uniform fit, \
+                         every voxel class at {r} rows beside a {} token top",
+                                net_tokens
+                            );
+                            (
+                                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                            )
+                        }
+                    }
+                }
+            }
+            (
+                Err(Fault::Card(why)),
+                Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
+            ) => {
+                let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+                if net::seats(None, uniform_held, boot.context) == net::Seats::Neither {
+                    let (context, set) = least(net_tokens, &net_voxels)?;
+                    return Err(Fault::Card(format!(
+                        "{why}; and the uniform fit leaves the pool {} MiB, under the {} MiB \
+                     one sequence at a {context}-token context takes of it to start ({} chunks, \
+                     in {} MiB map units); {}{} MiB more of the card seats it",
+                        mib(claimed),
+                        mib(set.bytes),
+                        set.chunks,
+                        mib(unit),
+                        if boot.context_declared {
+                            ""
+                        } else {
+                            "a shorter context, or "
+                        },
+                        mib(set.bytes.saturating_sub(claimed)).max(1),
+                    )));
+                }
+                tracing::warn!(
+                    "the stated fit refuses this card where the uniform fit fits ({why}); this load is \
+                 served the uniform fit, every voxel class at {r} rows beside a {} \
+                 token top",
+                    net_tokens
+                );
+                (
+                    net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+                )
+            }
+            (Ok((tokens, voxels, classes, seated)), None) => {
+                let (voxels, slots, _) = served_of(
+                    tokens,
+                    voxels,
+                    &working,
+                    after_weights,
+                    &classes,
+                    &seated,
+                    None,
+                    riding,
+                );
+                (tokens, voxels, slots, seated, false, riding)
+            }
+            (Err(fault), _) => return Err(fault),
+        };
+        if refits_at_widest(cut, net_taken) {
+            tracing::warn!(
+                "the stated fit at the token rule's top of {tokens} is not taken (the uniform fit \
+             serves more, or it refuses the card): the stated fit at the widest rung the room \
+             holds is fitted and compared"
+            );
+            cut = false;
+            own_top = at_run(top_of(false, false), false);
+            continue;
+        }
+        if !net_taken && derive_voxels && !boot.trace.caches.is_empty() {
+            tracing::info!(
+                "the stated fit is taken at a {tokens}-token top, {}",
+                if cut {
+                    "the token rule's"
+                } else {
+                    "the widest rung the room holds"
+                }
+            );
+        }
+        break (
+            tokens, voxels, slots, seated, net_taken, text, weighed, banks,
+        );
+    };
+    let (mut weighed, banks) = match net_top {
+        Some((_, weighed, _, banks, _)) if net_taken => (weighed, banks),
+        _ => (weighed, banks),
+    };
+    if let Some(weighed) = weighed.as_mut() {
+        weighed.fire_top = weighed.fire_top.min(tokens);
+    }
+    // (the classes a seated lane is read by, and the pass no fire cuts:
+    // the floor the refit keeps the top to, below)
+    // (none where the uniform fit is taken: it is cut as a token load is)
+    let read_by = if derive_voxels && voxels.is_some() && !net_taken {
+        let (classes, uncut, ..) = classes_at(tokens)?;
+        Some((classes, uncut))
+    } else {
+        None
+    };
     if tokens != asked_tokens {
         boot.budget = budget_at(tokens);
     }
     boot.voxels = voxels;
-    if let Some(room) = cache_room {
-        boot.slots = poem_compiler::fit_frame_slots(
-            &boot.trace,
-            boot.voxels.as_mut(),
-            room,
-            engine::fit::least_state_slots(1),
-            boot.runahead.frames_in_flight,
-        );
+    boot.slots = slots;
+    for (id, stated, seated) in seated {
+        // (a seat under one lane of what the program states: the largest
+        // request it carries, said once at boot)
+        if let (Some(lane), Some(most)) = (stated.most(), seated.most())
+            && most < lane
+            && !matches!(seated, poem_ir::RowCount::Tiled { .. })
+        {
+            tracing::warn!(
+                "input `{}` is seated {most} voxels a lane, under the {lane} one lane of its \
+                 program states: the largest request it carries is {most}, and one past it is \
+                 refused",
+                boot.trace.inputs[id].name,
+            );
+        }
+        boot.trace.inputs[id].rows = Some(seated);
     }
+    // The fewest rows the top keeps where the refit cuts it once the
+    // weights are down: what a lane of the inputs as seated fires (its
+    // patches and the text riding beside them), a row for each lane, the
+    // pass no fire cuts; the seats are of this top, so a top cut under it
+    // would fire none of what they state.
+    let least = read_by.map_or(0, |(classes, uncut)| {
+        let patches = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+        seats_floor(tokens, boot.budget.max_lanes, uncut, patches, text)
+    });
     let budgets = Budgets {
         tokens: boot.budget.clone(),
         patches: boot.patches.clone(),
@@ -910,8 +2288,23 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             Some(&poem_compiler::ClassOrder::Identity),
         )?
     } else {
-        poem_compiler::compile_axes(&boot.trace, &budgets, &profile)?
+        poem_compiler::compile_axes_remembering(&boot.trace, &budgets, &profile, &carves)?
     };
+    if boot.voxels.is_some() {
+        let rows: Vec<String> = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[])
+            .classes
+            .iter()
+            .enumerate()
+            .filter_map(|(class, lane)| {
+                lane.voxel_rows.map(|rows| format!("class {class}: {rows}"))
+            })
+            .collect();
+        tracing::info!(
+            "each voxel class's rows a fire carries at the rung of {}: {}",
+            compiled.max_voxels,
+            rows.join(", ")
+        );
+    }
     if boot.knobs.diagnostics.arm_trace {
         let mut streams: std::collections::BTreeMap<u32, Vec<String>> =
             std::collections::BTreeMap::new();
@@ -982,6 +2375,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
+        least,
+        netted: net_taken,
         banks_beside: banks > 0,
         device,
         engine,
@@ -1030,6 +2426,9 @@ impl Shell {
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            anchor_run,
+            least,
+            netted,
             banks_beside,
             mut device,
             engine,
@@ -1113,21 +2512,14 @@ impl Shell {
                 },
             )?,
         };
-        let paging = Paging::of(boot.page_size, boot.context, boot.slots, pages)?
-            .windowed(
-                crate::store::window_of(&boot.trace)?,
-                boot.budget.max_tokens,
-            )
-            .seated(boot.budget.max_lanes)
-            .spare(engine.window_spare);
-        // A class attending both ways decodes its planes over all its rows once, at load.
-        let decoding = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Weight(w)
-                if crate::weights::decodes_at_load(&boot.trace.params[*w as usize]))
-        });
-        let decode_dense = crate::exports::wide_classes(&boot.trace, &compiled)
-            .iter()
-            .any(|class| decoding.contains(class));
+        let paging = pool_paging(
+            (boot.page_size, boot.context, boot.slots, pages),
+            crate::store::window_of(&boot.trace)?,
+            boot.budget.max_tokens,
+            boot.budget.max_lanes,
+            engine.window_spare,
+        )?;
+        let decode_dense = decodes_dense(&boot.trace, &compiled);
         let decoded_dense = if decode_dense {
             crate::weights::decoded_dense_bytes(&boot.trace)
         } else {
@@ -1261,6 +2653,7 @@ impl Shell {
             &asked,
             ceiling,
             banks_beside,
+            least,
         )?;
         let paging = paging
             .windowed(
@@ -1595,17 +2988,7 @@ impl Shell {
         }
         let predicate = crate::store::rs::Predicate::reserve(
             boot.budget.max_lanes,
-            crate::store::rs::snapshots(&boot.trace, |k_dim| {
-                #[cfg(not(feature = "rocm"))]
-                {
-                    crate::kernels_cuda::ssm::gdn_lands_snapshots(device.ctx(), k_dim)
-                }
-                #[cfg(feature = "rocm")]
-                {
-                    let _ = k_dim;
-                    true
-                }
-            }) > 0,
+            snapshots_of(&boot.trace, &device) > 0,
             pools.ids_a_lane(),
         )?;
         pools.seat_tables(
@@ -1663,13 +3046,9 @@ impl Shell {
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {
-                let class_patches = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[])
-                    .classes
-                    .into_iter()
-                    .map(|c| c.patch)
-                    .collect();
+                let classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &[]);
                 Some(crate::voxels::Store::reserve(
-                    crate::voxels::Seat::of(&boot.trace, ladder).with_class_patches(class_patches),
+                    crate::voxels::Seat::of(&boot.trace, ladder).with_classes(&classes),
                 )?)
             }
             _ => None,
@@ -2127,7 +3506,149 @@ impl Shell {
                 "pre-warmed and ABI-verified size-walk lazy kernels via chunked batch JIT"
             );
         }
+        // A voxel load's fit counted the slabs its walk lays, by name. Where
+        // the walk asks more of one than the fit's ledger counted (or asks
+        // one the fit never priced), the slab is laid at the larger and the
+        // boot says so once, naming both: the cache rows the fit left take
+        // the difference, and the card's fit refuses only where they cannot.
+        let mut past_ledger: Vec<(&'static str, u64, u64)> = Vec::new();
+        if boot.voxels.is_some()
+            && let Some(walked) = &walked
+        {
+            let ledger = voxel_ledger(
+                &shell.trace,
+                &shell.compiled,
+                &shell.budgets,
+                &shell.packs,
+                kernels_of(&shell.device, anchor_run),
+                shell.rs_snapshots(),
+                &room::Asked::default(),
+            );
+            past_ledger = walk_past_ledger(&walked.slabs, &ledger);
+            let unpriced = unpriced_slabs(&walked.slabs, &counted_slabs(&shell.trace));
+            for &(name, laid, counted) in &past_ledger {
+                if unpriced.contains(&name) {
+                    tracing::warn!(
+                        "slab `{name}`: the size-only walk laid {laid} bytes, which the voxel \
+                         fit does not count: its dispatch states no scratch \
+                         (`crate::dispatch::stated_scratch`); laid at what the walk asked"
+                    );
+                } else {
+                    tracing::warn!(
+                        "slab `{name}`: the size-only walk laid {laid} bytes, the voxel fit's \
+                         ledger counted {counted}; laid at the larger"
+                    );
+                }
+            }
+            for (name, laid, counted) in walk_short_of_ledger(&walked.slabs, &ledger) {
+                tracing::info!(
+                    "slab `{name}`: the size-only walk laid {laid} bytes of the {counted} the \
+                     voxel fit's ledger counts at the fit's ceilings ({:.3}x)",
+                    laid as f64 / counted.max(1) as f64,
+                );
+            }
+            tracing::info!(
+                "the voxel fit's ledger counts {} MiB of scratch; the walk laid {} MiB of it",
+                ledger.values().sum::<u64>() >> 20,
+                walked
+                    .slabs
+                    .iter()
+                    .map(|(_, bytes)| *bytes as u64)
+                    .sum::<u64>()
+                    >> 20,
+            );
+        }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
+        // (a host build lays no slab: which fit is taken changes nothing there)
+        #[cfg(not(feature = "device"))]
+        let _ = netted;
+        // A voxel load lays each slab at what its fit's ledger counts of it,
+        // not at what the walk's synthetic fires asked: the fit admits fires
+        // past them, up to its ceilings, and each finds its scratch laid.
+        #[cfg(feature = "device")]
+        let placed = match placed {
+            Some(placed) if boot.voxels.is_some() && !netted => {
+                let slabs = voxel_slabs(
+                    &shell.trace,
+                    &shell.compiled,
+                    &shell.budgets,
+                    &shell.packs,
+                    kernels_of(&shell.device, anchor_run),
+                    shell.rs_snapshots(),
+                    &room::Asked::default(),
+                );
+                let streams: Vec<usize> = std::iter::once(shell.device.stream())
+                    .chain(shell.device.side_streams())
+                    .map(<*mut core::ffi::c_void>::addr)
+                    .collect();
+                let walked_bytes: usize = placed.iter().map(|(_, bytes)| bytes).sum();
+                let strays: std::collections::BTreeSet<(&str, usize)> = (placed.iter())
+                    .filter(|(key, _)| {
+                        key.region == crate::kernels_cuda::jit::ctx::NO_REGION
+                            && !streams.contains(&key.scope)
+                    })
+                    .map(|(key, _)| (key.name, key.scope))
+                    .collect();
+                if !strays.is_empty() {
+                    tracing::warn!(
+                        "stream slab(s) walked on a stream the load does not name \
+                         (name, stream): {strays:x?}; streams {streams:x?}"
+                    );
+                }
+                let walked_slabs = placed.clone();
+                let laid = placed_at_ledger(placed, &slabs, &streams);
+                // (a slab its kernel runs in pieces of is laid at its count,
+                // short of what the walk's fires asked: the only slab laid
+                // below its walk)
+                let short: Vec<(&str, usize, usize, usize)> = (walked_slabs.iter().zip(&laid))
+                    .filter(|((key, walked), (_, laid))| {
+                        crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(&key.name)
+                            && laid < walked
+                    })
+                    .map(|((key, walked), (_, laid))| (key.name, key.scope, *laid, *walked))
+                    .collect();
+                // (each by name: what is laid, what the walk asked, and the
+                // most pieces a product the walk ran in one runs in)
+                for &(name, stream, laid, asked) in &short {
+                    tracing::info!(
+                        "slab `{name}` on stream {stream:#x}: laid {laid} bytes, the walk asked \
+                         {asked}; a product the walk ran in one runs in up to {} pieces",
+                        asked.div_ceil(laid.max(1)),
+                    );
+                }
+                let in_pieces: usize = (short.iter())
+                    .map(|&(_, _, laid, asked)| asked - laid)
+                    .sum();
+                tracing::info!(
+                    "the voxel fit's slabs laid at its ledger: {} MiB, the walk asked {} MiB, \
+                     of which {} MiB run in pieces past what is laid",
+                    laid.iter().map(|(_, bytes)| bytes).sum::<usize>() >> 20,
+                    walked_bytes >> 20,
+                    in_pieces >> 20,
+                );
+                let against = laid_against_ledger(&laid, &slabs);
+                for &(name, laid, counted) in &against {
+                    if !past_ledger.iter().any(|&(past, ..)| past == name) {
+                        tracing::warn!(
+                            "slab `{name}`: laid {laid} bytes, the voxel fit's ledger counts \
+                             {counted}"
+                        );
+                    }
+                }
+                // (a debug build holds the walk to the ledger where the
+                // ledger prices a slab: one laid apart from its count is a
+                // miscount, never served quietly; one it prices none of is
+                // warned of above, and `counted_slabs` holds CUDA's to it)
+                let miscounted = room::priced_miscounts(&against);
+                debug_assert!(
+                    miscounted.is_empty(),
+                    "slab(s) laid apart from what the voxel fit's ledger counts of them \
+                     (name, laid, counted): {miscounted:?}"
+                );
+                Some(laid)
+            }
+            placed => placed,
+        };
         let workspace = placed.as_ref().map_or(0, |placed| {
             crate::kernels_cuda::jit::Slabs::placed_bytes(placed) as u64
         });
@@ -2193,7 +3714,26 @@ impl Shell {
             }
             fitted => fitted,
         }
-        .map_err(|why| shell.expert_staging.short(why))?;
+        .map_err(|why| shell.expert_staging.short(why))
+        .map_err(|why| {
+            // (what the walk laid past the voxel fit's ledger is part of
+            // what the card fell short by)
+            let past: u64 = past_ledger
+                .iter()
+                .map(|&(_, laid, counted)| laid - counted)
+                .sum();
+            let named = |why: String| {
+                format!(
+                    "{why}; of it, {past} bytes the size-only walk laid past the voxel fit's \
+                     ledger (name, laid, counted): {past_ledger:?}"
+                )
+            };
+            match why {
+                Fault::Residency(why) if past > 0 => Fault::Residency(named(why)),
+                Fault::Card(why) if past > 0 => Fault::Card(named(why)),
+                why => why,
+            }
+        })?;
         // Arming measures what the bodies take where no record (the home's
         // or a committed one) held it.
         if shell.records_bodies() && !shell.bodies_from_record {
@@ -2408,6 +3948,15 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// The run the unfused leg's products are laid at a stream
+    /// ([`room::Kernels::anchor_run`]).
+    pub(super) anchor_run: u64,
+    /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
+    /// the inputs as seated fire a lane; 0 for a load seating none.
+    pub(super) least: u32,
+    /// The load is served the uniform fit: its slabs are laid as its walk
+    /// asks.
+    pub(super) netted: bool,
     /// Whether the routed banks the weight cache takes are held beside the
     /// fires ([`room::beside`]), or streamed, the fires sized in the room
     /// as it is.
@@ -2443,6 +3992,1044 @@ pub(super) struct Baked {
     pub(super) timed_at_open: Vec<String>,
     pub(super) desugared_single_token: Option<u8>,
     pub(super) desugared_lane_tokens: bool,
+}
+
+/// The widest run under `most`, halving from `most / 2` to no narrower
+/// than `least`, at which `seats` holds; `None` where none does. A
+/// narrower run never seats less: its slab takes less of the room the
+/// classes are seated from. So `least` is asked first, and where it does
+/// not seat, none does, and nothing wider is asked; where it does, the
+/// widest from `most / 2` down that seats is found.
+fn widest_seating(most: u64, least: u64, mut seats: impl FnMut(u64) -> bool) -> Option<u64> {
+    if most <= least || !seats(least) {
+        return None;
+    }
+    let mut run = most;
+    while run > least.saturating_mul(2) {
+        run = (run / 2).max(least);
+        if seats(run) {
+            return Some(run);
+        }
+    }
+    Some(least)
+}
+
+/// A class a derived voxel rung fits to its own cost: its growth (its
+/// widest voxel value over its input), its floor ([`clip_floor`], raised
+/// to the uniform seat by [`held_to`]) and,
+/// where its tokens are patches of its voxels, its patch volume.
+#[derive(Clone, Debug)]
+struct VoxelClass {
+    class: usize,
+    growth: (u32, u32),
+    floor: u32,
+    /// What a fire of it reads, as its program states it.
+    need: Option<poem_exec::feeds::VoxelNeed>,
+    /// The voxel input it reads, by name.
+    input: String,
+    /// The voxel inputs it reads, by id (the program's `inputs`): a
+    /// reading stating an input of the same name otherwise reads another.
+    read: Vec<usize>,
+}
+
+/// The whole of a lane's stated need, as a share's denominator.
+const LANE_SCALE: u64 = 1 << 16;
+
+/// The fewest tokens a voxel load's fire top holds of a profile's `tokens`,
+/// never traded for a voxel's room: a row for each of the `lanes` it
+/// admits (a kv cache's prefill is cut to them, every lane stepping at
+/// once), and the token pass no fire cuts (`uncut`, [`uncut_tokens`]).
+fn fire_floor(tokens: u32, lanes: u32, uncut: u32) -> u32 {
+    tokens.min(lanes.max(uncut))
+}
+
+/// What else a fire of `compiled` at `lanes` and a `tokens` top takes once
+/// the weights are down and arming has fired it, which neither voxel plan's
+/// working set counts: the planes its dense gemms decode (bounded by their
+/// stated formats), the readout's indices (eight bytes a lane and row) and
+/// the recurrences' extended run ([`crate::store::rs::extended_run_bytes`]).
+fn fit_extras(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    lanes: u32,
+    tokens: u32,
+) -> Result<u64> {
+    let tiles = (room::decoded_weight_planes(
+        trace,
+        compiled,
+        room::stated_elements(trace, decodes_dense(trace, compiled)),
+    )
+    .iter())
+    .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
+    .fold(0, u64::saturating_add);
+    Ok(tiles
+        .saturating_add(readout_indices(lanes, tokens))
+        .saturating_add(crate::store::rs::extended_run_bytes(trace, tokens)?))
+}
+
+/// The readout's indices a fire of `lanes` at a `tokens` top lays: eight
+/// bytes a lane and row.
+fn readout_indices(lanes: u32, tokens: u32) -> u64 {
+    u64::from(lanes)
+        .saturating_mul(u64::from(tokens))
+        .saturating_mul(8)
+}
+
+/// Whether `compiled` decodes its dense planes whole at load: a class
+/// attending both ways decodes its planes over all its rows once.
+fn decodes_dense(trace: &poem_ir::Trace, compiled: &CompiledModel) -> bool {
+    let decoding = poem_exec::feeds::classes_reading(trace, compiled, |def| {
+        matches!(def, poem_ir::Def::Weight(w)
+            if crate::weights::decodes_at_load(&trace.params[*w as usize]))
+    });
+    (crate::exports::wide_classes(trace, compiled).iter()).any(|class| decoding.contains(class))
+}
+
+/// The paging the state pool lays (`(page_size, context, slots, pages)`):
+/// its windowed rows read through `window`, a fire of `tokens` rows past
+/// it, `lanes` seated, a spare windowed page a lane where `spare`. What a
+/// fit counts one working set at ([`crate::store::least_sequence_backed`])
+/// is the pool's own: a sliding layer at its window, its record beside.
+fn pool_paging(
+    (page_size, context, slots, pages): (u32, u32, u32, u64),
+    window: Option<u32>,
+    tokens: u32,
+    lanes: u32,
+    spare: bool,
+) -> Result<Paging> {
+    Ok(Paging::of(page_size, context, slots, pages)?
+        .windowed(window, tokens)
+        .seated(lanes)
+        .spare(spare))
+}
+
+/// Whether a voxel load whose tokens a fire may cut takes the token rule's
+/// `top`: where that holds `floor` (what no fire of it cuts, [`seats_floor`]:
+/// each lane whole as its program states it) and no voxel input of it is
+/// seated from what the top or the room leaves (`RowCount::Unbounded`),
+/// whose seat a narrower top would cut.
+fn takes_token_top(top: u32, floor: u32, inputs: &[poem_ir::GuestInput]) -> bool {
+    top >= floor && !(inputs.iter()).any(|input| input.rows == Some(poem_ir::RowCount::Unbounded))
+}
+
+/// Whether the stated fit at the token rule's top (`cut`), not taken
+/// beside the uniform fit (`uniform_taken`: it serves less, or refuses the
+/// card), is fitted again at the widest rung the room holds before the
+/// uniform fit is served: the token top is a candidate, and costs no load
+/// its stated fit.
+fn refits_at_widest(cut: bool, uniform_taken: bool) -> bool {
+    cut && uniform_taken
+}
+
+/// The fewest rows a fire top of `tokens` keeps for the inputs as seated:
+/// its [`fire_floor`], and a lane of them (`patches`, [`lane_tokens`] at
+/// the whole of the seats, and the `text` riding beside them; none where a
+/// lane's tokens are unbounded), never past the top itself.
+fn seats_floor(tokens: u32, lanes: u32, uncut: u32, patches: u64, text: u64) -> u32 {
+    let lane = match patches {
+        0 => 0,
+        patches => patches.saturating_add(text),
+    };
+    fire_floor(tokens, lanes, uncut)
+        .max(u32::try_from(lane).unwrap_or(u32::MAX))
+        .min(tokens)
+}
+
+/// The share `k / LANE_SCALE` of a lane's stated needs a voxel load seats
+/// and its fire top, of `rungs` (each at least its [`fire_floor`]), where
+/// `holds(rung, k)` says the room holds every class at share `k` beside a
+/// fire of `rung` tokens and a lane at share `k` fires `lane_tokens(k)`.
+/// One lane's voxels whole outrank a wider top: the share is the widest the
+/// narrowest rung a lane of it fires at holds, and the top the widest rung
+/// that holds them whole, or short of the whole that narrowest rung. A load
+/// stating no lane's own seats it whole beside the widest rung that holds.
+fn share_and_top(
+    rungs: &[u32],
+    per_lane: bool,
+    lane_tokens: &(dyn Fn(u64) -> u64 + Sync),
+    holds: impl Fn(u32, u64) -> bool + Sync,
+) -> (u64, Option<u32>) {
+    let at_rung = |k: u64| {
+        let wanted = lane_tokens(k);
+        rungs
+            .iter()
+            .copied()
+            .find(|&rung| u64::from(rung) >= wanted)
+    };
+    let share = if per_lane {
+        widest_lane_share(|k| at_rung(k).is_some_and(|rung| holds(rung, k)))
+    } else {
+        LANE_SCALE
+    };
+    let top = if share < LANE_SCALE {
+        at_rung(share).or_else(|| rungs.first().copied())
+    } else {
+        split_top(rungs, |rung| holds(rung, share))
+    };
+    (share, top)
+}
+
+/// The widest of `rungs` (ascending) that `holds`, the narrowest where none
+/// does ([`poem_compiler::split_tokens_and_voxels`]'s answer), its rungs
+/// asked several a round ([`widest_holding`]).
+fn split_top(rungs: &[u32], holds: impl Fn(u32) -> bool + Sync) -> Option<u32> {
+    let &first = rungs.first()?;
+    // (place `i` the rung before it, place 0 none: held by taking)
+    let len = u64::try_from(rungs.len()).unwrap_or(u64::MAX);
+    let at = widest_holding(0, len + 1, |i| {
+        usize::try_from(i - 1).is_ok_and(|i| holds(rungs[i]))
+    });
+    Some(match at {
+        0 => first,
+        at => rungs[usize::try_from(at - 1).unwrap_or(0)],
+    })
+}
+
+/// The widest `k` in `lo..hi` that `holds`, `lo` taken to hold and `hi` not,
+/// as a bisection finds it where `holds` is monotone (each holds to a point
+/// and none past it), but asking several points of the span a round side by
+/// side ([`side_by_side`]), as many as the host has cores (up to
+/// [`WAYS`]): each a fit's working set compiled and laid, so the rounds,
+/// not the points, are what a load waits for. One core asks one point a
+/// round, the bisection's own.
+fn widest_holding(mut lo: u64, mut hi: u64, holds: impl Fn(u64) -> bool + Sync) -> u64 {
+    let ways = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, WAYS);
+    let ways = u64::try_from(ways).unwrap_or(1);
+    while hi - lo > 1 {
+        let gap = hi - lo;
+        let asked = ways.min(gap - 1);
+        let points: Vec<u64> = (1..=asked).map(|i| lo + gap * i / (asked + 1)).collect();
+        let held = side_by_side(&points, |&k| holds(k));
+        for (&k, held) in points.iter().zip(held) {
+            if held {
+                lo = k;
+            } else {
+                hi = k;
+                break;
+            }
+        }
+    }
+    lo
+}
+
+/// The most points [`widest_holding`] asks a round.
+const WAYS: usize = 15;
+
+/// The widest common scale `s` in (0, 1] whose working set `bytes_at(s)`
+/// keeps within `room`, as [`poem_compiler::scale_within`] bisects it
+/// (`2^-SCALE_PROBES` apart, 0 where none fits), its probes asked several
+/// a round ([`widest_holding`]).
+fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64 + Sync) -> f64 {
+    if bytes_at(1.0) <= room {
+        return 1.0;
+    }
+    let steps = 1u64 << poem_compiler::SCALE_PROBES;
+    let scale = |i: u64| i as f64 / steps as f64;
+    scale(widest_holding(0, steps, |i| bytes_at(scale(i)) <= room))
+}
+
+/// The widest share `k / LANE_SCALE` of the lanes' stated needs that
+/// `holds` (the room holds every class at it beside the token top): the
+/// whole where it holds that, else the widest below; 0 where none does.
+fn widest_lane_share(holds: impl Fn(u64) -> bool + Sync) -> u64 {
+    if holds(LANE_SCALE) {
+        return LANE_SCALE;
+    }
+    widest_holding(0, LANE_SCALE, holds)
+}
+
+/// The tokens one fire must hold of a lane seated at `share / LANE_SCALE`
+/// of its stated needs: the patches of every input a class attending
+/// patches reads (`PerToken(n, d)`, `n / d` voxels a token; a class
+/// attending only what another reads adds none), each at the
+/// most it states (by id: another reading's of the same name is another)
+/// at the share, all together, as a lane holds its picture and its
+/// references at once; and the pass that is never cut ([`uncut_pass`]),
+/// if more. 0 where a lane's tokens are unbounded: no class attends patches, none
+/// it reads states a most, or one reads an input stating nothing or that
+/// its release states no most (`unbounded()`: a clip of any length; read
+/// as stating nothing while the fit seats no lane of unbounded length).
+fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
+    use poem_exec::feeds::VoxelNeed;
+    // (each input a token class reads, at its densest tokens a voxel)
+    let mut read: Vec<(usize, u32, u32)> = Vec::new();
+    for c in classes {
+        let Some(VoxelNeed::PerToken(n, d)) = c.need else {
+            continue;
+        };
+        for &id in &c.read {
+            match read.iter_mut().find(|(at, ..)| *at == id) {
+                Some(held)
+                    if u64::from(d) * u64::from(held.1) > u64::from(held.2) * u64::from(n) =>
+                {
+                    (held.1, held.2) = (n, d);
+                }
+                Some(_) => {}
+                None => read.push((id, n, d)),
+            }
+        }
+    }
+    let mut tokens: u128 = 0;
+    for (id, n, d) in read {
+        let rows = inputs.get(id).and_then(|input| input.rows);
+        // (one whose release states no most, `unbounded()`, the fit reads
+        // as stating nothing while it seats no lane of unbounded length)
+        let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
+            return uncut_pass(inputs, share);
+        };
+        tokens += (u128::from(at_share(u64::from(most), share)) * u128::from(d))
+            .div_ceil(u128::from(n.max(1)));
+    }
+    u64::try_from(tokens)
+        .unwrap_or(u64::MAX)
+        .max(uncut_pass(inputs, share))
+}
+
+/// The widest token pass no fire cuts: a class whose program states its
+/// token pass is never cut (`arm.tokens(lanes = k)`: a prompt a
+/// bidirectional encoder reads, plbert, a text encoder) reads its `k` lanes
+/// whole together, each as many tokens as its position table has rows or
+/// its program states the pass's length (plbert's 512, T5's 512), no more
+/// than the load's `context`; a pass bounded by neither floors only its `k`
+/// lanes, never the context. 0 where none states one (a causal prefill over
+/// a kv cache is cut).
+fn uncut_tokens(classes: &poem_ir::LaneClasses, context: u32) -> u32 {
+    (classes.classes.iter())
+        .filter(|class| class.voxel_rows.is_none())
+        .filter_map(|class| class.whole)
+        .map(|whole| {
+            (whole.positions).map_or(whole.lanes, |rows| {
+                rows.min(context).saturating_mul(whole.lanes)
+            })
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The rows every voxel class holds at once at one rung, beside the asked
+/// top (`bytes` of a ladder at that rung): what a load seating each class
+/// at one row count, not its own, serves. At least the ladder's clips.
+fn uniform_seat(
+    room: u64,
+    ladder: &poem_compiler::VoxelLadder,
+    bytes: impl Fn(&poem_compiler::VoxelLadder) -> u64,
+) -> u32 {
+    poem_compiler::voxels_within(room, ladder.max_clips, |rows| {
+        bytes(&ladder.clone().at(rows))
+    })
+}
+
+/// What one fire's working set is laid of in a load's fit: its tokens, its
+/// voxel ladder (every field of it), whether the uniform fit's scratch is
+/// counted, and the run its products' slab is laid at.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LaidKey {
+    tokens: u32,
+    voxels: Option<(u32, Vec<u32>, u32, Vec<u32>)>,
+    net: bool,
+    anchor_run: u64,
+}
+
+impl LaidKey {
+    fn of(
+        tokens: u32,
+        voxels: &Option<poem_compiler::VoxelLadder>,
+        net: bool,
+        anchor_run: u64,
+    ) -> LaidKey {
+        LaidKey {
+            anchor_run,
+            tokens,
+            voxels: voxels.as_ref().map(|ladder| {
+                let poem_compiler::VoxelLadder {
+                    max_voxels,
+                    buckets,
+                    max_clips,
+                    class_rows,
+                } = ladder;
+                (*max_voxels, buckets.clone(), *max_clips, class_rows.clone())
+            }),
+            net,
+        }
+    }
+}
+
+/// A token class a request's pass fires whole: it reads token or row
+/// inputs, attends and reads no kv (nothing it reads carries over to a next
+/// pass, so no fire cuts it, causal or not), and states neither its lanes
+/// (`arm.tokens(lanes = k)`) nor a position table's rows. `rows`: it reads
+/// a row input, a picture's text riding in its denoiser's fire beside the
+/// patches (a denoiser's `context`); `stated`: the most a row input it reads
+/// states (`rows = most(n)`, `most(n, multiple = m)`), its longest pass,
+/// by name. One stating none
+/// is silent: under a narrower top than the uniform fit's it could be
+/// refused where the uniform fit serves it, and [`net::worse`] would not
+/// see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WholePass {
+    class: usize,
+    rows: bool,
+    stated: Option<(String, u32)>,
+}
+
+fn whole_passes(
+    trace: &poem_ir::Trace,
+    plan: &CompiledModel,
+    classes: &poem_ir::LaneClasses,
+) -> Vec<WholePass> {
+    use poem_ir::{Def, InputAxis, Operation, RuntimeInput};
+    let row_input = |def: &Def| match def {
+        Def::Input(RuntimeInput::Guest {
+            id,
+            axis: InputAxis::Row,
+            ..
+        }) => Some(*id as usize),
+        _ => None,
+    };
+    let reads = poem_exec::feeds::classes_reading(trace, plan, |def| {
+        matches!(def, Def::Input(RuntimeInput::Tokens)) || row_input(def).is_some()
+    });
+    let beside = patches_read_beside(trace, classes);
+    let rows = poem_exec::feeds::classes_reading(trace, plan, |def| {
+        row_input(def).is_some_and(|id| beside.contains(&id))
+    });
+    // each row input stating its most, and the classes reading it
+    let stated: Vec<(String, u32, poem_ir::check::classes::ClassSet)> = (trace.inputs.iter())
+        .enumerate()
+        .filter_map(|(id, input)| {
+            let most = match input.rows? {
+                poem_ir::RowCount::Exact(n) => n,
+                rows => rows.most()?,
+            };
+            let readers =
+                poem_exec::feeds::classes_reading(trace, plan, |def| row_input(def) == Some(id));
+            Some((format!("`{}`", input.name), most, readers))
+        })
+        .collect();
+    let attends =
+        poem_exec::feeds::classes_running(trace, plan, |op| matches!(op, Operation::Attn(_)));
+    let tabled = poem_exec::feeds::classes_running(trace, plan, |op| {
+        matches!(op, Operation::Gather(poem_ir::Gather::Embed { ids, .. })
+        if matches!(
+            trace.values.get(ids.0 as usize).map(|value| &value.def),
+            Some(Def::Input(RuntimeInput::Positions))
+        ))
+    });
+    (classes.classes.iter().enumerate())
+        .filter(|(class, lane)| {
+            reads.contains(*class)
+                && attends.contains(*class)
+                && !lane.reads_kv
+                && lane.voxel_rows.is_none()
+                && lane.whole.is_none()
+                && !tabled.contains(*class)
+        })
+        .map(|(class, _)| WholePass {
+            class,
+            rows: rows.contains(class),
+            stated: (stated.iter())
+                .filter(|(.., readers)| readers.contains(class))
+                .map(|(name, most, _)| (name.clone(), *most))
+                .max_by_key(|(_, most)| *most),
+        })
+        .collect()
+}
+
+/// The row inputs whose rows ride in a fire of a picture's patches: each
+/// whose values reach an op a voxel class runs (a denoiser's `context`,
+/// attended beside or across its patches in its lane). A row input read in
+/// a pass of its own (a mask decoder's `image` embedding, read in no
+/// voxel class's fire) rides beside no patches, whatever else the program
+/// reads.
+fn patches_read_beside(trace: &poem_ir::Trace, classes: &poem_ir::LaneClasses) -> Vec<usize> {
+    use poem_ir::{Def, InputAxis, Operands as _, RuntimeInput, ValueId};
+    let voxel_words: Vec<u64> = (classes.classes.iter())
+        .filter(|class| class.voxel_rows.is_some())
+        .flat_map(|class| class.words.iter().copied())
+        .collect();
+    let rows: Vec<usize> = (trace.values.iter())
+        .filter_map(|value| match value.def {
+            Def::Input(RuntimeInput::Guest {
+                id,
+                axis: InputAxis::Row,
+                ..
+            }) => Some(id as usize),
+            _ => None,
+        })
+        .collect();
+    let mut operands: Vec<ValueId> = Vec::new();
+    (rows.into_iter())
+        .filter(|&id| {
+            let mut reached = vec![false; trace.values.len()];
+            for (at, value) in trace.values.iter().enumerate() {
+                reached[at] = matches!(value.def, Def::Input(RuntimeInput::Guest { id: of, axis: InputAxis::Row, .. }) if of as usize == id);
+            }
+            // (a merge reaches what any of its arms reaches)
+            fn holds(trace: &poem_ir::Trace, reached: &[bool], value: ValueId) -> bool {
+                let at = value.0 as usize;
+                reached.get(at).copied().unwrap_or(false)
+                    || matches!(trace.values.get(at).map(|value| &value.def), Some(Def::Merge(arms))
+                        if arms.iter().any(|&(arm, _)| holds(trace, reached, arm)))
+            }
+            trace.nodes.iter().any(|node| {
+                operands.clear();
+                node.op.inputs(&mut operands);
+                if !operands.iter().any(|&value| holds(trace, &reached, value)) {
+                    return false;
+                }
+                if voxel_words.iter().any(|&word| node.guard.holds(word)) {
+                    return true;
+                }
+                operands.clear();
+                node.op.outputs(&mut operands);
+                for value in &operands {
+                    if let Some(reached) = reached.get_mut(value.0 as usize) {
+                        *reached = true;
+                    }
+                }
+                false
+            })
+        })
+        .collect()
+}
+
+/// The rows a whole lane's text adds to its fire beside its patches: where
+/// its text rides in the denoiser's fire (a [`WholePass`] reading a row
+/// input), the most that input states, else every text's length
+/// (`lengths`: each stated, else the served context) summed; one lane's (a
+/// guided pair the driver fires apart where together they do not fit).
+/// Nothing where no text rides in it, or none is read whole.
+fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
+    let riding: Vec<&WholePass> = passes.iter().filter(|pass| pass.rows).collect();
+    if riding.is_empty() {
+        return 0;
+    }
+    let stated = (riding.iter())
+        .filter_map(|pass| pass.stated.as_ref().map(|(_, most)| u64::from(*most)))
+        .max();
+    stated
+        .or_else(|| lengths.map(|lengths| lengths.iter().map(|&length| u64::from(length)).sum()))
+        .unwrap_or(0)
+}
+
+/// The rows a whole lane's text adds to its fire beside its patches: where
+/// every text encoder is read whole, what [`riding_rows`] counts (their
+/// stated lengths); where one keeps kv ([`denoiser_text`]: a decoder
+/// encoder alone, or one beside an encoder read whole), the prompts
+/// [`picture_prompts`] counts for one picture, summed: the others'
+/// lengths and its own rows. Nothing where no text rides.
+fn lane_text(
+    lengths: Option<&[u32]>,
+    passes: &[WholePass],
+    text: Option<Option<u32>>,
+    context: u32,
+) -> u64 {
+    match text {
+        None => riding_rows(lengths, passes),
+        Some(_) => (picture_prompts(lengths.map(<[u32]>::to_vec), text, context).iter())
+            .flatten()
+            .map(|&rows| u64::from(rows))
+            .sum(),
+    }
+}
+
+/// The text a picture's denoiser reads beside its patches through a text
+/// encoder that keeps kv, its length stated nowhere but by the denoiser's
+/// input: where a class reading voxels also reads a row input (its prompt,
+/// attended beside the patches in one fire) and a class reading no voxels
+/// and read whole by no pass keeps kv, the most any such input states
+/// (`None` where none states
+/// one). `None` where every text encoder is read whole (its lengths are
+/// the prompt), or no such class reads text: a program reading
+/// pictures as patches of its own sequence, or none at all. (Which encoder
+/// feeds which row input the trace does not say; one keeping kv at all is
+/// what tells them apart.)
+fn denoiser_text(
+    trace: &poem_ir::Trace,
+    plan: &CompiledModel,
+    classes: &poem_ir::LaneClasses,
+) -> Option<Option<u32>> {
+    use poem_ir::{Def, InputAxis, RuntimeInput};
+    let kept = |class: &poem_ir::LaneClass| {
+        class.reads_kv && class.voxel_rows.is_none() && class.whole.is_none()
+    };
+    if !classes.classes.iter().any(kept) {
+        return None;
+    }
+    let denoisers: Vec<usize> = (classes.classes.iter().enumerate())
+        .filter(|(_, class)| class.voxel_rows.is_some())
+        .map(|(class, _)| class)
+        .collect();
+    let read: Vec<Option<u32>> = (trace.inputs.iter().enumerate())
+        .filter(|(id, _)| {
+            let readers = poem_exec::feeds::classes_reading(trace, plan, |def| {
+                matches!(def, Def::Input(RuntimeInput::Guest {
+                    id: input,
+                    axis: InputAxis::Row,
+                    ..
+                }) if *input as usize == *id)
+            });
+            denoisers.iter().any(|&class| readers.contains(class))
+        })
+        .map(|(_, input)| match input.rows? {
+            poem_ir::RowCount::Exact(n) => Some(n),
+            rows => rows.most(),
+        })
+        .collect();
+    (!read.is_empty()).then(|| read.into_iter().flatten().max())
+}
+
+/// The prompts each picture a fire carries, for the bar
+/// ([`net::pages_bar`]) and its whole lane ([`lane_text`]): each text an
+/// encoder reads whole at its length (`lengths`); and, where a text
+/// encoder keeps kv, so no pass of it is read whole, one more prompt at
+/// the rows its denoiser reads ([`denoiser_text`]): the most its row input
+/// states, else the served `context`. A program reading pictures as patches
+/// of its own sequence rides no text in a denoiser's fire: its bar stays
+/// the uniform plan's sequences at the context.
+fn picture_prompts(
+    lengths: Option<Vec<u32>>,
+    text: Option<Option<u32>>,
+    context: u32,
+) -> Option<Vec<u32>> {
+    match text {
+        None => lengths,
+        Some(most) => {
+            let mut prompts = lengths.unwrap_or_default();
+            prompts.push(most.map_or(context, |most| most.min(context)));
+            Some(prompts)
+        }
+    }
+}
+
+/// The rows a picture's text stating no length rides at in a whole lane's
+/// fire beside its `patches`: the `context`'s, past which no text
+/// encoder's sequence runs, where a rung holding both `seats` a whole lane;
+/// else what the widest rung seating a whole lane's patches leaves beside
+/// them, no more than the context, and never under [`LEAST_TEXT`] rows (or
+/// the context where less): a picture no prompt can go with is not served,
+/// so the lane's share gives way for the text and the largest picture is
+/// what seats beside it. `seats` holds at a rung or past none, so the rungs
+/// past the first that does not are not asked.
+fn riding_beside(
+    patches: u64,
+    context: u64,
+    rungs: &[u32],
+    mut seats: impl FnMut(u32) -> Result<bool>,
+) -> Result<u64> {
+    if let Some(&rung) = (rungs.iter()).find(|&&rung| u64::from(rung) >= patches + context)
+        && seats(rung)?
+    {
+        return Ok(context);
+    }
+    let mut rides = 0;
+    for &rung in rungs.iter().filter(|&&rung| u64::from(rung) >= patches) {
+        if !seats(rung)? {
+            break;
+        }
+        rides = (u64::from(rung) - patches).min(context);
+    }
+    Ok(rides.max(LEAST_TEXT.min(context)))
+}
+
+/// The rows a picture's text stating no length keeps beside its patches
+/// where the context's would not seat a whole lane ([`riding_beside`]):
+/// the sequence a picture's text encoder is cut to where it states one (a
+/// `max_sequence_length` of 512 rows, whatever its position table holds),
+/// so a prompt cut to it is served.
+const LEAST_TEXT: u64 = 512;
+
+/// Whether a load firing a pass whole that states no length of it is
+/// served the uniform fit: where its top is under the longest such pass
+/// the uniform fit serves, its top or the context, whichever is less (no
+/// lane of the uniform fit holds more rows than the context, kv or not).
+/// At that or more, no request the uniform fit serves is lost (a 512 top
+/// under the uniform fit's 65536 and a 40960 context: the uniform fit's; a
+/// 17867 top over a 4096 context: the stated fit's).
+fn silent_pass_nets(top: u32, uniform_top: u32, context: u32) -> bool {
+    top < uniform_top.min(context)
+}
+
+/// The voxel room a lane needing `whole` bytes is seated in, where the
+/// configured `room` misses some of it: grown by what it misses, no more,
+/// while the cache past it keeps `floor` of the room `after_weights`
+/// leaves, and only where that is at most a fiftieth of the room (2%,
+/// [`AS_MUCH`]); `None` where nothing is missing or it cannot grow.
+/// A picture's guest state binds from the same pool as its prompts, and
+/// its size is its driver's, unknown here: only a shortfall that leaves
+/// the cache practically as it was may be taken from it. A lane missing
+/// more stays short, and the uniform fit compares it.
+fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u64> {
+    let missing = whole.saturating_sub(room);
+    (missing > 0 && missing <= room / AS_MUCH && whole <= after_weights.saturating_sub(floor))
+        .then_some(whole)
+}
+
+/// The part of a room within which another counts as holding as much:
+/// `1 / AS_MUCH` of it, 2%. A picture's lane is seated whole at the cost of
+/// up to that much of the cache's room ([`grown_room`]), and one fit's cache
+/// room that much under another's is no loss ([`net::within`]).
+const AS_MUCH: u64 = 50;
+
+/// Each class's most rows, by class: the widest voxel value's rows past
+/// which a kernel its fire binds declines it ([`taken_rows`]). A class the
+/// fit seats no rows of its own (`lanes`: one reading no voxel input)
+/// carves its values at the fire's widest voxel rows, so its bound holds
+/// every seated class. A class whose program states a lane past its bound
+/// is seated short of that lane, and a request past what it seats is
+/// refused by name (or tiled, where its program states a tiling).
+/// `u32::MAX` for a class seated none or bound by nothing. Every fit seats
+/// a class within it (the stated fit, the uniform fit, and so the size
+/// walk's), and the room a bound leaves goes to the cache.
+fn class_bounds(
+    trace: &poem_ir::Trace,
+    plan: (&poem_compiler::CompiledModel, &poem_compiler::Budgets),
+    lanes: &poem_ir::LaneClasses,
+    packs: &crate::plugins::LoadedPacks,
+) -> Vec<u32> {
+    let taken = taken_rows(trace, plan, packs);
+    let seated =
+        |class: usize| (lanes.classes.get(class)).is_some_and(|lane| lane.voxel_rows.is_some());
+    let widest = (taken.iter().enumerate())
+        .filter(|&(class, _)| !seated(class))
+        .filter_map(|(_, rows)| *rows)
+        .min()
+        .unwrap_or(u32::MAX);
+    (0..taken.len())
+        .map(|class| {
+            if !seated(class) {
+                return u32::MAX;
+            }
+            taken[class].unwrap_or(u32::MAX).min(widest)
+        })
+        .collect()
+}
+
+/// Each class's most rows (its widest voxel value's) at which every op it
+/// makes that binds a kernel pack is taken by the pack's `configure`, at
+/// the rows those rows carve its values (a value of scale `n/d` in a class
+/// growing `gn/gd`, `rows * n * gd / (d * gn)` of them): a guard that
+/// declines past a size (`conv.upsample`'s output past `i32::MAX`
+/// elements) bounds the class, an op taken at any rows or at none does not.
+/// `None` for a class no guard bounds; every class's where no device is.
+fn taken_rows(
+    trace: &poem_ir::Trace,
+    (plan, budgets): (&poem_compiler::CompiledModel, &poem_compiler::Budgets),
+    packs: &crate::plugins::LoadedPacks,
+) -> Vec<Option<u32>> {
+    let growth = poem_compiler::arena::voxel_growth(trace, &plan.classes);
+    #[cfg(feature = "device")]
+    {
+        let carved = poem_compiler::arena::value_rows(trace, &plan.classes, &plan.voxel_growth);
+        let scale: Vec<Option<(u32, u32)>> = (trace.values.iter())
+            .map(|decl| match &decl.ty {
+                poem_ir::Ty::Tensor { shape, .. } => {
+                    shape.first().and_then(|dim| dim.voxel_scale())
+                }
+                poem_ir::Ty::Struct(_) => None,
+            })
+            .collect();
+        let (scale, carved) = (&scale, &carved);
+        poem::star::pattern::configure_scope(|| {
+            (growth.iter().enumerate())
+                .map(|(class, &(gn, gd))| {
+                    let rows_at = |r: u32| {
+                        move |value: poem_ir::ValueId| match scale[value.0 as usize] {
+                            Some((n, d)) => u32::try_from(
+                                (u128::from(r) * u128::from(n) * u128::from(gd))
+                                    .div_ceil(u128::from(d) * u128::from(gn)),
+                            )
+                            .unwrap_or(u32::MAX),
+                            None => (carved.get(value.0 as usize).copied().flatten())
+                                .map_or(0, |rows| {
+                                    u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                                }),
+                        }
+                    };
+                    (trace.nodes.iter().enumerate())
+                        .filter(|(at, _)| {
+                            (plan.classes.node_mask.get(*at))
+                                .is_some_and(|mask| mask.contains(class))
+                        })
+                        .filter_map(|(_, node)| {
+                            let taken = |r: u32| {
+                                let rows = rows_at(r);
+                                crate::dispatch::pack_call::pack_call(&node.op, &rows)
+                                    .filter(|call| packs.has_primitive(&call.symbol))
+                                    .map(|call| packs.stated_scratch(trace, &call, &rows).taken)
+                            };
+                            // (taken at one row, declined at the most: the
+                            // widest it takes between)
+                            if !taken(1)? || taken(u32::MAX)? {
+                                return None;
+                            }
+                            let (mut lo, mut hi) = (1u32, u32::MAX);
+                            while hi - lo > 1 {
+                                let mid = lo + (hi - lo) / 2;
+                                if taken(mid) == Some(true) {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            Some(lo)
+                        })
+                        .min()
+                })
+                .collect()
+        })
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (budgets, packs);
+        vec![None; growth.len()]
+    }
+}
+
+/// The bytes of `trace`'s voxel inputs' rows a fire of `compiled` at
+/// `ladder` lays, as the store lays them (`voxels::Store::reserve`): at the
+/// widest reading class's input rows, its widest value's over its growth,
+/// not the ladder's rung (a codec decoder growing a frame to thousands of
+/// samples reads one row of them).
+fn seat_bytes(
+    trace: &poem_ir::Trace,
+    compiled: &poem_compiler::CompiledModel,
+    ladder: &poem_compiler::VoxelLadder,
+) -> u64 {
+    let classes = poem_exec::feeds::lane_classes(trace, compiled, &[]);
+    (crate::voxels::Seat::of(trace, ladder).with_classes(&classes)).payload_bytes()
+}
+
+/// `class`'s bound in `bounds` ([`class_bounds`]); none past the end.
+fn bound(bounds: &[u32], class: usize) -> u32 {
+    bounds.get(class).copied().unwrap_or(u32::MAX)
+}
+
+/// `ladder` with each class held to its bound ([`class_bounds`]): a class
+/// past it carries rows of its own, a seated class (one of `classes`) no
+/// kernel bounds the ladder's, a class the fit seats none none; `ladder`
+/// as it is where none passes.
+fn bounded(
+    ladder: poem_compiler::VoxelLadder,
+    bounds: &[u32],
+    classes: &[VoxelClass],
+) -> poem_compiler::VoxelLadder {
+    let seated = |class: usize| classes.iter().any(|held| held.class == class);
+    let rows: Vec<u32> = (0..bounds.len())
+        .map(|class| match bounds[class] {
+            u32::MAX if !seated(class) => 0,
+            bound => (ladder.class_rows.get(class).copied())
+                .filter(|&rows| rows > 0)
+                .unwrap_or(ladder.max_voxels)
+                .min(bound),
+        })
+        .collect();
+    if (0..bounds.len()).all(|class| bounds[class] >= ladder.max_voxels) {
+        return ladder;
+    }
+    ladder.with_class_rows(rows)
+}
+
+/// The rows a voxel class of growth `(n, d)` is held to before any fit:
+/// for one stating no need, a voxel for each of the `max_clips` clips a
+/// fire carries, grown, so a fire of every clip finds a row for each. A
+/// stated class is held to nothing past its need: a fire whose clips its
+/// rows do not hold goes as fewer clips, more fires (the batcher seats
+/// clips up to the rows a fire of the class holds, and refuses by name a
+/// request whose own clips pass them), so its need is its seat.
+fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
+    if stated {
+        return 0;
+    }
+    u32::try_from((u64::from(max_clips) * u64::from(n)).div_ceil(u64::from(d.max(1))))
+        .unwrap_or(u32::MAX)
+        .max(max_clips)
+}
+
+/// `classes`, each held to at least `seat` rows: a class stating no need
+/// at `seat`, one stating a need at the fire top `tokens` at the lesser of
+/// that need and `seat`; none past its bound ([`class_bounds`]).
+fn held_to(classes: &[VoxelClass], seat: u32, tokens: u32, bounds: &[u32]) -> Vec<VoxelClass> {
+    (classes.iter())
+        .map(|class| {
+            let held = class
+                .rows_needed(tokens, 1)
+                .map_or(seat, |need| need.min(seat))
+                .min(bound(bounds, class.class));
+            VoxelClass {
+                floor: class.floor.max(held),
+                ..class.clone()
+            }
+        })
+        .collect()
+}
+
+/// `most` at `share / LANE_SCALE` of it, rounded up.
+fn at_share(most: u64, share: u64) -> u64 {
+    u64::try_from((u128::from(most) * u128::from(share)).div_ceil(u128::from(LANE_SCALE)))
+        .unwrap_or(u64::MAX)
+}
+
+/// The rows of the pass its program states is never cut, at `share /
+/// LANE_SCALE` of a lane's stated needs: each input stating the lanes that
+/// pass carries of it (`lanes = k`: a guided pair, a clip's audio rows),
+/// its rows a lane (`most(n)` or `made_for(n)` at the share, an exact count
+/// whole) that many times over, all together; 0 where none states it.
+fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
+    (inputs.iter())
+        .filter_map(|input| {
+            let lanes = u64::from(input.lanes?);
+            let rows = match input.rows? {
+                poem_ir::RowCount::Most(n)
+                | poem_ir::RowCount::Sized(n)
+                | poem_ir::RowCount::Tiled { most: n, .. } => at_share(u64::from(n), share),
+                poem_ir::RowCount::Exact(n) => u64::from(n),
+                _ => return None,
+            };
+            Some(rows.saturating_mul(lanes))
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// Each voxel input stating `most(n)` voxels a lane, by id, with what it
+/// states and what a deployment seating `share / LANE_SCALE` of its lanes'
+/// needs serves of it ([`seat_of`]): a tiled input one fire of
+/// `fire / LANE_SCALE` of it, at least its tile; none where it seats the
+/// whole, or no share at all. An input stating its makers' largest
+/// (`made_for(n)`), which refuses nothing, is stated its seat at any share
+/// but none, the whole too, as the `most` a lane past it is refused by: the
+/// need its classes are laid for.
+fn seated_inputs(
+    inputs: &[poem_ir::GuestInput],
+    share: u64,
+    fire: u64,
+    whole: u64,
+) -> Vec<(usize, poem_ir::RowCount, poem_ir::RowCount)> {
+    let at = |n: u32, k: u64| u32::try_from(u64::from(n) * k / LANE_SCALE).unwrap_or(n);
+    (inputs.iter().enumerate())
+        .filter_map(|(id, input)| {
+            let stated = input.rows?;
+            let seated = match stated {
+                // (at no share a class is seated at what the others leave
+                // ([`VoxelClass::lane_scaled`]), no stated figure of it)
+                poem_ir::RowCount::Most(n) if share < LANE_SCALE && share > 0 => {
+                    let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
+                    poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
+                }
+                poem_ir::RowCount::Sized(n) if share > 0 => {
+                    let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
+                    poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
+                }
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most,
+                    sized: true,
+                } if share > 0 => poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: (at(most, share) / multiple.max(1) * multiple).max(multiple),
+                    sized: false,
+                },
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most,
+                    sized: false,
+                } if share < LANE_SCALE => poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: at(most, share).max(1),
+                    sized: false,
+                },
+                poem_ir::RowCount::Tiled { most, tile } if fire < LANE_SCALE => {
+                    poem_ir::RowCount::Tiled {
+                        most: at(most, fire).max(tile),
+                        tile,
+                    }
+                }
+                _ => return None,
+            };
+            Some((id, stated, seated))
+        })
+        .collect()
+}
+
+/// A lane's seat of a need of `most` at the share `k / of`: at least one,
+/// and never under `whole` of it. `whole` is the token pass no fire cuts
+/// ([`uncut_tokens`]): every stated input no wider than it, in its own
+/// voxels, is seated whole, whether or not it rides that pass (a speech
+/// model's phonemes do; a small per-lane input that does not is seated whole too,
+/// and the fit charges it whole, so the room still balances). The share
+/// takes only the wider ones (a sentence's frames' samples), so a sentence
+/// the load served before the share is still seated.
+fn seat_of(most: u64, k: u64, of: u64, whole: u64) -> u64 {
+    let scaled = (u128::from(most) * u128::from(k) / u128::from(of.max(1))) as u64;
+    scaled.max(most.min(whole)).max(1)
+}
+
+impl VoxelClass {
+    /// This class with a need that is a lane's own (`PerLane`) taken at
+    /// `k / of` of it (none at all, its floor, at 0), never under `whole`
+    /// of it ([`seat_of`]), and one reading a tiled input (`Tiled`) at one
+    /// fire of `fire / of` of it, at least a tile; any other as it is.
+    fn lane_scaled(&self, k: u64, fire: u64, of: u64, whole: u64) -> VoxelClass {
+        use poem_exec::feeds::VoxelNeed;
+        let at = |v: u64, k: u64| (u128::from(v) * u128::from(k) / u128::from(of.max(1))) as u64;
+        let need = match self.need {
+            Some(VoxelNeed::PerLane(_)) if k == 0 => None,
+            Some(VoxelNeed::PerLane(v)) => Some(VoxelNeed::PerLane(seat_of(v, k, of, whole))),
+            Some(VoxelNeed::Tiled { most, tile }) => {
+                Some(VoxelNeed::PerLane(at(most, fire).max(tile)))
+            }
+            need => need,
+        };
+        VoxelClass {
+            need,
+            ..self.clone()
+        }
+    }
+
+    /// The rows a fire of `tokens` tokens and `clips` clips needs of it
+    /// (what it reads, grown), where it states a need.
+    fn rows_needed(&self, tokens: u32, clips: u32) -> Option<u32> {
+        let (n, d) = self.growth;
+        let voxels = self.need?.voxels(tokens, clips);
+        Some(
+            u32::try_from((voxels * u64::from(n)).div_ceil(u64::from(d.max(1))))
+                .unwrap_or(u32::MAX)
+                .max(self.floor),
+        )
+    }
+
+    /// Each class's rows (`rows`, by class) and the voxels they read, said.
+    fn said(classes: &[VoxelClass], rows: &[u32]) -> String {
+        classes
+            .iter()
+            .map(|c| {
+                let (n, d) = c.growth;
+                let input = u64::from(rows[c.class]) * u64::from(d) / u64::from(n.max(1));
+                format!(
+                    "class {} (`{}`): {} rows ({input} voxels in)",
+                    c.class, c.input, rows[c.class]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// `apart`'s answer, where there is one to ask, beside `here`'s: the two
+/// asked at once, `apart` on a thread of its own.
+fn beside<A: Send, B>(
+    apart: Option<impl FnOnce() -> A + Send>,
+    here: impl FnOnce() -> B,
+) -> (Option<A>, B) {
+    std::thread::scope(|scope| {
+        let apart = apart.map(|apart| scope.spawn(apart));
+        let here = here();
+        let apart = apart
+            .map(|apart| (apart.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        (apart, here)
+    })
 }
 
 /// `f` of each of `items`, in their order, over the host's threads: each
@@ -2544,6 +5131,1094 @@ pub(super) fn activation_rungs(
 }
 
 #[cfg(test)]
+mod main_seat_tests {
+    use super::{
+        VoxelClass, grown_room, held_to, riding_beside, riding_rows, scale_within, split_top,
+        widest_holding,
+    };
+    use poem_compiler::{Budget, Budgets, DeviceProfile};
+
+    /// A whole lane's fire holds its text beside its patches where the text
+    /// rides in it: a 2048² picture fires 16384 patches and its text's
+    /// stated rows (32: 16416, past a 16384 rung); the most its `context` states,
+    /// where it states one, over the encoders' lengths; one lane's, a
+    /// guided pair fired apart where it does not fit; a text read in a fire
+    /// of its own (sdxl's), or where no text is read whole, adds none.
+    #[test]
+    fn a_whole_lanes_fire_holds_the_text_riding_in_it() {
+        let pass = |rows, stated: Option<u32>| super::WholePass {
+            class: 3,
+            rows,
+            stated: stated.map(|most| ("`context`".to_string(), most)),
+        };
+        assert_eq!(16384 + riding_rows(Some(&[32]), &[pass(true, None)]), 16416);
+        assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, None)]), 333);
+        assert_eq!(riding_rows(Some(&[256, 77]), &[pass(true, Some(512))]), 512);
+        assert_eq!(riding_rows(Some(&[77]), &[pass(false, None)]), 0);
+        // no text read whole
+        assert_eq!(riding_rows(None, &[pass(true, None)]), 0);
+    }
+
+    /// A picture's prompts, for the cache room's bar, where its text rides
+    /// in its denoiser's fire through an encoder keeping kv (no pass of it
+    /// read whole, so no lengths): one prompt a picture, at the most its row
+    /// input states (no more than the context), else the served context.
+    /// Lengths an encoder reads whole are taken as they are, and a load
+    /// whose denoiser reads no text has none, its bar the uniform plan's sequences.
+    #[test]
+    fn a_pictures_prompts_are_the_rows_its_denoiser_reads() {
+        use super::picture_prompts;
+        // (z_image's text states no length: the 4096 context)
+        assert_eq!(picture_prompts(None, Some(None), 4096), Some(vec![4096]));
+        // (krea2's 546, stated)
+        assert_eq!(
+            picture_prompts(None, Some(Some(546)), 4096),
+            Some(vec![546])
+        );
+        assert_eq!(
+            picture_prompts(None, Some(Some(8192)), 4096),
+            Some(vec![4096])
+        );
+        // (every encoder read whole states its own: flux's T5 and CLIP)
+        assert_eq!(
+            picture_prompts(Some(vec![512, 77]), None, 4096),
+            Some(vec![512, 77])
+        );
+        // (one keeping kv beside one read whole: hunyuan_video's Llama,
+        // stating no length, beside its CLIP's 77)
+        assert_eq!(
+            picture_prompts(Some(vec![77]), Some(None), 4096),
+            Some(vec![77, 4096])
+        );
+        // (no text rides: a chat reading pictures in its own sequence)
+        assert_eq!(picture_prompts(None, None, 4096), None);
+        // z_image on the L40S: its encoder keeps 560 MiB a sequence at the
+        // 4096 context (the uniform fit's 512 of them: 286720 MiB); a 2048² lane is
+        // 16384 patches, at most four a 65536-token fire. Its own room,
+        // 12784 MiB, is under the uniform fit's 13987 but over its pictures' prompts:
+        // it is taken, where the uniform plan's sequences made it the uniform fit's.
+        let mib = 1u64 << 20;
+        let bar = super::net::pages_bar(Some(560 * mib), 512, 65536, 16384, 286720 * mib);
+        assert_eq!(bar, 4 * 560 * mib);
+        let served = |room: u64| super::net::Served {
+            lanes: Vec::new(),
+            readings: Vec::new(),
+            slots: 512,
+            clips: 512,
+            context: 4096,
+            room,
+        };
+        assert_eq!(
+            super::net::worse(&served(12784 * mib), &served(13987 * mib), bar),
+            None
+        );
+        let sequences = super::net::pages_bar(None, 512, 65536, 16384, 286720 * mib);
+        assert!(super::net::worse(&served(12784 * mib), &served(13987 * mib), sequences).is_some());
+    }
+
+    /// The trace tells a picture's text riding in its denoiser's fire from
+    /// a chat reading pictures: z_image's `context`, read beside its
+    /// patches, rides (stating no most, so at the context), and a chat
+    /// model reading pictures as patches of its own sequence rides none.
+    #[test]
+    fn a_picture_programs_text_rides_and_a_chats_pictures_do_not() {
+        use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder};
+        let text = |name: &str| {
+            let program = poem_compiler::catalog::parse(name).unwrap_or_else(|| panic!("{name}"));
+            let trace = program.trace(poem_ir::Platform::Cuda);
+            let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+            let compiled = poem_compiler::compile_axes(&trace, &budgets, &DeviceProfile::default())
+                .unwrap_or_else(|why| panic!("{name}: {why}"));
+            let classes = poem_exec::feeds::lane_classes(&trace, &compiled, &[]);
+            super::denoiser_text(&trace, &compiled, &classes)
+        };
+        assert_eq!(text("z_image-bf16-kv-bf16"), Some(None));
+        assert_eq!(text("qwen3_vl-bf16-kv-bf16"), None);
+    }
+
+    /// A picture's whole lane is its largest picture's patches and the text
+    /// its denoiser reads beside them. Where a text encoder keeps kv, that
+    /// text is no less than the longest prompt its driver admits (its
+    /// meta's `text.max_tokens`, padded out as it pads, no longer than the
+    /// context; the context where it cuts nowhere): z_image's prompt, read
+    /// only in its denoiser's fire, states no most, so the lane counts the
+    /// 4096 rows of the context beside 2048²'s 16384 patches, past the 512
+    /// its driver admits, and its top is a rung of at least 20480, where one
+    /// of 16384 a prompt of 32 rows overran. Where every text encoder is
+    /// read whole (flux, sd35, wan2), the lane is counted as before, to the
+    /// row. A program whose latents state no most (flux3's) has no whole
+    /// lane to seat. A row input read in a pass of no patches' fire rides
+    /// beside none: sam2's mask decoder reads `image` and `features` apart
+    /// from its 1024² picture's 65536 patches, which the widest top holds
+    /// whole.
+    #[test]
+    fn a_pictures_whole_lane_holds_the_longest_prompt_its_driver_admits() {
+        use super::{LANE_SCALE, VoxelClass, clip_floor, denoiser_text, lane_text, lane_tokens};
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let context = 4096u32;
+        // the longest prompt the driver admits, as its meta states it: its
+        // `text`'s cut, padded out; or, where its prompts are `conditions`
+        // (each encoding cut or padded to its `tokens`), the most rows any
+        // of them writes, a pooled encoding's one
+        let admitted = |meta: &str| -> u64 {
+            let meta: serde_json::Value = serde_json::from_str(meta).expect("meta reads");
+            let conditions = meta["conditions"].as_array().map(|conditions| {
+                (conditions.iter())
+                    .flat_map(|condition| condition["blocks"].as_array().into_iter().flatten())
+                    .map(|block| {
+                        (block.as_array().into_iter().flatten())
+                            .map(|encoding| match encoding["rows"].as_str() {
+                                Some("end") => 1,
+                                _ => encoding["tokens"].as_u64().unwrap_or(0),
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            });
+            let text = &meta["text"];
+            let most = (text["max_tokens"].as_u64())
+                .or(conditions)
+                .unwrap_or(u64::from(context));
+            let multiple = text["pad"]["multiple"].as_u64().unwrap_or(1).max(1);
+            most.div_ceil(multiple)
+                .saturating_mul(multiple)
+                .min(u64::from(context))
+        };
+        let lanes =
+            poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(trace, Some(65536), None, 4)?;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
+                    .with_voxels(ladder.clone());
+                let plan = poem_compiler::compile_axes(
+                    trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .ok()?;
+                let classes = poem_exec::feeds::lane_classes(trace, &plan, &[]);
+                let text = denoiser_text(trace, &plan, &classes);
+                let needs = poem_exec::feeds::voxel_needs(trace, &plan);
+                let fitted: Vec<VoxelClass> = (classes.classes.iter().enumerate())
+                    .filter(|(_, class)| class.voxel_rows.is_some())
+                    .map(|(class, _)| {
+                        let growth = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+                        let stated = needs.iter().find(|need| need.class == class);
+                        let need = stated.and_then(|need| need.need);
+                        VoxelClass {
+                            class,
+                            growth,
+                            floor: clip_floor(ladder.max_clips, growth, need.is_some()),
+                            need,
+                            input: stated.map_or_else(String::new, |need| need.input.clone()),
+                            read: stated.map_or_else(Vec::new, |need| {
+                                need.read.iter().map(|&id| id as usize).collect()
+                            }),
+                        }
+                    })
+                    .collect();
+                let lengths: Vec<u32> = (classes.classes.iter())
+                    .filter(|class| class.voxel_rows.is_none())
+                    .filter_map(|class| class.whole)
+                    .map(|whole| whole.positions.map_or(context, |rows| rows.min(context)))
+                    .collect();
+                let lengths = (!lengths.is_empty()).then_some(lengths);
+                let passes = super::whole_passes(trace, &plan, &classes);
+                let patches = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
+                let rides = lane_text(lengths.as_deref(), &passes, text, context);
+                let before = super::riding_rows(lengths.as_deref(), &passes);
+                let prompts = super::picture_prompts(lengths.clone(), text, context);
+                Some((
+                    row.name.clone(),
+                    (patches, rides, admitted(&row.meta())),
+                    (text.is_some(), before, prompts == lengths),
+                ))
+            });
+        type Lane = (String, (u64, u64, u64), (bool, u64, bool));
+        let lanes: Vec<Lane> = lanes.into_iter().flatten().collect();
+        let row = |name: &str| {
+            (lanes.iter())
+                .find(|(at, ..)| at.starts_with(&format!("{name}-")))
+                .unwrap_or_else(|| panic!("no `{name}` among {lanes:?}"))
+        };
+        let of = |name: &str| row(name).1;
+        // every text encoder read whole: the lane and the bar as before
+        for name in ["flux", "sd35", "wan2"] {
+            let (_, (_, rides, _), (kv, before, same)) = row(name);
+            assert!(!kv && *rides == *before && *same, "{name}: {:?}", row(name));
+        }
+        // z_image: 2048² is 128² patches; its prompt states no most (the
+        // context), its driver admits 512
+        assert_eq!(of("z_image"), (16384, 4096, 512));
+        // sam2: a picture of 1024² is 65536 patches; its mask decoder's
+        // `image` and `features` rows are read in a pass of their own, in no
+        // fire of the patches, and ride beside none of them
+        assert_eq!((of("sam2").0, of("sam2").1), (65536, 0));
+        let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
+        let needed = |lane: u64| {
+            (rungs.iter())
+                .find(|&&rung| u64::from(rung) >= lane)
+                .copied()
+        };
+        assert_eq!(needed(16384 + 512), Some(32768));
+        // (sam2's whole lane is the widest top's, not past it)
+        assert_eq!(needed(65536), Some(65536));
+        for name in ["flux2", "krea2", "qwen_image", "z_image"] {
+            assert!(of(name).0 > 0 && row(name).2.0, "{name}: {:?}", row(name));
+        }
+        // every whole lane beside a text encoder keeping kv counts at least
+        // the longest prompt its driver admits
+        for (name, (patches, rides, admitted), (kv, ..)) in &lanes {
+            assert!(
+                !*kv || *patches == 0 || rides >= admitted,
+                "{name}: {patches} patches, {rides} text rows counted, {admitted} admitted"
+            );
+        }
+    }
+
+    /// A search asking several points a round finds what the bisection it
+    /// stands for finds, to the row: the widest share, the top's rung and
+    /// the common scale, at every boundary of a span and on any cores.
+    #[test]
+    fn a_search_asking_several_points_a_round_finds_what_bisection_does() {
+        let bisect = |mut lo: u64, mut hi: u64, holds: &dyn Fn(u64) -> bool| {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if holds(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        for span in [2u64, 3, 7, 64, 1000, 65536] {
+            for edge in (0..span).step_by(usize::try_from(span / 50 + 1).unwrap_or(1)) {
+                let holds = |k: u64| k <= edge;
+                assert_eq!(
+                    widest_holding(0, span, holds),
+                    bisect(0, span, &holds),
+                    "{span} {edge}"
+                );
+            }
+        }
+        let rungs = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+        for most in [0, 512, 700, 4096, 65535, 65536, 1 << 20] {
+            let holds = |rung: u32| rung <= most;
+            assert_eq!(
+                split_top(&rungs, holds),
+                poem_compiler::split_tokens_and_voxels(&rungs, holds),
+                "{most}"
+            );
+        }
+        assert_eq!(split_top(&[], |_| true), None);
+        for room in [0u64, 1, 333, 4095, 4096, 1 << 20, 4_000_000] {
+            let bytes = |s: f64| (s * 4_000_000.0) as u64 + 7;
+            assert_eq!(
+                scale_within(room, bytes).to_bits(),
+                poem_compiler::scale_within(room, bytes).to_bits(),
+                "{room}"
+            );
+        }
+    }
+
+    /// A picture's text stating no length rides at the served context
+    /// where a whole lane seats beside it: z_image at 2048² (16384 patches,
+    /// its `context` stating only a multiple of 32) at a 4096 context
+    /// fires 20480 tokens, past the 16384 rung, at the 32768 one; where that
+    /// seats no whole lane, at what a wider rung leaves beside its patches,
+    /// and at least 512 rows, the picture giving way for them. qwen_image,
+    /// its release stating no length either, at 1024² a guided pair of
+    /// 4096 patches each: 12288 tokens within its 17867 top.
+    #[test]
+    fn a_text_stating_no_length_rides_at_the_context_where_its_lane_seats() {
+        let rungs = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536];
+        let up_to = |most: u32| move |rung: u32| Ok(rung <= most);
+        let rides = |patches, context, rungs: &[u32], most| {
+            riding_beside(patches, context, rungs, up_to(most)).ok()
+        };
+        // (the lengths the load fills in: each stated, else the context)
+        let pass = super::WholePass {
+            class: 3,
+            rows: true,
+            stated: None,
+        };
+        let context = riding_rows(Some(&[4096]), &[pass]);
+        assert_eq!(context, 4096);
+        assert_eq!(rides(16384, context, &rungs, 32768), Some(4096));
+        // (no rung past the patches seats a whole lane: the text keeps 512
+        // rows, and the share gives way for them)
+        assert_eq!(rides(16384, context, &rungs, 16384), Some(512));
+        assert_eq!(rides(16384, context, &rungs, 8192), Some(512));
+        let qwen = [512, 1024, 2048, 4096, 8192, 16384, 17867];
+        assert_eq!(rides(8192, 4096, &qwen, 17867), Some(4096));
+        assert_eq!(rides(8192, 4096, &qwen, 8192), Some(512));
+        // a rung between leaves what it holds past the patches
+        assert_eq!(rides(8192, 4096, &[8192, 10240, 16384], 10240), Some(2048));
+        // a context under 512 rows is the most a text keeps
+        assert_eq!(rides(8192, 256, &qwen, 8192), Some(256));
+    }
+
+    /// A picture's lane short of its whole in the configured share grows
+    /// the room by exactly what it misses, from the cache down to its
+    /// floor, where that is at most 2% of the room: sdxl on a 24 GB card,
+    /// 11105 MiB configured, misses 217 MiB of 1024² with the products laid
+    /// in 32 MiB runs and is seated whole; at 64 MiB runs it misses 313 and
+    /// stays short. Where nothing is missing the room is as configured, and
+    /// a cache that cannot give it leaves the room as it was.
+    #[test]
+    fn a_lane_short_of_its_whole_grows_the_room_by_what_it_misses() {
+        let mib = 1u64 << 20;
+        let room = 11105 * mib;
+        // (the cache past it keeps one sequence at the context, 784 MiB)
+        let floor = 784 * mib;
+        let whole = |missing: u64| room + missing * mib;
+        assert_eq!(
+            grown_room(room, whole(217), 17085 * mib, floor),
+            Some(whole(217))
+        );
+        assert_eq!(grown_room(room, whole(313), 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, 11000 * mib, 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, room, 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, whole(30), 17085 * mib, 6000 * mib), None);
+    }
+
+    /// The room a run is given is grown from the configured share alone,
+    /// never from what a fit at a run asked before it grew: sdxl on a 24 GB
+    /// card (4090's profile), 11210 MiB configured, is whole at 16 MiB runs
+    /// in 11378 (+168), at 32 in 11426 (+216), at 64 in 11522 (+312, past
+    /// the 224 a fiftieth allows). Asked 16, 128, 64, 32, it takes 32; from
+    /// the 16 fit's room the 64 one would be +144 and taken.
+    #[test]
+    fn the_room_a_run_is_given_does_not_hang_on_the_runs_asked_before_it() {
+        let mib = |n: u64| n << 20;
+        let configured = mib(11210);
+        let (after_weights, floor) = (mib(17085), mib(784));
+        // (128 MiB is not seated whole either: at least 64's)
+        let whole = |run: u64| match run >> 20 {
+            16 => mib(11378),
+            32 => mib(11426),
+            _ => mib(11522),
+        };
+        let room_at = |run: u64| {
+            grown_room(configured, whole(run), after_weights, floor).unwrap_or(configured)
+        };
+        let mut asked = Vec::new();
+        let run = super::widest_seating(mib(256), mib(16), |run| {
+            asked.push(run >> 20);
+            whole(run) <= room_at(run)
+        });
+        assert_eq!(asked, [16, 128, 64, 32]);
+        assert_eq!(run, Some(mib(32)));
+        assert_eq!(room_at(mib(32)), mib(11426));
+        assert_eq!(room_at(mib(64)), configured);
+        // (the room the 16 fit grew would have taken 64)
+        assert!(grown_room(whole(mib(16)), whole(mib(64)), after_weights, floor).is_some());
+    }
+    use poem_exec::feeds::VoxelNeed;
+
+    fn class(class: usize, need: Option<VoxelNeed>) -> VoxelClass {
+        VoxelClass {
+            class,
+            growth: (1, 1),
+            floor: 4,
+            need,
+            input: "latents".into(),
+            read: vec![0],
+        }
+    }
+
+    /// The fit charges a fire's voxel inputs at the rows the store lays
+    /// them: a codec decoder (Qwen3-TTS's) growing each frame it reads to
+    /// its samples is charged its frames, not the samples' rung.
+    #[test]
+    fn a_decoders_voxel_input_is_charged_at_the_rows_it_reads() {
+        let trace = poem_compiler::testing::deployment("qwen3_tts-bf16-kv-bf16")
+            .trace(poem_ir::Platform::Cuda);
+        let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)
+            .expect("a voxel ladder")
+            .at(1 << 20);
+        let budgets = Budgets::of(Budget::new(4, 256)).with_voxels(ladder.clone());
+        let compiled = poem_compiler::compile_axes(&trace, &budgets, &DeviceProfile::default())
+            .expect("compiles");
+        let rung = crate::voxels::Seat::of(&trace, &ladder).payload_bytes();
+        let charged = super::seat_bytes(&trace, &compiled, &ladder);
+        assert!(0 < charged && charged * 64 < rung, "{charged} of {rung}");
+    }
+
+    /// A largest size not seated whole at the full run is seated at the
+    /// widest narrower run that seats it, halving no narrower than the
+    /// least: a lane whole at 64 MiB takes 64, not 16. A narrower run never
+    /// seats less (its slab leaves the classes more room), so the least is
+    /// asked first: one whole at no run (krea2 on a 32 GB card) is asked
+    /// once, and the run stays full; one whole at the least alone takes it.
+    #[test]
+    fn a_largest_size_takes_the_widest_run_that_seats_it() {
+        let mib = |n: u64| n << 20;
+        let tried = |whole: fn(u64) -> bool| {
+            let mut tried = Vec::new();
+            let at = super::widest_seating(mib(256), mib(16), |run| {
+                tried.push(run >> 20);
+                whole(run)
+            });
+            (at.map(|run| run >> 20), tried)
+        };
+        assert_eq!(tried(|run| run <= 64 << 20), (Some(64), vec![16, 128, 64]));
+        assert_eq!(tried(|_| false), (None, vec![16]));
+        assert_eq!(
+            tried(|run| run <= 16 << 20),
+            (Some(16), vec![16, 128, 64, 32])
+        );
+        // sdxl on a 24 GB card: whole at 32 MiB, not at 64
+        assert_eq!(
+            tried(|run| run <= 32 << 20),
+            (Some(32), vec![16, 128, 64, 32])
+        );
+    }
+
+    /// A voxel load whose tokens a fire may cut takes the token rule's top
+    /// only where it holds what no fire cuts and seats no input from the
+    /// top: haru's 38968 beside its 4113-row floor takes it; a top under
+    /// its floor, or a clip whose latents are seated from the top (wan2's
+    /// `unbounded()`), keeps the widest rung the room holds.
+    #[test]
+    fn a_cut_load_takes_the_token_top_only_where_it_holds_its_lanes_whole() {
+        // clip on the L40S: the token top of 30049 holds its 512-row floor
+        // (its picture is no patch lane), but the stated fit there seats
+        // `pixels` at 30770176 voxels a lane against the uniform fit's
+        // 67108864: it serves less, and the stated fit at the widest rung
+        // is fitted and compared before the uniform fit is served
+        let served = |pixels: u64| super::net::Served {
+            lanes: Vec::new(),
+            readings: vec![("`pixels`".into(), pixels)],
+            slots: 64,
+            clips: 64,
+            context: 77,
+            room: 30 << 30,
+        };
+        let lost = super::net::worse(&served(30_770_176), &served(67_108_864), 0);
+        assert!(
+            lost.as_deref().is_some_and(|lost| lost.contains("pixels")),
+            "{lost:?}"
+        );
+        assert!(super::refits_at_widest(true, lost.is_some()));
+        // haru's stated fit at its token top serves as much: it is taken
+        let held = super::net::worse(&served(67_108_864), &served(67_108_864), 0);
+        assert!(!super::refits_at_widest(true, held.is_some()));
+        // a load at the widest rung already is compared once, as before
+        assert!(!super::refits_at_widest(false, true));
+        let input = |rows| poem_ir::GuestInput {
+            name: String::new(),
+            rows: Some(rows),
+            lanes: None,
+            grid: None,
+        };
+        let haru = [input(poem_ir::RowCount::Most(4096))];
+        assert!(super::takes_token_top(38968, 4113, &haru));
+        assert!(!super::takes_token_top(512, 4113, &haru));
+        let wan2 = [input(poem_ir::RowCount::Unbounded)];
+        assert!(!super::takes_token_top(4871, 0, &wan2));
+    }
+
+    /// A seated class no kernel bounds keeps the uniform rung where every
+    /// bounded class is held below it: only the bounded classes carry rows
+    /// of their own; a class the fit seats none carries none.
+    #[test]
+    fn an_unbounded_class_keeps_the_rung_its_bounded_peers_fall_under() {
+        let ladder = poem_compiler::VoxelLadder::new(1000, 4);
+        let at = super::bounded(
+            ladder.clone(),
+            &[u32::MAX, 100],
+            &[class(0, None), class(1, None)],
+        );
+        assert_eq!((at.max_voxels, at.class_rows), (1000, vec![1000, 100]));
+        let at = super::bounded(ladder, &[u32::MAX, 100], &[class(1, None)]);
+        assert_eq!((at.max_voxels, at.class_rows), (100, vec![0, 100]));
+    }
+
+    /// A class stating `most(n)` under a voxel for each of a fire's clips,
+    /// grown, is seated at its need, not at the clips: a decoder making
+    /// 2048 samples a frame, 512 clips a fire, states 131072 rows a lane,
+    /// under the 1048576 the clips would ask; a silent class keeps that
+    /// floor.
+    #[test]
+    fn a_stated_class_under_its_clips_floor_is_seated_at_its_need() {
+        let (clips, growth) = (512, (2048, 1));
+        let stated = VoxelClass {
+            floor: super::clip_floor(clips, growth, true),
+            growth,
+            ..class(0, Some(VoxelNeed::PerLane(64)))
+        };
+        assert_eq!(stated.rows_needed(1, 1), Some(131_072));
+        let held = held_to(&[stated], 4_000_000, 1, &[]);
+        assert_eq!(held[0].rows_needed(1, 1), Some(131_072));
+        assert_eq!(super::clip_floor(clips, growth, false), 1_048_576);
+    }
+}
+
+#[cfg(test)]
+mod lane_share_tests {
+    use super::{LANE_SCALE, VoxelClass, lane_tokens, seated_inputs, widest_lane_share};
+    use poem_exec::feeds::VoxelNeed;
+
+    fn class(need: VoxelNeed) -> VoxelClass {
+        VoxelClass {
+            class: 0,
+            growth: (1, 1),
+            floor: 4,
+            need: Some(need),
+            input: "latents".into(),
+            read: vec![0],
+        }
+    }
+
+    /// A picture's share is fitted with the token top: the widest share
+    /// whose own lane's tokens (the patches of what it seats) and decode fit
+    /// the room together, the top the widest rung beside it. Less room seats
+    /// a smaller picture, and its top and its decode shrink with it; a lane
+    /// of the share always fits the top.
+    #[test]
+    fn the_picture_share_and_the_top_are_fitted_together() {
+        let denoise = VoxelClass {
+            class: 0,
+            ..class(VoxelNeed::PerToken(1, 1))
+        };
+        let decode = VoxelClass {
+            class: 1,
+            ..class(VoxelNeed::PerLane(65536))
+        };
+        let classes = [denoise, decode];
+        let inputs = [poem_ir::GuestInput {
+            name: "latents".into(),
+            rows: Some(poem_ir::RowCount::Most(65536)),
+            lanes: None,
+            grid: None,
+        }];
+        let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
+        // a token costs 1000 bytes, a decoded voxel 100
+        let bytes = |tokens: u32, share: u64| {
+            let decode = classes[1].lane_scaled(share, 0, LANE_SCALE, 0);
+            u64::from(tokens) * 1000 + u64::from(decode.rows_needed(tokens, 1).unwrap()) * 100
+        };
+        let fit = |room: u64| {
+            let share = widest_lane_share(|k| {
+                let wanted = lane_tokens(&classes, &inputs, k);
+                (rungs.iter())
+                    .find(|&&rung| u64::from(rung) >= wanted)
+                    .is_some_and(|&rung| bytes(rung, k) <= room)
+            });
+            let top =
+                poem_compiler::split_tokens_and_voxels(&rungs, |rung| bytes(rung, share) <= room)
+                    .unwrap();
+            let decode = classes[1]
+                .lane_scaled(share, 0, LANE_SCALE, 0)
+                .rows_needed(top, 1)
+                .unwrap();
+            assert!(lane_tokens(&classes, &inputs, share) <= u64::from(top));
+            (share, top, decode)
+        };
+        let whole = fit(65536 * 1000 + 65536 * 100);
+        assert_eq!(whole, (LANE_SCALE, 65536, 65536));
+        let less = fit(16384 * 1000 + 65536 * 100);
+        let least = fit(4096 * 1000 + 65536 * 100);
+        assert!(
+            least.0 < less.0 && less.0 < whole.0,
+            "{least:?} {less:?} {whole:?}"
+        );
+        assert!(
+            least.1 < less.1 && less.1 < whole.1,
+            "{least:?} {less:?} {whole:?}"
+        );
+        assert!(
+            least.2 < less.2 && less.2 < whole.2,
+            "{least:?} {less:?} {whole:?}"
+        );
+        // a load stating no lane's own is fitted as before: no share, no tokens
+        assert_eq!(lane_tokens(&classes[..1], &[], LANE_SCALE), 0);
+    }
+
+    /// The pass a release states is never cut, from its catalog traces:
+    /// `pick` the traces by name, each answering its `uncut_pass` whole and
+    /// at half a share.
+    fn uncut_passes(pick: &str) -> Vec<(u64, u64)> {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let passes = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with(pick)),
+            poem_ir::Platform::Cuda,
+            |_, trace| {
+                (
+                    lane_tokens(&[], &trace.inputs, LANE_SCALE),
+                    lane_tokens(&[], &trace.inputs, LANE_SCALE / 2),
+                )
+            },
+        );
+        assert!(!passes.is_empty(), "no `{pick}` in the catalog");
+        passes
+    }
+
+    /// Each catalog program stating its makers' largest (`made_for(n)`, which
+    /// refuses nothing) is seated at least `n` a lane where the card holds
+    /// it, so the figure is one a deployment meets: on a card of ample room,
+    /// where only a lane's tokens bound the share ([`super::share_and_top`]),
+    /// one lane of the whole of what its program states fires within the
+    /// widest top a fire takes ([`super::MOST_FIRE_ROWS`]), its classes as
+    /// compiled (hunyuan_video's alone does not: no card holds its `n`);
+    /// and the whole share states each sized input its `n` as the `most`
+    /// its drivers bound a lane by. The L40S drew sd15's and sdxl's
+    /// 1024x1024, z_image's 2048x2048 and qwen_image's 2400x1792: their `n`
+    /// is no more.
+    #[test]
+    fn each_makers_largest_is_a_seat_a_deployment_meets() {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        // (pixels drawn on the L40S, the program's latent pixels a side)
+        let drawn: [(&str, u64, u64); 4] = [
+            ("sd15-", 1024 * 1024, 8),
+            ("sdxl-", 1024 * 1024, 8),
+            ("z_image-", 2048 * 2048, 8),
+            ("qwen_image-", 2400 * 1792, 16),
+        ];
+        let sized = |rows: Option<poem_ir::RowCount>| match rows {
+            Some(rows) if rows.refused_past().is_none() => rows.most(),
+            _ => None,
+        };
+        let met = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let stated: Vec<(usize, u32, String)> = (trace.inputs.iter().enumerate())
+                    .filter_map(|(id, input)| Some((id, sized(input.rows)?, input.name.clone())))
+                    .collect();
+                if stated.is_empty() {
+                    return None;
+                }
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(65536), None, 4)?;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 4096))
+                    .with_voxels(ladder.clone());
+                let plan = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                let fitted: Vec<VoxelClass> = (classes.classes.iter().enumerate())
+                    .filter(|(_, class)| class.voxel_rows.is_some())
+                    .map(|(class, _)| {
+                        let growth = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+                        let stated = needs.iter().find(|need| need.class == class);
+                        let need = stated.and_then(|need| need.need);
+                        VoxelClass {
+                            class,
+                            growth,
+                            floor: super::clip_floor(ladder.max_clips, growth, need.is_some()),
+                            need,
+                            input: stated.map_or_else(String::new, |need| need.input.clone()),
+                            read: stated.map_or_else(Vec::new, |need| {
+                                need.read.iter().map(|&id| id as usize).collect()
+                            }),
+                        }
+                    })
+                    .collect();
+                let lane = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
+                let seated = seated_inputs(&trace.inputs, LANE_SCALE, LANE_SCALE, 0);
+                Some((row.name.clone(), stated, lane, seated))
+            },
+        );
+        let met: Vec<_> = met.into_iter().flatten().collect();
+        // (hunyuan_video's 720x1280 at 129 frames is 118800 patches a lane,
+        // which no fire takes whole: no card holds its `n`, and its seat is
+        // the share of the top its lane gets)
+        let past_top = ["hunyuan_video-"];
+        for (name, stated, lane, seated) in &met {
+            let fires = *lane <= u64::from(super::MOST_FIRE_ROWS);
+            assert_eq!(
+                fires,
+                !past_top.iter().any(|prefix| name.starts_with(prefix)),
+                "{name}: one lane of what it states fires {lane} tokens, against the widest top \
+                 a fire takes, {}",
+                super::MOST_FIRE_ROWS
+            );
+            if !fires {
+                continue;
+            }
+            for &(id, n, _) in stated {
+                let seat = (seated.iter())
+                    .find(|(at, ..)| *at == id)
+                    .and_then(|(.., seated)| seated.refused_past());
+                assert!(
+                    seat.is_some_and(|seat| seat >= n),
+                    "{name}: input {id}, sized at {n}, is seated {seat:?} on the whole share"
+                );
+            }
+            for &(prefix, pixels, f) in &drawn {
+                if name.starts_with(prefix) {
+                    for (id, n, input) in stated {
+                        // (an encode's `pixels` in pixels, a `latents` in latents)
+                        let unit = if input == "pixels" { 1 } else { f * f };
+                        assert!(
+                            u64::from(*n) <= pixels / unit,
+                            "{name}: input {id} sized at {n}, past the {pixels} pixels the L40S \
+                             drew"
+                        );
+                    }
+                }
+            }
+        }
+        for (prefix, ..) in drawn {
+            assert!(
+                met.iter().any(|(name, ..)| name.starts_with(prefix)),
+                "no `{prefix}` program states a sized input"
+            );
+        }
+    }
+
+    /// The widest token pass a fire holds whole of each `pick` trace in the
+    /// catalog ([`super::uncut_tokens`]), at a `context`.
+    fn uncut_of(pick: &str, context: u32) -> Vec<u32> {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let uncut = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with(pick)),
+            poem_ir::Platform::Cuda,
+            |_, trace| {
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let plan = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .expect("compiles");
+                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                super::uncut_tokens(&classes, context)
+            },
+        );
+        assert!(!uncut.is_empty(), "no `{pick}` in the catalog");
+        uncut
+    }
+
+    /// A program whose token passes read a kv cache (its prompt's prefill is
+    /// cut) and whose voxels state a lane's own and no token's (voxcpm2's
+    /// decode) never has a top under a row for each lane it admits: short
+    /// of a whole lane's voxels, the top is the narrowest rung at that
+    /// floor, not the narrowest of the ladder (2 tokens, which refused
+    /// every prompt); one whose voxels fit whole keeps the widest rung that
+    /// holds them, and one stating no lane's own, the widest that holds.
+    #[test]
+    fn a_kv_programs_top_keeps_a_row_for_each_lane() {
+        use super::{fire_floor, share_and_top};
+        let ladder: Vec<u32> = (0..=16).map(|p| 1u32 << p).collect();
+        let lanes = 64;
+        let floor = fire_floor(65536, lanes, 0);
+        assert_eq!(floor, 64);
+        let rungs: Vec<u32> = ladder.iter().copied().filter(|&r| r >= floor).collect();
+        let none = |_: u64| 0;
+        // a token costs 1000 bytes; a whole lane's voxels, 40 GB
+        let fits =
+            |room: u64| move |rung: u32, k: u64| u64::from(rung) * 1000 + k * 600_000 <= room;
+        let (share, top) = share_and_top(&rungs, true, &none, fits(20_000_000_000));
+        assert!(share < LANE_SCALE);
+        assert_eq!(top, Some(64), "share {share}");
+        let (share, top) = share_and_top(&rungs, true, &none, fits(50_000_000_000));
+        assert_eq!((share, top), (LANE_SCALE, Some(65536)));
+        // the ladder unfloored would have fired 1 token
+        assert_eq!(
+            share_and_top(&ladder, true, &none, fits(20_000_000_000)).1,
+            Some(1)
+        );
+        // a token load is fitted as before: its widest rung the room holds
+        let (share, top) = share_and_top(&rungs, false, &none, |rung, _| rung <= 4096);
+        assert_eq!((share, top), (LANE_SCALE, Some(4096)));
+        // a pass no fire cuts floors it past the lanes
+        assert_eq!(fire_floor(65536, 64, 4096), 4096);
+        assert_eq!(fire_floor(512, 64, 4096), 512);
+    }
+
+    /// Kokoro's phonemes are read whole by plbert, a bidirectional encoder
+    /// over a 512-row position table: its top holds a sentence of them, so a
+    /// 65-token sentence (the request a 64-token top refused) and its
+    /// longest, 510 phonemes and their two bounds, both fit. A transcriber,
+    /// whose text a kv cache reads (its prefill is cut), floors nothing, nor
+    /// a codec's quantizer, which mixes no rows.
+    #[test]
+    fn a_pass_no_fire_cuts_floors_the_top_at_its_position_table() {
+        for uncut in uncut_of("kokoro", 4096) {
+            assert_eq!(uncut, 512);
+            assert!(
+                510 + 2 <= uncut,
+                "the longest sentence and its two bounds: {uncut}"
+            );
+        }
+        for uncut in uncut_of("kokoro", 256) {
+            assert_eq!(uncut, 256);
+        }
+        for uncut in uncut_of("qwen3_asr", 65536) {
+            assert_eq!(uncut, 0);
+        }
+        // its codec's quantizer embeds codes a row at a time, no attention:
+        // cutting it changes nothing, and it states no whole pass
+        for uncut in uncut_of("qwen3_tts", 65536) {
+            assert_eq!(uncut, 0);
+        }
+        // flux reads T5, which has no position table: its pass is the 512
+        // ids the release cuts a prompt to, stated, not the load's context
+        // (which floored the L40S's top at 4096 and refused the load)
+        for uncut in uncut_of("flux", 65536) {
+            assert!(uncut <= 512, "flux's text pass: {uncut}");
+        }
+        for uncut in uncut_of("sd35", 65536) {
+            assert!(uncut <= 256, "sd35's text pass: {uncut}");
+        }
+    }
+
+    /// Kokoro states a sentence's phonemes (`embedded`, at most 512) and its
+    /// samples' sines (512 phonemes of 50 frames of 600 samples each): a
+    /// share that seats a tenth of the sines leaves the phonemes whole, since
+    /// the top holds the 512-token pass plbert reads them in already, so a
+    /// sentence the load served before is still seated.
+    #[test]
+    fn a_share_seats_an_input_no_wider_than_the_uncut_pass_whole() {
+        use super::seat_of;
+        let share = 6796;
+        assert_eq!(seat_of(512, share, LANE_SCALE, 512), 512);
+        assert_eq!(seat_of(512, share, LANE_SCALE, 0), 53);
+        assert_eq!(seat_of(15_360_000, share, LANE_SCALE, 512), 1_592_812);
+        assert_eq!(seat_of(15_360_000, 0, LANE_SCALE, 0), 1);
+    }
+
+    /// A clip's audio rows go to its transcriber in one pass: qwen3_asr's
+    /// audio input states the most its longest clip makes (1200 s, 13 rows
+    /// a second), one lane a pass, so a lane of the whole needs a top of
+    /// that many tokens, and a smaller share of it, a smaller top.
+    #[test]
+    fn a_transcribers_pass_of_its_longest_clip_floors_the_top() {
+        for pass in uncut_passes("qwen3_asr") {
+            assert_eq!(pass, (15600, 7800));
+        }
+    }
+
+    /// A guided picture is denoised beside its unconditional in one pass:
+    /// sdxl's at its largest, 1024 pixels a side, is two lanes each of
+    /// 128 x 128 latents and the 77 rows of its prompt, so the top holds
+    /// 2 x (16384 + 77); a smaller share of the picture, a smaller top, the
+    /// prompt whole.
+    #[test]
+    fn a_guided_pair_at_the_largest_picture_floors_the_top() {
+        for pass in uncut_passes("sdxl") {
+            assert_eq!(pass, (2 * (16384 + 77), 2 * (8192 + 77)));
+        }
+        // (sd15 states 1024 pixels a side its largest, as sdxl does)
+        for pass in uncut_passes("sd15") {
+            assert_eq!(pass, (2 * (16384 + 77), 2 * (8192 + 77)));
+        }
+    }
+
+    /// What the deployment seats a lane is the widest share of its stated
+    /// need the room left past the top holds: the whole where it all fits,
+    /// less as the room shrinks, and each `most(n)` input says the share.
+    #[test]
+    fn the_deployment_bound_shrinks_with_the_room() {
+        // a class of 65536 voxels a lane at 1000 bytes a voxel
+        let need = 65536u64;
+        let share = |room: u64| {
+            widest_lane_share(|k| {
+                let at = class(VoxelNeed::PerLane(need)).lane_scaled(k, 0, LANE_SCALE, 0);
+                u64::from(at.rows_needed(0, 1).unwrap()) * 1000 <= room
+            })
+        };
+        assert_eq!(share(need * 1000), LANE_SCALE);
+        let half = share(need * 500);
+        let quarter = share(need * 250);
+        assert!(quarter < half && half < LANE_SCALE, "{quarter} {half}");
+        let inputs = vec![
+            poem_ir::GuestInput {
+                name: "latents".into(),
+                rows: Some(poem_ir::RowCount::Most(65536)),
+                lanes: None,
+                grid: None,
+            },
+            poem_ir::GuestInput {
+                name: "context".into(),
+                rows: Some(poem_ir::RowCount::Multiple(16)),
+                lanes: None,
+                grid: None,
+            },
+        ];
+        assert!(seated_inputs(&inputs, LANE_SCALE, LANE_SCALE, 0).is_empty());
+        let seated = seated_inputs(&inputs, half, half, 0);
+        assert_eq!(seated.len(), 1, "{seated:?}");
+        let (id, stated, at) = seated[0];
+        assert_eq!((id, stated), (0, poem_ir::RowCount::Most(65536)));
+        let at = at.most().unwrap();
+        assert!(at <= 32768 && at > 32000, "{at}");
+        // what is seated holds in the room it was fitted to
+        assert!(u64::from(at) * 1000 <= need * 500);
+    }
+
+    /// A decode read a tile a fire (`most(n, tile = t)`) is seated for a
+    /// tile in the picture's fit: the share rises past what a decode of the
+    /// whole picture in one fire leaves it, the top is the rung its lane
+    /// needs, and one fire of the decode is seated from what the room leaves
+    /// beside them, never less than a tile, never past the share.
+    #[test]
+    fn a_tiled_decode_is_seated_a_tile_in_the_pictures_fit() {
+        let (most, tile) = (65536u64, 4096u64);
+        let denoise = VoxelClass {
+            class: 0,
+            ..class(VoxelNeed::PerToken(1, 1))
+        };
+        let fit = |decode: VoxelNeed, room: u64| {
+            let classes = [
+                denoise.clone(),
+                VoxelClass {
+                    class: 1,
+                    ..class(decode)
+                },
+            ];
+            let stated = match decode {
+                VoxelNeed::Tiled { most, tile } => poem_ir::RowCount::Tiled {
+                    most: most as u32,
+                    tile: tile as u32,
+                },
+                _ => poem_ir::RowCount::Most(most as u32),
+            };
+            let inputs = [poem_ir::GuestInput {
+                name: "latents".into(),
+                rows: Some(stated),
+                lanes: None,
+                grid: None,
+            }];
+            let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
+            // a token costs 1000 bytes, a decoded voxel 4000
+            let bytes = |tokens: u32, k: u64, fire: u64| {
+                let decode = classes[1].lane_scaled(k, fire, LANE_SCALE, 0);
+                u64::from(tokens) * 1000 + u64::from(decode.rows_needed(tokens, 1).unwrap()) * 4000
+            };
+            let fits = |k: u64, fire: u64| {
+                let wanted = lane_tokens(&classes, &inputs, k);
+                (rungs.iter())
+                    .find(|&&rung| u64::from(rung) >= wanted)
+                    .is_some_and(|&rung| bytes(rung, k, fire) <= room)
+            };
+            let tiled = matches!(decode, VoxelNeed::Tiled { .. });
+            let share = widest_lane_share(|k| fits(k, 0));
+            let needed = (rungs.iter())
+                .copied()
+                .find(|&rung| u64::from(rung) >= lane_tokens(&classes, &inputs, share));
+            let top = match needed {
+                Some(needed) if tiled => needed,
+                _ => poem_compiler::split_tokens_and_voxels(&rungs, |rung| {
+                    bytes(rung, share, 0) <= room
+                })
+                .unwrap(),
+            };
+            let lane = widest_lane_share(|k| {
+                lane_tokens(&classes, &inputs, k) <= u64::from(top) && bytes(top, k, 0) <= room
+            });
+            let fire = widest_lane_share(|d| d <= lane && bytes(top, lane, d) <= room);
+            let seated = seated_inputs(&inputs, lane, fire, 0);
+            let read = seated.first().map_or(stated, |(_, _, at)| *at);
+            (lane, read)
+        };
+        let room = 65536 * 1000 + 16384 * 4000;
+        let (whole, whole_read) = fit(VoxelNeed::PerLane(most), room);
+        let (share, read) = fit(VoxelNeed::Tiled { most, tile }, room);
+        // one fire of the whole picture leaves less than half of it
+        assert!(whole < LANE_SCALE / 2, "{whole}");
+        assert!(
+            u64::from(whole_read.most().unwrap()) < most / 2,
+            "{whole_read:?}"
+        );
+        // a tile a fire past what one fire keeps: the picture rises past it
+        assert!(share > whole, "{share} {whole}");
+        let poem_ir::RowCount::Tiled {
+            most: fire,
+            tile: t,
+        } = read
+        else {
+            panic!("{read:?}");
+        };
+        assert_eq!(u64::from(t), tile);
+        assert!(u64::from(fire) >= tile, "{fire}");
+        // the room past the top the share needs seats one fire of it
+        assert!(u64::from(fire) > tile, "{fire}");
+        assert!(
+            u64::from(fire) <= most * share / LANE_SCALE,
+            "{fire} {share}"
+        );
+        // a room holding no more than a tile beside the top seats a tile
+        let (_, least) = fit(VoxelNeed::Tiled { most, tile }, 512 * 1000 + tile * 4000);
+        assert_eq!(least.most().map(u64::from), Some(tile), "{least:?}");
+    }
+
+    /// A denoiser reading a clip of any size (its `latents` states no most)
+    /// beside a decode of the same name bounding a frame (`most(n, tile =
+    /// t)`, as Wan's): the denoiser's tokens are not the decode's frame's
+    /// (by the input it reads, not its name), and the program bounds no
+    /// lane's tokens, so its top is not a rung a lane's stated tokens need;
+    /// a picture model whose denoiser states its most bounds them.
+    #[test]
+    fn a_lane_whose_denoiser_states_no_most_bounds_no_tokens() {
+        let tokens = VoxelClass {
+            class: 0,
+            ..class(VoxelNeed::PerToken(4, 1))
+        };
+        let decode = VoxelClass {
+            class: 1,
+            read: vec![1],
+            ..class(VoxelNeed::Tiled {
+                most: 3520,
+                tile: 1024,
+            })
+        };
+        let input = |rows| poem_ir::GuestInput {
+            name: "latents".into(),
+            rows,
+            lanes: None,
+            grid: None,
+        };
+        let frame = poem_ir::RowCount::Tiled {
+            most: 3520,
+            tile: 1024,
+        };
+        let classes = [tokens, decode];
+        let clip = [input(None), input(Some(frame))];
+        assert_eq!(lane_tokens(&classes, &clip, LANE_SCALE), 0);
+        let picture = [
+            input(Some(poem_ir::RowCount::Most(16800))),
+            input(Some(frame)),
+        ];
+        assert_eq!(lane_tokens(&classes, &picture, LANE_SCALE), 16800 / 4);
+        // a lane holds its picture and its references at once: a denoiser
+        // reading both reads the patches of each, all together; where one
+        // states nothing, its tokens are unbounded
+        let referenced = |read| {
+            [VoxelClass {
+                read,
+                ..classes[0].clone()
+            }]
+        };
+        let inputs = [
+            input(Some(poem_ir::RowCount::Most(16800))),
+            input(Some(frame)),
+            input(None),
+            input(Some(poem_ir::RowCount::Unbounded)),
+            input(Some(poem_ir::RowCount::Most(4096))),
+        ];
+        let tokens = |read| lane_tokens(&referenced(read), &inputs, LANE_SCALE);
+        assert_eq!(tokens(vec![0, 4]), (16800 + 4096) / 4);
+        assert_eq!(tokens(vec![0, 2]), 0);
+        // a clip of any length (`unbounded()`) states no tokens, as one
+        // stating nothing does, while the fit seats no such lanes
+        assert_eq!(tokens(vec![0, 3]), 0);
+        assert_eq!(tokens(vec![3]), 0);
+    }
+}
+
+#[cfg(test)]
 mod hold_tests {
     use super::hold_of;
     use crate::store::{MEASURING, holds};
@@ -2564,5 +6239,49 @@ mod hold_tests {
         assert_eq!(held(false), recorded, "armed before the last fit");
         assert_eq!(hold_of(true, None, false), MEASURING);
         assert_eq!(hold_of(false, Some(recorded), true), 0);
+    }
+}
+
+#[cfg(test)]
+mod pool_paging_tests {
+    /// One working set is counted at the paging the pool lays: csm's windowed
+    /// rows (a window of 250, beside its voxel inputs) paged through their
+    /// window, a fire of the top's rows past it, their record beside, as the
+    /// pool seats them, not at a paging stating no window.
+    #[test]
+    fn a_working_set_is_counted_at_the_paging_the_pool_lays() {
+        const MIB: u64 = 1 << 20;
+        let trace =
+            poem_compiler::testing::deployment("csm-bf16-kv-bf16").trace(poem_ir::Platform::Cuda);
+        let window = crate::store::window_of(&trace).expect("its window");
+        assert_eq!(window, Some(250));
+        let pooled =
+            super::pool_paging((16, 4096, 1, 1), window, 4096, 4, false).expect("a paging");
+        assert_eq!(
+            pooled.window,
+            Some(poem_exec::store::kv::Windowed {
+                tokens: 250,
+                fire_pages: 4096 / 16 + 1,
+                lanes: 4,
+                spare: 0,
+            })
+        );
+        let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 4096));
+        let set = |paging| {
+            crate::store::least_sequence_backed(
+                &trace,
+                paging,
+                &budgets,
+                None,
+                &[],
+                false,
+                2 * MIB,
+                1 << 36,
+            )
+            .expect("its chunks")
+        };
+        let unwindowed = super::Paging::of(16, 4096, 1, 1).expect("a paging");
+        // (the ring and the record the window lays are among its chunks)
+        assert_ne!(set(pooled), set(unwindowed));
     }
 }

@@ -49,7 +49,7 @@
 //!   speaks, under the most the model's meta states its release speaks (the
 //!   talker's `max_frames`, the flow LM's `max_codes`, the latent's
 //!   `max_patches`; an unmasked clip speaks as long as its meta's `duration`
-//!   reckons its text);
+//!   reckons its text, beside its turn within the meta's `max_positions`);
 //! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
 //!   (by default the meta's `sampling`, or its `unmask` temperature;
 //!   temperature 0 takes the argmax). An unmasked clip draws by the
@@ -333,10 +333,9 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         body.write(&encode::pcm16(piece));
         Ok(())
     };
-    let limits = (
-        inferlet::model::max_pass_rows() as usize,
-        inferlet::model::max_sequence_tokens() as usize,
-    );
+    // A causal prefill is cut a fire at a time, so only the sequence bounds
+    // a prompt.
+    let sequence = inferlet::model::max_sequence_tokens() as usize;
     let rate = if let Some(meta) = &delayed {
         // Told no language: the text's own is what it speaks.
         let reference = voice(&ask.voice, &args, meta)?;
@@ -363,7 +362,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             .await
             .map_err(ApiError::openai_server)?;
         let most = max_frames(&args, meta.max_frames);
-        let most = fits(prompt.rows(), most, limits.0, limits.1)?;
+        let most = fits(prompt.rows(), most, 0, sequence)?;
         program
             .speak(
                 prompt,
@@ -384,8 +383,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let most = fits(
             prompt.tokens.len(),
             max_frames(&args, meta.latent.max_patches),
-            limits.0,
-            limits.1,
+            0,
+            sequence,
         )?;
         let rate = voice.rate();
         let most = voice.patches(&prompt, most);
@@ -407,12 +406,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let by = sampling(&args, meta.sampling)?;
         let program = speech::Talker::bind(&meta).map_err(unread)?;
         let turn = program.turn(&ask.input).map_err(ApiError::openai_server)?;
-        let max_frames = fits(
-            turn.rows(),
-            max_frames(&args, meta.max_frames),
-            limits.0,
-            limits.1,
-        )?;
+        let max_frames = fits(turn.rows(), max_frames(&args, meta.max_frames), 0, sequence)?;
         let speech = speech::Speech {
             turn: &turn,
             speaker: speaker.id,
@@ -552,7 +546,8 @@ async fn speak_flow(
     let max_codes = fits(
         text.len() + 64,
         max_frames(args, flow.meta.speech.max_codes),
-        inferlet::model::max_pass_rows() as usize,
+        // Its LM's prefill is cut a fire at a time.
+        0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     let mut audio = Vec::new();
@@ -607,7 +602,8 @@ async fn speak_depth(
     let most = fits(
         tokens.len(),
         max_frames(args, meta.max_frames),
-        inferlet::model::max_pass_rows() as usize,
+        // Its backbone's prefill is cut a fire at a time.
+        0,
         inferlet::model::max_sequence_tokens() as usize,
     )?;
     let seed = seed(ask);
@@ -773,12 +769,20 @@ async fn speak_unmasked(
         text: &ask.input,
         voice: speaker.voice.as_deref(),
         language,
-        // No release cap: its duration reckons the clip.
-        max_frames: max_frames(args, usize::MAX),
+        max_frames: max_frames(args, meta.max_positions),
         seed,
         temperature,
     };
     let turn = program.turn(&speech).map_err(ApiError::openai_server)?;
+    // The backbone reads the turn and the clip within its positions: a
+    // text it reckons past them is the request's to shorten.
+    let reckoned = meta.duration.frames(&ask.input);
+    if turn.len() + reckoned > meta.max_positions {
+        return Err(ApiError::openai(
+            past_positions(reckoned, turn.len(), meta.max_positions),
+            Some("input"),
+        ));
+    }
     // A step reads the turn and the clip beside the clip alone: the turn
     // and the clip are its widest group.
     let frames = fits(
@@ -840,9 +844,27 @@ fn headers(ask: &SpeechRequest, seed: u64) -> [(String, String); 2] {
     ]
 }
 
+/// Why an `input` of `reckoned` frames beside a `turn`-row turn is past the
+/// `positions` the model reads.
+fn past_positions(reckoned: usize, turn: usize, positions: usize) -> String {
+    format!(
+        "`input` is too long for this model: it speaks in {reckoned} frames beside a \
+         {turn}-row turn, and the model reads at most {positions} positions"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_past_the_positions_is_refused_in_one_line() {
+        assert_eq!(
+            past_positions(4000, 120, 4096),
+            "`input` is too long for this model: it speaks in 4000 frames beside a 120-row \
+             turn, and the model reads at most 4096 positions"
+        );
+    }
 
     #[test]
     fn speech_stopped_at_its_cap_is_answered_as_cut() {

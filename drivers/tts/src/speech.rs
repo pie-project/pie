@@ -12,7 +12,7 @@
 use crate::kv::{Kv, embed};
 use crate::sample::Rng;
 use inferlet::eta::prelude::*;
-use inferlet::lane::{Lane, one};
+use inferlet::lane::{Lane, one, prefill_cuts};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -810,23 +810,45 @@ impl Talker {
         };
         let books = n_books as u32;
         let mut links = Links::new(talk_out.hidden, books);
-        let prefill = talk.pass(
-            &Channel::from_iter(tokens.iter().map(|&t| t as i32)),
-            n,
-            0,
-            &[
-                ("codes", &Channel::from_shaped([n, books], codes.as_slice())),
-                (
-                    "code_weights",
-                    &Channel::from_shaped([n, books], weights.as_slice()),
-                ),
-            ],
-        )?;
+        // The prefill a fire at a time, each but the last its last row read
+        // out and dropped: the last's last row draws the first frame.
+        let cuts = prefill_cuts(n, inferlet::model::max_pass_rows());
+        let (last, before) = cuts.split_last().ok_or("nothing to prefill")?;
+        let piece = |cut: &core::ops::Range<u32>, readout: &Channel| {
+            let (from, to) = (cut.start as usize, cut.end as usize);
+            let count = cut.len() as u32;
+            let (codes, weights) = (
+                &codes[from * n_books..to * n_books],
+                &weights[from * n_books..to * n_books],
+            );
+            talk.pass_of(
+                &talk.lane,
+                &Channel::from_iter(tokens[from..to].iter().map(|&t| t as i32)),
+                count,
+                cut.start,
+                &[
+                    ("codes", &Channel::from_shaped([count, books], codes)),
+                    (
+                        "code_weights",
+                        &Channel::from_shaped([count, books], weights),
+                    ),
+                ],
+                readout,
+            )
+        };
+        for cut in before {
+            let pass = piece(cut, &Channel::from([cut.len() as u32 - 1]))?;
+            let done = Channel::new([1], dtype::u32);
+            pass.epilogue(move || done.put(iota(1)));
+            pass.submit(&pipe).context("the talker's prefill")?;
+        }
+        let rows = last.len() as u32;
+        let prefill = piece(last, &Channel::from_iter(0..rows))?;
         // A frame's row sums all its codes.
         let summed = Channel::from_shaped([1, books], vec![1f32; n_books].as_slice());
         talk_out.draw(
             &prefill,
-            n,
+            rows,
             0,
             &links,
             Some(sampler.unit().to_bits() as u32),

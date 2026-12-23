@@ -115,7 +115,10 @@ impl Run<'_> {
                 o,
             } => {
                 let base = self.grid_base(*grid, *q)?;
-                if let Some(seg_frames) = segment.code()
+                // The tensor-op form is the host's: a manifest knows no GPU's.
+                let width = self.tensor(*q)?.width;
+                if attn::ragged::nax_split(self.tuning(), width).is_none()
+                    && let Some(seg_frames) = segment.code()
                     && self.try_attn_primitive(
                         "attn.voxel",
                         vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
@@ -137,6 +140,7 @@ impl Run<'_> {
                 }
                 attn::voxel::attention(
                     self.ctx(),
+                    self.tuning(),
                     self.tensor(*q)?,
                     self.tensor(*k)?,
                     self.tensor(*v)?,
@@ -1059,6 +1063,8 @@ impl Run<'_> {
                 if self.run_index() > 0 {
                     return Ok(());
                 }
+                // The tensor-op form is the host's: a manifest knows no GPU's.
+                let manifest = attn::ragged::nax_split(self.tuning(), *head_dim).is_none();
                 let mask = match (mask, self.group_mask(*q_indptr, *kv_indptr)) {
                     (RaggedMask::Stated, Some(stated)) => attn::ragged::RaggedMask::Custom {
                         bits: stated.bits,
@@ -1077,26 +1083,29 @@ impl Run<'_> {
                         RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::Stated,
                         None,
                     ) => {
-                        if self.try_attn_primitive(
-                            "attn.ragged",
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*q_indptr),
-                                Some(*kv_indptr),
-                                None,
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*head_dim),
-                                poem_ir::BoundAttr::U32(*kv_heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::Str("none".to_owned()),
-                                poem_ir::BoundAttr::U32(0),
-                            ],
-                            crate::plugins::PrimitiveMeta::default(),
-                        )? {
+                        if manifest
+                            && self.try_attn_primitive(
+                                "attn.ragged",
+                                vec![
+                                    Some(*q),
+                                    Some(*k),
+                                    Some(*v),
+                                    Some(*q_indptr),
+                                    Some(*kv_indptr),
+                                    None,
+                                ],
+                                vec![Some(*o)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::U32(*kv_heads),
+                                    poem_ir::BoundAttr::F32(*sm_scale),
+                                    poem_ir::BoundAttr::Str("none".to_owned()),
+                                    poem_ir::BoundAttr::U32(0),
+                                    poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
+                                ],
+                                crate::plugins::PrimitiveMeta::default(),
+                            )?
+                        {
                             return Ok(());
                         }
                         attn::ragged::RaggedMask::Segments
@@ -1111,26 +1120,29 @@ impl Run<'_> {
                         });
                     }
                     (RaggedMask::RelativeBias { table, max_len }, None) => {
-                        if self.try_attn_primitive(
-                            "attn.ragged",
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*q_indptr),
-                                Some(*kv_indptr),
-                                Some(*table),
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*head_dim),
-                                poem_ir::BoundAttr::U32(*kv_heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::Str("bias".to_owned()),
-                                poem_ir::BoundAttr::U32(*max_len),
-                            ],
-                            crate::plugins::PrimitiveMeta::default(),
-                        )? {
+                        if manifest
+                            && self.try_attn_primitive(
+                                "attn.ragged",
+                                vec![
+                                    Some(*q),
+                                    Some(*k),
+                                    Some(*v),
+                                    Some(*q_indptr),
+                                    Some(*kv_indptr),
+                                    Some(*table),
+                                ],
+                                vec![Some(*o)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::U32(*kv_heads),
+                                    poem_ir::BoundAttr::F32(*sm_scale),
+                                    poem_ir::BoundAttr::Str("bias".to_owned()),
+                                    poem_ir::BoundAttr::U32(*max_len),
+                                    poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
+                                ],
+                                crate::plugins::PrimitiveMeta::default(),
+                            )?
+                        {
                             return Ok(());
                         }
                         attn::ragged::RaggedMask::RelativeBias {
@@ -1141,6 +1153,7 @@ impl Run<'_> {
                 };
                 attn::ragged::forward(
                     self.ctx(),
+                    self.tuning(),
                     self.uncut(*q)?,
                     self.uncut(*k)?,
                     self.uncut(*v)?,

@@ -112,9 +112,9 @@ def text_embedder(c):
         and each frame's (`spans`, `[t, 1, 1, 2]`) whether it holds a
         character (0 at a filler, the release's text mask; a lane of no
         text, the guidance's, keeps the frames its text would) and its index
-        along the clip."""
+        along the clip, at most `MAX_FRAMES` frames."""
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
-        keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2), 1)
+        keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2, rows = most(MAX_FRAMES)), 1)
         rows = s.embed(arm.tokens()).cast(dtype.f32)
         x = ops.conv.unpatchify(rows, tgrid, [1, 1, 1], grid) + text_positions(frame, c.text_dim)
         x = (x * keep).cast(COMPUTE)
@@ -228,6 +228,13 @@ def dit_backbone(c):
 
     return module(s, forward)
 
+# The most frames a clip is sampled in, its reference's included: the
+# release's `CFM.sample` clamps the duration to `max_duration=65536`
+# (f5-tts 1.2.0, `f5_tts/model/cfm.py:95`, `:138`, the release's code).
+# The text's `spans` and the velocity's `features` are a row a frame of it;
+# the frames sampled past the reference are those its vocoder reads.
+MAX_FRAMES = 65536
+
 def f5_tts(c):
     """The F5-TTS model of dimensions `c`."""
     s = struct(
@@ -235,7 +242,7 @@ def f5_tts(c):
         text = text_embedder(c),
         in_emb = input_embedder(c),
         dit = dit_backbone(c),
-        vocoder = vocos(c.vocoder),
+        vocoder = vocos(c.vocoder, rows = most(MAX_FRAMES)),
     )
 
     def velocity(s, arm):
@@ -245,7 +252,7 @@ def f5_tts(c):
         the transformer, a lane's time its frames'."""
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
         width = 2 * c.mel_dim + c.text_dim
-        x, t = ops.gather.split_cols(arm.input("features", dtype.f32, "voxel", width + 1), width)
+        x, t = ops.gather.split_cols(arm.input("features", dtype.f32, "voxel", width + 1, rows = most(MAX_FRAMES)), width)
         # The time rides onto the rows beside the frames, at f32 (the
         # frames' bf16 widened and narrowed back exactly).
         rows = ops.conv.patchify(ops.gather.concat_cols([s.in_emb(x, grid).cast(dtype.f32), t]), grid, [1, 1, 1], tgrid)
@@ -290,7 +297,8 @@ def f5_tts(c):
     # (`push`: `c + (c - u) guidance`), and the float it holds the noise,
     # the state, the time the model reads and each step's sums in (`dtype`:
     # f16, as the release's CFM runs on CUDA); `vocoder`: its reading and the
-    # STFT its bins invert by.
+    # STFT its bins invert by; `max_frames`: the most frames a clip is
+    # sampled in (`MAX_FRAMES`).
     meta = {
         "rate": c.rate,
         "reference": {
@@ -322,6 +330,7 @@ def f5_tts(c):
         "velocity": "velocity",
         "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
         "vocoder": {"reading": "vocoder", "istft": {"n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop}},
+        "max_frames": MAX_FRAMES,
     }
     return program(s, forward, compute = COMPUTE, meta = meta)
 

@@ -9,7 +9,7 @@
 # deployment's precision; the VAE states its own dtypes. Read from
 # Comfy-Org's single file, bare or prefixed (`dit.`, `te.`, `vae.`).
 
-load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
@@ -222,7 +222,8 @@ def denoiser(c):
         txt = s.txtfusion(ctx_raw, cg)
 
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        # A lane's latents: the largest picture's at most.
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64))
         img = s.first(ops.conv.patchify(latents, grid, patch, tgrid))
 
         x = merge([txt, img])
@@ -351,7 +352,9 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch), s.denorm_bias, s.denorm_scale)
+        # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
+        tile = (c.vae_tile // 8) * (c.vae_tile // 8)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64, tile = tile)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -359,11 +362,12 @@ def vae(c):
             if upc != None:
                 h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
                 h = upc(h, dgrid, shape2d)[0]
-        pixels = clamp(s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], -1.0, 1.0)
-        output("pixels", pixels, grid = dgrid)
+        # Unclamped: the release blends its tiles unclamped, and a picture's
+        # pixels are clamped as they are quantized.
+        output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
         for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
             for res in stage:
                 eh = res(eh, egrid)
@@ -413,14 +417,37 @@ def krea2(c, kv = dtype.bf16):
             # denoiser's attention (denoise.py:211, transformer_krea2.py:
             # 503-508): read as unpadded.
             "text": {"max_tokens": 546, "cut": "prompt", "pad": "none"},
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": 8 * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
+                # Its release's tiled decode, past what one fire seats.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_tile_source,
+                },
+                # And its tiled encode, the same tiles, blended over the
+                # latents of those pixels.
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_encode_tile_source,
+                },
             },
         }),
     )
@@ -430,6 +457,10 @@ SIZES = {
     # Krea-2: a 12B single-stream gated-attention DiT with TextFusion over a
     # Qwen3-VL 4B text encoder read at twelve taps.
     "12b": struct(
+        # Its largest picture, 2048x2048: krea-ai/krea-2@db3984fb README.md
+        # (":56", "1k ~ 2k resolution"; ":73", `--width/--height` 1024 ~ 2048).
+        largest = 2048 * 2048,
+        largest_source = "krea-ai/krea-2@db3984fb README.md:56,73 (1k ~ 2k resolution)",
         layers = 36,
         vocab = 151936,
         dim = 6144,
@@ -464,6 +495,16 @@ SIZES = {
         vae_enc_blocks = [96, 192, 384, 384],
         vae_dec_resnets = 3,
         vae_enc_resnets = 2,
+        # Its release's tiled decode (its VAE, AutoencoderKLQwenImage):
+        # 256-pixel tiles 192 apart, each blended over the 64 they overlap
+        # into the tiles above and left of it, then cropped to 192 (diffusers
+        # 0.43.0 models/autoencoders/autoencoder_kl_qwenimage.py:727-732,
+        # :996-997, :1027).
+        vae_tile = 256,
+        vae_tile_stride = 192,
+        vae_tile_blend = 256 - 192,
+        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_qwenimage.py:727-732,996-997,1027 (AutoencoderKLQwenImage.tiled_decode)",
+        vae_encode_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_qwenimage.py:727-732,793-794,926-927,967,970 (AutoencoderKLQwenImage.tiled_encode)",
         latents_mean = [
             -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
             0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,

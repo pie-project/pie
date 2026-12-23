@@ -181,6 +181,12 @@ pub enum Fault {
     /// fire's activation under the device's allowance: the load's fit.
     FitShort(engine::chunk::FitShort),
 
+    /// No rung's span lies in one buffer: the narrowest is `over` bytes past.
+    SpanPast {
+        over: u64,
+        why: String,
+    },
+
     /// The device budget does not hold the load (`engine::Error::DoesNotFit`):
     /// `needed` bytes beside the weights that stay on the device, against
     /// the `room` the budget leaves.
@@ -246,6 +252,19 @@ impl Fault {
             | Self::AdapterWord { lane, .. } => Some(*lane),
             Self::Fire(error) => error.lane(),
             _ => None,
+        }
+    }
+
+    /// Whether the fault is a number its lane's request states: a mask of
+    /// rows its pass does not hold, or a fire fault the request's own
+    /// ([`poem_exec::Error::requests_own`]). Every other lane fault is this
+    /// load's.
+    #[must_use]
+    pub fn requests_own(&self) -> bool {
+        match self {
+            Self::MaskRows { .. } => true,
+            Self::Fire(error) => error.requests_own(),
+            _ => false,
         }
     }
 
@@ -491,7 +510,7 @@ impl fmt::Display for Fault {
                  than compiled while serving"
             ),
             Self::FitShort(short) => write!(f, "{short}"),
-            Self::DoesNotFit { why, .. } => write!(f, "{why}"),
+            Self::SpanPast { why, .. } | Self::DoesNotFit { why, .. } => write!(f, "{why}"),
         }
     }
 }

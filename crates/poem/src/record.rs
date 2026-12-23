@@ -128,6 +128,7 @@ impl Recorder {
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting,
+                whole_tokens: Vec::new(),
                 ragged_axes: Vec::new(),
             })),
             once: Rc::default(),
@@ -608,23 +609,30 @@ impl Recorder {
         }
     }
 
+    /// States the token rows `over` holds for as a pass no fire may cut,
+    /// `lanes` of them read whole together, each at most `most` rows where
+    /// stated ([`poem_ir::Trace::whole_tokens`]).
+    pub fn whole_tokens(&self, over: poem_ir::Guard, lanes: u32, most: Option<u32>) {
+        let mut p = self.inner.borrow_mut();
+        let stated = poem_ir::WholeTokens { over, lanes, most };
+        if !p.whole_tokens.contains(&stated) {
+            p.whole_tokens.push(stated);
+        }
+    }
+
     /// The guest input `name` as stated: a read stated alike is the same
     /// input, one stated otherwise another, which no reading may read beside it.
     pub fn guest(
         &self,
-        name: &str,
+        stated: poem_ir::GuestInput,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
-        rows: Option<poem_ir::RowCount>,
-        grid: Option<[u32; 2]>,
     ) -> Value {
         let id = {
             let mut p = self.inner.borrow_mut();
             let alike = |p: &Trace, id: usize| {
-                p.inputs[id].name == name
-                    && p.inputs[id].rows == rows
-                    && p.inputs[id].grid == grid
+                p.inputs[id] == stated
                     && p.values.iter().any(|v| {
                         v.def
                             == Def::Input(RuntimeInput::Guest {
@@ -638,11 +646,7 @@ impl Recorder {
             match (0..p.inputs.len()).find(|&id| alike(&p, id)) {
                 Some(id) => id,
                 None => {
-                    p.inputs.push(poem_ir::GuestInput {
-                        name: name.to_string(),
-                        rows,
-                        grid,
-                    });
+                    p.inputs.push(stated);
                     p.inputs.len() - 1
                 }
             }

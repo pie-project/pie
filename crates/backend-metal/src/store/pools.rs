@@ -1129,6 +1129,7 @@ impl Pools {
             self.pool.committed_segments(),
             &self.shape_rows,
         );
+        facts.run_chunks = self.pool.part_chunks();
         // A windowed load's rings: the layers they hold, and their bytes in
         // the record; the record's state bytes are the
         // shell's to add (`Shell::chunk_facts`).

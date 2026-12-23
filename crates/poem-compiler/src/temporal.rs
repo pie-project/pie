@@ -20,7 +20,7 @@ pub fn plan(
     budgets: &Budgets,
     profile: &DeviceProfile,
 ) -> Result<CompiledModel, Error> {
-    plan_with_order(trace, analysis, budgets, profile, None)
+    plan_with_order(trace, analysis, budgets, profile, None, None)
 }
 
 /// [`plan`] with an optional frozen Layer 1 [`crate::ClassOrder`]. When
@@ -33,6 +33,7 @@ pub fn plan_with_order(
     budgets: &Budgets,
     profile: &DeviceProfile,
     frozen_order: Option<&crate::ClassOrder>,
+    carves: Option<&arena::Carves>,
 ) -> Result<CompiledModel, Error> {
     let budget = &budgets.tokens;
     let Analysis {
@@ -133,16 +134,26 @@ pub fn plan_with_order(
         narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(until);
         narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(until);
         narrow.tokens.buckets.retain(|&b| b <= until);
-        let forked = arena::carve(trace, &narrow, &classes, &concurrency)?;
+        let forked = match carves {
+            Some(carves) => carves.carve(trace, &narrow, &classes, &concurrency)?,
+            None => arena::carve(trace, &narrow, &classes, &concurrency)?,
+        };
         (main, Some(forked))
     } else {
         (arena::carve(trace, budgets, &classes, &concurrency)?, None)
     };
 
-    let voxel_growth = arena::voxel_growth(trace, &classes);
+    let voxel_growth = arena::carve_growth(
+        &arena::voxel_growth(trace, &classes),
+        budgets.voxels.as_ref(),
+    );
     let report = crate::compiled::CompileReport::analyze(trace);
     Ok(CompiledModel {
         voxel_growth,
+        max_voxels: budgets
+            .voxels
+            .as_ref()
+            .map_or(0, |ladder| ladder.max_voxels),
         classes,
         regions,
         order,

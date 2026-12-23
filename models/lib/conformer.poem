@@ -17,13 +17,25 @@ load("//lib/nn.poem", "conv3d", "layernorm")
 # A subsampler's convolutions, by their field names: the stem, then each depthwise one and its pointwise.
 CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]
 
-def subsampler(c, names = CONVS, causal = False):
+# The log-mel frames a second of a NeMo model's audio makes: a frame every
+# 10 ms (`nemo_hearing`'s hop of 160 samples at 16 kHz).
+FRAMES_A_SECOND = 100
+
+def subsampled(frames):
+    """The rows `frames` log-mel frames make past the subsampler's three
+    stride-2 convolutions of three taps, three frames of padding each."""
+    for _ in range(3):
+        frames = (frames + 3 - 3) // 2 + 1
+    return frames
+
+def subsampler(c, names = CONVS, causal = False, seconds = None):
     """Three stride-2 3x3 convolutions (the last two depthwise, each followed
     by a pointwise one), ReLUs between, then each time step's channels by
     band projected to the encoder's width. A clip's grid is its mel bands
     by its frames. `names` the fields of the five convolutions; `causal`
     pads both axes 2 before and 1 after, as NeMo's streaming models do
-    (128 bands make 17), where the others pad 1 and 1 (16)."""
+    (128 bands make 17), where the others pad 1 and 1 (16). Where
+    `seconds` is given, a fire reads a clip of at most that many."""
     ch = c.conv_ch
     pad, back = ([2, 2], [0, 1, 1]) if causal else ([1, 1], None)
     s_strided = conv([3, 3], [2, 2], pad, pad_back = back)
@@ -45,7 +57,8 @@ def subsampler(c, names = CONVS, causal = False):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.bf16, "voxel", 1)
+        most_mel = most(seconds * FRAMES_A_SECOND * c.mels) if seconds != None else None
+        x = arm.input("mel", dtype.bf16, "voxel", 1, rows = most_mel)
         x, grid = getattr(s, first)(x, grid, s_strided)
         x = relu(x)
         x, grid = getattr(s, dw0)(x, grid, s_dw)
@@ -61,7 +74,7 @@ def subsampler(c, names = CONVS, causal = False):
 
     return module(s, forward)
 
-def nemo_hearing(mels, normalized, causal = False):
+def nemo_hearing(mels, normalized, causal = False, seconds = None):
     """What a NeMo speech model hears (`meta.audio`): its log-mel of `mels`
     bands (`FilterbankFeatures`: a symmetric 25 ms window in a 512-point
     transform, every 10 ms, the clip pre-emphasized and silent past its
@@ -69,7 +82,8 @@ def nemo_hearing(mels, normalized, causal = False):
     (`normalize_batch`: `(x - mean) / (std_unbiased + 1e-5)`); a
     picture of bands by frames through the subsampler's three stride-2
     convolutions, `causal` padding the frames 2 before and 1 after, the
-    others 1 each side."""
+    others 1 each side. Where `seconds` is given, the longest clip one pass
+    hears (`largest`): a longer one is heard a piece at a time."""
     pad = [2, 1] if causal else [1, 1]
     hearing = {
         "rate": 16000,
@@ -84,6 +98,8 @@ def nemo_hearing(mels, normalized, causal = False):
         "grid": "bands",
         "convs": [[3, 2] + pad for _ in range(3)],
     }
+    if seconds != None:
+        hearing["largest"] = seconds
     if normalized:
         hearing["normalize"] = {"eps": 1e-5, "eps_on": "deviation", "unbiased": True}
     return hearing
@@ -167,12 +183,13 @@ def conformer_layer(c, biased = False, norm = "batch", causal = False, context =
 
     return module(s, forward)
 
-def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, context = None, then = None):
+def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, context = None, then = None, seconds = None):
     """The conformer layers over a clip's subsampled rows, each row reading
     the whole clip or, at `context` `(chunk, left_chunks)`, its chunk of
     `chunk` rows and the `left_chunks` chunks before it; then (where
     `then`, a field's name and a module of `enc_dim` rows, is given) through
-    that module, then projected to `out_dim`."""
+    that module, then projected to `out_dim`. Where `seconds` is given, a
+    fire reads the rows of a clip of at most that many."""
     fields = dict(
         layers = [conformer_layer(c, biased, norm, causal, context) for _ in range(c.enc_layers)],
         proj = linear(c.enc_dim, out_dim, bias = True, group = "dense"),
@@ -183,7 +200,8 @@ def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False
 
     def forward(s, arm):
         grid = arm.grid()
-        y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim)
+        most_rows = most(subsampled(seconds * FRAMES_A_SECOND)) if seconds != None else None
+        y = arm.input("rows", dtype.bf16, "voxel", c.enc_dim, rows = most_rows)
         for layer in s.layers:
             y = layer(y, grid)
         if then != None:

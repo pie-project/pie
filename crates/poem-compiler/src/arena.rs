@@ -3,6 +3,8 @@ use poem_ir::{
     RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
+use std::sync::{Arc, Mutex, OnceLock};
+
 use crate::budget::Budgets;
 use crate::compiled::Region;
 use crate::error::{Error, Share, Unrectangled};
@@ -171,17 +173,21 @@ pub fn readouts_per_lane(trace: &Trace) -> u32 {
 /// float lane reading out every row it carries reads out. That is a row
 /// input's `exactly(n)` or `most(n)` rows, or a voxel input's stated
 /// patches and the rows after them. A voxel input's `most(n)` bounds the
-/// voxels a lane reads in, not the rows it reads out. 0 where no input
-/// bounds its rows.
+/// voxels a lane reads in, not the rows it reads out. An input whose rows
+/// reach a kv cache is a kv lane's (a speech prompt's encoder rows in a
+/// decoder): such a lane reads out its readout rows, not every row it
+/// carries, so its rows are not counted. 0 where no input bounds its rows.
 #[must_use]
 pub fn lane_readouts(trace: &Trace) -> u32 {
     use poem_ir::{InputAxis, RowCount, RuntimeInput};
     trace
         .values
         .iter()
-        .filter_map(|decl| match decl.def {
+        .enumerate()
+        .filter_map(|(at, decl)| match decl.def {
             Def::Input(RuntimeInput::Guest { id, axis, .. }) => {
-                Some((axis, trace.inputs.get(id as usize)?.rows?))
+                let rows = trace.inputs.get(id as usize)?.rows?;
+                (!reaches_kv(trace, at)).then_some((axis, rows))
             }
             _ => None,
         })
@@ -198,6 +204,53 @@ pub fn lane_readouts(trace: &Trace) -> u32 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Whether the value at `at` flows (through ops and merges) into an op that
+/// reads or writes a kv cache: the lanes binding it are a kv class's.
+fn reaches_kv(trace: &Trace, at: usize) -> bool {
+    let kv = |value: ValueId| {
+        matches!(
+            trace.values.get(value.0 as usize).map(|decl| &decl.def),
+            Some(Def::Cache(row)) if matches!(
+                trace.caches.get(*row as usize),
+                Some(poem_ir::CacheRow::Kv { .. })
+            )
+        )
+    };
+    let mut reached = vec![false; trace.values.len()];
+    reached[at] = true;
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    loop {
+        let mut grew = false;
+        for (v, decl) in trace.values.iter().enumerate() {
+            if !reached[v]
+                && let Def::Merge(arms) = &decl.def
+                && arms.iter().any(|(arm, _)| reached[arm.0 as usize])
+            {
+                reached[v] = true;
+                grew = true;
+            }
+        }
+        for node in &trace.nodes {
+            inputs.clear();
+            node.op.inputs(&mut inputs);
+            if !inputs.iter().any(|v| reached[v.0 as usize]) {
+                continue;
+            }
+            outputs.clear();
+            node.op.outputs(&mut outputs);
+            if inputs.iter().chain(&outputs).any(|&v| kv(v)) {
+                return true;
+            }
+            for v in &outputs {
+                grew |= !std::mem::replace(&mut reached[v.0 as usize], true);
+            }
+        }
+        if !grew {
+            return false;
+        }
+    }
 }
 
 /// A readout plane whose row is at most this wide (a velocity or hidden
@@ -827,6 +880,49 @@ pub(crate) fn carve(
     carve_filtered(trace, budgets, classes, conc, None)
 }
 
+/// The arenas a run of compiles of one trace on one profile carves under
+/// side streams, each once at what it is carved of (its budgets and its
+/// streams' concurrency): a load's fit compiles its trace at many tops and
+/// rows, and the side streams' arena, carved at their narrow rows under
+/// every stream's concurrency, is most of each compile and the same at
+/// every top past those rows. A carve asked while another is carving it
+/// waits for that one.
+#[derive(Default)]
+pub struct Carves {
+    carved: Mutex<Vec<CarvedAt>>,
+}
+
+/// (an arena's budgets and concurrency, and the arena, once carved)
+type CarvedAt = (
+    (Budgets, Concurrency),
+    Arc<OnceLock<Result<ArenaMap, Error>>>,
+);
+
+impl Carves {
+    pub(crate) fn carve(
+        &self,
+        trace: &Trace,
+        budgets: &Budgets,
+        classes: &ClassTable,
+        conc: &Concurrency,
+    ) -> Result<ArenaMap, Error> {
+        let once = {
+            let mut carved = self.carved.lock().expect("the carves' lock is poisoned");
+            let at = (carved.iter()).find(|((b, c), _)| b == budgets && c == conc);
+            match at {
+                Some((_, once)) => Arc::clone(once),
+                None => {
+                    let once = Arc::new(OnceLock::new());
+                    carved.push(((budgets.clone(), conc.clone()), Arc::clone(&once)));
+                    once
+                }
+            }
+        };
+        once.get_or_init(|| carve(trace, budgets, classes, conc))
+            .clone()
+    }
+}
+
 /// Carve an Arena map restricted strictly to `active` classes (e.g., decode-only
 /// classes `active ⊆ decoding`): any intermediate buffer live exclusively in
 /// inactive classes (such as chunked prefill arms) is skipped (`0 B` allocated).
@@ -1006,7 +1102,8 @@ fn rectangles(
     budgets: &Budgets,
     classes: &ClassTable,
 ) -> Result<Vec<Placement>, Error> {
-    let carved = voxel_carve(trace, classes);
+    let growth = carve_growth(&voxel_growth(trace, classes), budgets.voxels.as_ref());
+    let carved = voxel_carve(trace, classes, &growth);
     let elided = poem_ir::cover::elided_values(trace, classes);
     trace
         .values
@@ -1144,6 +1241,13 @@ fn wider(a: (u32, u32), b: (u32, u32)) -> bool {
     u64::from(a.0) * u64::from(b.1) > u64::from(b.0) * u64::from(a.1)
 }
 
+/// `n / d` in lowest terms, held in u32 at no less than it is: where a
+/// term passes u32 both are scaled down together, the numerator rounded up
+/// and the denominator down, never each clamped apart (which turned a
+/// growth of 256 * 33,554,431 / 16,800,001 into half of it). A carve's
+/// growth and its values' scales are both taken so: a growth no less than
+/// its own admits no more voxels than its rows hold, and a value carved at
+/// no less than its scale holds what they make.
 fn reduced(n: u64, d: u64) -> (u32, u32) {
     let g = {
         let (mut a, mut b) = (n, d);
@@ -1152,19 +1256,26 @@ fn reduced(n: u64, d: u64) -> (u32, u32) {
         }
         a.max(1)
     };
+    let (n, d) = (n / g, d / g);
+    let k = n.max(d).div_ceil(u64::from(u32::MAX)).max(1);
     (
-        u32::try_from(n / g).unwrap_or(u32::MAX),
-        u32::try_from(d / g).unwrap_or(u32::MAX),
+        u32::try_from(n.div_ceil(k)).unwrap_or(u32::MAX),
+        u32::try_from((d / k).max(1)).unwrap_or(u32::MAX),
     )
 }
 
 /// Each value's rows as the arena carves them (a voxel value's at its
 /// scale over its class's growth, a vector of no runtime axis one row) at
-/// any fire's ceilings ([`RowExpr::max`]); `None` for a value with no
+/// any fire's ceilings ([`RowExpr::max`]), each class at its carve's
+/// `growth` (`CompiledModel::voxel_growth`); `None` for a value with no
 /// rectangle (a struct, a symbolic width).
 #[must_use]
-pub fn value_rows(trace: &Trace, classes: &ClassTable) -> Vec<Option<RowExpr>> {
-    let carved = voxel_carve(trace, classes);
+pub fn value_rows(
+    trace: &Trace,
+    classes: &ClassTable,
+    growth: &[(u32, u32)],
+) -> Vec<Option<RowExpr>> {
+    let carved = voxel_carve(trace, classes, growth);
     trace
         .values
         .iter()
@@ -1202,10 +1313,68 @@ pub fn voxel_growth(trace: &Trace, classes: &ClassTable) -> Vec<(u32, u32)> {
     growth
 }
 
+/// The voxel rows a fire of each class carries at most at the voxel rung
+/// `max_voxels` (the fire's widest voxel value rows), where it `reads`
+/// voxels: the rung over the class's growth, so a class whose values grow
+/// far past its input (a VAE's upsampling decode) carries few rows and one
+/// whose values stay at its input's (a diffusion transformer) carries the
+/// rung. Each class's ceiling comes of its own plan alone.
+#[must_use]
+pub fn voxel_ceilings(
+    growth: &[(u32, u32)],
+    reads: &ClassSet,
+    max_voxels: u32,
+) -> Vec<Option<u64>> {
+    growth
+        .iter()
+        .enumerate()
+        .map(|(class, &(n, d))| {
+            reads
+                .contains(class)
+                .then(|| (u64::from(max_voxels) * u64::from(d.max(1)) / u64::from(n.max(1))).max(1))
+        })
+        .collect()
+}
+
+/// The widest voxel value rows a fire of `tokens` token rows of a class
+/// needs, where its tokens are patches of `volume` voxels and it grows them
+/// by `growth`: the voxels its patches cover, grown.
+#[must_use]
+pub fn voxels_for_patches(tokens: u32, volume: u32, (n, d): (u32, u32)) -> u64 {
+    (u64::from(tokens) * u64::from(volume) * u64::from(n)).div_ceil(u64::from(d.max(1)))
+}
+
+/// Each class's growth as the arena carves it at `ladder`: a class the
+/// ladder fits rows of its own (`VoxelLadder::class_rows`) grows its input
+/// to those rows, not the fire's widest, so its values carve at its own
+/// rows' scale and its input at its own rows over its growth.
+#[must_use]
+pub fn carve_growth(growth: &[(u32, u32)], ladder: Option<&crate::VoxelLadder>) -> Vec<(u32, u32)> {
+    let Some(ladder) = ladder else {
+        return growth.to_vec();
+    };
+    growth
+        .iter()
+        .enumerate()
+        .map(
+            |(class, &(n, d))| match ladder.class_rows.get(class).copied() {
+                Some(rows) if rows > 0 && rows < ladder.max_voxels => reduced(
+                    u64::from(n) * u64::from(ladder.max_voxels),
+                    u64::from(d) * u64::from(rows),
+                ),
+                _ => (n, d),
+            },
+        )
+        .collect()
+}
+
 /// Each voxel value's rows over the fire's widest voxel rows: its scale over
 /// the growth of the class it is made in, the widest over its classes.
-fn voxel_carve(trace: &Trace, classes: &ClassTable) -> Vec<Option<(u32, u32)>> {
-    let growth = voxel_growth(trace, classes);
+fn voxel_carve(
+    trace: &Trace,
+    classes: &ClassTable,
+    growth: &[(u32, u32)],
+) -> Vec<Option<(u32, u32)>> {
     let sets = made_in(trace, classes);
     trace
         .values

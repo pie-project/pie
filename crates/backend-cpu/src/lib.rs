@@ -1341,7 +1341,6 @@ impl Backend for CpuBackend {
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: axes.max_clips(),
-                max_voxel_rows: axes.max_voxels(),
                 mask_bits: 0,
             },
             ports: PortMask::DECODE_ENVELOPE,

@@ -27,12 +27,18 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
             };
             match call.symbol.as_str() {
                 "fused.softcap" => {
-                    crate::kernels_slang::attn::merge::logit_softcap(
-                        self.ctx,
-                        self.tensor(call.req_in(0)),
-                        call.attr(0).as_f32(),
-                    )
-                    .map_err(crate::error::kernel)?;
+                    // The shader caps in place.
+                    let src = self.tensor(call.req_in(0));
+                    let dst = self.tensor(call.req_out(0));
+                    self.copy_into(src, dst)
+                        .and_then(|()| {
+                            crate::kernels_slang::attn::merge::logit_softcap(
+                                self.ctx,
+                                dst,
+                                call.attr(0).as_f32(),
+                            )
+                        })
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.mla_latents" => {

@@ -255,7 +255,8 @@ pub struct ChunkMap {
     /// ([`crate::store::slots::SlotPool::headroom`]); `None`: no bound.
     /// A free chunk opened takes one; a chunk emptied gives one back.
     pub headroom: Option<u32>,
-    /// The chunks a segment holds; a run lies inside one. `0`: no bound.
+    /// The chunks a run lies inside: a segment's, or those of the segments
+    /// the engine binds together. `0`: no bound.
     pub segment_chunks: u32,
 }
 
@@ -2051,7 +2052,7 @@ impl PoolPort for RegistryPool {
                     .collect(),
                 free: pool.pool().state_open_chunks(),
                 headroom: Some(pool.pool().headroom()),
-                segment_chunks: pool.pool().segments().segment_chunks(),
+                segment_chunks: pool.pool().segments().run_chunks(),
             }
         })
     }
@@ -2086,7 +2087,7 @@ impl PoolPort for RegistryPool {
                 .collect(),
             free: pool.pool().state_open_chunks(),
             headroom: Some(pool.pool().headroom()),
-            segment_chunks: pool.pool().segments().segment_chunks(),
+            segment_chunks: pool.pool().segments().run_chunks(),
         }
     }
 

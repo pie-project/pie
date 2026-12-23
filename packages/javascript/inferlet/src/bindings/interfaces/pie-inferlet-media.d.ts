@@ -27,7 +27,10 @@ export class Audio {
   /**
   * Encoded audio (WAV / RIFF: integer PCM or float, any channels and
   * rate) held in `b`, decoded where it is: the host mixes it to mono,
-  * resamples it to the model's rate and computes its log-mel. Errors
+  * resamples it to the model's rate, pads it where the model's
+  * `meta.audio` says (`pad_to`) and computes its log-mel, or keeps the
+  * samples themselves (`"features": "samples"`: one band, a frame a
+  * sample). Errors
   * if the model states no `meta.audio`, the bytes are no WAV (the
   * container they are is named), or the clip is shorter than a frame.
   *
@@ -52,15 +55,35 @@ export class Audio {
   */
   seconds(): number;
   /**
+  * Its samples, at the model's rate, as decoded (before any padding).
+  */
+  length(): number;
+  /**
+  * `len` of its samples from `start`, as decoded. A span past the
+  * clip is refused by name.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  samples(start: number, len: number): Float32Array;
+  /**
+  * The samples `start..start + len` heard as a clip of their own, as
+  * `decode` hears one (its log-mel, and any normalization, over them
+  * alone). A span past the clip is refused by name.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  piece(start: number, len: number): Audio;
+  /**
   * Put `count` runs of `len` frames from frame `start` into `ch`'s
-  * cell, each `[mels][len]` row-major and one after the next, as f32:
+  * cell, each `[mels][len]` row-major (or, `by-frame`, `[len][mels]`:
+  * each frame's bands together) and one after the next, as f32:
   * `channel.put`'s seed, for a pass that binds `ch` as an input. A
   * run past the clip, or a channel that is not this many f32, is
   * refused by name.
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  toChannel(ch: Channel, start: number, len: number, count: number): void;
+  toChannel(ch: Channel, start: number, len: number, count: number, byFrame: boolean): void;
 }
 
 /**

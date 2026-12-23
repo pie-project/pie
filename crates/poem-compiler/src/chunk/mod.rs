@@ -802,6 +802,11 @@ pub enum ChunkError {
     UnsizedRs,
     #[error("{row:?} is {bytes} bytes that no piece may cut, past the {most}-byte binding")]
     Uncuttable { row: RowId, bytes: u64, most: u64 },
+    #[error(
+        "a piece of {row:?} takes {bytes} bytes at the least, and the chunks weighed for this \
+         device reach {most}"
+    )]
+    Piece { row: RowId, bytes: u64, most: u64 },
     #[error("an expert of {bytes} bytes fits no chunk of at most {most} bytes, whole or cut")]
     Expert { bytes: u64, most: u64 },
     #[error("the engine's ring region does not hang together: {0}")]
@@ -1322,6 +1327,16 @@ fn plan_with(
         Vec<SlotLayout>,
     );
     let mut best: Option<Best> = None;
+    // No size held the record: the row whose grain is the widest says why.
+    let unheld = weighed
+        .is_empty()
+        .then(|| {
+            fixed_rows
+                .iter()
+                .map(|r| (r.id, r.atom.bytes * r.atom.grain))
+                .max_by_key(|(_, bytes)| *bytes)
+        })
+        .flatten();
     for (chunk, pick, rs, lists, tail) in weighed {
         if tail > fill + WEIGHT_TAIL_SLACK {
             continue;
@@ -1368,6 +1383,13 @@ fn plan_with(
             .unwrap_or(0),
         most: chunk_bytes,
     })?;
+    if let Some((row, bytes)) = unheld {
+        return Err(ChunkError::Piece {
+            row,
+            bytes,
+            most: last * unit,
+        });
+    }
     waste.weight_tail = weights
         .iter()
         .map(|w| w.chunks(chunk_bytes) * chunk_bytes - w.total_bytes())

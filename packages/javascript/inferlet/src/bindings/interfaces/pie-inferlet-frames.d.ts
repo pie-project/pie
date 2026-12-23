@@ -58,6 +58,17 @@ export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h2
  */
 export type Filter = "box" | "bilinear" | "hamming" | "bicubic" | "lanczos" | "bilinear-no-antialias";
 /**
+ * How `mirror` reads a picture past its edge: `reflect` about the edge
+ * pixel (`d c b | a b c d | c b a`), `symmetric` about the edge
+ * (`c b a | a b c d | d c b`), as numpy's `pad` modes of those names.
+ * # Variants
+ * 
+ * ## `"reflect"`
+ * 
+ * ## `"symmetric"`
+ */
+export type MirrorEdge = "reflect" | "symmetric";
+/**
  * How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
  * every player takes); `raw-f32` is the parity format — the samples as
  * little-endian f32, interleaved, no header.
@@ -187,6 +198,15 @@ export class Frames {
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   crop(left: number, top: number, width: number, height: number, fill: [number, number, number]): Frames;
+  /**
+  * Every frame set at the pixel (`left`, `top`) of a `width` x
+  * `height` canvas, the canvas past it the frame mirrored about its
+  * edges by `edge` (again and again, where the canvas reaches past
+  * a side's length). A zero side is refused.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  mirror(left: number, top: number, width: number, height: number, edge: MirrorEdge): Frames;
   /**
   * The `index`-th frame, alone: a still out of a clip. Errors past the
   * last frame.

@@ -182,6 +182,12 @@ def trunk(c, kv_dtype):
 
     return module(s, forward)
 
+def latents_read(c):
+    """The most latents a lane reads: one picture's, of at most the
+    release's base size square, `spatial_compression` pixels to a latent."""
+    side = c.image_base_size // c.spatial_compression
+    return side * side
+
 def image_in(c):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     s = struct(
@@ -192,7 +198,7 @@ def image_in(c):
 
     def forward(s, arm):
         g = arm.grid()
-        clip = arm.input("latents", dtype.bf16, "voxel", c.latent_channels + c.t_freq_dim)
+        clip = arm.input("latents", dtype.bf16, "voxel", c.latent_channels + c.t_freq_dim, rows = most(latents_read(c)))
         z, freqs = ops.gather.split_cols(clip, c.latent_channels)
         temb = s.time_embed(freqs)
         h, g1 = s.conv_in(z, g, conv3)
@@ -213,7 +219,12 @@ def image_out(c):
 
     def forward(s, arm):
         g = arm.grid()
-        clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim)
+        # A guided picture's velocity is read beside its unconditional's in
+        # one pass, never cut: two lanes of its rows (the release's
+        # `hunyuan_image_3_pipeline.py:828`, `pred = self.cfg_operator(pred_cond,
+        # pred_uncond, self.guidance_scale, step=i)`). Nothing serves its image
+        # readings yet; this states the release's pair.
+        clip = arm.input("rows", dtype.bf16, "voxel", c.hidden + c.t_freq_dim, rows = most(latents_read(c)), lanes = 2)
         rows, freqs = ops.gather.split_cols(clip, c.hidden)
         temb = s.time_embed(freqs)
         x = s.res(rows, g, temb)
@@ -300,6 +311,12 @@ SIZES = {
         t_freq_dim = 256,
         latent_channels = 32,
         spatial_compression = 16,
+        # The side of the release's base picture, in pixels: its config's
+        # `image_base_size=1024` (`configuration_hunyuan.py`). The release's
+        # code sizes every picture from it, at most its square's pixels
+        # (`tokenizer_wrapper.py`, `ResolutionGroup`: from 2x to 1/2 its
+        # side each way, the area never past it).
+        image_base_size = 1024,
         flow_shift = 3.0,
         train_steps = 1000,
     ),

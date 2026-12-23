@@ -226,9 +226,9 @@ fn guest_input(
 
 /// What is wrong with input `name` stating every picture it reads is
 /// `[h, w]`: a grid on an input that reads no clip, an empty one, or one
-/// its own `rows` deny (a most below its voxels, or a count of patches none
-/// of the program's token grids cuts it into). One size, stated twice,
-/// never disagrees.
+/// its own `rows` deny (a release bounding it by none, a most below its
+/// voxels, or a count of patches none of the program's token grids cuts it
+/// into). One size, stated twice, never disagrees.
 fn grid_disagrees(
     trace: &Trace,
     name: &str,
@@ -246,7 +246,14 @@ fn grid_disagrees(
     }
     let voxels = u64::from(h) * u64::from(w);
     let patches = match rows {
-        Some(RowCount::Most(n)) if u64::from(n) < voxels => {
+        Some(RowCount::Unbounded) => {
+            return Some(format!(
+                "input `{name}` reads a [{h}, {w}] picture, and states its release bounds it \
+                 by none"
+            ));
+        }
+        Some(rows) if rows.most().is_some_and(|n| u64::from(n) < voxels) => {
+            let n = rows.most().unwrap_or_default();
             return Some(format!(
                 "input `{name}` reads a [{h}, {w}] picture, {voxels} voxels, and states at \
                  most {n}"

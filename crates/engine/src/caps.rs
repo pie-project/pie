@@ -75,10 +75,6 @@ pub struct FireLimits {
     /// Stated from the engine's voxel seat.
     #[serde(default)]
     pub max_clips: u32,
-    /// The most voxel rows one fire's lanes carry (0: no bound).
-    /// Stated from the engine's voxel seat.
-    #[serde(default)]
-    pub max_voxel_rows: u32,
     /// The most attention-mask bits one fire's lanes stage, summed: a lane
     /// stating a mask stages `rows x (held - folded + rows)` of them
     /// ([`crate::fire::Lane::mask`]). The runtime steps no more than this
@@ -391,7 +387,6 @@ mod mixed_lanes {
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: 0,
-                max_voxel_rows: 0,
                 mask_bits: 0,
             },
         )

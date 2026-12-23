@@ -1811,10 +1811,9 @@ fn chunk_parallel(
         k_heads,
         ..
     } = *shape;
-    // A request's chunks start at ⌊t0 / CH⌋ + r, so `n / CH + lanes` slots
-    // cover them all; the row planes carry a chunk of tail for the tiles
-    // that read past a request's last row.
-    let slots = shape.n.div_ceil(CHUNK) + lanes + state.snapshots.count;
+    // The row planes carry a chunk of tail for the tiles that read past a
+    // request's last row.
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let padded = Delta {
         n: shape.n + CHUNK,
         ..*shape
@@ -1958,6 +1957,56 @@ fn chunk_parallel(
             .apply(Launch::grid([slots, v_heads, 1], [BLOCK, 1, 1])),
         &args,
     )
+}
+
+/// The named slabs a gated-delta recurrence over `n` rows of `lanes` lanes,
+/// landing `snapshots` snapshots, lays, each shared on its stream: the
+/// staged f32 planes the scan reads (`Delta::stage`), and the
+/// chunk-parallel passes' planes (`chunk_parallel`), a chunk of tail on
+/// each row plane and a chunk slot each [`crate::kernels_cuda::ssm_slots::chunk_slots`].
+#[must_use]
+pub(crate) fn gdn_stated_scratch(
+    n: u32,
+    lanes: u32,
+    snapshots: u32,
+    shape: crate::kernels_cuda::ssm_walk::GdnShape,
+    // (one walk: no device or landing decides another)
+    _device: crate::kernels_cuda::ssm_walk::GdnDevice,
+    _narrowed: bool,
+) -> Vec<(&'static str, u64)> {
+    const F32: u64 = FLOAT as u64;
+    let crate::kernels_cuda::ssm_walk::GdnShape {
+        k_heads,
+        v_heads,
+        k_dim,
+        v_dim,
+    } = shape;
+    let ch = u64::from(CHUNK);
+    let slots = u64::from(crate::kernels_cuda::ssm_slots::chunk_slots(
+        n, lanes, snapshots,
+    ));
+    let n = u64::from(n);
+    let (kh, vh, kd, vd) = (
+        u64::from(k_heads),
+        u64::from(v_heads),
+        u64::from(k_dim),
+        u64::from(v_dim),
+    );
+    let padded = n + ch;
+    let (qk, v, gates) = StagePlanes::Chunk.names();
+    vec![
+        (qk, 2 * n * kh * kd * F32),
+        (v, n * vh * vd * F32),
+        (gates, 2 * n * vh * F32),
+        ("attn.ssm_gdn_chunk_gcum", n * vh * F32),
+        ("attn.ssm_gdn_chunk_qb", padded * kh * kd * 2),
+        ("attn.ssm_gdn_chunk_kb", padded * kh * kd * 2),
+        ("attn.ssm_gdn_chunk_kt", slots * kh * kd * ch * 2),
+        ("attn.ssm_gdn_chunk_w", padded * vh * kd * 2),
+        ("attn.ssm_gdn_chunk_ut", slots * vh * vd * ch * 2),
+        ("attn.ssm_gdn_chunk_vnt", slots * vh * vd * ch * 2),
+        ("attn.ssm_gdn_chunk_hct", slots * vh * vd * kd * 2),
+    ]
 }
 
 fn plane_bf16(ctx: &Ctx, op: &'static str, name: &'static str, elems: u64) -> Result<u64, Error> {
@@ -2508,7 +2557,7 @@ fn kda_chunk_parallel(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     let (d, heads) = (shape.head_dim, shape.heads);
-    let slots = shape.n.div_ceil(CHUNK) + lanes + state.snapshots.count;
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let per_slot = |width: u32| u64::from(slots) * u64::from(heads) * u64::from(width);
     let kt = plane_bf16(ctx, op, "attn.ssm_kda_chunk_kt", per_slot(d * CHUNK))?;
     let w = plane_bf16(ctx, op, "attn.ssm_kda_chunk_w", per_slot(CHUNK * d))?;

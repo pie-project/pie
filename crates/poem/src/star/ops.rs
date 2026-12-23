@@ -23,7 +23,6 @@
 //! `gather::gather_rows`
 //! `linear::adapter_matmul`
 //! `linear::try_einsum`
-//! `inputs::input_on_grid`
 
 use crate::ops;
 use crate::star::bind::spelled::*;
@@ -42,7 +41,13 @@ pub(crate) const MODULES: &[&str] = &[
 ];
 
 #[cfg(test)]
-pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition"];
+pub(crate) const NOT_GENERATED: &[&str] = &[
+    "recorder",
+    "on",
+    "partition",
+    "input_passed",
+    "tokens_passed",
+];
 
 pub(crate) static OPS: &[Op] = &[
     Op {
@@ -2469,15 +2474,6 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.whole_mask", || inputs.whole_mask())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "tokens",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.tokens", || inputs.tokens())?)
         },
     },
     Op {

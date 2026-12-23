@@ -267,6 +267,54 @@ pub fn cover_fingerprint() -> Option<String> {
     COVER_FINGERPRINT.get()
 }
 
+/// Registers a model of `classes` alone, nothing else stated: what a
+/// scheduler test whose admission reads the model's classes (a voxel class's
+/// rows) runs against. A test calling it runs in a process of its own, as
+/// the model is the process's.
+#[cfg(test)]
+pub(crate) fn register_classes(classes: poem_ir::LaneClasses) {
+    let model = Model {
+        name: "classes".into(),
+        image: None,
+        facts: poem_ir::Facts::default(),
+        inputs: Vec::new(),
+        classes,
+        kv_page_size: 16,
+        rs_caps: RsCaps {
+            state_size: 0,
+            buffer_page_size: 0,
+            window_state: false,
+        },
+        eta_caps: EtaCaps {
+            has_attn_page_mask: false,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
+            has_lora: false,
+            adapter_attachments: false,
+            rs_snapshots: 0,
+            step_snapshots: 0,
+            budget: eta_ir::validate::Budget {
+                room_bytes: 0,
+                submit: None,
+            },
+        },
+        tokenizers: BTreeMap::new(),
+        missing_tokenizers: BTreeMap::new(),
+        vocab_size: 0,
+        num_layers: 0,
+        meta: String::new(),
+        identity: state::ModelIdentity {
+            model: "classes".into(),
+            weights: "classes".into(),
+            tokenizer: String::new(),
+        },
+    };
+    assert!(
+        MODEL.set(Arc::new(model)).is_ok(),
+        "a model is registered already"
+    );
+}
+
 /// Clears what [`register`] set, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     MODEL.clear();

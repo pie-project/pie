@@ -1,10 +1,10 @@
 //! A voxel input may state the `[h, w]` every picture it reads is (`grid`),
 //! where a program reads one size alone. Stated with no `rows`, the grid
 //! implies them: at most its picture's voxels. Stated beside them, the two
-//! agree or the program is refused at trace, by the input's name: a most
-//! below the picture's voxels, or a count of patches no token grid of the
-//! program cuts the picture into. A grid on an input that reads no clip,
-//! or an empty one, is refused too.
+//! agree or the program is refused at trace, by the input's name: a
+//! release bounding it by none, a most below the picture's voxels, or a
+//! count of patches no token grid of the program cuts the picture into. A
+//! grid on an input that reads no clip, or an empty one, is refused too.
 
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
@@ -72,6 +72,11 @@ fn a_picture_s_size_stated_twice_never_disagrees() {
             "exactly 16 patches",
         ),
         ("voxel", ", rows = most(32), grid = [8, 8]", "at most 32"),
+        (
+            "voxel",
+            ", rows = unbounded(), grid = [8, 8]",
+            "bounds it by none",
+        ),
         ("voxel", ", grid = [0, 8]", "an empty grid"),
         ("row", ", grid = [8, 8]", "reads no clip"),
         ("lane", ", grid = [8, 8]", "reads no clip"),

@@ -194,6 +194,25 @@ impl Input {
         crate::record::partition(self, &self.rec, cases)
     }
 
+    /// [`Self::tokens`], where one pass of these rows no fire may cut carries
+    /// `lanes` lanes of them whole (a prompt a bidirectional encoder reads:
+    /// 1; a guided pair read together: 2), each at most `most` rows where
+    /// the program states the pass's length, stated where given.
+    #[must_use]
+    pub fn tokens_passed(&self, lanes: Option<u32>, most: Option<u32>) -> Value {
+        if let Some(lanes) = lanes {
+            assert!(lanes != 0, "a token pass that is never cut carries no lane");
+            assert!(most != Some(0), "a token pass of no rows");
+            self.rec.whole_tokens(self.over.clone(), lanes, most);
+        } else {
+            assert!(
+                most.is_none(),
+                "a token pass's length (`most`) states its lanes"
+            );
+        }
+        self.tokens()
+    }
+
     #[must_use]
     pub fn tokens(&self) -> Value {
         self.rec
@@ -484,26 +503,38 @@ impl Input {
         width: u32,
         rows: Option<poem_ir::RowCount>,
     ) -> Value {
-        self.input_on_grid(name, dtype, axis, width, rows, None)
+        let stated = poem_ir::GuestInput {
+            name: name.to_string(),
+            rows,
+            lanes: None,
+            grid: None,
+        };
+        self.input_passed(stated, dtype, axis, width)
     }
 
-    /// [`Forward::input`], every picture of it `grid` (`[h, w]`) where
-    /// stated: its rows, where it states none, are at most that picture's
-    /// voxels.
+    /// [`Self::input`] as `stated`: where one pass that is never cut
+    /// carries `lanes` lanes of it (a guided pair), and every picture of it
+    /// is `grid` (`[h, w]`), each stated where given. Its rows, where it
+    /// states none and a grid, are at most that picture's voxels.
     #[must_use]
-    pub fn input_on_grid(
+    pub fn input_passed(
         &self,
-        name: &str,
+        stated: poem_ir::GuestInput,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
-        rows: Option<poem_ir::RowCount>,
-        grid: Option<[u32; 2]>,
     ) -> Value {
+        let poem_ir::GuestInput {
+            ref name,
+            rows,
+            lanes,
+            grid,
+        } = stated;
         assert!(
             matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::I32),
             "input `{name}` is f32, bf16 or i32, not {dtype:?}"
         );
+        assert!(lanes != Some(0), "input `{name}`'s pass carries no lane");
         assert!(width > 0, "input `{name}` is zero wide");
         assert!(
             axis == InputAxis::Voxel
@@ -511,15 +542,45 @@ impl Input {
             "input `{name}` counts rows past its clips' patches, and reads no clip"
         );
         assert!(
-            axis != InputAxis::Lane || !matches!(rows, Some(poem_ir::RowCount::Most(_))),
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Unbounded)),
+            "input `{name}` states no most a lane, and reads no clip"
+        );
+        assert!(
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Sized(_))),
+            "input `{name}` states its makers' largest clip, and reads no clip"
+        );
+        assert!(
+            axis == InputAxis::Voxel
+                || !matches!(rows, Some(poem_ir::RowCount::MultipleUpTo { .. })),
+            "input `{name}` pads a clip's patches, and reads no clip"
+        );
+        assert!(
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Tiled { .. })),
+            "input `{name}` reads a clip in tiles, and reads no clip"
+        );
+        assert!(
+            axis != InputAxis::Lane || rows.and_then(poem_ir::RowCount::most).is_none(),
             "input `{name}` reads one row a lane, and states no most"
         );
         let rows = rows.or_else(|| {
             let [h, w] = grid?;
             h.checked_mul(w).map(poem_ir::RowCount::Most)
         });
+        // (after the grid's rows: a grid states a lane's rows as `rows` does)
+        assert!(
+            lanes.is_none()
+                || matches!(
+                    rows,
+                    Some(
+                        poem_ir::RowCount::Most(_)
+                            | poem_ir::RowCount::Sized(_)
+                            | poem_ir::RowCount::Exact(_)
+                    )
+                ),
+            "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
+        );
         self.rec
-            .guest(name, dtype, axis, width, rows, grid)
+            .guest(poem_ir::GuestInput { rows, ..stated }, dtype, axis, width)
             .refined(self.over.clone())
     }
 

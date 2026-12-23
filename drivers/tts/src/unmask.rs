@@ -149,9 +149,10 @@ pub struct Language {
 /// What the model states of its speech ([`model::meta`]): the audio's
 /// `rate` and a frame's samples, the frames its codec's decoder reads past
 /// a frame each side (`decode_context`), how it is unmasked, how long a text
-/// speaks, its turn, its voices and languages by meta key, the voice an
-/// unnamed one speaks in, and the peak its audio is scaled to (none: as
-/// decoded).
+/// speaks, the positions its backbone reads (`max_positions`: a turn and
+/// its clip together; the decoder's rows stated by the same), its turn,
+/// its voices and languages by meta key, the voice an unnamed one speaks
+/// in, and the peak its audio is scaled to (none: as decoded).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub rate: u32,
@@ -159,6 +160,7 @@ pub struct Meta {
     pub decode_context: u32,
     pub unmask: Unmask,
     pub duration: Duration,
+    pub max_positions: usize,
     pub turn: Turn,
     pub speakers: BTreeMap<String, Speaker>,
     pub default_speaker: String,
@@ -184,6 +186,7 @@ impl Meta {
             decode_context: stated(meta, "decode_context")?,
             unmask: stated(meta, "unmask")?,
             duration: stated(meta, "duration")?,
+            max_positions: stated(meta, "max_positions")?,
             turn: stated(meta, "turn")?,
             speakers: stated(meta, "speakers")?,
             default_speaker: stated(meta, "default_speaker")?,
@@ -649,6 +652,7 @@ pub(crate) mod tests {
         "rate": 24000,
         "frame_samples": 960,
         "decode_context": 16,
+        "max_positions": 40960,
         "unmask": {"mask": 1024, "steps": 32, "guidance": 2.0, "form": "push", "t_shift": 0.1,
             "book_penalty": 5.0, "position_temperature": 5.0, "temperature": 0.0,
             "top_share": 0.1},

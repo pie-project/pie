@@ -465,6 +465,9 @@ def p_image(c, kv = dtype.bf16):
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,
+                # (a picture's side in pixels is a multiple of this: `spatial_compression` pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": c.spatial_compression * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided

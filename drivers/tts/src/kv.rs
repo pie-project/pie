@@ -2,7 +2,7 @@
 //! reads out for codes.
 
 use inferlet::eta::prelude::*;
-use inferlet::lane::Lane;
+use inferlet::lane::{Lane, prefill_cuts};
 
 /// A reading's KV, its slots reserved as its rows need them.
 pub struct Kv {
@@ -139,6 +139,20 @@ impl Rows {
         self.tokens.is_empty()
     }
 
+    /// Its rows `at`, a piece of it.
+    #[must_use]
+    pub fn part(&self, at: core::ops::Range<u32>) -> Rows {
+        let (from, to) = (at.start as usize, at.end as usize);
+        let (b0, b1) = (from * self.books, to * self.books);
+        Rows {
+            books: self.books,
+            tokens: self.tokens[from..to].to_vec(),
+            scale: self.scale[from..to].to_vec(),
+            codes: self.codes[b0..b1].to_vec(),
+            weights: self.weights[b0..b1].to_vec(),
+        }
+    }
+
     /// A row a token, which sums no code.
     pub fn words(&mut self, tokens: &[u32]) {
         for &token in tokens {
@@ -174,6 +188,25 @@ impl Rows {
 }
 
 impl Kv {
+    /// [`Kv::read`] of a prompt that may pass one pass: a pass at a time
+    /// (`prefill_cuts`), each piece but the last fired here at the rows it
+    /// holds, its last row read out and dropped; the last piece's pass is
+    /// the caller's. A prompt within one pass is read whole, as by `read`.
+    pub fn prefill(&mut self, rows: &Rows, from: u32, pipe: &Pipeline) -> Result<ForwardPass> {
+        let cuts = prefill_cuts(rows.len() as u32, inferlet::model::max_pass_rows());
+        let Some((last, before)) = cuts.split_last().filter(|(_, before)| !before.is_empty())
+        else {
+            return self.read(rows, from);
+        };
+        for cut in before {
+            let pass = self.read(&rows.part(cut.clone()), from + cut.start)?;
+            let done = Channel::new([1], dtype::u32);
+            pass.epilogue(move || done.put(iota(1)));
+            pass.submit(pipe).context("a prompt's piece")?;
+        }
+        self.read(&rows.part(last.clone()), from + last.start)
+    }
+
     /// A pass over `rows` at rows `from..` of this KV, the last read out:
     /// their codes and weights, the tokens' scale where the lane takes one
     /// (`embed_scale`), and nothing said of whatever else it takes.

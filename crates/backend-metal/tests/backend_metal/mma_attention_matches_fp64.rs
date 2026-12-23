@@ -24,6 +24,9 @@ fn mma_attention_matches_fp64() {
         (256, 600, 2, 1, 3, 10, 65),
         (512, 35, 4, 2, 3, 3, 65),
         (512, 300, 4, 1, 1, 12, 0),
+        // Heads no kernel is stamped at: run at the next stamp, padded.
+        (36, 35, 8, 2, 3, 3, 65),
+        (80, 300, 4, 1, 2, 12, 0),
     ] {
         let page = 32usize;
         let slots = np * requests * page;

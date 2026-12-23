@@ -176,7 +176,9 @@ def mel_stem(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.bf16, "voxel", c.mel_bins)
+        # A fire reads one 30-second window's frames: the stem's stride-2
+        # conv halves them to the encoder's `max_src` positions.
+        x = arm.input("mel", dtype.bf16, "voxel", c.mel_bins, rows = most(2 * c.max_src))
         x, grid = s.conv1(x, grid, s_conv1)
         x = ops.elemwise.gelu(x, False)
         x, grid = s.conv2(x, grid, s_conv2)
@@ -332,15 +334,20 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    # The context it serves, 4096 tokens: the encoder's rows (the memory,
-    # `max_src` of a 30 s window) and the decoder's tokens (its prompt and
-    # the transcript the route asks for, up to 32 tokens and 16 a second,
-    # stopped within the `max_tgt` its positions index) each fill a set of
-    # their own, and the context holds the larger. Its
-    # config's `max_target_positions` (448) bounds the tokens alone, and
-    # would read as a context that holds not even the memory.
+    prompt = ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"]
+
+    # Its release's `whisper/decoding.py`: `sample_len =
+    # options.sample_len or model.dims.n_text_ctx // 2`, 224 a window.
+    cap = c.max_tgt // 2
+
+    # The context it serves: the encoder's rows (the memory, `max_src` of
+    # a 30 s window) and the decoder's tokens (its prompt, the transcript
+    # its release caps, and the stop) each fill a set of their own, and
+    # the context holds the larger, 1500 tokens. Its config's
+    # `max_target_positions` (448) bounds the tokens alone, and would read
+    # as a context that holds not even the memory.
     meta = {
-        "context": 4096,
+        "context": max(c.max_src, len(prompt) + cap + 1),
         "audio": {
             "rate": 16000,
             "mels": c.mel_bins,
@@ -352,13 +359,13 @@ def whisper(c):
             "convs": [[3, 1, 1], [3, 2, 1]],
         },
         "transcribe": {
-            "prompt": ["<|startoftranscript|>", "{language}", "<|transcribe|>", "<|notimestamps|>"],
+            "prompt": prompt,
             "stops": ["<|endoftext|>"],
-            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
+            "cap": {"most": cap},
             # The tokens its decoder's learned position table indexes, the
-            # prompt's among them: a window writes no further, as the
-            # release's `generate` stops at `max_target_positions`.
+            # prompt's among them: no transcript writes past it.
             "positions": c.max_tgt,
+            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in languages(c.tokenizer_vocab)},
         },
     }
     return program(s, forward, precisions = precisions, meta = meta)

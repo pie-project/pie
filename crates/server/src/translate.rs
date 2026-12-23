@@ -359,7 +359,6 @@ fn build_model(
                     max_images: g.caps.limits.max_images as usize,
                     max_patch_rows: g.caps.limits.max_patch_rows as usize,
                     max_clips: g.caps.limits.max_clips as usize,
-                    max_voxel_rows: g.caps.limits.max_voxel_rows as usize,
                     max_mask_bits: usize::try_from(g.caps.limits.mask_bits).unwrap_or(usize::MAX),
                     shapes: None,
                     readout_store: 0,

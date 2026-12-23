@@ -322,9 +322,10 @@ impl<'a> Talker<'a> {
         Ok(())
     }
 
-    /// The logits after `rows`, the next from `from` on.
+    /// The logits after `rows`, the next from `from` on: a prompt past one
+    /// pass a pass at a time ([`Kv::prefill`]).
     async fn fire(&self, kv: &mut Kv, rows: &Rows, from: u32, pipe: &Pipeline) -> Result<Vec<f32>> {
-        let pass = kv.read(rows, from)?;
+        let pass = kv.prefill(rows, from, pipe)?;
         let width = self.lane.width("logits")?;
         let out = Channel::new([width], dtype::f32);
         pass.epilogue(move || out.put(reshape(intrinsics::output(0, "logits"), [width])));

@@ -39,11 +39,19 @@ interface model {
     // exactly `patches` patches where the model states them. `most`: at
     // most `n` a lane, the most the model serves (a voxel input's clips'
     // voxels, a row input's rows); more are refused by the input's name.
+    // `multiple-up-to`: both, the fewest multiple of `multiple` holding the
+    // guest's own, and at most `most` a lane.
     variant row-count {
         exact(u32),
         multiple(u32),
         patches-plus(rows-past-patches),
         most(u32),
+        multiple-up-to(multiple-up-to),
+    }
+
+    record multiple-up-to {
+        multiple: u32,
+        most: u32,
     }
 
     record rows-past-patches {

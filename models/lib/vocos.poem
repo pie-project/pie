@@ -53,10 +53,12 @@ def convnext_rows(dim, ffn, eps, taps = 7):
 
     return module(s, forward)
 
-def vocos(c):
+def vocos(c, rows = None):
     """Vocos of dimensions `c`: its reading takes a clip of mel frames
-    (`mel`, time along the clip, `[t, 1, 1, mels]`) and writes each frame's
-    `n_fft / 2 + 1` STFT bins, their `magnitude` and `phase`."""
+    (`mel`, time along the clip, `[t, 1, 1, mels]`), as many as `rows`
+    states (the cap of the family it vocodes for; none stated alone), and
+    writes each frame's `n_fft / 2 + 1` STFT bins, their `magnitude` and
+    `phase`."""
     s = struct(
         embed = conv3d(c.mels, c.dim, 7, dtype.bf16, bias = dtype.f32),
         norm = layernorm(c.dim, dtype.bf16, eps = c.eps),
@@ -67,7 +69,7 @@ def vocos(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.f32, "voxel", c.mels).cast(dtype.bf16)
+        x = arm.input("mel", dtype.f32, "voxel", c.mels, rows = rows).cast(dtype.bf16)
         x = s.norm(s.embed(x, grid, conv([7, 1, 1], [1, 1, 1], [3, 0, 0]))[0])
         for blk in s.blocks:
             x = blk(x, grid)

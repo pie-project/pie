@@ -3039,6 +3039,7 @@ impl Shell {
                     slot: 0,
                     have: 0,
                     rows: row.rows,
+                    kv_less: false,
                 });
                 tables.push(vec![sink_page; pages as usize]);
                 if windowed {
@@ -3094,6 +3095,7 @@ impl Shell {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             };
             seats.push(seat);
             tables.push(lane_pages[source].clone());

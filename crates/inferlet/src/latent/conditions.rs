@@ -14,7 +14,7 @@ use crate::eta::{
     intrinsics, iota, reshape, scatter_set, transpose,
 };
 use crate::lane::Lane;
-use crate::model::{Condition, Encoding, InputAxis, InputDecl, RowCount};
+use crate::model::{Condition, Encoding, InputAxis, InputDecl, MultipleUpTo, RowCount};
 use crate::pieces::Mark;
 
 /// Where an encoding goes in its condition's `[rows, width]`.
@@ -181,7 +181,13 @@ pub fn conditioned(
             }
             (_, None) => rows,
             (_, Some(RowCount::Exact(n))) if rows <= n => n,
-            (_, Some(RowCount::Multiple(n))) => rows.next_multiple_of(n),
+            (
+                _,
+                Some(
+                    RowCount::Multiple(n)
+                    | RowCount::MultipleUpTo(MultipleUpTo { multiple: n, .. }),
+                ),
+            ) => rows.next_multiple_of(n),
             (_, Some(held)) => {
                 return Err(format!(
                     "`{}` is made {rows} rows and the denoiser takes {held:?}",

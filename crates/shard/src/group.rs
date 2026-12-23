@@ -952,8 +952,19 @@ impl ShardGroup {
                     min_bound(loaded.caps.limits.max_patch_rows, lim.max_patch_rows);
                 loaded.caps.limits.max_clips =
                     min_bound(loaded.caps.limits.max_clips, lim.max_clips);
-                loaded.caps.limits.max_voxel_rows =
-                    min_bound(loaded.caps.limits.max_voxel_rows, lim.max_voxel_rows);
+                // Each voxel class carries what every rank's rung holds.
+                for (class, theirs) in loaded
+                    .caps
+                    .classes
+                    .classes
+                    .iter_mut()
+                    .zip(&f.loaded.caps.classes.classes)
+                {
+                    class.voxel_rows = match (class.voxel_rows, theirs.voxel_rows) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
                 loaded.caps.limits.mask_bits = match (loaded.caps.limits.mask_bits, lim.mask_bits) {
                     (0, x) | (x, 0) => x,
                     (x, y) => x.min(y),
@@ -2749,6 +2760,7 @@ mod tests {
                     caches: vec![],
                     banks: vec![],
                     drafting: Default::default(),
+                    whole_tokens: Vec::new(),
                     ragged_axes: vec![],
                     cover_hints: vec![],
                     covers: vec![],
