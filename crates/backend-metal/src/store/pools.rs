@@ -1584,13 +1584,15 @@ impl Pools {
 
     /// A lane's record as kernels address it, one physical id a piece:
     /// `refs` (slot refs of the fixed shape, a piece each), or seat
-    /// `seat`'s record.
+    /// `seat`'s record. The null record (ref 0 a piece), a lane's that
+    /// carries no state, has none.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
         }
         let pieces = self.layout.pieces;
         match refs {
+            Some(refs) if refs.iter().all(|&r| r == 0) => Ok(Vec::new()),
             Some(refs) => {
                 if refs.len() != pieces as usize {
                     return Err(Fault::Unbound {
@@ -1618,7 +1620,7 @@ impl Pools {
             return Ok(None);
         }
         match refs {
-            Some(refs) => Ok(refs.first().copied()),
+            Some(refs) => Ok(refs.first().copied().filter(|&r| r != 0)),
             None => Ok(Some(
                 self.shape(FIXED)?.seat_ref(seat * self.layout.pieces)?,
             )),
