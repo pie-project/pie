@@ -50,7 +50,12 @@ class MediaSpan_Audio:
     value: media.Audio
 
 
-MediaSpan = Union[MediaSpan_Image, MediaSpan_Audio]
+@dataclass
+class MediaSpan_Stills:
+    value: media.StillsRun
+
+
+MediaSpan = Union[MediaSpan_Image, MediaSpan_Audio, MediaSpan_Stills]
 """
 One attached media span, borrowed: the pass reads the payload out and
 the guest keeps its handle, so one decoded image may feed two passes.

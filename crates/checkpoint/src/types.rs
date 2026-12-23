@@ -266,9 +266,11 @@ pub enum RepackLayout {
     /// `[batch, rows, cols]` planes of `from` (f32, bf16 or f16) resized
     /// to `[batch, target_rows, target_cols]` f32 as torch's
     /// `F.interpolate(mode="bicubic", align_corners=False)` resizes them
-    /// ([`crate::bicubic`]), the values read at f32.
+    /// ([`crate::bicubic`]), the values read at f32; `antialias`, as
+    /// with `antialias=True`.
     Bicubic {
         from: DType,
+        antialias: bool,
     },
 }
 

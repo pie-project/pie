@@ -9,7 +9,7 @@ use inferlet::pieces::{Pieces, Span};
 
 use super::{Template, ToolSyntax};
 
-pub struct Prompt<P = media::Image> {
+pub struct Prompt<P = media::Picture> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
@@ -45,7 +45,10 @@ fn effort(req: &ChatRequest, t: &Template) -> Option<Effort> {
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let vision = t.variant.vision.as_ref();
     build_with(req, t, |bytes| {
-        vision.ok_or("this model reads no pictures")?.picture(bytes)
+        let (span, image) = vision
+            .ok_or("this model reads no pictures")?
+            .picture(bytes)?;
+        Ok((span, image.into()))
     })
 }
 

@@ -129,6 +129,7 @@ impl Recorder {
                 banks: Vec::new(),
                 drafting,
                 whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
             })),
             once: Rc::default(),
@@ -618,6 +619,12 @@ impl Recorder {
         if !p.whole_tokens.contains(&stated) {
             p.whole_tokens.push(stated);
         }
+    }
+
+    /// States the patch rows one fire's pictures carry at most
+    /// ([`poem_ir::Trace::patches`]).
+    pub fn patches(&self, rows: poem_ir::RowCount) {
+        self.inner.borrow_mut().patches = Some(rows);
     }
 
     /// The guest input `name` as stated: a read stated alike is the same

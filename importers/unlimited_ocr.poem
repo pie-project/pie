@@ -37,6 +37,61 @@ def on_grid(name, grid, block):
             at.append(1 + (h // block) * side + w // block if first else 0)
     return src(name).gather(0, at)
 
+def _as(b, name, e, held, want):
+    """`e` read as `want`: a load step of its own where it is cast."""
+    if held == want:
+        return e
+    b.push(tensor(name, e.cast(want), want, internal = True))
+    return out(name)
+
+def tile_rows(b, name, table, side, tile):
+    """The rows `[tile * tile, dim]` f32 a `[side * side, dim]` table (stored
+    `name`, as `table` reads it) takes at a tile's grid: resized as the
+    release resizes it, bicubic with antialias."""
+    dim = shape(name)[-1]
+    f32 = raw(dtype.f32)
+    flat, chw, small, rows = [name + "." + leaf for leaf in ["flat", "chw", "tile", "tile_rows"]]
+    b.push(tensor(flat, table.cast(f32), f32, internal = True))
+    b.push(tensor(chw, out(flat).permute([side * side, dim], [1, 0], f32), f32, internal = True))
+    b.push(tensor(small, out(chw).transmute([dim, side, side], f32).resize_bicubic([tile, tile], antialias = True, shape = [dim, side, side], encoding = f32), f32, internal = True))
+    b.push(tensor(small + "_flat", out(small).transmute([dim, tile * tile], f32), f32, internal = True))
+    b.push(tensor(rows, out(small + "_flat").permute([dim, tile * tile], [1, 0], f32), f32, internal = True))
+    return out(rows)
+
+def sam_positions(b, w, name, grid, tile):
+    """SAM's `[1, grid, grid, dim]` position table as the tower reads it: a
+    whole view's `grid * grid` rows, then a tile's `tile * tile`."""
+    dim = shape(name)[-1]
+    want = encoding(w.dtype)
+    f32 = raw(dtype.f32)
+    whole = flattened(name, [grid * grid, dim])
+    small = tile_rows(b, name, whole, grid, tile)
+    return concat(0, [_as(b, name + ".whole", whole, stored(name), want), _as(b, name + ".tile_as", small, f32, want)])
+
+def clip_positions(b, w, name, grid, block, tile):
+    """CLIP's `[1 + n * n, width]` position table as the tower reads it: a
+    whole view's `grid * grid` rows (`on_grid`), then a tile's, its `n * n`
+    entries resized to the tile's blocks as the release resizes them."""
+    n2, dim = shape(name)
+    n = 1
+    for k in range(1, 64):
+        if k * k == n2 - 1:
+            n = k
+    side = tile // block
+    want = encoding(w.dtype)
+    f32 = raw(dtype.f32)
+    small = tile_rows(b, name, src(name).slice(0, 1, n * n), n, side)
+    cls = _as(b, name + ".cls", src(name).slice(0, 0, 1), stored(name), f32)
+    at = []
+    for h in range(tile):
+        for c in range(tile):
+            first = h % block == 0 and c % block == 0
+            at.append(1 + (h // block) * side + c // block if first else 0)
+    entries = name + ".entries"
+    b.push(tensor(entries, concat(0, [cls, small]), f32, internal = True))
+    tiled = _as(b, name + ".tile_as", out(entries).gather(0, at), f32, want)
+    return concat(0, [_as(b, name + ".whole", on_grid(name, grid, block), stored(name), want), tiled])
+
 def read_tower(b, t, v):
     """The tower `t` (None where the part is cut): SAM under
     `model.sam_model.`, CLIP under `model.vision_model.`, the projector and
@@ -60,7 +115,9 @@ def read_tower(b, t, v):
 
     flat(pick(pick(t, "patch_embed"), "w"), sam("patch_embed.proj.weight"))
     tensor(pick(pick(t, "patch_embed"), "bias"), sam("patch_embed.proj.bias"))
-    flat(pick(t, "sam_pos"), sam("pos_embed"))
+    tile = 640 // v.patch
+    sam_pos = sam("pos_embed")
+    expr(pick(t, "sam_pos"), sam_pos, lambda: sam_positions(b, t.sam_pos, sam_pos, v.grid, tile))
     blocks = t.sam_blocks if t != None else []
     for i, blk in enumerate(blocks):
         bn = lambda leaf: sam("blocks.{}.{}".format(i, leaf))
@@ -85,7 +142,7 @@ def read_tower(b, t, v):
     flat(pick(t, "net3"), sam("net_3.weight"))
     tensor(pick(t, "cls"), clip("embeddings.class_embedding"))
     pos = clip("embeddings.position_embedding.weight")
-    expr(pick(t, "clip_pos"), pos, lambda: on_grid(pos, v.grid, v.block))
+    expr(pick(t, "clip_pos"), pos, lambda: clip_positions(b, t.clip_pos, pos, v.grid, v.block, tile))
     ln(pick(t, "pre_norm"), clip("pre_layrnorm"))
     for i, blk in enumerate(t.clip_blocks if t != None else []):
         bn = lambda leaf: clip("transformer.layers.{}.{}".format(i, leaf))

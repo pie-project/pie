@@ -515,7 +515,11 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
                 0 => DEFAULT_FORWARD_TOKENS,
                 tokens => tokens,
             };
-            tokens.min(DERIVED_PATCH_CEILING)
+            // What the program states one fire's pictures carry, where it
+            // states more.
+            tokens
+                .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
@@ -1068,7 +1072,10 @@ impl Engine for Cuda {
             rs_verbs: true,
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole: a model whose text reads its pictures causally
+            // (`split_rows`) has them cut across fires.
+            picture_row_cuts: true,
             // (ROCm's packs know no ceiling)
             picture_ceilings: cfg!(not(feature = "rocm")),
             bidirectional_attention: true,
@@ -2644,6 +2651,7 @@ mod tests {
             banks: Vec::new(),
             drafting: Default::default(),
             whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: Vec::new(),
         }
     }
@@ -2652,6 +2660,23 @@ mod tests {
     fn api_every_case() {
         a_tower_plan_derives_a_ladder_from_nothing_but_its_own_declaration();
         a_stated_ceiling_wins_and_still_gets_its_rungs();
+        a_program_s_stated_patches_raise_the_derived_ceiling();
+    }
+
+    /// A program stating the patch rows one fire's pictures carry
+    /// (`inputs.pixels(w, rows = most(n))`) is laid to them; one stating
+    /// fewer, or none, keeps the derived 4096.
+    fn a_program_s_stated_patches_raise_the_derived_ceiling() {
+        let stated = |rows| Trace {
+            patches: rows,
+            ..trace_with(vec![Dim::Patches])
+        };
+        let top = |rows| {
+            (patch_ladder(&stated(rows), &LoadBudgets::default()).expect("a ladder")).max_patches
+        };
+        assert_eq!(top(Some(poem_ir::RowCount::Most(55_296))), 55_296);
+        assert_eq!(top(Some(poem_ir::RowCount::Most(1024))), 4096);
+        assert_eq!(top(None), 4096);
     }
 
     fn a_tower_plan_derives_a_ladder_from_nothing_but_its_own_declaration() {

@@ -145,7 +145,7 @@ pub struct Logprob {
 #[derive(Clone)]
 pub struct Prompt<'a> {
     pub tokens: &'a [u32],
-    pub images: &'a [media::Image],
+    pub images: &'a [media::Picture],
     pub at: &'a [u32],
     pub ends: &'a [u32],
     pub inputs: Option<LaneInputs>,
@@ -604,9 +604,9 @@ pub async fn prefill(
     fwd.embed(&toks, &embed_indptr)?;
     if !images.is_empty() {
         let spans: Vec<media::At> = (images.iter().zip(at))
-            .map(|(image, &at)| media::At {
+            .map(|(picture, &at)| media::At {
                 token_offset: at,
-                span: media::Span::Image(image),
+                span: picture.span(),
             })
             .collect();
         fwd.media(0, &spans)?;

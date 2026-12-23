@@ -1,4 +1,10 @@
 /** @module Interface pie:inferlet/media@0.3.0 **/
+/**
+ * A stable content hash of a run, as `image.digest` is of a still's:
+ * every still's digest, where each is laid, the run's rows and its
+ * marks. 32 bytes. See the cache statute above.
+ */
+export function stillsDigest(run: StillsRun): Uint8Array;
 export type Error = import('./pie-inferlet-types.js').Error;
 export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Frames = import('./pie-inferlet-frames.js').Frames;
@@ -10,6 +16,38 @@ export interface MergedGrid {
   t: number,
   h: number,
   w: number,
+}
+/**
+ * A still laid in a run: block `(r, c)` of its grid lands at run row
+ * `offset + r * stride + c`.
+ */
+export interface Strided {
+  offset: number,
+  stride: number,
+}
+/**
+ * A still of a run and where its blocks land; none, at no row: the
+ * model's program alone reads them.
+ */
+export interface LaidStill {
+  still: Image,
+  laid?: Strided,
+}
+/**
+ * One run of `rows` tokens several stills fill. `row-ends` and `ends`
+ * are the run's rows whose embedding the program itself makes, by mark
+ * (`inputs.image_marks()`: 1 for `row-ends`, 2 for `ends`); the program
+ * gives them their meaning. Every row of the run is one still's block
+ * or one mark. Refused by name at `forward-pass.media`: no stills, a
+ * still of more than one row laid at a stride under its width, two
+ * stills or marks on one row, a row neither fills, a row past the run,
+ * or any run on a model placing its tokens by M-RoPE.
+ */
+export interface StillsRun {
+  rows: number,
+  stills: Array<LaidStill>,
+  rowEnds: Uint32Array,
+  ends: Uint32Array,
 }
 
 /**

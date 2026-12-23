@@ -416,6 +416,11 @@ pub struct Trace {
     /// guided pair read together).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub whole_tokens: Vec<WholeTokens>,
+    /// The patch rows one fire's pictures carry at most, where the program
+    /// states them (`inputs.pixels(width, rows = most(n))`): a wish its
+    /// deployment seats as far as the card holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<RowCount>,
 }
 
 /// A token pass no fire may cut ([`Trace::whole_tokens`]): its lanes are
@@ -617,6 +622,16 @@ pub enum RowCount {
         most: u32,
         sized: bool,
     },
+}
+
+impl Trace {
+    /// The patch rows one fire's pictures carry at most, as the program
+    /// states them ([`Trace::patches`]): a wish, which a deployment seats
+    /// as far as its card holds it.
+    #[must_use]
+    pub fn stated_patches(&self) -> Option<u32> {
+        self.patches.and_then(RowCount::most)
+    }
 }
 
 impl RowCount {

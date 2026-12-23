@@ -438,13 +438,14 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
         .max_patches
         .unwrap_or_else(|| {
             if trace.facts.split_picture_rows {
-                return DERIVED_PATCH_CEILING;
+                return DERIVED_PATCH_CEILING.max(trace.stated_patches().unwrap_or(0));
             }
             let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens
                 .saturating_mul(block.saturating_pow(2))
                 .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();

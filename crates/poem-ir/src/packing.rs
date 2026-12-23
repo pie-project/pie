@@ -164,6 +164,7 @@ mod tests {
             ragged_axes: vec![],
             drafting: Default::default(),
             whole_tokens: Vec::new(),
+            patches: None,
         }
     }
 

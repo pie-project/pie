@@ -2518,11 +2518,12 @@ pub(crate) static INPUTS: &[Op] = &[
     Op {
         module: "inputs",
         name: "pixels",
-        params: &["inputs", "width"],
+        params: &["inputs", "width", "rows"],
         call: |a, heap| {
             let inputs: Input = a.next()?;
             let width: u64 = a.next()?;
-            result(heap, dsl("inputs.pixels", || inputs.pixels(width))?)
+            let rows: Option<poem_ir::RowCount> = a.next()?;
+            result(heap, dsl("inputs.pixels", || inputs.pixels(width, rows))?)
         },
     },
     Op {
