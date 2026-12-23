@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::AdapterRegistration;
 use crate::caps::DeviceFacts;
 use crate::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
-use crate::chunk::{ChunkTable, Evacuation, SlotCopy, WeightResidency, WeightUses};
+use crate::chunk::{ChunkTable, Evacuation, ShapeId, SlotCopy, WeightResidency, WeightUses};
 use crate::error::{Error, Result};
 use crate::fire::{FrameId, FrameSubmission, FrameTicket, Step};
 use crate::load::{LoadRequest, Loaded, Reload, Reloaded};
@@ -12,7 +12,7 @@ use crate::program::{
     BindExtents, BoundInstance, FireFacts, GuestState, InstanceBinding, InstanceId, ProgramFacts,
     ProgramId, ProgramRegistration, ReadoutFacts, Rebind, RingFacts,
 };
-use crate::transfer::{KvCopy, KvHandle, StateCopy};
+use crate::transfer::{KvCopy, KvHandle, MemoryDomain, StateCopy};
 
 /// What a program's compile made, off the engine's thread, for the engine
 /// that prepared it ([`Programs::finish`]).
@@ -913,6 +913,49 @@ pub trait Tiers: Engine {
     /// gives a source slot back only once the copy has read it: at once
     /// after this call, or when [`Tiers::copy_landing`] tells it.
     fn copy(&mut self, copy: &SlotCopy) -> Result<()>;
+
+    /// Moves one record within the device `domain`: `from` and `to` are its
+    /// pieces shape by shape in the record's order (its ring's pieces
+    /// first, then its state's), as the pool states them to a lane, and a
+    /// piece at the same slot in both stays where it is. Ordered as
+    /// [`Tiers::copy`] is: fires submitted before it read and write `from`,
+    /// every later one names `to`, and a slot of `from` may go back at once
+    /// (the pool hands it on as the call returns), so whatever the engine
+    /// writes there next is ordered behind the copy, by the stream it runs
+    /// on, not by a wait. After it the record is the one `to`
+    /// names, and nothing the engine keeps of it is kept under `from` any
+    /// more: an engine that keeps a record by its first piece (what a fold
+    /// left ahead of the runtime's count, the pieces a lane named it by)
+    /// carries that to `to`'s first piece and forgets `from`'s, so the
+    /// record that takes `from`'s first piece next inherits nothing. This
+    /// default copies the pieces that move whole, shape by shape; it keeps
+    /// nothing by key.
+    fn move_record(
+        &mut self,
+        domain: MemoryDomain,
+        from: &[(ShapeId, Vec<u32>)],
+        to: &[(ShapeId, Vec<u32>)],
+    ) -> Result<()> {
+        for ((shape, src), (_, dst)) in from.iter().zip(to) {
+            let slots: Vec<(u32, u32)> = src
+                .iter()
+                .zip(dst)
+                .filter(|(src, dst)| src != dst)
+                .map(|(&src, &dst)| (src, dst))
+                .collect();
+            if slots.is_empty() {
+                continue;
+            }
+            self.copy(&SlotCopy {
+                shape: *shape,
+                src: domain,
+                dst: domain,
+                slots,
+                runs: Vec::new(),
+            })?;
+        }
+        Ok(())
+    }
 
     /// [`Tiers::copy`], answering whether its source slots may go
     /// back now (`true`): the copy has read them, or every write that could
