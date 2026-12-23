@@ -412,7 +412,60 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
     h.finalize().as_bytes().to_vec()
 }
 
-impl pie::inferlet::media::Host for ProcessCtx {}
+/// The cut still `image` names.
+pub(crate) fn still(ctx: &mut ProcessCtx, image: &Resource<Image>) -> Result<Arc<EncodedSpan>> {
+    let handle: Resource<Image> = Resource::new_borrow(image.rep());
+    Ok(Arc::clone(&ctx.ctx().table.get(&handle)?.span))
+}
+
+/// The run a guest states, refused by name where it is none.
+pub(crate) fn stated(
+    ctx: &mut ProcessCtx,
+    run: &pie::inferlet::media::StillsRun,
+) -> Result<std::result::Result<Arc<crate::pipeline::media::Run>, crate::pipeline::media::RunRefusal>>
+{
+    use crate::pipeline::media::{Laid, Run, Strided};
+    let mut stills = Vec::with_capacity(run.stills.len());
+    for laid in &run.stills {
+        stills.push(Laid {
+            span: still(ctx, &laid.still)?,
+            at: laid.laid.map(|at| Strided {
+                offset: at.offset,
+                stride: at.stride,
+            }),
+        });
+    }
+    Ok(Run::stated(run.rows, stills, &run.row_ends, &run.ends))
+}
+
+impl pie::inferlet::media::Host for ProcessCtx {
+    async fn stills_digest(&mut self, run: pie::inferlet::media::StillsRun) -> Result<Vec<u8>> {
+        let mut h = blake3::Hasher::new();
+        h.update(b"pie:media-run:v1");
+        h.update(&run.rows.to_le_bytes());
+        for laid in &run.stills {
+            let span = still(self, &laid.still)?;
+            h.update(&span_digest(&span));
+            match laid.laid {
+                Some(at) => {
+                    h.update(&[1]);
+                    h.update(&at.offset.to_le_bytes());
+                    h.update(&at.stride.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
+        }
+        for marks in [&run.row_ends, &run.ends] {
+            h.update(&(marks.len() as u64).to_le_bytes());
+            for row in marks {
+                h.update(&row.to_le_bytes());
+            }
+        }
+        Ok(h.finalize().as_bytes().to_vec())
+    }
+}
 
 impl pie::inferlet::media::HostImage for ProcessCtx {
     async fn from_frames(

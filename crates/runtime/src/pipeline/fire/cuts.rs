@@ -9,6 +9,8 @@ pub(super) struct MediaSpan {
     pub(super) end: u32,
     /// Vision-tower patch rows this span carries.
     pub(super) patch_rows: u32,
+    /// The stills it carries.
+    pub(super) images: u32,
 }
 
 /// Per-fire media caps respected when cutting a single-lane pass with media
@@ -34,7 +36,8 @@ pub(super) fn media_spans_from_matched(
             MediaSpan {
                 start,
                 end: start.saturating_add(run.rows),
-                patch_rows: run.span.rows,
+                patch_rows: run.run.patch_rows(),
+                images: u32::try_from(run.run.stills.len()).unwrap_or(u32::MAX),
             }
         })
         .collect();
@@ -72,6 +75,7 @@ fn media_spans_from_req(req: &crate::engine::FireRequest) -> Vec<MediaSpan> {
                 start,
                 end,
                 patch_rows,
+                images: 1,
             });
         }
     }
@@ -235,7 +239,7 @@ pub(super) fn host_cuts_from_with_media(
             if span.start >= row_limit {
                 break;
             }
-            let next_imgs = imgs.saturating_add(1);
+            let next_imgs = imgs.saturating_add(span.images);
             let next_patches = patches.saturating_add(span.patch_rows);
             let over_imgs = caps.max_images > 0 && next_imgs > caps.max_images;
             let over_patches = caps.max_patch_rows > 0 && next_patches > caps.max_patch_rows;

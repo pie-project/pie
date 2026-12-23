@@ -412,9 +412,10 @@ impl Vision {
     /// # Errors
     ///
     /// As [`Vision::picture`]'s.
-    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Image)>, String> {
+    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Picture)>, String> {
+        let one = |(span, image): (Span, media::Image)| vec![(span, image.into())];
         let Some(tiles) = &self.tiles else {
-            return Ok(vec![self.picture(bytes)?]);
+            return Ok(one(self.picture(bytes)?));
         };
         let page = decoded(bytes)?;
         let (h, w) = (page.height(), page.width());
@@ -422,29 +423,34 @@ impl Vision {
             media::Image::from_frames(frames).map_err(|e| format!("image: {e}"))
         };
         let Some((columns, rows)) = tiles.grid(h, w) else {
-            return Ok(vec![self.whole(bytes)?]);
+            return Ok(one(self.whole(bytes)?));
         };
         let side = tiles.side;
         let laid = page
             .resize(columns * side, rows * side, self.filter)
             .map_err(|e| format!("image: {e}"))?;
-        let mut stills = Vec::new();
+        let mut cut = Vec::new();
         for (row, column) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
             let at =
                 |v: u32| i32::try_from(v * side).map_err(|_| "image: a page too large".to_string());
             let tile = laid
                 .crop(at(column)?, at(row)?, side, side, (0, 0, 0))
                 .map_err(|e| format!("image: {e}"))?;
-            let tile = image(&tile)?;
-            let spelled = tiles.spelling.tile(row, column, rows, columns);
+            cut.push(image(&tile)?);
+        }
+        let Spelling::Cells { around } = tiles.spelling;
+        let mut stills = Vec::new();
+        for (k, tile) in (0u32..).zip(cut) {
+            let (row, column) = (k / columns, k % columns);
+            let (before, after) = Spelling::cell(around, row, column, rows, columns);
             let span = spelled_span(
-                &spelled.0,
+                &before,
                 self.pad,
                 tile.token_count(),
-                &spelled.1,
+                &after,
                 inferlet::pieces::encode_marked,
             )?;
-            stills.push((span, tile));
+            stills.push((span, tile.into()));
         }
         if rows * columns > 1 {
             let whole = page
@@ -452,7 +458,7 @@ impl Vision {
                 .map_err(|e| format!("image: {e}"))?;
             let whole = image(&whole)?;
             let span = self.span(whole.token_count(), inferlet::pieces::encode_marked)?;
-            stills.push((span, whole));
+            stills.push((span, whole.into()));
         }
         Ok(stills)
     }
@@ -608,20 +614,17 @@ impl Tiles {
 
 impl Spelling {
     /// The text before and after the run of the tile at `row`, `column` of
-    /// a `rows` x `columns` grid.
+    /// a `rows` x `columns` grid, each tile spelled `around` its cell
+    /// ([`Spelling::Cells`]).
     #[must_use]
-    pub fn tile(&self, row: u32, column: u32, rows: u32, columns: u32) -> (String, String) {
-        match self {
-            Spelling::Cells { around } => {
-                let before = format!("{around}<row_{}_col_{}>", row + 1, column + 1);
-                let after = match (column + 1 == columns, row + 1 == rows && rows * columns > 1) {
-                    (false, _) => "",
-                    (true, false) => "\n",
-                    (true, true) => "\n\n",
-                };
-                (before, after.to_string())
-            }
-        }
+    pub fn cell(around: &str, row: u32, column: u32, rows: u32, columns: u32) -> (String, String) {
+        let before = format!("{around}<row_{}_col_{}>", row + 1, column + 1);
+        let after = match (column + 1 == columns, row + 1 == rows && rows * columns > 1) {
+            (false, _) => "",
+            (true, false) => "\n",
+            (true, true) => "\n\n",
+        };
+        (before, after.to_string())
     }
 }
 

@@ -110,6 +110,41 @@ class Image:
         raise NotImplementedError
 
 
+@dataclass
+class Strided:
+    """
+    A still laid in a run: block `(r, c)` of its grid lands at run row
+    `offset + r * stride + c`.
+    """
+    offset: int
+    stride: int
+
+@dataclass
+class LaidStill:
+    """
+    A still of a run and where its blocks land; none, at no row: the
+    model's program alone reads them.
+    """
+    still: Image
+    laid: Optional[Strided]
+
+@dataclass
+class StillsRun:
+    """
+    One run of `rows` tokens several stills fill. `row-ends` and `ends`
+    are the run's rows whose embedding the program itself makes, by mark
+    (`inputs.image_marks()`: 1 for `row-ends`, 2 for `ends`); the program
+    gives them their meaning. Every row of the run is one still's block
+    or one mark. Refused by name at `forward-pass.media`: no stills, a
+    still of more than one row laid at a stride under its width, two
+    stills or marks on one row, a row neither fills, a row past the run,
+    or any run on a model placing its tokens by M-RoPE.
+    """
+    rows: int
+    stills: List[LaidStill]
+    row_ends: List[int]
+    ends: List[int]
+
 class Audio:
     """
     A host-side handle to a clip as its model hears it: its log-mel,
@@ -201,3 +236,10 @@ class Audio:
 
 
 
+def stills_digest(run: StillsRun) -> bytes:
+    """
+    A stable content hash of a run, as `image.digest` is of a still's:
+    every still's digest, where each is laid, the run's rows and its
+    marks. 32 bytes. See the cache statute above.
+    """
+    raise NotImplementedError

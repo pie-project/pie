@@ -202,7 +202,7 @@ fn a_page_is_cut_and_spelled_as_the_processors_cut_and_spell_it() {
     let spelled = |rows: u32, columns: u32| {
         let mut text = String::new();
         for (r, c) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
-            let (before, after) = tiles.spelling.tile(r, c, rows, columns);
+            let (before, after) = Spelling::cell("<fake_token_around_image>", r, c, rows, columns);
             text += &format!("{before}<image>{after}");
         }
         if rows * columns > 1 {
