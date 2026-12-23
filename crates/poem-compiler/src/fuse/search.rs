@@ -646,7 +646,9 @@ fn binds_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
 /// Whether each matched element-wise op's operands meet as its template's
 /// do: where the template's meet at one last extent (`x[.., W]` with
 /// `lo[W]`), the trace's meet at one too; where the template broadcasts
-/// (`W` with `[1]`), whatever the op admits. A template's one column meets
+/// (`W` with `[1]`), whatever the op admits. Where the template's are both
+/// rows, the trace's are both rows, or neither is: a kernel written for two
+/// rows reads one vector every row shares past its end. A template's one column meets
 /// any (a reduction over a placeholder head is one column wide in the
 /// template). Local to one op, so a template's one placeholder width
 /// compares nothing across ops.
@@ -661,6 +663,12 @@ fn meets_as_written(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
         poem_ir::Ty::Tensor { shape, .. } => shape.last().cloned(),
         poem_ir::Ty::Struct(_) => None,
     };
+    let rowed = |t: &Trace, v: ValueId| match &t.values[v.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => {
+            (shape.first()).is_some_and(|dim| !matches!(dim, poem_ir::Dim::Const(_)))
+        }
+        poem_ir::Ty::Struct(_) => false,
+    };
     let p = &shape.template.trace;
     b.nodes.iter().enumerate().all(|(pn, tn)| {
         let Some(tn) = *tn else { return true };
@@ -672,7 +680,9 @@ fn meets_as_written(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
                     s.0.is_none()
                         || s.0 != s.1
                         || s.0 == Some(poem_ir::Dim::Const(1))
-                        || last(trace, bound[i]) == last(trace, bound[j])
+                        || (last(trace, bound[i]) == last(trace, bound[j])
+                            && (!(rowed(p, stated[i]) && rowed(p, stated[j]))
+                                || rowed(trace, bound[i]) == rowed(trace, bound[j])))
                 })
             })
     })

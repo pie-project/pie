@@ -1,8 +1,8 @@
 #![cfg(target_vendor = "apple")]
 //! An attention whose rows each read a span of keys (a segment table's, or a
 //! picture's clips') answers a host reference on every kernel that runs it:
-//! each head width a program states, spans no tile divides and rows of no
-//! span, grouped key heads, a stated mask and a relative bias.
+//! each head width a program states, spans no tile divides, grouped key heads,
+//! a stated mask and a relative bias, and rows of no segment left unwritten.
 
 use crate::common::{bytes, f32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
@@ -78,7 +78,7 @@ fn an_attention_over_spans_answers_its_host_reference() {
     };
     let words = |v: &[i32]| v.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
 
-    // Rows 0..5 and 90..93 lie in no segment.
+    // Rows 0..5 and 90..93 lie in no segment: another lane's, left as they were.
     let (q_at, k_at) = ([5i32, 28, 28, 60, 90], [0i32, 77, 80, 81, 145]);
     let (rows, keys) = (93usize, 145usize);
     for (at, (dim, heads, kv_heads, mask)) in [
@@ -185,7 +185,13 @@ fn an_attention_over_spans_answers_its_host_reference() {
             let raw = handles
                 .read(handles.bind(&out, 0, out.bytes()).unwrap(), out.bytes())
                 .unwrap();
-            close(&raw, &want, &format!("case {at} on {}", fired[0]));
+            let what = format!("case {at} on {}", fired[0]);
+            close(&raw, &want, &what);
+            let (before, after) = (5 * heads * dim * 2, 90 * heads * dim * 2);
+            assert!(
+                (raw[..before].iter().chain(&raw[after..])).all(|b| *b == 0xa5),
+                "{what} wrote a row of no segment"
+            );
         }
     }
 
