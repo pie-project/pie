@@ -4270,7 +4270,10 @@ fn whole_passes(
     let reads = poem_exec::feeds::classes_reading(trace, plan, |def| {
         matches!(def, Def::Input(RuntimeInput::Tokens)) || row_input(def).is_some()
     });
-    let rows = poem_exec::feeds::classes_reading(trace, plan, |def| row_input(def).is_some());
+    let beside = patches_read_beside(trace, classes);
+    let rows = poem_exec::feeds::classes_reading(trace, plan, |def| {
+        row_input(def).is_some_and(|id| beside.contains(&id))
+    });
     // each row input stating its most, and the classes reading it
     let stated: Vec<(String, u32, poem_ir::check::classes::ClassSet)> = (trace.inputs.iter())
         .enumerate()
@@ -4309,6 +4312,64 @@ fn whole_passes(
                 .filter(|(.., readers)| readers.contains(class))
                 .map(|(name, most, _)| (name.clone(), *most))
                 .max_by_key(|(_, most)| *most),
+        })
+        .collect()
+}
+
+/// The row inputs whose rows ride in a fire of a picture's patches: each
+/// whose values reach an op a voxel class runs (a denoiser's `context`,
+/// attended beside or across its patches in its lane). A row input read in
+/// a pass of its own (a mask decoder's `image` embedding, read in no
+/// voxel class's fire) rides beside no patches, whatever else the program
+/// reads.
+fn patches_read_beside(trace: &poem_ir::Trace, classes: &poem_ir::LaneClasses) -> Vec<usize> {
+    use poem_ir::{Def, InputAxis, Operands as _, RuntimeInput, ValueId};
+    let voxel_words: Vec<u64> = (classes.classes.iter())
+        .filter(|class| class.voxel_rows.is_some())
+        .flat_map(|class| class.words.iter().copied())
+        .collect();
+    let rows: Vec<usize> = (trace.values.iter())
+        .filter_map(|value| match value.def {
+            Def::Input(RuntimeInput::Guest {
+                id,
+                axis: InputAxis::Row,
+                ..
+            }) => Some(id as usize),
+            _ => None,
+        })
+        .collect();
+    let mut operands: Vec<ValueId> = Vec::new();
+    (rows.into_iter())
+        .filter(|&id| {
+            let mut reached = vec![false; trace.values.len()];
+            for (at, value) in trace.values.iter().enumerate() {
+                reached[at] = matches!(value.def, Def::Input(RuntimeInput::Guest { id: of, axis: InputAxis::Row, .. }) if of as usize == id);
+            }
+            // (a merge reaches what any of its arms reaches)
+            fn holds(trace: &poem_ir::Trace, reached: &[bool], value: ValueId) -> bool {
+                let at = value.0 as usize;
+                reached.get(at).copied().unwrap_or(false)
+                    || matches!(trace.values.get(at).map(|value| &value.def), Some(Def::Merge(arms))
+                        if arms.iter().any(|&(arm, _)| holds(trace, reached, arm)))
+            }
+            trace.nodes.iter().any(|node| {
+                operands.clear();
+                node.op.inputs(&mut operands);
+                if !operands.iter().any(|&value| holds(trace, &reached, value)) {
+                    return false;
+                }
+                if voxel_words.iter().any(|&word| node.guard.holds(word)) {
+                    return true;
+                }
+                operands.clear();
+                node.op.outputs(&mut operands);
+                for value in &operands {
+                    if let Some(reached) = reached.get_mut(value.0 as usize) {
+                        *reached = true;
+                    }
+                }
+                false
+            })
         })
         .collect()
 }
@@ -5065,7 +5126,10 @@ mod main_seat_tests {
     /// of 16384 a prompt of 32 rows overran. Where every text encoder is
     /// read whole (flux, sd35, wan2), the lane is counted as before, to the
     /// row. A program whose latents state no most (flux3's) has no whole
-    /// lane to seat.
+    /// lane to seat. A row input read in a pass of no patches' fire rides
+    /// beside none: sam2's mask decoder reads `image` and `features` apart
+    /// from its 1024² picture's 65536 patches, which the widest top holds
+    /// whole.
     #[test]
     fn a_pictures_whole_lane_holds_the_longest_prompt_its_driver_admits() {
         use super::{LANE_SCALE, VoxelClass, clip_floor, denoiser_text, lane_text, lane_tokens};
@@ -5166,6 +5230,10 @@ mod main_seat_tests {
         // z_image: 2048² is 128² patches; its prompt states no most (the
         // context), its driver admits 512
         assert_eq!(of("z_image"), (16384, 4096, 512));
+        // sam2: a picture of 1024² is 65536 patches; its mask decoder's
+        // `image` and `features` rows are read in a pass of their own, in no
+        // fire of the patches, and ride beside none of them
+        assert_eq!((of("sam2").0, of("sam2").1), (65536, 0));
         let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
         let needed = |lane: u64| {
             (rungs.iter())
@@ -5173,6 +5241,8 @@ mod main_seat_tests {
                 .copied()
         };
         assert_eq!(needed(16384 + 512), Some(32768));
+        // (sam2's whole lane is the widest top's, not past it)
+        assert_eq!(needed(65536), Some(65536));
         for name in ["flux2", "krea2", "qwen_image", "z_image"] {
             assert!(of(name).0 > 0 && row(name).2.0, "{name}: {:?}", row(name));
         }
