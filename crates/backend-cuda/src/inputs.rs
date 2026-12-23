@@ -25,8 +25,8 @@ const LATENT_FLOAT_BYTES: u64 = 64 << 20;
 /// lane's rows, and a split shows only below half the grid in tiles, so the
 /// widest rung over the most lanes can ask less than a middle rung over
 /// fewer (on an L40S a 512-row rung of Qwen3-0.6B splits over 256 lanes on
-/// 128-row tiles, 132 MiB of partials, half that over 128 lanes, and over
-/// 512 lanes its 16-row tiles run unsplit and ask nothing).
+/// 128-row tiles, and over 512 lanes its 16-row tiles run unsplit and ask
+/// nothing).
 fn prefill_float_bytes(
     facts: &SpaceFacts,
     page_size: u32,
@@ -2679,7 +2679,10 @@ mod plan_floats_tests {
     /// stream its attention forks onto.
     #[test]
     fn a_grant_holds_every_eager_split() {
-        let device = Device::L40S;
+        let device = Device {
+            num_sm: 84,
+            ..Device::L40S
+        };
         for (q_heads, kv_heads, head_dim, window) in [
             (8, 4, 256, Some(1024)),
             (16, 8, 128, None),
