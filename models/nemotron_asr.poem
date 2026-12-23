@@ -31,11 +31,13 @@ load("./lib/sizes.poem", "sized")
 NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
 
 # The release's SentencePiece BPE (no byte pieces: what it does not spell is
-# `<unk>`), its control tokens and the transducer's blank.
+# `<unk>`) and its control tokens. Its ids are the 13088 rows of the
+# decoder's table, the transducer's blank last (13087, the config's
+# `blank_token_id`, which the file spells `<pad>`); the file's `<blank>` past
+# them (13088) is no id of this model's.
 SPECIALS = {
     "<unk>": 0,
     "<pad>": 13087,
-    "<blank>": 13088,
 }
 
 def prompt_projector(c):
@@ -60,7 +62,7 @@ def prompt_projector(c):
 
 def nemotron_asr(c):
     """The Nemotron ASR model of dimensions `c`; its tokenizer where
-    `c.tokenizer_vocab` states the release's id count."""
+    `c.tokenizer_vocab` states the ids of its decoder's table."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
         conv = subsampler(c, names = NAMES, causal = True),
@@ -108,7 +110,7 @@ SIZES = {
         prompts = 128,
         prompt_ffn = 2048,
         prompt = 101,
-        tokenizer_vocab = 13089,
+        tokenizer_vocab = 13088,
     ),
 }
 
