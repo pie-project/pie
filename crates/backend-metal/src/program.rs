@@ -30,20 +30,18 @@ use crate::store::Pools;
 
 /// A ring's facts at `channel_slot`-byte `Channel` slots, `per_chunk` a
 /// chunk: cells packed whole a slot, or, where a cell is past a slot, one
-/// contiguous run. `None` where the run would not fit
-/// a chunk: the engine keeps that ring.
+/// contiguous run, whole chunks where it passes one.
 #[must_use]
 pub fn ring_facts(
     channel: u32,
     shape: ChannelShape,
     channel_slot: u64,
-    per_chunk: u32,
 ) -> Option<engine::RingFacts> {
     let stride = shape.cell_stride() as u64;
     let (slots, contiguous) = match shape.ring_slots(channel_slot) {
         Some(slots) => (slots, false),
         None => (
-            held::ring_run(shape.cell_count(), stride, channel_slot, per_chunk)?,
+            held::ring_run(shape.cell_count(), stride, channel_slot)?,
             true,
         ),
     };
@@ -501,6 +499,7 @@ impl Plane {
         let id = InstanceId(self.next_instance);
         let held = OwnSlots {
             instance: pooled.instance.to_vec(),
+            chunks: pooled.chunks,
             rings: pooled.rings.to_vec(),
         };
         let own = own_runs(pools, &held, scratch)?;
@@ -1187,7 +1186,7 @@ impl Plane {
         id: ChannelId,
         shape: ChannelShape,
         pools: &Pools,
-        slots: &[u32],
+        ring: &engine::RingSlots,
     ) -> Result<()> {
         if self.channels.contains_key(&id) {
             return Err(Fault::program(
@@ -1200,21 +1199,19 @@ impl Plane {
             ));
         }
         self.channels
-            .insert(id, Arc::new(SharedRing::open(shape, pools, slots)?));
+            .insert(id, Arc::new(SharedRing::open(shape, pools, ring)?));
         Ok(())
     }
 
     /// What an instance of `id` holds in `Instance` and `Channel` slots of
     /// `instance_slot` and `channel_slot` bytes: tables past a slot take a
-    /// run of instance slots, refused past a chunk; a ring whose cell is
-    /// past a slot takes a run of channel slots, and a ring larger than a
-    /// chunk is not listed (its bind is refused, `held::Cells`).
+    /// run of instance slots, or of whole chunks past one; a ring whose cell is
+    /// past a slot takes a run of channel slots, or of whole chunks where it
+    /// is larger than one (`RingSlots::chunks`).
     pub fn facts(&self, id: ProgramId, pools: &Pools) -> Result<engine::ProgramFacts> {
         use crate::store::layout::{CHANNEL, INSTANCE};
         let instance_slot = pools.slot_bytes(INSTANCE)?;
-        let instance_per_chunk = pools.slots_per_chunk(INSTANCE)?;
         let channel_slot = pools.slot_bytes(CHANNEL)?;
-        let channel_per_chunk = pools.slots_per_chunk(CHANNEL)?;
         let program = self
             .programs
             .get(&id)
@@ -1232,16 +1229,6 @@ impl Plane {
             self.arms,
         );
         let layout = held::TableLayout::of(&sizes, instance_slot);
-        if layout.slots > instance_per_chunk {
-            return Err(Fault::program(
-                "program::plane",
-                format!(
-                    "program {id}'s launch tables take {} instance slots, more than a chunk \
-                     holds ({instance_per_chunk})",
-                    layout.slots
-                ),
-            ));
-        }
         let instance = engine::Footprint {
             bytes: sizes.iter().sum(),
             slots: layout.slots,
@@ -1255,7 +1242,7 @@ impl Plane {
             .enumerate()
             .filter_map(|(channel, declared)| {
                 let shape = ChannelShape::of(declared);
-                ring_facts(channel as u32, shape, channel_slot, channel_per_chunk)
+                ring_facts(channel as u32, shape, channel_slot)
             })
             .collect();
         Ok(engine::ProgramFacts {
@@ -1363,6 +1350,8 @@ impl Plane {
                 // instance's is refused by name, the instance as it stood.
                 let held = OwnSlots {
                     instance: instance.clone(),
+                    // A run of chunks is never moved to slots: it stands.
+                    chunks: bound.held.chunks,
                     rings: rings.clone(),
                 };
                 let scratch_place = if matches!(scratch, engine::ScratchPlace::None) {
@@ -1432,7 +1421,13 @@ impl Plane {
                 .channels
                 .get(id)
                 .ok_or_else(|| Fault::program("program::plane", format!("no channel {id}")))?
-                .retarget(pools, slots),
+                .retarget(
+                    pools,
+                    &engine::RingSlots {
+                        slots: slots.clone(),
+                        ..engine::RingSlots::default()
+                    },
+                ),
         }
     }
 
@@ -2218,11 +2213,13 @@ fn parked_fire(id: InstanceId) -> Fault {
 #[derive(Debug, Clone)]
 struct OwnSlots {
     instance: Vec<u32>,
+    /// The run of chunks of tables larger than one.
+    chunks: Option<(u32, u32)>,
     rings: Vec<engine::program::RingSlots>,
 }
 
 /// The pool-global byte runs an instance's own state takes: each of its
-/// `Instance` slots, each `Channel` slot of a ring it holds itself, and its
+/// `Instance` slots, each `Channel` slot or chunk of a ring it holds itself, and its
 /// scratch's pieces. The pair's state is its group's, claimed apart
 /// ([`Claims::claim_with_pair`]), and a registered channel's ring the
 /// channel's, not claimed. One pool byte space: segment [`POOL`].
@@ -2243,6 +2240,14 @@ fn own_runs(pools: &Pools, held: &OwnSlots, scratch: &engine::ScratchPlace) -> R
         for &slot in held.rings.iter().flat_map(|ring| &ring.slots) {
             runs.push(run(pools.slot_offset(CHANNEL, slot)?, channel_bytes));
         }
+    }
+    let rings = held.rings.iter().filter_map(|ring| ring.chunks);
+    for (first, chunks) in rings.chain(held.chunks) {
+        let place = engine::ScratchPlace::Chunks {
+            run: chunks,
+            pieces: vec![first],
+        };
+        runs.extend(pair_runs(pools, &place)?);
     }
     for piece in pools.guest_pieces(scratch)? {
         runs.push(run(piece.global, piece.bytes));
@@ -2394,6 +2399,7 @@ mod tests {
                 &ids,
                 session::Pooled {
                     pools: &pools,
+                    chunks: None,
                     instance: &instance,
                     rings: &rings,
                 },
@@ -2486,6 +2492,7 @@ mod tests {
                     &ids,
                     session::Pooled {
                         pools: &pools,
+                        chunks: None,
                         instance: &instance,
                         rings: &rings,
                     },

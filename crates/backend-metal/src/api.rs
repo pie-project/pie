@@ -1660,6 +1660,7 @@ impl engine::Programs for Metal {
                 binding.device_resolved,
                 &binding.channels,
                 &binding.instance_slots,
+                binding.instance_chunks,
                 &binding.ring_slots,
                 &binding.scratch,
                 &binding.pair,
@@ -1722,7 +1723,15 @@ impl engine::Channels for Metal {
         }
         let shape = channel_shape(registration);
         self.loaded_mut()?
-            .register_shared_channel(registration.id, shape, &registration.slots)
+            .register_shared_channel(
+                registration.id,
+                shape,
+                &engine::RingSlots {
+                    channel: 0,
+                    slots: registration.slots.clone(),
+                    chunks: registration.chunks,
+                },
+            )
             .map_err(fault)?;
         Ok(RegisteredChannel {
             id: registration.id,
