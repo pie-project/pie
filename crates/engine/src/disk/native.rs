@@ -358,6 +358,7 @@ pub fn room(dir: &Path) -> Room {
 fn read_room(at: &Path) -> Result<Room, String> {
     let stat = rustix::fs::statvfs(at).map_err(|error| format!("statvfs: {error}"))?;
     Ok(Room::statvfs(
+        stat.f_blocks.saturating_mul(stat.f_frsize),
         stat.f_bfree.saturating_mul(stat.f_frsize),
         stat.f_bavail.saturating_mul(stat.f_frsize),
     ))
@@ -412,7 +413,7 @@ fn read_room(at: &Path) -> Result<Room, String> {
             io::Error::last_os_error()
         ));
     }
-    Ok(Room::windows(free, available))
+    Ok(Room::windows(total, free, available))
 }
 
 #[cfg(not(any(unix, windows)))]
