@@ -3357,12 +3357,15 @@ impl Shell {
                         );
                     }
                 }
-                // (a debug build holds the walk to the ledger: a slab laid
-                // past it is a miscount, never served quietly)
+                // (a debug build holds the walk to the ledger where the
+                // ledger prices a slab: one laid apart from its count is a
+                // miscount, never served quietly; one it prices none of is
+                // warned of above, and `counted_slabs` holds CUDA's to it)
+                let miscounted = room::priced_miscounts(&against);
                 debug_assert!(
-                    against.is_empty(),
-                    "slab(s) laid apart from the voxel fit's ledger (name, laid, counted): \
-                     {against:?}"
+                    miscounted.is_empty(),
+                    "slab(s) laid apart from what the voxel fit's ledger counts of them \
+                     (name, laid, counted): {miscounted:?}"
                 );
                 Some(laid)
             }

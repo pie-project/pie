@@ -1498,6 +1498,19 @@ pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSe
         .collect()
 }
 
+/// Of the slabs laid apart from the ledger (`against`, [`laid_against_ledger`]:
+/// name, laid, counted), those the ledger prices: a slab it counts none of
+/// is one its walk lays and no stated scratch names (ROCm's
+/// `linear.moe_lt_in` and `_out`, `linear.quant.gemm_part`, and
+/// `linear.rocblas_workspace`), not a miscount of one it claims.
+#[cfg(any(feature = "device", test))]
+pub(super) fn priced_miscounts<'a>(against: &[(&'a str, u64, u64)]) -> Vec<(&'a str, u64, u64)> {
+    (against.iter())
+        .filter(|&&(_, _, counted)| counted > 0)
+        .copied()
+        .collect()
+}
+
 /// The slabs a size-only walk laid (`walked`, by name) that the voxel fit
 /// does not count (`counted`): a slab of a voxel load the fit never priced,
 /// which would leave the fit past the card. Empty where it counts them all.
@@ -1562,6 +1575,21 @@ mod refit_tests {
 #[cfg(test)]
 mod slab_tests {
     use super::{counted_slabs, unpriced_slabs};
+
+    /// A debug build holds a slab the ledger prices to its count, and only
+    /// those: one no stated scratch names (a ROCm kernel's own) is laid at
+    /// the walk's ask and warned of, not a miscount.
+    #[test]
+    fn only_a_slab_the_ledger_prices_is_held_to_its_count() {
+        let against = [
+            ("linear.moe_lt_in", 4096, 0),
+            ("attn.ragged.schedule", 8192, 4096),
+        ];
+        assert_eq!(
+            super::priced_miscounts(&against),
+            vec![("attn.ragged.schedule", 8192, 4096)]
+        );
+    }
 
     /// The slabs voxel models' size-only walks laid on a card, by name, as
     /// their boots recorded them (`diagnostics = "arm-trace"`: `[arm-trace]
