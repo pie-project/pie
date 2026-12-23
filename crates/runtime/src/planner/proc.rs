@@ -108,8 +108,8 @@ pub(super) struct Proc {
     /// The room its bind began to wait in, refused there.
     pub(super) bind_waits_from: Option<BindRoomNow>,
     /// The free chunks and runs its bind was last sent on for want of
-    /// another move, and the fires landed by then.
-    pub(super) bind_sent: Option<(u32, u32, u64)>,
+    /// another move, and the fires landed and guest state closed by then.
+    pub(super) bind_sent: Option<(u32, u32, u64, u64)>,
     /// The length its last unpark refusal named, and the free runs of that
     /// length (within the state budget) then: it goes again on runs only
     /// once more of them stand. A count of room given back moved with every refused

@@ -1014,8 +1014,9 @@ impl ResidencyPlanner {
 
     /// Serves the bind at `key` whatever stands free, where the room is
     /// another than it was refused in: once for the same free chunks and
-    /// runs until a fire lands, since the count of gives moves by what the
-    /// planner itself takes and gives back. Whether it was sent.
+    /// runs until a fire lands or guest state closes, since the count of
+    /// gives moves by what the planner itself takes and gives back. Whether
+    /// it was sent.
     pub(super) fn send_bind_anyway(self: &Arc<Self>, key: EntryKey) -> bool {
         let waits = self.with_inner(|inner| {
             let waiter = inner.queue.get(&inner.locate(key)?)?;
@@ -1037,10 +1038,11 @@ impl ResidencyPlanner {
         };
         let now = self.bind_room_now(run);
         let landed = self.stats.fires_landed.load(Ordering::Acquire);
+        let closed = self.port.guest_closes();
         let send = !self.bind_refused_here(key, run)
             && self.with_inner(|inner| {
                 inner.procs.get_mut(&pid).is_some_and(|proc| {
-                    let sent = Some((now.0, now.1, landed));
+                    let sent = Some((now.0, now.1, landed, closed));
                     let other = proc.bind_waits_from.is_some_and(|from| from != now);
                     other && std::mem::replace(&mut proc.bind_sent, sent) != sent
                 })

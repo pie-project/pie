@@ -932,7 +932,6 @@ pub enum ShardEvent {
         /// [`crate::CapacityUpdate::guest_chunks`].
         guest_chunks: u32,
         /// [`crate::CapacityUpdate::guest_open`].
-        #[serde(default)]
         guest_open: u32,
         pinned_pages: u32,
         max_fire_tokens: u32,

@@ -308,8 +308,8 @@ pub struct VmPool {
     last_pressure_failed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
-    /// The kv capacity (pages) last stated in a `CapacityChanged`.
-    /// The kv target and the open guest chunks last stated.
+    /// The kv target (pages) and the open guest chunks last stated in a
+    /// `CapacityChanged`.
     reported_kv_target: Option<(u32, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,

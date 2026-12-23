@@ -35,7 +35,7 @@ pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 /// Callback invoked whenever the shard's stated `target_capacity_pages`
 /// moves: the room the shared pool leaves under it moved with it
 /// ([`crate::store::slots::SlotPool::budget_moved`]).
-pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+pub type VmCapacityListener = Arc<dyn Fn() + Send + Sync>;
 
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
@@ -276,6 +276,7 @@ pub struct VmTracker {
     take_gate: RwLock<()>,
     /// The guest chunks the shard last stated open.
     guest_open: AtomicU32,
+    guest_closes: AtomicU64,
     guests: Mutex<Guests>,
 }
 
@@ -313,6 +314,7 @@ impl VmTracker {
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
             guest_open: AtomicU32::new(0),
+            guest_closes: AtomicU64::new(0),
             guests: Mutex::default(),
         }
     }
@@ -358,6 +360,8 @@ impl VmTracker {
 
     /// `items` closed, the shard's guest state having stood at `before`
     /// chunks: what they freed is off the books of what they were bound with.
+    /// Room given back whatever the shard's counts say: a close that opens no
+    /// chunk may still leave a part to one user, or a hole beside another.
     pub fn guest_closed(&self, items: impl IntoIterator<Item = GuestItem>, before: u32) {
         let mut freed = before.saturating_sub(self.guest_open());
         let mut guests = self.guests.lock().unwrap();
@@ -375,6 +379,22 @@ impl VmTracker {
             if bound.live == 0 {
                 guests.bound.remove(&of);
             }
+        }
+        drop(guests);
+        self.guest_closes.fetch_add(1, Ordering::AcqRel);
+        self.room_moved();
+    }
+
+    /// The closes of guest state so far.
+    #[must_use]
+    pub fn guest_closes(&self) -> u64 {
+        self.guest_closes.load(Ordering::Acquire)
+    }
+
+    fn room_moved(&self) {
+        let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+        for listener in listeners {
+            listener();
         }
     }
 
@@ -722,10 +742,7 @@ impl VmTracker {
         // bound by it leave moved with it, and no take or give of theirs
         // tells that.
         if before != stated {
-            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
-            for listener in listeners {
-                listener(update);
-            }
+            self.room_moved();
         }
     }
 

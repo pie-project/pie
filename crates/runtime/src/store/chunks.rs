@@ -292,7 +292,7 @@ impl<I: PoolId> ShapePool<I> {
             && shared.lock().unwrap().attach_budget(Arc::clone(&tracker))
         {
             let pool = Arc::downgrade(shared);
-            tracker.add_capacity_listener(Arc::new(move |_| {
+            tracker.add_capacity_listener(Arc::new(move || {
                 if let Some(pool) = pool.upgrade() {
                     pool.lock().unwrap().pool().budget_moved();
                 }
