@@ -1056,12 +1056,21 @@ async fn a_bind_short_of_room_two_shard_placed_guests_hold_fails_the_later_one()
 }
 
 /// A bind the shard refuses though the free chunks count for it, no other
-/// process holding any: it is failed by name in the pass that finds no step
-/// for it, never left to a stall's clock.
+/// process holding any: it is failed by name, for its client to ask again, in
+/// the pass that finds no step for it, never left to a stall's clock. So is one
+/// that waits for the chunks the best arrangement lacks past those free, with
+/// nobody to move for them.
 #[tokio::test(flavor = "current_thread")]
 async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
+    for lacks in [0, 2] {
+        refused_alone(lacks).await;
+    }
+}
+
+async fn refused_alone(lacks: u32) {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    const ENGINE: usize = 11;
+    // An engine of its own.
+    let engine = 11 + lacks as usize;
     const HELD: u32 = 6;
     let tracker = Arc::new(VmTracker::new(64));
     let mut facts = crate::store::shared::tests::facts();
@@ -1070,28 +1079,43 @@ async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
         crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
     ));
     let state = shared.lock().unwrap().pool().free_chunks();
-    let mut engines = vec![EngineStores::default(); ENGINE];
+    let mut engines = vec![EngineStores::default(); engine];
     engines.push(EngineStores {
         shared: Some(shared),
         ..EngineStores::default()
     });
     let model = register_model_with_chunks(PAGE_TOKENS, &engines);
-    crate::store::registry::with_kv_lock(&get(model, ENGINE).kv, "test-attach-vm", |kv| {
+    crate::store::registry::with_kv_lock(&get(model, engine).kv, "test-attach-vm", |kv| {
         kv.attach_vm_tracker(Arc::clone(&tracker));
     });
-    crate::store::vm::register_tracker(ENGINE, Arc::clone(&tracker));
-    let port = Arc::new(RegistryPool::new(model, ENGINE, true).with_vm_swap_pages(4096));
+    crate::store::vm::register_tracker(engine, Arc::clone(&tracker));
+    let port = Arc::new(RegistryPool::new(model, engine, true).with_vm_swap_pages(4096));
     let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
     let (pid, _residency) = process(&planner);
     tracker.on_capacity(stated_net(state - HELD, HELD));
     let ring = GuestItem::Channel(::engine::ChannelId(1));
     tracker.guest_bound([ring], 0);
     tracker.guest_held_by(ring, pid);
+    let short = crate::store::roles::RolesError::EngineShort {
+        runs: vec![(2, 1)],
+        singles: 1,
+        free: state - HELD,
+        lacks,
+    };
+    let short = crate::store::roles::RolesError::BindShort(Box::new(short));
+    let (run, pieces, singles) = match lacks {
+        0 => (1, 2, 1),
+        _ => short.room_runs().unwrap(),
+    };
+    if lacks > 0 {
+        let chunks = run * pieces + singles;
+        assert_eq!(chunks, state - HELD + lacks, "past those free");
+    }
     let bind = crate::rt::spawn({
         let planner = Arc::clone(&planner);
         async move {
             loop {
-                if let Err(why) = planner.wait_bind_room(pid, 1, 2, 1).await {
+                if let Err(why) = planner.wait_bind_room(pid, run, pieces, singles).await {
                     return why;
                 }
             }
@@ -1110,7 +1134,8 @@ async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
         .expect("failed, not left waiting")
         .unwrap();
     assert!(matches!(error, PlannerError::TiersFull { .. }), "{error}");
-    crate::store::vm::unregister_tracker(ENGINE);
+    assert_eq!(error.code(), Some("tiers_full"), "{lacks} lacking");
+    crate::store::vm::unregister_tracker(engine);
 }
 
 /// A bind whose runs stand by count, and which the shard refuses, sleeps in
