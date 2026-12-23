@@ -11,6 +11,8 @@ use crate::store::kv::{Geometry, Paging};
 const ALIGN: u64 = 256;
 
 const AXES: u64 = 3;
+/// A patch row's place: `(row, col, rows, cols)`.
+const PLACE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSeat {
@@ -104,6 +106,8 @@ struct PatchAt {
     routes: u64,
     positions: u64,
     grids: u64,
+    places: u64,
+    runs: u64,
     seat: PatchSeat,
 }
 
@@ -189,6 +193,10 @@ pub struct PatchHandles {
     pub positions: Tensor,
 
     pub grids: Tensor,
+
+    pub places: Tensor,
+
+    pub runs: Tensor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -265,6 +273,10 @@ pub struct PatchFire<'a> {
     pub positions: &'a [i32],
 
     pub grids: &'a [i32],
+
+    pub places: &'a [i32],
+
+    pub runs: &'a [i32],
 }
 
 /// Where a fire's inputs lie in an arm's store, and the store's bytes: a
@@ -466,6 +478,8 @@ impl Laid {
             routes: take(seat.rows * 4),
             positions: take(seat.rows * AXES * 4),
             grids: take(seat.images * AXES * 4),
+            places: take(seat.rows * PLACE * 4),
+            runs: take((seat.images + 1) * 4),
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
@@ -1094,6 +1108,12 @@ impl<B: GpuApi> Inputs<B> {
                         seat.rows * AXES,
                     ),
                     ("image grids", staged.grids.len() as u64, seat.images * AXES),
+                    (
+                        "patch places",
+                        staged.places.len() as u64,
+                        seat.rows * PLACE,
+                    ),
+                    ("run segments", staged.runs.len() as u64, seat.images + 1),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1108,6 +1128,8 @@ impl<B: GpuApi> Inputs<B> {
                 self.store.write(at.routes, bytes_of(staged.routes))?;
                 self.store.write(at.positions, bytes_of(staged.positions))?;
                 self.store.write(at.grids, bytes_of(staged.grids))?;
+                self.store.write(at.places, bytes_of(staged.places))?;
+                self.store.write(at.runs, bytes_of(staged.runs))?;
                 let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
                 let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(1);
                 let width = u32::try_from(seat.row_bytes.checked_div(element).unwrap_or(0))
@@ -1146,6 +1168,19 @@ impl<B: GpuApi> Inputs<B> {
                         AXES as u32,
                         Dtype::I32,
                     ),
+                    places: Tensor::new(
+                        handles.bind(&self.store, at.places, self.laid.room(at.places)?)?,
+                        staged.places.len() as u32 / PLACE as u32,
+                        PLACE as u32,
+                        Dtype::I32,
+                    ),
+                    runs: i32s(
+                        handles,
+                        &self.store,
+                        at.runs,
+                        staged.runs.len() as u32,
+                        self.laid.room(at.runs)?,
+                    )?,
                 })
             }
         };

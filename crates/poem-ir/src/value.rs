@@ -321,6 +321,13 @@ pub enum RuntimeInput {
     PictureEnds,
     PatchPositions,
     ImageGrids,
+    /// `[Patches, 4]` i32: each patch row's still's place in its run's
+    /// mosaic, `(row, col, rows, cols)`; `-1` four times for a still laid
+    /// at rows.
+    PatchPlaces,
+    /// `[ImagesPlus(1)]` i32: the patch rows' runs as an indptr, one
+    /// segment a run, the rest empty at the end.
+    RunSegments,
     RowPermutation {
         select: Selection,
     },

@@ -164,6 +164,10 @@ pub struct Media<'a> {
     /// Each token row of the lane, its image mark; none where every row's
     /// is 0.
     pub marks: &'a [i32],
+    /// Each span, its run of the lane; empty, each its own.
+    pub runs: &'a [u32],
+    /// Each payload row, its still's place; empty where none is placed.
+    pub places: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -512,6 +516,7 @@ const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {

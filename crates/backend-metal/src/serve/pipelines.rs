@@ -664,6 +664,8 @@ impl Shell {
                     token_positions: &token_positions,
                     ends: &routes,
                     marks: &[],
+                    runs: &[],
+                    places: &[],
                 }];
                 let lane = [Seated {
                     replay_stated: None,

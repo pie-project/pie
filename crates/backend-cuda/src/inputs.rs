@@ -350,6 +350,8 @@ struct RsAt {
 }
 
 const AXES: u64 = 3;
+/// A patch row's place: `(row, col, rows, cols)`.
+const PLACE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSeat {
@@ -366,6 +368,8 @@ struct PatchAt {
     routes: u64,
     positions: u64,
     grids: u64,
+    places: u64,
+    runs: u64,
     seat: PatchSeat,
 }
 
@@ -376,6 +380,8 @@ pub struct PatchHandles {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    pub places: Tensor,
+    pub runs: Tensor,
 }
 
 pub use poem_exec::feeds::Seat;
@@ -1466,6 +1472,8 @@ impl Inputs {
             routes: take(seat.rows * 4),
             positions: take(seat.rows * AXES * 4),
             grids: take(seat.images * AXES * 4),
+            places: take(seat.rows * PLACE * 4),
+            runs: take((seat.images + 1) * 4),
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
@@ -2073,6 +2081,7 @@ impl Inputs {
         self.seats.iter().map(|at| at.seat).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_patches(
         &mut self,
         stream: *mut core::ffi::c_void,
@@ -2081,6 +2090,8 @@ impl Inputs {
         routes: &[i32],
         positions: &[i32],
         grids: &[i32],
+        places: &[i32],
+        runs: &[i32],
     ) -> Result<PatchHandles> {
         let Some(at) = self.patch else {
             return Err(crate::error::Fault::Ceiling {
@@ -2095,6 +2106,8 @@ impl Inputs {
             (routes.len() as u64 * 4, at.seat.rows * 4),
             (positions.len() as u64 * 4, at.seat.rows * AXES * 4),
             (grids.len() as u64 * 4, at.seat.images * AXES * 4),
+            (places.len() as u64 * 4, at.seat.rows * PLACE * 4),
+            (runs.len() as u64 * 4, (at.seat.images + 1) * 4),
         ];
         for (need, have) in owed {
             if need > have {
@@ -2112,6 +2125,8 @@ impl Inputs {
         self.store
             .stage(stream, at.positions, bytes_of(positions))?;
         self.store.stage(stream, at.grids, bytes_of(grids))?;
+        self.store.stage(stream, at.places, bytes_of(places))?;
+        self.store.stage(stream, at.runs, bytes_of(runs))?;
         let rows = (payload.len() as u64)
             .checked_div(at.seat.row_bytes)
             .unwrap_or(0) as u32;
@@ -2134,6 +2149,13 @@ impl Inputs {
                 AXES as u32,
                 Dtype::I32,
             ),
+            places: Tensor::new(
+                base + at.places,
+                (places.len() / PLACE as usize) as u32,
+                PLACE as u32,
+                Dtype::I32,
+            ),
+            runs: i32s(base + at.runs, runs.len() as u32),
         })
     }
 

@@ -2408,6 +2408,7 @@ const SERVES: &[poem_exec::Feature] = poem_exec::Feature::ALL;
 const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {

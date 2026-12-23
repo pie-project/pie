@@ -2685,13 +2685,14 @@ mod tests {
 
         // Cut by still, each still need only fit a fire; with a still laid
         // at no row the run is no cut's, and its stills count together.
-        let run = |unlaid: bool| {
-            use crate::pipeline::media::{Laid, Run, Strided};
-            let at = |still: bool| {
-                (!(unlaid && still)).then_some(Strided {
-                    offset: 0,
+        let run = |placed: bool| {
+            use crate::pipeline::media::{Laid, Lay, Run, Strided};
+            let lay = |i: u32| match (placed && i == 1, i) {
+                (true, _) => Lay::Placed { row: 0, col: 0 },
+                (false, i) => Lay::At(Strided {
+                    offset: 512 * i,
                     stride: 32,
-                })
+                }),
             };
             vec![crate::pipeline::media::BoundRun {
                 lane: 0,
@@ -2702,10 +2703,7 @@ mod tests {
                     stills: (0..2)
                         .map(|i| Laid {
                             span: Arc::clone(&huge),
-                            at: at(i == 1).map(|at| Strided {
-                                offset: at.offset + 512 * i,
-                                ..at
-                            }),
+                            lay: lay(i),
                         })
                         .collect(),
                     marks: Vec::new(),

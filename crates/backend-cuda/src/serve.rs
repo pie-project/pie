@@ -2129,6 +2129,8 @@ pub struct Prepared<'a> {
     patch_routes: Vec<i32>,
     patch_positions: Vec<i32>,
     patch_grids: Vec<i32>,
+    patch_places: Vec<i32>,
+    run_segments: Vec<i32>,
     mrope_positions: Vec<i32>,
     image_marks: Vec<i32>,
     picture_ends: Vec<i32>,

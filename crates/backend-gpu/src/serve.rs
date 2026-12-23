@@ -720,6 +720,12 @@ pub struct Media<'a> {
     pub grids: &'a [i32],
 
     pub token_positions: &'a [i32],
+
+    /// Each span, its run of the lane; empty, each its own.
+    pub runs: &'a [u32],
+
+    /// Each payload row, its still's place; empty where none is placed.
+    pub places: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1560,7 +1566,10 @@ pub struct Shell<B: Serve> {
 /// What a trace may ask of this backend beyond the ops every backend runs: no
 /// kernel here runs relative-position or channel attention, and no stage fills
 /// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::PatchPlaces,
+];
 
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
@@ -8463,6 +8472,8 @@ impl<B: Serve> Shell<B> {
         let mut patch_routes: Vec<i32> = Vec::new();
         let mut patch_positions: Vec<i32> = Vec::new();
         let mut patch_grids: Vec<i32> = Vec::new();
+        let mut patch_places: Vec<i32> = Vec::new();
+        let mut run_segments: Vec<i32> = Vec::new();
         if patch_rows > 0 {
             let seat = self.patch_seat.expect(
                 "a composition with patch rows came out of budgets with a patch ladder, and \
@@ -8482,6 +8493,8 @@ impl<B: Serve> Shell<B> {
                 patch_rows
             ];
             let mut per_image: Vec<u32> = vec![0; composition.images() as usize];
+            patch_places = vec![-1i32; patch_rows * 4];
+            let mut runs = vec![None; composition.images() as usize];
             for row in composition.lanes() {
                 let Some(shot) = media_of[row.source as usize] else {
                     continue;
@@ -8504,8 +8517,13 @@ impl<B: Serve> Shell<B> {
                 patch_grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
                 for (i, &rows) in shot.rows.iter().enumerate() {
                     per_image[row.image_offset as usize + i] = rows;
+                    runs[row.image_offset as usize + i] =
+                        shot.runs.get(i).map(|&run| (row.source, run));
                 }
+                let at_places = row.patch_offset as usize * 4;
+                patch_places[at_places..at_places + shot.places.len()].copy_from_slice(shot.places);
             }
+            run_segments = engine::fire::run_segments(&per_image, &runs);
 
             patch_segments = Vec::with_capacity(per_image.len() + 1);
             let mut at = 0i32;
@@ -8854,6 +8872,8 @@ impl<B: Serve> Shell<B> {
                     routes: &patch_routes,
                     positions: &patch_positions,
                     grids: &patch_grids,
+                    places: &patch_places,
+                    runs: &run_segments,
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 group_of_lane: &group_of_lane,
@@ -9028,6 +9048,10 @@ impl<B: Serve> Shell<B> {
             patch_positions: patch_seats.map(|seats| seats.positions),
 
             patch_grids: patch_seats.map(|seats| seats.grids),
+
+            patch_places: patch_seats.map(|seats| seats.places),
+
+            run_segments: patch_seats.map(|seats| seats.runs),
 
             mrope_positions: bound.mrope_positions,
             geometry,
@@ -10899,6 +10923,8 @@ fn lane_views<B: Serve>(
                 positions: &shot.positions,
                 grids: &shot.grids,
                 token_positions: &[],
+                runs: &[],
+                places: &[],
             })
         })
         .collect();

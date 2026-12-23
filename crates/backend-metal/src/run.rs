@@ -138,6 +138,10 @@ pub struct FireBindings {
 
     pub patch_grids: Option<Tensor>,
 
+    pub patch_places: Option<Tensor>,
+
+    pub run_segments: Option<Tensor>,
+
     pub mrope_positions: Option<Tensor>,
     /// Each token row's last key, `[rows]` i32, where the trace reads it.
     pub picture_ends: Option<Tensor>,
@@ -2419,6 +2423,16 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::ImageGrids) => self.fire.patch_grids.ok_or_else(|| {
                 run_fault(format!(
                     "value {at} reads this fire's image grids, which no lane of it submitted"
+                ))
+            })?,
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's patch places, which no lane of it submitted"
+                ))
+            })?,
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's run segments, which no lane of it submitted"
                 ))
             })?,
             Def::Input(RuntimeInput::MropePositions) => {
