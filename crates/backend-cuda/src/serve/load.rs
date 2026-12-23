@@ -739,23 +739,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // main's working set, and only what it is compared by drops by
         // them.
         let extras = if derive_voxels {
-            (room::decoded_weight_planes(
-                &boot.trace,
-                &compiled,
-                room::stated_elements(&boot.trace, decodes_dense(&boot.trace, &compiled)),
-            )
-            .iter())
-            .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
-            .fold(0, u64::saturating_add)
-            .saturating_add(
-                u64::from(budget.max_lanes)
-                    .saturating_mul(u64::from(tokens))
-                    .saturating_mul(8),
-            )
-            .saturating_add(
-                crate::store::rs::extended_run_bytes(&boot.trace, tokens)
-                    .map_err(|e| e.to_string())?,
-            )
+            fit_extras(&boot.trace, &compiled, budget.max_lanes, tokens)
+                .map_err(|e| e.to_string())?
         } else {
             0
         };
@@ -3875,6 +3860,38 @@ const LANE_SCALE: u64 = 1 << 16;
 /// once), and the token pass no fire cuts (`uncut`, [`uncut_tokens`]).
 fn fire_floor(tokens: u32, lanes: u32, uncut: u32) -> u32 {
     tokens.min(lanes.max(uncut))
+}
+
+/// What else a fire of `compiled` at `lanes` and a `tokens` top takes once
+/// the weights are down and arming has fired it, which neither voxel plan's
+/// working set counts: the planes its dense gemms decode (bounded by their
+/// stated formats), the readout's indices (eight bytes a lane and row) and
+/// the recurrences' extended run ([`crate::store::rs::extended_run_bytes`]).
+fn fit_extras(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    lanes: u32,
+    tokens: u32,
+) -> Result<u64> {
+    let tiles = (room::decoded_weight_planes(
+        trace,
+        compiled,
+        room::stated_elements(trace, decodes_dense(trace, compiled)),
+    )
+    .iter())
+    .map(|plane| crate::store::decoded_weight_reserve(plane.widest, 1))
+    .fold(0, u64::saturating_add);
+    Ok(tiles
+        .saturating_add(readout_indices(lanes, tokens))
+        .saturating_add(crate::store::rs::extended_run_bytes(trace, tokens)?))
+}
+
+/// The readout's indices a fire of `lanes` at a `tokens` top lays: eight
+/// bytes a lane and row.
+fn readout_indices(lanes: u32, tokens: u32) -> u64 {
+    u64::from(lanes)
+        .saturating_mul(u64::from(tokens))
+        .saturating_mul(8)
 }
 
 /// Whether `compiled` decodes its dense planes whole at load: a class

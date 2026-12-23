@@ -261,41 +261,31 @@ pub(super) fn refit(
     // does not compile is no fit.
     let working_at = |lanes: u32, tokens: u32, scoped: bool| -> Result<u64> {
         let budget = budget_at(lanes, tokens);
-        let lanes = budget.max_lanes;
         let Ok(compiled) = poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget), profile)
         else {
             return Ok(u64::MAX);
         };
-        let tiles: u64 = tiles_of(
+        let attention = crate::inputs::attention_workspace_bytes(
+            &budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            boot.page_size,
+            &facts,
+            &device.device(),
+            device.toggles(),
+            &schedule_streams(&boot.trace, &compiled),
+        )?;
+        let tiles = tiles_of(
             &decoded_weight_planes(&boot.trace, &compiled, table_elements(table)),
             scoped,
-        )
-        .iter()
-        .map(|plane| crate::store::decoded_weight_reserve(*plane, 1))
-        .fold(0u64, u64::saturating_add);
-        Ok(compiled
-            .arena
-            .bytes
-            .saturating_add(crate::inputs::attention_workspace_bytes(
-                &budget,
-                engine.fire_lanes_of(budget.max_lanes),
-                boot.page_size,
-                &facts,
-                &device.device(),
-                device.toggles(),
-                &schedule_streams(&boot.trace, &compiled),
-            )?)
-            .saturating_add(crate::inputs::index_scores_bytes(
-                &boot.trace,
-                tokens,
-                boot.context,
-            ))
-            .saturating_add(tiles)
-            .saturating_add(
-                u64::from(lanes)
-                    .saturating_mul(u64::from(tokens))
-                    .saturating_mul(8),
-            ))
+        );
+        Ok(refit_working(
+            &boot.trace,
+            &compiled,
+            &budget,
+            boot.context,
+            &tiles,
+            attention,
+        ))
     };
     // What one sequence leaves a fire, and within it the
     // half the cache rows are owed when the floors can still reach it.
@@ -457,6 +447,34 @@ pub(super) fn widened(
         tokens = wider;
     }
     Ok(tokens)
+}
+
+/// A fire's working set as the refit sizes it, at `budget`: the arena of
+/// `compiled`, the attention workspace (`attention`, as the device states
+/// it), the index scores of a `context`, the decoded tiles (`tiles`, each
+/// plane's bytes), and the readout's indices (eight bytes a lane and row).
+pub(super) fn refit_working(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budget: &Budget,
+    context: u32,
+    tiles: &[u64],
+    attention: u64,
+) -> u64 {
+    let tiles = (tiles.iter())
+        .map(|plane| crate::store::decoded_weight_reserve(*plane, 1))
+        .fold(0u64, u64::saturating_add);
+    compiled
+        .arena
+        .bytes
+        .saturating_add(attention)
+        .saturating_add(crate::inputs::index_scores_bytes(
+            trace,
+            budget.max_tokens,
+            context,
+        ))
+        .saturating_add(tiles)
+        .saturating_add(super::readout_indices(budget.max_lanes, budget.max_tokens))
 }
 
 /// The widest of `rungs` (the lattice's, from the floor to the rung the
