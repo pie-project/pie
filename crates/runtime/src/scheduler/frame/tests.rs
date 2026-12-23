@@ -36,6 +36,8 @@ fn frame_every_case() {
     seals_complete_lanes_and_orders_waves_by_slot();
     incomplete_lane_holds_the_seal_until_it_completes();
     a_pipelines_fire_posted_behind_a_later_one_is_refused_by_name();
+    a_lane_closed_by_a_park_keeps_its_order_record();
+    fires_sent_back_behind_one_refused_room_go_again_in_order();
     processes_over_the_execution_permits_joining_together_all_finish();
     prompts_arriving_together_wait_for_each_other_on_an_idle_device();
     a_lone_arrival_and_a_busy_device_hold_for_no_one();
@@ -390,6 +392,65 @@ fn a_pipelines_fire_posted_behind_a_later_one_is_refused_by_name() {
         Ok(()),
         "a pipeline that left is forgotten"
     );
+}
+
+/// Case B at 11,500 MiB: fires 7729 and 7732 of a prompt's pipeline were
+/// out when its process parked for room, closing its lane; 7729 came back
+/// refused room and went again alone. The close kept no record of 7732, so
+/// 7729 posted behind it unrefused, and the lane lost a piece of its
+/// prompt. A close by a park keeps the pipeline's order record; it goes
+/// with the lane's owner.
+fn a_lane_closed_by_a_park_keeps_its_order_record() {
+    let mut policy = FramePolicy::new(2, 64, 4096, None);
+    let (lane, owner) = (pid(), pid());
+    for fire in [7727, 7728, 7729, 7732] {
+        assert_eq!(policy.admit_post(lane, fire), Ok(()));
+    }
+    policy.on_lane_leave(lane, Some(owner), false);
+    assert_eq!(
+        policy.admit_post(lane, 7729),
+        Err(7732),
+        "7732 is still out: 7729 does not post behind it"
+    );
+    policy.on_process_leave(owner);
+    assert_eq!(
+        policy.admit_post(lane, 1),
+        Ok(()),
+        "its owner gone, the lane is forgotten"
+    );
+    // A close with no owner known keeps no record nothing would take back.
+    let orphan = pid();
+    assert_eq!(policy.admit_post(orphan, 9), Ok(()));
+    policy.on_lane_leave(orphan, None, false);
+    assert_eq!(policy.admit_post(orphan, 1), Ok(()), "forgotten at once");
+}
+
+/// The frames of one pipeline the lane sends back unfired, refused room
+/// and behind it (7729; 7732; 7734 to 7736), retire in their order: each
+/// takes itself back out of what has posted, and all go again in order,
+/// whether the first goes again before the others are back or after.
+fn fires_sent_back_behind_one_refused_room_go_again_in_order() {
+    let later = [7732, 7734, 7735, 7736];
+    for first_goes_early in [false, true] {
+        let mut policy = FramePolicy::new(2, 64, 4096, None);
+        let lane = pid();
+        for fire in [7727, 7728, 7729].into_iter().chain(later) {
+            assert_eq!(policy.admit_post(lane, fire), Ok(()));
+        }
+        policy.unpost(lane, 7729);
+        if first_goes_early {
+            assert_eq!(policy.admit_post(lane, 7729), Ok(()));
+        }
+        for fire in later {
+            policy.unpost(lane, fire);
+        }
+        if !first_goes_early {
+            assert_eq!(policy.admit_post(lane, 7729), Ok(()));
+        }
+        for fire in later {
+            assert_eq!(policy.admit_post(lane, fire), Ok(()), "fire {fire}");
+        }
+    }
 }
 
 fn seals_complete_lanes_and_orders_waves_by_slot() {

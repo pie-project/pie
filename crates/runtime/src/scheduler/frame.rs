@@ -320,7 +320,9 @@ pub(crate) struct FramePolicy {
     stats: Option<Arc<SchedulerStats>>,
     /// Each pipeline's last fire posted, by its submit order (the logical
     /// fire id its pass took at submit): a fire posted behind a later one of
-    /// its pipeline is refused by name ([`Self::admit_post`]).
+    /// its pipeline is refused by name ([`Self::admit_post`]). A close by
+    /// a park keeps it, for fires of the lane may still be out or held
+    /// for room; it goes when the lane is purged or its owner leaves.
     posted_through: HashMap<ProcessId, u64>,
 }
 
@@ -900,7 +902,12 @@ impl FramePolicy {
         let owner = owner.or_else(|| self.lanes.get(&lane).and_then(|state| state.owner));
         // Its prompt holds no other behind it from here, landed or not.
         self.prompts_executing.remove(&lane);
-        self.posted_through.remove(&lane);
+        // Its order record outlives a close by a park, its fires perhaps
+        // out or held for room; it goes with its owner
+        // ([`Self::on_process_leave`]), so a close with none known drops it.
+        if purge_queued || owner.is_none() {
+            self.posted_through.remove(&lane);
+        }
         if purge_queued {
             self.lanes.remove(&lane);
             self.truncated_seqs.remove(&lane);
@@ -950,7 +957,15 @@ impl FramePolicy {
         self.suspended.remove(&owner);
         self.guest_waits.remove(&owner);
         self.blocked.remove(&owner);
-        self.closed.retain(|_, by| *by != Some(owner));
+        // A lane closed by a park keeps its order record while its fires
+        // are out or held ([`Self::on_lane_leave`]): it goes with its owner.
+        self.closed.retain(|lane, by| {
+            let theirs = *by == Some(owner);
+            if theirs {
+                self.posted_through.remove(lane);
+            }
+            !theirs
+        });
         self.forget_staged(owner);
         self.maybe_reset_episode();
     }
