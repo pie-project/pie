@@ -1266,7 +1266,7 @@ impl VmPool {
 
     /// Usable state chunks guaranteed available even after raising to the
     /// highest activation rung (pigeonhole invariant for `evacuate_above`).
-    fn safe_state_chunks_capacity(&self) -> u32 {
+    pub fn safe_state_chunks_capacity(&self) -> u32 {
         self.facts
             .total_chunks
             .min(self.budget_chunks)
@@ -5087,19 +5087,46 @@ impl GuestNeed {
         }
     }
 
-    /// A part of footprint `fp` in shape `meta`: slots in one run of a
-    /// chunk lie in one chunk, single slots take a chunk for each chunk's
-    /// worth of them.
+    /// A part of footprint `fp` in shape `meta`, a chunk for each chunk's
+    /// worth of slots: adjacent chunks where its slots lie in one run.
     fn footprint(&mut self, meta: ShapeMeta, fp: Footprint) {
         if fp.slots == 0 {
             return;
         }
-        let chunks = if fp.contiguous {
-            1
+        let chunks = fp.slots.div_ceil(meta.slots_per_chunk.max(1));
+        if fp.contiguous {
+            self.run(chunks, 1);
         } else {
-            fp.slots.div_ceil(meta.slots_per_chunk.max(1))
+            self.run(1, chunks);
+        }
+    }
+
+    /// It as a wait counts it, in runs of its longest and single chunks:
+    /// as many of the longest as hold every run, a shorter one laid where a
+    /// longer leaves it room, so that where those stand each part lands.
+    /// Where a pool of `most` chunks never holds that many, each shorter
+    /// run by its chunks, no more than the parts take.
+    #[must_use]
+    pub fn asked(&self, most: u32) -> (Vec<(u32, u32)>, u32) {
+        let Some((&longest, &alike)) = self.runs.last_key_value() else {
+            return (Vec::new(), self.singles);
         };
-        self.singles = self.singles.saturating_add(chunks);
+        let mut left: Vec<u32> = Vec::new();
+        for (&run, &pieces) in self.runs.iter().rev() {
+            for _ in 0..pieces {
+                match left.iter_mut().find(|left| **left >= run) {
+                    Some(left) => *left -= run,
+                    None => left.push(longest - run),
+                }
+            }
+        }
+        let pieces = u32::try_from(left.len()).unwrap_or(u32::MAX);
+        let held = longest.saturating_mul(pieces);
+        if held.saturating_add(self.singles) <= most {
+            return (vec![(longest, pieces)], self.singles);
+        }
+        let apart = self.chunks() - longest.saturating_mul(alike);
+        (vec![(longest, alike)], apart)
     }
 
     /// Whether nothing is needed.
@@ -5447,6 +5474,30 @@ mod tests {
             whole,
             "the parts went back: the need stands"
         );
+    }
+
+    /// A part in one run past a chunk is asked as that run, as it is laid.
+    #[test]
+    fn a_part_past_a_chunk_is_needed_as_its_run() {
+        let (pool, _) = init_pool(8, 0, 0, false);
+        let meta = pool.kv_shape.unwrap();
+        let mut need = GuestNeed::default();
+        for contiguous in [true, false] {
+            need.footprint(
+                meta,
+                Footprint {
+                    bytes: 0,
+                    slots: 3 * meta.slots_per_chunk,
+                    contiguous,
+                },
+            );
+        }
+        assert_eq!((&need.runs, need.singles), (&[(3, 1)].into(), 3));
+        // Two runs of two beside the three: three runs of three hold them
+        // where the pool does, else they are counted by their chunks.
+        need.run(2, 2);
+        assert_eq!(need.asked(12), (vec![(3, 3)], 3));
+        assert_eq!(need.asked(11), (vec![(3, 1)], 7));
     }
 
     /// Free chunks enough for a run, none adjacent: the chunks in the way
