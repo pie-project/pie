@@ -128,7 +128,8 @@ fn only_its_fires_are_given_back_and_go_again_once_it_is_resident() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(
         fires_by_pipeline(&pending),
@@ -145,7 +146,8 @@ fn only_its_fires_are_given_back_and_go_again_once_it_is_resident() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert!(held.is_empty());
     assert_eq!(
@@ -257,7 +259,8 @@ fn away_and_behind_fires_hold_their_tokens_until_they_go() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(planner.held_tokens(a), (0, 0));
     assert_eq!(
@@ -299,7 +302,8 @@ fn a_held_fire_sent_back_behind_another_holds_a_token() {
         assert!(BatchScheduler::release_held(
             &mut held,
             &mut pending,
-            engine
+            engine,
+            None
         ));
         assert_eq!(later_fires(&held[0]), [4], "q's 4 waits behind its 2");
         let expected = if room { (1, 0) } else { (0, 1) };
@@ -338,7 +342,8 @@ fn a_room_token_in_later_goes_with_the_give_back() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(later_fires(&held[0]), [4]);
     assert_eq!(planner.held_tokens(qp), (2, 0));
@@ -374,7 +379,8 @@ fn fires_cut_for_the_rung_go_away_and_back_one_by_one() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert!(pending.iter().all(|item| match item {
         QueuedItem::Launch(launch) => launch.solo && launch.give_back.is_some(),

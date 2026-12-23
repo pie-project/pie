@@ -214,6 +214,7 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
         queued: std::time::Instant::now(),
         lora_program: false,
         room_held: None,
+        held_since: None,
         give_back: None,
         logical_fire_id: fire,
         request: crate::engine::FireRequest::one(crate::engine::fire::lane_of(
@@ -285,6 +286,7 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
         later: Vec::new(),
         room_after: None,
         held_at: None,
+        for_room: false,
         away: false,
         behind: Vec::new(),
     };
@@ -309,7 +311,8 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert!(held.is_empty());
     assert_eq!(fires(&pending), [7, 8, 9, 11, 10]);
@@ -331,6 +334,7 @@ fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
         prelaunch_state_copy: Some(StateCopy::default()),
         frame: None,
         room_held: None,
+        held_since: None,
         give_back: None,
     };
     let mut pending = PendingQueue::default();
@@ -489,6 +493,7 @@ fn held_batch(
         // Short of room, it waits: no landing comes past this count.
         room_after: waits.then_some(u64::MAX),
         held_at: None,
+        for_room: false,
         away: false,
         behind: Vec::new(),
     }
@@ -553,7 +558,8 @@ fn held_launches_go_in_their_pipelines_order_across_batches() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     let fires = fires_by_pipeline(&pending);
     assert_eq!(fires[&p], [5088, 5090, 5093, 5094], "in its order");
@@ -567,7 +573,8 @@ fn held_launches_go_in_their_pipelines_order_across_batches() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(fires_by_pipeline(&pending)[&p], [5088]);
     assert_eq!(held.len(), 1);
@@ -598,7 +605,8 @@ fn crossed_held_batches_release_each_pipeline_in_its_order() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     let fires = fires_by_pipeline(&pending);
     assert_eq!(fires[&p], [1, 3]);
@@ -609,7 +617,8 @@ fn crossed_held_batches_release_each_pipeline_in_its_order() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     let fires = fires_by_pipeline(&pending);
     assert_eq!(fires[&p], [1], "p's first goes");
@@ -689,7 +698,8 @@ fn a_held_fire_of_an_ended_process_leaves_its_batch() {
     assert!(!BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(held.len(), 3);
 
@@ -711,7 +721,8 @@ fn a_held_fire_of_an_ended_process_leaves_its_batch() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert!(held.is_empty());
     let fires = fires_by_pipeline(&pending);
@@ -760,7 +771,8 @@ fn a_fire_held_after_its_process_left_leaves_too() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert_eq!(
         fires_by_pipeline(&pending)
@@ -820,7 +832,8 @@ fn fires_refused_only_a_wider_rung_go_again_at_once_one_by_one() {
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
-        engine
+        engine,
+        None
     ));
     assert!(held.is_empty(), "nothing waits for room");
     let launches: Vec<(u64, bool)> = pending
@@ -834,4 +847,297 @@ fn fires_refused_only_a_wider_rung_go_again_at_once_one_by_one() {
     want.push((720, false));
     assert_eq!(launches, want, "each alone, in order, the later one behind");
     assert_eq!(pending.out_of_order(), None);
+}
+
+/// Fires refused together for the pool's room, every process's fire held
+/// with pages out past the pool ("kv_pages exhausted: wanted 1, 0
+/// available"): what one lacks none may have, and alone some land. Where
+/// the room stands still past the retry, nothing landed or given back and
+/// nothing in flight that went before the refusal, they go again one by
+/// one, each pipeline's in order, its later fire behind. A step in flight
+/// since before the refusal (a long prefill, whose landing may give the
+/// room) keeps the batch whole, going again whole each retry, its launches
+/// one per step as without the cut; room that moves and never suffices cuts
+/// it once its fires are refused past the planner's wait. Never while the
+/// device's answer is out, nor for the rung's refusal or one fire alone.
+#[test]
+fn fires_refused_together_for_room_that_stands_go_again_one_by_one() {
+    let refusal = |resource| {
+        format!(
+            "vm memory flush: {}",
+            ::engine::error::Error::Exhausted {
+                resource,
+                wanted: 1,
+                available: 0,
+            }
+        )
+    };
+    assert!(super::retire::refused_the_pool(3, &refusal("kv_pages")));
+    assert!(super::retire::refused_the_pool(3, &refusal("chunks")));
+    assert!(super::retire::refused_the_pool(
+        3,
+        &refusal("contiguous_chunks")
+    ));
+    assert!(!super::retire::refused_the_pool(
+        3,
+        &refusal("weight_chunks")
+    ));
+    assert!(!super::retire::refused_the_pool(1, &refusal("kv_pages")));
+    assert!(!super::retire::refused_the_pool(
+        3,
+        &refusal(::engine::error::FIRE_RUNG)
+    ));
+
+    crate::rt::test_clock::start();
+    let engine = 9_990;
+    let (one, two) = (ProcessId::from_u128(0x51), ProcessId::from_u128(0x52));
+    // Held now, refused since `refused_for` ago, no landing to come.
+    let held_for_room = |refused_for: Duration| {
+        let now = Instant::now();
+        let mut batch = held_batch(
+            [
+                held_fire(801, one),
+                held_fire(802, two),
+                held_fire(803, one),
+            ],
+            vec![queued_fire(804, one)],
+            true,
+        );
+        for request in &mut batch.requests {
+            request.held_since = Some(now - refused_for);
+        }
+        batch.for_room = true;
+        batch.held_at = Some(now);
+        batch
+    };
+    let launches = |pending: &PendingQueue| -> Vec<(u64, bool)> {
+        pending
+            .iter()
+            .filter_map(|item| match item {
+                QueuedItem::Launch(launch) => Some((launch.request.logical_fire_id, launch.solo)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // The room stands: cut once the retry passed, never before.
+    let mut held = vec![held_for_room(Duration::ZERO)];
+    let mut pending = PendingQueue::default();
+    assert!(!BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine,
+        None
+    ));
+    crate::rt::test_clock::advance(super::ROOM_RETRY);
+    assert!(
+        !super::retire::cut_for_room(&held[0], None, true),
+        "not while the device is asked"
+    );
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine,
+        None
+    ));
+    assert!(held.is_empty());
+    assert_eq!(
+        launches(&pending),
+        [(801, true), (802, true), (803, true), (804, false)],
+        "each alone, each pipeline's in order, its later one behind"
+    );
+    assert_eq!(fires_by_pipeline(&pending)[&one], [801, 803, 804]);
+    assert_eq!(pending.out_of_order(), None);
+
+    // A step in flight since before the refusal, 200 ms on: whole, every
+    // retry, its launches one per step as without the cut.
+    let batch = held_for_room(Duration::ZERO);
+    let sent = Instant::now() - Duration::from_millis(1);
+    let mut held = vec![batch];
+    crate::rt::test_clock::advance(Duration::from_millis(200));
+    assert!(!super::retire::cut_for_room(&held[0], Some(sent), false));
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine,
+        Some(sent)
+    ));
+    assert_eq!(
+        launches(&pending),
+        [(801, false), (802, false), (803, false), (804, false)],
+        "whole: one launch for the step, as without the cut"
+    );
+    // A step sent after the refusal holds nothing back.
+    let mut held = vec![held_for_room(Duration::ZERO)];
+    crate::rt::test_clock::advance(super::ROOM_RETRY);
+    assert!(super::retire::cut_for_room(
+        &held[0],
+        Some(Instant::now()),
+        false
+    ));
+    held.clear();
+
+    // Room that moves and never suffices: landings each time, whole until
+    // its fires are refused past the planner's wait, then cut once.
+    let moving = |refused_for| {
+        let mut batch = held_for_room(refused_for);
+        batch.room_after = Some(0);
+        batch
+    };
+    let waits = Duration::from_millis(100);
+    assert!(!super::retire::cut_for_room(&moving(waits), None, false));
+    let long = moving(crate::planner::HELD_WHILE);
+    assert!(super::retire::cut_for_room(&long, None, false));
+    assert!(
+        !super::retire::cut_for_room(&long, None, true),
+        "not while the device is asked"
+    );
+    let mut held = vec![long];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine,
+        None
+    ));
+    assert!(launches(&pending).iter().take(3).all(|&(_, solo)| solo));
+    assert_eq!(pending.out_of_order(), None);
+
+    // Refused the rung, or alone: not this cut.
+    let mut rung = held_for_room(crate::planner::HELD_WHILE);
+    rung.for_room = false;
+    assert!(!super::retire::cut_for_room(&rung, None, false));
+    let mut alone = held_for_room(crate::planner::HELD_WHILE);
+    alone.requests.truncate(1);
+    assert!(!super::retire::cut_for_room(&alone, None, false));
+    crate::rt::test_clock::stop();
+}
+
+/// Pages out past the pool's total, every process's fire held: three fires
+/// of three processes refused together ("kv_pages exhausted: wanted 1, 0
+/// available") go again one by one once the room stood, and each, refused
+/// alone, tells the planner so with the engine's word. Refused alone, each
+/// stays alone until it lands: released again they go one by one still,
+/// never riding together to be refused together, and the three refusals
+/// alone stand together, as the planner's end by name of a held fire needs.
+/// The batch's own refusal was no fire's own.
+#[test]
+fn fires_cut_and_refused_alone_stay_alone_until_they_land() {
+    let engine = 9_989;
+    let model = crate::store::registry::register_model(16, &[8], &[4]);
+    let planner = Arc::new(crate::planner::ResidencyPlanner::new(Arc::new(
+        crate::planner::RegistryPool::new(model, 0, false),
+    )));
+    crate::planner::set_test_planner(0, engine, Some(planner.clone()));
+    let pids: Vec<ProcessId> = (0..3).map(|n| ProcessId::from_u128(0x90 + n)).collect();
+    for &pid in &pids {
+        planner.register(pid);
+    }
+    let why = format!(
+        "vm memory flush: {}",
+        ::engine::error::Error::Exhausted {
+            resource: "kv_pages",
+            wanted: 1,
+            available: 0,
+        }
+    );
+    // The engine refuses `requests` fired together.
+    let refuse = |requests: Vec<Box<PendingRequest>>, held: &mut Vec<HeldForPlacement>| {
+        let lanes: Vec<::engine::Lane> = requests
+            .iter()
+            .flat_map(|request| request.request.lanes.iter().map(|shell| shell.lane.clone()))
+            .collect();
+        let member_lanes: Vec<u32> = (0..=requests.len() as u32).collect();
+        let step = crate::engine::StepFire {
+            fire_stamps: Vec::new(),
+            lane_sets: Vec::new(),
+            shapes: None,
+            submission: ::engine::Step {
+                lanes,
+                attachments: Vec::new(),
+                media: Vec::new(),
+                voxels: Vec::new(),
+                shape: None,
+            },
+            terminal_cells: Vec::new(),
+            completions: requests.iter().map(|r| r.completion.clone()).collect(),
+            member_lanes,
+            instances: requests.iter().map(|r| r.instance_id).collect(),
+        };
+        let mut flying = VecDeque::from([PendingLaunchBatch {
+            state: LaunchState::Failed(why.clone()),
+            batch_size: requests.len() as u64,
+            total_tokens: requests.len(),
+            rung_rows: requests.len(),
+            requests,
+            started: Instant::now(),
+            placement: Vec::new(),
+            unfired: vec![step],
+            wave_slot: ::engine::wire::WaveSlot(0),
+            step_lanes: Vec::new(),
+        }]);
+        assert!(BatchScheduler::retire_ready_launches(
+            &mut flying,
+            &mut HashMap::new(),
+            &Arc::new(SchedulerStats::default()),
+            &mut CohortScheduler::new(1, 1, 1, 1),
+            held,
+            &mut HashSet::new(),
+            engine,
+        ));
+    };
+    let released = |held: &mut Vec<HeldForPlacement>| -> Vec<QueuedLaunch> {
+        let mut pending = PendingQueue::default();
+        BatchScheduler::release_held(held, &mut pending, engine, None);
+        let mut launches = Vec::new();
+        while let Some(item) = pending.pop_front() {
+            if let QueuedItem::Launch(launch) = item {
+                launches.push(launch);
+            }
+        }
+        launches
+    };
+
+    crate::rt::test_clock::start();
+    let mut held = Vec::new();
+    let together = pids
+        .iter()
+        .zip(900..)
+        .map(|(&pid, fire)| held_fire_of(fire, ProcessId::from_u128(u128::from(fire)), pid))
+        .collect();
+    refuse(together, &mut held);
+    assert!(
+        pids.iter().all(|&pid| planner.refused_alone(pid) == 0),
+        "refused together: no fire's own"
+    );
+    crate::rt::test_clock::advance(super::ROOM_RETRY);
+    let cut = released(&mut held);
+    assert_eq!(cut.len(), 3);
+    assert!(
+        cut.iter().all(|launch| launch.solo),
+        "the room stood: one by one"
+    );
+
+    // Each fired alone, each refused alone: the planner hears it.
+    for launch in cut {
+        refuse(vec![launch.into_request()], &mut held);
+    }
+    assert!(
+        pids.iter().all(|&pid| planner.refused_alone(pid) == 1),
+        "each refused alone, told so"
+    );
+    crate::rt::test_clock::advance(super::ROOM_RETRY);
+    let again = released(&mut held);
+    assert_eq!(again.len(), 3);
+    assert!(
+        again.iter().all(|launch| launch.solo),
+        "refused alone, each goes alone again"
+    );
+    assert!(
+        pids.iter().all(|&pid| planner.refused_alone(pid) == 1),
+        "the three refusals alone stand together"
+    );
+    crate::rt::test_clock::stop();
+    crate::planner::set_test_planner(0, engine, None);
 }

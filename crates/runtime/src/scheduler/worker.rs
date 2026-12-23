@@ -229,6 +229,9 @@ pub(crate) struct PendingRequest {
     /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
     /// its process is no victim until the fire lands or goes.
     pub(crate) room_held: Option<crate::planner::RoomHeldFire>,
+    /// Since when it is refused for room, gone again whole or not: a batch
+    /// refused so past [`crate::planner::HELD_WHILE`] goes again cut.
+    pub(crate) held_since: Option<Instant>,
     /// What it gives back while its process is away
     /// ([`super::FireGiveBack`]); none, and it is never taken out.
     pub(crate) give_back: Option<Arc<super::FireGiveBack>>,
@@ -267,6 +270,7 @@ impl PendingRequest {
             frame,
             lora_program,
             room_held: None,
+            held_since: None,
             give_back: None,
         }
     }
@@ -923,7 +927,8 @@ struct HeldForPlacement {
     )]
     requests: Vec<Box<PendingRequest>>,
     /// Fired again one by one: refused again after the move landed, so
-    /// only the fires the engine still refuses alone fail.
+    /// only the fires the engine still refuses alone fail; or one fire
+    /// refused the pool's room alone, which goes alone until it lands.
     solo: bool,
     /// The planner was asked for the free chunks its move lacks.
     funding: bool,
@@ -937,6 +942,9 @@ struct HeldForPlacement {
     /// When it was held for room: it goes again after [`ROOM_RETRY`]
     /// whatever moved, so a wake that never came holds nothing for good.
     held_at: Option<Instant>,
+    /// Fires refused together for the pool's room (chunks or kv pages):
+    /// they may go again one by one ([`BatchScheduler::release_held`]).
+    for_room: bool,
     /// Taken out by its process's eviction, every fire its process's, their
     /// leases given back ([`BatchScheduler::give_back_held`]): it goes
     /// again only once they are granted again, the process resident.
@@ -1462,7 +1470,12 @@ impl BatchScheduler {
             );
             progress |= Self::reject_ended_held(&mut held_for_placement, &terminated_processes);
             Self::hold_behind(&mut held_for_placement, &mut pending, engine_id);
-            progress |= Self::release_held(&mut held_for_placement, &mut pending, engine_id);
+            progress |= Self::release_held(
+                &mut held_for_placement,
+                &mut pending,
+                engine_id,
+                in_flight_launches.front().map(|batch| batch.started),
+            );
             progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);
             // A step's tokens stay within the pool's activation rung (SPEC
             // decision 6): smaller while the system is critical.

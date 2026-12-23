@@ -33,7 +33,7 @@ pub(crate) const FIRE_PROGRESS: Duration = crate::pipeline::fire::SEAT_WAIT;
 /// How long nobody but fires held for room moves before one is taken back
 /// for the others, and again before the next: some tries of the scheduler's
 /// (`scheduler::worker::ROOM_RETRY`), which room on its way serves.
-pub(super) const HELD_WHILE: Duration = Duration::from_millis(250);
+pub(crate) const HELD_WHILE: Duration = Duration::from_millis(250);
 
 /// The chunks a refused fire wanted and those available, of the engine's word
 /// for it: the pool's own, or those a wider rung lacks, which it counts the
@@ -415,6 +415,17 @@ impl ResidencyPlanner {
         } else {
             None
         }
+    }
+
+    /// How many of `pid`'s held fires stand refused alone.
+    #[cfg(test)]
+    pub(crate) fn refused_alone(&self, pid: ProcessId) -> usize {
+        self.with_inner(|inner| {
+            inner
+                .procs
+                .get(&pid)
+                .map_or(0, |proc| proc.refused_alone.len())
+        })
     }
 
     /// `pid`'s fires held for room, and behind one or given back.
