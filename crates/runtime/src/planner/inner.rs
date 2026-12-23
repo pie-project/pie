@@ -465,6 +465,7 @@ impl Inner {
                     proc.state != Residency::Resident
                         || (proc.unfired && !proc.idle)
                         || proc.bind_waiting
+                        || proc.room_held > 0
                         || Self::in_request(proc)
                 })
         };
@@ -493,7 +494,9 @@ impl Inner {
                 .and_then(|proc| proc.evicted_for)
                 .filter(|&head| !passed(head))
                 .and_then(|head| self.procs.get(&head))
-                .is_some_and(|head| head.state == Residency::Resident && head.bind_waiting)
+                .is_some_and(|head| {
+                    head.state == Residency::Resident && (head.bind_waiting || head.room_held > 0)
+                })
         };
         // Evicted while it waited in the queue: held while any process
         // ahead of it has an entry in the queue. Ahead is the policy's
@@ -529,7 +532,8 @@ impl Inner {
             if matches!(waiter.kind, WaitKind::Restore { .. })
                 && (held_for_head(waiter.pid) || behind_queue(waiter.pid))
             {
-                // Held for a process at a bind, between its asks (out of
+                // Held for one whose fire is held for room, which waits in no
+                // queue, or for a process at a bind, between its asks (out of
                 // the queue a moment as it takes again what it was
                 // served, or asks again): never the one that goes for want
                 // of a head. Gone then, the victim's restore would go, take
@@ -672,6 +676,7 @@ impl Inner {
     pub(super) fn begin_eviction(&mut self, pid: ProcessId, expected: Reclaim) -> Vec<Arc<Notify>> {
         if let Some(proc) = self.procs.get_mut(&pid) {
             proc.state = Residency::Evicting;
+            proc.gives_held_back = false;
         }
         self.evicting.insert(pid, expected);
         let mut wake = Vec::new();
@@ -1126,6 +1131,65 @@ impl Inner {
                         _ => true,
                     }
             })
+    }
+
+    /// Whether nobody moves but the fires held for room, of which there is
+    /// one: nothing else in flight, and no process that could fire.
+    pub(super) fn only_held_fires_move(&self) -> bool {
+        let still = self.relocating.is_none()
+            && self.evicting.is_empty()
+            && !self.kill_in_flight()
+            && self.parked_moving.is_empty()
+            && !self.queue.values().any(Waiter::untaken)
+            && !self.queue.values().any(Waiter::rise_untaken)
+            && self.procs.values().all(|proc| {
+                (!proc.firing() || proc.bind_waiting || proc.fires <= proc.room_held)
+                    && (proc.state != Residency::Restoring || proc.rebind_waiting.is_some())
+            });
+        let waits = |pid: ProcessId| {
+            let mut queue = self.queue.values();
+            queue.any(|waiter| waiter.pid == pid && waiter.is_unmet())
+        };
+        let mut procs = self.procs.iter();
+        still
+            && self.procs.values().any(|proc| proc.room_held > 0)
+            && !procs
+                .any(|(&pid, proc)| Self::in_request(proc) && proc.room_held == 0 && !waits(pid))
+    }
+
+    /// The process whose held fires are to be taken back, and whom it is done
+    /// for: the last in the policy's order of those holding one and not in
+    /// `tried`, for the queue's head or, with none, the first of them, and
+    /// never that one.
+    pub(super) fn held_fire_to_take_back(
+        &self,
+        tried: &HashSet<ProcessId>,
+    ) -> Option<(ProcessId, ProcessId)> {
+        let mut held: Vec<_> = self
+            .procs
+            .iter()
+            .filter(|(pid, proc)| {
+                proc.room_held > 0
+                    && proc.state == Residency::Resident
+                    && !proc.holder
+                    && !proc.snapshot
+                    && !self.killing.contains(*pid)
+            })
+            .map(|(&pid, proc)| (proc.rank(), proc.seq, pid))
+            .collect();
+        held.sort_unstable();
+        let head = self.unmet_head().map(|(_, head)| head.pid);
+        let first = head.or_else(|| held.first().map(|&(.., pid)| pid))?;
+        held.iter()
+            .rev()
+            .map(|&(.., pid)| pid)
+            .find(|&pid| {
+                pid != first
+                    && !tried.contains(&pid)
+                    && !self.host_swap_blocked.contains(&pid)
+                    && !self.prepare_blocked.contains(&pid)
+            })
+            .map(|pid| (pid, first))
     }
 
     /// Whether a process other than `head` waits at a bind for room

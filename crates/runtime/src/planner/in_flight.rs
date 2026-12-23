@@ -20,6 +20,7 @@
 //! [`FIRE_PROGRESS`] since the process last began or settled one, past which
 //! it is stalled as before.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -28,6 +29,21 @@ use super::{ProcessId, ResidencyPlanner};
 /// How long a process's fires in flight keep it from being stalled with
 /// none of them settling.
 pub(crate) const FIRE_PROGRESS: Duration = crate::pipeline::fire::SEAT_WAIT;
+
+/// How long nobody but fires held for room moves before one is taken back
+/// for the others, and again before the next: some tries of the scheduler's
+/// (`scheduler::worker::ROOM_RETRY`), which room on its way serves.
+pub(super) const HELD_WHILE: Duration = Duration::from_millis(250);
+
+/// What [`ResidencyPlanner::take_back_a_held_fire`] remembers between beats.
+#[derive(Default)]
+pub(super) struct TookBack {
+    /// Since when nobody but held fires moved.
+    quiet_since: Option<crate::rt::Instant>,
+    /// Who gave way since the fires landed then.
+    gave_way: HashSet<ProcessId>,
+    landed: u64,
+}
 
 /// One fire of a process on its way through the engine, from its slots'
 /// binding until the engine settles it (or, never submitted, until dropped).
@@ -129,7 +145,9 @@ impl ResidencyPlanner {
 /// process, which waits for them, would wait on the room it was to give:
 /// while the token stands the process is no victim
 /// ([`super::proc::Proc::room_held`]), and an eviction of it already
-/// waiting on those leases is taken back ([`ResidencyPlanner::quiesce_unless_held`]).
+/// waiting on those leases is taken back ([`ResidencyPlanner::quiesce_unless_held`]),
+/// but for the one that takes the fire back itself
+/// ([`ResidencyPlanner::take_back_a_held_fire`]).
 /// Dropped with the fire: landed, failed or gone.
 pub struct RoomHeldFire {
     planner: Weak<ResidencyPlanner>,
@@ -162,6 +180,90 @@ impl ResidencyPlanner {
         }
     }
 
+    /// Fires held for room by the processes of a fleet none of whose others
+    /// moves wait on each other: each keeps its state for a fire that lacks
+    /// what the others keep, and none is a victim. One gives way: its fires
+    /// are taken back from the scheduler, never run, and it is evicted as any
+    /// other, for the queue's head or, with none, the first of those held. One
+    /// at a time, and none twice before a fire lands, or two would give way
+    /// to each other in turns. Whether one did.
+    pub(super) fn take_back_a_held_fire(self: &Arc<Self>) -> bool {
+        let quiet = self.with_inner(|inner| inner.only_held_fires_move());
+        let landed = self
+            .stats
+            .fires_landed
+            .load(std::sync::atomic::Ordering::Acquire);
+        let tried = {
+            let mut took = self.took_back.lock();
+            if !quiet {
+                took.quiet_since = None;
+                return false;
+            }
+            let now = crate::rt::Instant::now();
+            if now - *took.quiet_since.get_or_insert(now) < HELD_WHILE {
+                return false;
+            }
+            if took.landed != landed {
+                (took.landed, took.gave_way) = (landed, HashSet::new());
+            }
+            took.gave_way.clone()
+        };
+        let picked = {
+            // Its move is read against the tiers below outside the book.
+            let mut full = tried;
+            loop {
+                let picked = self.with_inner(|inner| inner.held_fire_to_take_back(&full));
+                let Some((pid, head)) = picked else {
+                    break None;
+                };
+                let (fits, _, expected) = self.victim_room(pid);
+                if fits {
+                    break Some((pid, head, expected));
+                }
+                full.insert(pid);
+            }
+        };
+        let Some((pid, head, expected)) = picked else {
+            return false;
+        };
+        {
+            let mut took = self.took_back.lock();
+            took.gave_way.insert(pid);
+            took.quiet_since = None;
+        }
+        let wake = self.with_inner(|inner| {
+            let wake = inner.begin_eviction(pid, expected);
+            if let Some(proc) = inner.procs.get_mut(&pid) {
+                proc.gives_held_back = true;
+                proc.evicted_for = Some(head);
+                proc.evicted_queued = false;
+            }
+            wake
+        });
+        tracing::info!(
+            %pid,
+            %head,
+            "planner: fires held for room wait on each other: one process's are taken back, and it \
+             gives way"
+        );
+        self.start_evictions(wake, vec![pid]);
+        true
+    }
+
+    /// `pid`'s eviction takes its held fires back, if it is one that does,
+    /// and how many it took.
+    async fn takes_held_back(&self, pid: ProcessId) -> Option<usize> {
+        let gives = self.with_inner(|inner| {
+            let proc = inner.procs.get(&pid);
+            proc.is_some_and(|proc| proc.gives_held_back)
+        });
+        if gives {
+            Some(self.port.give_back_held(pid).await)
+        } else {
+            None
+        }
+    }
+
     /// Whether a fire of `pid` is held short of device room.
     #[must_use]
     pub fn room_held(&self, pid: ProcessId) -> bool {
@@ -184,12 +286,24 @@ impl ResidencyPlanner {
             return true;
         };
         let mut quiesced = std::pin::pin!(quiesced);
+        // One gone again as it was to be taken back lands, or is held again
+        // shortly.
+        const TRIES: u32 = 25;
+        let mut went = 0;
         loop {
             let notified = signal.notified();
             let mut notified = std::pin::pin!(notified);
             notified.as_mut().enable();
             if self.room_held(pid) {
-                return false;
+                match self.takes_held_back(pid).await {
+                    Some(0) if went < TRIES => {
+                        went += 1;
+                        crate::rt::time::sleep(HELD_WHILE / TRIES).await;
+                    }
+                    Some(0) | None => return false,
+                    Some(_) => {}
+                }
+                continue;
             }
             match futures::future::select(quiesced.as_mut(), notified).await {
                 futures::future::Either::Left(((), _)) => return true,
