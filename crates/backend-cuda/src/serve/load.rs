@@ -1781,7 +1781,23 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     let mib = |bytes: u64| bytes >> 20;
     // (and the text a seated lane rides at beside its patches)
+    // Each rank fits by its own room, and the ranks of a group agree on
+    // no choice between the fits: a group's ranks take the uniform fit
+    // without comparing, each by its own room, as main's ranks do.
+    let across = boot.world.size > 1 || boot.expert.size > 1;
     let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
+        (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
+            tracing::info!(
+                "a group of {} tensor and {} expert ranks takes the uniform fit, every voxel \
+                 class at {r} rows beside a {net_tokens} token top: its ranks agree on no \
+                 choice between the fits",
+                boot.world.size,
+                boot.expert.size,
+            );
+            (
+                net_tokens, net_voxels, net_slots, net_seated, true, net_text,
+            )
+        }
         (
             Ok((tokens, voxels, classes, seated)),
             Some((
