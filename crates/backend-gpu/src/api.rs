@@ -856,7 +856,9 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
 
     let max_patches = budgets
         .max_patches
-        .unwrap_or_else(|| budgets.max_tokens.min(DERIVED_PATCH_CEILING))
+        .unwrap_or_else(|| {
+            (budgets.max_tokens.min(DERIVED_PATCH_CEILING)).max(trace.stated_patches().unwrap_or(0))
+        })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
     let mut rung = PATCH_LATTICE_FLOOR;

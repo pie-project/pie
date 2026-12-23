@@ -12,7 +12,10 @@
 # of patches, each row of them closed by `image_newline` and the still by
 # `view_seperator` (16 x (16 + 1) + 1 = 273 rows, as the reference lays it
 # out); the tower's rows land at the blocks, and those 17 at the rows
-# `inputs.image_marks()` marks.
+# `inputs.image_marks()` marks. A page over 640 pixels a side is, as the
+# release's code reads it, 2 to 32 tiles of 640 pixels ahead of its base
+# view in one run: the tiles' 10 x 10 tokens side by side, each row of the
+# mosaic closed by a newline, then the base view's.
 #
 # A single-request LoRA adapts each layer where `c.adapter` says: over the
 # residual stream (`"residual"`, as Unlimited-OCR's package serves it) or on

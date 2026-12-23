@@ -56,6 +56,7 @@ impl Build {
                 banks: Vec::new(),
                 drafting: Default::default(),
                 whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
             },
         }
