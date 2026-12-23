@@ -1014,6 +1014,7 @@ impl<D: DeviceDriver> ShardCore<D> {
                                     err,
                                     need.asked(self.vm_pool.safe_state_chunks_capacity()),
                                     self.vm_pool.free_chunks_below_limit(),
+                                    self.vm_pool.lacks(need),
                                 ),
                                 _ => err,
                             });
@@ -1298,8 +1299,14 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
 /// the runtime waits for the whole bind's room before it sends it again.
 /// Room for the part alone stands at once and is short again at the next
 /// part; room counted in single chunks stands where a run does not. `free`:
-/// the chunks free after the refusal. Any other refusal stands as it is.
-fn guest_short(err: Error, (runs, singles): (Vec<(u32, u32)>, u32), free: u32) -> Error {
+/// the chunks free after the refusal, and `lacks` those they lack
+/// ([`VmPool::lacks`]). Any other refusal stands as it is.
+fn guest_short(
+    err: Error,
+    (runs, singles): (Vec<(u32, u32)>, u32),
+    free: u32,
+    lacks: u32,
+) -> Error {
     match err {
         Error::Exhausted {
             resource: "chunks" | "contiguous_chunks",
@@ -1308,6 +1315,7 @@ fn guest_short(err: Error, (runs, singles): (Vec<(u32, u32)>, u32), free: u32) -
             runs,
             singles,
             free,
+            lacks,
         },
         err => err,
     }
@@ -1498,25 +1506,26 @@ mod tests {
                 runs,
                 singles,
                 free,
-            } = super::guest_short(short(resource), need.asked(8), 4)
+                lacks,
+            } = super::guest_short(short(resource), need.asked(8), 4, 3)
             else {
                 panic!("a guest refusal of {resource}");
             };
-            assert_eq!((runs, singles, free), (vec![(3, 2)], 2, 4));
+            assert_eq!((runs, singles, free, lacks), (vec![(3, 2)], 2, 4, 3));
         }
         assert!(matches!(
-            super::guest_short(short("kv_pages"), need.asked(8), 4),
+            super::guest_short(short("kv_pages"), need.asked(8), 4, 3),
             Error::Exhausted {
                 resource: "kv_pages",
                 ..
             }
         ));
         assert!(matches!(
-            super::guest_short(short("chunks"), GuestNeed::default().asked(8), 4),
+            super::guest_short(short("chunks"), GuestNeed::default().asked(8), 4, 3),
             Error::Exhausted { .. }
         ));
         assert!(matches!(
-            super::guest_short(Error::Invalid("no".into()), need.asked(8), 4),
+            super::guest_short(Error::Invalid("no".into()), need.asked(8), 4, 3),
             Error::Invalid(_)
         ));
     }
