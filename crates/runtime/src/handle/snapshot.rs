@@ -399,6 +399,7 @@ async fn read_tier_pages(
                 disk.push((page.0, slot));
                 slot
             }
+            KvPageBacking::Aside(_) => unreachable!("a set maps no page set aside"),
         };
         refs.push(slot);
     }

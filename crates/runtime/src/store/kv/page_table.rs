@@ -58,6 +58,10 @@ pub enum KvPageBacking {
     Resident(PhysicalKvPageId),
     Swapped(HostKvSlotId),
     OnDisk(DiskKvSlotId),
+    /// Idle cache a shard that keeps its own tiers holds under this id,
+    /// wherever it has it, with no device room of the runtime's: a hit takes
+    /// room for it again before it maps it.
+    Aside(PhysicalKvPageId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,7 +840,7 @@ impl KvPageTable {
             .into_iter()
             .filter_map(|backing| match backing {
                 KvPageBacking::Resident(id) => Some(id),
-                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => {
+                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => {
                     debug_assert!(false, "swapped backing must be released through KvStore");
                     None
                 }
@@ -1115,7 +1119,7 @@ impl KvPageTable {
                 for (key, backing) in page_hashes.iter().zip(backings) {
                     let on_disk = match backing {
                         KvPageBacking::Resident(_) => continue,
-                        KvPageBacking::Swapped(_) => false,
+                        KvPageBacking::Swapped(_) | KvPageBacking::Aside(_) => false,
                         KvPageBacking::OnDisk(_) => true,
                     };
                     if let Some(key) = key {
@@ -1549,7 +1553,7 @@ impl KvPageTable {
     fn resolve_id(&self, node: NodeId, local: u64) -> Option<PhysicalKvPageId> {
         match self.resolve_backing(node, local) {
             KvPageBacking::Resident(id) => Some(id),
-            KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => None,
+            KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => None,
         }
     }
 
@@ -1698,8 +1702,9 @@ impl KvPageTable {
         chain
     }
 
-    /// Returns all owned resident device page IDs along `terminal`'s ancestor path.
-    pub fn path_resident_device_pages(&self, terminal: NodeId) -> Vec<u32> {
+    /// The page ids along `terminal`'s ancestor path: those on the device, and
+    /// those a shard keeps set aside ([`KvPageBacking::Aside`]).
+    pub fn path_kept_page_ids(&self, terminal: NodeId) -> Vec<u32> {
         let mut out = Vec::new();
         let mut cursor = Some(terminal);
         while let Some(node_id) = cursor {
@@ -1708,7 +1713,7 @@ impl KvPageTable {
             };
             if let Pages::Owned { backings, .. } = &node.pages {
                 for b in backings {
-                    if let KvPageBacking::Resident(pid) = b {
+                    if let KvPageBacking::Resident(pid) | KvPageBacking::Aside(pid) = b {
                         out.push(pid.0);
                     }
                 }
@@ -1835,7 +1840,9 @@ impl KvPageTable {
             .filter(|location| !staying.contains(location))
             .filter_map(|location| match self.backing_at(&location).ok()? {
                 KvPageBacking::Resident(id) => Some((location, id)),
-                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => None,
+                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) | KvPageBacking::Aside(_) => {
+                    None
+                }
             })
             .collect())
     }
@@ -2054,7 +2061,7 @@ impl KvPageTable {
         let pages = self.cache_only(roots, above, |backing| match backing {
             KvPageBacking::Swapped(_) => Some(true),
             KvPageBacking::OnDisk(_) => Some(false),
-            KvPageBacking::Resident(_) => None,
+            KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => None,
         });
         let host = pages.iter().filter(|&&(_, on_host)| on_host).count() as u32;
         (host, pages.len() as u32 - host)
@@ -2116,6 +2123,11 @@ impl KvPageTable {
         self.holds(root, |backing| {
             matches!(backing, KvPageBacking::Resident(_))
         })
+    }
+
+    /// Whether any page on `root`'s path is set aside.
+    pub fn holds_aside(&self, root: NodeId) -> bool {
+        self.holds(root, |backing| matches!(backing, KvPageBacking::Aside(_)))
     }
 
     /// Whether any page on `root`'s path is parked on the host.

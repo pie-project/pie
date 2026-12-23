@@ -327,3 +327,66 @@ fn a_parked_record_a_fire_reads_goes_once_it_is_read() {
         assert_eq!(rs.swapped_units(&sets), freed);
     }
 }
+
+/// On a shard that keeps its own tiers, a checkpoint its row lets on the
+/// host gives back its room when the runtime is short, all of it, and is
+/// still kept: a hit takes the room for it again before it adopts it.
+#[test]
+fn a_checkpoint_set_aside_takes_room_before_it_is_adopted() {
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (shared, stores) = stores_of(&facts);
+        let used = || shared.lock().unwrap().used_state_chunks();
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let empty = used();
+        let key = [1; 32];
+        let ws = warm(&mut rs, 6);
+        assert!(rs.checkpoint(ws, key, None).unwrap());
+        rs.release_working_set(ws);
+        rs.retire_idle();
+        let kept = used();
+        assert!(kept > empty);
+
+        assert!(rs.reclaim_cache(|_| 0) > 0);
+        assert_eq!(used(), empty, "its room went back");
+        assert_eq!(rs.reclaim_cache(|_| 0), 0, "nothing more to give");
+        assert!(rs.keeps_checkpoint(&key) && !rs.has_checkpoint(&key));
+
+        assert!(!rs.take_up(&key, &mut Default::default()));
+        let units = rs.aside_units(&key);
+        let mut granted = rs.reserve(units).unwrap();
+        assert!(rs.take_up(&key, &mut granted));
+        assert_eq!(used(), kept);
+        let ws = rs.create_working_set(geom());
+        let (adopted, pins) = rs.adopt_checkpoint_checked(ws, &key).unwrap();
+        assert!(adopted && !pins.is_empty(), "pinned on the shard first");
+        // Let go and dropped, it leaves nothing out.
+        rs.release_working_set(ws);
+        rs.drop_cache();
+        rs.retire_idle();
+        assert_eq!(used(), empty);
+    }
+}
+
+/// A checkpoint a fire on its way still reads keeps its room, though the set
+/// that resumed from it has written on into slots of its own: set aside, the
+/// shard could take it before the fire got there.
+#[test]
+fn a_checkpoint_a_fire_reads_is_not_set_aside() {
+    for facts in [windowed_facts(), hybrid_facts()] {
+        let (_shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        rs.attach_vm_tracker(Arc::new(crate::store::vm::VmTracker::new(16)));
+        let key = [1; 32];
+        let ws = warm(&mut rs, 8);
+        assert!(rs.checkpoint(ws, key, None).unwrap());
+        rs.release_working_set(ws);
+        let ws = rs.create_working_set(geom());
+        assert!(rs.adopt_checkpoint_checked(ws, &key).unwrap().0);
+        let on_its_way = prepare(&mut rs, ws, 8).unwrap();
+        rs.release_working_set(ws);
+        rs.reclaim_cache(|_| 0);
+        assert!(!rs.keeps_checkpoint(&key) || rs.has_checkpoint(&key));
+        settle(&mut rs, on_its_way.txn);
+    }
+}

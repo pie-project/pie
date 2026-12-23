@@ -1042,6 +1042,7 @@ impl ResidencyPlanner {
     /// nowhere it is goes now, and what they keep off the device moves
     /// down now, with no waiter's want.
     pub(super) fn sweep_tiers(self: &Arc<Self>) {
+        self.port.restate_movable();
         // Nothing lies where a row could keep it off: cache on the device
         // alone, and every row lets it there.
         if !crate::policy::retention::keeps_off_device() && !self.port.holds_below_device() {

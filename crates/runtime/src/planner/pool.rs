@@ -1254,6 +1254,9 @@ pub trait PoolPort: Send + Sync + 'static {
     }
     /// Idle cache a `retention/tiers` row keeps off the device, to move
     /// down now.
+    /// States which idle cache its rows let on the host, to an engine that
+    /// moves it there itself; nothing where the stores move it.
+    fn restate_movable(&self) {}
     fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn>;
     /// Idle cache a `retention/tiers` row allows nowhere it is, dropped now.
     fn drop_disallowed(&self) -> usize;
@@ -2599,6 +2602,15 @@ impl PoolPort for RegistryPool {
         .inspect_err(|error| tracing::warn!(%error, "planner: demote prepare failed"))
         .ok()
         .flatten()
+    }
+
+    fn restate_movable(&self) {
+        if crate::store::vm::tracker(self.engine).is_none() {
+            return;
+        }
+        let keys = &crate::policy::retention::Installed;
+        self.with_kv_tagged("planner-movable", |kv| kv.restate_movable(keys));
+        self.with_rs(|rs| rs.restate_movable(keys));
     }
 
     fn drop_disallowed(&self) -> usize {
