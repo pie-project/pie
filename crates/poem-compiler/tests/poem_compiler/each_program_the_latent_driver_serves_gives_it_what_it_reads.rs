@@ -449,11 +449,7 @@ fn each_stated_size_is_one_the_program_reads() {
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
         for input in trace.inputs.iter().filter(|i| i.name == "latents") {
-            let most = match input.rows {
-                Some(RowCount::Unbounded(most)) => most,
-                Some(rows) => rows.most(),
-                None => None,
-            };
+            let most = input.rows.and_then(RowCount::most);
             assert!(
                 most.is_none_or(|most| cells <= most),
                 "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \

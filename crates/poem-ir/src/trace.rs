@@ -598,16 +598,8 @@ pub enum RowCount {
     /// A voxel input a lane reads of what its stated needs leave: each
     /// deployment seats it from the room they leave, at least the smallest
     /// clip the program's convolutions read, and states the seat as its
-    /// `Most`. `None` where its release states no most a lane; `Some(n)`
-    /// where its release states `n` but a lane may read none of it (an
-    /// edit's references, which a picture of none does without), so it is
-    /// seated past the stated needs rather than beside them, at most `n`.
-    /// The program states that a lane may read none: its trace cannot tell
-    /// it, as an optional input's lanes (references) are read on a stream
-    /// the reading's output is not taken from, as a required one's
-    /// (context) are, and whether a request binds none of a stream's lanes
-    /// is its driver's.
-    Unbounded(Option<u32>),
+    /// `Most`: its release states no most a lane.
+    Unbounded,
     /// A voxel input's clips of at most `most` voxels a lane, as `Most`,
     /// whose patches the guest pads to the fewest that are a multiple of
     /// `multiple`, as `Multiple`.

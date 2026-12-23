@@ -120,14 +120,12 @@ pub(super) fn readings(
     seat: Option<u32>,
 ) -> Vec<(String, u64)> {
     // (the lane's tokens unbounded: a class attending patches reads an input
-    // stating no most, one a lane may read none of aside, as
-    // [`super::lane_tokens`] reads it)
+    // stating no most, as [`super::lane_tokens`] reads it)
     let unbounded = classes.iter().any(|c| {
         matches!(c.need, Some(VoxelNeed::PerToken(..)))
             && c.read.iter().any(|&id| {
                 let rows = inputs.get(id).and_then(|input| input.rows);
-                !matches!(rows, Some(RowCount::Unbounded(Some(_))))
-                    && rows.and_then(RowCount::most).is_none()
+                rows.and_then(RowCount::most).is_none()
             })
     });
     let carried = |class: usize| {

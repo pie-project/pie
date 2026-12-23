@@ -3739,9 +3739,7 @@ fn widest_lane_share(holds: impl Fn(u64) -> bool + Sync) -> u64 {
 /// most it states (by id: another reading's of the same name is another)
 /// at the share, all together, as a lane holds its picture and its
 /// references at once; and the pass that is never cut ([`uncut_pass`]),
-/// if more. An input seated past the stated needs adds none: one a lane
-/// may read none of (`most(n, optional = True)`: an edit's references).
-/// 0 where a lane's tokens are unbounded: no class attends patches, none
+/// if more. 0 where a lane's tokens are unbounded: no class attends patches, none
 /// it reads states a most, or one reads an input stating nothing or that
 /// its release states no most (`unbounded()`: a clip of any length; read
 /// as stating nothing until the fit seats such lanes of its own, 5b).
@@ -3768,12 +3766,8 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
     let mut tokens: u128 = 0;
     for (id, n, d) in read {
         let rows = inputs.get(id).and_then(|input| input.rows);
-        // (an input seated past the stated needs adds none; one whose
-        // release states no most, `unbounded()`, the fit reads as stating
-        // nothing until it seats such lanes of its own, 5b)
-        if matches!(rows, Some(poem_ir::RowCount::Unbounded(Some(_)))) {
-            continue;
-        }
+        // (one whose release states no most, `unbounded()`, the fit reads
+        // as stating nothing until it seats such lanes of its own, 5b)
         let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
             return uncut_pass(inputs, share);
         };
@@ -5386,20 +5380,16 @@ mod lane_share_tests {
             input(Some(poem_ir::RowCount::Most(16800))),
             input(Some(frame)),
             input(None),
-            input(Some(poem_ir::RowCount::Unbounded(None))),
-            input(Some(poem_ir::RowCount::Unbounded(Some(16384)))),
+            input(Some(poem_ir::RowCount::Unbounded)),
             input(Some(poem_ir::RowCount::Most(4096))),
         ];
         let tokens = |read| lane_tokens(&referenced(read), &inputs, LANE_SCALE);
-        assert_eq!(tokens(vec![0, 5]), (16800 + 4096) / 4);
+        assert_eq!(tokens(vec![0, 4]), (16800 + 4096) / 4);
         assert_eq!(tokens(vec![0, 2]), 0);
         // a clip of any length (`unbounded()`) states no tokens, as one
         // stating nothing does, until the fit seats such lanes (5b)
         assert_eq!(tokens(vec![0, 3]), 0);
         assert_eq!(tokens(vec![3]), 0);
-        // nor do references a picture of none does without
-        // (`most(n, optional = True)`)
-        assert_eq!(tokens(vec![0, 4]), 16800 / 4);
     }
 }
 

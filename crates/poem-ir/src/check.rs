@@ -247,7 +247,7 @@ fn grid_disagrees(
     }
     let voxels = u64::from(h) * u64::from(w);
     let patches = match rows {
-        Some(RowCount::Unbounded(_)) => {
+        Some(RowCount::Unbounded) => {
             return Some(format!(
                 "input `{name}` reads a [{h}, {w}] picture, and states its release bounds it \
                  by none"
