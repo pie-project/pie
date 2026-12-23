@@ -108,3 +108,27 @@ fn a_carve_growth_past_u32_admits_no_more_than_its_rows_hold() {
         "{carved:?}"
     );
 }
+
+// A working set that grows with its rows (faster past a knee, as an arena's does) gives a
+// larger room never fewer rows, each within its room and within a step of the widest.
+#[test]
+fn a_larger_room_never_derives_fewer_voxel_rows() {
+    const MIB: u64 = 1 << 20;
+    let knee = 1u64 << 20;
+    let bytes = |rows: u32| {
+        let rows = u64::from(rows);
+        (4 << 30) + rows * 4096 + rows.saturating_sub(knee) * 3072
+    };
+    let mut last = 0;
+    for room in (34453..=34892).map(|mib| mib * MIB / 2) {
+        let rows = voxels_within(room, 4, bytes);
+        assert!(rows >= last, "{room}: {rows} after {last}");
+        assert!(bytes(rows) <= room, "{room}: {rows} fit");
+        let step = rows + rows / 16;
+        assert!(
+            bytes(step) > room,
+            "{room}: {rows} is within a step of the widest"
+        );
+        last = rows;
+    }
+}
