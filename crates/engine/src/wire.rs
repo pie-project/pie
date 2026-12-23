@@ -931,6 +931,8 @@ pub enum ShardEvent {
         target_capacity_pages: u32,
         /// [`crate::CapacityUpdate::guest_chunks`].
         guest_chunks: u32,
+        /// [`crate::CapacityUpdate::guest_open`].
+        guest_open: u32,
         pinned_pages: u32,
         max_fire_tokens: u32,
         pressure: f32,
@@ -1061,6 +1063,7 @@ const KNOWN_RESOURCES: &[&str] = &[
     "segments",
     "chunks",
     "contiguous_chunks",
+    crate::error::FIRE_RUNG,
     "scratch_chunks",
     "channel_ring",
     "page_slots",

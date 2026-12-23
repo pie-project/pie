@@ -886,6 +886,8 @@ impl ResidencyPlanner {
         idle: bool,
     ) -> Result<(BindRoomWait, Option<WaitRegistration<'_>>), PlannerError> {
         let notify = Arc::new(Notify::new());
+        let need = (run, pieces, singles);
+        let now = (rise.is_none() && !idle).then(|| self.bind_room_now(run));
         let key = self
             .with_inner(|inner| {
                 // Evicting already, it waits for its restore instead. A
@@ -902,6 +904,13 @@ impl ResidencyPlanner {
                     && let Some(proc) = inner.procs.get_mut(&pid)
                 {
                     proc.bind_room = None;
+                    if let Some(now) = now {
+                        proc.bind_waits_from = Some(now);
+                        match &mut proc.bind_tries {
+                            Some(tries) if tries.need == need => tries.asked_again(now),
+                            tries => *tries = None,
+                        }
+                    }
                 }
                 Some(Some({
                     inner.enqueue(
@@ -995,6 +1004,84 @@ impl ResidencyPlanner {
         }
     }
 
+    fn bind_room_now(&self, run: u32) -> super::proc::BindRoomNow {
+        (
+            self.port.free_chunks(),
+            self.port.guest_free_runs(run.max(1)),
+            self.port.room_gives(),
+        )
+    }
+
+    /// Serves the bind at `key` whatever stands free, where the room is
+    /// another than it was refused in: once for the same free chunks and
+    /// runs until a fire lands or guest state closes, since the count of
+    /// gives moves by what the planner itself takes and gives back. Whether
+    /// it was sent.
+    pub(super) fn send_bind_anyway(self: &Arc<Self>, key: EntryKey) -> bool {
+        let waits = self.with_inner(|inner| {
+            let waiter = inner.queue.get(&inner.locate(key)?)?;
+            let WaitKind::BindRoom {
+                run,
+                rise: None,
+                idle: None,
+                served: false,
+                withdrawn: false,
+                ..
+            } = waiter.kind
+            else {
+                return None;
+            };
+            Some((waiter.pid, run))
+        });
+        let Some((pid, run)) = waits else {
+            return false;
+        };
+        let now = self.bind_room_now(run);
+        let landed = self.stats.fires_landed.load(Ordering::Acquire);
+        let closed = self.port.guest_closes();
+        let send = !self.bind_refused_here(key, run)
+            && self.with_inner(|inner| {
+                inner.procs.get_mut(&pid).is_some_and(|proc| {
+                    let sent = Some((now.0, now.1, landed, closed));
+                    let other = proc.bind_waits_from.is_some_and(|from| from != now);
+                    other && std::mem::replace(&mut proc.bind_sent, sent) != sent
+                })
+            });
+        if send {
+            self.serve_bind_room(key);
+        }
+        send
+    }
+
+    /// Whether `key` is a bind waiting for its runs, not for idle cache's
+    /// room alone nor for a rung's.
+    pub(super) fn waits_at_bind(&self, key: EntryKey) -> bool {
+        self.with_inner(|inner| {
+            let waiter = inner.queue.get(&inner.locate(key)?)?;
+            Some(matches!(
+                waiter.kind,
+                WaitKind::BindRoom {
+                    rise: None,
+                    idle: None,
+                    served: false,
+                    withdrawn: false,
+                    ..
+                }
+            ))
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether the bind waiting at `key` was refused this very room when
+    /// served it ([`super::proc::BindTries`]).
+    pub(super) fn bind_refused_here(&self, key: EntryKey, run: u32) -> bool {
+        let held = self.with_inner(|inner| {
+            let pid = inner.queue.get(&inner.locate(key)?)?.pid;
+            inner.procs.get(&pid)?.bind_tries?.held
+        });
+        held.is_some_and(|held| held == self.bind_room_now(run))
+    }
+
     /// The head bind waits for idle cache's room alone, and idle cache gives
     /// no more: told so, it leaves the queue. Whether it was one.
     pub(super) fn idle_out(self: &Arc<Self>, key: EntryKey) -> bool {
@@ -1023,6 +1110,21 @@ impl ResidencyPlanner {
 
     /// The head bind's runs stand free: it is told, to take them.
     pub(super) fn serve_bind_room(self: &Arc<Self>, key: EntryKey) {
+        let asked = self.with_inner(|inner| {
+            let key = inner.locate(key)?;
+            match inner.queue.get(&key)?.kind {
+                WaitKind::BindRoom {
+                    run,
+                    pieces,
+                    singles,
+                    rise: None,
+                    idle: None,
+                    ..
+                } => Some((run, pieces, singles)),
+                _ => None,
+            }
+        });
+        let now = asked.map(|need| (need, self.bind_room_now(need.0)));
         let notify = self.with_inner(|inner| {
             let key = inner.locate(key)?;
             let waiter = inner.queue.get_mut(&key)?;
@@ -1044,6 +1146,15 @@ impl ResidencyPlanner {
             if let Some(proc) = inner.procs.get_mut(&pid) {
                 proc.unfired = true;
                 proc.binds_served += 1;
+                if let Some((need, served)) = now {
+                    let before = proc.bind_tries.filter(|tries| tries.need == need);
+                    proc.bind_tries = Some(super::proc::BindTries {
+                        need,
+                        served,
+                        refused: before.and_then(|tries| tries.refused),
+                        held: None,
+                    });
+                }
             }
             Some(notify)
         });

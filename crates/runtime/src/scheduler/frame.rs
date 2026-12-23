@@ -320,8 +320,17 @@ pub(crate) struct FramePolicy {
     stats: Option<Arc<SchedulerStats>>,
     /// Each pipeline's last fire posted, by its submit order (the logical
     /// fire id its pass took at submit): a fire posted behind a later one of
-    /// its pipeline is refused by name ([`Self::admit_post`]).
-    posted_through: HashMap<ProcessId, u64>,
+    /// its pipeline is refused by name ([`Self::admit_post`]). A close by
+    /// a park keeps it, for fires of the lane may still be out or held
+    /// for room; it goes when the lane is purged or its owner leaves.
+    posted_through: HashMap<ProcessId, Posted>,
+}
+
+/// A pipeline's order record: the last fire posted, and the last landed.
+#[derive(Debug, Default, Clone, Copy)]
+struct Posted {
+    through: u64,
+    landed: Option<u64>,
 }
 
 /// Why a fire posted behind a later one of its pipeline is refused.
@@ -334,14 +343,27 @@ pub(crate) fn out_of_order(pipeline: ProcessId, fire: u64, later: u64) -> String
 
 impl FramePolicy {
     /// Admits `fire` of `pipeline` to the device if no later fire of the
-    /// pipeline has posted before it; else names that later fire.
+    /// pipeline has posted before it, nor landed (a fire taken back,
+    /// refused before any step ran, whose later fire ran meanwhile: that
+    /// one read what this had not written); else names that later fire.
     pub fn admit_post(&mut self, pipeline: ProcessId, fire: u64) -> Result<(), u64> {
-        match self.posted_through.get(&pipeline) {
-            Some(&later) if later > fire => Err(later),
-            _ => {
-                self.posted_through.insert(pipeline, fire);
-                Ok(())
-            }
+        let posted = self.posted_through.entry(pipeline).or_default();
+        if let Some(landed) = posted.landed.filter(|&landed| landed > fire) {
+            return Err(landed);
+        }
+        if posted.through > fire {
+            return Err(posted.through);
+        }
+        posted.through = fire;
+        Ok(())
+    }
+
+    /// Notes that `fire` of `pipeline` ran and landed. A pipeline whose
+    /// record went (its lane purged, its owner gone) has nothing left to
+    /// guard: none is made again.
+    pub fn landed(&mut self, pipeline: ProcessId, fire: u64) {
+        if let Some(posted) = self.posted_through.get_mut(&pipeline) {
+            posted.landed = Some(posted.landed.map_or(fire, |landed| landed.max(fire)));
         }
     }
 
@@ -352,11 +374,12 @@ impl FramePolicy {
     /// most; posted behind a later one it would be refused by name
     /// ([`Self::admit_post`]) though nothing of the later one ran.
     pub fn unpost(&mut self, pipeline: ProcessId, fire: u64) {
-        if let Some(through) = self.posted_through.get_mut(&pipeline)
-            && *through >= fire
+        if let Some(posted) = self.posted_through.get_mut(&pipeline)
+            && posted.through >= fire
         {
             match fire.checked_sub(1) {
-                Some(before) => *through = before,
+                Some(before) => posted.through = before,
+                None if posted.landed.is_some() => posted.through = 0,
                 None => {
                     self.posted_through.remove(&pipeline);
                 }
@@ -900,7 +923,12 @@ impl FramePolicy {
         let owner = owner.or_else(|| self.lanes.get(&lane).and_then(|state| state.owner));
         // Its prompt holds no other behind it from here, landed or not.
         self.prompts_executing.remove(&lane);
-        self.posted_through.remove(&lane);
+        // Its order record outlives a close by a park, its fires perhaps
+        // out or held for room; it goes with its owner
+        // ([`Self::on_process_leave`]), so a close with none known drops it.
+        if purge_queued || owner.is_none() {
+            self.posted_through.remove(&lane);
+        }
         if purge_queued {
             self.lanes.remove(&lane);
             self.truncated_seqs.remove(&lane);
@@ -950,7 +978,15 @@ impl FramePolicy {
         self.suspended.remove(&owner);
         self.guest_waits.remove(&owner);
         self.blocked.remove(&owner);
-        self.closed.retain(|_, by| *by != Some(owner));
+        // A lane closed by a park keeps its order record while its fires
+        // are out or held ([`Self::on_lane_leave`]): it goes with its owner.
+        self.closed.retain(|lane, by| {
+            let theirs = *by == Some(owner);
+            if theirs {
+                self.posted_through.remove(lane);
+            }
+            !theirs
+        });
         self.forget_staged(owner);
         self.maybe_reset_episode();
     }

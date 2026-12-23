@@ -3,38 +3,162 @@
 
 use super::*;
 
+/// A launch with the copies of its pipeline queued just before it: its
+/// pipeline, its fire, and the items, released together.
+type Unit = (Option<ProcessId>, Option<u64>, Vec<QueuedItem>);
+
 impl BatchScheduler {
-    /// Fires held for a refused chunk's move whose state has moved go
-    /// again, ahead of what is queued, as fires of their own (no frame):
-    /// their frame went when they were first sent.
     /// Takes out of `pending` what the pipelines of held fires queued behind
-    /// them, launches and the copies that fill what they read: posted ahead
-    /// of the held fires, they would read what those have not written.
+    /// them, launches and the copies that fill what they read, and the
+    /// launches of a kv set a held fire names with a higher id than it
+    /// (another pipeline's of the set): posted ahead of the held fires,
+    /// they would read what those have not written. A launch taken so takes
+    /// its pipeline's copies queued just before it, and its pipeline's
+    /// later ones follow it.
     pub(super) fn hold_behind(held: &mut [HeldForPlacement], pending: &mut PendingQueue) {
         if held.is_empty() {
             return;
         }
-        let holder = |held: &[HeldForPlacement], item: &QueuedItem| {
-            let pipeline = match item {
-                QueuedItem::Launch(launch) => launch.pipeline_id,
-                QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
-                _ => None,
-            }?;
-            held.iter().rposition(|batch| batch.holds(pipeline))
+        let holder = |held: &[HeldForPlacement], item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => held
+                .iter()
+                .rposition(|batch| batch.holds_before(&launch.request)),
+            QueuedItem::PreLaunchCopy {
+                pipeline_id: Some(pipeline),
+                ..
+            } => held
+                .iter()
+                .rposition(|batch| batch.holds(*pipeline) || batch.holds_later(*pipeline)),
+            _ => None,
         };
         if !pending.iter().any(|item| holder(held, item).is_some()) {
             return;
         }
-        let mut kept = VecDeque::with_capacity(pending.len());
+        let mut kept: VecDeque<QueuedItem> = VecDeque::with_capacity(pending.len());
         for item in std::mem::take(&mut pending.items) {
             match holder(held, &item) {
-                Some(at) => held[at].later.push(item),
+                Some(at) => {
+                    if let QueuedItem::Launch(launch) = &item
+                        && let Some(pipeline) = launch.pipeline_id
+                    {
+                        let mut copies = Vec::new();
+                        while let Some(QueuedItem::PreLaunchCopy {
+                            pipeline_id: Some(theirs),
+                            ..
+                        }) = kept.back()
+                            && *theirs == pipeline
+                        {
+                            copies.push(kept.pop_back().expect("a copy stands last"));
+                        }
+                        held[at].later.extend(copies.into_iter().rev());
+                    }
+                    held[at].later.push(item);
+                }
                 None => kept.push_back(item),
             }
         }
         pending.replace(kept);
     }
 
+    /// Fires held of a process (or a pipeline) that has ended leave their
+    /// batches, and what they queued behind them: each fails unfired, its
+    /// completion settled, so the ended process's teardown, which waits for
+    /// every fire of its pipelines, gives its leases back. A batch that
+    /// keeps others' fires goes again at once (the room may be there now);
+    /// one left empty goes. Whatever is already posted to the card is
+    /// waited for as before.
+    pub(super) fn reject_ended_held(
+        held: &mut Vec<HeldForPlacement>,
+        ended: &HashSet<ProcessId>,
+    ) -> bool {
+        if ended.is_empty() || held.is_empty() {
+            return false;
+        }
+        let gone = |process: Option<ProcessId>, pipeline: Option<ProcessId>| {
+            [process, pipeline]
+                .into_iter()
+                .flatten()
+                .any(|pid| ended.contains(&pid))
+        };
+        const WHY: &str = "process left while its fire was held";
+        let mut moved = false;
+        for batch in held.iter_mut() {
+            let before = batch.requests.len() + batch.later.len();
+            batch.requests.retain(|request| {
+                let keep = !gone(request.process_id, request.pipeline_id);
+                if !keep {
+                    request.completion.reject_unsubmitted(WHY);
+                }
+                keep
+            });
+            batch.later.retain(|item| {
+                let keep = match item {
+                    QueuedItem::Launch(launch) => !gone(launch.process_id, launch.pipeline_id),
+                    QueuedItem::PreLaunchCopy {
+                        process_id,
+                        pipeline_id,
+                        ..
+                    } => !gone(*process_id, *pipeline_id),
+                    _ => true,
+                };
+                if !keep {
+                    match item {
+                        QueuedItem::Launch(launch) => launch.completion.reject_unsubmitted(WHY),
+                        QueuedItem::PreLaunchCopy {
+                            logical_completion, ..
+                        } => logical_completion.reject_unsubmitted(WHY),
+                        _ => {}
+                    }
+                }
+                keep
+            });
+            if batch.requests.len() + batch.later.len() < before {
+                moved = true;
+                batch.room_after = None;
+                batch.held_at = None;
+            }
+        }
+        // A batch whose own fires all left hands what others queued behind
+        // them back to the order: `release_held` posts them.
+        held.retain(|batch| !(batch.requests.is_empty() && batch.later.is_empty()));
+        moved
+    }
+
+    /// Fires the lane sent back behind fires of their kv sets sent back
+    /// before: those `behind` names wait behind them, in a batch of their
+    /// own, after every batch held before it; the others go again at
+    /// once, by the next release, ahead of what their pipelines queued.
+    /// No room is waited for either way.
+    #[allow(
+        clippy::vec_box,
+        reason = "the requests go into `HeldForPlacement::requests` as they come"
+    )]
+    pub(super) fn hold_sent_back(
+        held: &mut Vec<HeldForPlacement>,
+        requests: Vec<Box<PendingRequest>>,
+        behind: &[u64],
+    ) {
+        let (wait, go): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .partition(|request| behind.contains(&request.logical_fire_id));
+        for requests in [go, wait] {
+            if !requests.is_empty() {
+                held.push(HeldForPlacement {
+                    chunks: Vec::new(),
+                    requests,
+                    solo: false,
+                    funding: true,
+                    later: Vec::new(),
+                    room_after: None,
+                    held_at: None,
+                });
+            }
+        }
+    }
+
+    /// Fires held for a refused chunk's move whose state has moved go
+    /// again, ahead of what is queued, as fires of their own (no frame):
+    /// their frame went when they were first sent.
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
@@ -42,14 +166,15 @@ impl BatchScheduler {
     ) -> bool {
         let (mut ready, mut waiting) = (Vec::new(), Vec::<HeldForPlacement>::new());
         for batch in std::mem::take(held) {
-            // Behind an earlier held fire of a pipeline of its, whatever
-            // moved for it.
+            // Behind an earlier held fire of a pipeline of its, or of a kv
+            // set of its with a lower id, whatever moved for it.
             let behind = waiting.iter().any(|ahead| {
-                batch
-                    .requests
-                    .iter()
-                    .filter_map(|request| request.pipeline_id)
-                    .any(|pipeline| ahead.holds(pipeline))
+                batch.requests.iter().any(|request| {
+                    request
+                        .pipeline_id
+                        .is_some_and(|pipeline| ahead.holds(pipeline))
+                        || ahead.holds_set_before(request)
+                })
             });
             let short_of_room = batch.room_after.is_some_and(|at| {
                 super::LANDED.load(std::sync::atomic::Ordering::Acquire) <= at
@@ -96,14 +221,20 @@ impl BatchScheduler {
                 crate::store::shared::ask_walk(engine_id);
             });
         }
-        *held = waiting;
         if ready.is_empty() {
+            *held = waiting;
             return false;
         }
-        let mut items = std::mem::take(&mut pending.items);
-        for batch in ready.into_iter().rev() {
-            for item in batch.later.into_iter().rev() {
-                items.push_front(match item {
+        let mut released = Vec::new();
+        for batch in ready {
+            for mut request in batch.requests {
+                request.frame = None;
+                let mut launch = QueuedLaunch::new(request);
+                launch.solo = batch.solo;
+                released.push(QueuedItem::Launch(launch));
+            }
+            for item in batch.later {
+                released.push(match item {
                     QueuedItem::Launch(launch) => {
                         let mut request = launch.into_request();
                         request.frame = None;
@@ -112,15 +243,141 @@ impl BatchScheduler {
                     item => item,
                 });
             }
-            for mut request in batch.requests.into_iter().rev() {
-                request.frame = None;
-                let mut launch = QueuedLaunch::new(request);
-                launch.solo = batch.solo;
-                items.push_front(QueuedItem::Launch(launch));
-            }
+        }
+        let released = Self::in_pipeline_order(released, &mut waiting);
+        debug_assert!(
+            {
+                let mut last: HashMap<ProcessId, u64> = HashMap::new();
+                released.iter().all(|item| match item {
+                    QueuedItem::Launch(launch) => launch.pipeline_id.is_none_or(|pipeline| {
+                        let fire = launch.request.logical_fire_id;
+                        last.insert(pipeline, fire).is_none_or(|ahead| ahead < fire)
+                    }),
+                    _ => true,
+                })
+            },
+            "a held launch released behind a later one of its pipeline"
+        );
+        *held = waiting;
+        if released.is_empty() {
+            return false;
+        }
+        let mut items = std::mem::take(&mut pending.items);
+        for item in released.into_iter().rev() {
+            items.push_front(item);
         }
         pending.replace(items);
         true
+    }
+
+    /// What held batches release, in each pipeline's order: no launch or
+    /// copy of a pipeline goes while an earlier fire of it is still held.
+    /// The batches went by when each was held, and a batch carries fires
+    /// of several pipelines: one held after another can carry an earlier
+    /// fire of a pipeline than the launches the other holds behind it
+    /// (fire 5090 of one batch, 5093 queued behind the other's 5088), or
+    /// each an earlier fire of the other's pipeline. So each pipeline's
+    /// launches are put in its order across the batches, each copy before
+    /// the launch after it it fills for; and those behind a fire of their
+    /// pipeline still held go back, behind it, with what follows them.
+    fn in_pipeline_order(
+        released: Vec<QueuedItem>,
+        waiting: &mut [HeldForPlacement],
+    ) -> Vec<QueuedItem> {
+        let pipeline_of = |item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => launch.pipeline_id,
+            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id,
+            _ => None,
+        };
+        let fire_of = |item: &QueuedItem| match item {
+            QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+            _ => None,
+        };
+        // Each launch with the copies of its pipeline queued just before
+        // it: one unit, kept together.
+        let mut units: Vec<Unit> = Vec::new();
+        let mut copies: HashMap<ProcessId, Vec<QueuedItem>> = HashMap::new();
+        for item in released {
+            let pipeline = pipeline_of(&item);
+            match (pipeline, fire_of(&item)) {
+                (Some(pipeline), None) => copies.entry(pipeline).or_default().push(item),
+                (pipeline, fire) => {
+                    let mut unit = pipeline
+                        .and_then(|pipeline| copies.remove(&pipeline))
+                        .unwrap_or_default();
+                    unit.push(item);
+                    units.push((pipeline, fire, unit));
+                }
+            }
+        }
+        for (pipeline, rest) in copies {
+            units.push((Some(pipeline), None, rest));
+        }
+        // Each pipeline's launches in its order, in the places its units
+        // stand.
+        let mut places: HashMap<ProcessId, Vec<usize>> = HashMap::new();
+        for (at, (pipeline, fire, _)) in units.iter().enumerate() {
+            if let (Some(pipeline), Some(_)) = (pipeline, fire) {
+                places.entry(*pipeline).or_default().push(at);
+            }
+        }
+        let mut slots: Vec<Option<Unit>> = units.into_iter().map(Some).collect();
+        for at in places.values() {
+            let mut theirs: Vec<_> = at.iter().filter_map(|&i| slots[i].take()).collect();
+            theirs.sort_by_key(|(_, fire, _)| *fire);
+            for (&i, unit) in at.iter().zip(theirs) {
+                slots[i] = Some(unit);
+            }
+        }
+        // The first fire of each pipeline still held: what is later goes
+        // back behind it.
+        let mut held_from: HashMap<ProcessId, u64> = HashMap::new();
+        for batch in waiting.iter() {
+            let fires = batch
+                .requests
+                .iter()
+                .filter_map(|request| Some((request.pipeline_id?, request.logical_fire_id)))
+                .chain(batch.later.iter().filter_map(|item| match item {
+                    QueuedItem::Launch(launch) => {
+                        Some((launch.pipeline_id?, launch.request.logical_fire_id))
+                    }
+                    _ => None,
+                }));
+            for (pipeline, fire) in fires {
+                held_from
+                    .entry(pipeline)
+                    .and_modify(|first| *first = (*first).min(fire))
+                    .or_insert(fire);
+            }
+        }
+        let mut go = Vec::new();
+        let mut back: HashSet<ProcessId> = HashSet::new();
+        for (pipeline, fire, unit) in slots.into_iter().flatten() {
+            let behind = pipeline.is_some_and(|pipeline| {
+                back.contains(&pipeline)
+                    || held_from
+                        .get(&pipeline)
+                        .is_some_and(|&first| fire.is_none_or(|fire| fire > first))
+            });
+            if !behind {
+                go.extend(unit);
+                continue;
+            }
+            let pipeline = pipeline.expect("a unit held back has a pipeline");
+            back.insert(pipeline);
+            let at = waiting
+                .iter()
+                .rposition(|batch| {
+                    batch.holds(pipeline)
+                        || batch
+                            .later
+                            .iter()
+                            .any(|item| pipeline_of(item) == Some(pipeline))
+                })
+                .expect("a pipeline held from a fire is held by a batch");
+            waiting[at].later.extend(unit);
+        }
+        go
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -166,6 +423,44 @@ impl BatchScheduler {
                 }
             }
             if let Some(message) = launch_failure {
+                // Sent back by the lane behind a fire of their kv sets sent
+                // back before: nothing ran, and no room was asked for. The
+                // fires it names wait behind that fire in the held queue;
+                // the frame's other fires go again at once, ahead of what
+                // their pipelines queued. Neither holds a token of room, nor
+                // starts a clock, a cut or a give-way.
+                if !retired.behind.is_empty() {
+                    let restored = batch::restore_lanes(
+                        &mut retired.requests,
+                        std::mem::take(&mut retired.unfired),
+                    );
+                    let mut again = Vec::with_capacity(retired.requests.len());
+                    for (request, back) in retired.requests.into_iter().zip(restored) {
+                        if !back {
+                            if !request.completion.is_settled() {
+                                request.completion.reject_unsubmitted(format!(
+                                    "direct launch rejected: {message} (its lanes were not \
+                                     handed back)"
+                                ));
+                            }
+                            continue;
+                        }
+                        if let Some(pipeline) = request.pipeline_id {
+                            frame_policy.unpost(pipeline, request.logical_fire_id);
+                        }
+                        again.push(request);
+                    }
+                    tracing::debug!(
+                        engine_id,
+                        lanes = again.len(),
+                        behind = retired.behind.len(),
+                        %message,
+                        "scheduler: fires sent back behind a fire of their set sent back before"
+                    );
+                    Self::hold_sent_back(held, again, &retired.behind);
+                    progress = true;
+                    continue;
+                }
                 // Refused for where state lies: nothing was read or
                 // written. Its state moves down and its fires go again;
                 // none fails. Refused again for chunks already moved once,
@@ -290,16 +585,16 @@ impl BatchScheduler {
                             %message,
                             "scheduler: a fire short of device room waits for room"
                         );
+                        let cut = refused_only_the_rung(again.len(), &message);
                         held.push(HeldForPlacement {
                             chunks: Vec::new(),
                             requests: again,
-                            solo: false,
+                            solo: cut,
                             funding: true,
                             later: Vec::new(),
-                            room_after: Some(
-                                super::LANDED.load(std::sync::atomic::Ordering::Acquire),
-                            ),
-                            held_at: Some(Instant::now()),
+                            room_after: (!cut)
+                                .then(|| super::LANDED.load(std::sync::atomic::Ordering::Acquire)),
+                            held_at: (!cut).then(Instant::now),
                         });
                     }
                     progress = true;
@@ -318,6 +613,9 @@ impl BatchScheduler {
                     super::LANDED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     for request in &retired.requests {
                         request.completion.mark_native_retired();
+                        if let Some(pipeline) = request.pipeline_id {
+                            frame_policy.landed(pipeline, request.logical_fire_id);
+                        }
                     }
                     // A fire its step resolved as it landed is resolved.
                     crate::engine::completion::settle_batched(|| {
@@ -422,6 +720,7 @@ impl BatchScheduler {
                 batch.state = LaunchState::Failed(refusal.message);
                 batch.placement = refusal.placement;
                 batch.unfired = refusal.unfired;
+                batch.behind = refusal.behind;
             }
         }
     }
@@ -586,4 +885,14 @@ impl BatchScheduler {
             }
         }
     }
+}
+
+/// Whether `lanes` fires refused for room together were refused only the
+/// wider activation rung their rows ask together
+/// ([`engine::error::FIRE_RUNG`]): each fits the rung standing alone, on the
+/// room it holds already (what the flush placed before its rung stands), so
+/// they go again at once, one by one, rather than wait for the room the
+/// rung lacks. One fire past the standing rung alone waits for room as any.
+pub(super) fn refused_only_the_rung(lanes: usize, message: &str) -> bool {
+    lanes > 1 && message.contains(&format!("{} exhausted", engine::error::FIRE_RUNG))
 }

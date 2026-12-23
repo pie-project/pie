@@ -566,6 +566,13 @@ impl Chunks {
         self.range.committed_segments()
     }
 
+    /// Whether the committed segments back all they reach under the limit
+    /// of now ([`Range::committed_backed`]).
+    #[must_use]
+    pub fn committed_backed(&self) -> bool {
+        self.range.committed_backed()
+    }
+
     /// The segments the state's chunks lie in.
     #[must_use]
     pub fn segments(&self) -> u32 {
@@ -633,8 +640,7 @@ impl Chunks {
         // (`unwritten-nan` fills what the range backs anew: the null chunk
         // is zeroed after it, below.)
         let outcome = self.range.commit_segments(pool, segments)?;
-        if outcome == Commit::Committed && !self.null_zeroed && self.range.committed_segments() > 0
-        {
+        if outcome == Commit::Committed && !self.null_zeroed && self.backed(0) {
             let bytes = self.layout.chunk_bytes;
             crate::device::zero_span(
                 self.range.span(0, bytes)?,

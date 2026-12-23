@@ -1076,6 +1076,7 @@ mod tests {
                 sink(ShardEvent::CapacityChanged {
                     target_capacity_pages: 287,
                     guest_chunks: 0,
+                    guest_open: 0,
                     pinned_pages: 0,
                     max_fire_tokens: 0,
                     pressure: 0.0,

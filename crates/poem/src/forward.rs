@@ -279,9 +279,14 @@ impl Input {
             .refined(self.over.clone())
     }
 
-    /// Each patch's `width` raw RGB bytes, `3 · patch²`, pixel-major.
+    /// Each patch's `width` raw RGB bytes, `3 · patch²`, pixel-major; with
+    /// `rows` (`most(n)`, `made_for(n)`), the most patch rows one fire's
+    /// pictures carry, as the release's code cuts them.
     #[must_use]
-    pub fn pixels(&self, width: impl Into<u64>) -> Value {
+    pub fn pixels(&self, width: impl Into<u64>, rows: Option<poem_ir::RowCount>) -> Value {
+        if let Some(rows) = rows {
+            self.rec.patches(rows);
+        }
         self.rec
             .input(
                 RuntimeInput::Patches,

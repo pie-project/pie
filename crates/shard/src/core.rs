@@ -919,6 +919,130 @@ impl<D: DeviceDriver> ShardCore<D> {
     }
 }
 
+impl<D: DeviceDriver> ShardCore<D> {
+    fn apply_all(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+        let mut results = Vec::with_capacity(mutations.len());
+        // A batch of channel reads and writes alone moves nothing in the
+        // pool: its kv target and warmth stand as the last batch left them.
+        let touches_pool = mutations.iter().any(|m| {
+            !matches!(
+                m,
+                ShardMutation::TakeChannel { .. } | ShardMutation::PublishChannel { .. }
+            )
+        });
+        // A batch that allocates several records or kv pages grows the
+        // pool for all of them at once.
+        if self.vm_pool.is_initialized() {
+            let (mut records, mut kv_pages) = (0u32, 0u32);
+            for m in &mutations {
+                if let ShardMutation::AllocPages { kind, pages } = m {
+                    let n = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+                    match kind {
+                        PageKind::Record => records = records.saturating_add(n),
+                        PageKind::Kv => kv_pages = kv_pages.saturating_add(n),
+                        _ => {}
+                    }
+                }
+            }
+            if records.saturating_add(kv_pages) > 0 {
+                self.run_vm(|vm, d, _| vm.grow_ahead(d, records, kv_pages))?;
+            }
+        }
+        // What the batch's guest takes (rings of the channels it opens, an
+        // instance it binds) open at most, in the shape they lay it, read
+        // before any is taken: a take refused short of room is refused for
+        // all of it
+        // ([`guest_short`]). Where it cannot be read yet (a program
+        // the batch registers first), the take's own refusal stands.
+        let guest_need_read = if self.vm_pool.is_initialized()
+            && mutations.iter().any(|m| {
+                matches!(
+                    m,
+                    ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
+                )
+            }) {
+            self.guest_need(&mutations).ok()
+        } else {
+            None
+        };
+        if let Some(need) = &guest_need_read
+            && let Err(why) = self.vm_pool.make_room_for(&mut self.driver, need)
+        {
+            // An engine that refuses a move has moved nothing: the takes
+            // find what they find.
+            tracing::warn!("the shard's guest state did not close up: {why}");
+        }
+        let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
+        for m in mutations {
+            match m {
+                ShardMutation::RegisterProgram {
+                    reg,
+                    prewarm_only: true,
+                } => {
+                    prewarm_batch.push(reg);
+                }
+                other => {
+                    if !prewarm_batch.is_empty() {
+                        self.driver.bind_thread()?;
+                        let count = prewarm_batch.len();
+                        self.driver.prewarm_programs(&prewarm_batch)?;
+                        prewarm_batch.clear();
+                        results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
+                    }
+                    let takes_guest = matches!(
+                        other,
+                        ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
+                    );
+                    let result = self.apply_one(other);
+                    match result {
+                        Ok(res) => results.push(res),
+                        Err(err) => {
+                            // Roll back any channels opened earlier in this batch
+                            // (e.g. a batched OpenChannel* + BindInstance that failed
+                            // partway through) so the shard never leaks orphan rings.
+                            for prev in results.iter().rev() {
+                                if let ApplyResult::RegisteredChannel(ch) = prev {
+                                    let _ = self.driver.close_channel(ch.id);
+                                    self.vm_pool.release_channel(ch.id);
+                                }
+                            }
+                            if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+                                self.emit(event);
+                            }
+                            return Err(match &guest_need_read {
+                                Some(need) if takes_guest => guest_short(
+                                    err,
+                                    need.asked(self.vm_pool.safe_state_chunks_capacity()),
+                                    self.vm_pool.free_chunks_below_limit(),
+                                ),
+                                _ => err,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !prewarm_batch.is_empty() {
+            self.driver.bind_thread()?;
+            let count = prewarm_batch.len();
+            self.driver.prewarm_programs(&prewarm_batch)?;
+            results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
+        }
+        if !touches_pool {
+            return Ok(ApplyAck { results });
+        }
+        if let Some(event) = self.vm_pool.capacity_event_if_changed() {
+            self.emit(event);
+        }
+        let warm = self.vm_pool.holds_pinned_state();
+        if warm != self.warm {
+            self.warm = warm;
+            self.driver.hold_warm(warm);
+        }
+        Ok(ApplyAck { results })
+    }
+}
+
 impl<D: DeviceDriver> Backend for ShardCore<D> {
     fn kind(&self) -> &str {
         self.driver.kind()
@@ -1092,118 +1216,9 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     }
 
     fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
-        let mut results = Vec::with_capacity(mutations.len());
-        // A batch of channel reads and writes alone moves nothing in the
-        // pool: its kv target and warmth stand as the last batch left them.
-        let touches_pool = mutations.iter().any(|m| {
-            !matches!(
-                m,
-                ShardMutation::TakeChannel { .. } | ShardMutation::PublishChannel { .. }
-            )
-        });
-        // A batch that allocates several records or kv pages grows the
-        // pool for all of them at once.
-        if self.vm_pool.is_initialized() {
-            let (mut records, mut kv_pages) = (0u32, 0u32);
-            for m in &mutations {
-                if let ShardMutation::AllocPages { kind, pages } = m {
-                    let n = u32::try_from(pages.len()).unwrap_or(u32::MAX);
-                    match kind {
-                        PageKind::Record => records = records.saturating_add(n),
-                        PageKind::Kv => kv_pages = kv_pages.saturating_add(n),
-                        _ => {}
-                    }
-                }
-            }
-            if records.saturating_add(kv_pages) > 0 {
-                self.run_vm(|vm, d, _| vm.grow_ahead(d, records, kv_pages))?;
-            }
-        }
-        // What the batch's guest takes (rings of the channels it opens, an
-        // instance it binds) open at most, in the shape they lay it, read
-        // before any is taken: a take refused short of room is refused for
-        // all of it
-        // ([`guest_short`]). Where it cannot be read yet (a program
-        // the batch registers first), the take's own refusal stands.
-        let guest_need_read = if self.vm_pool.is_initialized()
-            && mutations.iter().any(|m| {
-                matches!(
-                    m,
-                    ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
-                )
-            }) {
-            self.guest_need(&mutations).ok()
-        } else {
-            None
-        };
-        let mut prewarm_batch: Vec<engine::ProgramRegistration> = Vec::new();
-        for m in mutations {
-            match m {
-                ShardMutation::RegisterProgram {
-                    reg,
-                    prewarm_only: true,
-                } => {
-                    prewarm_batch.push(reg);
-                }
-                other => {
-                    if !prewarm_batch.is_empty() {
-                        self.driver.bind_thread()?;
-                        let count = prewarm_batch.len();
-                        self.driver.prewarm_programs(&prewarm_batch)?;
-                        prewarm_batch.clear();
-                        results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
-                    }
-                    let takes_guest = matches!(
-                        other,
-                        ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
-                    );
-                    let result = self.apply_one(other);
-                    match result {
-                        Ok(res) => results.push(res),
-                        Err(err) => {
-                            // Roll back any channels opened earlier in this batch
-                            // (e.g. a batched OpenChannel* + BindInstance that failed
-                            // partway through) so the shard never leaks orphan rings.
-                            for prev in results.iter().rev() {
-                                if let ApplyResult::RegisteredChannel(ch) = prev {
-                                    let _ = self.driver.close_channel(ch.id);
-                                    self.vm_pool.release_channel(ch.id);
-                                }
-                            }
-                            if let Some(event) = self.vm_pool.capacity_event_if_changed() {
-                                self.emit(event);
-                            }
-                            return Err(match &guest_need_read {
-                                Some(need) if takes_guest => guest_short(
-                                    err,
-                                    need.asked(self.vm_pool.safe_state_chunks_capacity()),
-                                    self.vm_pool.free_chunks_below_limit(),
-                                ),
-                                _ => err,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if !prewarm_batch.is_empty() {
-            self.driver.bind_thread()?;
-            let count = prewarm_batch.len();
-            self.driver.prewarm_programs(&prewarm_batch)?;
-            results.extend(std::iter::repeat_n(ApplyResult::Unit, count));
-        }
-        if !touches_pool {
-            return Ok(ApplyAck { results });
-        }
-        if let Some(event) = self.vm_pool.capacity_event_if_changed() {
-            self.emit(event);
-        }
-        let warm = self.vm_pool.holds_pinned_state();
-        if warm != self.warm {
-            self.warm = warm;
-            self.driver.hold_warm(warm);
-        }
-        Ok(ApplyAck { results })
+        let applied = self.apply_all(mutations);
+        self.vm_pool.forget_windows();
+        applied
     }
 
     fn fire(&mut self, packet: FramePacket) -> Result<FrameAck> {

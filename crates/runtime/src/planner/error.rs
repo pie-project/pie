@@ -108,6 +108,10 @@ pub enum PlannerError {
     /// so the others proceed ([`super::ResidencyPlanner::fail_tiers_full`]). Each
     /// tier's free and total pages.
     TiersFull {
+        /// Pages the process waiting asks, and pages this one holds on the
+        /// device.
+        need: u32,
+        held: u32,
         device: (u32, u32),
         host: (u32, u32),
         disk: (u32, u32),
@@ -271,11 +275,18 @@ impl std::fmt::Display for PlannerError {
                  takes {need} chunks of a {total}-chunk pool, even with every other \
                  process moved off it"
             ),
-            PlannerError::TiersFull { device, host, disk } => write!(
+            PlannerError::TiersFull {
+                need,
+                held,
+                device,
+                host,
+                disk,
+            } => write!(
                 f,
                 "[tiers_full] every tier is full (device {} of {} pages free, host {} of {}, disk {} of {}) \
-                 and no move frees room for the process waiting: this one, the lowest in the \
-                 policy's order, fails so the others proceed",
+                 and no move frees the {need} pages the process waiting asks: this one, the lowest \
+                 in the policy's order, holds {held} no tier below takes, and fails so the others \
+                 proceed — try again once they are done",
                 device.0, device.1, host.0, host.1, disk.0, disk.1
             ),
             PlannerError::AdmissionRefused {

@@ -351,9 +351,11 @@ fn expr_methods(builder: &mut MethodsBuilder) {
     /// `encoding` are the tensor's own: by default, a `src(name)`'s as the
     /// checkpoint stores it. A resize is a load step of its own: a read
     /// states it as a tensor (`tensor(name, ..)`) and reads that (`out`).
+    /// `antialias`: as with `antialias=True`.
     fn resize_bicubic(
         this: &ExprValue,
         #[starlark(require = pos)] size: UnpackList<i64>,
+        #[starlark(require = named, default = false)] antialias: bool,
         #[starlark(require = named, default = NoneOr::None)] shape: NoneOr<UnpackList<i64>>,
         #[starlark(require = named, default = NoneOr::None)] encoding: NoneOr<&EncodingValue>,
     ) -> anyhow::Result<ExprValue> {
@@ -381,6 +383,7 @@ fn expr_methods(builder: &mut MethodsBuilder) {
             &shape,
             &encoding,
             &size.items,
+            antialias,
         )?))
     }
 
@@ -456,6 +459,7 @@ pub(crate) fn resized_bicubic(
     shape: &[i64],
     encoding: &Encoding,
     size: &[i64],
+    antialias: bool,
 ) -> anyhow::Result<Expr> {
     use checkpoint::types::{DType, RepackLayout};
     let ([.., h, w], [to_h, to_w]) = (shape, size) else {
@@ -479,7 +483,7 @@ pub(crate) fn resized_bicubic(
         expr.transmute(TensorType::new(planes, encoding.clone()))
     };
     Ok(expr.repack(
-        RepackLayout::Bicubic { from },
+        RepackLayout::Bicubic { from, antialias },
         TensorType::new(vec![batch, *to_h, *to_w], Encoding::Raw(DType::F32)),
     ))
 }

@@ -58,6 +58,48 @@ pub enum Spelling {
     /// line and then the whole page stretched to one tile, spelled as the
     /// family's prefix, pad and suffix spell a still (Granite-Docling's).
     Cells { around: &'static str },
+    /// One run of the pad: the tiles' rows of blocks side by side, each
+    /// row of the mosaic closed by a newline, then the whole page as the
+    /// family reads a still, each of its rows closed by a newline, then a
+    /// separator (Unlimited-OCR's). The newlines and the separator are the
+    /// program's own rows, by mark.
+    Mosaic,
+}
+
+/// Where a mosaic's stills land in its run ([`Spelling::Mosaic`]): each
+/// tile's, row by row, and then the whole's, and the rows of its marks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mosaic {
+    pub rows: u32,
+    /// Each tile's `(offset, stride)`, row-major, then the whole's.
+    pub laid: Vec<(u32, u32)>,
+    pub row_ends: Vec<u32>,
+    pub ends: Vec<u32>,
+}
+
+impl Mosaic {
+    /// A `rows` x `columns` grid of tiles each `tile` blocks `(high, wide)`,
+    /// and a whole of `whole` blocks.
+    #[must_use]
+    pub fn of(rows: u32, columns: u32, tile: (u32, u32), whole: (u32, u32)) -> Mosaic {
+        let wide = columns * tile.1 + 1;
+        let local = rows * tile.0 * wide;
+        let mut laid: Vec<(u32, u32)> = (0..rows)
+            .flat_map(|r| (0..columns).map(move |c| (r * tile.0 * wide + c * tile.1, wide)))
+            .collect();
+        laid.push((local, whole.1 + 1));
+        let row_ends = (0..rows * tile.0)
+            .map(|r| r * wide + wide - 1)
+            .chain((0..whole.0).map(|r| local + r * (whole.1 + 1) + whole.1))
+            .collect();
+        let end = local + whole.0 * (whole.1 + 1);
+        Mosaic {
+            rows: end + 1,
+            laid,
+            row_ends,
+            ends: vec![end],
+        }
+    }
 }
 
 /// How a still's size is chosen.
@@ -309,12 +351,28 @@ impl Vision {
         }
     }
 
-    /// Unlimited-OCR's 1024-pixel base view: the still scaled to fit,
-    /// centered on a gray square (the processor's `crop_to_patches` off);
-    /// its 16 x 16 tokens, a newline after each row and a separator after
-    /// the last, are each `<image>`.
+    /// Unlimited-OCR's: a page over 640 pixels a side cut into 2 to 32
+    /// tiles of 640 (bicubic, as the release's `dynamic_preprocess`), their
+    /// 10 x 10 tokens a mosaic before the page's 1024-pixel base view, the
+    /// page scaled to fit, centered on a gray square; every token of the
+    /// run, its newlines and separator too, is `<image>`.
     #[must_use]
     pub fn unlimited_ocr() -> Vision {
+        Vision {
+            tiles: Some(Tiles {
+                side: 640,
+                least: 2,
+                most: 32,
+                per_side: 32,
+                from: 640,
+                spread: None,
+                spelling: Spelling::Mosaic,
+            }),
+            ..Vision::unlimited_ocr_base()
+        }
+    }
+
+    fn unlimited_ocr_base() -> Vision {
         Vision::marked(
             Frame::Pad {
                 canvas: Box::new(Frame::Fixed {
@@ -412,9 +470,10 @@ impl Vision {
     /// # Errors
     ///
     /// As [`Vision::picture`]'s.
-    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Image)>, String> {
+    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Picture)>, String> {
+        let one = |(span, image): (Span, media::Image)| vec![(span, image.into())];
         let Some(tiles) = &self.tiles else {
-            return Ok(vec![self.picture(bytes)?]);
+            return Ok(one(self.picture(bytes)?));
         };
         let page = decoded(bytes)?;
         let (h, w) = (page.height(), page.width());
@@ -422,29 +481,37 @@ impl Vision {
             media::Image::from_frames(frames).map_err(|e| format!("image: {e}"))
         };
         let Some((columns, rows)) = tiles.grid(h, w) else {
-            return Ok(vec![self.whole(bytes)?]);
+            return Ok(one(self.whole(bytes)?));
         };
         let side = tiles.side;
         let laid = page
             .resize(columns * side, rows * side, self.filter)
             .map_err(|e| format!("image: {e}"))?;
-        let mut stills = Vec::new();
+        let mut cut = Vec::new();
         for (row, column) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
             let at =
                 |v: u32| i32::try_from(v * side).map_err(|_| "image: a page too large".to_string());
             let tile = laid
                 .crop(at(column)?, at(row)?, side, side, (0, 0, 0))
                 .map_err(|e| format!("image: {e}"))?;
-            let tile = image(&tile)?;
-            let spelled = tiles.spelling.tile(row, column, rows, columns);
+            cut.push(image(&tile)?);
+        }
+        let around = match &tiles.spelling {
+            Spelling::Cells { around } => *around,
+            Spelling::Mosaic => return self.mosaic(bytes, rows, columns, cut),
+        };
+        let mut stills = Vec::new();
+        for (k, tile) in (0u32..).zip(cut) {
+            let (row, column) = (k / columns, k % columns);
+            let (before, after) = Spelling::cell(around, row, column, rows, columns);
             let span = spelled_span(
-                &spelled.0,
+                &before,
                 self.pad,
                 tile.token_count(),
-                &spelled.1,
+                &after,
                 inferlet::pieces::encode_marked,
             )?;
-            stills.push((span, tile));
+            stills.push((span, tile.into()));
         }
         if rows * columns > 1 {
             let whole = page
@@ -452,9 +519,41 @@ impl Vision {
                 .map_err(|e| format!("image: {e}"))?;
             let whole = image(&whole)?;
             let span = self.span(whole.token_count(), inferlet::pieces::encode_marked)?;
-            stills.push((span, whole));
+            stills.push((span, whole.into()));
         }
         Ok(stills)
+    }
+
+    /// A page's `rows` x `columns` tiles and its whole in one run, as a
+    /// [`Spelling::Mosaic`] lays them.
+    fn mosaic(
+        &self,
+        bytes: &[u8],
+        rows: u32,
+        columns: u32,
+        tiles: Vec<media::Image>,
+    ) -> Result<Vec<(Span, media::Picture)>, String> {
+        let (_, whole) = self.whole(bytes)?;
+        let blocks = |image: &media::Image| {
+            let g = image.grid();
+            (g.h, g.w)
+        };
+        let tile = tiles.first().map_or((0, 0), blocks);
+        let mosaic = Mosaic::of(rows, columns, tile, blocks(&whole));
+        let span = self.span(mosaic.rows, inferlet::pieces::encode_marked)?;
+        let stills = tiles
+            .into_iter()
+            .chain([whole])
+            .zip(&mosaic.laid)
+            .map(|(still, &(offset, stride))| (still, Some(media::Strided { offset, stride })))
+            .collect();
+        let run = media::Stills {
+            rows: mosaic.rows,
+            stills,
+            row_ends: mosaic.row_ends,
+            ends: mosaic.ends,
+        };
+        Ok(vec![(span, media::Picture::Stills(run))])
     }
 
     /// The still of `bytes`, decoded (its first frame) and laid out as the
@@ -608,20 +707,17 @@ impl Tiles {
 
 impl Spelling {
     /// The text before and after the run of the tile at `row`, `column` of
-    /// a `rows` x `columns` grid.
+    /// a `rows` x `columns` grid, each tile spelled `around` its cell
+    /// ([`Spelling::Cells`]).
     #[must_use]
-    pub fn tile(&self, row: u32, column: u32, rows: u32, columns: u32) -> (String, String) {
-        match self {
-            Spelling::Cells { around } => {
-                let before = format!("{around}<row_{}_col_{}>", row + 1, column + 1);
-                let after = match (column + 1 == columns, row + 1 == rows && rows * columns > 1) {
-                    (false, _) => "",
-                    (true, false) => "\n",
-                    (true, true) => "\n\n",
-                };
-                (before, after.to_string())
-            }
-        }
+    pub fn cell(around: &str, row: u32, column: u32, rows: u32, columns: u32) -> (String, String) {
+        let before = format!("{around}<row_{}_col_{}>", row + 1, column + 1);
+        let after = match (column + 1 == columns, row + 1 == rows && rows * columns > 1) {
+            (false, _) => "",
+            (true, false) => "\n",
+            (true, true) => "\n\n",
+        };
+        (before, after.to_string())
     }
 }
 

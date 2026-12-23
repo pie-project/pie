@@ -858,6 +858,7 @@ impl CerebrasEngine {
             // Cerebras states no bound on one submission.
             guest_cost: engine::GuestCost::default(),
             host_ops: engine::HostOps::NONE,
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             // one frame at a time: no run-ahead
             frames_in_flight: 1,

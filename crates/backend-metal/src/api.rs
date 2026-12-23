@@ -438,13 +438,14 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
         .max_patches
         .unwrap_or_else(|| {
             if trace.facts.split_picture_rows {
-                return DERIVED_PATCH_CEILING;
+                return DERIVED_PATCH_CEILING.max(trace.stated_patches().unwrap_or(0));
             }
             let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens
                 .saturating_mul(block.saturating_pow(2))
                 .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
@@ -1022,6 +1023,7 @@ impl Engine for Metal {
                     },
                     &DeviceProfile::default(),
                     room.min(one_buffer.saturating_sub(uncounted)),
+                    beside / 4,
                     u64::from(frames_in_flight.max(1)),
                     MIN_FITTED_FORWARD_TOKENS,
                 )
@@ -1122,10 +1124,10 @@ impl Engine for Metal {
                         least: needed,
                     })
                     | Fault::DoesNotFit { needed, room, .. },
-                ) if voxels.min(most_voxels) > 0 => {
+                ) if voxels > 0 && voxels <= most_voxels => {
                     // A segment more: the span ends on a whole one.
                     let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
-                    most_voxels = voxels.min(most_voxels).saturating_sub(lacked);
+                    most_voxels = voxels.saturating_sub(lacked);
                     tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
                 }
                 Err(
@@ -1332,6 +1334,8 @@ impl Engine for Metal {
             guest_cost: engine::GuestCost::default(),
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // Each ring is laid at its own size (`capacity + 1` cells).
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: engine::stated_frames(shell.frames_in_flight())?,
             steps: engine::StatedSteps::default(),

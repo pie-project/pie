@@ -7,6 +7,117 @@ fn cut_every_case() {
     a_pass_pooling_its_lanes_whole_is_not_cut();
     a_pass_no_fire_may_cut_goes_whole();
     a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends();
+    a_page_is_cut_at_its_tile_rows_and_a_wide_row_finer();
+}
+
+/// A page of 2 rows of 3 tiles `tile_px` a side and its whole `whole_px`
+/// a side (blocks of 4 x 4 patches), cut by still at `most` patch rows a
+/// fire: its cuts, each piece's stills' patch rows, the rows the pieces
+/// route (each once where every block lands once) and every row the page's
+/// blocks land at, then where the second row of tiles starts.
+#[allow(clippy::type_complexity)]
+fn cut_page(
+    tile_px: u32,
+    whole_px: u32,
+    most: u32,
+) -> (Vec<(u32, u32)>, Vec<Vec<u32>>, Vec<u32>, Vec<u32>, u32) {
+    use crate::pipeline::media::{Laid, Run, Strided};
+    let still = |side: u32| {
+        let image = media::front::Image {
+            patch: 1,
+            block: 4,
+            mrope: false,
+            row_end: 1,
+            end: 1,
+        };
+        let rgb = media::front::Rgb8::new(side, side, vec![0; (side * side * 3) as usize])
+            .expect("a frame");
+        std::sync::Arc::new(image.cut(&rgb).expect("cuts"))
+    };
+    let (tile, whole) = (still(tile_px), still(whole_px));
+    let (rows_of_tiles, cols, side, base) = (2u32, 3u32, tile_px / 4, whole_px / 4);
+    let wide = cols * side + 1;
+    let local = rows_of_tiles * side * wide;
+    let run_rows = local + base * (base + 1) + 1;
+    let laid = |span: &std::sync::Arc<media::front::EncodedSpan>, offset, stride| Laid {
+        span: std::sync::Arc::clone(span),
+        at: Some(Strided { offset, stride }),
+    };
+    let mut stills: Vec<Laid> = (0..rows_of_tiles * cols)
+        .map(|t| laid(&tile, (t / cols) * side * wide + (t % cols) * side, wide))
+        .collect();
+    stills.push(laid(&whole, local, base + 1));
+    let row_ends: Vec<u32> = (0..rows_of_tiles * side)
+        .map(|r| r * wide + cols * side)
+        .chain((0..base).map(|r| local + r * (base + 1) + base))
+        .collect();
+    let run = Run::stated(run_rows, stills, &row_ends, &[run_rows - 1]).expect("a run");
+    let (anchor, rows) = (2u32, run_rows + 6);
+    let matched = vec![crate::pipeline::media::BoundRun {
+        lane: 0,
+        anchor,
+        rows: run_rows,
+        run,
+    }];
+    let mut req = prefill_lane(0, rows, 16);
+    req.media = crate::pipeline::media::lane_media(&matched, &[rows], &[0]);
+    let spans = media_spans_from_matched(&matched, 0, true);
+    assert_eq!(spans.len(), 7);
+    let caps = MediaCutCaps {
+        max_images: 0,
+        max_patch_rows: most,
+        split_rows: true,
+    };
+    let cuts = host_cuts_from_with_media(&req, true, 0, 16, &[], 0, 0, &spans, caps);
+    let mut landed = Vec::new();
+    let media: Vec<Vec<u32>> = (cuts.iter())
+        .map(|&(from, to)| {
+            let mut piece = rows_of_lanes(&req, &[Some((from, to))], false, 16);
+            apply_piece_media(&mut piece, &matched, from, to);
+            let Some(m) = piece.media.first() else {
+                return Vec::new();
+            };
+            landed.extend(
+                (m.routes.iter())
+                    .filter(|&&r| r >= 0)
+                    .map(|&r| r as u32 + from),
+            );
+            m.rows.clone()
+        })
+        .filter(|m| !m.is_empty())
+        .collect();
+    landed.sort_unstable();
+    let mut every: Vec<u32> = (req.media[0].routes.iter())
+        .filter(|&&r| r >= 0)
+        .map(|&r| r as u32)
+        .collect();
+    every.sort_unstable();
+    (cuts, media, landed, every, anchor + side * wide)
+}
+
+/// Where a fire holds a row of tiles, a page is cut at each row's end, no
+/// tile carried twice, the whole a piece of its own; where it holds two,
+/// finer, every block still routed in the one piece holding its row. A
+/// card's fallback ceiling of 4,096 patch rows, under Unlimited-OCR's row
+/// of three 1,600-patch tiles, cuts and serves the same page.
+fn a_page_is_cut_at_its_tile_rows_and_a_wide_row_finer() {
+    let (cuts, media, landed, every, second) = cut_page(8, 16, 3 * 64);
+    assert_eq!(cuts[0], (0, second));
+    assert_eq!(media, [vec![64; 3], vec![64; 3], vec![256]]);
+    assert_eq!(landed, every, "each block routed once");
+    let (_, media, landed, every, _) = cut_page(8, 16, 2 * 64);
+    assert!(
+        (media.iter()).all(|m| m.iter().sum::<u32>() <= 2 * 64 || m.as_slice() == [256]),
+        "{media:?}"
+    );
+    assert_eq!(landed, every, "each block routed once");
+    let (_, media, landed, every, _) = cut_page(40, 64, 4096);
+    assert!(
+        (media.iter()).all(|m| m.iter().sum::<u32>() <= 4096),
+        "{media:?}"
+    );
+    assert_eq!(media.last(), Some(&vec![4096]));
+    assert_eq!(landed, every, "each block routed once");
 }
 
 /// A pass whose rows only read each other whole is never cut, at any share:
@@ -133,7 +244,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
                 lane: 0,
                 anchor: cursor,
                 rows: 64,
-                span,
+                run: crate::pipeline::media::Run::one(span),
             });
             cursor += 64 + text_gap;
         }
@@ -142,7 +253,7 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         let full_mrope = req.media[0].token_positions.clone();
         assert_eq!(full_mrope.len(), 3 * total_rows as usize);
 
-        let spans = media_spans_from_matched(&matched, 0);
+        let spans = media_spans_from_matched(&matched, 0, false);
         let caps = MediaCutCaps {
             max_images: 16,
             max_patch_rows: 4096,
@@ -205,11 +316,11 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
             lane: 0,
             anchor: 10 + i * 70,
             rows: 64,
-            span: synthetic_media_span(64, 256),
+            run: crate::pipeline::media::Run::one(synthetic_media_span(64, 256)),
         })
         .collect();
     req.media = crate::pipeline::media::lane_media(&matched, &[600], &[0]);
-    let spans = media_spans_from_matched(&matched, 0);
+    let spans = media_spans_from_matched(&matched, 0, false);
     let cuts = host_cuts_from_with_media(
         &req,
         true,
@@ -247,10 +358,10 @@ fn a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope() {
         lane: 0,
         anchor: 20,
         rows: 125,
-        span: synthetic_media_span(125, 500),
+        run: crate::pipeline::media::Run::one(synthetic_media_span(125, 500)),
     }];
     wide_req.media = crate::pipeline::media::lane_media(&wide_matched, &[260], &[0]);
-    let wide_spans = media_spans_from_matched(&wide_matched, 0);
+    let wide_spans = media_spans_from_matched(&wide_matched, 0, false);
     let wide_cuts = host_cuts_from_with_media(
         &wide_req,
         true,
@@ -299,7 +410,7 @@ fn a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends() {
         lane: 0,
         anchor,
         rows: 16,
-        span: synthetic_media_span(16, 64),
+        run: crate::pipeline::media::Run::one(synthetic_media_span(16, 64)),
     });
     req.media = crate::pipeline::media::lane_media(&matched, &[200], &[0]);
     assert_eq!(keyed_rows(&req), 37);

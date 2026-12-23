@@ -525,6 +525,7 @@ pub(crate) fn wrap_test_engine(engine: impl ::engine::Engine + 'static) -> Engin
             frames_in_flight: 1,
             mixed_lanes: ::engine::caps::MixedLanes::default(),
             host_ops: ::engine::caps::HostOps::default(),
+            ring_cells: None,
             steps: ::engine::StatedSteps::default(),
             pages_per_lane: false,
             hold_for_arrivals: false,

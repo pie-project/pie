@@ -72,9 +72,115 @@ pub fn resize(
     out
 }
 
+/// The taps of each of `out` samples over `len` as torch's antialiased
+/// bicubic (`antialias=True`) computes them: Keys' cubic (A = -0.5)
+/// stretched by the scale where it shrinks, over the samples it covers
+/// (none past the border), normalised to sum to one.
+fn antialiased_taps(len: usize, out: usize) -> Vec<(usize, Vec<f32>)> {
+    const A: f32 = -0.5;
+    let cubic = |x: f32| {
+        let x = x.abs();
+        if x < 1.0 {
+            ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
+        } else if x < 2.0 {
+            ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
+        } else {
+            0.0
+        }
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let scale = len as f32 / out as f32;
+    let (support, inv) = if scale >= 1.0 {
+        (2.0 * scale, 1.0 / scale)
+    } else {
+        (2.0, 1.0)
+    };
+    (0..out)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let center = scale * (i as f32 + 0.5);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let lo = ((center - support + 0.5).max(0.0)) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let hi = ((center + support + 0.5) as usize).min(len);
+            #[allow(clippy::cast_precision_loss)]
+            let mut w: Vec<f32> = (lo..hi)
+                .map(|j| cubic((j as f32 - center + 0.5) * inv))
+                .collect();
+            let total: f32 = w.iter().sum();
+            if total != 0.0 {
+                for x in &mut w {
+                    *x /= total;
+                }
+            }
+            (lo, w)
+        })
+        .collect()
+}
+
+/// [`resize`] as torch's `antialias=True` resizes: the columns of each row
+/// first, then the rows.
+///
+/// # Panics
+///
+/// If `values` is not `batch` planes of `[rows, cols]`, or an extent is 0.
+#[must_use]
+pub fn resize_antialiased(
+    values: &[f32],
+    batch: usize,
+    [rows, cols]: [usize; 2],
+    [to_rows, to_cols]: [usize; 2],
+) -> Vec<f32> {
+    assert!(
+        rows > 0 && cols > 0 && to_rows > 0 && to_cols > 0,
+        "a bicubic resize of [{rows}, {cols}] to [{to_rows}, {to_cols}] has an empty axis"
+    );
+    assert_eq!(
+        values.len(),
+        batch * rows * cols,
+        "{batch} planes of [{rows}, {cols}]"
+    );
+    let (down, across) = (
+        antialiased_taps(rows, to_rows),
+        antialiased_taps(cols, to_cols),
+    );
+    let mut out = Vec::with_capacity(batch * to_rows * to_cols);
+    for plane in values.chunks_exact(rows * cols) {
+        let wide: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                across.iter().map(move |(lo, w)| {
+                    (w.iter().enumerate())
+                        .map(|(j, w)| plane[r * cols + lo + j] * w)
+                        .sum::<f32>()
+                })
+            })
+            .collect();
+        for (lo, w) in &down {
+            for c in 0..to_cols {
+                out.push(
+                    (w.iter().enumerate())
+                        .map(|(j, w)| wide[(lo + j) * to_cols + c] * w)
+                        .sum(),
+                );
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resize;
+    use super::{resize, resize_antialiased};
+
+    #[test]
+    fn an_antialiased_resize_answers_torch() {
+        // torch 2.11 (CPU): F.interpolate(x, (4, 3), mode="bicubic",
+        // align_corners=False, antialias=True) over the drawn 6 x 6 x.
+        let down = resize_antialiased(&drawn(36, 9), 1, [6, 6], [4, 3]);
+        for (got, want) in down.iter().zip(AA_DOWN) {
+            assert!((got - want).abs() < 1e-5, "{down:?}");
+        }
+    }
 
     /// The exact f32 values `((i * 37 + salt) % 97 - 48) / 16` of the
     /// generator the torch values below were computed from.
@@ -126,4 +232,18 @@ mod tests {
         0xbf990a80, 0x3faa3700, 0x3fab0ac0, 0xbf1f1c80, 0xbfb92080,
     ];
     const BIG: u64 = 0x5c1d5471dbc9231c;
+    const AA_DOWN: [f32; 12] = [
+        -0.493_614_05,
+        0.225_482_02,
+        -0.593_708_3,
+        -0.315_867_25,
+        -0.078_288_11,
+        0.160_693_85,
+        0.324_825_3,
+        -0.829_284_2,
+        0.361_5,
+        0.451_902_54,
+        -0.429_258_94,
+        -0.880_377_65,
+    ];
 }

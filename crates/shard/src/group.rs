@@ -116,6 +116,8 @@ pub struct ShardCapacity {
     pub target_capacity_pages: u32,
     /// [`engine::CapacityUpdate::guest_chunks`].
     pub guest_chunks: u32,
+    /// [`engine::CapacityUpdate::guest_open`].
+    pub guest_open: u32,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,
@@ -265,6 +267,15 @@ impl ShardGroupCapacity {
             .values()
             .map(|c| c.guest_chunks)
             .min()
+            .unwrap_or(0)
+    }
+    /// The guest chunks open on the shard that holds the most.
+    #[must_use]
+    pub fn guest_open(&self) -> u32 {
+        self.per_shard
+            .values()
+            .map(|c| c.guest_open)
+            .max()
             .unwrap_or(0)
     }
     #[must_use]
@@ -748,14 +759,15 @@ impl ShardGroup {
                 let cb = {
                     let mut g = ev_ref.lock().unwrap();
                     match &ev {
-                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, pinned_pages, max_fire_tokens, pressure, host_room } => {
+                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, guest_open, pinned_pages, max_fire_tokens, pressure, host_room } => {
                             let _ = g.capacity.update(ShardCapacity {
-                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, pinned_pages: *pinned_pages,
+                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, guest_open: *guest_open, pinned_pages: *pinned_pages,
                                 max_fire_tokens: *max_fire_tokens, pressure: *pressure, host_room: *host_room,
                             });
                             let agg = CapacityUpdate {
                                 target_capacity_pages: g.capacity.effective_capacity_pages(),
                                 guest_chunks: g.capacity.effective_guest_chunks(),
+                                guest_open: g.capacity.guest_open(),
                                 pinned_pages: g.capacity.effective_pinned_pages(),
                                 max_fire_tokens: g.capacity.effective_max_fire_tokens(),
                                 pressure: g.capacity.max_pressure(),
@@ -2761,6 +2773,7 @@ mod tests {
                     banks: vec![],
                     drafting: Default::default(),
                     whole_tokens: Vec::new(),
+                    patches: None,
                     ragged_axes: vec![],
                     cover_hints: vec![],
                     covers: vec![],

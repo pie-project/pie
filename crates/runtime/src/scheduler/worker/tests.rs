@@ -260,6 +260,267 @@ fn worker_every_case() {
     a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight();
     a_launch_waits_for_the_copy_queued_ahead_of_it();
     a_held_fire_holds_its_pipeline_s_later_ones();
+    a_single_passed_over_holds_its_pipeline_s_later_launches();
+    a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once();
+    a_fire_of_a_set_waits_behind_a_lower_held_fire_of_it_from_another_pipeline();
+    a_launch_passed_over_holds_another_pipeline_s_later_one_on_its_set();
+    a_launch_passed_over_for_its_set_holds_its_pipeline_s_later_ones();
+    a_launch_behind_a_held_fire_holds_another_pipeline_s_later_one_on_its_set();
+}
+
+/// Fire 800 of p is held for room; the lane sent back a frame of 801 of p
+/// (behind 800) and 900 of q. 900 goes again at once, alone, without
+/// waiting for room or for 800; 801 waits behind 800, and does not go out
+/// with 900 again. Once 800 goes, 801 goes after it.
+fn a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once() {
+    let engine = 9_990;
+    let (p, q) = (ProcessId::from_u128(61), ProcessId::from_u128(62));
+    let mut held = vec![held_batch([held_fire(800, p)], Vec::new(), true)];
+    BatchScheduler::hold_sent_back(
+        &mut held,
+        vec![held_fire(801, p), held_fire(900, q)],
+        &[801],
+    );
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(901, q));
+    BatchScheduler::hold_behind(&mut held, &mut pending);
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(fires[&q], [900, 901], "q's go again at once, in order");
+    assert!(!fires.contains_key(&p), "801 waits behind 800");
+    assert_eq!(held.len(), 2, "800, and 801 behind it");
+    // Room comes for 800: it goes, and 801 after it.
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_by_pipeline(&pending)[&p], [800, 801]);
+    assert!(held.is_empty());
+}
+
+/// A test fire with every lane on `set`.
+fn on_set(
+    mut request: Box<PendingRequest>,
+    set: crate::store::kv::page_table::WorkingSetId,
+) -> Box<PendingRequest> {
+    for lane in &mut request.request.lanes {
+        lane.ws = Some(set);
+    }
+    request
+}
+
+/// A set fired on by the next pipeline of a process (the one before closed
+/// with a fire held for room): a fire of the next with a higher id waits
+/// behind the held one, held and queued alike, and its pipeline's later
+/// ones behind it; one with a lower id goes. When room comes, all go in
+/// order.
+fn a_fire_of_a_set_waits_behind_a_lower_held_fire_of_it_from_another_pipeline() {
+    let engine = 9_992;
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let set = map.insert(());
+    let (p, next) = (ProcessId::from_u128(71), ProcessId::from_u128(72));
+    let on = |fire: u64, pipeline: ProcessId| on_set(held_fire(fire, pipeline), set);
+    // Queued: the lower one goes, the higher waits, its pipeline's next
+    // (of no set) behind it.
+    let mut held = vec![held_batch([on(810, p)], Vec::new(), true)];
+    let mut pending = PendingQueue::default();
+    pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on(805, next))));
+    pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on(812, next))));
+    pending.push_back(queued_fire(813, next));
+    BatchScheduler::hold_behind(&mut held, &mut pending);
+    assert_eq!(
+        fires_by_pipeline(&pending)[&next],
+        [805],
+        "the lower id goes"
+    );
+    assert_eq!(later_fires(&held[0]), [812, 813]);
+    held[0].room_after = None;
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(
+        (&fires[&p][..], &fires[&next][..]),
+        (&[810][..], &[812, 813][..])
+    );
+    // Sent back behind it: the fire behind does not come round while the
+    // lower one of its set waits; a lower one sent back with it goes.
+    let mut held = vec![held_batch([on(820, p)], Vec::new(), true)];
+    BatchScheduler::hold_sent_back(&mut held, vec![on(815, next), on(821, next)], &[821]);
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_by_pipeline(&pending)[&next], [815]);
+    assert_eq!(held.len(), 2, "820, and 821 behind it");
+    let mut pending = PendingQueue::default();
+    assert!(!BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert!(
+        pending.is_empty(),
+        "821 does not come round while 820 waits"
+    );
+    held[0].room_after = None;
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(
+        (&fires[&p][..], &fires[&next][..]),
+        (&[820][..], &[821][..])
+    );
+    assert!(held.is_empty());
+}
+
+/// A single (fired alone) passed over because riders came before it
+/// holds its pipeline's later launches behind it: they do not ride ahead
+/// of it. With a plain launch of another pipeline, the single N and its
+/// pipeline's plain N + 1 queued, the other goes alone, then N, then N + 1.
+fn a_single_passed_over_holds_its_pipeline_s_later_launches() {
+    let (x, p) = (ProcessId::from_u128(41), ProcessId::from_u128(42));
+    let mut single = QueuedLaunch::new(held_fire(657, p));
+    single.solo = true;
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(656, x));
+    pending.push_back(QueuedItem::Launch(single));
+    pending.push_back(queued_fire(659, p));
+    let mut went = Vec::new();
+    while !pending.is_empty() {
+        let mut cache = ScanCache::default();
+        let scan = BatchScheduler::scan_queue(&mut cache, &pending, false);
+        assert!(!scan.untracked.is_empty(), "something goes");
+        let batch = scan.untracked.clone();
+        let mut kept = VecDeque::new();
+        for item in std::mem::take(&mut pending.items) {
+            match &item {
+                QueuedItem::Launch(launch) if batch.contains(&launch.fire_id) => {}
+                _ => kept.push_back(item),
+            }
+        }
+        pending.replace(kept);
+        went.push(batch);
+    }
+    assert_eq!(went, [vec![656], vec![657], vec![659]]);
+}
+
+/// Takes batches out of `pending` as dispatch would, one scan each, until
+/// it is empty: the fires of each, in order.
+fn batches_of(pending: &mut PendingQueue) -> Vec<Vec<u64>> {
+    let mut went = Vec::new();
+    while !pending.is_empty() {
+        let mut cache = ScanCache::default();
+        let scan = BatchScheduler::scan_queue(&mut cache, pending, false);
+        assert!(!scan.untracked.is_empty(), "something goes");
+        let batch = scan.untracked.clone();
+        let mut kept = VecDeque::new();
+        for item in std::mem::take(&mut pending.items) {
+            match &item {
+                QueuedItem::Launch(launch) if batch.contains(&launch.fire_id) => {}
+                _ => kept.push_back(item),
+            }
+        }
+        pending.replace(kept);
+        went.push(batch);
+    }
+    went
+}
+
+/// A single of one pipeline passed over (riders came before it) holds a
+/// later launch of another pipeline on its kv set: that one does not ride
+/// ahead of it. With a rider, the single 810 of P and P''s plain 812 on its
+/// set queued, the rider goes alone, then 810, then 812.
+fn a_launch_passed_over_holds_another_pipeline_s_later_one_on_its_set() {
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let set = map.insert(());
+    let (x, p, next) = (
+        ProcessId::from_u128(81),
+        ProcessId::from_u128(82),
+        ProcessId::from_u128(83),
+    );
+    let mut single = QueuedLaunch::new(on_set(held_fire(810, p), set));
+    single.solo = true;
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(805, x));
+    pending.push_back(QueuedItem::Launch(single));
+    pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on_set(
+        held_fire(812, next),
+        set,
+    ))));
+    assert_eq!(batches_of(&mut pending), [vec![805], vec![810], vec![812]]);
+}
+
+/// A launch passed over for a set holds its pipeline's later ones, of no
+/// set, behind it: [X, single 810 of P on S, 812 of P' on S, 813 of P' of
+/// no set] go X, then 810, then 812, then 813.
+fn a_launch_passed_over_for_its_set_holds_its_pipeline_s_later_ones() {
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let set = map.insert(());
+    let (x, p, next) = (
+        ProcessId::from_u128(84),
+        ProcessId::from_u128(85),
+        ProcessId::from_u128(86),
+    );
+    let mut single = QueuedLaunch::new(on_set(held_fire(810, p), set));
+    single.solo = true;
+    let mut pending = PendingQueue::default();
+    pending.push_back(queued_fire(805, x));
+    pending.push_back(QueuedItem::Launch(single));
+    pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on_set(
+        held_fire(812, next),
+        set,
+    ))));
+    pending.push_back(queued_fire(813, next));
+    assert_eq!(
+        batches_of(&mut pending),
+        [vec![805], vec![810], vec![812], vec![813]]
+    );
+}
+
+/// A launch waiting behind a held fire, on two kv sets, holds another
+/// pipeline's later launch on either of them.
+fn a_launch_behind_a_held_fire_holds_another_pipeline_s_later_one_on_its_set() {
+    let mut map = crate::store::genmap::GenMap::<crate::store::kv::page_table::WsMarker, ()>::new();
+    let (s, t) = (map.insert(()), map.insert(()));
+    let (p, q, r) = (
+        ProcessId::from_u128(91),
+        ProcessId::from_u128(92),
+        ProcessId::from_u128(93),
+    );
+    let mut two = held_fire(812, q);
+    let lane = two.request.lanes[0].clone();
+    two.request.lanes.push(lane);
+    two.request.lanes[0].ws = Some(s);
+    two.request.lanes[1].ws = Some(t);
+    let mut held = vec![held_batch(
+        [on_set(held_fire(810, p), s)],
+        vec![QueuedItem::Launch(QueuedLaunch::new(two))],
+        true,
+    )];
+    let mut pending = PendingQueue::default();
+    pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on_set(
+        held_fire(814, r),
+        t,
+    ))));
+    BatchScheduler::hold_behind(&mut held, &mut pending);
+    assert!(pending.is_empty(), "814 on t waits behind 812");
+    assert_eq!(later_fires(&held[0]), [812, 814]);
 }
 
 /// A fire held for placement holds what its pipeline queued behind it, and
@@ -355,6 +616,7 @@ fn a_panicking_engine_fails_its_launch_instead_of_leaving_it_in_flight() {
                 wave_slot: 0,
                 steps: vec![crate::engine::StepFire {
                     fire_stamps: Vec::new(),
+                    pipelines: Vec::new(),
                     lane_sets: Vec::new(),
                     shapes: None,
                     submission: ::engine::Step {
@@ -460,4 +722,370 @@ fn a_registration_that_panics_is_refused_by_name_and_forgotten() {
         |_, _| async { Ok(::engine::ProgramId(3)) },
     ));
     assert_eq!(retried.expect("registers afresh"), ::engine::ProgramId(3));
+}
+
+/// Fire `fire` of `pipeline`, held or queued behind a held one.
+fn held_fire(fire: u64, pipeline: ProcessId) -> Box<PendingRequest> {
+    let mut request = refused_request(fire);
+    request.pipeline_id = Some(pipeline);
+    request.frame = None;
+    request
+}
+
+fn held_batch(
+    requests: impl IntoIterator<Item = Box<PendingRequest>>,
+    later: Vec<QueuedItem>,
+    waits: bool,
+) -> HeldForPlacement {
+    HeldForPlacement {
+        chunks: Vec::new(),
+        requests: requests.into_iter().collect(),
+        solo: false,
+        funding: false,
+        later,
+        // Short of room, it waits: no landing comes past this count.
+        room_after: waits.then_some(u64::MAX),
+        held_at: None,
+    }
+}
+
+fn queued_fire(fire: u64, pipeline: ProcessId) -> QueuedItem {
+    QueuedItem::Launch(QueuedLaunch::new(held_fire(fire, pipeline)))
+}
+
+/// The fires of `pending`, by pipeline, in the order they stand.
+fn fires_by_pipeline(pending: &PendingQueue) -> HashMap<ProcessId, Vec<u64>> {
+    let mut fires: HashMap<ProcessId, Vec<u64>> = HashMap::new();
+    for item in pending.iter() {
+        if let QueuedItem::Launch(launch) = item {
+            fires
+                .entry(launch.pipeline_id.expect("a pipeline"))
+                .or_default()
+                .push(launch.request.logical_fire_id);
+        }
+    }
+    fires
+}
+
+fn later_fires(batch: &HeldForPlacement) -> Vec<u64> {
+    batch
+        .later
+        .iter()
+        .filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(launch.request.logical_fire_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Case B at 11,500 MiB: fire 5088 of a pipeline was held for room and
+/// 5093 and 5094, queued behind it, were held with it; a batch held after
+/// it carried 5090 of that pipeline, refused behind 5088, beside another
+/// pipeline's 5089. Released by batch, 5093 went ahead of 5090 and the
+/// lane sent it back behind 5090 again and again. Each pipeline's
+/// launches go in its order across the batches; while 5090 is still
+/// held, 5093 and 5094 go back behind it.
+#[test]
+fn held_launches_go_in_their_pipelines_order_across_batches() {
+    let engine = 9_993;
+    let (p, q) = (ProcessId::from_u128(51), ProcessId::from_u128(52));
+    let batches = |second_waits: bool| {
+        vec![
+            held_batch(
+                vec![held_fire(5088, p)],
+                vec![queued_fire(5093, p), queued_fire(5094, p)],
+                false,
+            ),
+            held_batch(
+                vec![held_fire(5089, q), held_fire(5090, p)],
+                Vec::new(),
+                second_waits,
+            ),
+        ]
+    };
+    let mut held = batches(false);
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(fires[&p], [5088, 5090, 5093, 5094], "in its order");
+    assert_eq!(fires[&q], [5089]);
+    assert!(held.is_empty());
+
+    // The second batch still short of room: 5088 goes, and what its
+    // pipeline queued past 5090 goes back behind 5090.
+    let mut held = batches(true);
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(fires_by_pipeline(&pending)[&p], [5088]);
+    assert_eq!(held.len(), 1);
+    assert_eq!(later_fires(&held[0]), [5093, 5094], "behind 5090");
+}
+
+/// Two batches, each holding an earlier fire of the other's pipeline: a
+/// release by batch would misorder one of them, whichever went first.
+/// Released together, each pipeline's fires go in its order; with the
+/// second still held, the first's fire of a pipeline the second holds
+/// earlier goes back behind it, and its other fire goes.
+#[test]
+fn crossed_held_batches_release_each_pipeline_in_its_order() {
+    let engine = 9_992;
+    let (p, q) = (ProcessId::from_u128(53), ProcessId::from_u128(54));
+    let batches = |second_waits: bool| {
+        vec![
+            held_batch(vec![held_fire(1, p), held_fire(4, q)], Vec::new(), false),
+            held_batch(
+                vec![held_fire(2, q), held_fire(3, p)],
+                Vec::new(),
+                second_waits,
+            ),
+        ]
+    };
+    let mut held = batches(false);
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(fires[&p], [1, 3]);
+    assert_eq!(fires[&q], [2, 4]);
+
+    let mut held = batches(true);
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    let fires = fires_by_pipeline(&pending);
+    assert_eq!(fires[&p], [1], "p's first goes");
+    assert!(!fires.contains_key(&q), "q's 4 waits behind its 2");
+    assert_eq!(later_fires(&held[0]), [4]);
+}
+
+/// Fire `fire` of `pipeline`, of process `process`, held.
+fn held_fire_of(fire: u64, pipeline: ProcessId, process: ProcessId) -> Box<PendingRequest> {
+    let mut request = held_fire(fire, pipeline);
+    request.process_id = Some(process);
+    request
+}
+
+/// A held fire of an ended process, by its process or its pipeline, leaves
+/// its batch failed unfired, with what its pipeline queued behind it: its
+/// process's teardown waits for it before it gives its leases back. The
+/// others held beside it keep their order and go again at once.
+#[test]
+fn a_held_fire_of_an_ended_process_leaves_its_batch() {
+    let engine = 9_991;
+    let pid = |n: u128| ProcessId::from_u128(n);
+    // Ten pipelines, one process each; 0x05 and 0x0e are refused.
+    let pipelines: Vec<ProcessId> = (0x05..=0x0f).filter(|n| *n != 0x07).map(pid).collect();
+    let process = |pipeline: ProcessId| pid(0x100 + pipeline.as_u128());
+    let (dead, dead_late) = (pid(0x05), pid(0x0e));
+    let fire = |at: usize| 60 + at as u64;
+    let mut held = vec![
+        held_batch(
+            pipelines[..5]
+                .iter()
+                .enumerate()
+                .map(|(at, p)| held_fire_of(fire(at), *p, process(*p))),
+            vec![QueuedItem::Launch(QueuedLaunch::new(held_fire_of(
+                113,
+                dead,
+                process(dead),
+            )))],
+            true,
+        ),
+        held_batch(
+            pipelines[5..]
+                .iter()
+                .enumerate()
+                .map(|(at, p)| held_fire_of(fire(5 + at), *p, process(*p))),
+            Vec::new(),
+            true,
+        ),
+        held_batch(
+            vec![held_fire_of(200, dead_late, process(dead_late))],
+            Vec::new(),
+            true,
+        ),
+    ];
+    let completions: Vec<_> = held
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .requests
+                .iter()
+                .map(|request| (request.pipeline_id, request.completion.clone()))
+                .chain(batch.later.iter().filter_map(|item| match item {
+                    QueuedItem::Launch(launch) => {
+                        Some((launch.pipeline_id, launch.completion.clone()))
+                    }
+                    _ => None,
+                }))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut pending = PendingQueue::default();
+    // Short of room, nothing goes, and nothing ended: all stay held.
+    assert!(!BatchScheduler::reject_ended_held(
+        &mut held,
+        &HashSet::new()
+    ));
+    assert!(!BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(held.len(), 3);
+
+    // Refused by name: the process is terminated (by its process id) ...
+    let mut ended = HashSet::from([process(dead)]);
+    // ... and a client gone, said for its lane (by its pipeline id).
+    ended.insert(dead_late);
+    assert!(BatchScheduler::reject_ended_held(&mut held, &ended));
+    assert_eq!(held.len(), 2, "the batch of only an ended fire goes");
+    for (pipeline, completion) in &completions {
+        let gone = *pipeline == Some(dead) || *pipeline == Some(dead_late);
+        assert_eq!(completion.is_settled(), gone, "{pipeline:?}");
+    }
+    assert!(
+        held.iter().all(|batch| batch.later.is_empty()),
+        "what the ended pipeline queued behind its fire leaves with it"
+    );
+    // The others go again at once: the room may be there now.
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert!(held.is_empty());
+    let fires = fires_by_pipeline(&pending);
+    assert!(!fires.contains_key(&dead) && !fires.contains_key(&dead_late));
+    assert_eq!(fires.len(), 8, "the eight alive pipelines");
+    assert!(fires.values().all(|fires| fires.len() == 1));
+}
+
+/// A client gone while its fire is held, and a fire in flight when its
+/// process ended and refused for room after: the Terminate the process's
+/// end posts names it, and the next pass takes its held fire out, so the
+/// other process's fire goes alone.
+#[test]
+fn a_fire_held_after_its_process_left_leaves_too() {
+    let engine = 9_990;
+    let (gone, stays) = (ProcessId::from_u128(0x71), ProcessId::from_u128(0x72));
+    let mut terminated = HashSet::new();
+    let leave = |terminated: &mut HashSet<ProcessId>, pid| {
+        BatchScheduler::enqueue_item(
+            &mut PendingQueue::default(),
+            terminated,
+            &mut InFlightControls::default(),
+            &HashMap::new(),
+            refused_limits(),
+            16,
+            &mut false,
+            &mut CohortScheduler::new(1, 1, 1, 1),
+            SchedulerItem::PipelineLeave(pid, None, LeaveKind::Terminate, None),
+        );
+    };
+    let ours = held_fire_of(1, ProcessId::from_u128(0x81), gone);
+    let theirs = held_fire_of(2, ProcessId::from_u128(0x82), stays);
+    let (ours_done, theirs_done) = (ours.completion.clone(), theirs.completion.clone());
+    // The client disconnects: its process ends while nothing of it is held.
+    leave(&mut terminated, gone);
+    // Its fire, in flight then, comes back refused for room beside another.
+    let mut held = vec![held_batch(vec![ours, theirs], Vec::new(), true)];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::reject_ended_held(&mut held, &terminated));
+    assert!(
+        ours_done.is_settled(),
+        "failed unfired, its teardown goes on"
+    );
+    assert!(!theirs_done.is_settled());
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert_eq!(
+        fires_by_pipeline(&pending)
+            .into_values()
+            .collect::<Vec<_>>(),
+        [vec![2]],
+        "the other goes at once, alone"
+    );
+}
+
+/// Ten lanes of ten pipelines, two prefill chunks of 1,024 rows and eight
+/// decode rows, 2,056 rows together, past the 2,048 rung standing, and
+/// the pool has no room to raise it. Each fits any rung from 1,024 alone.
+/// Refused only the rung, they go again at once, with no landing or room
+/// come, one by one, each pipeline's later fire behind its own. Refused
+/// anything else, or one fire alone, it waits for room.
+#[test]
+fn fires_refused_only_a_wider_rung_go_again_at_once_one_by_one() {
+    let refusal = |resource| {
+        format!(
+            "vm memory flush: {}",
+            ::engine::error::Error::Exhausted {
+                resource,
+                wanted: 7,
+                available: 1,
+            }
+        )
+    };
+    let rung = refusal(::engine::error::FIRE_RUNG);
+    assert!(super::retire::refused_only_the_rung(10, &rung));
+    assert!(
+        !super::retire::refused_only_the_rung(1, &rung),
+        "one fire past the rung alone waits for room"
+    );
+    assert!(!super::retire::refused_only_the_rung(
+        10,
+        &refusal("chunks")
+    ));
+    assert!(!super::retire::refused_only_the_rung(
+        10,
+        &refusal("kv_pages")
+    ));
+
+    let engine = 9_991;
+    let pipelines: Vec<ProcessId> = (0..10).map(|n| ProcessId::from_u128(70 + n)).collect();
+    let mut batch = held_batch(
+        pipelines
+            .iter()
+            .zip(700..)
+            .map(|(&pipeline, fire)| held_fire(fire, pipeline)),
+        vec![queued_fire(720, pipelines[0])],
+        false,
+    );
+    batch.solo = true;
+    let mut held = vec![batch];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert!(held.is_empty(), "nothing waits for room");
+    let launches: Vec<(u64, bool)> = pending
+        .iter()
+        .filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some((launch.request.logical_fire_id, launch.solo)),
+            _ => None,
+        })
+        .collect();
+    let mut want: Vec<(u64, bool)> = (700..710).map(|fire| (fire, true)).collect();
+    want.push((720, false));
+    assert_eq!(launches, want, "each alone, in order, the later one behind");
+    assert_eq!(pending.out_of_order(), None);
 }
