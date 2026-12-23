@@ -118,6 +118,8 @@ pub struct ShardCapacity {
     pub guest_chunks: u32,
     /// [`engine::CapacityUpdate::guest_open`].
     pub guest_open: u32,
+    /// [`engine::CapacityUpdate::refused_at`].
+    pub refused_at: Option<u32>,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,
@@ -277,6 +279,11 @@ impl ShardGroupCapacity {
             .map(|c| c.guest_open)
             .max()
             .unwrap_or(0)
+    }
+    /// Where the shard refused earliest ends ([`engine::CapacityUpdate::refused_at`]).
+    #[must_use]
+    pub fn refused_at(&self) -> Option<u32> {
+        self.per_shard.values().filter_map(|c| c.refused_at).min()
     }
     #[must_use]
     pub fn effective_max_fire_tokens(&self) -> u32 {
@@ -759,15 +766,16 @@ impl ShardGroup {
                 let cb = {
                     let mut g = ev_ref.lock().unwrap();
                     match &ev {
-                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, guest_open, pinned_pages, max_fire_tokens, pressure, host_room } => {
+                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, guest_open, refused_at, pinned_pages, max_fire_tokens, pressure, host_room } => {
                             let _ = g.capacity.update(ShardCapacity {
-                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, guest_open: *guest_open, pinned_pages: *pinned_pages,
+                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, guest_open: *guest_open, refused_at: *refused_at, pinned_pages: *pinned_pages,
                                 max_fire_tokens: *max_fire_tokens, pressure: *pressure, host_room: *host_room,
                             });
                             let agg = CapacityUpdate {
                                 target_capacity_pages: g.capacity.effective_capacity_pages(),
                                 guest_chunks: g.capacity.effective_guest_chunks(),
                                 guest_open: g.capacity.guest_open(),
+                                refused_at: g.capacity.refused_at(),
                                 pinned_pages: g.capacity.effective_pinned_pages(),
                                 max_fire_tokens: g.capacity.effective_max_fire_tokens(),
                                 pressure: g.capacity.max_pressure(),
