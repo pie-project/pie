@@ -139,9 +139,7 @@ seeded!(
     "apple10.toml",
     "apple10/apple-m5-pro.toml",
     // Committed measured profiles (`pie tune export --engine metal`).
-    "apple-m5-pro.measured.toml",
-    "apple-m5-max.measured.toml",
-    "apple-m1-max.measured.toml",
+    "apple-m1-max-24-core.measured.toml",
 );
 
 /// The host covers committed for this backend's devices
@@ -232,6 +230,16 @@ pub fn probe() -> Option<(String, Facts)> {
     Some((device.name().to_string(), measured(&device, perf_cores())))
 }
 
+/// The GPU cores of this machine's device, where it states them.
+#[must_use]
+pub fn probed_cores() -> Option<u32> {
+    probe().and_then(|(_, facts)| cores_of(&facts))
+}
+
+fn cores_of(facts: &Facts) -> Option<u32> {
+    facts.get("cores").and_then(|n| u32::try_from(n).ok())
+}
+
 #[must_use]
 pub fn resolve(device: &str, facts: &Facts, profiles: Option<&Path>) -> (Profile, Report) {
     SHELF.resolve(registry(), device, facts, profiles)
@@ -244,9 +252,7 @@ pub fn resolve(device: &str, facts: &Facts, profiles: Option<&Path>) -> (Profile
 /// load to measure; each is said once, by the layer and key that decided it.
 #[must_use]
 pub fn resolve_keyed(device: &str, facts: &Facts, profiles: Option<&Path>) -> (Profile, Report) {
-    let keys = crate::stored::Keys {
-        on: crate::stored::measured_on(device),
-    };
+    let keys = crate::stored::Keys::of(device, cores_of(facts));
     let (profile, report) = SHELF.resolve_keyed(registry(), device, facts, profiles, &keys);
     for line in &report.stored {
         tracing::info!("{line}");

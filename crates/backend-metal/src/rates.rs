@@ -968,7 +968,7 @@ pub fn measure_keys(
         product_ns: None,
         kernel_curves: None,
         dense_settled: Vec::new(),
-        measured_on: Some(crate::stored::measured_on(device.name())),
+        measured_on: Some(crate::stored::measured_on(device.name(), device.cores())),
         measured_by: Some(
             [
                 ("launch_ns", &fired_launch),
