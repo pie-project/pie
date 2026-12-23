@@ -128,11 +128,18 @@ def bert(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
+    # The context it serves: the rows of its learned position table, which
+    # are the tokens its release reads (its specials among them). Its
+    # config's `max_position_embeddings` counts the offset's rows past them
+    # too (`pos_offset`: XLM-R's and MPNet's positions start at the padding
+    # id plus one, `create_position_ids_from_input_ids`), and read as a
+    # context it held tokens its table has no row for.
     return program(
         s,
         forward,
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
+        meta = {"context": pos_len},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -153,7 +160,10 @@ SIZES = {
     ),
     # all-mpnet-base-v2 (`sentence-transformers/all-mpnet-base-v2`): twelve
     # MPNet layers at 768 wide, relative buckets for positions beside learned ones
-    # offset past its padding id, no token types, its rows mean-pooled.
+    # offset past its padding id, no token types, its rows mean-pooled. It
+    # serves its table's 512 tokens; its library (sentence-transformers'
+    # `max_seq_length`) cuts a text at 384, past which its makers did not
+    # train it.
     "all_mpnet_base_v2": struct(
         layers = 12,
         vocab = 30527,

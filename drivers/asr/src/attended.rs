@@ -372,6 +372,7 @@ mod tests {
                 "cap": {"most": 224},
                 "languages": {"en": {"token": "<|en|>", "name": "English"},
                               "fr": {"token": "<|fr|>", "name": "French"}},
+                "positions": 448,
             },
         })
     }

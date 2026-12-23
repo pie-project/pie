@@ -7,8 +7,12 @@
 # Its weights state no dtype but the stem's: the deployment's precisions hold
 # them. The encoder's projections are the group `proj`; the classifier is
 # the group `head`, held at the compute dtype whatever the import's target.
-# It is given pixels (`pixels`, voxels of 3 channels): it states no
-# media.
+# It sees a picture in one reading: given its pixels in [-1, 1], which is
+# the release's normalization exactly (mean and std 0.5 each channel), it
+# writes the CLS row after the final LayerNorm (`embeddings`, the row the
+# release's classifier reads) and the class logits. Its `meta` states the
+# size a picture is read at and the filter it is resampled by, as the
+# release's processor sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
@@ -20,18 +24,8 @@ def patch_stem(c):
         proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        # A lane reads one picture of its position table's grid: the
-        # release's code refuses any other size (`ViTEmbeddings`: "Input
-        # image size ... doesn't match model", unless asked to interpolate),
-        # and its processor resizes every picture to it. The grid states
-        # its voxels, the most a lane reads.
-        side = c.grid_side * c.patch
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side, side])
-        y, grid = s.proj(x, grid, shape_p)
-        output("patches", y, grid = grid)
-        return y
+    def forward(s, x, grid):
+        return s.proj(x, grid, shape_p)
 
     return module(s, forward)
 
@@ -79,20 +73,26 @@ def vit_encoder(c, layers):
         classifier = linear(c.hidden, c.num_classes, bias = True, group = "head"),
     )
 
-    def forward(s, arm):
+    def forward(s, arm, y, tgrid):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        # A lane's patches and its cls read one another in one pass, never
-        # cut: at most the positions the release embeds.
-        y = arm.input("patches", dtype.bf16, "row", c.hidden, rows = most(max_pos))
-        pos = arm.positions()
-        is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
-        pos_row = ops.gather.embed(pos, s.pos_embed, max_pos)
+
+        # The lane's rows are its picture's patches, in order, then the CLS
+        # row, at the table's first position (each patch at its own past
+        # it).
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        is_patch = gh.ge(1.0)
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        y = residual_add(pos_row, is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype))
+        y = is_patch.select(y.cast(dtype.f32), cls_row.cast(dtype.f32)).cast(y.dtype)
+        pos = is_patch.select(row * gw + col + 1.0, fill_like(row, 0.0)).cast(dtype.i32)
+        y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y)
         for layer in s.layers:
             y = layer(y, g)
         h = s.layernorm(y)
-        cls = ops.gather.rows(h, arm.readout_rows())
+
+        # A lane's vector is its CLS row: its last.
+        rows = ops.gather.pack_rows(h, g.perm)
+        cls = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
         output("embeddings", cls)
         output("logits", s.classifier(cls))
         return cls
@@ -108,19 +108,39 @@ def vit(c, layers = None):
         encoder = vit_encoder(c, layers or c.layers),
     )
 
-    def forward(s, inputs):
-        switch("reading", ["stem", "encode"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.stem(reading("stem"))
-        s.encoder(reading("encode"))
+    def forward(s, arm):
+        # A lane's clip is one picture of its position table's grid, as the
+        # release's processor resizes every picture to it (`ViTEmbeddings`
+        # refuses another size unless asked to interpolate, which this
+        # program does not): one of another size is refused, though it cut
+        # into as many patches.
+        patches = c.grid_side * c.grid_side
+        side = c.grid_side * c.patch
+        tgrid = arm.token_grid([1, c.patch, c.patch])
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1, patches = patches), grid = [side, side])
+        v, vgrid = s.stem(x, arm.grid())
+        s.encoder(arm, ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid), tgrid)
 
     def precisions(target):
         return {"head": compute(target)}
+
+    # How a picture is sized: stretched to the release's square, bilinear
+    # (`ViTImageProcessor`'s defaults, which every size's processor keeps);
+    # a lane reads its CLS row past its patches.
+    meta = {
+        "image": {
+            "resize": {"height": c.image_size, "width": c.image_size},
+            "filter": "bilinear",
+            "patch": c.patch,
+            "plus": 1,
+        },
+    }
 
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

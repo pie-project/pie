@@ -1828,7 +1828,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .map(|&group| {
                     let written = match &paged_reserve {
                         Some(reserves) => Written::Pages(reserves[group].clone()),
-                        None => Written::Span(spans[group].1.clone()),
+                        None => Written::Span(spans[group].1.clone(), spans[group].0.end),
                     };
                     (&group_sets[group], written)
                 })

@@ -68,7 +68,7 @@ template of its own.
 |---|---|---|
 | `bart` | `driver = "seq2seq.wasm"` | |
 | `bert(size=all_minilm_l6_v2)` | `driver = "embed.wasm"` | |
-| `bert(size=all_mpnet_base_v2)` | `driver = "embed.wasm"` | |
+| `bert(size=all_mpnet_base_v2)` | `driver = "embed.wasm"` | Serves 512 tokens; its library cuts a text at 384, past which its makers did not train it. |
 | `bert(size=bge_base_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_large_en_v1p5)` | `driver = "embed.wasm"` | |
 | `bert(size=bge_small_en_v1p5)` | `driver = "embed.wasm"` | |

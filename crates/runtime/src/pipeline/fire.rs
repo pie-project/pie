@@ -361,8 +361,10 @@ fn host_kv_demand_locked(
         .ok_or_else(|| "KV demand exceeds usize".to_string())
 }
 
+/// What a fire writes of a set: the pages the host placed, and the token
+/// its rows end at; or the pages the device may place them on.
 enum Written {
-    Span(std::ops::Range<u64>),
+    Span(std::ops::Range<u64>, u64),
     Pages(Vec<u64>),
 }
 
@@ -372,7 +374,7 @@ fn kv_demand(
     written: &Written,
 ) -> Result<usize, String> {
     crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| match written {
-        Written::Span(span) => host_kv_demand_locked(store, ws, span.clone()),
+        Written::Span(span, _) => host_kv_demand_locked(store, ws, span.clone()),
         Written::Pages(pages) => store
             .write_demand(ws.id, pages)
             .map_err(|error| error.to_string()),
@@ -391,7 +393,7 @@ fn alone_kv_pages(
     crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| {
         let mapped = store.mapped_len(ws.id).map_err(|error| error.to_string())?;
         let (held, asked) = match written {
-            Written::Span(span) => (
+            Written::Span(span, _) => (
                 mapped.min(span.end),
                 host_kv_demand_locked(store, ws, span.clone())?,
             ),

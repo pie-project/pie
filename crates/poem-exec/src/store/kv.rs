@@ -323,6 +323,14 @@ impl Paging {
         self.pages_per_slot.saturating_mul(self.page_size)
     }
 
+    /// The tokens a sequence is admitted for: the context `asked`, or what
+    /// its pages hold where they were cut below it. A context that is no
+    /// multiple of the page leaves its last page part empty.
+    #[must_use]
+    pub fn admits(&self, asked: u32) -> u32 {
+        self.context().min(asked)
+    }
+
     #[must_use]
     pub fn base(&self, slot: u32) -> u64 {
         u64::from(slot) * u64::from(self.pages_per_slot)

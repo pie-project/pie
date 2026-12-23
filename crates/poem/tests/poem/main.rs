@@ -7,6 +7,7 @@ mod a_number_beside_a_channel_s_weight_keeps_its_shape;
 mod a_number_beside_a_tensor_keeps_its_dtype;
 mod a_picture_s_grid_is_the_size_its_guest_sends;
 mod a_picture_s_size_stated_twice_never_disagrees;
+mod a_position_table_bounds_what_reads_it;
 mod a_precision_traces_the_product_it_quantizes_for;
 mod a_program_imports_its_groups_to_a_target;
 mod a_program_loads_its_files_relative_to_each_other;
