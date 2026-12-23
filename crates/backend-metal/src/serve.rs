@@ -735,6 +735,9 @@ impl Shell {
             ..boot
         };
         poem_exec::admit(&boot.trace, SERVES)?;
+        if let Some(op) = crate::dispatch::unserved(&boot.trace) {
+            return Err(poem_exec::KernelError::Unsupported { op }.into());
+        }
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
