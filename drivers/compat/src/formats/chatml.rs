@@ -81,7 +81,7 @@ impl ToolSyntax {
 
 /// Where the ChatML releases differ, as a route's `args` state
 /// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// default_system, default_tools_system, trims, later_systems }`.
+/// think_default, default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -94,6 +94,9 @@ pub struct Variant {
     /// A thinking request's cue ends inside an open `<think>\n`; without it
     /// (Qwen3-Next) the model opens its own block.
     pub think_cue: bool,
+    /// A request that says neither thinks (not Qwen 3.5's smallest, which
+    /// think only where asked to).
+    pub think_default: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
@@ -157,6 +160,11 @@ const FORMATS: &[Named] = &[
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
+    ("qwen35_small", || Variant {
+        think_default: false,
+        vision: Some(Vision::qwen()),
+        ..qwen35()
+    }),
     // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
     ("qwen38", || Variant {
         preserve_thinking: true,
@@ -185,6 +193,7 @@ fn qwen35() -> Variant {
         tools: ToolSyntax::Xml,
         reasoning_effort: false,
         think_cue: true,
+        think_default: true,
         thinks: true,
         default_system: None,
         default_tools_system: None,
@@ -226,6 +235,7 @@ impl Variant {
             (variant.think_cue, variant.preserve_thinking) = (false, false);
         }
         args.flag("think_cue", &mut variant.think_cue)?;
+        args.flag("think_default", &mut variant.think_default)?;
         args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;

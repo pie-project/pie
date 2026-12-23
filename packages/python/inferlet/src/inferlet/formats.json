@@ -980,6 +980,193 @@
         }
       }
     },
+    "chatml/qwen35_small": {
+      "bos": {
+        "role": "bos"
+      },
+      "stops": [
+        "<|im_end|>",
+        "<|endoftext|>"
+      ],
+      "optional_stops": [],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>system\n"
+                },
+                {
+                  "slot": "system",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<|im_start|>user\n"
+                },
+                {
+                  "slot": "user",
+                  "mark": "data",
+                  "trim": "both"
+                },
+                {
+                  "control": "<|im_end|>\n"
+                }
+              ],
+              [
+                {
+                  "control": "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "chatml/qwen38": {
       "bos": {
         "role": "bos"

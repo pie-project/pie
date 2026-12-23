@@ -184,6 +184,7 @@ template of its own.
 | `qwen3(size=4b_2507)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=8b)` | `driver = "chatml.wasm"` | |
 | `qwen35` | `driver = "chatml.wasm"` | |
+| `qwen35(size=d4b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_27b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_max)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | |
