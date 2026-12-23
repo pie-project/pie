@@ -54,17 +54,12 @@ template <typename T>
   const int fire_row = row + o_base;
   const int l = clip_of(o_grid, g.clips, fire_row, og);
   device T* out = o + size_t(row) * size_t(g.c_out) + size_t(n);
-  if (l < 0) {
-    if (simd_lid == 0) *out = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip in = clip_at(grid, l);
   in.off -= x_base;
   const SpatialVoxel v = unravel(og, fire_row - og.off);
 
-  int planes = 0;
-  for (int j = 0; j < l; ++j) planes += clip_plane(clip_at(grid, j));
-  const int cache_base = planes * g.pt;
+  const int cache_base = conv_cache_base(g, grid, l);
 
   const int taps = g.kt * g.kh * g.kw;
   float acc = 0.0f;

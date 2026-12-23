@@ -363,6 +363,11 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
     context: engine::load::ContextRule::Fits,
 };
 
+/// The tokens offered a load whose clips' program states no most a lane: what
+/// a video of 81 frames of 832x480 takes (32,760), and a quarter more. The
+/// fit narrows it to the device's room.
+const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
+
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
     LoadBudgets {
@@ -970,12 +975,19 @@ impl Engine for Metal {
         // a refused load serves nothing.
         let mut budgets = budgets;
         // A pass its program states is never cut (a guided pair at the
-        // largest picture) is one fire: the top offered holds it, and
-        // narrows below as any other. A narrower fire asked is kept.
+        // largest picture) is one fire, and so is a picture of the one size
+        // its program reads: the top offered holds them, and narrows below
+        // as any other. A narrower fire asked is kept.
         if budgets.max_tokens >= FIRE_CEILING.tokens {
-            let pass = crate::voxels::uncut_pass(&trace.inputs);
+            let pass =
+                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
             let pass = u32::try_from(pass).unwrap_or(u32::MAX);
-            budgets.max_tokens = budgets.max_tokens.max(pass);
+            // A clip whose program states no most a lane is read whole too:
+            // its fire is as wide as the room leaves, to this top.
+            let unbounded =
+                (trace.inputs.iter()).any(|input| input.rows == Some(poem_ir::RowCount::Unbounded));
+            let clip = if unbounded { UNBOUNDED_CLIP_TOKENS } else { 0 };
+            budgets.max_tokens = budgets.max_tokens.max(pass).max(clip);
         }
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
@@ -1929,6 +1941,16 @@ impl engine::Tiers for Metal {
         self.loaded_mut()?.copy_slots(copy).map_err(fault)
     }
 
+    fn move_record(
+        &mut self,
+        domain: engine::MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<()> {
+        let shell = self.loaded_mut()?;
+        shell.move_record(domain, from, to).map_err(fault)
+    }
+
     fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
         let _ = slots;
         Err(no_host_slots())
@@ -2044,6 +2066,7 @@ impl Metal {
                 grids: &row.grids,
                 token_positions: &row.token_positions,
                 ends: &row.ends,
+                marks: &row.marks,
             })
             .collect();
 

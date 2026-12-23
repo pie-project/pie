@@ -214,6 +214,7 @@ pub struct Handles {
     pub patches: Option<PatchHandles>,
     pub mrope_positions: Option<Tensor>,
     pub picture_ends: Option<Tensor>,
+    pub image_marks: Option<Tensor>,
     pub rs_replay: Option<Tensor>,
     /// Each lane's carried rows among the extended rows
     /// (`crate::kernels_metal::ssm::Committed::ext_replay`).
@@ -239,7 +240,8 @@ pub struct VoxelHandles {
     pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
-    pub slots: Tensor,
+    /// Each band's piece ids, a row a clip (`Pools::bands`).
+    pub slots: Vec<Tensor>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +288,8 @@ pub struct Fire<'a> {
     pub mrope_positions: Option<&'a [i32]>,
     /// Each token row's last key (`inputs.picture_ends()`).
     pub picture_ends: Option<&'a [i32]>,
+    /// Each token row's image mark (`inputs.image_marks()`).
+    pub image_marks: Option<&'a [i32]>,
     pub rs_replay: Option<&'a [i32]>,
     pub rs_ext_replay: Option<&'a [i32]>,
     pub rs_commit: Option<&'a [i32]>,
@@ -631,6 +635,7 @@ pub struct Inputs {
     patch: Option<PatchAt>,
     mrope: Option<u64>,
     ends: Option<u64>,
+    marks: Option<u64>,
     rs_replay: u64,
     rs_ext_replay: u64,
     rs_commit: u64,
@@ -919,6 +924,7 @@ impl Inputs {
         clips: &[ClipRows],
         mrope: bool,
         ends: bool,
+        marks: bool,
         seats: &[Seat],
         selections: usize,
         bands: &[u32],
@@ -1026,7 +1032,7 @@ impl Inputs {
             } else {
                 0
             },
-            slots: take(seat.clips * 4, Scales::WHOLE),
+            slots: take(seat.clips * width * 4, Scales::WHOLE),
             seat,
         });
         let clips: Vec<(u64, ClipRows)> = (clips.iter())
@@ -1034,6 +1040,7 @@ impl Inputs {
             .collect();
         let mrope = mrope.then(|| take(rows * AXES * 4, Scales::rows(AXES * 4)));
         let ends = ends.then(|| take(rows * 4, Scales::rows(4)));
+        let marks = marks.then(|| take(rows * 4, Scales::rows(4)));
         let rs_replay = take(lanes * 4, Scales::lanes(4));
         let rs_ext_replay = take(lanes * 4, Scales::lanes(4));
         let rs_commit = take(lanes * 4, Scales::lanes(4));
@@ -1151,6 +1158,7 @@ impl Inputs {
             patch,
             mrope,
             ends,
+            marks,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1202,6 +1210,7 @@ impl Inputs {
             patch,
             mrope,
             ends,
+            marks,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1307,7 +1316,7 @@ impl Inputs {
                 at(field);
             }
         }
-        for field in [mrope, ends].into_iter().flatten() {
+        for field in [mrope, ends, marks].into_iter().flatten() {
             at(field);
         }
         let BeamAt {
@@ -1434,19 +1443,23 @@ impl Inputs {
 
     /// What a fire of `rows` token rows over `lanes` lanes stages and its
     /// kernels read of these regions: each field's bytes those rows and
-    /// lanes take, from its start, in the span's buffer, and of the mask
+    /// lanes take, from its start, in the span's buffer, of the mask
     /// plane the `mask` bytes it stages (its rows at its own keys' stride,
-    /// [`crate::mask::stage`]). Only these are mapped for it
+    /// [`crate::mask::stage`]) and of each voxel input its rows in `voxels`,
+    /// by their order. Only these are mapped for it
     /// ([`crate::store::Pools::touch`]): a write past them finds no host run
     /// and is refused by name.
     #[must_use]
-    pub fn touched(&self, rows: u32, lanes: u32, mask: u64) -> Vec<(u64, u64)> {
+    pub fn touched(&self, rows: u32, lanes: u32, mask: u64, voxels: &[u32]) -> Vec<(u64, u64)> {
         let (rows, lanes) = (u64::from(rows), u64::from(lanes));
         self.laid
             .iter()
             .map(|&(at, bytes, scales)| {
                 let taken = if at == self.mask_planes {
                     mask
+                } else if let Some(k) = self.clips.iter().position(|&(clip, _)| clip == at) {
+                    let rows = voxels.get(k).copied().unwrap_or(0);
+                    u64::from(rows) * self.clips[k].1.row_bytes
                 } else {
                     scales.of(rows, lanes)
                 };
@@ -1737,25 +1750,24 @@ impl Inputs {
             }
         };
 
-        let picture_ends = match (fire.picture_ends, self.ends) {
-            (None, _) | (_, None) => None,
-            (Some(ends), Some(at)) => {
-                if ends.len() as u64 > u64::from(rows) {
-                    return Err(Fault::Ceiling {
-                        what: "picture ends",
-                        need: ends.len() as u64,
-                        have: u64::from(rows),
-                    });
-                }
-                self.store.write(at, bytes_of(ends))?;
-                Some(i32s(
-                    handles,
-                    self.store.view(),
-                    self.store.at(at),
-                    ends.len() as u32,
-                )?)
+        // A column of one i32 a token row, where the fire states it.
+        let mut row_column = |what, stated: Option<&[i32]>, at: Option<u64>| {
+            let (Some(stated), Some(at)) = (stated, at) else {
+                return Ok(None);
+            };
+            if stated.len() as u64 > u64::from(rows) {
+                return Err(Fault::Ceiling {
+                    what,
+                    need: stated.len() as u64,
+                    have: u64::from(rows),
+                });
             }
+            self.store.write(at, bytes_of(stated))?;
+            let (view, at) = (self.store.view(), self.store.at(at));
+            i32s(handles, view, at, stated.len() as u32).map(Some)
         };
+        let picture_ends = row_column("picture ends", fire.picture_ends, self.ends)?;
+        let image_marks = row_column("image marks", fire.image_marks, self.marks)?;
 
         let mrope_positions = match (fire.mrope_positions, self.mrope) {
             (None, _) | (_, None) => None,
@@ -1906,7 +1918,11 @@ impl Inputs {
                             0
                         },
                     ),
-                    ("voxel clip slots", staged.slots.len() as u64, seat.clips),
+                    (
+                        "voxel clip slots",
+                        staged.slots.len() as u64,
+                        clips * u64::from(self.bands.iter().sum::<u32>()),
+                    ),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1969,7 +1985,13 @@ impl Inputs {
                             Dtype::I32,
                         )
                     }),
-                    slots: i32s(handles, self.store.view(), self.store.at(at.slots), clips32)?,
+                    slots: bands(
+                        handles,
+                        self.store.view(),
+                        self.store.at(at.slots),
+                        &self.bands,
+                        clips32,
+                    )?,
                 })
             }
         };
@@ -2147,6 +2169,7 @@ impl Inputs {
             patches,
             mrope_positions,
             picture_ends,
+            image_marks,
             rs_replay: if rs_tables {
                 Some(i32s(
                     handles,
@@ -2364,6 +2387,7 @@ mod rung_tests {
             &[],
             true,
             false,
+            false,
             &[],
             0,
             &[1],
@@ -2383,7 +2407,7 @@ mod rung_tests {
             heaps.len() as u64
         };
         let mask = crate::mask::row_bytes(inputs.mask_stride);
-        let touched = heaps(&inputs.touched(1, 1, mask));
+        let touched = heaps(&inputs.touched(1, 1, mask, &[]));
         let small: u64 = inputs
             .laid
             .iter()
@@ -2430,7 +2454,8 @@ mod rung_tests {
             None,
             &[],
             false,
-            false,
+            true,
+            true,
             &[],
             0,
             &[1],
@@ -2457,6 +2482,7 @@ mod rung_tests {
             voxels: None,
             mrope_positions: None,
             picture_ends: None,
+            image_marks: None,
             rs_replay: None,
             rs_ext_replay: None,
             rs_commit: None,
@@ -2478,5 +2504,33 @@ mod rung_tests {
             ),
             "{refused:?}"
         );
+
+        // One as wide as its rung stages each stated column in its place.
+        let bytes = inputs.store.bytes;
+        let mut host = vec![0u8; usize::try_from(bytes).unwrap()];
+        let held = std::ptr::NonNull::new(host.as_mut_ptr()).unwrap();
+        let view = crate::device::Buffer::zeroed(&device, bytes).unwrap();
+        inputs.store.place(view, 0);
+        inputs.store.host_at(vec![(0, bytes, held)]);
+        let (row, ends, marks) = (&wide[..4], [1, 1, 2, 3], [0, 1, 2, 0]);
+        let staged = inputs
+            .write(
+                &Handles::new(),
+                &Fire {
+                    tokens: row,
+                    positions: row,
+                    rotations: row,
+                    slot_of_row: row,
+                    request_of_token: row,
+                    picture_ends: Some(&ends),
+                    image_marks: Some(&marks),
+                    ..fire
+                },
+            )
+            .expect("the fire is staged");
+        assert!(staged.picture_ends.is_some() && staged.image_marks.is_some());
+        let read = |at: Option<u64>| &host[usize::try_from(at.unwrap()).unwrap()..][..16];
+        assert_eq!(read(inputs.ends), super::bytes_of(&ends));
+        assert_eq!(read(inputs.marks), super::bytes_of(&marks));
     }
 }

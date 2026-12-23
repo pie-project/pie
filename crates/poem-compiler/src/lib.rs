@@ -362,6 +362,35 @@ pub fn arena_rung(
     arena::carve(trace, &narrow, &compiled.classes, concurrency)
 }
 
+/// The carve of `compiled`'s arena for fires whose widest voxel value is of
+/// at most `rows` rows ([`FireRows::voxels`]), every other ceiling as
+/// `budgets` states it. A fire counts its voxels as the whole arena does, so
+/// each value takes its rows by the same rule here as there.
+pub fn arena_clips(
+    trace: &Trace,
+    budgets: &Budgets,
+    compiled: &CompiledModel,
+    rows: u32,
+) -> Result<ArenaMap, Error> {
+    let mut narrow = budgets.clone();
+    if let Some(ladder) = &mut narrow.voxels {
+        let most = u64::from(ladder.max_voxels.max(1));
+        let share = |own: u32| (u64::from(own) * u64::from(rows)).div_ceil(most) as u32;
+        let own = ladder.class_rows.iter().map(|&own| share(own)).collect();
+        *ladder = ladder.clone().at(rows);
+        ladder.class_rows = own;
+    }
+    let mut map = arena_rung(trace, &narrow, compiled, u32::MAX)?;
+    for (narrow, whole) in map.placements.iter_mut().zip(&compiled.arena.placements) {
+        if let (Placement::Arena { rows, .. }, Placement::Arena { rows: stated, .. }) =
+            (narrow, whole)
+        {
+            *rows = *stated;
+        }
+    }
+    Ok(map)
+}
+
 /// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`
 /// or `ScalarField::LaneTokens` interval 0 where `cutpoints[0] == 1`).
 #[must_use]

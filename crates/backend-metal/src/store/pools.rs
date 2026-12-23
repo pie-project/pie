@@ -13,7 +13,6 @@ use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
 use super::pool::Pool;
 use super::{
     Seats, Spill, TableSeat, compressed_rows, elem_bytes, elem_size, narrow, row_stride, split,
-    state_dtype,
 };
 use crate::device::ctx::Frame;
 use crate::device::{Buffer, Context, Handles};
@@ -265,6 +264,7 @@ impl Rows {
         let facts = Facts::default();
         let mut token = 0u64;
         let mut state = 0u64;
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             match row {
                 CacheRow::Kv {
@@ -277,10 +277,8 @@ impl Rows {
                     let kv = kv_cells(index, name, planes, *dtype, *head_dim, &facts)?;
                     token += kv.keys_cell + if kv.own_values { kv.values_cell } else { 0 };
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
-                    let dtype = state_dtype(*dtype);
+                CacheRow::State { name, slab, .. } => {
+                    let dtype = stored[index];
                     state += slab.iter().product::<u64>() * elem_bytes(name, dtype)?;
                 }
             }
@@ -395,6 +393,7 @@ impl Rows {
         let mut maps = 0usize;
         let mut kv_rows = Vec::new();
         let mut state_rows = Vec::new();
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             let id = RowId::Cache(u32::try_from(index).unwrap_or(u32::MAX));
             match row {
@@ -450,11 +449,9 @@ impl Rows {
                         values_cell: kv.values_cell,
                     });
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
+                CacheRow::State { name, slab, .. } => {
                     let stride: u64 = slab.iter().product();
-                    let dtype = state_dtype(*dtype);
+                    let dtype = stored[index];
                     let bytes = stride * elem_bytes(name, dtype)?;
                     let run = fixed_runs.iter().find(|run| run.row == id).ok_or_else(|| {
                         disagree(format!("lays state row `{name}` in no fixed slot"))
@@ -1584,25 +1581,17 @@ impl Pools {
 
     /// A lane's record as kernels address it, one physical id a piece:
     /// `refs` (slot refs of the fixed shape, a piece each), or seat
-    /// `seat`'s record.
+    /// `seat`'s record. The null record has none.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
         }
         let pieces = self.layout.pieces;
         match refs {
-            Some(refs) => {
-                if refs.len() != pieces as usize {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "a record named by {} slot refs, where this pool's records are {pieces} \
-                             pieces",
-                            refs.len()
-                        ),
-                    });
-                }
-                refs.iter().map(|&r| self.physical(FIXED, r)).collect()
-            }
+            Some(refs) => stated(refs, pieces)?
+                .iter()
+                .map(|&r| self.physical(FIXED, r))
+                .collect(),
             None => {
                 let fixed = *self.shape(FIXED)?;
                 (0..pieces)
@@ -1618,7 +1607,7 @@ impl Pools {
             return Ok(None);
         }
         match refs {
-            Some(refs) => Ok(refs.first().copied()),
+            Some(refs) => Ok(refs.first().copied().filter(|&r| r != 0)),
             None => Ok(Some(
                 self.shape(FIXED)?.seat_ref(seat * self.layout.pieces)?,
             )),
@@ -3420,6 +3409,36 @@ impl Pools {
                 .flatten()
                 .any(|slot| seats.contains(&(slot / cache.shape.per_chunk.max(1))))
         })
+    }
+}
+
+/// The slot refs a lane states its record by, one for each of `pieces`; none
+/// of the null record's (ref 0 a piece), a lane's that carries no state.
+fn stated(refs: &[u32], pieces: u32) -> Result<&[u32]> {
+    if refs.len() != pieces as usize {
+        return Err(Fault::Unbound {
+            what: format!(
+                "a record named by {} slot refs, where this pool's records are {pieces} pieces",
+                refs.len()
+            ),
+        });
+    }
+    Ok(if refs.iter().all(|&r| r == 0) {
+        &[]
+    } else {
+        refs
+    })
+}
+
+#[cfg(test)]
+mod record_tests {
+    /// The null record names no slot; a record of no refs is no null record.
+    #[test]
+    fn a_record_is_stated_whole_or_null() {
+        assert_eq!(super::stated(&[3, 0], 2).unwrap(), [3, 0]);
+        assert!(super::stated(&[0, 0], 2).unwrap().is_empty());
+        assert!(super::stated(&[], 2).is_err());
+        assert!(super::stated(&[0], 2).is_err());
     }
 }
 

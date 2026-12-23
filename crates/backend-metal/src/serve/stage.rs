@@ -426,8 +426,8 @@ impl Shell {
         // A lane's row of an output, and how many rows from it are the
         // lane's own: for one gathered at the readout rows, its first among
         // them and its readout rows; for one written over every token row,
-        // its first named row and the lane's rows from there, else its last
-        // row alone.
+        // its first named row and the lane's rows from there, else its rows
+        // from the first.
         let row_of = |lane: usize, gathered: bool| -> Result<(u32, u32)> {
             let owned = lane_rows.get(lane).copied().unwrap_or(0);
             if owned == 0 {
@@ -450,24 +450,18 @@ impl Shell {
                     prepared.readout_count.get(lane).copied().unwrap_or(0),
                 ));
             }
-            let last = first_row[lane] + owned - 1;
-            match prepared.lanes.get(lane).and_then(|seated| seated.readout) {
-                None => Ok((last, 1)),
-                Some(rows) => {
-                    for &row in rows {
-                        if row >= owned {
-                            return Err(Fault::Ceiling {
-                                what: "rows in the lane a readout names",
-                                need: u64::from(row) + 1,
-                                have: u64::from(owned),
-                            });
-                        }
-                    }
-                    Ok(rows
-                        .first()
-                        .map_or((last, 1), |&row| (first_row[lane] + row, owned - row)))
-                }
+            let named = (prepared.lanes.get(lane))
+                .and_then(|seated| seated.readout)
+                .unwrap_or_default();
+            if let Some(&row) = named.iter().find(|&&row| row >= owned) {
+                return Err(Fault::Ceiling {
+                    what: "rows in the lane a readout names",
+                    need: u64::from(row) + 1,
+                    have: u64::from(owned),
+                });
             }
+            let first = named.first().copied().unwrap_or(0);
+            Ok((first_row[lane] + first, owned - first))
         };
         let mut staged = Vec::with_capacity(prepared.attachments.len());
         for attached in prepared.attachments.iter().filter(|a| !a.adapter_only) {
@@ -1454,6 +1448,23 @@ impl Shell {
             }
         }
 
+        // Each row's image mark: 0 but where its lane's media marks it.
+        let mut image_marks = vec![
+            0i32;
+            if self.states_marks {
+                positions.len()
+            } else {
+                0
+            }
+        ];
+        if self.states_marks {
+            for row in composition.lanes() {
+                let marks = media_of[row.source as usize].map_or(&[][..], |shot| shot.marks);
+                let at = row.row_offset as usize;
+                image_marks[at..at + marks.len()].copy_from_slice(marks);
+            }
+        }
+
         let rs_replay: Vec<i32> = rs_plans.iter().map(|plan| plan.replay as i32).collect();
         let rs_commit: Vec<i32> = rs_plans.iter().map(|plan| plan.commit as i32).collect();
         let rs_page_ints = self.inputs[self.arena.current()][0].rs_page_ints();
@@ -1753,7 +1764,7 @@ impl Shell {
         }
 
         let mut voxel_grid: Vec<i32> = Vec::new();
-        let mut voxel_slots: Vec<i32> = Vec::new();
+        let mut voxel_slots: Vec<Vec<i32>> = vec![Vec::new(); widths.len()];
         let mut voxel_token_grid: Vec<i32> = Vec::new();
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
@@ -1769,6 +1780,17 @@ impl Shell {
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
+                    if !(self.tilings.iter()).all(|tiled| tiled.admits(row.class as usize, *boxed))
+                    {
+                        let [t, h, w] = boxed;
+                        return Err(Fault::Program {
+                            at: "voxel grid",
+                            why: format!(
+                                "a {t}x{h}x{w} clip pads to more whole windows than its rows \
+                                 are laid for (use extents whose padding stays within them)"
+                            ),
+                        });
+                    }
                     voxel_grid.extend_from_slice(&[
                         narrow(u64::from(boxed[0])),
                         narrow(u64::from(boxed[1])),
@@ -1776,7 +1798,12 @@ impl Shell {
                         narrow(u64::from(offset)),
                     ]);
                     let seated = &lanes[row.source as usize];
-                    voxel_slots.push(self.state_id(seated)? as i32);
+                    let ids = self.pools.band_ids(&self.record_of(seated)?);
+                    let mut at = 0usize;
+                    for (band, &width) in voxel_slots.iter_mut().zip(&widths) {
+                        band.extend_from_slice(&ids[at..at + width as usize]);
+                        at += width as usize;
+                    }
                     let voxels = boxed[0].saturating_mul(boxed[1]).saturating_mul(boxed[2]);
                     offset = offset.saturating_add(voxels);
                     if let Some(p) = token_patch {
@@ -1921,7 +1948,15 @@ impl Shell {
         let mask_bytes = staged
             .as_ref()
             .map_or(0, |staged| staged.bytes.len() as u64);
-        self.touch_staged(arm, rows, lane_count, mask_bytes)?;
+        // Of each voxel input, the fire's voxels where a class of it reads it.
+        let voxels: Vec<u32> = (self.voxel_readers.iter())
+            .map(|readers| {
+                let read =
+                    (composition.lanes().iter()).any(|row| readers.contains(row.class as usize));
+                if read { composition.voxel_rows() } else { 0 }
+            })
+            .collect();
+        self.touch_staged(arm, rows, lane_count, mask_bytes, &voxels)?;
         let fed = lanes.iter().any(|seated| self.fed(seated.lane.word));
         self.pipelines.admit_new(fed);
         let bound = self.inputs[self.arena.current()][arm].write(
@@ -1954,12 +1989,13 @@ impl Shell {
                 voxels: (composition.clips() > 0).then_some(crate::inputs::VoxelFire {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
-                    slots: &voxel_slots,
+                    slots: &voxel_slots.concat(),
                     inputs: &voxel_ids,
                     payloads: &voxel_payloads,
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 picture_ends: self.states_ends.then_some(picture_ends.as_slice()),
+                image_marks: self.states_marks.then_some(image_marks.as_slice()),
                 group_of_lane: &group_of_lane,
                 packings: &packing_fires,
             },
@@ -2001,7 +2037,9 @@ impl Shell {
         // What the fire touches on the device: its rows of the carve, its
         // rung's planes, and the own-row chunks its windowed lanes took. The
         // rs scratch its kernels are handed is mapped once it is encoded.
-        let mut touched = self.arena.touched(fire);
+        let classes =
+            poem_ir::ClassSet::of(composition.lanes().iter().map(|row| row.class as usize));
+        let mut touched = self.arena.touched(fire, &classes);
         // Of the rung's kernel scratch plane, what the plane laid for the
         // fire's own rows takes of each room.
         let tokens = self.arena.current_tokens();
@@ -2099,6 +2137,7 @@ impl Shell {
             patch_grids: patch_seats.map(|seats| seats.grids),
             mrope_positions: bound.mrope_positions,
             picture_ends: bound.picture_ends,
+            image_marks: bound.image_marks,
             group_of_lane: bound.group_of_lane,
             packings: self
                 .feeds
@@ -2201,15 +2240,22 @@ impl Shell {
         })
     }
 
-    /// Maps what a fire of `rows` token rows over `lanes` lanes and a mask
-    /// plane of `mask` bytes stages in arm `arm`'s regions of the current
-    /// rung, and hosts what is mapped of
+    /// Maps what a fire of `rows` token rows over `lanes` lanes, `voxels`
+    /// voxels of each voxel input and a mask plane of `mask` bytes stages in
+    /// arm `arm`'s regions of the current rung, and hosts what is mapped of
     /// them: only what it writes is backed. A heap the region shares with
     /// another (an arm's, the readout's) may have been mapped for that one,
     /// so the region is hosted again whatever this touch mapped.
-    fn touch_staged(&mut self, arm: usize, rows: u32, lanes: u32, mask: u64) -> Result<()> {
+    fn touch_staged(
+        &mut self,
+        arm: usize,
+        rows: u32,
+        lanes: u32,
+        mask: u64,
+        voxels: &[u32],
+    ) -> Result<()> {
         let index = self.arena.current();
-        let ranges = self.inputs[index][arm].touched(rows, lanes, mask);
+        let ranges = self.inputs[index][arm].touched(rows, lanes, mask, voxels);
         self.pools.touch(&ranges)?;
         let region = self.inputs[index][arm].store_mut();
         let (at, bytes) = region.extent();
@@ -3347,6 +3393,14 @@ impl Shell {
                     want: rows_here * 3,
                 });
             }
+            if !shot.marks.is_empty() && shot.marks.len() as u64 != rows_here {
+                return Err(Fault::PatchPayload {
+                    lane: shot.lane,
+                    what: "image marks",
+                    have: shot.marks.len() as u64,
+                    want: rows_here,
+                });
+            }
             let drop = self.drops_patch_rows;
             let rows_here32 = lane_rows[at];
             if let Some((j, &route)) = shot.routes.iter().enumerate().find(|&(_, &route)| {
@@ -3970,6 +4024,15 @@ impl Shell {
             }
             _ => record.clone(),
         };
+        if state.is_empty() && self.stateful.contains(row.class as usize) {
+            return Err(Fault::program(
+                "serve::rs",
+                format!(
+                    "lane {source} reads recurrent state and names the null record, which holds \
+                     no lane's state"
+                ),
+            ));
+        }
         *state_top = state
             .iter()
             .map(|&id| id.saturating_add(1))

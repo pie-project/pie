@@ -100,10 +100,76 @@ impl Run<'_> {
                     self.requests()?,
                 )
             }
-            // No Metal kernel runs relative-position attention yet: refused by name, never
-            // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                let held = self.tensor(*q)?;
+                let rows = attn::rel_pos::table_rows(held.rows, *chunks);
+                let tables = self.distances(rows, held.width)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!(
+                            "this load reserved no distance tables of {rows}x{}",
+                            held.width
+                        ),
+                    }
+                })?;
+                attn::rel_pos::attention(
+                    self.ctx(),
+                    attn::rel_pos::Planes {
+                        q: held,
+                        k: self.tensor(*k)?,
+                        v: self.tensor(*v)?,
+                        grid: self.tensor(*grid)?,
+                        rel_k: self.tensor(*rel_k)?,
+                        bias_u: self.tensor(*bias_u)?,
+                        bias_v: self.tensor(*bias_v)?,
+                        tables,
+                        o: self.tensor(*o)?,
+                    },
+                    *heads,
+                    *sm_scale,
+                    *base,
+                    *chunks,
+                    self.grid_base(*grid, *q)?,
+                )
+            }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (held, clips) = (self.tensor(*q)?, self.tensor(*grid)?);
+                let rows = clips.rows * held.width;
+                let weights = self.channel_weights(rows, *head_dim)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!("this load reserved no weights of {rows}x{head_dim}"),
+                    }
+                })?;
+                attn::channel::attention(
+                    self.ctx(),
+                    [held, self.tensor(*k)?, self.tensor(*v)?],
+                    clips,
+                    *head_dim,
+                    weights,
+                    self.tensor(*o)?,
+                    self.grid_base(*grid, *q)?,
+                )
             }
             Attn::Voxel {
                 q,
@@ -980,6 +1046,7 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
+            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,

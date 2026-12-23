@@ -161,6 +161,9 @@ pub struct Media<'a> {
     pub token_positions: &'a [i32],
     /// Each route, the lane row its picture's last route lands on.
     pub ends: &'a [i32],
+    /// Each token row of the lane, its image mark; none where every row's
+    /// is 0.
+    pub marks: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -378,6 +381,8 @@ pub struct Shell {
     outputs: Vec<poem_exec::feeds::ClassOutput>,
     /// Each voxel output's walk from the port grid to its own.
     grid_chains: Vec<Option<Vec<poem_ir::GridRule>>>,
+    /// What a fire's clips are laid in windows by.
+    tilings: Vec<crate::voxels::Tiled>,
     /// Where a capturing lane's score rows lie ([`CaptureLayout`]), when the
     /// trace reads scores out.
     capture: Option<CaptureLayout>,
@@ -425,13 +430,19 @@ pub struct Shell {
     voxel_seat: Option<crate::inputs::VoxelSeat>,
     /// Each voxel input, by id.
     voxel_inputs: Vec<poem_exec::feeds::Seat>,
+    /// The classes that read each of `voxel_inputs`.
+    voxel_readers: Vec<poem_ir::ClassSet>,
     /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
+    /// The classes whose passes read or fold a state row.
+    stateful: poem_ir::ClassSet,
     patch_fold: u32,
     drops_patch_rows: bool,
     states_mrope: bool,
     /// Whether the trace reads each token row's last key.
     states_ends: bool,
+    /// Whether the trace reads each token row's image mark.
+    states_marks: bool,
     feeds: crate::feeds::Feeds,
 
     copies: bool,
@@ -495,10 +506,13 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
-/// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention, and no stage fills
-/// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+/// What a trace may ask of this backend beyond the ops every backend runs.
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
+    poem_exec::Feature::ChannelAttn,
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
@@ -735,6 +749,16 @@ impl Shell {
             ..boot
         };
         poem_exec::admit(&boot.trace, SERVES)?;
+        if let Some(found) = crate::dispatch::unserved(&boot.trace) {
+            let op = found.op;
+            if !found.some_served {
+                return Err(poem_exec::KernelError::Unsupported { op }.into());
+            }
+            tracing::warn!(
+                "no kernel of this backend runs `{op}`: a request whose reading needs it fails, \
+                 the model's others are served"
+            );
+        }
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -1439,6 +1463,12 @@ impl PreparedLoad<'_> {
         let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
         });
+        let stateful = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
+            matches!(def, poem_ir::Def::Cache(row) if matches!(
+                boot.trace.caches.get(*row as usize),
+                Some(poem_ir::CacheRow::State { .. })
+            ))
+        });
 
         let Classes {
             masked,
@@ -1573,6 +1603,8 @@ impl PreparedLoad<'_> {
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
         let states_ends = (boot.trace.values.iter())
             .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::PictureEnds)));
+        let states_marks = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)));
 
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
@@ -1595,6 +1627,13 @@ impl PreparedLoad<'_> {
         let seats = feeds.seats();
         // Each voxel input, by id: staged at its own width and element.
         let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_readers = (voxel_inputs.iter())
+            .map(|input| {
+                poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
+                    matches!(def, poem_ir::Def::Input(RuntimeInput::Guest { id, .. }) if *id == input.id)
+                })
+            })
+            .collect();
         let voxel_seat = boot.voxels.as_ref().map(|ladder| crate::inputs::VoxelSeat {
             rows: u64::from(ladder.max_voxels),
             clips: u64::from(ladder.max_clips),
@@ -1656,6 +1695,7 @@ impl PreparedLoad<'_> {
                             &clip_rows,
                             states_mrope,
                             states_ends,
+                            states_marks,
                             &seats,
                             selections,
                             &bands,
@@ -1702,6 +1742,7 @@ impl PreparedLoad<'_> {
             .iter()
             .map(|out| out.grid.and_then(&grid_chain))
             .collect();
+        let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's
         // product is the hidden state its `Collective::Send` hands on.
         let has_pp_send = boot.trace.nodes.iter().any(|n| {
@@ -2466,7 +2507,8 @@ impl PreparedLoad<'_> {
             rs_room,
             arms as u64,
         )
-        .beyond(own_bytes);
+        .beyond(own_bytes)
+        .clips(clip_carves(&boot.trace, &budgets, &compiled)?);
         // The runtime holds, from the start, the widest rung whose activation
         // the smallest rung's chunks hold (`SlotPool::rung` over this `act`),
         // and sends no notice for it: frames stage in that rung's regions
@@ -2592,6 +2634,12 @@ impl PreparedLoad<'_> {
                     fire_top,
                 })
         });
+        // A load carving no plane at the readouts ceiling reads out as many
+        // rows as a fire holds.
+        let readout_span = match poem_compiler::arena::plane_readouts(&boot.trace, &boot.budget) {
+            0 => boot.budget.max_tokens,
+            rows => u32::try_from(rows).unwrap_or(u32::MAX),
+        };
         let shell = Shell {
             sized_for: boot.context,
             addressing,
@@ -2632,6 +2680,7 @@ impl PreparedLoad<'_> {
             last_capture: CaptureRows::default(),
             outputs,
             grid_chains,
+            tilings,
             arms: Arms::of(arms),
             airborne: Airborne::new(),
             inflight: VecDeque::new(),
@@ -2651,11 +2700,14 @@ impl PreparedLoad<'_> {
             patch_seat,
             voxel_seat,
             voxel_inputs,
+            voxel_readers,
             token_gridded,
+            stateful,
             patch_fold,
             drops_patch_rows,
             states_mrope,
             states_ends,
+            states_marks,
             feeds,
             page_tables,
             copies: false,
@@ -2671,10 +2723,7 @@ impl PreparedLoad<'_> {
             programs: {
                 let mut plane = crate::program::Plane::new();
                 plane.set_flight(boot.budget.max_lanes, arms, boot.budget.readouts_per_lane);
-                plane.set_readout_span(
-                    u32::try_from(poem_compiler::arena::readouts_ceiling(&boot.budget))
-                        .unwrap_or(u32::MAX),
-                );
+                plane.set_readout_span(readout_span);
                 plane.set_fire_rows(
                     (boot.voxels.as_ref())
                         .map_or(0, |ladder| ladder.max_voxels)
@@ -2879,20 +2928,6 @@ impl Shell {
     /// its slot refs name, else its seat's.
     fn record_of(&self, seated: &Seated<'_>) -> Result<Vec<u32>> {
         self.pools.record(seated.record, seated.lane.slot)
-    }
-
-    /// The physical slot a lane's one-piece state sits in.
-    fn state_id(&self, seated: &Seated<'_>) -> Result<u32> {
-        let record = self.record_of(seated)?;
-        if record.len() != 1 {
-            return Err(Fault::Unbound {
-                what: format!(
-                    "a frame-cache seat of a record cut into {} pieces",
-                    record.len()
-                ),
-            });
-        }
-        Ok(record[0])
     }
 
     /// What this load timed, each by name; empty where it measured nothing.
@@ -4721,6 +4756,34 @@ fn activation_rungs(
     }
     rungs.push((max, compiled.arena.clone()));
     Ok(crate::arena::ascending(rungs))
+}
+
+/// The carves of fires of fewer voxel rows than the load seats, `(rows, map)`
+/// ascending: a quarter of the rows each, as long as each is half the carve
+/// before it or less (what is left is the tokens').
+fn clip_carves(
+    trace: &poem_ir::Trace,
+    budgets: &Budgets,
+    compiled: &poem_compiler::CompiledModel,
+) -> Result<Vec<(u64, poem_compiler::ArenaMap)>> {
+    let Some(ladder) = &budgets.voxels else {
+        return Ok(Vec::new());
+    };
+    let mut carves = Vec::new();
+    let mut wider = compiled.arena.bytes;
+    let mut rows = ladder.max_voxels / 4;
+    while rows > 0 {
+        let map = poem_compiler::arena_clips(trace, budgets, compiled, rows)
+            .map_err(|why| Fault::Residency(format!("the carve of {rows} voxel rows: {why}")))?;
+        if map.bytes > wider / 2 {
+            break;
+        }
+        wider = map.bytes;
+        carves.push((u64::from(rows), map));
+        rows /= 4;
+    }
+    carves.reverse();
+    Ok(carves)
 }
 
 /// `f` under an autorelease pool of its own on Apple: what it autoreleases

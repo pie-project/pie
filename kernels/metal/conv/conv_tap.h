@@ -23,6 +23,14 @@ struct ConvGeom {
     int dt, dh, dw;
 };
 
+// The first cached voxel of clip `clip`: each clip before it holds `pt` frames.
+inline int conv_cache_base(thread const ConvGeom& g, const device int* grid, int clip) {
+  if (g.has_cache == 0) return 0;
+  int planes = 0;
+  for (int j = 0; j < clip; ++j) planes += clip_plane(clip_at(grid, j));
+  return planes * g.pt;
+}
+
 inline int conv_tap_row(
     thread ConvGeom& g,
     SpatialClip in,

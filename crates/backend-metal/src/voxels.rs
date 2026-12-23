@@ -28,6 +28,57 @@ pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// The tokens of one lane whose every voxel input states its picture's one
+/// size (`grid = [h, w]`): the patches of those pictures, together. A fire
+/// that holds fewer serves none of them; 0 where no such lane attends its
+/// patches.
+pub fn whole_pictures(trace: &Trace) -> u64 {
+    use poem_ir::Operands as _;
+    let mut sized = Vec::new();
+    let mut cut = Vec::new();
+    for (at, decl) in trace.values.iter().enumerate() {
+        let voxels = match decl.def {
+            Def::Input(RuntimeInput::Guest { id, .. }) => {
+                let grid = trace.inputs.get(id as usize).and_then(|input| input.grid);
+                grid.map(|[h, w]| (&mut sized, u64::from(h) * u64::from(w)))
+            }
+            Def::Input(RuntimeInput::TokenGrid { p }) => {
+                Some((&mut cut, p.iter().copied().map(u64::from).product()))
+            }
+            _ => None,
+        };
+        if let Some((held, voxels)) = voxels {
+            held.push((ValueId(at as u32), voxels));
+        }
+    }
+    if sized.is_empty() || cut.is_empty() {
+        return 0;
+    }
+    let mut reads = Vec::new();
+    let readers: Vec<(&poem_ir::Node, Vec<ValueId>)> = (trace.nodes.iter())
+        .map(|node| {
+            reads.clear();
+            node.op.inputs(&mut reads);
+            (node, reads.clone())
+        })
+        .collect();
+    // A trace whose readings do not resolve is refused by the compiler.
+    let classes = poem_ir::resolve_classes(trace).map_or(Vec::new(), |table| table.classes);
+    (classes.iter().flat_map(|class| &class.words))
+        .filter_map(|&word| {
+            let read = |id: ValueId| {
+                (readers.iter()).any(|(node, reads)| node.guard.holds(word) && reads.contains(&id))
+            };
+            let patch = cut.iter().find(|(id, _)| read(*id))?.1;
+            let voxels: u64 = (sized.iter().filter(|(id, _)| read(*id)))
+                .map(|(_, voxels)| voxels)
+                .sum();
+            Some(voxels.div_ceil(patch.max(1)))
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The rows a fire of each class reading voxel input `id` carries at most.
 fn reader_rows(trace: &Trace, plan: &CompiledModel, id: u32) -> impl Iterator<Item = u64> {
     (trace.values.iter().enumerate())
@@ -48,6 +99,50 @@ pub fn clip_rows(trace: &Trace, plan: &CompiledModel) -> Vec<ClipRows> {
         .map(|input| ClipRows {
             rows: reader_rows(trace, plan, input.id).max().unwrap_or(1),
             row_bytes: input.row_bytes(),
+        })
+        .collect()
+}
+
+/// A tiling its op lays a fire's clips out by, the rules its grid is derived
+/// by, and the classes whose rows it computes over.
+pub struct Tiled {
+    rules: Vec<poem_ir::GridRule>,
+    tiling: poem_ir::Tiling,
+    classes: Vec<bool>,
+}
+
+impl Tiled {
+    /// Whether a clip of `extent` in a request of `class` pads within the
+    /// share this tiling's rows are carved at; one an earlier rule refuses,
+    /// or of a class it computes no row of, meets no window here.
+    #[must_use]
+    pub fn admits(&self, class: usize, extent: [u32; 3]) -> bool {
+        let runs = self.classes.get(class).copied().unwrap_or(true);
+        let boxed = (self.rules.iter()).try_fold(extent, |extent, rule| rule.out_extent(extent));
+        !runs || boxed.is_none_or(|extent| self.tiling.admits(extent))
+    }
+}
+
+/// Every tiling of `trace` whose grid derives from the fire's, as
+/// `grid_chain` walks it.
+pub fn tilings(
+    trace: &Trace,
+    plan: &CompiledModel,
+    grid_chain: &dyn Fn(ValueId) -> Option<Vec<poem_ir::GridRule>>,
+) -> Vec<Tiled> {
+    use poem_ir::{Conv, Operation};
+    (trace.nodes.iter())
+        .filter_map(|node| match &node.op {
+            Operation::Conv(
+                Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+            ) => Some(Tiled {
+                rules: grid_chain(*grid)?,
+                tiling: *tiling,
+                classes: (plan.classes.classes.iter())
+                    .map(|class| class.words.iter().any(|&word| node.guard.holds(word)))
+                    .collect(),
+            }),
+            _ => None,
         })
         .collect()
 }
