@@ -3682,7 +3682,19 @@ impl VmPool {
             .total_chunks
             .min(self.budget_chunks)
             .saturating_sub(target_top);
-        self.evacuate_above(engine, new_limit, events)?;
+        // Refused for room, the rung says so: the fires asking it fit the
+        // one standing apart, and go so rather than wait for the room.
+        self.evacuate_above(engine, new_limit, events)
+            .map_err(|err| match err {
+                Error::Exhausted {
+                    wanted, available, ..
+                } => Error::Exhausted {
+                    resource: engine::error::FIRE_RUNG,
+                    wanted,
+                    available,
+                },
+                err => err,
+            })?;
         if self.supports_pool {
             engine.set_rung(old_tokens, target_tokens)?;
         }
@@ -4067,16 +4079,6 @@ impl VmPool {
                 .collect()
         };
         let mut free_dsts = collect_free_dsts(self);
-        while free_dsts.len() < to_move.len() {
-            let before = free_dsts.len();
-            if !self.reclaim_until(engine, None, new_limit, true, events)? {
-                break;
-            }
-            free_dsts = collect_free_dsts(self);
-            if free_dsts.len() <= before {
-                break;
-            }
-        }
         // Fewer free chunks below than chunks to move, but kv's free slots
         // below may hold what lies above: a kv chunk above is emptied into
         // them and moves nowhere, and kv below is packed for the chunks a
@@ -4099,6 +4101,60 @@ impl VmPool {
             if to_move.is_empty() {
                 return Ok(());
             }
+        }
+        // Still short once the moves on the device are made, with chunks
+        // lent to the engine's weight caches below: those lacking are opened
+        // as for any state, in the order and for the reason
+        // [`Self::open_for_state`] gives (records packed, idle state past the
+        // pool's share, the loan last), and what that emptied or opened
+        // read again.
+        if free_dsts.len() < to_move.len()
+            && self
+                .lent
+                .keys()
+                .any(|&l| self.table.physical(l).is_some_and(|p| p < new_limit))
+        {
+            let lacking = u32::try_from(to_move.len() - free_dsts.len()).unwrap_or(u32::MAX);
+            self.open_for_state(engine, None, lacking, events)?;
+            to_move.retain(|logical| self.open_chunks.contains_key(logical));
+            free_dsts = collect_free_dsts(self);
+        }
+        // Still short once the moves on the device are made: idle state
+        // goes below the device for every chunk lacking, in this one call,
+        // the chunks it opens chosen before anything is copied
+        // ([`Self::idle_chunks_to_open`]). Where what is idle cannot open
+        // them all, nothing goes and the refusal stands at once.
+        if free_dsts.len() < to_move.len() {
+            let committed = self.committed_segments.saturating_mul(self.segment_chunks);
+            let lacking = to_move.len() - free_dsts.len();
+            let opens = self.idle_chunks_to_open(new_limit, committed.min(new_limit), lacking);
+            if opens.len() < lacking {
+                return Err(Error::Exhausted {
+                    resource: "chunks",
+                    wanted: to_move.len() as u64,
+                    available: (free_dsts.len() + opens.len()) as u64,
+                });
+            }
+            let mut gone = HashSet::new();
+            for (chunk, actions, relocate) in opens {
+                for action in actions {
+                    if gone.insert((action.2, action.3))
+                        && !self.reclaim_one(engine, action, events)?
+                    {
+                        break;
+                    }
+                }
+                if relocate {
+                    let below = committed.min(new_limit);
+                    if !self.relocate_kv_chunk(engine, chunk, below)? {
+                        self.relocate_record_chunk(engine, chunk, below)?;
+                    }
+                }
+            }
+            // A record's pieces lie in more than one chunk: what went may
+            // have emptied a chunk above as well.
+            to_move.retain(|logical| self.open_chunks.contains_key(logical));
+            free_dsts = collect_free_dsts(self);
         }
         if free_dsts.len() < to_move.len() {
             return Err(Error::Exhausted {
@@ -4341,6 +4397,136 @@ impl VmPool {
             }
         }
         Some((swap, drop))
+    }
+
+    /// The chunks idle state keeps from being free, up to `wanted` of
+    /// them, each with what goes below the device for it, chosen one at a
+    /// time, the cheapest next (the fewest bytes copied out): one at or past
+    /// `limit` that then empties and needs no move, or one below `below`
+    /// whose live slots move into free slots of its shape there (`true`:
+    /// relocated after), counting as room the idle slots of other chunks,
+    /// whose state then goes too. Read before anything goes, so a move
+    /// copies out only what opens its chunks, and none where they cannot
+    /// all open.
+    fn idle_chunks_to_open(
+        &self,
+        limit: u32,
+        below: u32,
+        wanted: usize,
+    ) -> Vec<(u32, Vec<ChunkReclaim>, bool)> {
+        let movable = |shape: ShapeId| {
+            self.kv_pages_may_move()
+                && (self.kv_shape.is_some_and(|kv| kv.id == shape)
+                    || self.record_shapes.iter().any(|m| m.id == shape))
+        };
+        let below_it = |logical: u32| self.table.physical(logical).is_some_and(|p| p < below);
+        let open = |logical: &u32| {
+            self.open_chunks
+                .get(logical)
+                .filter(|chunk| chunk.pinned_run.is_none())
+        };
+        // Each chunk's idle slots, by what frees them.
+        let mut idle: HashMap<u32, Vec<ChunkReclaim>> = self
+            .chunk_reclaim_actions()
+            .into_iter()
+            .filter(|(logical, _)| open(logical).is_some())
+            .collect();
+        let mut room: HashMap<ShapeId, usize> = HashMap::new();
+        for (&logical, chunk) in &self.open_chunks {
+            if chunk.pinned_run.is_none() && below_it(logical) {
+                *room.entry(chunk.shape).or_default() += chunk.free_indices.len();
+            }
+        }
+        let mut planned: BTreeSet<ChunkReclaim> = BTreeSet::new();
+        let mut opens = Vec::new();
+        while opens.len() < wanted {
+            let mut best: Option<(u64, u64, usize, u32)> = None;
+            let mut best_actions = BTreeSet::new();
+            for (&logical, held) in &idle {
+                let Some(chunk) = open(&logical) else {
+                    continue;
+                };
+                let phys = self.table.physical(logical).unwrap_or(u32::MAX);
+                if phys >= below && phys < limit {
+                    continue;
+                }
+                let Some(live) = (chunk.slots_per_chunk as usize)
+                    .checked_sub(chunk.free_indices.len() + held.len())
+                else {
+                    continue;
+                };
+                if live > 0 && (phys >= limit || !movable(chunk.shape)) {
+                    continue;
+                }
+                let mut actions: BTreeSet<ChunkReclaim> = held.iter().copied().collect();
+                // Its own free slots leave with it: no room for its live ones.
+                let own = if below_it(logical) {
+                    chunk.free_indices.len()
+                } else {
+                    0
+                };
+                let free = room
+                    .get(&chunk.shape)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(own);
+                let mut short = live.saturating_sub(free);
+                if short > 0 {
+                    let mut others: Vec<(usize, u32)> = idle
+                        .iter()
+                        .filter(|&(&other, held)| {
+                            other != logical
+                                && !held.is_empty()
+                                && below_it(other)
+                                && open(&other).is_some_and(|o| o.shape == chunk.shape)
+                        })
+                        .map(|(&other, held)| (held.len(), other))
+                        .collect();
+                    others.sort_unstable_by(|a, b| b.cmp(a));
+                    for (slots, other) in others {
+                        if short == 0 {
+                            break;
+                        }
+                        actions.extend(idle[&other].iter().copied());
+                        short = short.saturating_sub(slots);
+                    }
+                    if short > 0 {
+                        continue;
+                    }
+                }
+                let Some((swap, drop)) = self.chunk_reclaim_cost(&actions) else {
+                    continue;
+                };
+                let key = (swap, drop, live, logical);
+                if best.is_none_or(|old| key < old) {
+                    best = Some(key);
+                    best_actions = actions;
+                }
+            }
+            let Some((.., live, logical)) = best else {
+                break;
+            };
+            let actions = std::mem::take(&mut best_actions);
+            let chunk = &self.open_chunks[&logical];
+            if below_it(logical) {
+                let left = room.entry(chunk.shape).or_default();
+                *left = left.saturating_sub(chunk.free_indices.len());
+            }
+            idle.remove(&logical);
+            planned.extend(actions.iter().copied());
+            // What goes frees its slots in the chunks that stay: room.
+            for (&other, held) in &mut idle {
+                let before = held.len();
+                held.retain(|action| !planned.contains(action));
+                if below_it(other) {
+                    *room.entry(self.open_chunks[&other].shape).or_default() += before - held.len();
+                }
+            }
+            let left = room.entry(chunk.shape).or_default();
+            *left = left.saturating_sub(live);
+            opens.push((logical, actions.into_iter().collect(), live > 0));
+        }
+        opens
     }
 
     fn chunk_reclaim_actions(&self) -> HashMap<u32, Vec<ChunkReclaim>> {
@@ -6920,5 +7106,230 @@ mod tests {
             "the chunk is not given back"
         );
         assert_eq!(pool.record_chunks_relocated(), 0);
+    }
+
+    /// A flush places its pages and then asks a wider rung: 2,052 rows
+    /// where 2,048 stand, the widest rung two chunks more than the pool
+    /// has free. The rung is refused for room by its own name, the pages
+    /// placed before it stand pinned, and the rung standing still serves
+    /// every fire within it.
+    #[test]
+    fn a_rung_refused_for_room_says_so_and_what_its_flush_placed_stands() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        pool.facts.act_chunks = vec![(1024, 0), (2048, 0), (2234, 2)];
+        pool.set_current_rung_idx(1);
+        let mut ev = Vec::new();
+        let mut placed = Vec::new();
+        for page in 1.. {
+            if pool
+                .alloc_pages(&mut eng, PageKind::Kv, &[page], &mut ev)
+                .is_err()
+            {
+                break;
+            }
+            placed.push(page);
+        }
+        assert!(placed.len() > 4, "{placed:?}");
+        let refused = pool.ensure_fire_tokens(&mut eng, 2052, &mut ev);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::Exhausted {
+                    resource: engine::error::FIRE_RUNG,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        for &page in &placed {
+            assert!(matches!(
+                pool.page_get(PageKind::Kv, page),
+                Some(PageState::Pinned { .. })
+            ));
+        }
+        assert_eq!(pool.max_fire_tokens(), 2048);
+        for rows in [1, 1024, 2048] {
+            assert_eq!(
+                pool.ensure_fire_tokens(&mut eng, rows, &mut ev).unwrap(),
+                2048
+            );
+        }
+        // From 1,024 standing, every lane of the batch still fits alone.
+        pool.set_current_rung_idx(0);
+        assert_eq!(
+            pool.ensure_fire_tokens(&mut eng, 1024, &mut ev).unwrap(),
+            1024
+        );
+    }
+
+    /// Eight chunks of two slots, the first the instance's: kv pages 1 to
+    /// 10 fill chunks 1 to 5, two to a chunk, records 100 and 101 (a chunk
+    /// each) chunks 6 and 7, all pinned; then `pages` and `records` are
+    /// suspended (unpinned, preserved), as an eviction leaves them.
+    fn full_pool_with(pages: &[u32], records: &[u32]) -> (VmPool, MockPoolEngine) {
+        let (mut pool, mut eng) = init_pool(8, 8, 0, true);
+        let mut ev = Vec::new();
+        let kv: Vec<u32> = (1..=10).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &kv, &mut ev)
+            .unwrap();
+        for id in [100, 101] {
+            pool.alloc_record(&mut eng, id, &mut ev).unwrap();
+        }
+        assert_eq!(pool.free_chunks_below_limit(), 0);
+        pool.unpin_pages(&mut eng, PageKind::Kv, pages, UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        pool.unpin_records(&mut eng, records, UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        (pool, eng)
+    }
+
+    fn record_swapped(pool: &VmPool, id: u32) -> bool {
+        matches!(pool.records.get(&id), Some(RecordState::Swapped { .. }))
+    }
+
+    fn page_resident(pool: &VmPool, page: u32) -> bool {
+        matches!(
+            pool.page_get(PageKind::Kv, page),
+            Some(PageState::Pinned { .. } | PageState::UnpinnedResident { .. })
+        )
+    }
+
+    /// A wider fire's rung wants the chunk above its limit moved, and none
+    /// below is free. A suspended set's pages lie one in each of four kv
+    /// chunks, its record alone in a chunk: the record goes below the
+    /// device, in this one call, and opens the chunk; no page goes, as
+    /// none of them empties one. Nothing pinned moves off the device.
+    #[test]
+    fn a_rung_takes_the_suspended_record_that_opens_its_chunk_not_every_page() {
+        let (mut pool, mut eng) = full_pool_with(&[1, 3, 5, 7], &[100]);
+        let mut ev = Vec::new();
+        pool.evacuate_above(&mut eng, 7, &mut ev)
+            .expect("the suspended record opens the chunk the move lacks");
+        assert!(record_swapped(&pool, 100));
+        assert!(!record_swapped(&pool, 101), "a pinned record stays");
+        for page in 1..=10 {
+            assert!(page_resident(&pool, page), "page {page} was not needed");
+        }
+        assert_eq!(pool.host_swap_out_pages, 0);
+        assert!(!pool.has_open_chunk_at_or_above(7));
+    }
+
+    /// Of the suspended state, only what opens a chunk goes: chunk 0's two
+    /// pages, wholly idle, and not page 3, which shares chunk 1 with a live
+    /// page.
+    #[test]
+    fn a_rung_moves_out_only_the_pages_of_the_chunk_it_opens() {
+        let (mut pool, mut eng) = full_pool_with(&[1, 2, 3], &[]);
+        let mut ev = Vec::new();
+        pool.evacuate_above(&mut eng, 7, &mut ev)
+            .expect("chunk 0's idle pages open it");
+        assert!(!page_resident(&pool, 1) && !page_resident(&pool, 2));
+        assert!(page_resident(&pool, 3), "page 3 opens no chunk");
+        assert_eq!(pool.host_swap_out_pages, 2);
+        assert!(!pool.has_open_chunk_at_or_above(7));
+    }
+
+    /// With nothing suspended the rung is refused at once, as before; and
+    /// where what is suspended opens fewer chunks than the move lacks, it
+    /// is refused at once too, nothing copied out for a move that cannot
+    /// be made.
+    #[test]
+    fn a_rung_the_suspended_state_cannot_open_is_refused_with_nothing_moved() {
+        let (mut pool, mut eng) = full_pool_with(&[], &[]);
+        let mut ev = Vec::new();
+        assert!(matches!(
+            pool.evacuate_above(&mut eng, 7, &mut ev),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                wanted: 1,
+                available: 0
+            })
+        ));
+        // Page 1 alone idle: its chunk's live page has nowhere to go, and
+        // the record opens one chunk of the two.
+        let (mut pool, mut eng) = full_pool_with(&[1], &[100]);
+        assert!(matches!(
+            pool.evacuate_above(&mut eng, 6, &mut ev),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                wanted: 2,
+                available: 1
+            })
+        ));
+        assert!(!record_swapped(&pool, 100), "nothing went for a refusal");
+        assert!(page_resident(&pool, 1));
+        assert_eq!(pool.host_swap_out_pages, 0);
+    }
+
+    /// Idle pages one in each of two kv chunks open one of them: both go,
+    /// and the live page left in the first moves into the slot the second's
+    /// leaves. With the suspended record's chunk, the two chunks the move
+    /// lacks open in one call.
+    #[test]
+    fn a_rung_counts_the_slots_idle_pages_leave_as_room() {
+        let (mut pool, mut eng) = full_pool_with(&[1, 3], &[100]);
+        let mut ev = Vec::new();
+        pool.evacuate_above(&mut eng, 6, &mut ev)
+            .expect("the record's chunk and a kv chunk packed after its idle pages");
+        assert!(record_swapped(&pool, 100));
+        assert!(!page_resident(&pool, 1) && !page_resident(&pool, 3));
+        for page in [2, 4, 5, 6, 7, 8, 9, 10] {
+            assert!(page_resident(&pool, page), "page {page} stays");
+        }
+        assert_eq!(pool.host_swap_out_pages, 2);
+        assert!(!pool.has_open_chunk_at_or_above(6));
+    }
+
+    /// Chunks lent to the weight caches below the limit are taken back for
+    /// the chunks a rung's move lacks, nothing suspended and nothing copied
+    /// out: fifteen lent, kv in the four past them, two to move.
+    #[test]
+    fn a_rung_takes_back_lent_chunks_for_its_move() {
+        let (mut pool, mut eng) = lending_pool();
+        pool.boot_weights(&mut eng).unwrap();
+        let mut ev = Vec::new();
+        let kv: Vec<u32> = (1..=8).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &kv, &mut ev)
+            .unwrap();
+        assert_eq!((pool.lent.len(), pool.free_chunks_below_limit()), (15, 0));
+        pool.evacuate_above(&mut eng, 18, &mut ev)
+            .expect("two lent chunks taken back");
+        assert_eq!(pool.lent.len(), 13);
+        assert!(!pool.has_open_chunk_at_or_above(18));
+        for page in kv {
+            assert!(page_resident(&pool, page));
+        }
+        assert_eq!(pool.host_swap_out_pages, 0);
+    }
+
+    /// A loan and idle state past the pool's share both stand below: the
+    /// idle state goes for the one chunk a rung's move lacks, and the loan
+    /// stays whole (an atom given back costs every fire after it). Kv lies
+    /// in the four chunks past the loan's 33, the first two idle.
+    #[test]
+    fn a_rung_takes_idle_state_before_the_loan() {
+        let (mut pool, mut eng) = streaming_pool();
+        pool.boot_weights(&mut eng).unwrap();
+        let mut ev = Vec::new();
+        let kv: Vec<u32> = (1..=8).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &kv, &mut ev)
+            .unwrap();
+        let lent = pool.lent.len();
+        assert_eq!((lent, pool.free_chunks_below_limit()), (33, 0));
+        pool.unpin_pages(
+            &mut eng,
+            PageKind::Kv,
+            &[1, 2, 3, 4],
+            UnpinMode::Droppable,
+            &mut ev,
+        )
+        .unwrap();
+        pool.evacuate_above(&mut eng, 39, &mut ev)
+            .expect("an idle chunk goes for the move");
+        assert_eq!(pool.lent.len(), lent, "the loan stays whole");
+        assert!(!pool.has_open_chunk_at_or_above(39));
+        for page in 5..=8 {
+            assert!(page_resident(&pool, page));
+        }
     }
 }

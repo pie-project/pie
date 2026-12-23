@@ -762,3 +762,68 @@ fn a_fire_held_after_its_process_left_leaves_too() {
         "the other goes at once, alone"
     );
 }
+
+/// Ten lanes of ten pipelines, two prefill chunks of 1,024 rows and eight
+/// decode rows, 2,056 rows together, past the 2,048 rung standing, and
+/// the pool has no room to raise it. Each fits any rung from 1,024 alone.
+/// Refused only the rung, they go again at once, with no landing or room
+/// come, one by one, each pipeline's later fire behind its own. Refused
+/// anything else, or one fire alone, it waits for room.
+#[test]
+fn fires_refused_only_a_wider_rung_go_again_at_once_one_by_one() {
+    let refusal = |resource| {
+        format!(
+            "vm memory flush: {}",
+            ::engine::error::Error::Exhausted {
+                resource,
+                wanted: 7,
+                available: 1,
+            }
+        )
+    };
+    let rung = refusal(::engine::error::FIRE_RUNG);
+    assert!(super::retire::refused_only_the_rung(10, &rung));
+    assert!(
+        !super::retire::refused_only_the_rung(1, &rung),
+        "one fire past the rung alone waits for room"
+    );
+    assert!(!super::retire::refused_only_the_rung(
+        10,
+        &refusal("chunks")
+    ));
+    assert!(!super::retire::refused_only_the_rung(
+        10,
+        &refusal("kv_pages")
+    ));
+
+    let engine = 9_991;
+    let pipelines: Vec<ProcessId> = (0..10).map(|n| ProcessId::from_u128(70 + n)).collect();
+    let mut batch = held_batch(
+        pipelines
+            .iter()
+            .zip(700..)
+            .map(|(&pipeline, fire)| held_fire(fire, pipeline)),
+        vec![queued_fire(720, pipelines[0])],
+        false,
+    );
+    batch.solo = true;
+    let mut held = vec![batch];
+    let mut pending = PendingQueue::default();
+    assert!(BatchScheduler::release_held(
+        &mut held,
+        &mut pending,
+        engine
+    ));
+    assert!(held.is_empty(), "nothing waits for room");
+    let launches: Vec<(u64, bool)> = pending
+        .iter()
+        .filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some((launch.request.logical_fire_id, launch.solo)),
+            _ => None,
+        })
+        .collect();
+    let mut want: Vec<(u64, bool)> = (700..710).map(|fire| (fire, true)).collect();
+    want.push((720, false));
+    assert_eq!(launches, want, "each alone, in order, the later one behind");
+    assert_eq!(pending.out_of_order(), None);
+}

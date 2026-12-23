@@ -490,16 +490,16 @@ impl BatchScheduler {
                             %message,
                             "scheduler: a fire short of device room waits for room"
                         );
+                        let cut = refused_only_the_rung(again.len(), &message);
                         held.push(HeldForPlacement {
                             chunks: Vec::new(),
                             requests: again,
-                            solo: false,
+                            solo: cut,
                             funding: true,
                             later: Vec::new(),
-                            room_after: Some(
-                                super::LANDED.load(std::sync::atomic::Ordering::Acquire),
-                            ),
-                            held_at: Some(Instant::now()),
+                            room_after: (!cut)
+                                .then(|| super::LANDED.load(std::sync::atomic::Ordering::Acquire)),
+                            held_at: (!cut).then(Instant::now),
                         });
                     }
                     progress = true;
@@ -786,4 +786,14 @@ impl BatchScheduler {
             }
         }
     }
+}
+
+/// Whether `lanes` fires refused for room together were refused only the
+/// wider activation rung their rows ask together
+/// ([`engine::error::FIRE_RUNG`]): each fits the rung standing alone, on the
+/// room it holds already (what the flush placed before its rung stands), so
+/// they go again at once, one by one, rather than wait for the room the
+/// rung lacks. One fire past the standing rung alone waits for room as any.
+pub(super) fn refused_only_the_rung(lanes: usize, message: &str) -> bool {
+    lanes > 1 && message.contains(&format!("{} exhausted", engine::error::FIRE_RUNG))
 }
