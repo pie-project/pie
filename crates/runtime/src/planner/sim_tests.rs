@@ -1859,6 +1859,9 @@ struct Ctx {
     sealed: Mutex<BTreeMap<crate::store::kv::hash::Hash256, u64>>,
     /// The cached runs pinned, each until its step.
     pinned: Mutex<Vec<Pinned>>,
+    /// Steps in a row a head stood stuck beside a reader at a rung that
+    /// holds room.
+    rung_held: AtomicU64,
 }
 
 /// A reader of a cached run.
@@ -3202,22 +3205,27 @@ fn check(ctx: &Ctx, step: u32) -> Result<Vec<Failure>, Failure> {
         })
     });
     // Beside a reader a stuck head waits for its end, but not at a rung that
-    // holds room.
-    if let Some(shared) = &ctx.stores.shared
-        && ctx.walks
-        && !ctx.pinned.lock().unwrap().is_empty()
-        && planner.stuck_head().is_some()
+    // holds room: the walk cuts the cap on one step and lowers on the
+    // scheduler's grant, the next.
+    let held = ctx.stores.shared.as_ref().and_then(|shared| {
+        let shared = shared.lock().unwrap();
+        let lowest = shared.rungs().first().copied().unwrap_or(0);
+        (shared.rung() > lowest).then(|| shared.rung())
+    });
+    let held = held.filter(|_| {
+        ctx.walks && !ctx.pinned.lock().unwrap().is_empty() && planner.stuck_head().is_some()
+    });
+    let steps = match held {
+        Some(_) => ctx.rung_held.fetch_add(1, Ordering::Relaxed) + 1,
+        None => ctx.rung_held.swap(0, Ordering::Relaxed),
+    };
+    if let Some(rung) = held
+        && steps > 2
     {
-        let (rung, lowest) = {
-            let shared = shared.lock().unwrap();
-            (shared.rung(), shared.rungs().first().copied().unwrap_or(0))
-        };
-        if rung > lowest {
-            return Err(fail(
-                "rung",
-                format!("a head is stuck at rung {rung}: {}", planner.debug_queue()),
-            ));
-        }
+        return Err(fail(
+            "rung",
+            format!("a head is stuck at rung {rung}: {}", planner.debug_queue()),
+        ));
     }
     super::plan::PROGRESS_STRICT.with(|strict| strict.set(true));
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| planner.plan()));
@@ -3472,6 +3480,7 @@ async fn drive(workload: &Workload, keep: Option<&[usize]>) -> (Vec<Failure>, Co
         idle_cache: workload.idle_cache,
         sealed: Mutex::default(),
         pinned: Mutex::default(),
+        rung_held: AtomicU64::new(0),
     });
     if workload.idle_cache {
         with_kv_lock(&ctx.stores.kv, "sim-keeps", |kv| {
