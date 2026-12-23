@@ -298,7 +298,7 @@ SIZES["v3p2"] = amended(
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"r1": "r1", "v3": "v3", "v3p2": "v4"}
+FORMATS = {"r1": "r1", "v3": "v3", "v3p2": "v32"}
 
 def config(size = "v3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

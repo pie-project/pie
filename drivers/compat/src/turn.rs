@@ -380,6 +380,9 @@ async fn generate<R: Read>(
         read,
     } = opened;
     let prompt_len = prompt.tokens.len();
+    // Ahead of the stream's first frame, so a prompt past the context is
+    // refused by its status; an answer that fills the context ends there.
+    let room = step::answer_room(prompt_len).map_err(|why| protocol.server(why))?;
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
         out: out_,
@@ -404,7 +407,7 @@ async fn generate<R: Read>(
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
-    let budget = req.max_tokens;
+    let budget = req.max_tokens.min(room);
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
         // Nothing is left to generate.

@@ -31,7 +31,7 @@ pub fn exhausted(message: &str) -> bool {
 /// way; this is the one place that code is read.
 #[must_use]
 pub fn requests_own(message: &str) -> Option<&'static str> {
-    ["never_fits", "context_length_exceeded", "invalid_request"]
+    ["never_fits", CONTEXT_CODE, "invalid_request"]
         .into_iter()
         .find(|code| message.contains(&format!("[{code}] ")))
 }
@@ -57,6 +57,11 @@ pub fn shortage(message: &str) -> bool {
             .iter()
             .any(|code| message.contains(&format!("[{code}] ")))
 }
+
+/// The code the runtime (`planner::error::CONTEXT_EXCEEDED`) and a
+/// prefill's guest (`inferlet::step::prompt_fits`) lead the refusal of a
+/// prompt past the context with.
+pub const CONTEXT_CODE: &str = "context_length_exceeded";
 
 impl ApiError {
     pub fn new(status: u16, body: Value) -> Self {
@@ -278,6 +283,17 @@ mod tests {
             assert_eq!(ApiError::anthropic_server(message).status, 400, "{message}");
             assert_eq!(ApiError::gemini_server(message).status, 400, "{message}");
         }
+    }
+
+    #[test]
+    fn a_request_past_the_context_is_a_400_in_every_shape() {
+        let past = "pipeline: frame slot 0: [context_length_exceeded] past the 1000 tokens";
+        let chat = ApiError::openai_server(past);
+        assert_eq!((chat.status, chat.message()), (400, past));
+        assert_eq!(chat.body["error"]["type"], "invalid_request_error");
+        assert_eq!(chat.body["error"]["code"], CONTEXT_CODE);
+        assert_eq!(ApiError::anthropic_server(past).status, 400);
+        assert_eq!(ApiError::gemini_server(past).status, 400);
     }
 
     /// The planner's shortage refusals are a wait the client makes by

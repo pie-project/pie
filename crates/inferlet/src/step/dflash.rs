@@ -322,6 +322,8 @@ pub struct Dflash {
     /// The acceptance draws, a stream apart from the device's noise.
     uniform: SplitMix64,
     held: u32,
+    /// The rows one sequence holds, 0 where no engine bounds it.
+    most: u32,
     survivors: u32,
     prices: Prices,
     yields: Yield,
@@ -377,6 +379,7 @@ pub async fn dflash_prefill(
         _released: released,
         uniform,
         held: prompt.len() as u32,
+        most: model::max_sequence_tokens(),
         survivors: 0,
         prices: Prices {
             draft: Vec::new(),
@@ -415,6 +418,8 @@ pub fn dflash_width(m: &mut Dflash) -> Option<u32> {
         .max_by(|a, b| a.1.total_cmp(&b.1));
     let width = match (Prices::median(&m.prices.verify[1]), best) {
         (None, _) => None,
+        // The sequence's last rows hold no whole round.
+        _ if m.most != 0 && m.held + m.widest > m.most => None,
         // Beside other requests a plain fire batches with theirs for
         // nearly nothing, and a round would cost all of them.
         _ if !m.pipe.speculation_advised() => None,

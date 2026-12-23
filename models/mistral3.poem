@@ -17,12 +17,12 @@ load("./lib/pixtral.poem", "image", "vision_tower")
 load("./lib/sizes.poem", "sized", "published")
 
 # Mistral's Tekken: byte-level BPE over 131072 ids, its control tokens
-# first, the image's among them. Its split is the one the release's
-# `tokenizer.json` states, which differs by release: Ministral's states
-# Tekken's own, Mistral Small 3.1's and Devstral's cl100k's. Mistral Small
-# 3.1's `tekken.json` states Tekken's own, so some texts tokenize here (and
-# in Transformers, which reads the same file) otherwise than in
-# mistral-common.
+# first, the image's among them. Its split is the one the release's file
+# states, which differs by release: Ministral's `tokenizer.json` and
+# Devstral's `tekken.json`, the one it has, state Tekken's own, Mistral Small
+# 3.1's `tokenizer.json` cl100k's. Mistral Small 3.1's `tekken.json` states
+# Tekken's own, so some texts tokenize here (and in Transformers, which reads
+# the same file) otherwise than in mistral-common.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 131072,
     prefer_whole_token = True,

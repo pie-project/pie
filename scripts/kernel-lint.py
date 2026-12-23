@@ -19,7 +19,11 @@ The checks, the ones the rest of the convention leans on:
     has its host module at the mirrored path; every `pie:instantiate` entry
     is named by host code (kernels-slang's `src/`, an engine's dispatch, or
     backend-vulkan's device code, or the Vulkan/WGPU Poem manifests);
-    every entry and unit the host names exists.
+    every entry and unit the host names exists;
+  * the CUDA and ROCm manifests: a kernel declared `inplace` binds the input
+    it may overwrite too. An arena keeps the two apart wherever another way
+    of serving the span writes its result apart, and a kernel given its
+    output alone then works on what an earlier fire left there.
 
 A CUDA entry is a `__global__` function; the host names it in a symbol
 string (`"::pie::attn::kv_append<...>"`), sometimes with a placeholder
@@ -495,6 +499,46 @@ MIRROR_GROUPS = ["attn", "collective", "conv", "elemwise", "gather", "linear", "
 TIER = re.compile(r"_sm\d+a?$")
 
 
+def manifest_functions(text):
+    """Each top-level `def` of a manifest, by name, with its body."""
+    parts = re.split(r"(?m)^def (\w+)\(", text)
+    return {
+        name: re.split(r"(?m)^\S", body.split("\n", 1)[-1])[0]
+        for name, body in zip(parts[1::2], parts[2::2])
+    }
+
+
+def inplace_inputs(tree):
+    """Kernels of `kernels/<tree>` declared `inplace` whose launches do not
+    bind the input: its configure function, or one that function calls."""
+    found = []
+    for path in sorted((REPO / "kernels" / tree).rglob("*.poem")):
+        text = path.read_text()
+        functions = manifest_functions(text)
+
+        def bodies(name, seen):
+            if name in seen or name not in functions:
+                return ""
+            seen.add(name)
+            body = functions[name]
+            return body + "".join(bodies(n, seen) for n in set(re.findall(r"\b(\w+)\(", body)))
+
+        for block in re.findall(r"(?ms)^kernel\(\n(.*?)^\)", text):
+            pairs = re.search(r"inplace = \{(.*?)\}", block)
+            if not pairs:
+                continue
+            symbol = re.search(r'"([^"]+)"', block).group(1)
+            configures = set(re.findall(r"configure = (\w+)", block))
+            for _, into in re.findall(r'"(\w+)": "(\w+)"', pairs.group(1)):
+                for name in sorted(configures):
+                    if not re.search(rf'\bIN\w*\("{into}"', bodies(name, set())):
+                        found.append(
+                            f"{path.relative_to(REPO)}: `{symbol}` may work in place of "
+                            f"`{into}`, and `{name}` binds no `{into}`"
+                        )
+    return found
+
+
 def host_mirror():
     tree, src = (REPO / d for d in MIRROR)
     # Tier-1 `.poem` manifests launch `.cu` units directly via NVRTC with no
@@ -566,6 +610,8 @@ def main():
         findings += metal_misdirected_launches(crate)
     findings += slang_checks()
     findings += host_mirror()
+    for tree in ("cuda", "rocm"):
+        findings += inplace_inputs(tree)
     for f in findings:
         print(f)
     print(f"kernel-lint: {len(findings)} finding(s)", file=sys.stderr)

@@ -739,6 +739,47 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
 }
 
+/// Each lane's rows of `x`, the segments `csr` bounds, pooled to one f32 row
+/// of `y` (`poem_ir::Pooling::code`); zeros for a lane of none.
+pub fn segment_pool(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    csr: Tensor,
+    pooling: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.segment_pool";
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "segment_pool_bfloat16",
+        F32 => "segment_pool_float32",
+    });
+    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
+                 {} columns of {:?}",
+                x.width, csr.dtype, y.width, y.dtype
+            ),
+        ));
+    }
+    ctx.fire(
+        Fire::at("gather/rows.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, y.width, y.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            x.arg(),
+            csr.arg(),
+            y.arg_mut(),
+            stated(OP, x.width)?.arg(),
+            stated(OP, x.rows)?.arg(),
+            stated(OP, csr.rows)?.arg(),
+            stated(OP, pooling)?.arg(),
+        ],
+    )
+}
+
 fn fold_extent(op: &'static str, x: Tensor, side: u32) -> Result<(u32, u32), Error> {
     nonzero(op, "the folding square's side", side)?;
     nonzero(op, "the folded row's width", x.width)?;

@@ -271,8 +271,19 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
     stores.kv.lock().set_keeps(true);
     let tokens: Vec<u32> = (0..65).map(|t| 2700 + t).collect();
     let of = |tenant: &str| keyed_pass_as(&stores, &tokens, Some(tenant_of(tenant)));
-    let looked =
-        |ws, slots: &[_]| supply(&stores, ws, &rows(0, &tokens), slots, Attach::Kv, 65, 16).rows;
+    let looked = |ws, slots: &[_]| {
+        supply(
+            &stores,
+            ws,
+            &rows(0, &tokens),
+            slots,
+            Attach::Kv,
+            65,
+            16,
+            None,
+        )
+        .rows
+    };
     let (a1, a1_slots) = of("a");
     let claims = crate::pipeline::coalesce::before_pass(&stores, a1, 0, &a1_slots, || {})
         .await
@@ -333,7 +344,17 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
     let mine: Vec<u32> = (0..65).map(|t| 2900 + t).collect();
     let (p1, p1_slots) = keyed_pass_as(&stores, &mine, None);
     assert_eq!(
-        supply(&stores, p1, &rows(0, &mine), &p1_slots, Attach::No, 65, 16).rows,
+        supply(
+            &stores,
+            p1,
+            &rows(0, &mine),
+            &p1_slots,
+            Attach::No,
+            65,
+            16,
+            None
+        )
+        .rows,
         0,
         "a private set looks nothing up"
     );
@@ -347,7 +368,17 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
     let (a4, a4_slots) = keyed_pass_as(&stores, &mine, Some(tenant_of("a")));
     assert_ne!(a4_slots, p1_slots);
     assert_eq!(
-        supply(&stores, a4, &rows(0, &mine), &a4_slots, Attach::Kv, 65, 16).rows,
+        supply(
+            &stores,
+            a4,
+            &rows(0, &mine),
+            &a4_slots,
+            Attach::Kv,
+            65,
+            16,
+            None
+        )
+        .rows,
         0,
         "a live private set is no one's to map"
     );
@@ -360,6 +391,77 @@ async fn tenants_never_share_pages_and_one_tenants_sets_do() {
         kv.cached_runs().len() - before
     };
     assert_eq!(kept, 0, "a private set keeps nothing at release");
+}
+
+/// A shard drops idle cache on its own, and may between a lookup and the
+/// fire that reads what it found, which was then refused ("not resident")
+/// and its request failed. What a pass maps is pinned there first: a page
+/// gone by then is not mapped, the lookup made again without it, and what
+/// the pass maps is what it pinned.
+#[tokio::test(flavor = "current_thread")]
+async fn a_hit_is_pinned_on_the_shard_before_it_is_mapped() {
+    use ::engine::wire::ShardMutation;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let tracker = Arc::new(crate::store::vm::VmTracker::new(64));
+    {
+        let mut kv = stores.kv.lock();
+        kv.set_keeps(true);
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    }
+    let tokens: Vec<u32> = (0..65).map(|t| 3300 + t).collect();
+    let share = || Some(crate::policy::share::test_tenant());
+    // A long prompt and a short one that is its first half, both kept.
+    for upto in [65, 33] {
+        let (ws, slots) = keyed_pass_as(&stores, &tokens[..upto], share());
+        written(&stores, ws, &tokens[..upto]);
+        let mut kv = stores.kv.lock();
+        kv.freeze(ws, upto as u64).unwrap();
+        kv.seal_landed(ws, 0, &slots, 16).unwrap();
+        let epoch = kv.current_epoch();
+        kv.release_working_set(ws, epoch);
+        kv.retire_idle();
+    }
+    let (mut engine, _, _) = crate::store::vm::tests::open_mock_vm_group(false);
+    tracker.flush_pending_ops(&mut engine).unwrap();
+
+    let (ws, slots) = keyed_pass_as(&stores, &tokens, share());
+    let full = rows(0, &tokens);
+    let asked = Mutex::new(Vec::new());
+    let pin = |ops: Vec<ShardMutation>| {
+        let pages: Vec<u32> = (ops.iter())
+            .flat_map(|op| match op {
+                ShardMutation::PinPages { pages, .. } => pages.clone(),
+                op => panic!("{op:?}"),
+            })
+            .collect();
+        let mut asked = asked.lock().unwrap();
+        asked.push(pages.clone());
+        // The shard dropped the third page of the long prompt.
+        let gone = (asked.len() == 1).then(|| ::engine::Error::NotResident {
+            kind: "Kv",
+            id: pages[2],
+        });
+        async move { gone.map_or(Ok(()), |gone| Err(gone.into())) }
+    };
+    let held =
+        super::promote::hold_cached(&stores, ws, &full, &slots, Attach::Kv, 65, 16, pin).await;
+    let asked = asked.into_inner().unwrap();
+    assert_eq!(asked.iter().map(Vec::len).collect::<Vec<_>>(), [4, 2]);
+    let supplied = supply(
+        &stores,
+        ws,
+        &full,
+        &slots,
+        Attach::Kv,
+        65,
+        16,
+        Some(held.run()),
+    );
+    assert_eq!(supplied.rows, 32, "the short prompt's pages");
+    let kv = stores.kv.lock();
+    let mapped: Vec<u32> = (0..2).map(|at| kv.lookup(ws, at).unwrap().0).collect();
+    assert_eq!(mapped, asked[1], "what was pinned");
 }
 
 async fn settle_tasks() {

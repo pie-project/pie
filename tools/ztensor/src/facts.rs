@@ -144,9 +144,9 @@ mod tests {
     /// rows: a program is found by its name).
     fn a_text_row_reports_its_format() {
         let text = poem_compiler::catalog::parse(QWEN35_TEXT).expect("qwen35 is a text program");
-        assert_eq!(text.meta(), r#"{"format":"qwen35"}"#);
+        assert_eq!(text.meta(), r#"{"format":"qwen35_small"}"#);
         let facts = of(Some(QWEN35_TEXT)).expect("a stated format is a fact");
-        assert_eq!(facts.meta, serde_json::json!({ "format": "qwen35" }));
+        assert_eq!(facts.meta, serde_json::json!({ "format": "qwen35_small" }));
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());
     }
