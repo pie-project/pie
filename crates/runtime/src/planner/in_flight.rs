@@ -20,6 +20,7 @@
 //! [`FIRE_PROGRESS`] since the process last began or settled one, past which
 //! it is stalled as before.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -29,10 +30,20 @@ use super::{ProcessId, ResidencyPlanner};
 /// none of them settling.
 pub(crate) const FIRE_PROGRESS: Duration = crate::pipeline::fire::SEAT_WAIT;
 
-/// How long fires held for room go again by themselves before one is taken
-/// back for the others: some tries of the scheduler's
+/// How long nobody but fires held for room moves before one is taken back
+/// for the others, and again before the next: some tries of the scheduler's
 /// (`scheduler::worker::ROOM_RETRY`), which room on its way serves.
 pub(super) const HELD_WHILE: Duration = Duration::from_millis(250);
+
+/// What [`ResidencyPlanner::take_back_a_held_fire`] remembers between beats.
+#[derive(Default)]
+pub(super) struct TookBack {
+    /// Since when nobody but held fires moved.
+    quiet_since: Option<crate::rt::Instant>,
+    /// Who gave way since the fires landed then.
+    gave_way: HashSet<ProcessId>,
+    landed: u64,
+}
 
 /// One fire of a process on its way through the engine, from its slots'
 /// binding until the engine settles it (or, never submitted, until dropped).
@@ -157,8 +168,6 @@ impl ResidencyPlanner {
         let signal = self.with_inner(|inner| {
             let proc = inner.procs.get_mut(&pid)?;
             proc.room_held += 1;
-            proc.room_held_since
-                .get_or_insert_with(crate::rt::Instant::now);
             Some(proc.signal.clone())
         });
         // An eviction of it waiting on its leases looks again.
@@ -179,21 +188,26 @@ impl ResidencyPlanner {
     /// at a time, and none twice before a fire lands, or two would give way
     /// to each other in turns. Whether one did.
     pub(super) fn take_back_a_held_fire(self: &Arc<Self>) -> bool {
+        let quiet = self.with_inner(|inner| inner.only_held_fires_move());
         let landed = self
             .stats
             .fires_landed
             .load(std::sync::atomic::Ordering::Acquire);
         let tried = {
-            let mut tried = self.took_back.lock();
-            if tried.0 != landed {
-                *tried = (landed, Default::default());
+            let mut took = self.took_back.lock();
+            if !quiet {
+                took.quiet_since = None;
+                return false;
             }
-            tried.1.clone()
+            let now = crate::rt::Instant::now();
+            if now - *took.quiet_since.get_or_insert(now) < HELD_WHILE {
+                return false;
+            }
+            if took.landed != landed {
+                (took.landed, took.gave_way) = (landed, HashSet::new());
+            }
+            took.gave_way.clone()
         };
-        let any = |inner: &super::inner::Inner| inner.procs.values().any(|proc| proc.room_held > 0);
-        if !self.with_inner(|inner| any(inner)) {
-            return false;
-        }
         let picked = {
             // Its move is read against the tiers below outside the book.
             let mut full = tried;
@@ -212,7 +226,11 @@ impl ResidencyPlanner {
         let Some((pid, head, expected)) = picked else {
             return false;
         };
-        self.took_back.lock().1.insert(pid);
+        {
+            let mut took = self.took_back.lock();
+            took.gave_way.insert(pid);
+            took.quiet_since = None;
+        }
         let wake = self.with_inner(|inner| {
             let wake = inner.begin_eviction(pid, expected);
             if let Some(proc) = inner.procs.get_mut(&pid) {
@@ -303,9 +321,6 @@ impl Drop for RoomHeldFire {
         let freed = planner.with_inner(|inner| {
             inner.procs.get_mut(&self.pid).is_some_and(|proc| {
                 proc.room_held = proc.room_held.saturating_sub(1);
-                if proc.room_held == 0 {
-                    proc.room_held_since = None;
-                }
                 proc.room_held == 0
             })
         });

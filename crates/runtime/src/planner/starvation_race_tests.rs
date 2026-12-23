@@ -3140,6 +3140,7 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
     assert!(evicting().is_empty(), "they go again by themselves first");
     crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
     planner.tick();
+    crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
     planner.tick();
     assert_eq!(evicting(), [pids[9]], "the last, and one at a time");
     for _ in 0..8 {
@@ -3157,14 +3158,29 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
         });
     };
     parked(pids[9], Residency::Evicted);
+    planner.tick();
+    assert!(evicting().is_empty(), "what it freed is tried first");
+    // Its restore, alone in the queue, waits for the fire it was done for.
+    let restore = planner.with_inner(|inner| {
+        let demand = Demand {
+            kv_pages: 2,
+            rs: RsUnits::default(),
+        };
+        let key = inner.enqueue(pids[9], WaitKind::Restore { demand });
+        assert!(inner.unmet_head().is_none());
+        key
+    });
+    planner.with_inner(|inner| inner.queue.remove(&restore));
     let tried = |of: &[ProcessId]| of.iter().copied().collect::<HashSet<_>>();
     let next =
         |of: &[ProcessId]| planner.with_inner(|inner| inner.held_fire_to_take_back(&tried(of)));
     assert_eq!(next(&pids[9..]), Some((pids[8], pids[0])));
     assert_eq!(next(&pids[1..]), None, "never the first");
     // One that could fire: what it frees comes.
+    let alone = || planner.with_inner(|inner| inner.only_held_fires_move());
+    assert!(alone());
     parked(pids[9], Residency::Resident);
-    assert_eq!(next(&pids[9..]), None, "another moves");
+    assert!(!alone(), "another moves");
     parked(pids[9], Residency::Evicted);
 
     // With a head in the queue it is done for the head, never by it.

@@ -43,8 +43,6 @@ pub(super) struct Proc {
     /// it is no victim while any is held: evicted, it would wait on the
     /// room its own eviction was to give.
     pub(super) room_held: u32,
-    /// Since when one is held.
-    pub(super) room_held_since: Option<crate::rt::Instant>,
     /// Its eviction takes its held fires back from the scheduler
     /// ([`super::ResidencyPlanner::take_back_a_held_fire`]), where another's
     /// is taken back itself for one.
@@ -272,7 +270,6 @@ impl Proc {
             idle: false,
             bind_waiting: false,
             room_held: 0,
-            room_held_since: None,
             gives_held_back: false,
             rebind_waiting: None,
             roles_short_why: None,

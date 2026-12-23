@@ -37,9 +37,9 @@ const DEMOTE: ProcessId = ProcessId::max();
 
 pub struct ResidencyPlanner {
     pub(super) inner: parking_lot::Mutex<Inner>,
-    /// The processes whose held fires were taken back since the fires landed
-    /// then ([`Self::take_back_a_held_fire`]).
-    pub(super) took_back: parking_lot::Mutex<(u64, HashSet<ProcessId>)>,
+    /// The processes whose held fires were taken back
+    /// ([`Self::take_back_a_held_fire`]).
+    pub(super) took_back: parking_lot::Mutex<super::in_flight::TookBack>,
     /// The head's need read this pass ([`Self::head_room`]), by the pass,
     /// the head and the pages gathered: the step, the map, the wants and
     /// the stall line read it once a pass, not once each.
