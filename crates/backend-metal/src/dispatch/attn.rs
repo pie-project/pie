@@ -145,7 +145,7 @@ impl Run<'_> {
                     self.grid_base(*grid, *q)?,
                 )
             }
-            // No kernel here: refused at load too (`dispatch::unserved`).
+            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::Channel { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::Voxel {
                 q,
@@ -1022,7 +1022,7 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
-            // No kernel here: refused at load too (`dispatch::unserved`).
+            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,

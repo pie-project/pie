@@ -916,7 +916,7 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
-                // No kernel here: refused at load too (`dispatch::unserved`).
+                // No kernel here: named at load too (`dispatch::unserved`).
                 if cache.is_some() {
                     return Err(crate::kernels_metal::Error::Unsupported {
                         op: "conv.conv3d (with a frame cache)",
@@ -1281,7 +1281,7 @@ impl Run<'_> {
                     base,
                 )
             }
-            // No kernel here: refused at load too (`dispatch::unserved`).
+            // No kernel here: named at load too (`dispatch::unserved`).
             Conv::ResizeBilinear { .. } => Err(crate::kernels_metal::Error::Unsupported {
                 op: "conv.resize_bilinear",
             }),
