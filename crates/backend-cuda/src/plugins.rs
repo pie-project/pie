@@ -1753,6 +1753,9 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
+            if works_on_unread_output(run, spec, call, self.slots.get(&call.symbol), &plan) {
+                return Ok(false);
+            }
 
             #[cfg(feature = "rocm")]
             if plan_requires_cuda_only(&plan) {
@@ -3138,6 +3141,9 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
+            if works_on_unread_output(run, spec, call, self.slots.get(&call.symbol), &plan) {
+                return Ok(false);
+            }
             #[cfg(feature = "rocm")]
             if plan_requires_cuda_only(&plan) {
                 return Ok(false);
@@ -5252,6 +5258,43 @@ fn populate_tuning_snapshot(
 }
 
 #[cfg(feature = "device")]
+/// Whether `plan` would work in place on an output that is not its input: a
+/// pair the kernel declares `inplace` that the arena keeps apart (another way
+/// of serving the span writes its result apart), whose input no launch binds.
+/// The output then holds what an earlier fire left there, so the call is
+/// declined and served another way.
+fn works_on_unread_output(
+    run: &Run<'_>,
+    spec: &poem_ir::KernelSpec,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    plan: &poem_ir::ConcreteLaunchPlan,
+) -> bool {
+    let bound = |names: Option<&Vec<String>>, values: &[Option<ValueId>], slot: &str| {
+        let at = names
+            .and_then(|names| names.iter().position(|name| name == slot))
+            .or_else(|| slot.parse().ok())?;
+        values.get(at).copied().flatten()
+    };
+    spec.inplace.iter().any(|(out, input)| {
+        let (Some(o), Some(i)) = (
+            bound(slots.map(|s| &s.outs), &call.outs, out),
+            bound(slots.map(|s| &s.ins), &call.ins, input),
+        ) else {
+            return false;
+        };
+        run.resolvable(o)
+            && run.resolvable(i)
+            && run.tensor(o).ptr != run.tensor(i).ptr
+            && !plan.passes.iter().any(|pass| {
+                matches!(pass, PassOp::Launch(pass) if pass.args.iter().any(|arg| {
+                    matches!(arg, LaunchArg::InPtr { slot, .. } | LaunchArg::InWidePtr { slot }
+                        if slot == input)
+                }))
+            })
+    })
+}
+
 fn build_call_snapshot_from_run(
     run: &Run<'_>,
     call: &BoundCall,
