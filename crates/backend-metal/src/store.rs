@@ -37,15 +37,6 @@ impl From<poem_exec::store::Fault> for Fault {
     }
 }
 
-const STATE_DTYPE: Dtype = Dtype::F32;
-
-fn state_dtype(declared: Dtype) -> Dtype {
-    match declared {
-        Dtype::I32 => Dtype::I32,
-        _ => STATE_DTYPE,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct TableSeat {
     pub page_indptr: Tensor,

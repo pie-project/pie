@@ -475,8 +475,24 @@ pub fn fit_frame_slots(
     slots
 }
 
-fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
-    use poem_ir::{CacheRow, Conv, Def, Operation};
+/// What a backend whose state scans fold in f32 stores each cache row of
+/// `trace` at: a state row in f32, but integers and the frames a convolution
+/// carries as the program declares them.
+#[must_use]
+pub fn f32_states(trace: &poem_ir::Trace) -> Vec<poem_ir::Dtype> {
+    use poem_ir::{CacheRow, Dtype};
+    (trace.caches.iter())
+        .zip(frame_caches(trace))
+        .map(|(row, framed)| match row {
+            CacheRow::State { dtype, .. } if framed || *dtype == Dtype::I32 => *dtype,
+            _ => Dtype::F32,
+        })
+        .collect()
+}
+
+/// Which cache rows of `trace` hold the frames a convolution carries.
+fn frame_caches(trace: &poem_ir::Trace) -> Vec<bool> {
+    use poem_ir::{Conv, Def, Operation};
     let mut framed = vec![false; trace.caches.len()];
     for node in &trace.nodes {
         let cache = match &node.op {
@@ -492,12 +508,14 @@ fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
             *seen = true;
         }
     }
-    let states: Vec<bool> = trace
-        .caches
-        .iter()
-        .zip(&framed)
-        .filter(|(row, _)| matches!(row, CacheRow::State { .. }))
-        .map(|(_, framed)| *framed)
+    framed
+}
+
+fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
+    let states: Vec<bool> = (trace.caches.iter())
+        .zip(frame_caches(trace))
+        .filter(|(row, _)| matches!(row, poem_ir::CacheRow::State { .. }))
+        .map(|(_, framed)| framed)
         .collect();
     !states.is_empty() && states.iter().all(|framed| *framed)
 }

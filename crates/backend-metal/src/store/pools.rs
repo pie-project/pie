@@ -13,7 +13,6 @@ use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
 use super::pool::Pool;
 use super::{
     Seats, Spill, TableSeat, compressed_rows, elem_bytes, elem_size, narrow, row_stride, split,
-    state_dtype,
 };
 use crate::device::ctx::Frame;
 use crate::device::{Buffer, Context, Handles};
@@ -265,6 +264,7 @@ impl Rows {
         let facts = Facts::default();
         let mut token = 0u64;
         let mut state = 0u64;
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             match row {
                 CacheRow::Kv {
@@ -277,10 +277,8 @@ impl Rows {
                     let kv = kv_cells(index, name, planes, *dtype, *head_dim, &facts)?;
                     token += kv.keys_cell + if kv.own_values { kv.values_cell } else { 0 };
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
-                    let dtype = state_dtype(*dtype);
+                CacheRow::State { name, slab, .. } => {
+                    let dtype = stored[index];
                     state += slab.iter().product::<u64>() * elem_bytes(name, dtype)?;
                 }
             }
@@ -395,6 +393,7 @@ impl Rows {
         let mut maps = 0usize;
         let mut kv_rows = Vec::new();
         let mut state_rows = Vec::new();
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             let id = RowId::Cache(u32::try_from(index).unwrap_or(u32::MAX));
             match row {
@@ -450,11 +449,9 @@ impl Rows {
                         values_cell: kv.values_cell,
                     });
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
+                CacheRow::State { name, slab, .. } => {
                     let stride: u64 = slab.iter().product();
-                    let dtype = state_dtype(*dtype);
+                    let dtype = stored[index];
                     let bytes = stride * elem_bytes(name, dtype)?;
                     let run = fixed_runs.iter().find(|run| run.row == id).ok_or_else(|| {
                         disagree(format!("lays state row `{name}` in no fixed slot"))

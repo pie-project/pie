@@ -48,15 +48,6 @@ pub struct RecurrentPool {
     pub piece_atoms: u32,
 }
 
-const STATE_DTYPE: Dtype = Dtype::F32;
-
-fn state_dtype(declared: Dtype) -> Dtype {
-    match declared {
-        Dtype::I32 => Dtype::I32,
-        _ => STATE_DTYPE,
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct TableSeat {
     pub page_indptr: Tensor,
@@ -319,6 +310,7 @@ impl Rows {
         let mut kv_rows = Vec::new();
         let mut window_rows = Vec::new();
         let mut state_rows = Vec::new();
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             let id = RowId::Cache(u32::try_from(index).unwrap_or(u32::MAX));
             match row {
@@ -437,11 +429,9 @@ impl Rows {
                         ring,
                     });
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
+                CacheRow::State { name, slab, .. } => {
                     let stride: u64 = slab.iter().product();
-                    let dtype = state_dtype(*dtype);
+                    let dtype = stored[index];
                     let bytes = stride * elem_bytes(name, dtype)?;
                     let run = fixed_runs.iter().find(|run| run.row == id).ok_or_else(|| {
                         disagree(format!("lays state row `{name}` in no fixed slot"))
