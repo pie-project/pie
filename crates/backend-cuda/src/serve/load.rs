@@ -6165,27 +6165,23 @@ mod hold_tests {
 
 #[cfg(test)]
 mod pool_paging_tests {
-    /// One working set is counted at the paging the pool lays: gemma3's
-    /// sliding layers (a window of 1024 rows, beside its picture tower)
-    /// paged through their window, a fire of the top's rows past it, their
-    /// record beside, as the pool seats them. Counted at a paging stating no
-    /// window, a set at 4096 tokens took 1175 chunks of 15240 KiB, 17488
-    /// MiB, on a 4090 holding 8521 MiB live, no record among them, and the
-    /// load was refused where main seated it in 845 chunks of 9309 KiB,
-    /// 7682 MiB, its record with them.
+    /// One working set is counted at the paging the pool lays: csm's windowed
+    /// rows (a window of 250, beside its voxel inputs) paged through their
+    /// window, a fire of the top's rows past it, their record beside, as the
+    /// pool seats them, not at a paging stating no window.
     #[test]
     fn a_working_set_is_counted_at_the_paging_the_pool_lays() {
         const MIB: u64 = 1 << 20;
-        let trace = poem_compiler::testing::deployment("gemma3(layers=6,size=4b)-bf16-kv-bf16")
-            .trace(poem_ir::Platform::Cuda);
+        let trace =
+            poem_compiler::testing::deployment("csm-bf16-kv-bf16").trace(poem_ir::Platform::Cuda);
         let window = crate::store::window_of(&trace).expect("its window");
-        assert_eq!(window, Some(1024));
+        assert_eq!(window, Some(250));
         let pooled =
             super::pool_paging((16, 4096, 1, 1), window, 4096, 4, false).expect("a paging");
         assert_eq!(
             pooled.window,
             Some(poem_exec::store::kv::Windowed {
-                tokens: 1024,
+                tokens: 250,
                 fire_pages: 4096 / 16 + 1,
                 lanes: 4,
                 spare: 0,
