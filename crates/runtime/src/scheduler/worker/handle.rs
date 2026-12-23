@@ -205,20 +205,21 @@ impl SchedulerHandle {
         prelaunch_state_copy: Option<StateCopy>,
         frame: Option<FrameStamp>,
         lora_program: bool,
+        give_back: Option<std::sync::Arc<crate::scheduler::FireGiveBack>>,
     ) -> Result<()> {
-        self.send(SchedulerItem::Launch {
-            pending: PendingRequest::direct(
-                request,
-                instance_id,
-                completion,
-                Some(process_id),
-                Some(pipeline_id),
-                prelaunch_copy,
-                prelaunch_state_copy,
-                frame,
-                lora_program,
-            ),
-        })
+        let mut pending = PendingRequest::direct(
+            request,
+            instance_id,
+            completion,
+            Some(process_id),
+            Some(pipeline_id),
+            prelaunch_copy,
+            prelaunch_state_copy,
+            frame,
+            lora_program,
+        );
+        pending.give_back = give_back;
+        self.send(SchedulerItem::Launch { pending })
     }
 
     pub fn frame_truncate(&self, lane: ProcessId, seq: u64, submitted: u32) -> Result<()> {

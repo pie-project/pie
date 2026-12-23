@@ -405,6 +405,7 @@ pub(crate) async fn fire_counted<C: FireContext>(
         rs_copy,
         frame,
         lora_program,
+        Some(super::give_back_of(&stores, leases.iter(), &rstxn)),
     )
     .err()
     .map(|error| format!("{error:#}"));

@@ -7,6 +7,11 @@ pub struct RsTxn {
 }
 
 impl RsTxn {
+    /// The seqs its writes were published under.
+    pub fn seqs(&self) -> &[u64] {
+        self.published.seqs()
+    }
+
     /// The snapshots the fire was to land, which no checkpoint will take.
     pub fn abandon(&self, store: &mut RsStore) {
         for snap in self.published.snapshots() {

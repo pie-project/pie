@@ -36,6 +36,7 @@ fn cancelled_launch_after_copy(frame_refusal: Option<&str>) -> String {
     let mut policy = CohortScheduler::new(1, 1, 64, 4096);
     BatchScheduler::enqueue_item(
         &mut pending,
+        &mut Vec::new(),
         &mut terminated,
         &mut controls,
         &instances,
@@ -78,6 +79,7 @@ fn cancelled_launch_after_copy(frame_refusal: Option<&str>) -> String {
     }
     BatchScheduler::enqueue_item(
         &mut pending,
+        &mut Vec::new(),
         &mut terminated,
         &mut controls,
         &instances,

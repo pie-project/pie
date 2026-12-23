@@ -2,6 +2,7 @@ use super::*;
 use ::engine::Engine;
 
 mod cancelled_launch;
+mod give_back;
 
 struct PanickingEngine;
 
@@ -213,6 +214,8 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
         queued: std::time::Instant::now(),
         lora_program: false,
         room_held: None,
+        behind_held: None,
+        give_back: None,
         logical_fire_id: fire,
         request: crate::engine::FireRequest::one(crate::engine::fire::lane_of(
             slot,
@@ -466,10 +469,11 @@ fn a_fire_sent_back_behind_waits_and_another_pipeline_s_go_again_at_once() {
         &mut held,
         vec![held_fire(801, p), held_fire(900, q)],
         &[801],
+        engine,
     );
     let mut pending = PendingQueue::default();
     pending.push_back(queued_fire(901, q));
-    BatchScheduler::hold_behind(&mut held, &mut pending);
+    BatchScheduler::hold_behind(&mut held, &mut pending, 0);
     assert!(BatchScheduler::release_held(
         &mut held,
         &mut pending,
@@ -520,7 +524,7 @@ fn a_fire_of_a_set_waits_behind_a_lower_held_fire_of_it_from_another_pipeline() 
     pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on(805, next))));
     pending.push_back(QueuedItem::Launch(QueuedLaunch::new(on(812, next))));
     pending.push_back(queued_fire(813, next));
-    BatchScheduler::hold_behind(&mut held, &mut pending);
+    BatchScheduler::hold_behind(&mut held, &mut pending, 0);
     assert_eq!(
         fires_by_pipeline(&pending)[&next],
         [805],
@@ -542,7 +546,7 @@ fn a_fire_of_a_set_waits_behind_a_lower_held_fire_of_it_from_another_pipeline() 
     // Sent back behind it: the fire behind does not come round while the
     // lower one of its set waits; a lower one sent back with it goes.
     let mut held = vec![held_batch([on(820, p)], Vec::new(), true)];
-    BatchScheduler::hold_sent_back(&mut held, vec![on(815, next), on(821, next)], &[821]);
+    BatchScheduler::hold_sent_back(&mut held, vec![on(815, next), on(821, next)], &[821], 0);
     let mut pending = PendingQueue::default();
     assert!(BatchScheduler::release_held(
         &mut held,
@@ -704,7 +708,7 @@ fn a_launch_behind_a_held_fire_holds_another_pipeline_s_later_one_on_its_set() {
         held_fire(814, r),
         t,
     ))));
-    BatchScheduler::hold_behind(&mut held, &mut pending);
+    BatchScheduler::hold_behind(&mut held, &mut pending, 0);
     assert!(pending.is_empty(), "814 on t waits behind 812");
     assert_eq!(later_fires(&held[0]), [812, 814]);
 }
@@ -730,6 +734,7 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
         later: Vec::new(),
         room_after: None,
         held_at: None,
+        away: false,
     };
     let mut held = vec![batch(7), batch(8)];
     let mut pending = PendingQueue::default();
@@ -747,7 +752,7 @@ fn a_held_fire_holds_its_pipeline_s_later_ones() {
             })
             .collect()
     };
-    BatchScheduler::hold_behind(&mut held, &mut pending);
+    BatchScheduler::hold_behind(&mut held, &mut pending, 0);
     assert_eq!(fires(&pending), [10], "another pipeline's goes meanwhile");
     assert!(BatchScheduler::release_held(
         &mut held,
@@ -774,6 +779,8 @@ fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
         prelaunch_state_copy: Some(StateCopy::default()),
         frame: None,
         room_held: None,
+        behind_held: None,
+        give_back: None,
     };
     let mut pending = PendingQueue::default();
     BatchScheduler::queue_attempt(&mut pending, request);
@@ -932,6 +939,7 @@ fn held_batch(
         // Short of room, it waits: no landing comes past this count.
         room_after: waits.then_some(u64::MAX),
         held_at: None,
+        away: false,
     }
 }
 
@@ -1173,6 +1181,7 @@ fn a_fire_held_after_its_process_left_leaves_too() {
     let leave = |terminated: &mut HashSet<ProcessId>, pid| {
         BatchScheduler::enqueue_item(
             &mut PendingQueue::default(),
+            &mut Vec::new(),
             terminated,
             &mut InFlightControls::default(),
             &HashMap::new(),

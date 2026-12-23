@@ -3,12 +3,14 @@ pub mod cohort;
 pub(crate) mod dispatch;
 pub(crate) mod fire_plan;
 pub(crate) mod frame;
+pub(crate) mod give_back;
 pub mod lane;
 pub(crate) mod probe;
 pub(crate) mod stats;
 pub mod worker;
 
 pub use frame::FrameStamp;
+pub(crate) use give_back::FireGiveBack;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -755,6 +757,7 @@ pub(crate) fn submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
     rs_copy: Option<::engine::StateCopy>,
     frame: Option<FrameStamp>,
     lora_program: bool,
+    give_back: Option<Arc<FireGiveBack>>,
 ) -> Result<()> {
     let prelaunch_copy = (!copy_src.is_empty()).then_some(::engine::KvCopy {
         src: handle.device_domain(),
@@ -774,7 +777,24 @@ pub(crate) fn submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
         rs_copy,
         frame,
         lora_program,
+        give_back,
     )
+}
+
+/// Takes `pid`'s fires held for room on `engine` back out of their
+/// batches, with what its pipelines queued behind them, their leases and
+/// touches given back ([`FireGiveBack`]); they go again once it is resident
+/// again, and fail as any queued fire if it ends first. How many fires,
+/// answered once their leases are given back; 0 at once where none is
+/// held, or where one of them cannot give its lease back.
+pub(crate) async fn give_back_held(engine: usize, pid: ProcessId) -> usize {
+    let Ok(handle) = scheduler_handle(engine) else {
+        return 0;
+    };
+    let Some(answer) = worker::ask_give_back(&handle, pid, engine) else {
+        return 0;
+    };
+    answer.await.unwrap_or(0)
 }
 
 /// The times the engine lanes slept on their queues (nothing queued, nothing
