@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -43,7 +43,11 @@ struct RacePool {
     grow: Option<crate::store::shared::SharedGrow>,
     /// The room signal the planner set (`PoolPort::set_room_signal`).
     signal: parking_lot::Mutex<Option<crate::store::slots::RoomSignal>>,
+    /// The scheduler's fires held for room, each with its set's lease.
+    held_fires: HeldFires,
 }
+
+type HeldFires = Arc<parking_lot::Mutex<HashMap<ProcessId, Vec<Box<dyn std::any::Any + Send>>>>>;
 
 impl RacePool {
     fn new(total: u32) -> Self {
@@ -57,6 +61,7 @@ impl RacePool {
             rs_model: None,
             grow: None,
             signal: parking_lot::Mutex::new(None),
+            held_fires: HeldFires::default(),
         }
     }
 
@@ -84,6 +89,13 @@ impl RacePool {
 }
 
 impl PoolPort for RacePool {
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let taken = self.held_fires.lock().remove(&pid);
+        Box::pin(std::future::ready(taken.map_or(0, |fires| fires.len())))
+    }
     fn set_room_signal(&self, signal: crate::store::slots::RoomSignal) {
         *self.signal.lock() = Some(signal);
     }
@@ -2998,6 +3010,105 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
     assert!(planner.with_inner(
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
+}
+
+/// Ten processes' fires in one batch, refused for room and held, each
+/// keeping its state for a fire that lacks what the others keep: nobody was
+/// a victim, and the batch went again for good. The last in the policy's
+/// order gives way: its fire is taken back from the scheduler, its lease with
+/// it, and it is evicted. One at a time, none twice before a fire lands, and
+/// never the first, whom it is done for; nor the queue's head.
+#[tokio::test(flavor = "current_thread")]
+async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let pool = RacePool {
+        rs_model: Some(model),
+        ..RacePool::with_swap(8, 64)
+    };
+    let scheduler = pool.held_fires.clone();
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool) as Arc<dyn PoolPort>));
+    let ten: Vec<Leaving> = (0..10).map(|_| leaving(&planner, model, false)).collect();
+    let pids: Vec<ProcessId> = ten.iter().map(|one| one.pid).collect();
+    crate::rt::test_clock::start();
+    for one in &ten {
+        let lease = one.ws.fire_lease().expect("a fire leases its set");
+        let fire = planner.fire_in_flight(one.pid);
+        let held = planner.fire_held_for_room(one.pid);
+        scheduler
+            .lock()
+            .insert(one.pid, vec![Box::new((held, fire, lease))]);
+    }
+    let evicting =
+        || planner.with_inner(|inner| inner.evicting.keys().copied().collect::<Vec<_>>());
+    planner.tick();
+    assert!(evicting().is_empty(), "they go again by themselves first");
+    crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
+    planner.tick();
+    crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
+    planner.tick();
+    assert_eq!(evicting(), [pids[9]], "the last, and one at a time");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!scheduler.lock().contains_key(&pids[9]), "taken back");
+    assert_eq!(scheduler.lock().len(), 9, "no other's");
+    assert!(!planner.room_held(pids[9]));
+
+    // Its move ended, and still no fire landed: the next, down to the first.
+    let parked = |pid: ProcessId, state| {
+        planner.with_inner(|inner| {
+            inner.settle_eviction(pid);
+            inner.procs.get_mut(&pid).unwrap().state = state;
+        });
+    };
+    parked(pids[9], Residency::Evicted);
+    planner.tick();
+    assert!(evicting().is_empty(), "what it freed is tried first");
+    // Its restore, alone in the queue, waits for the fire it was done for.
+    let restore = planner.with_inner(|inner| {
+        let demand = Demand {
+            kv_pages: 2,
+            rs: RsUnits::default(),
+        };
+        let key = inner.enqueue(pids[9], WaitKind::Restore { demand });
+        assert!(inner.unmet_head().is_none());
+        key
+    });
+    planner.with_inner(|inner| inner.queue.remove(&restore));
+    let tried = |of: &[ProcessId]| of.iter().copied().collect::<HashSet<_>>();
+    let next =
+        |of: &[ProcessId]| planner.with_inner(|inner| inner.held_fire_to_take_back(&tried(of)));
+    assert_eq!(next(&pids[9..]), Some((pids[8], pids[0])));
+    assert_eq!(next(&pids[1..]), None, "never the first");
+    // One that could fire: what it frees comes.
+    let alone = || planner.with_inner(|inner| inner.only_held_fires_move());
+    assert!(alone());
+    parked(pids[9], Residency::Resident);
+    assert!(!alone(), "another moves");
+    parked(pids[9], Residency::Evicted);
+
+    // With a head in the queue it is done for the head, never by it.
+    let ask = |pid| {
+        planner.with_inner(|inner| {
+            inner.enqueue(
+                pid,
+                allocation(Demand {
+                    kv_pages: 2,
+                    rs: RsUnits::default(),
+                }),
+            )
+        })
+    };
+    ask(pids[8]);
+    assert_eq!(next(&pids[9..]), Some((pids[7], pids[8])));
+    assert_eq!(
+        next(&pids[1..]),
+        Some((pids[0], pids[8])),
+        "all but the head"
+    );
+    crate::rt::test_clock::stop();
+    drop(ten);
 }
 
 /// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word
