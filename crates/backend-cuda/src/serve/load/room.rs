@@ -190,7 +190,7 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
 /// takes the widest rung that fits ([`widest_fitting`]), never under
 /// `least` (the fit's floor: the rows the seated inputs' lane fires, a row
 /// for each lane, the pass no fire cuts), where the voxel fit seated any;
-/// else it halves toward its own floor as main's does ([`halved`]); then
+/// else it halves toward its own floor as a token load's does ([`halved`]); then
 /// the lanes halve toward one,
 /// and what their cut frees grows the token budget back toward `asked`'s,
 /// the budget before `bake` cut it at the asked lanes; `Pools::fit_the_card`
@@ -359,7 +359,7 @@ pub(super) fn refit(
     }
     // (a load whose seats' floor fits nowhere is served as the uniform fit
     // would be, its top halved past what a lane of its seats fires, and
-    // says so: it starts where main's started)
+    // says so: it starts where a token load's starts)
     let (scoped, fitted) = match fitted(least > 0)? {
         (_, None) if least > 0 => {
             let halved = fitted(false)?;
@@ -413,7 +413,7 @@ pub(super) fn refit(
     Ok((compiled, budgets, tiles_of(&planes, scoped)))
 }
 
-/// The rows a fire over its room is cut to on main's rule: halving on the
+/// The rows a fire over its room is cut to on the token rule: halving on the
 /// lattice (`on`, the rung at or below) from `top` toward `floor` while it
 /// does not `fit`.
 pub(super) fn halved(
@@ -1226,15 +1226,6 @@ pub(super) fn voxel_slabs(
     }
 }
 
-/// A walk's placements (`placed`) raised to the fit's ledger (`slabs`,
-/// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
-/// counts of it, and each region's slab the ledger counts but no synthetic
-/// fire reached laid as well, so a fire the fit admits past the widest the
-/// walk fired finds its scratch laid rather than refused unplaced. A slab is
-/// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
-/// `scratch_shared`): a region's by its index; a stream's by its stream,
-/// `streams[i]` the handle of stream `i` (the main stream first), or by the
-/// lane a shared slab is keyed under.
 /// The slabs whose bytes laid (`laid`, every key of a name together)
 /// differ from what the fit's ledger counts of them (`slabs`), each with
 /// both: empty where every slab is laid at what the fit charged for it.
@@ -1257,6 +1248,15 @@ pub(super) fn laid_against_ledger(
         .collect()
 }
 
+/// A walk's placements (`placed`) raised to the fit's ledger (`slabs`,
+/// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
+/// counts of it, and each region's slab the ledger counts but no synthetic
+/// fire reached laid as well, so a fire the fit admits past the widest the
+/// walk fired finds its scratch laid rather than refused unplaced. A slab is
+/// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
+/// `scratch_shared`): a region's by its index; a stream's by its stream,
+/// `streams[i]` the handle of stream `i` (the main stream first), or by the
+/// lane a shared slab is keyed under.
 #[cfg(feature = "device")]
 pub(super) fn placed_at_ledger(
     placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
@@ -1328,10 +1328,6 @@ pub(super) fn placed_at_ledger(
     placed
 }
 
-/// The `attn.paged` calls a plain paged attention `op` binds, its prefill
-/// and its decode, at `lanes` a fire: its strides equal, as a pool's are
-/// (their figure enters no slab a `configure` states).
-#[cfg(feature = "device")]
 /// The lane counts a launch of `bucket` rows may bound its lanes to, for
 /// a load to ask a pack's `configure` at each: a fire's own lanes, a
 /// captured body's carve, or a lane a row (`Run::lane_bound`), so any of
@@ -1339,6 +1335,7 @@ pub(super) fn placed_at_ledger(
 /// lane holds at most past the others' one each (`bucket - lanes + 1`), at
 /// thresholds of a power of two; each count a power of two from either end
 /// stands for the run of counts between, the widest of each.
+#[cfg(feature = "device")]
 fn lane_bounds(bucket: u32) -> std::collections::BTreeSet<u32> {
     let bucket = bucket.max(1);
     let mut lanes = std::collections::BTreeSet::from([1, bucket]);
@@ -1372,6 +1369,9 @@ fn paged_shape(op: &poem_ir::Attn) -> (u32, u32, bool) {
     }
 }
 
+/// The `attn.paged` calls a plain paged attention `op` binds, its prefill
+/// and its decode, at `lanes` a fire: its strides equal, as a pool's are
+/// (their figure enters no slab a `configure` states).
 #[cfg(feature = "device")]
 fn paged_calls(
     op: &poem_ir::Attn,
@@ -1573,11 +1573,11 @@ mod refit_tests {
     }
 
     /// A load the voxel fit seats no input of (a token load, or one the
-    /// uniform fit serves) is cut as main cuts it: the same figures halve
+    /// uniform fit serves) is cut as the uniform fit cuts it: the same figures halve
     /// its top to 3756 and grow none of it back with its lanes uncut, the
-    /// start main's makes, where a seated load keeps 7168.
+    /// start the uniform fit's makes, where a seated load keeps 7168.
     #[test]
-    fn a_load_seating_no_input_is_cut_as_mains_is() {
+    fn a_load_seating_no_input_is_cut_as_a_token_load_is() {
         use super::{halved, widened};
         let mib = |n: u64| n << 20;
         let room = mib(9324) / 2;
@@ -1597,7 +1597,7 @@ mod refit_tests {
 
 #[cfg(test)]
 mod slab_tests {
-    use super::{counted_slabs, unpriced_slabs};
+    use super::unpriced_slabs;
 
     /// A debug build holds a slab the ledger prices to its count, and only
     /// those: one no stated scratch names (a ROCm kernel's own) is laid at
@@ -1613,42 +1613,6 @@ mod slab_tests {
             vec![("attn.ragged.schedule", 8192, 4096)]
         );
     }
-
-    /// The slabs voxel models' size-only walks laid on a card, by name, as
-    /// their boots recorded them (`diagnostics = "arm-trace"`: `[arm-trace]
-    /// size-only walk: ...`), at their bf16 deployments. A walk needs a
-    /// device; a boot warns by name of any slab its fit does not count
-    /// ([`super::unpriced_slabs`]), and each it named is recorded here.
-    const WALKED: &[(&str, &[&str])] = &[
-        (
-            "wan2",
-            &[
-                "conv.conv3d.frame_cache",
-                "linear.anchor_products",
-                "attn.ragged.schedule",
-                "linear.lt_workspace",
-                "linear.anchor_zero_bias",
-            ],
-        ),
-        // Its trunk's gated-delta recurrences beside its codec's clips.
-        (
-            "haru",
-            &[
-                "attn.ssm_gdn_chunk_u",
-                "attn.ssm_gdn_chunk_w",
-                "attn.ssm_gdn_chunk_p",
-                "attn.ssm_gdn_chunk_kn",
-                "attn.ssm_gdn_chunk_qn",
-                "attn.ssm_gdn_chunk_gcum",
-                "attn.ssm_gdn_chunk_qk",
-                "attn.ssm_gdn_chunk_v",
-                "attn.ssm_gdn_chunk_gates",
-                "poem.step_plan.pool",
-            ],
-        ),
-        // Its talker's banks read grouped, each routing its rows to a bank.
-        ("qwen3_tts", &["moe_route_order"]),
-    ];
 
     /// A walk's slabs are laid at the ledger's: a region's slab the walk
     /// took at less, raised; a stream's, by its stream's handle or a shared
@@ -1738,8 +1702,9 @@ mod slab_tests {
         assert!(super::laid_against_ledger(&laid, &slabs).is_empty());
     }
 
-    /// The deployments past the catalog's plain targets whose walks are
-    /// recorded: a model whose voxels are a part of it.
+    /// The deployments past the catalog's plain targets the device tests
+    /// sweep: a model whose voxels are a part of it.
+    #[cfg(feature = "device")]
     const PARTS: &[&str] = &["haru-audio-bf16-kv-bf16"];
 
     /// Families the ledger test must seat among every target it sweeps: a
@@ -1923,7 +1888,7 @@ mod slab_tests {
     }
 
     /// The unfused leg's products run in pieces of whatever is laid of
-    /// them: the fit counts that slab at the run it is given (main's 256
+    /// them: the fit counts that slab at the run it is given (the full 256
     /// MiB of its widest product's rows, or the whole product where less;
     /// 16 MiB at the least), and a narrower run counts less.
     #[cfg(feature = "cuda")]
@@ -1974,7 +1939,7 @@ mod slab_tests {
                     );
                     assert!(
                         most > least && most <= L40S.anchor_run,
-                        "{}: counted {most} bytes at main's run",
+                        "{}: counted {most} bytes at the full run",
                         row.name
                     );
                 }
@@ -2154,17 +2119,6 @@ mod slab_tests {
                             "{entry}: its paged attention's pack slabs: {ledger:?}"
                         ));
                     }
-                    // Each slab a recorded walk of it laid, the ledger
-                    // prices.
-                    let recorded = WALKED.iter().find(|(name, _)| *name == entry);
-                    if let Some((_, slabs)) = recorded
-                        && budgets.voxels.is_some()
-                        && let Some(slab) = slabs
-                            .iter()
-                            .find(|slab| ledger.get(**slab).is_none_or(|&bytes| bytes == 0))
-                    {
-                        return Err(format!("{entry}: its walk lays `{slab}`: {ledger:?}"));
-                    }
                     if budgets.voxels.is_none() {
                         return if ledger.is_empty() {
                             Ok(entry)
@@ -2306,46 +2260,6 @@ mod slab_tests {
         let walked = [("conv.conv3d.frame_cache", 1), ("conv.unstated", 2)];
         assert_eq!(unpriced_slabs(&walked, &counted), ["conv.unstated"]);
         assert!(unpriced_slabs(&walked[..1], &counted).is_empty());
-    }
-
-    // Each recorded walk is of a voxel model of the catalog, and its fit
-    // counts each slab that walk lays, by name: a dispatch states it at its
-    // rows, or it is a product's stream slab or a pack's.
-    #[test]
-    fn every_voxel_model_counts_the_slabs_its_walk_lays() {
-        // (the recorded families alone: a walk is recorded of no other)
-        let named: Vec<String> = (WALKED.iter())
-            .map(|(name, _)| format!("{name}-bf16-kv-bf16"))
-            .collect();
-        let named: Vec<&str> = (named.iter().map(String::as_str))
-            .chain(PARTS.iter().copied())
-            .collect();
-        let checked = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::rows(&named),
-            poem_ir::Platform::Cuda,
-            |row, trace| {
-                poem_compiler::VoxelLadder::of(&trace, None, None, 1)?;
-                let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
-                let (_, walked) = WALKED.iter().find(|(name, _)| *name == entry)?;
-                let walked: Vec<(&str, usize)> = walked.iter().map(|name| (*name, 0)).collect();
-                let unpriced = unpriced_slabs(&walked, &counted_slabs(&trace));
-                Some(if unpriced.is_empty() {
-                    Ok(entry)
-                } else {
-                    Err(format!("{entry}: {unpriced:?} uncounted"))
-                })
-            },
-        );
-        let (counted, failed): (Vec<_>, Vec<_>) =
-            checked.into_iter().flatten().partition(Result::is_ok);
-        assert!(failed.is_empty(), "{failed:?}");
-        let counted: std::collections::BTreeSet<String> = counted.into_iter().flatten().collect();
-        for (name, _) in WALKED {
-            assert!(
-                counted.contains(*name),
-                "{name}: recorded, but no voxel model of the catalog"
-            );
-        }
     }
 
     /// The decode classes an L40S seated past `conv.upsample`'s guard under

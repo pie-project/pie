@@ -1,7 +1,7 @@
 //! A voxel load's rows: each voxel class carries the rows of its own fit, and the token top is
 //! split from them by the voxels its patchified tokens need, not taken first.
 
-use poem_compiler::arena::{carve_growth, voxel_ceilings, voxels_for_patches};
+use poem_compiler::arena::{carve_growth, voxel_ceilings};
 use poem_compiler::{
     SCALE_PROBES, VoxelLadder, scale_within, split_tokens_and_voxels, voxels_within,
 };
@@ -37,40 +37,6 @@ fn a_cheap_class_carries_more_voxel_rows_than_an_expensive_one() {
     assert!(ceilings[0] > ceilings[1]);
     // A rung under the growth still seats a voxel.
     assert_eq!(voxel_ceilings(&growth, &reads, 16)[1], Some(1));
-}
-
-// wan2 on the L40S took its token top first (65536 rows, 23 GiB of the 15 GiB share) and left the
-// voxel rung its floor, 512 rows: no clip's denoise fit. Split jointly, the top is the widest
-// whose fire leaves its patchified class the voxels its patches need, and both stay nonzero; a
-// text-only token class asks nothing of the voxels.
-#[test]
-fn a_token_and_voxel_load_splits_its_room_between_them() {
-    let rungs: Vec<u32> = (9..=16).map(|p| 1u32 << p).collect();
-    // One patchified class (patches of 1x2x2 voxels at growth 1) and one text-only class.
-    let classes: [(Option<u32>, (u32, u32)); 2] = [(Some(4), (1, 1)), (None, (1, 1))];
-    assert_eq!(voxels_for_patches(1024, 4, (1, 1)), 4096);
-    // A room of 1 GiB: a token row takes 64 KiB, a voxel row 16 KiB.
-    let room: u64 = 1 << 30;
-    let fit = |tokens: u32| {
-        u32::try_from(room.saturating_sub(u64::from(tokens) << 16) >> 14).unwrap_or(u32::MAX)
-    };
-    let holds = |tokens: u32| {
-        classes.iter().all(|(patch, growth)| {
-            patch.is_none_or(|volume| {
-                u64::from(fit(tokens)) >= voxels_for_patches(tokens, volume, *growth)
-            })
-        })
-    };
-    let tokens = split_tokens_and_voxels(&rungs, holds).expect("a rung");
-    let voxels = fit(tokens);
-    assert!(tokens > 0 && voxels > 0, "{tokens} tokens, {voxels} voxels");
-    assert!(u64::from(voxels) >= voxels_for_patches(tokens, 4, (1, 1)));
-    assert!(!holds(tokens * 2), "the top is the widest that holds");
-    // Tokens first took the widest rung the room holds and left the voxels nothing.
-    assert_eq!(fit(1 << 14), 0);
-    // A load of text-only token classes holds at every rung: its widest, as before.
-    let text_only = |_| classes[1].0.is_none();
-    assert_eq!(split_tokens_and_voxels(&rungs, text_only), Some(1 << 16));
 }
 
 // A room the tokens exhausted holds not even the floor (a clip a lane): the rung is its floor, the

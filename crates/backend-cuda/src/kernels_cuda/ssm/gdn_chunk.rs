@@ -910,16 +910,12 @@ mod tests {
     /// ledger counts of it ([`stated_scratch`] on [`gdn_device`]): a size-
     /// only walk of a fire of `n` rows and of a fire short enough to scan in
     /// order (its lanes no more than its rows), each slab at the most either
-    /// asks. haru's widths (16 key
-    /// heads, 32 value heads, 128 wide), its audio part's extended run on
-    /// an L40S (77936 rows of 512 lanes) among them; its output f32, and
+    /// asks. A speech trunk's widths (16 key heads, 32 value heads, 128
+    /// wide), and an extended run of 77936 rows of 512 lanes among them; its output f32, and
     /// bf16 as a load narrowing it holds it.
     #[test]
+    #[ignore = "it walks a fire on a CUDA card: run it with `--ignored` where one is"]
     fn a_scan_lays_what_its_ledger_counts_on_this_card() {
-        if !crate::device::present() {
-            eprintln!("no device: skipping");
-            return;
-        }
         let mut device = crate::device::Context::bind(0, None).expect("a device context");
         let (major, minor) = device.capability();
         let measured = crate::chip::facts(

@@ -662,9 +662,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // over voxel clips state at its voxel rung) and the launches its
     // compiled plan issues; the compile's error where it does not compile.
     let (device_info, toggles) = (device.device(), device.toggles());
-    // The run the unfused leg's products are laid at a stream: main's
+    // The run the unfused leg's products are laid at a stream: the full
     // (`gemm::UNFUSED_BYTES`), halved toward `gemm::ANCHOR_WORKING_BYTES`
-    // only where the voxel fit's own plan would otherwise refuse the card.
+    // only where the stated plan would otherwise refuse the card.
     let most_run = crate::kernels_cuda::linear::gemm::UNFUSED_BYTES as u64;
     let anchor_run = std::sync::atomic::AtomicU64::new(most_run);
     let kernels = kernels_of(&device, most_run);
@@ -673,10 +673,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         ..kernels
     };
     let snapshots = snapshots_of(&boot.trace, &device);
-    // (`net`: the scratch main counts, [`net::voxel_scratch`], for the
-    // net's fit; to be deleted with it in 5b). The fit asks one fire's
+    // (`net`: the scratch the uniform fit counts, [`net::voxel_scratch`]).
+    // The fit asks one fire's
     // working set many times over at the same tokens and class rows (the
-    // floor, the rungs, the share, the room left, the net's): each is
+    // floor, the rungs, the share, the room left, the uniform fit's): each is
     // laid once, remembered by what it is laid of; each pack call its
     // ledger asks, once at each rows it is asked at; and the side streams'
     // arena, the same at each top past their rows, once at each rows.
@@ -733,11 +733,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // formats), the readout's indices (eight bytes a lane and row), the
         // recurrences' extended run (`store::rs::extended_run_bytes`). The
         // graph bodies are not counted: both plans arm the same bodies, out
-        // of the same room. The inputs' reserve and the lane arenas (a few hundred MiB) are laid after the fit from what it
-        // does not know, alike for both plans, and are not counted. The
-        // voxel fit's own plan is sized beside them; the uniform plan keeps
-        // main's working set, and only what it is compared by drops by
-        // them.
+        // of the same room. The inputs' reserve and the lane arenas (a few
+        // hundred MiB) are laid after the fit from what it does not know,
+        // alike for both plans, and are not counted. The stated plan is
+        // sized beside them; the uniform plan keeps its working set, and
+        // only what it is compared by drops by them.
         let extras = if derive_voxels {
             fit_extras(&boot.trace, &compiled, budget.max_lanes, tokens)
                 .map_err(|e| e.to_string())?
@@ -756,7 +756,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 "[arm-trace] fit term at {tokens} tokens ({}, {} rows): arena {} MiB, scratch {} \
                  MiB, attention {} MiB, index scores {} MiB, windowed {} MiB, extras {} MiB, \
                  seat {} MiB",
-                if net { "uniform" } else { "own" },
+                if net { "uniform" } else { "stated" },
                 voxels.as_ref().map_or(0, |ladder| ladder.max_voxels),
                 arena >> 20,
                 scratch >> 20,
@@ -810,12 +810,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // room the card has after the weight tier. The bodies are priced when
     // they arm, ahead of the cache rows' fill (`store::holds`), and a card
     // that holds none of them past the rung is refused there by name.
-    // (`net`: the top main fits, beside the scratch it counts)
+    // (`net`: the uniform fit's top, beside the scratch it counts)
     // A voxel load whose tokens a fire may cut (one keeping a kv or state
     // cache, its prompt fired over as many fires as it takes) gains little
     // from a top past what its lanes prefill together, and every row of it
     // costs the arena, the scratch and twice the recurrences' replay. Its
-    // own plan takes the top a token load of the same profile and model
+    // stated plan takes the top a token load of the same profile and model
     // gets (the profile's fire top, else the estimate), floored where the
     // classes are known by what no fire cuts ([`cut_top`]). A load keeping
     // no cache fires each request whole and keeps the widest rung the room
@@ -824,8 +824,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let top_of = |net: bool| -> Result<(u32, Option<crate::top::Weighed>, u64, u64, String)> {
         let (mut after_weights, mut banks, mut room_line) =
             (after_weights, banks, room_line.clone());
-        // (the net's lines said under its span, apart from the load's own)
-        let _net = net.then(|| tracing::info_span!("net").entered());
+        // (the uniform fit's lines said under its span, apart from the stated fit's)
+        let _net = net.then(|| tracing::info_span!("uniform").entered());
         let weighed;
         let tokens = {
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
@@ -897,7 +897,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 device.name(),
                 &counts,
             );
-            // (the voxel fit's own plan of a load whose tokens a fire may
+            // (the stated plan of a load whose tokens a fire may
             // cut takes its top as a token load does, [`cut_top`])
             let stated_top = if !net && cuts {
                 (engine.fire_rows > 0).then_some(engine.fire_rows)
@@ -1019,14 +1019,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             None => Ok(tokens),
         }
     };
-    // The net, to be deleted in 5b ([`net`]): main's fit as main makes it,
-    // its top beside the scratch it counts and every voxel class at the one
-    // rung of rows `R` that fits beside it. A load whose own fit serves less
+    // The uniform fit ([`net`]): its top beside the scratch it counts and
+    // every voxel class at the one rung of rows `R` that fits beside it. A load whose stated fit serves less
     // on anything a request can be refused on, or refuses, is served this.
     // (the tops weigh their fires on the card, so they are weighed in turn;
     // the fits below are the host's alone, side by side: [`beside`])
     let (net_top, mut own_top) = (derive_voxels.then(|| top_of(true)), top_of(false));
-    // A stated size the own plan would lose at main's run (it refuses the
+    // A stated size the stated plan would lose at the full run (it refuses the
     // card) is kept, where it can be, at the widest narrower run that holds
     // it, no narrower than the least (`gemm::ANCHOR_WORKING_BYTES`).
     if derive_voxels {
@@ -1039,8 +1038,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         match &own_top {
             Ok(_) if run < most_run => tracing::info!(
-                "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the voxel \
-                 fit's own plan refuses the card at any wider run",
+                "the unfused products are laid in runs of {} MiB a stream, not {} MiB: the \
+                 stated fit refuses the card at any wider run",
                 run >> 20,
                 most_run >> 20,
             ),
@@ -1055,7 +1054,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         None => None,
     };
-    // (the load's own fit refusing where main's fits: why, said with the net)
+    // (the stated fit refusing where the uniform fit fits: why, said with it)
     let mut refused_own: Option<String> = None;
     let (tokens, weighed, after_weights, banks, room_line) = match (own_top, &net_top) {
         (Ok(top), _) => top,
@@ -1215,7 +1214,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     } else {
         tokens
     };
-    // (the text the own fit's whole lane rides at, once it is fitted)
+    // (the text the stated fit's whole lane rides at, once it is fitted)
     let own_riding = std::sync::atomic::AtomicU64::new(0);
     let own_fit = || -> Result<(u32, Option<poem_compiler::VoxelLadder>, Vec<VoxelClass>, Vec<_>)> {
     if let Some(why) = &refused_own {
@@ -1224,14 +1223,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     let (fitted_classes, uncut, stated_lengths, staged, passes, text, bounds) =
         classes_at(tokens)?;
     let lengths = texts(&stated_lengths);
-    // Main's seat (`main_seat`): every class at the one rung of rows they
+    // The uniform seat (`uniform_seat`): every class at the one rung of rows they
     // all fit together beside the asked top. It ranks right after the hard
     // floor: each class is held to it, a stated one to its need where that
     // is less, before any share or wider top takes the room, so nothing a
     // load served before the classes' own fits is lost through any class.
     let fitted_classes = match voxels.as_ref() {
         Some(ladder) if derive_voxels && !fitted_classes.is_empty() => {
-            let seat = main_seat(voxels_room(), ladder, |at| {
+            let seat = uniform_seat(voxels_room(), ladder, |at| {
                 let at = Some(at.clone());
                 working(tokens, &at).saturating_add(seat_of(tokens, &at))
             });
@@ -1365,7 +1364,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // seats at that rung, and one sequence at the served context;
             // where nothing is missing, nothing moves.
             // (A lane whose tokens its program does not bound has no whole
-            // to seat: its top and share are not tied, 5b.)
+            // to seat: its top and share are not tied.)
             let whole_at = |rung: u32| voxel_bytes(rung, ladder, &rows_of(&at_share(LANE_SCALE), rung));
             let lanes = u64::from(crate::window::lane_capacity(boot.budget.max_lanes));
             // (never under one sequence at the served context, which the
@@ -1720,12 +1719,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         };
         (voxels, slots, served)
     };
-    // The net's fit (main's): every voxel class at the one rung of rows `R`
-    // that fits beside main's top, its working set at the scratch main
+    // The uniform fit: every voxel class at the one rung of rows `R`
+    // that fits beside the uniform top, its working set at the scratch it
     // counts, no input seated past what its program states.
     let net_fit = |(tokens, after_weights): (&u32, &u64)| -> Result<_> {
         {
-            let _net = tracing::info_span!("net").entered();
+            let _net = tracing::info_span!("uniform").entered();
             let (classes, _, lengths, _, silent_passes, text, bounds) = classes_at(*tokens)?;
             let lengths = texts(&lengths);
             let share = after_weights / 100 * u64::from(engine.working_set_percent);
@@ -1740,19 +1739,19 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 net_working(*tokens, &at).saturating_add(seat_of(*tokens, &at))
             })
             .min((bounds.iter().copied().filter(|&b| b < u32::MAX).max()).unwrap_or(u32::MAX));
-            // (what main's fire lays of its scratch, counted or not: the
-            // load's ledger at main's top and rows)
+            // (what the uniform plan's fire lays of its scratch, counted or not: the
+            // load's ledger at the uniform top and rows)
             let at = Some(bounded(ladder.at(rows), &bounds, &classes));
             let counted = net_working(*tokens, &at);
-            // (and the extras both plans take once armed, which main's
+            // (and the extras both plans take once armed, which the uniform fit's
             // working set does not count: what it is compared by is what
-            // main really leaves, its bodies held 0)
+            // the uniform plan really leaves, its bodies held 0)
             let extras = laid_by(*tokens, &at, true).map_or(0, |(.., extras)| extras);
             let laid = match working(*tokens, &at) {
                 u64::MAX => counted.saturating_add(extras),
                 laid => laid,
             };
-            // (main's lane carries its text whole beside its patches: the
+            // (the uniform plan's lane carries its text whole beside its patches: the
             // most its denoiser's input states, else the context)
             let text_rows = lane_text(lengths.as_deref(), &silent_passes, text, boot.context);
             let (voxels, slots, mut served) = served_of(
@@ -1765,10 +1764,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 Some(boot.context),
                 text_rows,
             );
-            // (what the pool takes of main's plan: its claim, as main's
+            // (what the pool takes of the uniform plan: its claim, as the uniform fit's
             // own pool step sees it, before the scratch it leaves uncounted)
             let claimed = served.room.saturating_sub(extras);
-            served.room = net::left_by_main(served.room, laid, counted);
+            served.room = net::left_by_uniform(served.room, laid, counted);
             let stated: Vec<(String, u32)> = (silent_passes.iter())
                 .filter_map(|pass| pass.stated.clone())
                 .collect();
@@ -1777,7 +1776,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 .extend(net::whole_readings(&stated, *tokens));
             // What fewer pages could turn away ([`net::pages_bar`]): a
             // picture's prompts, its texts' lengths summed (each stated, or
-            // the context), a clip; else main's sequences at the context.
+            // the context), a clip; else the uniform plan's sequences at the context.
             // (the longest text a lane reads, which a plan cut short of it
             // holds no request of: its prompts, each stated or the context)
             let prompt = (picture_prompts(lengths.clone(), text, boot.context))
@@ -1785,8 +1784,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 .unwrap_or(boot.context);
             let picture = picture_of(picture_prompts(lengths, text, boot.context).as_deref())?;
             let sequences = sequence(boot.context)?.saturating_mul(u64::from(slots));
-            // (what main's plan seats a lane of each stated input, told its
-            // drivers where the net is taken, as the load's own plan is)
+            // (what the uniform plan seats a lane of each stated input, told its
+            // drivers where the uniform fit is taken, as the stated plan is)
             let class_rows: Vec<u32> = voxels.as_ref().map_or_else(Vec::new, |ladder| {
                 let count = classes.iter().map(|c| c.class + 1).max().unwrap_or(0);
                 (0..count)
@@ -1797,7 +1796,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     })
                     .collect()
             });
-            let seated = net::main_seated(
+            let seated = net::uniform_seated(
                 &classes,
                 &class_rows,
                 *tokens,
@@ -1825,7 +1824,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             .map(|(tokens, _, after_weights, ..)| || net_fit((tokens, after_weights))),
         own_fit,
     );
-    // An input stating its largest (`most`, `made_for`) the own plan does
+    // An input stating its largest (`most`, `made_for`) the stated plan does
     // not seat whole at the full run is seated whole, where a narrower run
     // does it, at the widest that does; where none does, the run stays
     // full (a size not reached either way costs no runs). The top stays.
@@ -1937,7 +1936,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // (and the text a seated lane rides at beside its patches)
     // Each rank fits by its own room, and the ranks of a group agree on
     // no choice between the fits: a group's ranks take the uniform fit
-    // without comparing, each by its own room, as main's ranks do.
+    // without comparing, each by its own room, as a token load's ranks do.
     let across = boot.world.size > 1 || boot.expert.size > 1;
     let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
         (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
@@ -1958,7 +1957,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 r,
                 net_voxels,
                 net_slots,
-                main,
+                uniform,
                 picture,
                 sequences,
                 silent_passes,
@@ -1986,13 +1985,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             };
             let bar = net::pages_bar(picture, ours.clips, tokens, lane, sequences);
             tracing::info!(
-                "the voxel fit serves {ours:?}; main's (the net, {r} rows a class) {main:?}; \
+                "the stated fit serves {ours:?}; the uniform fit ({r} rows a class) {uniform:?}; \
                  the cache room's bar {} MiB",
                 bar >> 20
             );
-            let main_held = held(net_tokens, &net_voxels, claimed)?;
+            let uniform_held = held(net_tokens, &net_voxels, claimed)?;
             let own_held = held(tokens, &voxels, ours.room)?;
-            let seats = net::seats(Some(own_held), main_held, prompt);
+            let seats = net::seats(Some(own_held), uniform_held, prompt);
             // (why the other fit lost: it starts no server, or holds less of
             // the prompt)
             let short = |held: u32,
@@ -2018,21 +2017,21 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     )
                 })
             };
-            if seats == net::Seats::Main {
+            if seats == net::Seats::Uniform {
                 tracing::warn!(
-                    "the voxel fit is not taken: {}; this load is served main's fit (the net), \
+                    "the stated fit is not taken: {}; this load is served the uniform fit, \
                      every voxel class at {r} rows beside a {net_tokens} token top, one sequence \
-                     at a {main_held}-token context",
+                     at a {uniform_held}-token context",
                     short(own_held, ours.room, tokens, &voxels)?,
                 );
                 (
                     net_tokens, net_voxels, net_slots, net_seated, true, net_text,
                 )
-            } else if seats == net::Seats::Ours {
+            } else if seats == net::Seats::Stated {
                 tracing::warn!(
-                    "main's fit (the net) is no candidate: {}; this load is served its own fit, \
+                    "the uniform fit is no candidate: {}; this load is served the stated fit, \
                      one sequence at a {own_held}-token context",
-                    short(main_held, claimed, net_tokens, &net_voxels)?,
+                    short(uniform_held, claimed, net_tokens, &net_voxels)?,
                 );
                 (tokens, voxels, slots, seated, false, riding)
             } else if seats == net::Seats::Neither {
@@ -2040,8 +2039,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 return Err(Fault::Card(format!(
                     "{room_line}: neither fit leaves the pool what one working set takes of it \
                      to start: one sequence at a {context}-token context takes {} MiB ({} \
-                     chunks, in {} MiB map units), and the load's own fit leaves {} MiB beside \
-                     its {tokens}-token top, main's {} MiB; {}{} MiB more of the card seats it",
+                     chunks, in {} MiB map units), and the stated fit leaves {} MiB beside \
+                     its {tokens}-token top, the uniform fit's {} MiB; {}{} MiB more of the card seats it",
                     mib(set.bytes),
                     set.chunks,
                     mib(unit),
@@ -2068,12 +2067,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         .collect();
                     Some(format!(
                         "{} fire a token pass whole stating neither its lanes nor its length, which \
-                     its {tokens} token top, under main's {net_tokens}, could refuse",
+                     its {tokens} token top, under the uniform fit's {net_tokens}, could refuse",
                         classes.join(", ")
                     ))
                 } else if silent.is_empty() {
-                    net::worse(&ours, &main, bar)
-                        .map(|lower| format!("it serves less than main's: {lower}"))
+                    net::worse(&ours, &uniform, bar)
+                        .map(|lower| format!("it serves less than the uniform fit: {lower}"))
                 } else {
                     Some(format!(
                         "its program states no rows a lane of {}, so what a request is refused on \
@@ -2085,8 +2084,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     None => (tokens, voxels, slots, seated, false, riding),
                     Some(lower) => {
                         tracing::warn!(
-                            "the voxel fit is not taken: {lower}; this load is served main's fit \
-                         (the net), every voxel class at {r} rows beside a {} token top",
+                            "the stated fit is not taken: {lower}; this load is served the uniform fit, \
+                         every voxel class at {r} rows beside a {} token top",
                             net_tokens
                         );
                         (
@@ -2100,11 +2099,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             Err(Fault::Card(why)),
             Some((r, net_voxels, net_slots, .., net_seated, claimed, _, net_text)),
         ) => {
-            let main_held = held(net_tokens, &net_voxels, claimed)?;
-            if net::seats(None, main_held, boot.context) == net::Seats::Neither {
+            let uniform_held = held(net_tokens, &net_voxels, claimed)?;
+            if net::seats(None, uniform_held, boot.context) == net::Seats::Neither {
                 let (context, set) = least(net_tokens, &net_voxels)?;
                 return Err(Fault::Card(format!(
-                    "{why}; and main's fit (the net) leaves the pool {} MiB, under the {} MiB \
+                    "{why}; and the uniform fit leaves the pool {} MiB, under the {} MiB \
                      one sequence at a {context}-token context takes of it to start ({} chunks, \
                      in {} MiB map units); {}{} MiB more of the card seats it",
                     mib(claimed),
@@ -2120,8 +2119,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 )));
             }
             tracing::warn!(
-                "the voxel fit refuses this card where main's fits ({why}); this load is \
-                 served main's fit (the net), every voxel class at {r} rows beside a {} \
+                "the stated fit refuses this card where the uniform fit fits ({why}); this load is \
+                 served the uniform fit, every voxel class at {r} rows beside a {} \
                  token top",
                 net_tokens
             );
@@ -2153,7 +2152,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     // (the classes a seated lane is read by, and the pass no fire cuts:
     // the floor the refit keeps the top to, below)
-    // (none where the uniform fit is taken: it is cut as main's is)
+    // (none where the uniform fit is taken: it is cut as a token load is)
     let read_by = if derive_voxels && voxels.is_some() && !net_taken {
         let (classes, uncut, ..) = classes_at(tokens)?;
         Some((classes, uncut))
@@ -3466,7 +3465,7 @@ impl Shell {
             );
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
-        // (a host build lays no slab: the net changes nothing there)
+        // (a host build lays no slab: which fit is taken changes nothing there)
         #[cfg(not(feature = "device"))]
         let _ = netted;
         // A voxel load lays each slab at what its fit's ledger counts of it,
@@ -3861,8 +3860,8 @@ pub(super) struct Baked {
     /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
     /// the inputs as seated fire a lane; 0 for a load seating none.
     pub(super) least: u32,
-    /// The load is served main's voxel fit, the net's (to be deleted in
-    /// 5b): its slabs are laid as its walk asks, as main lays them.
+    /// The load is served the uniform fit: its slabs are laid as its walk
+    /// asks.
     pub(super) netted: bool,
     /// Whether the routed banks the weight cache takes are held beside the
     /// fires ([`room::beside`]), or streamed, the fires sized in the room
@@ -3914,11 +3913,9 @@ fn widest_seating(most: u64, least: u64, mut seats: impl FnMut(u64) -> bool) -> 
     None
 }
 
-/// `f` of each of `items`, in their order, over the host's threads: each
-/// item's work its own, none shared.
 /// A class a derived voxel rung fits to its own cost: its growth (its
 /// widest voxel value over its input), its floor ([`clip_floor`], raised
-/// to main's seat by [`held_to`]) and,
+/// to the uniform seat by [`held_to`]) and,
 /// where its tokens are patches of its voxels, its patch volume.
 #[derive(Clone, Debug)]
 struct VoxelClass {
@@ -4124,14 +4121,15 @@ fn widest_lane_share(holds: impl Fn(u64) -> bool + Sync) -> u64 {
 
 /// The tokens one fire must hold of a lane seated at `share / LANE_SCALE`
 /// of its stated needs: the patches of every input a class attending
-/// patches reads (one attending only what another reads, none) (`PerToken(n, d)`, `n / d` voxels a token), each at the
+/// patches reads (`PerToken(n, d)`, `n / d` voxels a token; a class
+/// attending only what another reads adds none), each at the
 /// most it states (by id: another reading's of the same name is another)
 /// at the share, all together, as a lane holds its picture and its
 /// references at once; and the pass that is never cut ([`uncut_pass`]),
 /// if more. 0 where a lane's tokens are unbounded: no class attends patches, none
 /// it reads states a most, or one reads an input stating nothing or that
 /// its release states no most (`unbounded()`: a clip of any length; read
-/// as stating nothing until the fit seats such lanes of its own, 5b).
+/// as stating nothing while the fit seats no lane of unbounded length).
 fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
     use poem_exec::feeds::VoxelNeed;
     // (each input a token class reads, at its densest tokens a voxel)
@@ -4156,7 +4154,7 @@ fn lane_tokens(classes: &[VoxelClass], inputs: &[poem_ir::GuestInput], share: u6
     for (id, n, d) in read {
         let rows = inputs.get(id).and_then(|input| input.rows);
         // (one whose release states no most, `unbounded()`, the fit reads
-        // as stating nothing until it seats such lanes of its own, 5b)
+        // as stating nothing while it seats no lane of unbounded length)
         let Some(most) = rows.and_then(poem_ir::RowCount::most) else {
             return uncut_pass(inputs, share);
         };
@@ -4192,7 +4190,7 @@ fn uncut_tokens(classes: &poem_ir::LaneClasses, context: u32) -> u32 {
 /// The rows every voxel class holds at once at one rung, beside the asked
 /// top (`bytes` of a ladder at that rung): what a load seating each class
 /// at one row count, not its own, serves. At least the ladder's clips.
-fn main_seat(
+fn uniform_seat(
     room: u64,
     ladder: &poem_compiler::VoxelLadder,
     bytes: impl Fn(&poem_compiler::VoxelLadder) -> u64,
@@ -4202,15 +4200,9 @@ fn main_seat(
     })
 }
 
-/// The rows a voxel class of growth `(n, d)` is held to before any fit:
-/// for one stating no need, a voxel for each of the `max_clips` clips a
-/// fire carries, grown, so a fire of every clip finds a row for each. A
-/// stated class is held to nothing past its need: a fire whose clips its
-/// rows do not hold goes as fewer clips, more fires (the batcher seats
-/// clips up to the rows a fire of the class holds, and refuses by name a
-/// request whose own clips pass them), so its need is its seat.
 /// What one fire's working set is laid of in a load's fit: its tokens, its
-/// voxel ladder (every field of it), and whether main's scratch is counted.
+/// voxel ladder (every field of it), whether the uniform fit's scratch is
+/// counted, and the run its products' slab is laid at.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LaidKey {
     tokens: u32,
@@ -4248,11 +4240,12 @@ impl LaidKey {
 /// pass, so no fire cuts it, causal or not), and states neither its lanes
 /// (`arm.tokens(lanes = k)`) nor a position table's rows. `rows`: it reads
 /// a row input, a picture's text riding in its denoiser's fire beside the
-/// patches (z_image's `context`); `stated`: the most a row input it reads
+/// patches (a denoiser's `context`); `stated`: the most a row input it reads
 /// states (`rows = most(n)`, `most(n, multiple = m)`), its longest pass,
 /// by name. One stating none
-/// is silent: under a narrower top than main's it could be refused where
-/// main's serves it, unseen by the net.
+/// is silent: under a narrower top than the uniform fit's it could be
+/// refused where the uniform fit serves it, and [`net::worse`] would not
+/// see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WholePass {
     class: usize,
@@ -4340,10 +4333,9 @@ fn riding_rows(lengths: Option<&[u32]>, passes: &[WholePass]) -> u64 {
 }
 
 /// The rows a whole lane's text adds to its fire beside its patches: where
-/// every text encoder is read whole, what [`riding_rows`] counts (flux,
-/// sd35, wan2: their lengths, as before); where one keeps kv
-/// ([`denoiser_text`]: z_image's, krea2's, qwen_image's, flux2's alone,
-/// hunyuan_video's Llama beside its CLIP), the prompts
+/// every text encoder is read whole, what [`riding_rows`] counts (their
+/// stated lengths); where one keeps kv ([`denoiser_text`]: a decoder
+/// encoder alone, or one beside an encoder read whole), the prompts
 /// [`picture_prompts`] counts for one picture, summed: the others'
 /// lengths and its own rows. Nothing where no text rides.
 fn lane_text(
@@ -4368,7 +4360,7 @@ fn lane_text(
 /// and read whole by no pass keeps kv, the most any such input states
 /// (`None` where none states
 /// one). `None` where every text encoder is read whole (its lengths are
-/// the prompt: flux's), or no such class reads text: a program reading
+/// the prompt), or no such class reads text: a program reading
 /// pictures as patches of its own sequence, or none at all. (Which encoder
 /// feeds which row input the trace does not say; one keeping kv at all is
 /// what tells them apart.)
@@ -4414,7 +4406,7 @@ fn denoiser_text(
 /// the rows its denoiser reads ([`denoiser_text`]): the most its row input
 /// states, else the served `context`. A program reading pictures as patches
 /// of its own sequence rides no text in a denoiser's fire: its bar stays
-/// main's sequences at the context.
+/// the uniform plan's sequences at the context.
 fn picture_prompts(
     lengths: Option<Vec<u32>>,
     text: Option<Option<u32>>,
@@ -4462,19 +4454,20 @@ fn riding_beside(
 
 /// The rows a picture's text stating no length keeps beside its patches
 /// where the context's would not seat a whole lane ([`riding_beside`]):
-/// the sequence picture pipelines cut their prompts to (T5's and the Qwen
-/// encoders' `max_sequence_length` of 512 in flux, qwen_image and
-/// z_image), so a prompt they serve is served.
+/// the sequence a picture's text encoder is cut to where it states one (a
+/// `max_sequence_length` of 512 rows, whatever its position table holds),
+/// so a prompt cut to it is served.
 const LEAST_TEXT: u64 = 512;
 
 /// Whether a load firing a pass whole that states no length of it is
-/// served main's fit: where its top is under the longest such pass main's
-/// serves, its top or the context, whichever is less (no lane of main's
-/// holds more rows than the context, kv or not). At that or more, no
-/// request main serves is lost (omnivoice's 512 under main's 65536 and a
-/// 40960 context: main's; qwen_image's 17867 over a 4096 context: ours).
-fn silent_pass_nets(top: u32, main_top: u32, context: u32) -> bool {
-    top < main_top.min(context)
+/// served the uniform fit: where its top is under the longest such pass
+/// the uniform fit serves, its top or the context, whichever is less (no
+/// lane of the uniform fit holds more rows than the context, kv or not).
+/// At that or more, no request the uniform fit serves is lost (a 512 top
+/// under the uniform fit's 65536 and a 40960 context: the uniform fit's; a
+/// 17867 top over a 4096 context: the stated fit's).
+fn silent_pass_nets(top: u32, uniform_top: u32, context: u32) -> bool {
+    top < uniform_top.min(context)
 }
 
 /// The voxel room a lane needing `whole` bytes is seated in, where the
@@ -4485,7 +4478,7 @@ fn silent_pass_nets(top: u32, main_top: u32, context: u32) -> bool {
 /// A picture's guest state binds from the same pool as its prompts, and
 /// its size is its driver's, unknown here: only a shortfall that leaves
 /// the cache practically as it was may be taken from it. A lane missing
-/// more stays short, and the net compares it.
+/// more stays short, and the uniform fit compares it.
 fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u64> {
     let missing = whole.saturating_sub(room);
     (missing > 0 && missing <= room / AS_MUCH && whole <= after_weights.saturating_sub(floor))
@@ -4506,7 +4499,7 @@ const AS_MUCH: u64 = 50;
 /// is seated short of that lane, and a request past what it seats is
 /// refused by name (or tiled, where its program states a tiling).
 /// `u32::MAX` for a class seated none or bound by nothing. Every fit seats
-/// a class within it (the load's, main's in the net, and so the size
+/// a class within it (the stated fit, the uniform fit, and so the size
 /// walk's), and the room a bound leaves goes to the cache.
 fn class_bounds(
     trace: &poem_ir::Trace,
@@ -4657,6 +4650,13 @@ fn bounded(
     ladder.with_class_rows(rows)
 }
 
+/// The rows a voxel class of growth `(n, d)` is held to before any fit:
+/// for one stating no need, a voxel for each of the `max_clips` clips a
+/// fire carries, grown, so a fire of every clip finds a row for each. A
+/// stated class is held to nothing past its need: a fire whose clips its
+/// rows do not hold goes as fewer clips, more fires (the batcher seats
+/// clips up to the rows a fire of the class holds, and refuses by name a
+/// request whose own clips pass them), so its need is its seat.
 fn clip_floor(max_clips: u32, (n, d): (u32, u32), stated: bool) -> u32 {
     if stated {
         return 0;
@@ -4774,8 +4774,8 @@ fn seated_inputs(
 /// A lane's seat of a need of `most` at the share `k / of`: at least one,
 /// and never under `whole` of it. `whole` is the token pass no fire cuts
 /// ([`uncut_tokens`]): every stated input no wider than it, in its own
-/// voxels, is seated whole, whether or not it rides that pass (kokoro's
-/// phonemes do; a small per-lane input that does not is seated whole too,
+/// voxels, is seated whole, whether or not it rides that pass (a speech
+/// model's phonemes do; a small per-lane input that does not is seated whole too,
 /// and the fit charges it whole, so the room still balances). The share
 /// takes only the wider ones (a sentence's frames' samples), so a sentence
 /// the load served before the share is still seated.
@@ -4850,6 +4850,8 @@ fn beside<A: Send, B>(
     })
 }
 
+/// `f` of each of `items`, in their order, over the host's threads: each
+/// item's work its own, none shared.
 fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
@@ -4949,8 +4951,8 @@ pub(super) fn activation_rungs(
 #[cfg(test)]
 mod main_seat_tests {
     use super::{
-        VoxelClass, grown_room, held_to, main_seat, riding_beside, riding_rows, scale_within,
-        split_top, widest_holding,
+        VoxelClass, grown_room, held_to, riding_beside, riding_rows, scale_within, split_top,
+        widest_holding,
     };
     use poem_compiler::{Budget, Budgets, DeviceProfile};
 
@@ -4980,7 +4982,7 @@ mod main_seat_tests {
     /// read whole, so no lengths): one prompt a picture, at the most its row
     /// input states (no more than the context), else the served context.
     /// Lengths an encoder reads whole are taken as they are, and a load
-    /// whose denoiser reads no text has none, its bar main's sequences.
+    /// whose denoiser reads no text has none, its bar the uniform plan's sequences.
     #[test]
     fn a_pictures_prompts_are_the_rows_its_denoiser_reads() {
         use super::picture_prompts;
@@ -5009,10 +5011,10 @@ mod main_seat_tests {
         // (no text rides: a chat reading pictures in its own sequence)
         assert_eq!(picture_prompts(None, None, 4096), None);
         // z_image on the L40S: its encoder keeps 560 MiB a sequence at the
-        // 4096 context (main's 512 of them: 286720 MiB); a 2048² lane is
+        // 4096 context (the uniform fit's 512 of them: 286720 MiB); a 2048² lane is
         // 16384 patches, at most four a 65536-token fire. Its own room,
-        // 12784 MiB, is under main's 13987 but over its pictures' prompts:
-        // it is taken, where main's sequences made it main's.
+        // 12784 MiB, is under the uniform fit's 13987 but over its pictures' prompts:
+        // it is taken, where the uniform plan's sequences made it the uniform fit's.
         let mib = 1u64 << 20;
         let bar = super::net::pages_bar(Some(560 * mib), 512, 65536, 16384, 286720 * mib);
         assert_eq!(bar, 4 * 560 * mib);
@@ -5267,18 +5269,6 @@ mod main_seat_tests {
         assert_eq!(rides(8192, 256, &qwen, 8192), Some(256));
     }
 
-    /// A pass fired whole stating no length of it sends a load to main's
-    /// fit only under the longest main's serves: its top or the context.
-    #[test]
-    fn a_silent_whole_pass_nets_only_a_top_under_mains_and_the_context() {
-        // omnivoice: 512 under main's 65536 and its 40960 context
-        assert!(super::silent_pass_nets(512, 65536, 40960));
-        // qwen_image: 17867 over a 4096 context, under main's 65536
-        assert!(!super::silent_pass_nets(17867, 65536, 4096));
-        assert!(!super::silent_pass_nets(4096, 65536, 4096));
-        assert!(super::silent_pass_nets(4095, 65536, 4096));
-    }
-
     /// A picture's lane short of its whole in the configured share grows
     /// the room by exactly what it misses, from the cache down to its
     /// floor, where that is at most 2% of the room: sdxl on a 24 GB card,
@@ -5381,46 +5371,6 @@ mod main_seat_tests {
         assert_eq!((at.max_voxels, at.class_rows), (1000, vec![1000, 100]));
         let at = super::bounded(ladder, &[u32::MAX, 100], &[class(1, None)]);
         assert_eq!((at.max_voxels, at.class_rows), (100, vec![0, 100]));
-    }
-
-    /// Main seats every class at one rung, the widest all hold together:
-    /// two classes of unequal cost a row (a DiT's latents, a VAE's) at the
-    /// rows a row of both fits, and each is held to it, the costlier too,
-    /// however the classes' own fits would part the room.
-    #[test]
-    fn two_silent_classes_of_unequal_cost_each_hold_mains_seat() {
-        let ladder = poem_compiler::VoxelLadder::new(0, 1);
-        let (cheap, costly, room) = (64u64, 4096u64, 1u64 << 30);
-        let seat = main_seat(room, &ladder, |at| {
-            u64::from(at.max_voxels) * (cheap + costly)
-        });
-        assert!(u64::from(seat) * (cheap + costly) <= room);
-        assert!(u64::from(seat + 1) * (cheap + costly) > room, "{seat}");
-        let held = held_to(&[class(0, None), class(1, None)], seat, 4096, &[]);
-        assert!(held.iter().all(|c| c.floor == seat), "{held:?}");
-    }
-
-    /// A stated class is held to its need where that is under main's seat,
-    /// to main's seat where its need passes it (it grows to the need from
-    /// what is left); a silent class beside a costly stated one holds the
-    /// seat all the same.
-    #[test]
-    fn a_stated_class_holds_the_lesser_of_its_need_and_mains_seat() {
-        let seat = 10_000;
-        let held = held_to(
-            &[
-                class(0, Some(VoxelNeed::PerLane(6_000))),
-                class(1, Some(VoxelNeed::PerLane(1_000_000))),
-                class(2, None),
-            ],
-            seat,
-            4096,
-            &[],
-        );
-        let floors: Vec<u32> = held.iter().map(|c| c.floor).collect();
-        assert_eq!(floors, [6_000, seat, seat]);
-        // the costly need is still its need: held at the seat, grown past it
-        assert_eq!(held[1].rows_needed(4096, 1), Some(1_000_000));
     }
 
     /// A class stating `most(n)` under a voxel for each of a fire's clips,
@@ -5998,7 +5948,7 @@ mod lane_share_tests {
         assert_eq!(tokens(vec![0, 4]), (16800 + 4096) / 4);
         assert_eq!(tokens(vec![0, 2]), 0);
         // a clip of any length (`unbounded()`) states no tokens, as one
-        // stating nothing does, until the fit seats such lanes (5b)
+        // stating nothing does, while the fit seats no such lanes
         assert_eq!(tokens(vec![0, 3]), 0);
         assert_eq!(tokens(vec![3]), 0);
     }
