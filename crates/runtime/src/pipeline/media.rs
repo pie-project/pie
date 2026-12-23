@@ -124,8 +124,8 @@ pub enum RunRefusal {
     },
     /// Row `row` is filled twice.
     Overlap { row: u32 },
-    /// Row `row` is neither a block nor a mark.
-    Gap { row: u32 },
+    /// Its stills' blocks and its marks are `filled` rows, not its `rows`.
+    Count { filled: u64, rows: u32 },
     /// The model places its tokens by M-RoPE, by each still's own grid.
     Mrope,
 }
@@ -138,7 +138,7 @@ impl RunRefusal {
             RunRefusal::Stride { .. } => "StillsStride",
             RunRefusal::PastRun { .. } => "StillsPastRun",
             RunRefusal::Overlap { .. } => "StillsOverlap",
-            RunRefusal::Gap { .. } => "StillsGap",
+            RunRefusal::Count { .. } => "StillsCount",
             RunRefusal::Mrope => "StillsMrope",
         }
     }
@@ -174,9 +174,9 @@ impl std::fmt::Display for RunRefusal {
             RunRefusal::Overlap { row } => {
                 write!(f, "{name}: the run's row {row} is filled twice")
             }
-            RunRefusal::Gap { row } => write!(
+            RunRefusal::Count { filled, rows } => write!(
                 f,
-                "{name}: the run's row {row} is neither a still's block nor a mark"
+                "{name}: the stills' blocks and the marks fill {filled} rows, not the run's {rows}"
             ),
             RunRefusal::Mrope => write!(
                 f,
@@ -258,20 +258,10 @@ impl Run {
         if stills.iter().any(|laid| laid.span.uses_mrope) {
             return Err(RunRefusal::Mrope);
         }
-        let mut filled = vec![false; rows as usize];
-        let mut fill = |row: u64, index: Option<usize>| {
-            let Some(at) = filled.get_mut(row as usize) else {
-                return Err(RunRefusal::PastRun {
-                    index,
-                    end: row + 1,
-                    rows,
-                });
-            };
-            if std::mem::replace(at, true) {
-                return Err(RunRefusal::Overlap { row: row as u32 });
-            }
-            Ok(())
-        };
+        // What the guest states is counted before a row is laid: its
+        // stills' blocks and its marks fill its rows once each, or it is no
+        // run.
+        let mut count = (row_ends.len() as u64).saturating_add(ends.len() as u64);
         for (index, laid) in stills.iter().enumerate() {
             let Some(at) = laid.at else { continue };
             let (h, w) = (laid.span.grid.t * laid.span.grid.h, laid.span.grid.w);
@@ -292,6 +282,31 @@ impl Run {
                     rows,
                 });
             }
+            count = count.saturating_add(u64::from(h) * u64::from(w));
+        }
+        if count != u64::from(rows) {
+            return Err(RunRefusal::Count {
+                filled: count,
+                rows,
+            });
+        }
+        let mut filled = vec![false; rows as usize];
+        let mut fill = |row: u64, index: Option<usize>| {
+            let Some(at) = filled.get_mut(row as usize) else {
+                return Err(RunRefusal::PastRun {
+                    index,
+                    end: row + 1,
+                    rows,
+                });
+            };
+            if std::mem::replace(at, true) {
+                return Err(RunRefusal::Overlap { row: row as u32 });
+            }
+            Ok(())
+        };
+        for (index, laid) in stills.iter().enumerate() {
+            let Some(at) = laid.at else { continue };
+            let (h, w) = (laid.span.grid.t * laid.span.grid.h, laid.span.grid.w);
             for r in 0..h {
                 for c in 0..w {
                     let row = u64::from(at.offset) + u64::from(r) * u64::from(at.stride);
@@ -304,9 +319,6 @@ impl Run {
             .collect();
         for &(row, _) in &marks {
             fill(u64::from(row), None)?;
-        }
-        if let Some(row) = filled.iter().position(|&f| !f) {
-            return Err(RunRefusal::Gap { row: row as u32 });
         }
         marks.sort_unstable();
         Ok(Arc::new(Run {
@@ -677,8 +689,8 @@ mod tests {
         }
         m.validate(rows + 4).expect("a lane's media");
 
-        // Refused by name: a stride under the width, a row filled twice, a
-        // row nothing fills, a still past the run, no still.
+        // Refused by name: a stride under the width, a row filled twice,
+        // blocks and marks short of the run, a still past the run, no still.
         let refused = |stills: Vec<Laid>, ends: &[u32]| {
             Run::stated(rows, stills, &row_ends, ends)
                 .unwrap_err()
@@ -690,7 +702,7 @@ mod tests {
         let mut twice = stills.clone();
         twice[1] = laid(&tile, 0, wide);
         assert_eq!(refused(twice, &[rows - 1]), "StillsOverlap");
-        assert_eq!(refused(stills.clone(), &[]), "StillsGap");
+        assert_eq!(refused(stills.clone(), &[]), "StillsCount");
         let mut past = stills.clone();
         past[2] = laid(&whole, local, base + 2);
         assert_eq!(refused(past, &[rows - 1]), "StillsPastRun");
