@@ -355,6 +355,10 @@ where
     let mut restored_for_room = false;
     // Idle cache gives this bind no more room.
     let mut idle_out = false;
+    // Its waits for room ended, and it was refused again: from the second on
+    // the planner alone says when to go again, which holds it where the same
+    // room refused it before.
+    let mut ended = 0u32;
     loop {
         // Taken before the bind: room given back meanwhile is not lost.
         let watch = room();
@@ -443,6 +447,7 @@ where
             // on any give.
             tracing::debug!(%pid, %error, "a bind waits in the planner for room");
             waits();
+            let watch = watch.filter(|_| ended < 2);
             let freed = async {
                 let Some(mut watch) = watch else {
                     return std::future::pending().await;
@@ -459,6 +464,7 @@ where
                     }
                 }
             };
+            ended = ended.saturating_add(1);
             tokio::select! {
                 // In order, never at random: a seeded run takes the same branch.
                 biased;

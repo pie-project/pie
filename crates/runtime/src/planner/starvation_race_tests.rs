@@ -3094,3 +3094,62 @@ async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
         "its fire gone, it is a victim again"
     );
 }
+
+/// A bind served its room and refused it each time (what it takes and what
+/// the planner counts differ) is sent a few times and then sleeps until the
+/// room changes: a chunk come free, by whatever gave it, has it go again.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_refused_the_room_it_is_served_sleeps_until_the_room_changes() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let pool = Arc::new(BindRoomPool::new(8, 0..0, 64));
+    pool.free.lock().extend([0, 1, 2, 4]);
+    let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
+    let pid = ProcessId::new_v4();
+    planner.register(pid);
+    planner.note_admitted(pid);
+    let sent = Arc::new(AtomicU32::new(0));
+    let (p, tries, gives) = (planner.clone(), sent.clone(), pool.clone());
+    let bind = crate::rt::spawn(async move {
+        loop {
+            p.wait_bind_room(pid, 3, 1, 0)
+                .await
+                .expect("its room stands");
+            tries.fetch_add(1, Ordering::Relaxed);
+            // Refused, and what it had taken given back.
+            gives.gives.fetch_add(1, Ordering::Relaxed);
+            if gives.free.lock().len() > 6 {
+                return;
+            }
+        }
+    });
+    let settle = async || {
+        for _ in 0..200 {
+            planner.poke();
+            crate::rt::yield_now().await;
+        }
+        sent.load(Ordering::Relaxed)
+    };
+    let first = settle().await;
+    assert!((2..=3).contains(&first), "sent {first} times, then sleeps");
+    assert_eq!(settle().await, first, "asleep on the same room");
+    // A finished process, a parked one, a cache let go: chunks come free, or
+    // room inside them, and it goes again each time.
+    for (what, chunk) in [
+        ("a chunk", Some(5)),
+        ("room inside one", None),
+        ("another", Some(6)),
+    ] {
+        let before = sent.load(Ordering::Relaxed);
+        pool.free.lock().extend(chunk);
+        pool.gives.fetch_add(1, Ordering::Relaxed);
+        planner.pages_freed();
+        let after = settle().await;
+        assert!(after > before, "{what} came free and it slept on");
+        assert_eq!(settle().await, after, "{what}: then asleep again");
+    }
+    pool.free.lock().push(7);
+    pool.gives.fetch_add(1, Ordering::Relaxed);
+    planner.pages_freed();
+    settle().await;
+    bind.await.expect("served in the end");
+}
