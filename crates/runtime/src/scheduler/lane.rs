@@ -100,6 +100,17 @@ impl RefusedForRoom {
         }
     }
 
+    /// What a frame's answer leaves of `fires`: fired, they go; sent back
+    /// unfired, before any step ran (refused room at the flush, or by the
+    /// engine for where state lies), they are kept, to go again first.
+    fn answered(&mut self, fires: Vec<SetFire>, result: &LaunchResult) {
+        match result {
+            Ok(_) => self.fired(&fires),
+            Err(refusal) if !refusal.unfired.is_empty() => self.refused(fires),
+            Err(_) => {}
+        }
+    }
+
     fn fired(&mut self, fires: &[SetFire]) {
         for (set, id, _) in fires {
             if let Some(out) = self.sets.get_mut(set) {
@@ -1515,13 +1526,7 @@ impl Lane {
                         // Refused for where state lies, nothing was read or
                         // written: its fires are fired again once the state
                         // moves, so none of their cells is failed.
-                        match &result {
-                            Ok(_) => refused.fired(&fires),
-                            Err(refusal) if refusal.message.starts_with(VM_FLUSH_SHORT) => {
-                                refused.refused(fires);
-                            }
-                            Err(_) => {}
-                        }
+                        refused.answered(fires, &result);
                         if result.as_ref().is_err_and(|refusal| {
                             refusal.placement.is_empty() && refusal.unfired.is_empty()
                         }) {
@@ -2809,6 +2814,40 @@ mod refused_for_room_tests {
             posted.push(f.1);
         }
         assert_eq!(posted, (1..=7).collect::<Vec<_>>());
+    }
+
+    /// A frame the engine refused for where state lies (its chunks to be
+    /// moved first) comes back unfired, as one refused room does: a later
+    /// fire of its set, already with the lane, waits behind it.
+    #[test]
+    fn a_fire_refused_for_placement_holds_its_set_s_later_fires() {
+        let set = sets(1)[0];
+        let mut refused = RefusedForRoom::default();
+        let refusal = LaunchRefusal {
+            message: "placement".into(),
+            placement: vec![3],
+            unfired: vec![crate::engine::StepFire {
+                submission: ::engine::Step {
+                    lanes: vec![::engine::Lane::decode(0, 0, 1, 0)],
+                    attachments: Vec::new(),
+                    media: Vec::new(),
+                    voxels: Vec::new(),
+                    shape: None,
+                },
+                terminal_cells: Vec::new(),
+                completions: Vec::new(),
+                member_lanes: Vec::new(),
+                instances: Vec::new(),
+                fire_stamps: Vec::new(),
+                lane_sets: Vec::new(),
+                shapes: None,
+            }],
+        };
+        refused.answered(vec![fire(set, 1)], &Err(refusal));
+        assert!(
+            refused.behind(&[fire(set, 2)]).is_some(),
+            "2 waits behind 1"
+        );
     }
 
     /// A refused fire that ends another way (its process cancelled, its
