@@ -132,6 +132,12 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(u32::try_from(limits.max_forward_tokens).unwrap_or(u32::MAX))
     }
 
+    async fn max_pass_clips(&mut self) -> Result<u32> {
+        // (the bound a pass's clips are refused past: `pass_media_fits`)
+        let limits = crate::engine::get_spec(0)?.limits;
+        Ok(u32::try_from(limits.max_clips).unwrap_or(u32::MAX))
+    }
+
     async fn max_picture_blocks(&mut self) -> Result<u32> {
         // Where no picture fits, one block: the cut refuses it by name.
         Ok(super::media::picture_blocks().unwrap_or(1))
