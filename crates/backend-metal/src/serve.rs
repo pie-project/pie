@@ -501,8 +501,9 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
 ];
 
 /// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention.
+/// kernel here runs channel attention.
 const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::ImageMarks,
 ];

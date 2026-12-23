@@ -125,6 +125,9 @@ pub struct Scratch {
 
     spatial: Option<Room>,
 
+    /// A relative-position attention's distance tables.
+    distances: Option<Room>,
+
     ple: Vec<PleHash>,
 
     capacity: Vec<u32>,
@@ -382,13 +385,26 @@ impl Scratch {
                 Room::lay(&mut at, floats.div_ceil(4).max(1), 4, Dtype::F32)
             });
 
+        let distances = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Attn(Attn::RelPos { q, chunks, .. }) => {
+                    let q = of(*q)?;
+                    let rows = crate::kernels_metal::attn::rel_pos::table_rows(q.rows, *chunks);
+                    Some((u64::from(rows), u64::from(q.width)))
+                }
+                _ => None,
+            })
+            .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
+            .map(|(rows, width)| Room::lay(&mut 0, rows, width, Dtype::F32));
+
         let union = precast
             .map_or(0, |r| r.at + r.bytes())
             .max(partials.map_or(0, |r| r.at + r.bytes()))
             .max(routed.map_or(0, |r| r.sums.at + r.sums.bytes()))
             .max(register.map_or(0, |r| r.grids.at + r.grids.bytes()))
             .max(index.map_or(0, |r| r.at + r.bytes()))
-            .max(spatial.map_or(0, |r| r.at + r.bytes()));
+            .max(spatial.map_or(0, |r| r.at + r.bytes()))
+            .max(distances.map_or(0, |r| r.at + r.bytes()));
         // A copy carries each gathered row's mask word and mask row where a
         // fire can stage masks (`dispatch::copy`): a row of every key, a
         // whole number of words (`mask::stage`).
@@ -449,6 +465,7 @@ impl Scratch {
             index_keys: keys,
             copy,
             spatial,
+            distances,
             ple,
             capacity: crate::arena::capacities(map),
             routers,
@@ -472,11 +489,17 @@ impl Scratch {
             ]
             .map(Some)
         });
-        [self.precast, self.partials, self.index, self.spatial]
-            .into_iter()
-            .chain(routed)
-            .chain(register)
-            .collect()
+        [
+            self.precast,
+            self.partials,
+            self.index,
+            self.spatial,
+            self.distances,
+        ]
+        .into_iter()
+        .chain(routed)
+        .chain(register)
+        .collect()
     }
 
     /// What a fire takes of this plane, in its buffer's bytes: of each room
@@ -561,6 +584,34 @@ impl Scratch {
             }
             .bind(handles, &self.plane),
         )
+    }
+
+    /// The two halves of `rows` rows of the distance tables' room.
+    pub fn distances(
+        &self,
+        handles: &Handles,
+        rows: u32,
+        width: u32,
+    ) -> Option<Result<[Tensor; 2]>> {
+        let room = self.distances?;
+        if u64::from(rows) * u64::from(width) * 4 > room.bytes() {
+            return None;
+        }
+        let first = Room {
+            rows: rows / 2,
+            width,
+            ..room
+        };
+        let second = Room {
+            at: room.at + first.bytes(),
+            ..first
+        };
+        Some((|| {
+            Ok([
+                first.bind(handles, &self.plane)?,
+                second.bind(handles, &self.plane)?,
+            ])
+        })())
     }
 
     pub fn spatial_moments(

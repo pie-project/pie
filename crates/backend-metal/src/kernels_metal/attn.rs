@@ -4,6 +4,7 @@ pub mod kv_codec;
 pub mod merge;
 pub mod q8;
 pub mod ragged;
+pub mod rel_pos;
 pub mod score;
 pub mod split;
 pub mod voxel;

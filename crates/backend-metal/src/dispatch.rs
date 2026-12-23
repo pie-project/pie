@@ -21,8 +21,7 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<&'static str> {
         matches!(
             op,
             Operation::Attn(
-                Attn::RelPos { .. }
-                    | Attn::Channel { .. }
+                Attn::Channel { .. }
                     | Attn::MlaPaged {
                         selection: None,
                         window: Some(_),
