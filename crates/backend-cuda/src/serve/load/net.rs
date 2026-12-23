@@ -274,7 +274,10 @@ pub(super) fn pages_bar(
 /// deployment seats of it (`seated`, `(input, stated, seated)`) or else
 /// states (a release reading no more loses nothing under either fit). A
 /// class reading a tiled input carries what the lane's share seats of it,
-/// whatever one fire's rows (a lane is read a tile a fire). A class
+/// whatever one fire's rows, where the plan reads it a tile a fire; the
+/// uniform plan reads it whole (`whole`), so there it carries the least of
+/// the input's most and the rows carried, the seat its driver is told
+/// ([`uniform_seated`]). A class
 /// attending patches shares its fire with the `text` rows its lane's
 /// prompt takes beside them ([`super::lane_text`]), so it carries what the
 /// top leaves past those.
@@ -285,6 +288,7 @@ pub(super) fn lane_carries(
     inputs: &[GuestInput],
     seated: &[(usize, RowCount, RowCount)],
     text: u64,
+    whole: bool,
 ) -> Vec<(usize, String, u64)> {
     let patches = u64::from(top).saturating_sub(text);
     classes
@@ -303,7 +307,7 @@ pub(super) fn lane_carries(
                     carries = carries.min(u64::from(most));
                 }
             }
-            if !tiled {
+            if whole || !tiled {
                 let rows = u64::from(rows.get(class.class).copied().unwrap_or(0));
                 carries = carries.min(rows * u64::from(d) / u64::from(n.max(1)));
             }
@@ -764,5 +768,52 @@ mod tests {
             0,
         );
         assert_eq!(seated[0], (0, inputs[0].rows.unwrap(), RowCount::Most(512)));
+    }
+
+    /// The comparison reads a tiled class as the plan serves it: the
+    /// uniform plan reads the input whole, so its lane is what one fire's
+    /// rows carry (z_image on a 32 GB card: 808563 rows of a class growing
+    /// 64 a latent carry 12633 latents, short of a 16384 latent tile, and
+    /// the driver is told so); the stated plan reads it a tile a fire, so
+    /// its lane is the most it seats.
+    #[test]
+    fn a_tiled_class_carries_what_its_plan_reads_of_it() {
+        let input = GuestInput {
+            name: String::new(),
+            rows: Some(RowCount::Tiled {
+                most: 65536,
+                tile: 16384,
+            }),
+            lanes: None,
+            grid: None,
+        };
+        let classes = [VoxelClass {
+            growth: (64, 1),
+            ..class(
+                0,
+                Some(VoxelNeed::Tiled {
+                    most: 65536,
+                    tile: 16384,
+                }),
+                vec![0],
+            )
+        }];
+        let inputs = [input];
+        let carries =
+            |whole| super::lane_carries(&classes, &[808563], 65536, &inputs, &[], 0, whole)[0].2;
+        assert_eq!(carries(true), 12633);
+        assert_eq!(carries(false), 65536);
+        // the input's most bounds a uniform lane whose rows carry more
+        let lane = super::lane_carries(&classes, &[8 << 20], 65536, &inputs, &[], 0, true);
+        assert_eq!(lane[0].2, 65536);
+        // as the uniform plan seats it, so its driver refuses a larger one
+        let seated = super::uniform_seated(&classes, &[808563], 65536, &inputs, 0);
+        assert_eq!(
+            seated[0].2,
+            RowCount::Tiled {
+                most: 12633,
+                tile: 12633
+            }
+        );
     }
 }

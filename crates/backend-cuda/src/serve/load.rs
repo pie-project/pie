@@ -1746,7 +1746,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     })
                     .collect()
             });
-            let lanes = net::lane_carries(classes, &rows, tokens, &boot.trace.inputs, seated, text);
+            // (the uniform plan reads a tiled input whole: `seat` is its context)
+            let lanes = net::lane_carries(
+                classes,
+                &rows,
+                tokens,
+                &boot.trace.inputs,
+                seated,
+                text,
+                seat.is_some(),
+            );
             let served = net::Served {
                 readings: net::readings(
                     classes,
