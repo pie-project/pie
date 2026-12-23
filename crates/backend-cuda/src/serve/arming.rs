@@ -568,6 +568,7 @@ impl Shell {
         #[cfg(not(feature = "rocm"))]
         if !fp.kernels.is_empty() || !fp.calls.is_empty() {
             crate::kernels_cuda::sizing::validate_footprint(&fp)?;
+            crate::kernels_cuda::sizing::reserve_local(&fp, true)?;
         }
         #[cfg(feature = "rocm")]
         let _ = fp;
