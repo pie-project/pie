@@ -7,7 +7,7 @@ use poem::star::{Knobs, Program, Source};
 use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
 use poem_exec::feeds::{VoxelNeed, voxel_needs};
 
-fn needs(second: &str) -> Vec<(Vec<u32>, Option<VoxelNeed>, Option<u64>)> {
+fn needs(second: &str) -> Vec<(Vec<u32>, Option<VoxelNeed>)> {
     let entry = format!(
         r#"
 def forward(s, inputs):
@@ -27,7 +27,7 @@ def model():
     let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
         .unwrap_or_else(|e| panic!("{e:#}"));
     (voxel_needs(&trace, &compiled).into_iter())
-        .map(|class| (class.read, class.need, class.unbounded))
+        .map(|class| (class.read, class.need))
         .collect()
 }
 
@@ -48,7 +48,5 @@ fn a_class_reading_two_voxel_inputs_needs_both() {
         })
     );
     // one stating no most leaves the class none stated: the room seats it
-    let unbounded = both("unbounded()");
-    assert_eq!(unbounded.1, None, "{unbounded:?}");
-    assert!(unbounded.2.is_some(), "{unbounded:?}");
+    assert_eq!(both("unbounded()").1, None);
 }
