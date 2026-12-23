@@ -166,15 +166,7 @@ fn a_frame_is_capped_to_the_blocks_the_engine_reads_of_one_picture() {
 fn a_page_is_cut_and_spelled_as_the_processors_cut_and_spell_it() {
     let granite = vision_of("turns/granite_docling").unwrap();
     let tiles = granite.tiles.clone().unwrap();
-    let unlimited = Tiles {
-        side: 640,
-        least: 2,
-        most: 32,
-        per_side: 32,
-        from: 640,
-        spread: None,
-        spelling: tiles.spelling.clone(),
-    };
+    let unlimited = vision_of("turns/unlimited_ocr").unwrap().tiles.unwrap();
     // `(columns, rows)` of transformers' `GraniteDoclingImageProcessor`
     // (the release's config) and `UnlimitedOcrImageProcessor`.
     for (h, w, cut, by_unlimited) in [
@@ -222,4 +214,22 @@ fn a_page_is_cut_and_spelled_as_the_processors_cut_and_spell_it() {
          <fake_token_around_image><row_2_col_3><image>\n\n<fake_token_around_image>\
          <global-img><image><fake_token_around_image>"
     );
+}
+
+/// Unlimited-OCR's run of a page of 2 x 3 tiles, as the release's `infer`
+/// tokenizes and its model fills it: the tiles' 20 rows of 30 blocks and a
+/// newline, then the base view's 16 rows of 16 and a newline, then the
+/// separator.
+#[test]
+fn a_page_s_tiles_and_its_whole_are_one_mosaic() {
+    let mosaic = Mosaic::of(2, 3, (10, 10), (16, 16));
+    let (tiles, base) = (20 * (3 * 10 + 1), 16 * (16 + 1) + 1);
+    assert_eq!(mosaic.rows, tiles + base);
+    // Tile (1, 2) starts on the mosaic's eleventh row, its third tile.
+    assert_eq!(mosaic.laid[5], (10 * 31 + 20, 31));
+    assert_eq!(mosaic.laid[6], (tiles, 17));
+    assert_eq!(mosaic.row_ends.len(), 20 + 16);
+    assert_eq!(mosaic.row_ends[..2], [30, 61]);
+    assert_eq!(mosaic.row_ends[20], tiles + 16);
+    assert_eq!(mosaic.ends, [tiles + base - 1]);
 }
