@@ -3101,7 +3101,7 @@ kernel(
     ],
 )
 
-# 16. fused.index_rope (`index/index.cu` — in-place Q rotation)
+# 16. fused.index_rope (`index/index.cu` — Q rotation, in place or apart)
 def _fused_index_rope(call, dev):
     if call.dtype("positions") != dtype.i32:
         return None
@@ -3125,6 +3125,7 @@ def _fused_index_rope(call, dev):
         block = [block, 1, 1],
         args = [
             OUT("q_out", offset = False),
+            IN("q", offset = False),
             IN("positions", offset = False),
             i32_val(heads),
             i32_val(head_dim),
@@ -3146,7 +3147,7 @@ kernel(
     ],
 )
 
-# 17. fused.index_layernorm_rope (`index/index.cu` — in-place K layernorm + rotation)
+# 17. fused.index_layernorm_rope (`index/index.cu` — K layernorm + rotation, in place or apart)
 def _fused_index_layernorm_rope(call, dev):
     if call.dtype("positions") != dtype.i32 or call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
         return None
@@ -3170,6 +3171,7 @@ def _fused_index_layernorm_rope(call, dev):
         block = [block, 1, 1],
         args = [
             OUT("k_out", offset = False),
+            IN("k", offset = False),
             IN("weight", offset = False),
             IN("bias", offset = False),
             IN("positions", offset = False),

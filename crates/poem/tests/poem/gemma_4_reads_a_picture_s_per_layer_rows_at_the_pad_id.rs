@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::{BinaryOp, Def, Elemwise, Operands, Operation, Platform, Trace, ValueId};
+use poem_ir::{BinaryOp, Def, Elemwise, Gather, Operands, Operation, Platform, Trace, ValueId};
 
 fn trace(entry: &str) -> Trace {
     let models = Source::dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models"));
@@ -26,24 +26,29 @@ fn inputs(op: &Operation) -> Vec<ValueId> {
     ins
 }
 
-/// Whether `v` holds, on some of its rows, the id 0: one arm of it, through
-/// casts, gathers and merges, a value less itself.
+fn made_by(trace: &Trace, v: ValueId) -> Option<&Operation> {
+    match trace.values[v.0 as usize].def {
+        Def::Op(at) => Some(&trace.nodes[at as usize].op),
+        _ => None,
+    }
+}
+
+/// Whether `v` is a value times 0.
+fn zeros(trace: &Trace, v: ValueId) -> bool {
+    let zero = |v: &ValueId| matches!(made_by(trace, *v), Some(Operation::Elemwise(Elemwise::Fill { value, .. })) if *value == 0.0);
+    matches!(made_by(trace, v), Some(Operation::Elemwise(Elemwise::Binary { x, y, op: BinaryOp::Mul, .. })) if zero(x) || zero(y))
+}
+
+/// Whether `v` holds the id 0 on the rows a picture lands on: zeros scattered
+/// over it by the picture's routes, through casts, gathers and merges.
 fn padded(trace: &Trace, v: ValueId) -> bool {
-    match &trace.values[v.0 as usize].def {
-        Def::Merge(arms) => arms.iter().any(|(v, _)| padded(trace, *v)),
-        Def::Op(at) => match &trace.nodes[*at as usize].op {
-            Operation::Elemwise(Elemwise::Binary {
-                x,
-                y,
-                op: BinaryOp::Sub,
-                ..
-            }) => x == y,
-            Operation::Elemwise(Elemwise::Cast { x, .. }) => padded(trace, *x),
-            Operation::Gather(_) => inputs(&trace.nodes[*at as usize].op)
-                .into_iter()
-                .any(|v| padded(trace, v)),
-            _ => false,
-        },
+    if let Def::Merge(arms) = &trace.values[v.0 as usize].def {
+        return arms.iter().any(|(v, _)| padded(trace, *v));
+    }
+    match made_by(trace, v) {
+        Some(Operation::Gather(Gather::ScatterLiveRows { src, .. })) => zeros(trace, *src),
+        Some(Operation::Elemwise(Elemwise::Cast { x, .. })) => padded(trace, *x),
+        Some(op @ Operation::Gather(_)) => inputs(op).into_iter().any(|v| padded(trace, v)),
         _ => false,
     }
 }
