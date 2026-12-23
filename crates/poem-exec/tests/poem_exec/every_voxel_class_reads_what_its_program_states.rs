@@ -174,19 +174,22 @@ const SILENT: &[&str] = &[
 /// nothing yet are listed, exactly.
 #[test]
 fn every_voxel_input_states_its_bound_or_none() {
-    let mut silent = Vec::new();
-    for stem in poem_compiler::catalog::entries() {
-        let name = format!("{stem}-bf16-kv-bf16");
-        let Some(program) = poem_compiler::catalog::parse(&name) else {
-            continue;
-        };
-        let inputs = silent_voxel_inputs(&program.trace(poem_ir::Platform::Cuda));
-        if !inputs.is_empty() {
-            silent.push((stem.as_str(), inputs));
-        }
-    }
-    let families: Vec<&str> = silent.iter().map(|(stem, _)| *stem).collect();
+    let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+    let silent: Vec<(String, Vec<String>)> = poem_compiler::testing::sweep_over(
+        poem_compiler::testing::targets(&formats),
+        poem_ir::Platform::Cuda,
+        |row, trace| (family(&row.name).to_string(), silent_voxel_inputs(&trace)),
+    )
+    .into_iter()
+    .filter(|(_, inputs)| !inputs.is_empty())
+    .collect();
+    let families: Vec<&str> = silent.iter().map(|(stem, _)| stem.as_str()).collect();
     assert_eq!(families, SILENT, "voxel inputs stating nothing: {silent:?}");
+}
+
+/// The family a deployment's name spells (`wan2` of `wan2(size=...)-bf16-kv-bf16`).
+fn family(name: &str) -> &str {
+    name.split(['(', '-']).next().unwrap_or(name)
 }
 
 /// The voxel inputs a program reads by one name under different
@@ -225,14 +228,28 @@ fn shared_names(trace: &poem_ir::Trace) -> Vec<String> {
 /// every input of read none stating nothing.
 #[test]
 fn a_class_reads_no_bound_through_another_inputs_name() {
-    let mut names: Vec<String> = (poem_compiler::catalog::entries().iter())
-        .map(|stem| format!("{stem}-bf16-kv-bf16"))
-        .filter(|name| {
-            poem_compiler::catalog::parse(name).is_some_and(|program| {
-                !shared_names(&program.trace(poem_ir::Platform::Cuda)).is_empty()
-            })
-        })
-        .collect();
+    let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+    // (flux2 states its denoiser's and its decode's `latents` alike, so it
+    // shares no name under different statements; its classes are still read,
+    // as a release's other size and sdxl's)
+    let also = [
+        "wan2(size=t2v_a14b)-bf16-kv-bf16",
+        "sdxl-bf16-kv-bf16",
+        "flux2-bf16-kv-bf16",
+    ];
+    let checked = poem_compiler::testing::sweep_over(
+        poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(&also)),
+        poem_ir::Platform::Cuda,
+        |row, trace| {
+            let shared = !shared_names(&trace).is_empty();
+            let read = shared || also.contains(&row.name.as_str());
+            (
+                row.name.clone(),
+                shared,
+                read.then(|| misread(&row.name, &trace)),
+            )
+        },
+    );
     // (the picture and video families: a release's every size, and one
     // reading a guided pair whole)
     for name in [
@@ -243,59 +260,71 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
         "wan2-bf16-kv-bf16",
     ] {
         assert!(
-            names.iter().any(|n| n == name),
-            "{name} reads one name under different statements: {names:?}"
+            checked.iter().any(|(n, shared, _)| n == name && *shared),
+            "{name} reads one name under different statements"
         );
     }
-    // (flux2 states its denoiser's and its decode's `latents` alike, so it
-    // shares no name under different statements; its classes are still read)
-    names.extend([
-        "wan2(size=t2v_a14b)-bf16-kv-bf16".to_string(),
-        "sdxl-bf16-kv-bf16".to_string(),
-        "flux2-bf16-kv-bf16".to_string(),
-    ]);
-    for name in &names {
-        let name = name.as_str();
-        let trace = (poem_compiler::catalog::deployment(name).cloned())
-            .or_else(|| poem_compiler::catalog::parse(name))
-            .unwrap_or_else(|| panic!("no program serves `{name}`"))
-            .trace(poem_ir::Platform::Cuda);
-        let stem = name.split(['(', '-']).next().unwrap_or(name);
-        if !SILENT.contains(&stem) {
-            assert_eq!(silent_voxel_inputs(&trace), Vec::<String>::new(), "{name}");
+    let misread: Vec<String> = (checked.into_iter())
+        .filter_map(|(_, _, found)| found)
+        .flatten()
+        .collect();
+    assert!(misread.is_empty(), "{misread:#?}");
+}
+
+/// Each class of `name` that reads a bound its inputs do not state, or an
+/// input stating nothing where its family is not [`SILENT`], by name.
+fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
+    let mut found = Vec::new();
+    if !SILENT.contains(&family(name)) {
+        let silent = silent_voxel_inputs(trace);
+        if !silent.is_empty() {
+            found.push(format!("{name}: its voxel inputs {silent:?} state nothing"));
         }
-        let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
-        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
-            .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
-        for class in voxel_needs(&trace, &compiled) {
-            let stated: Vec<_> = (class.read.iter())
-                .map(|&id| trace.inputs[id as usize].rows)
-                .collect();
-            // (one reading only inputs stating nothing takes a need of what
-            // another makes, as a decode's pixels an encode reads)
-            if stated.iter().all(Option::is_none) {
-                continue;
+    }
+    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let compiled = match compile_axes(trace, &budgets, &DeviceProfile::default()) {
+        Ok(compiled) => compiled,
+        Err(why) => {
+            found.push(format!("`{name}` does not bake: {why}"));
+            return found;
+        }
+    };
+    for class in voxel_needs(trace, &compiled) {
+        let stated: Vec<_> = (class.read.iter())
+            .map(|&id| trace.inputs[id as usize].rows)
+            .collect();
+        // (one reading only inputs stating nothing takes a need of what
+        // another makes, as a decode's pixels an encode reads)
+        if stated.iter().all(Option::is_none) {
+            continue;
+        }
+        match class.need {
+            Some(VoxelNeed::PerToken(..)) | None => {}
+            Some(VoxelNeed::PerLane(n)) => {
+                if !stated.iter().any(|rows| {
+                    rows.and_then(poem_ir::RowCount::most)
+                        .is_some_and(|most| n % u64::from(most) == 0)
+                }) {
+                    found.push(format!(
+                        "{name}: class {} reads {n} a lane, which none it reads states: {stated:?}",
+                        class.class
+                    ));
+                }
             }
-            match class.need {
-                Some(VoxelNeed::PerToken(..)) | None => {}
-                Some(VoxelNeed::PerLane(n)) => assert!(
-                    stated.iter().any(|rows| rows
-                        .and_then(poem_ir::RowCount::most)
-                        .is_some_and(|most| n % u64::from(most) == 0)),
-                    "{name}: class {} reads {n} a lane, which none it reads states: {stated:?}",
-                    class.class
-                ),
-                Some(VoxelNeed::Tiled { most, tile }) => assert!(
-                    stated.contains(&Some(poem_ir::RowCount::Tiled {
-                        most: most as u32,
-                        tile: tile as u32
-                    })),
-                    "{name}: class {} reads tiles its inputs do not state: {stated:?}",
-                    class.class
-                ),
+            Some(VoxelNeed::Tiled { most, tile }) => {
+                if !stated.contains(&Some(poem_ir::RowCount::Tiled {
+                    most: most as u32,
+                    tile: tile as u32,
+                })) {
+                    found.push(format!(
+                        "{name}: class {} reads tiles its inputs do not state: {stated:?}",
+                        class.class
+                    ));
+                }
             }
         }
     }
+    found
 }
 
 /// A clip model's VAE reads, a lane, the latents and pixels of the largest

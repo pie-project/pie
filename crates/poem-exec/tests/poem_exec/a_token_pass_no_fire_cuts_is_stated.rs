@@ -25,19 +25,19 @@ fn attends_its_pass(op: &Operation) -> bool {
 }
 
 /// Each class of `name`'s program that attends its token pass whole and
-/// states it nowhere, by name.
-fn silent(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
+/// states it nowhere, by name; a program that does not compile, by name, as
+/// one the sweep checks nothing of.
+fn silent(name: &str, trace: &poem_ir::Trace) -> Result<Vec<String>, String> {
     let budgets = Budgets::of(Budget::new(4, 2048)).with_voxels(VoxelLadder::new(65536, 4));
-    let Ok(compiled) = compile_axes(trace, &budgets, &DeviceProfile::default()) else {
-        return Vec::new();
-    };
+    let compiled = compile_axes(trace, &budgets, &DeviceProfile::default())
+        .map_err(|why| format!("{name}: does not compile: {why}"))?;
     let tokens = poem_exec::feeds::classes_reading(trace, &compiled, |def| {
         matches!(def, Def::Input(RuntimeInput::Tokens))
     });
     let attending = poem_exec::feeds::classes_running(trace, &compiled, attends_its_pass);
     let outputs = poem_exec::feeds::class_outputs(trace, &compiled, 2048, 16).unwrap_or_default();
     let classes = poem_exec::feeds::lane_classes(trace, &compiled, &outputs);
-    (classes.classes.iter().enumerate())
+    Ok((classes.classes.iter().enumerate())
         .filter(|(at, class)| {
             tokens.contains(*at)
                 && attending.contains(*at)
@@ -47,18 +47,26 @@ fn silent(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
                 && !class.outputs.iter().any(|out| out.tail == u32::MAX)
         })
         .map(|(at, _)| format!("{name} class {at}"))
-        .collect()
+        .collect())
 }
 
 #[test]
 fn every_class_attending_its_token_pass_states_it_whole() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-    let silent: Vec<String> = poem_compiler::testing::sweep_over(
+    let (checked, refused): (Vec<_>, Vec<_>) = poem_compiler::testing::sweep_over(
         poem_compiler::testing::targets(&formats),
         poem_ir::Platform::Cuda,
         |row, trace| silent(&row.name, &trace),
     )
-    .concat();
+    .into_iter()
+    .partition(Result::is_ok);
+    let refused: Vec<String> = refused.into_iter().filter_map(Result::err).collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let silent: Vec<String> = checked
+        .into_iter()
+        .filter_map(Result::ok)
+        .flatten()
+        .collect();
     assert!(
         silent.is_empty(),
         "these classes attend their token pass with no kv cache and state no whole pass \
