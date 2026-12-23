@@ -436,9 +436,30 @@ pub fn load_ceiling(allowance: engine::Allowance, latch: bool) -> Result<u64> {
     let own = crate::device::own::before_loads(latch)?.unwrap_or(0);
     let held = (total - free).saturating_sub(own);
     // The load's ceiling: what the other holders hold is frozen with it, so
-    // the room read against it later is this process's own past it.
+    // the room read against it later is this process's own past it. Under
+    // a stated budget what this process holds is frozen instead: the room
+    // is then the budget less what the load puts down, whoever else comes
+    // and goes (`elastic::budget_room`).
     if latch {
         crate::device::own::freeze_others()?;
+        if let Some(budget) = allowance.budget {
+            crate::device::own::freeze_charged(own)?;
+            let room = free.saturating_sub(elastic::safety_floor_bytes());
+            if room < budget.saturating_sub(own) {
+                let mib = |bytes: u64| bytes >> 20;
+                tracing::warn!(
+                    "`[engine.memory] budget_device` states {} MiB, and the card has {} MiB free \
+                     past the driver's {} MiB floor as the load begins: {} MiB of its {} MiB are \
+                     held by other processes (or by one still giving its memory back). The load \
+                     takes what is free when it reads the room, up to the budget",
+                    mib(budget),
+                    mib(room),
+                    mib(elastic::safety_floor_bytes()),
+                    mib(held),
+                    mib(total),
+                );
+            }
+        }
     }
     Ok(elastic::ceiling_of(total, held, allowance))
 }

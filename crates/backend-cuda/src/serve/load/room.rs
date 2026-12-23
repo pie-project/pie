@@ -121,9 +121,13 @@ pub(super) fn room_line(
     let held = match allowance.budget {
         // The ceiling is what other holders held at the load's start plus
         // the budget: past that, the card's bytes in use are this load's.
+        // What the budget has against it: this process's bytes as the
+        // driver attributes them (`device::own::charged`), else what the
+        // card holds past the ceiling's others.
         Some(budget) => format!(
             "{} MiB of it this process's context and modules, charged to the {} MiB budget",
-            mib(in_use.saturating_sub(ceiling.saturating_sub(budget))),
+            mib(crate::device::own::charged()
+                .unwrap_or_else(|| in_use.saturating_sub(ceiling.saturating_sub(budget)))),
             mib(budget)
         ),
         None => "no budget stated".to_owned(),
