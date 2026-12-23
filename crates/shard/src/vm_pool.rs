@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::packing;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::chunk::{
     ChunkFacts, ChunkTable, Evacuation, Growth, Reserved, ReservedRun, ResidentWeight,
@@ -310,8 +311,9 @@ pub struct VmPool {
     last_pressure_failed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
-    /// The kv capacity (pages) last stated in a `CapacityChanged`.
-    reported_kv_target: Option<u32>,
+    /// The kv target (pages) and the open guest chunks last stated in a
+    /// `CapacityChanged`.
+    reported_kv_target: Option<(u32, u32)>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
@@ -332,6 +334,11 @@ pub struct VmPool {
     pinned_kv_count: u32,
     /// Kv pages stay in the slots they were given ([`Self::bar_kv_moves`]).
     kv_moves_barred: bool,
+    /// Said once that this load's chunks may not move.
+    said_barred: bool,
+    /// The windows kept for the runs of the bind being placed
+    /// ([`Self::make_room_for`]).
+    windows: Vec<packing::Run>,
     /// Instances bound whose programs compute their geometry on the device:
     /// each keeps page lists there, by device slot, across fires.
     device_geometry: HashSet<InstanceId>,
@@ -442,6 +449,8 @@ impl VmPool {
             kv_live_count: 0,
             pinned_kv_count: 0,
             kv_moves_barred: false,
+            said_barred: false,
+            windows: Vec::new(),
             device_geometry: HashSet::new(),
             growing_records: false,
             kv_chunks_relocated: 0,
@@ -1640,6 +1649,7 @@ impl VmPool {
         ShardEvent::CapacityChanged {
             target_capacity_pages,
             guest_chunks,
+            guest_open: self.guest_chunks_used(),
             pinned_pages: self.pinned_kv_pages(),
             max_fire_tokens: self.max_fire_tokens(),
             pressure,
@@ -1656,7 +1666,7 @@ impl VmPool {
         if !self.initialized || self.kv_shape.is_none() {
             return None;
         }
-        let target = self.target_kv_capacity_pages();
+        let target = (self.target_kv_capacity_pages(), self.guest_chunks_used());
         if self.reported_kv_target == Some(target) {
             return None;
         }
@@ -1665,11 +1675,18 @@ impl VmPool {
     }
 
     fn take_free_logical_below(&mut self, phys_limit: u32) -> Option<u32> {
-        let chosen = self
-            .free_logical
-            .iter()
-            .copied()
-            .find(|&l| self.table.physical(l).is_some_and(|p| p < phys_limit))?;
+        // One outside the windows kept for a bind's runs, while there is one.
+        let below = |l: u32| self.table.physical(l).filter(|&p| p < phys_limit);
+        let mut free = self.free_logical.iter().copied();
+        let kept = |p: u32| {
+            self.windows
+                .iter()
+                .any(|&(at, len)| (at..at + len).contains(&p))
+        };
+        let chosen = free
+            .clone()
+            .find(|&l| below(l).is_some_and(|p| !kept(p)))
+            .or_else(|| free.find(|&l| below(l).is_some()))?;
         self.free_logical.remove(&chosen);
         Some(chosen)
     }
@@ -4418,11 +4435,183 @@ impl VmPool {
             .zip(free.iter().copied().filter(|phys| !window.contains(phys)))
             .collect();
         if !moves.is_empty() {
-            let evacuation = Evacuation { moves };
-            engine.evacuate(&evacuation)?;
-            self.table.apply(&evacuation)?;
+            self.move_chunks(engine, moves)?;
         }
         Ok(true)
+    }
+
+    fn move_chunks(&mut self, engine: &mut dyn DeviceDriver, moves: Vec<(u32, u32)>) -> Result<()> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let evacuation = Evacuation { moves };
+        engine.evacuate(&evacuation)?;
+        self.table.apply(&evacuation)
+    }
+
+    /// The physical chunks free below `limit`.
+    fn free_below(&self, limit: u32) -> BTreeSet<u32> {
+        self.free_logical
+            .iter()
+            .filter_map(|&logical| self.table.physical(logical))
+            .filter(|&phys| phys < limit)
+            .collect()
+    }
+
+    /// Moves the loose chunks in `window` onto free ones outside it, those
+    /// kept for a bind's other runs last. Nothing moves where chunks may not,
+    /// or where one in the window stays put.
+    fn clear_window(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        (start, len): packing::Run,
+        limit: u32,
+    ) -> Result<()> {
+        let free = self.free_below(limit);
+        let kept = |phys: u32| {
+            self.windows
+                .iter()
+                .any(|&(at, run)| (at..at + run).contains(&phys))
+        };
+        let window = start..start + len;
+        let (kept, mut outside): (Vec<u32>, Vec<u32>) = free
+            .iter()
+            .copied()
+            .filter(|phys| !window.contains(phys))
+            .partition(|&phys| kept(phys));
+        outside.extend(kept);
+        let movers: Vec<u32> = window
+            .filter(|phys| !free.contains(phys))
+            .filter_map(|phys| self.table.logical(phys))
+            .collect();
+        let loose = |logical: &u32| {
+            let open = self.open_chunks.get(logical);
+            open.is_some_and(|chunk| chunk.pinned_run.is_none())
+        };
+        if !movers.iter().all(loose) || !self.kv_pages_may_move() {
+            return Ok(());
+        }
+        self.move_chunks(engine, movers.into_iter().zip(outside).collect())
+    }
+
+    /// The stretches below `limit` a run may lie in, whole parts cut at the
+    /// chunks that stay put, and the runs placed in them.
+    fn stretches(&self, limit: u32) -> (Vec<packing::Run>, Vec<packing::Run>) {
+        let mut movable = BTreeSet::new();
+        let mut placed = BTreeSet::new();
+        for phys in 0..limit {
+            let Some(logical) = self.table.logical(phys) else {
+                continue;
+            };
+            let open = self.open_chunks.get(&logical);
+            if let Some((first, len)) = open.and_then(|chunk| chunk.pinned_run) {
+                let Some(start) = self.table.physical(first).filter(|s| s + len <= limit) else {
+                    continue;
+                };
+                placed.insert((start, len));
+            } else if open.is_none() && !self.free_logical.contains(&logical) {
+                continue;
+            }
+            movable.insert(phys);
+        }
+        (self.stretches_of(&movable), placed.into_iter().collect())
+    }
+
+    /// `chunks` as stretches a run may lie in: adjacent, within one part.
+    fn stretches_of(&self, chunks: &BTreeSet<u32>) -> Vec<packing::Run> {
+        let mut stretches: Vec<packing::Run> = Vec::new();
+        for &phys in chunks {
+            match stretches.last_mut() {
+                Some((start, len))
+                    if *start + *len == phys && !phys.is_multiple_of(self.run_chunks) =>
+                {
+                    *len += 1;
+                }
+                _ => stretches.push((phys, 1)),
+            }
+        }
+        stretches
+    }
+
+    /// The bind the windows were kept for is over, however it ended.
+    pub fn forget_windows(&mut self) {
+        self.windows.clear();
+    }
+
+    /// Lays the free chunks so that a bind's whole `need` stands in them
+    /// before its first part is placed, wherever some arrangement of the
+    /// pool holds it: segments left to back come first, then runs placed
+    /// already move, each whole ([`packing::make_room`]), and its runs' windows
+    /// are kept for them ([`Self::alloc_contiguous_chunk_run`]). Part by
+    /// part it would come too late, the first run taking the room the others
+    /// need. A run keeps its chunks adjacent and its logical ids, and the
+    /// engine points what is laid in it at its new place, as for any chunk
+    /// moved.
+    pub fn make_room_for(&mut self, engine: &mut dyn DeviceDriver, need: &GuestNeed) -> Result<()> {
+        self.forget_windows();
+        if need.runs.is_empty() || !self.supports_pool {
+            return Ok(());
+        }
+        let runs: Vec<u32> = need
+            .runs
+            .iter()
+            .flat_map(|(&run, &pieces)| std::iter::repeat_n(run, pieces as usize))
+            .collect();
+        // As the free chunks lie, the single ones in what the runs leave:
+        // then nothing moves.
+        loop {
+            let free = self.free_below(self.committed_phys_limit());
+            if free.len() as u64 >= u64::from(need.chunks())
+                && let Some(windows) = packing::windows(&self.stretches_of(&free), &runs)
+            {
+                self.windows = windows;
+                return Ok(());
+            }
+            if !self.try_commit_more_segments(engine)? {
+                break;
+            }
+        }
+        let limit = self.committed_phys_limit();
+        let free = self.free_chunks_below_limit();
+        if free < need.chunks() {
+            return Ok(());
+        }
+        if !self.kv_pages_may_move() {
+            if !std::mem::replace(&mut self.said_barred, true) {
+                tracing::warn!(
+                    tiers = self.supports_tiers,
+                    group = self.kv_moves_barred,
+                    device_geometry = self.device_geometry.len(),
+                    "chunks of this pool may not move: guest state is refused room that lies in \
+                     pieces"
+                );
+            }
+            return Ok(());
+        }
+        let (stretches, placed) = self.stretches(limit);
+        match packing::make_room(&stretches, &placed, &runs, free) {
+            packing::Packed::Moves(packing::Moves { moves, windows }) => {
+                for (from, to, len) in moves {
+                    self.clear_window(engine, (to, len), limit)?;
+                    let run = (from..from + len)
+                        .filter_map(|phys| self.table.logical(phys))
+                        .zip(to..)
+                        .collect();
+                    self.move_chunks(engine, run)?;
+                }
+                self.windows = windows;
+            }
+            packing::Packed::Never => {}
+            packing::Packed::NotReached => tracing::warn!(
+                ?stretches,
+                ?placed,
+                ?runs,
+                free,
+                "a bind's room is there in pieces, and no moves were found that join them: it is \
+                 refused"
+            ),
+        }
+        Ok(())
     }
 
     fn alloc_contiguous_chunk_run(
@@ -4456,7 +4645,21 @@ impl VmPool {
                  one of at most {most}"
             )));
         }
+        // The window kept for it, once the loose chunks in it moved away.
+        let mut kept = None;
+        if let Some(at) = self.windows.iter().position(|&(_, len)| len == run) {
+            let (start, _) = self.windows.swap_remove(at);
+            let limit = self.committed_phys_limit();
+            self.clear_window(engine, (start, run), limit)?;
+            let free = self.free_below(limit);
+            kept = (start..start + run)
+                .all(|phys| free.contains(&phys))
+                .then_some(start);
+        }
         let (start_phys, actions, _) = loop {
+            if let Some(start) = kept {
+                break (start, BTreeSet::new(), (0, 0, 0));
+            }
             let limit = self.committed_phys_limit();
             let window = self.find_chunk_run(run, limit, &HashMap::new());
             if matches!(window, Some((_, _, (0, 0, 0))))
@@ -5613,6 +5816,86 @@ mod tests {
         (pool, eng)
     }
 
+    /// Free chunks that hold a bind's runs by count and lie in pieces around
+    /// the runs placed already: those move, each whole and where its logical
+    /// ids say, and every part of the need is placed. flux2's state as one of
+    /// two requests gives way to the other: six runs of eleven behind a hole
+    /// of seventeen, and three more asked of what is left; and in parts of 37
+    /// chunks, where no run crosses into the next and each holds three.
+    /// Where the need stands as the chunks lie, its single ones beside its
+    /// runs, nothing moves.
+    #[test]
+    fn placed_runs_make_room_for_a_bind_s_whole_need() {
+        // The chunks, the part, what lies in the pool in order (free or a
+        // run) and whether any of it moves.
+        let hole = |len| (true, len);
+        let run = |len| (false, len);
+        let six = vec![run(11); 6];
+        // Each part holds two runs, no window for a third but in the last.
+        let apart = [
+            vec![hole(4), run(11), hole(5), run(11), hole(5)],
+            vec![hole(5), run(11), hole(5), run(11), hole(5)],
+            vec![run(11); 2],
+        ];
+        let stands = vec![
+            hole(22),
+            run(11),
+            hole(1),
+            run(11),
+            hole(3),
+            run(22),
+            hole(17),
+        ];
+        for (chunks, part, lies, moves) in [
+            (105, 105, [vec![hole(17)], six].concat(), true),
+            (111, 37, apart.concat(), true),
+            (88, 88, stands, false),
+        ] {
+            let (mut pool, mut eng) = init_pool(chunks, 0, 0, false);
+            pool.run_chunks = part;
+            let meta = pool.instance_shape.unwrap();
+            let mut events = Vec::new();
+            let mut lay = |pool: &mut VmPool, eng: &mut MockPoolEngine, run| {
+                pool.alloc_contiguous_chunk_run(eng, meta, run, &mut events)
+                    .unwrap()
+            };
+            let (mut holes, mut runs) = (Vec::new(), Vec::new());
+            for &(free, len) in &lies {
+                let first = lay(&mut pool, &mut eng, len);
+                if free {
+                    holes.push((first, len))
+                } else {
+                    runs.push((first, len))
+                }
+            }
+            for (first, len) in holes {
+                pool.free_chunk_run(first, len);
+            }
+            let mut need = GuestNeed::default();
+            need.run(11, 3);
+            need.singles = 3;
+            assert!(pool.free_chunks_below_limit() >= need.chunks());
+            let before = eng.table.clone();
+            pool.make_room_for(&mut eng, &need).unwrap();
+            for _ in 0..need.singles {
+                pool.take_free_logical_below(chunks).unwrap();
+            }
+            for _ in 0..3 {
+                lay(&mut pool, &mut eng, 11);
+            }
+            assert_eq!(eng.table != before, moves, "{part}: {lies:?}");
+            for (first, len) in runs {
+                let start = pool.table.physical(first).unwrap();
+                assert!(start % part + len <= part);
+                for at in 0..len {
+                    let logical = pool.table.logical(start + at).unwrap();
+                    assert_eq!(pool.open_chunks[&logical].pinned_run, Some((first, len)));
+                    assert_eq!(eng.table.physical(logical), Some(start + at));
+                }
+            }
+        }
+    }
+
     /// Guest state takes chunks beside kv: binding it lowers the kv the pool
     /// can hand out, closing it raises it, and each move is stated once so
     /// the runtime's kv pool follows (Metal served 4 x 256 tokens at 134
@@ -5661,6 +5944,36 @@ mod tests {
             pieces: vec![run],
         });
         assert_eq!(target(pool.capacity_event_if_changed()), Some(first));
+    }
+
+    /// A refused bind leaves nothing behind: its windows are forgotten, kv
+    /// lies where one was, chunks may not move, and a run of that length moves
+    /// none of it. Nor does a window kept still.
+    #[test]
+    fn a_window_kept_for_a_bind_moves_nothing_where_chunks_may_not_move() {
+        for forgotten in [true, false] {
+            let (mut pool, mut eng) = init_pool(12, 0, 0, false);
+            let mut need = GuestNeed::default();
+            need.run(4, 1);
+            pool.make_room_for(&mut eng, &need).unwrap();
+            assert_eq!(pool.windows, [(1, 4)]);
+            if forgotten {
+                pool.forget_windows();
+            }
+            let kv = pool.kv_shape.unwrap();
+            for phys in 1..5 {
+                let logical = pool.table.logical(phys).unwrap();
+                pool.free_logical.remove(&logical);
+                let chunk = OpenChunk::new(kv.id, kv.slots_per_chunk);
+                pool.open_chunks.insert(logical, chunk);
+            }
+            pool.note_device_geometry(InstanceId(1));
+            let before = eng.table.clone();
+            let meta = pool.instance_shape.unwrap();
+            pool.alloc_contiguous_chunk_run(&mut eng, meta, 4, &mut Vec::new())
+                .expect("the chunks past the kv");
+            assert_eq!(eng.table, before);
+        }
     }
 
     /// A bind whose parts take chunks one after another, refused at a later

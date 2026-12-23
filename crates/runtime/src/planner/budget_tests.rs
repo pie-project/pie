@@ -19,7 +19,7 @@ use crate::inferlet::process::residency::{ProcessResidency, register_residency};
 use crate::rt::test_clock;
 use crate::store::registry::{EngineStores, get, register_model_with_chunks};
 use crate::store::rs::RsUnits;
-use crate::store::vm::VmTracker;
+use crate::store::vm::{GuestItem, VmTracker};
 
 use super::error::{PlannerError, StarveCause};
 use super::grant::Demand;
@@ -47,6 +47,7 @@ fn stated(chunks: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         target_capacity_pages: chunks * LIST,
         guest_chunks: 0,
+        guest_open: 0,
         pinned_pages: 0,
         max_fire_tokens: 0,
         pressure: 0.0,
@@ -737,6 +738,7 @@ fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() 
                 tracker.on_capacity(::engine::CapacityUpdate {
                     target_capacity_pages: chunks * per_chunk,
                     guest_chunks: 0,
+                    guest_open: 0,
                     pinned_pages: 0,
                     max_fire_tokens: 0,
                     pressure: 0.0,
@@ -763,6 +765,7 @@ fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() 
 fn stated_net(chunks: u32, guest: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         guest_chunks: guest,
+        guest_open: guest,
         ..stated(chunks)
     }
 }
@@ -960,4 +963,224 @@ async fn guest_state_let_go_gives_the_kv_its_room_once_stated() {
         kv.reserve_device_pages((GUEST * LIST) as usize)
     });
     assert!(grown.is_some(), "the kv takes them");
+}
+
+/// Two pictures at once in a pool that holds one: each process holds guest
+/// state the shard placed, and waits at a bind for more than the two leave
+/// free. The chunks are read as theirs, no tier takes them, and the later of
+/// the two fails by name at once; closed, its room serves the other.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_short_of_room_two_shard_placed_guests_hold_fails_the_later_one() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const ENGINE: usize = 9;
+    const EACH: u32 = 12;
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut facts = crate::store::shared::tests::facts();
+    facts.segments.committed = facts.segments.max;
+    let shared = Arc::new(Mutex::new(
+        crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+    ));
+    let state = shared.lock().unwrap().pool().free_chunks();
+    let mut engines = vec![EngineStores::default(); ENGINE];
+    engines.push(EngineStores {
+        shared: Some(shared),
+        ..EngineStores::default()
+    });
+    let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+    let stores = get(model, ENGINE);
+    crate::store::registry::with_kv_lock(&stores.kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    });
+    crate::store::vm::register_tracker(ENGINE, Arc::clone(&tracker));
+    let port = Arc::new(RegistryPool::new(model, ENGINE, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    let (first, _a) = process(&planner);
+    let (later, _b) = process(&planner);
+    let left = state - 2 * EACH;
+    // The shard states its guest as each is bound.
+    tracker.on_capacity(stated_net(state, 0));
+    for (id, pid, guest) in [(1, first, EACH), (2, later, 2 * EACH)] {
+        tracker.on_capacity(stated_net(state - guest, guest));
+        let item = GuestItem::Instance(::engine::InstanceId(id));
+        let ring = GuestItem::Channel(::engine::ChannelId(id));
+        tracker.guest_bound([ring, item], guest - EACH);
+        tracker.guest_held_by(item, pid);
+        // The instance closed, its ring holds the chunks still.
+        tracker.guest_closed([item], guest);
+        assert_eq!(tracker.guest_chunks_of(pid), Some(EACH));
+    }
+    let ask = left + 1;
+    let [mut one, mut two] = [first, later].map(|pid| {
+        let (planner, tracker) = (Arc::clone(&planner), Arc::clone(&tracker));
+        crate::rt::spawn(async move {
+            loop {
+                planner.wait_bind_room(pid, 1, ask, 0).await?;
+                // The shard refuses it while both hold theirs.
+                if tracker.guest_open() == EACH {
+                    return Ok::<_, PlannerError>(());
+                }
+            }
+        })
+    });
+    for _ in 0..PASSES {
+        planner.plan();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let ended = (&mut two).now_or_never().expect("failed, not left waiting");
+    let error = ended.unwrap().expect_err("no tier takes what it holds");
+    assert!(matches!(error, PlannerError::TiersFull { .. }), "{error}");
+    let said = error.to_string();
+    assert!(said.contains(&format!("holds {}", EACH * LIST)), "{said}");
+    assert!(
+        said.contains(&format!("the {} pages", ask * LIST)),
+        "{said}"
+    );
+    assert!((&mut one).now_or_never().is_none(), "the first waits on");
+    // The later one's instance closes, and the shard states what it holds.
+    tracker.on_capacity(stated_net(state - EACH, EACH));
+    tracker.guest_closed([GuestItem::Channel(::engine::ChannelId(2))], 2 * EACH);
+    assert_eq!(tracker.guest_chunks_of(later), None);
+    planner.unregister(later);
+    planner.pages_freed();
+    for _ in 0..PASSES {
+        planner.plan();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let served = one.now_or_never().expect("its room stands").unwrap();
+    served.expect("bound");
+    crate::store::vm::unregister_tracker(ENGINE);
+}
+
+/// A bind the shard refuses though the free chunks count for it, no other
+/// process holding any: it is failed by name in the pass that finds no step
+/// for it, never left to a stall's clock.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const ENGINE: usize = 11;
+    const HELD: u32 = 6;
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut facts = crate::store::shared::tests::facts();
+    facts.segments.committed = facts.segments.max;
+    let shared = Arc::new(Mutex::new(
+        crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+    ));
+    let state = shared.lock().unwrap().pool().free_chunks();
+    let mut engines = vec![EngineStores::default(); ENGINE];
+    engines.push(EngineStores {
+        shared: Some(shared),
+        ..EngineStores::default()
+    });
+    let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+    crate::store::registry::with_kv_lock(&get(model, ENGINE).kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    });
+    crate::store::vm::register_tracker(ENGINE, Arc::clone(&tracker));
+    let port = Arc::new(RegistryPool::new(model, ENGINE, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    let (pid, _residency) = process(&planner);
+    tracker.on_capacity(stated_net(state - HELD, HELD));
+    let ring = GuestItem::Channel(::engine::ChannelId(1));
+    tracker.guest_bound([ring], 0);
+    tracker.guest_held_by(ring, pid);
+    let bind = crate::rt::spawn({
+        let planner = Arc::clone(&planner);
+        async move {
+            loop {
+                if let Err(why) = planner.wait_bind_room(pid, 1, 2, 1).await {
+                    return why;
+                }
+            }
+        }
+    });
+    super::plan::PROGRESS_STRICT.with(|strict| strict.set(true));
+    for _ in 0..PASSES {
+        planner.plan();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    super::plan::PROGRESS_STRICT.with(|strict| strict.set(false));
+    let error = bind
+        .now_or_never()
+        .expect("failed, not left waiting")
+        .unwrap();
+    assert!(matches!(error, PlannerError::TiersFull { .. }), "{error}");
+    crate::store::vm::unregister_tracker(ENGINE);
+}
+
+/// A bind whose runs stand by count, and which the shard refuses, sleeps in
+/// that room and goes again as what holds the rest is given back: on each
+/// statement of other room, and on a close of guest state that leaves every
+/// count as it was (a part two shared left to one). With no pass asked for:
+/// what is told by the shard and the lane alone wakes it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_refused_the_room_it_counts_goes_again_as_guest_state_closes() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const ENGINE: usize = 10;
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut facts = crate::store::shared::tests::facts();
+    facts.segments.committed = facts.segments.max;
+    let shared = Arc::new(Mutex::new(
+        crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+    ));
+    let state = shared.lock().unwrap().pool().free_chunks();
+    let mut engines = vec![EngineStores::default(); ENGINE];
+    engines.push(EngineStores {
+        shared: Some(shared),
+        ..EngineStores::default()
+    });
+    let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+    crate::store::registry::with_kv_lock(&get(model, ENGINE).kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    });
+    crate::store::vm::register_tracker(ENGINE, Arc::clone(&tracker));
+    let port = Arc::new(RegistryPool::new(model, ENGINE, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    let (pid, _residency) = process(&planner);
+    let hold = |guest: u32| tracker.on_capacity(stated_net(state - guest, guest));
+    let ring = |id| GuestItem::Channel(::engine::ChannelId(id));
+    hold(state / 2);
+    tracker.guest_bound([ring(1), ring(2)], tracker.guest_open());
+    let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let fits = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bind = {
+        let (planner, sent, fits) = (planner.clone(), sent.clone(), fits.clone());
+        crate::rt::spawn(async move {
+            loop {
+                planner.wait_bind_room(pid, 3, 2, 1).await?;
+                sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if fits.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok::<_, PlannerError>(());
+                }
+            }
+        })
+    };
+    let settle = async || {
+        for _ in 0..400 {
+            tokio::task::yield_now().await;
+        }
+        sent.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let first = settle().await;
+    assert!((1..=3).contains(&first), "sent {first} times, then asleep");
+    assert_eq!(settle().await, first);
+    hold(state / 2 - 4);
+    let stated = settle().await;
+    assert!(stated > first, "other room stated, and it slept on");
+    tracker.guest_closed([ring(1)], tracker.guest_open());
+    let closed = settle().await;
+    assert!(closed > stated, "a ring closed, and it slept on");
+    assert_eq!(settle().await, closed, "then asleep again");
+    fits.store(true, std::sync::atomic::Ordering::Relaxed);
+    tracker.guest_closed([ring(2)], tracker.guest_open());
+    settle().await;
+    bind.now_or_never().expect("bound").unwrap().expect("bound");
+    planner.unregister(pid);
+    crate::store::vm::unregister_tracker(ENGINE);
 }

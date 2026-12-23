@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+mod packing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
@@ -557,6 +558,7 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         ShardEvent::CapacityChanged {
             target_capacity_pages,
             guest_chunks,
+            guest_open,
             pinned_pages,
             max_fire_tokens,
             pressure,
@@ -566,6 +568,7 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
                 cb(CapacityUpdate {
                     target_capacity_pages,
                     guest_chunks,
+                    guest_open,
                     pinned_pages,
                     max_fire_tokens,
                     pressure,

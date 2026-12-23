@@ -35,7 +35,7 @@ pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 /// Callback invoked whenever the shard's stated `target_capacity_pages`
 /// moves: the room the shared pool leaves under it moved with it
 /// ([`crate::store::slots::SlotPool::budget_moved`]).
-pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+pub type VmCapacityListener = Arc<dyn Fn() + Send + Sync>;
 
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
@@ -229,6 +229,33 @@ fn split_independent_reclaim(ops: Vec<ShardMutation>) -> (Vec<ShardMutation>, Ve
     (reclaim, rest)
 }
 
+/// Guest state a shard placed itself: an instance's, or a channel's ring,
+/// which outlives the instance it was opened with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuestItem {
+    Instance(engine::InstanceId),
+    Channel(engine::ChannelId),
+}
+
+/// What one bind had the shard place: an instance and the channels opened
+/// with it.
+#[derive(Debug)]
+struct GuestBound {
+    holder: Option<crate::inferlet::process::ProcessId>,
+    /// The chunks it opened, less those its closes freed.
+    chunks: u32,
+    /// Its items not closed.
+    live: u32,
+}
+
+/// Who holds the guest state a shard placed, bind by bind.
+#[derive(Debug, Default)]
+struct Guests {
+    next: u64,
+    bound: HashMap<u64, GuestBound>,
+    of: HashMap<GuestItem, u64>,
+}
+
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
@@ -247,6 +274,10 @@ pub struct VmTracker {
     /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
     take_gate: RwLock<()>,
+    /// The guest chunks the shard last stated open.
+    guest_open: AtomicU32,
+    guest_closes: AtomicU64,
+    guests: Mutex<Guests>,
 }
 
 impl std::fmt::Debug for VmTracker {
@@ -282,7 +313,100 @@ impl VmTracker {
             last_budget_gen: AtomicU64::new(0),
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
+            guest_open: AtomicU32::new(0),
+            guest_closes: AtomicU64::new(0),
+            guests: Mutex::default(),
         }
+    }
+
+    /// The guest chunks open on the shard: read on the lane before a bind or
+    /// a close, for what that opens or frees. The shard states them from
+    /// inside the apply.
+    #[must_use]
+    pub fn guest_open(&self) -> u32 {
+        self.guest_open.load(Ordering::Acquire)
+    }
+
+    /// `items` are bound together, the shard's guest state having stood at
+    /// `before` chunks: they are booked as one until the last of them closes.
+    pub fn guest_bound(&self, items: impl IntoIterator<Item = GuestItem>, before: u32) {
+        let opened = self.guest_open().saturating_sub(before);
+        let mut guests = self.guests.lock().unwrap();
+        guests.next += 1;
+        let of = guests.next;
+        let mut live = 0;
+        for item in items {
+            guests.of.insert(item, of);
+            live += 1;
+        }
+        let holder = None;
+        let bound = GuestBound {
+            holder,
+            chunks: opened,
+            live,
+        };
+        guests.bound.insert(of, bound);
+    }
+
+    /// `pid` holds what was bound with `item`, unless that closed meanwhile.
+    pub fn guest_held_by(&self, item: GuestItem, pid: crate::inferlet::process::ProcessId) {
+        let mut guests = self.guests.lock().unwrap();
+        if let Some(of) = guests.of.get(&item).copied()
+            && let Some(bound) = guests.bound.get_mut(&of)
+        {
+            bound.holder = Some(pid);
+        }
+    }
+
+    /// `items` closed, the shard's guest state having stood at `before`
+    /// chunks: what they freed is off the books of what they were bound with.
+    /// Room given back whatever the shard's counts say: a close that opens no
+    /// chunk may still leave a part to one user, or a hole beside another.
+    pub fn guest_closed(&self, items: impl IntoIterator<Item = GuestItem>, before: u32) {
+        let mut freed = before.saturating_sub(self.guest_open());
+        let mut guests = self.guests.lock().unwrap();
+        for item in items {
+            let Some(of) = guests.of.remove(&item) else {
+                continue;
+            };
+            let Some(bound) = guests.bound.get_mut(&of) else {
+                continue;
+            };
+            let gone = freed.min(bound.chunks);
+            bound.chunks -= gone;
+            freed -= gone;
+            bound.live -= 1;
+            if bound.live == 0 {
+                guests.bound.remove(&of);
+            }
+        }
+        drop(guests);
+        self.guest_closes.fetch_add(1, Ordering::AcqRel);
+        self.room_moved();
+    }
+
+    /// The closes of guest state so far.
+    #[must_use]
+    pub fn guest_closes(&self) -> u64 {
+        self.guest_closes.load(Ordering::Acquire)
+    }
+
+    fn room_moved(&self) {
+        let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// The chunks the shard opened for what `pid` has bound and not closed;
+    /// `None` with nothing left. What it holds may lie in chunks another's
+    /// bind opened, and be none of its own.
+    #[must_use]
+    pub fn guest_chunks_of(&self, pid: crate::inferlet::process::ProcessId) -> Option<u32> {
+        (self.guests.lock().unwrap().bound.values())
+            .filter(|bound| bound.holder == Some(pid))
+            .map(|bound| bound.chunks)
+            .reduce(|all, chunks| all + chunks)
     }
 
     /// Held from a pool's check of the target to its [`Self::note_alloc`]:
@@ -593,6 +717,7 @@ impl VmTracker {
     pub fn on_capacity(&self, update: CapacityUpdate) {
         let stated =
             u64::from(update.target_capacity_pages) | (u64::from(update.guest_chunks) << 32);
+        self.guest_open.store(update.guest_open, Ordering::Release);
         let before = self.stated.swap(stated, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
@@ -617,10 +742,7 @@ impl VmTracker {
         // bound by it leave moved with it, and no take or give of theirs
         // tells that.
         if before != stated {
-            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
-            for listener in listeners {
-                listener(update);
-            }
+            self.room_moved();
         }
     }
 
