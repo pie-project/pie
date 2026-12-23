@@ -256,6 +256,50 @@ struct Guests {
     of: HashMap<GuestItem, u64>,
 }
 
+/// When the device is asked again for the segments it refused the pool
+/// ([`ShardMutation::BackMore`]), while a need is short: at once, then after
+/// 1, 2, 4 and 8 s and each 8 s. It starts over once the device backed one,
+/// or nobody was short for a while.
+#[derive(Debug, Default)]
+struct AskAgain {
+    /// Where the shard states its pool ends for it
+    /// ([`engine::CapacityUpdate::refused_at`]).
+    refused_at: Option<u32>,
+    asked: Option<crate::rt::Instant>,
+    /// Times asked since it started over.
+    times: u32,
+    out: bool,
+}
+
+impl AskAgain {
+    const LEAST: std::time::Duration = std::time::Duration::from_secs(1);
+    const MOST: std::time::Duration = std::time::Duration::from_secs(8);
+
+    fn stated(&mut self, refused_at: Option<u32>) {
+        if refused_at.is_none() || refused_at > self.refused_at {
+            self.times = 0;
+        }
+        self.refused_at = refused_at;
+    }
+
+    /// Whether to ask now, noted as asked.
+    fn due(&mut self, now: crate::rt::Instant) -> bool {
+        if self.refused_at.is_none() || self.out {
+            return false;
+        }
+        let wait = (Self::LEAST * (1 << self.times.saturating_sub(1).min(3))).min(Self::MOST);
+        match self.asked.map(|at| now - at) {
+            Some(since) if since < wait => return false,
+            Some(since) if since >= wait + Self::MOST => self.times = 0,
+            _ => {}
+        }
+        self.asked = Some(now);
+        self.times = self.times.saturating_add(1);
+        self.out = true;
+        true
+    }
+}
+
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
@@ -277,6 +321,7 @@ pub struct VmTracker {
     /// The guest chunks the shard last stated open.
     guest_open: AtomicU32,
     guest_closes: AtomicU64,
+    ask_again: Mutex<AskAgain>,
     guests: Mutex<Guests>,
 }
 
@@ -314,6 +359,7 @@ impl VmTracker {
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
             guest_open: AtomicU32::new(0),
+            ask_again: Mutex::default(),
             guest_closes: AtomicU64::new(0),
             guests: Mutex::default(),
         }
@@ -683,7 +729,10 @@ impl VmTracker {
         engine: &mut ShardGroup,
         pin_ops: Vec<ShardMutation>,
     ) -> Result<()> {
-        let _ = self.flush_pending_ops(engine)?;
+        // Room asked for waits on no allocation queued: one may be short of it.
+        if !matches!(pin_ops[..], [ShardMutation::BackMore { .. }]) {
+            let _ = self.flush_pending_ops(engine)?;
+        }
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
@@ -703,6 +752,25 @@ impl VmTracker {
         Ok(())
     }
 
+    /// Whether the device is to be asked again now for the segments it
+    /// refused ([`AskAgain`]), a need being short; the asker says when it
+    /// answered ([`Self::answered`]).
+    pub fn ask_again(&self) -> bool {
+        self.ask_again
+            .lock()
+            .unwrap()
+            .due(crate::rt::Instant::now())
+    }
+
+    pub fn answered(&self) {
+        self.ask_again.lock().unwrap().out = false;
+    }
+
+    /// Whether the device was asked and has not answered.
+    pub fn asking(&self) -> bool {
+        self.ask_again.lock().unwrap().out
+    }
+
     pub fn on_evicted(&self, kind: PageKind, pages: Vec<u32>) {
         if pages.is_empty() {
             return;
@@ -718,6 +786,7 @@ impl VmTracker {
         let stated =
             u64::from(update.target_capacity_pages) | (u64::from(update.guest_chunks) << 32);
         self.guest_open.store(update.guest_open, Ordering::Release);
+        self.ask_again.lock().unwrap().stated(update.refused_at);
         let before = self.stated.swap(stated, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
@@ -1429,6 +1498,40 @@ pub(crate) mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    /// While a need is short of a segment the device refused, it is asked at
+    /// once, after 1, 2, 4 and 8 s and each 8 s; from 1 s again once it
+    /// backed one or nobody was short for a while; never twice at a time.
+    #[test]
+    fn a_refused_segment_is_asked_for_again_ever_more_rarely() {
+        let began = crate::rt::Instant::now();
+        let mut ask = AskAgain::default();
+        // Asked each 100 ms from `from` for `span` s, answered at once: the
+        // seconds it was due at.
+        let due = |ask: &mut AskAgain, from: u64, span: u64| -> Vec<u64> {
+            (from * 10..=(from + span) * 10)
+                .filter(|tenth| {
+                    let due = ask.due(began + std::time::Duration::from_millis(tenth * 100));
+                    ask.out = false;
+                    due
+                })
+                .map(|tenth| tenth / 10 - from)
+                .collect()
+        };
+        assert!(due(&mut ask, 0, 10).is_empty(), "none was refused");
+        ask.stated(Some(5));
+        assert_eq!(due(&mut ask, 0, 32), [0, 1, 3, 7, 15, 23, 31]);
+        ask.stated(Some(5));
+        assert!(due(&mut ask, 32, 5).is_empty(), "stated again, none backed");
+        ask.stated(Some(6));
+        assert_eq!(due(&mut ask, 38, 3), [0, 1, 3], "it backed one");
+        assert_eq!(due(&mut ask, 3600, 3), [0, 1, 3], "quiet for an hour");
+        assert!(ask.due(began + std::time::Duration::from_secs(7200)));
+        assert!(
+            !ask.due(began + std::time::Duration::from_secs(7300)),
+            "unanswered"
+        );
     }
 
     #[test]

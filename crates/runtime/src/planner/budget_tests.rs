@@ -48,6 +48,7 @@ fn stated(chunks: u32) -> ::engine::CapacityUpdate {
         target_capacity_pages: chunks * LIST,
         guest_chunks: 0,
         guest_open: 0,
+        refused_at: None,
         pinned_pages: 0,
         max_fire_tokens: 0,
         pressure: 0.0,
@@ -739,6 +740,7 @@ fn every_page_of_a_budget_in_whole_chunks_is_taken_given_back_and_taken_again() 
                     target_capacity_pages: chunks * per_chunk,
                     guest_chunks: 0,
                     guest_open: 0,
+                    refused_at: None,
                     pinned_pages: 0,
                     max_fire_tokens: 0,
                     pressure: 0.0,
@@ -766,6 +768,7 @@ fn stated_net(chunks: u32, guest: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         guest_chunks: guest,
         guest_open: guest,
+        refused_at: None,
         ..stated(chunks)
     }
 }

@@ -235,6 +235,7 @@ impl ResidencyPlanner {
         if !on_grow && passed {
             self.dump_stall();
         }
+        self.ask_device_again();
         // A waiter served or gone lacks nothing now.
         self.report_short();
         self.say_long_waits(cause);
@@ -699,8 +700,9 @@ impl ResidencyPlanner {
         else {
             return;
         };
-        // A reader's end gives room back and plans again: a wait on it.
-        if self.port.readers_hold() {
+        // A reader's end gives room back and plans again, and so does the
+        // device's answer: a wait on it.
+        if self.port.readers_hold() || self.port.asking() {
             return;
         }
         // Every tier full with nothing runnable: no step can come, and the

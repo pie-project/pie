@@ -981,6 +981,16 @@ impl ResidencyPlanner {
                 self.note_short(victims.head, 0, 0);
                 return;
             }
+            if self.with_inner(|inner| inner.truly_wedged()) && self.ask_device_again() {
+                self.plan_ended(
+                    victims.head,
+                    "no other move: the device is asked for the segments it refused",
+                    host_short,
+                    &unhostable,
+                );
+                self.note_short(victims.head, 0, 0);
+                return;
+            }
             // A resident whose guest state no tier below takes is no pick by
             // its chunks either: they are read as none a move empties.
             let none_lands =
