@@ -811,6 +811,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // they arm, ahead of the cache rows' fill (`store::holds`), and a card
     // that holds none of them past the rung is refused there by name.
     // (`net`: the top main fits, beside the scratch it counts)
+    // A voxel load whose tokens a fire may cut (one keeping a kv or state
+    // cache, its prompt fired over as many fires as it takes) gains little
+    // from a top past what its lanes prefill together, and every row of it
+    // costs the arena, the scratch and twice the recurrences' replay. Its
+    // own plan takes the top a token load of the same profile and model
+    // gets (the profile's fire top, else the estimate), floored where the
+    // classes are known by what no fire cuts ([`cut_top`]). A load keeping
+    // no cache fires each request whole and keeps the widest rung the room
+    // holds, as the uniform plan does.
+    let cuts = derive_voxels && !boot.trace.caches.is_empty();
     let top_of = |net: bool| -> Result<(u32, Option<crate::top::Weighed>, u64, u64, String)> {
         let (mut after_weights, mut banks, mut room_line) =
             (after_weights, banks, room_line.clone());
@@ -887,9 +897,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 device.name(),
                 &counts,
             );
+            // (the voxel fit's own plan of a load whose tokens a fire may
+            // cut takes its top as a token load does, [`cut_top`])
+            let stated_top = if !net && cuts {
+                (engine.fire_rows > 0).then_some(engine.fire_rows)
+            } else {
+                stated_top
+            };
             let top_tokens = if let Some(asked) = stated_top {
                 let top = crate::top::stated(&rungs, asked).map_err(refused)?;
-                if voxel_floor {
+                if voxel_floor && !(cuts && !net) {
                     tracing::info!(
                         "top rung {top}: a voxel load fires a clip's patches in one pass, so the \
                      profile's fire top of {} rows (`engine.fire_rows`) is its floor; the \
@@ -1169,6 +1186,34 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         lengths
             .map(|lengths| lengths.iter().map(|&length| sequence(length)).sum())
             .transpose()
+    };
+    // The token rule's top of a load whose tokens a fire may cut, raised
+    // to what no fire cuts ([`cut_top`]): a lane of its picture or clip with
+    // its text, a row for each lane, the token pass no fire cuts.
+    let tokens = if cuts && refused_own.is_none() {
+        let (classes, uncut, stated_lengths, _, passes, text, _) = classes_at(asked_tokens)?;
+        let riding = lane_text(
+            texts(&stated_lengths).as_deref(),
+            &passes,
+            text,
+            boot.context,
+        );
+        let patches = lane_tokens(&classes, &boot.trace.inputs, LANE_SCALE);
+        let floor = seats_floor(asked_tokens, boot.budget.max_lanes, uncut, patches, riding);
+        let rungs: Vec<u32> = (budget_at(asked_tokens).buckets.into_iter())
+            .chain([asked_tokens])
+            .collect();
+        let top = cut_top(tokens, floor, &rungs);
+        if top != tokens {
+            tracing::info!(
+                "top rung {top}: the token rule's {tokens}, raised to the {floor} rows no fire \
+                 of this load cuts (a lane of its picture or clip with its text, a row a lane, \
+                 the pass no fire cuts)"
+            );
+        }
+        agree(top)?
+    } else {
+        tokens
     };
     // (the text the own fit's whole lane rides at, once it is fitted)
     let own_riding = std::sync::atomic::AtomicU64::new(0);
@@ -3874,6 +3919,22 @@ fn decodes_dense(trace: &poem_ir::Trace, compiled: &CompiledModel) -> bool {
     (crate::exports::wide_classes(trace, compiled).iter()).any(|class| decoding.contains(class))
 }
 
+/// The top of a voxel load whose tokens a fire may cut: the token rule's
+/// `top`, or where that is under `floor` (what no fire of it cuts,
+/// [`seats_floor`]), the narrowest of `rungs` that holds the floor (the
+/// widest where none does).
+fn cut_top(top: u32, floor: u32, rungs: &[u32]) -> u32 {
+    if top >= floor {
+        return top;
+    }
+    (rungs.iter().copied())
+        .filter(|&rung| rung >= floor)
+        .min()
+        .or_else(|| rungs.iter().copied().max())
+        .unwrap_or(top)
+        .max(top)
+}
+
 /// The fewest rows a fire top of `tokens` keeps for the inputs as seated:
 /// its [`fire_floor`], and a lane of them (`patches`, [`lane_tokens`] at
 /// the whole of the seats, and the `text` riding beside them; none where a
@@ -5209,6 +5270,19 @@ mod main_seat_tests {
         let rung = crate::voxels::Seat::of(&trace, &ladder).payload_bytes();
         let charged = super::seat_bytes(&trace, &compiled, &ladder);
         assert!(0 < charged && charged * 64 < rung, "{charged} of {rung}");
+    }
+
+    /// A voxel load whose tokens a fire may cut keeps the token rule's top
+    /// where that holds what no fire cuts, and is raised to the narrowest
+    /// rung that does where it does not: haru's 38968 stands beside a 4113
+    /// floor; a 512-row top under a 4113-row picture lane takes the 4608
+    /// rung, never a rung under its lane.
+    #[test]
+    fn a_cut_load_takes_the_token_top_floored_by_what_no_fire_cuts() {
+        let rungs = [512, 1024, 2048, 4096, 4608, 8192, 38968, 65536];
+        assert_eq!(super::cut_top(38968, 4113, &rungs), 38968);
+        assert_eq!(super::cut_top(512, 4113, &rungs), 4608);
+        assert_eq!(super::cut_top(512, 100_000, &rungs), 65536);
     }
 
     /// A seated class no kernel bounds keeps the uniform rung where every
