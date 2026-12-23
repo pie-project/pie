@@ -1592,17 +1592,12 @@ impl PreparedLoad<'_> {
         let voxel_seat = boot.voxels.as_ref().map(|ladder| crate::inputs::VoxelSeat {
             rows: u64::from(ladder.max_voxels),
             clips: u64::from(ladder.max_clips),
-            row_bytes: (voxel_inputs.iter())
-                .map(poem_exec::feeds::Seat::row_bytes)
-                .max()
-                .unwrap_or(0)
-                .max(1),
-            inputs: (voxel_inputs.len() as u64).max(1),
             token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
                 poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
                 _ => None,
             }),
         });
+        let clip_rows = crate::voxels::clip_rows(&boot.trace, &compiled);
         let selections = feeds.selections.len();
         // The activation span: the range's top, the kernel
         // scratch plane, under it each rung's staged regions (a frame in
@@ -1650,6 +1645,7 @@ impl PreparedLoad<'_> {
                             gathers,
                             patch_seat,
                             voxel_seat,
+                            &clip_rows,
                             states_mrope,
                             &seats,
                             selections,

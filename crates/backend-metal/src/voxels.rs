@@ -3,11 +3,12 @@
 //! room that counts all the ladder lays, the arena and every frame's staged
 //! clips.
 
-use poem_compiler::{Budgets, DeviceProfile, VoxelLadder};
-use poem_exec::feeds::Seat;
-use poem_ir::Trace;
+use poem_compiler::arena::voxel_ceilings;
+use poem_compiler::{Budgets, CompiledModel, DeviceProfile, VoxelLadder};
+use poem_ir::{Def, RuntimeInput, Trace, ValueId};
 
 use crate::error::Result;
+use crate::inputs::ClipRows;
 
 /// The rows of the pass its program states is never cut: each input stating
 /// the lanes that pass carries of it (`lanes = k`: a guided pair, a clip's
@@ -28,12 +29,27 @@ pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
-/// The bytes `frames` frames stage of `trace`'s voxel inputs at `ladder`.
-fn staged(trace: &Trace, ladder: &VoxelLadder, frames: u64) -> u64 {
-    let inputs = poem_exec::feeds::voxel_inputs(trace);
-    let row_bytes = inputs.iter().map(Seat::row_bytes).max().unwrap_or(0).max(1);
-    let clip = (u64::from(ladder.max_voxels) * row_bytes).next_multiple_of(256);
-    clip * (inputs.len() as u64).max(1) * frames
+/// Each voxel input's rectangle, in the order of their ids: the most rows a
+/// fire of any class reading it carries, at its own row.
+pub fn clip_rows(trace: &Trace, plan: &CompiledModel) -> Vec<ClipRows> {
+    (poem_exec::feeds::voxel_inputs(trace).iter())
+        .map(|input| {
+            let rows = (trace.values.iter().enumerate())
+                .filter(|(_, decl)| {
+                    matches!(decl.def, Def::Input(RuntimeInput::Guest { id, .. }) if id == input.id)
+                })
+                .flat_map(|(at, _)| {
+                    let readers = poem_exec::feeds::reader_classes(trace, plan, ValueId(at as u32));
+                    voxel_ceilings(&plan.voxel_growth, &readers, plan.max_voxels)
+                })
+                .flatten()
+                .max();
+            ClipRows {
+                rows: rows.unwrap_or(1),
+                row_bytes: input.row_bytes(),
+            }
+        })
+        .collect()
 }
 
 /// `budgets` with its unstated voxel ceiling fitted to `room`: a class whose
@@ -85,14 +101,17 @@ pub fn fit(
         ladder.clone().with_class_rows(rows)
     };
     let bytes = |tokens: u32, at: VoxelLadder| {
-        let laid = staged(trace, &at, frames);
         let at = Budgets {
             tokens: crate::top::bounded(&budgets.tokens, tokens),
             voxels: Some(at),
             ..budgets.clone()
         };
-        poem_compiler::compile_axes(trace, &at, profile)
-            .map_or(u64::MAX, |plan| plan.arena.bytes.saturating_add(laid))
+        poem_compiler::compile_axes(trace, &at, profile).map_or(u64::MAX, |plan| {
+            let staged: u64 = (clip_rows(trace, &plan).iter())
+                .map(|clip| clip.bytes().next_multiple_of(256))
+                .sum();
+            plan.arena.bytes.saturating_add(staged * frames)
+        })
     };
     let mut rungs = vec![budgets.tokens.max_tokens];
     while let Some(next) = rungs
