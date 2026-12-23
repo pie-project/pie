@@ -693,8 +693,15 @@ pub fn at_load(
         engine::rates::StaleRates::Served,
         |_max_submit, stated| {
             let lacked = stated.missing(&KEYS);
+            tracing::info!(
+                "{}: timing this GPU before the first load on it, a minute or two; the next \
+                 load reads what is stored: {}",
+                device.name(),
+                lacked.join(", ")
+            );
+            let mut say = |line: &str| tracing::debug!("rates: {}", line.trim());
             Ok(engine::rates::Measured {
-                rates: measure_keys(device, measure_chip, &lacked, &mut |_| {})?,
+                rates: measure_keys(device, measure_chip, &lacked, &mut say)?,
                 unsettled: false,
                 throttled: None,
             })
