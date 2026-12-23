@@ -454,11 +454,14 @@ const PATCH_ROUTE_DROP: i32 = -1;
 
 /// A piece `[from, to)`'s routes: each row inside it made relative to
 /// `from`, every other dropped.
-/// A piece `[from, to)`'s picture ends, its own rows': a picture reaching
-/// past the piece ends past its last row, which the backend refuses.
-pub fn clip_ends(ends: &mut [i32], from: u32) {
-    for row in ends.iter_mut().filter(|row| **row >= 0) {
-        *row -= from as i32;
+/// A piece `[from, to)`'s picture ends, its own rows', made relative to
+/// `from`: a picture reaching past the piece ends past its last row, which
+/// the backend refuses.
+pub fn clip_ends(ends: &mut Vec<[i32; 2]>, from: u32, to: u32) {
+    let (from, to) = (from as i32, to as i32);
+    ends.retain(|&[row, _]| (from..to).contains(&row));
+    for pair in ends.iter_mut() {
+        *pair = pair.map(|row| row - from);
     }
 }
 
@@ -582,16 +585,16 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
                 }
             }
         }
-        // Each route, the run's last landed row: where its rows read to.
-        let last = m.routes[first..]
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(PATCH_ROUTE_DROP);
-        let ends: Vec<i32> = (m.routes[first..].iter())
-            .map(|&route| if route < 0 { PATCH_ROUTE_DROP } else { last })
+        // The run's rows, its routed ones and its marks, each with the run's
+        // last: where its rows read to.
+        let marked = (run.run.marks.iter()).map(|&(k, _)| (run.anchor + k) as i32);
+        let rows: Vec<i32> = (m.routes[first..].iter().copied())
+            .filter(|&route| route >= 0)
+            .chain(marked)
             .collect();
-        m.ends.extend(ends);
+        if let Some(&last) = rows.iter().max() {
+            m.ends.extend(rows.into_iter().map(|row| [row, last]));
+        }
         if !run.run.marks.is_empty() {
             let rows = lane_rows.get(m.lane as usize).copied().unwrap_or(0) as usize;
             m.marks.resize(rows, 0);
@@ -606,7 +609,6 @@ pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) ->
         let owed = m.rows.iter().copied().fold(0usize, |a, r| a + r as usize);
         while m.routes.len() < owed {
             m.routes.push(PATCH_ROUTE_DROP);
-            m.ends.push(PATCH_ROUTE_DROP);
         }
     }
 

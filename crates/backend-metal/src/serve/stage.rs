@@ -1438,7 +1438,7 @@ impl Shell {
                     continue;
                 };
                 let at = row.row_offset as usize;
-                for (&route, &end) in shot.routes.iter().zip(shot.ends) {
+                for &[route, end] in shot.ends {
                     if route < 0 || end < 0 {
                         continue;
                     }

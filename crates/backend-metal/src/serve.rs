@@ -159,8 +159,8 @@ pub struct Media<'a> {
     pub positions: &'a [i32],
     pub grids: &'a [i32],
     pub token_positions: &'a [i32],
-    /// Each route, the lane row its picture's last route lands on.
-    pub ends: &'a [i32],
+    /// Each row of a picture's run and the run's last row.
+    pub ends: &'a [[i32; 2]],
     /// Each token row of the lane, its image mark; none where every row's
     /// is 0.
     pub marks: &'a [i32],
