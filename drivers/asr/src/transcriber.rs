@@ -54,17 +54,21 @@ impl Transcriber {
     }
 
     /// The longest clip, in whole seconds, one pass of this deployment
-    /// hears: the audio rows its program reads a lane (`rows = most(n)`),
-    /// as this deployment seats them, or, through a stem of its own, the
-    /// voxels its stem's input seats of `clip` ([`crate::ear::seated_seconds`]);
-    /// none where it states no most.
+    /// hears: the voxels its stem's input seats of `clip`
+    /// ([`crate::ear::seated_seconds`]), and, for a model that splices its
+    /// audio into its text, the least of that and the audio rows its text
+    /// reads a lane (`rows = most(n)`); none where neither states a most.
     pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
+        let stem = crate::ear::seated_seconds(clip);
         match self {
-            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
-                Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
-                _ => None,
-            },
-            _ => crate::ear::seated_seconds(clip),
+            Transcriber::Spliced(s) => {
+                let spoken = match s.spoken.input("audio").ok().and_then(|input| input.rows) {
+                    Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
+                    _ => None,
+                };
+                least(spoken, stem)
+            }
+            _ => stem,
         }
     }
 
@@ -629,9 +633,48 @@ impl Kv<'_> {
     }
 }
 
+/// The least of the seconds `a` and `b` bound, none where neither does.
+pub fn least(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    a.into_iter().chain(b).min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// qwen3_asr on an L40S served the net's seat: `mel` at 608661 voxels a
+    /// lane of 128 bands, 47 s, where its spliced rows state 1200 s. A 60 s
+    /// clip is cut to the seat on either path, never refused by the host
+    /// for its length.
+    #[test]
+    fn a_clip_past_its_stems_seat_is_cut_to_it_on_either_path() {
+        let stem = crate::ear::seconds_within(608_661, 1, 128, 160, 16_000);
+        assert_eq!(stem, 47);
+        let clip = vec![0.5f32; 60 * 16_000];
+        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
+        // Spliced: the least of its text's 1200 s and the stem's seat.
+        // Attended: the stem's seat alone.
+        for (path, seated) in [
+            ("spliced", least(Some(1200), Some(stem))),
+            ("attended", Some(stem)),
+        ] {
+            assert_eq!(seated, Some(47), "{path}");
+            let span = crate::cut::Span {
+                rate: 16_000,
+                largest: None,
+                seated: seated.map(|s| s as f64),
+                context: None,
+            };
+            let pieces = span.pieces(clip.len(), read).unwrap();
+            assert_eq!(pieces.len(), 2, "{path}: {pieces:?}");
+            assert!(
+                pieces.iter().all(|p| p.len() <= 47 * 16_000),
+                "{path}: {pieces:?}"
+            );
+        }
+        assert_eq!(least(None, Some(47)), Some(47));
+        assert_eq!(least(None, None), None);
+    }
 
     /// A pass that wrote all the tokens its room held, and no stop, stopped
     /// for want of room, unless the request's own `max_tokens` was it.
