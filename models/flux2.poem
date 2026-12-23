@@ -227,7 +227,7 @@ def denoiser(c):
             perm = txt_in.row_permutation()
             txt = ops.gather.unpack_rows(ops.gather.pack_rows(ctx, perm), perm)
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(latents_most))
+        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(latents_most))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
@@ -388,7 +388,7 @@ def vae_encoder(blocks, layers_per_block, groups, pixels = None):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(pixels) if pixels != None else None)
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = made_for(pixels) if pixels != None else None)
         h = s.conv_in(x, grid, shape3)[0]
         for b in s.down:
             h, grid = b(h, grid)
@@ -417,7 +417,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         # Decode: denormalize packed latents, post-quant conv, spatial decode.
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(c.largest // 64))
         # The batch norm is per packed channel; the pack is also the input's fresh copy.
         z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, PACK, PACK])
         z = standardize(z, s.bn_zero, s.bn_scale)
@@ -460,7 +460,9 @@ def flux2(c):
     meta = {
         # The largest picture it serves, in pixels, and the documentation
         # that states it.
-        "largest": {"pixels": c.largest, "source": c.largest_source},
+        # (`enforced`: its release's code refuses a larger one; else it is
+        # its makers' word, and a deployment serves past it what it holds)
+        "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
         "latent": {
             "channels": 32,
             "spatial_compression": 8,

@@ -551,7 +551,9 @@ def wan2(c):
             "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
             # The largest frame it serves, in pixels, of a clip of any
             # count of frames, and the documentation that states it.
-            "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source},
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source, "enforced": True},
             "latent": latent,
             # The release's pipeline's defaults, and its scheduler's solver
             # (UniPCMultistepScheduler: `solver_order`, `solver_type`,

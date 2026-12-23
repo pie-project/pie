@@ -530,6 +530,10 @@ impl Input {
             "input `{name}` states no most a lane, and reads no clip"
         );
         assert!(
+            axis == InputAxis::Voxel || !matches!(rows, Some(poem_ir::RowCount::Sized(_))),
+            "input `{name}` states its makers' largest clip, and reads no clip"
+        );
+        assert!(
             axis == InputAxis::Voxel
                 || !matches!(rows, Some(poem_ir::RowCount::MultipleUpTo { .. })),
             "input `{name}` pads a clip's patches, and reads no clip"
@@ -551,7 +555,11 @@ impl Input {
             lanes.is_none()
                 || matches!(
                     rows,
-                    Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::Exact(_))
+                    Some(
+                        poem_ir::RowCount::Most(_)
+                            | poem_ir::RowCount::Sized(_)
+                            | poem_ir::RowCount::Exact(_)
+                    )
                 ),
             "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
         );

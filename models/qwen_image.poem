@@ -145,7 +145,7 @@ def denoiser(c):
 
         txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
         # A lane's latents, packed 2x2: the largest picture's at most.
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256))
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256))
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
         x = merge([txt, img])
@@ -269,7 +269,7 @@ def vae(c):
         dgrid = decode_arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         tile = (c.vae_tile // 16) * (c.vae_tile // 16)
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = most(c.largest // 256, tile = tile)), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256, tile = tile)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         c_in = dec_top
         for stage, upc, ch, frames in zip(s.dec_up_res, s.dec_up_conv, c.vae_dec_blocks, c.vae_dec_frames):
@@ -285,7 +285,7 @@ def vae(c):
         output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = most(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", c.vae_img_ch, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
         c_in = c.vae_enc_blocks[0]
         for stage, dnc, ch, frames in zip(s.enc_dn_res, s.enc_dn_conv, c.vae_enc_blocks, c.vae_enc_frames):
             skip, sgrid = eh, egrid
@@ -341,7 +341,9 @@ def qwen_image(c, kv = dtype.bf16):
             "text": {"max_tokens": "none", "pad": "none"},
             # The largest picture it serves, in pixels, and the documentation
             # that states it.
-            "largest": {"pixels": c.largest, "source": c.largest_source},
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",

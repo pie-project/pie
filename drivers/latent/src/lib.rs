@@ -372,6 +372,43 @@ fn most_below(
     Ok(Some(lo))
 }
 
+/// The largest picture `meta` states (`largest`: its `pixels`, `source`, and
+/// `enforced`, whether its release's code refuses a larger one), its latents
+/// at the meta's compression; `None` where it states none.
+fn largest_stated(
+    meta: &serde_json::Value,
+) -> std::result::Result<Option<images::Largest<'_>>, String> {
+    let Some(largest) = meta.get("largest").filter(|l| l.is_object()) else {
+        return Ok(None);
+    };
+    let pixels = largest["pixels"].as_u64().ok_or_else(|| {
+        format!(
+            "`largest.pixels` is a count of pixels, not {}",
+            largest["pixels"]
+        )
+    })?;
+    let source = largest["source"]
+        .as_str()
+        .ok_or_else(|| format!("`largest.source` names a source, not {}", largest["source"]))?;
+    let enforced = largest["enforced"].as_bool().ok_or_else(|| {
+        format!(
+            "`largest.enforced` says whether its release's code refuses a larger picture, not {}",
+            largest["enforced"]
+        )
+    })?;
+    let f = meta
+        .pointer("/latent/spatial_compression")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    Ok(Some(images::Largest {
+        latents: u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX),
+        pixels,
+        source,
+        enforced,
+    }))
+}
+
 /// The sizes a program draws a picture at: `sc` pixels a latent, and each
 /// side a multiple of `grid` latents (its `latent.size_multiple`, in pixels:
 /// the grids its denoiser reads group bounds at and the patch it cuts tokens
@@ -775,24 +812,10 @@ async fn generate(
     let vae = lane("vae.decode", "latents")?;
     // A size past the latents a reading reads a lane is the request's to
     // fix. The bound is what this deployment seats (its input's `most`);
-    // where the meta states the release's largest picture, its latents and
-    // source are named beside it ([`images::voxels_fit`]).
-    let release = (meta
-        .pointer("/largest/pixels")
-        .and_then(serde_json::Value::as_u64))
-    .zip(meta.pointer("/largest/source").and_then(|s| s.as_str()))
-    .map(|(pixels, source)| {
-        let f = meta
-            .pointer("/latent/spatial_compression")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1)
-            .max(1);
-        (
-            u32::try_from(pixels / (f * f)).unwrap_or(u32::MAX),
-            pixels,
-            source,
-        )
-    });
+    // where the meta states the largest picture, its latents and source are
+    // named beside it, and whether its release refuses past it
+    // ([`images::voxels_fit`]).
+    let release = largest_stated(&meta)?;
     // A decode its meta states tiled reads a picture past what one fire of
     // it seats a tile a fire, so only its denoiser bounds the picture.
     let tiling = tile::Tiling::stated(&meta, sc)?;
@@ -1215,6 +1238,41 @@ mod tests {
         );
         assert!(of(serde_json::json!({"size": 512})).is_err());
         assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
+    }
+
+    #[test]
+    fn a_picture_past_its_makers_largest_is_refused_at_the_seat_with_the_size_drawn() {
+        // sdxl's makers state 1024x1024 (128x128 latents, 16384), which its
+        // release refuses nothing past; a deployment seating 25600 latents
+        // (160x160) draws 1280x1280, and refuses 1536x1536 at its seat,
+        // naming the largest size it draws, not its makers' largest.
+        let makers = images::Largest {
+            latents: 16384,
+            pixels: 1024 * 1024,
+            source: "its makers",
+            enforced: false,
+        };
+        let step = SizeStep { sc: 8, grid: 8 };
+        let check = |asked: (u32, u32)| {
+            let latents = (asked.0 / step.sc, asked.1 / step.sc);
+            size_refusal(step, asked, false, latents, |(w, h)| {
+                Ok(images::voxels_fit("denoise", w * h, 25600, Some(makers)).err())
+            })
+            .ok()
+            .flatten()
+        };
+        assert!(
+            check((1280, 1280)).is_none(),
+            "1280x1280 is past n, within the seat"
+        );
+        let refused = check((1536, 1536)).expect("past the seat");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        let said = refused.message();
+        assert!(
+            said.contains("draws at most 1280x1280 in this shape; 1536x1536 was asked"),
+            "{said}"
+        );
+        assert!(!said.contains("1024x1024"), "{said}");
     }
 
     #[test]

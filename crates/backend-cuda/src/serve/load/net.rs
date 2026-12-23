@@ -322,7 +322,10 @@ pub(super) fn lane_carries(
 /// more than the `top`'s tokens past its prompt's `text` rows. Main reads a
 /// tiled input whole, so its own limit is what its rows hold, a tile no
 /// wider. Only downwards: an input main carries whole, or stating an exact
-/// count, is left as it states.
+/// count, is left as it states; but one stating its makers' largest
+/// (`made_for(n)`), which refuses nothing, is stated what main's plan carries
+/// of it either way, each lane of a pass that is never cut its share of
+/// the top beside the pass's other inputs.
 pub(super) fn main_seated(
     classes: &[super::VoxelClass],
     rows: &[u32],
@@ -349,12 +352,24 @@ pub(super) fn main_seated(
                     }
                 })
                 .min()?;
-            let carried = u32::try_from(carried).ok().filter(|_| carried < most)?;
+            let sized = stated.refused_past().is_none();
+            let carried = match input.lanes {
+                Some(lanes) if sized => {
+                    let beside = uncut_beside(inputs, id);
+                    (carried / u64::from(lanes.max(1)))
+                        .min(u64::from(top).saturating_sub(beside) / u64::from(lanes.max(1)))
+                }
+                _ => carried,
+            };
+            let carried = u32::try_from(carried.min(u64::from(u32::MAX)))
+                .ok()
+                .filter(|&carried| sized || u64::from(carried) < most)?;
             let seated = match stated {
-                RowCount::Most(_) => RowCount::Most(carried),
+                RowCount::Most(_) | RowCount::Sized(_) => RowCount::Most(carried),
                 RowCount::MultipleUpTo { multiple, .. } => RowCount::MultipleUpTo {
                     multiple,
                     most: carried / multiple.max(1) * multiple,
+                    sized: false,
                 },
                 RowCount::Tiled { tile, .. } => RowCount::Tiled {
                     most: carried,
@@ -365,6 +380,23 @@ pub(super) fn main_seated(
             Some((id, stated, seated))
         })
         .collect()
+}
+
+/// The rows the pass that is never cut carries beside input `id`'s own: each
+/// other input stating the lanes it carries, its rows a lane (`most`, an
+/// exact count) that many times over.
+fn uncut_beside(inputs: &[GuestInput], id: usize) -> u64 {
+    (inputs.iter().enumerate())
+        .filter(|&(at, _)| at != id)
+        .filter_map(|(_, input)| {
+            let lanes = u64::from(input.lanes?);
+            let rows = match input.rows? {
+                RowCount::Exact(n) => n,
+                rows => rows.most()?,
+            };
+            Some(u64::from(rows).saturating_mul(lanes))
+        })
+        .fold(0, u64::saturating_add)
 }
 
 /// The voxel inputs `trace` reads that state no rows a lane, neither a
@@ -640,6 +672,7 @@ mod tests {
             input(RowCount::MultipleUpTo {
                 multiple: 32,
                 most: 4096,
+                sized: false,
             }),
         ];
         let grown = |at, growth, need, read| VoxelClass {
@@ -685,7 +718,8 @@ mod tests {
                     inputs[4].rows.unwrap(),
                     RowCount::MultipleUpTo {
                         multiple: 32,
-                        most: 992
+                        most: 992,
+                        sized: false,
                     }
                 ),
             ]

@@ -577,8 +577,16 @@ pub enum RowCount {
     Multiple(u32),
     /// At most this many a lane, the most the program serves: a voxel
     /// input's clips' voxels, or a row input's rows (which a float lane
-    /// reads out whole). More are refused by the input's name.
+    /// reads out whole). More are refused by the input's name: the most its
+    /// release's code reads.
     Most(u32),
+    /// A voxel input's clips, a lane's need sized at this many voxels, as
+    /// `Most`: the largest its makers state, where its release's code
+    /// refuses none larger. Nothing refuses a clip past it by the
+    /// statement; a deployment that seats it states its seat as its `Most`
+    /// (what one lane can use of the class as laid), one that does not
+    /// serves what its own rows hold.
+    Sized(u32),
     /// A voxel input's clips' patches and `rows` rows after them, which the
     /// program makes from their index (a class token, registers); exactly
     /// `patches` patches where it states them (a fixed position table).
@@ -602,23 +610,38 @@ pub enum RowCount {
     Unbounded,
     /// A voxel input's clips of at most `most` voxels a lane, as `Most`,
     /// whose patches the guest pads to the fewest that are a multiple of
-    /// `multiple`, as `Multiple`.
+    /// `multiple`, as `Multiple`; `sized`: `most` is its makers' largest, as
+    /// `Sized`, which refuses nothing.
     MultipleUpTo {
         multiple: u32,
         most: u32,
+        sized: bool,
     },
 }
 
 impl RowCount {
     /// The most voxels a fire of a lane reads, where the input states it
-    /// (`most(n)`, a padded one's, and a tiled input's one-fire bound).
+    /// (`most(n)`, a padded one's, a tiled input's one-fire bound, and
+    /// `made_for(n)`): what a lane's need is sized at.
     #[must_use]
     pub fn most(self) -> Option<u32> {
         match self {
             RowCount::Most(n)
+            | RowCount::Sized(n)
             | RowCount::Tiled { most: n, .. }
             | RowCount::MultipleUpTo { most: n, .. } => Some(n),
             _ => None,
+        }
+    }
+
+    /// The most a lane may bind, past which it is refused by the input's
+    /// name: the input's `most`, but where it is its makers' largest
+    /// (`made_for(n)`), which refuses nothing.
+    #[must_use]
+    pub fn refused_past(self) -> Option<u32> {
+        match self {
+            RowCount::Sized(_) | RowCount::MultipleUpTo { sized: true, .. } => None,
+            rows => rows.most(),
         }
     }
 }

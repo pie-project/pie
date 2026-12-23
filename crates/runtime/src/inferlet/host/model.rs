@@ -49,13 +49,21 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
             poem_ir::RowCount::Multiple(n) => Some(RowCount::Multiple(n)),
             // (a padded input bounded: the guest reads both, its clips held
-            // to its most by the input's name)
-            poem_ir::RowCount::MultipleUpTo { multiple, most } => {
-                Some(RowCount::MultipleUpTo(pie::inferlet::model::MultipleUpTo {
-                    multiple,
-                    most,
-                }))
-            }
+            // to its most by the input's name; one sized at its makers'
+            // largest is bounded only where its deployment seats it)
+            poem_ir::RowCount::MultipleUpTo {
+                multiple,
+                sized: true,
+                ..
+            } => Some(RowCount::Multiple(multiple)),
+            poem_ir::RowCount::MultipleUpTo {
+                multiple,
+                most,
+                sized: false,
+            } => Some(RowCount::MultipleUpTo(pie::inferlet::model::MultipleUpTo {
+                multiple,
+                most,
+            })),
             // A tiled input's driver reads what one fire of it seats; its
             // tiles are the model's meta's.
             poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
@@ -64,7 +72,10 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
                 pie::inferlet::model::RowsPastPatches { rows, patches },
             )),
-            poem_ir::RowCount::Unbounded => None,
+            // (its makers' largest refuses nothing: a deployment that seats
+            // it states its seat as its `Most`; one that does not serves
+            // what its rows hold, the guest reading no bound)
+            poem_ir::RowCount::Unbounded | poem_ir::RowCount::Sized(_) => None,
         }),
     }
 }
@@ -221,6 +232,7 @@ mod tests {
         let seen = super::input_decl(&input(poem_ir::RowCount::MultipleUpTo {
             multiple: 32,
             most: 16384,
+            sized: false,
         }));
         assert!(
             matches!(
@@ -230,6 +242,18 @@ mod tests {
                     most: 16384
                 }))
             ),
+            "{:?}",
+            seen.rows
+        );
+        // (one sized at its makers' largest, which nothing refuses past,
+        // its multiple alone: a deployment seating it states its seat)
+        let seen = super::input_decl(&input(poem_ir::RowCount::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+            sized: true,
+        }));
+        assert!(
+            matches!(seen.rows, Some(RowCount::Multiple(32))),
             "{:?}",
             seen.rows
         );

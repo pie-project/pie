@@ -296,7 +296,9 @@ def sd35(c, kv = dtype.bf16):
     meta = {
         # The largest picture it serves, in pixels, and the code that
         # enforces it.
-        "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE},
+        # (`enforced`: its release's code refuses a larger one; else it is
+        # its makers' word, and a deployment serves past it what it holds)
+        "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE, "enforced": True},
         "latent": {
             "channels": c.latent_ch,
             "spatial_compression": 8,

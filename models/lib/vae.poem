@@ -184,7 +184,8 @@ def vae(latent_ch, blocks, layers_per_block, groups, eps, scale, shift = None, q
     Where `quant`, a 1x1 `post_quant_conv` opens the decoder and a 1x1
     `quant_conv` takes the encoder's moments to the mean. `latents` and
     `pixels` state what a lane's decode and encode read: a count (at most
-    that many) or a statement (`most(...)`, `unbounded()`); unstated where
+    that many) or a statement (`most(...)`, `made_for(...)`, `unbounded()`);
+    unstated where
     None."""
     top = blocks[-1]
     shape3 = conv([3, 3], [1, 1], [1, 1])

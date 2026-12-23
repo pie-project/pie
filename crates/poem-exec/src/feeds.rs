@@ -1028,13 +1028,15 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
                 // (a class attending its patches, of a pass a fire may cut,
                 // is read a token at a time, whatever most its input states:
                 // that bounds a lane's tokens; a pass never cut is read whole)
-                Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::MultipleUpTo { .. })
-                    if patches.is_some() && uncut(*id).is_none() =>
-                {
-                    None
-                }
                 Some(
-                    poem_ir::RowCount::Most(n) | poem_ir::RowCount::MultipleUpTo { most: n, .. },
+                    poem_ir::RowCount::Most(_)
+                    | poem_ir::RowCount::Sized(_)
+                    | poem_ir::RowCount::MultipleUpTo { .. },
+                ) if patches.is_some() && uncut(*id).is_none() => None,
+                Some(
+                    poem_ir::RowCount::Most(n)
+                    | poem_ir::RowCount::Sized(n)
+                    | poem_ir::RowCount::MultipleUpTo { most: n, .. },
                 ) => {
                     let n = u64::from(*n) * lanes;
                     Some((n, n, false))

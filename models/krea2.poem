@@ -223,7 +223,7 @@ def denoiser(c):
 
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
         # A lane's latents: the largest picture's at most.
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(c.largest // 64))
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64))
         img = s.first(ops.conv.patchify(latents, grid, patch, tgrid))
 
         x = merge([txt, img])
@@ -354,7 +354,7 @@ def vae(c):
         dgrid = decode_arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         tile = (c.vae_tile // 8) * (c.vae_tile // 8)
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(c.largest // 64, tile = tile)), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64, tile = tile)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -367,7 +367,7 @@ def vae(c):
         output("pixels", s.dec_out(ops.elemwise.silu(s.dec_norm(h)), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = most(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile)), egrid, shape3)[0]
         for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
             for res in stage:
                 eh = res(eh, egrid)
@@ -419,7 +419,9 @@ def krea2(c, kv = dtype.bf16):
             "text": {"max_tokens": 546, "cut": "prompt", "pad": "none"},
             # The largest picture it serves, in pixels, and the documentation
             # that states it.
-            "largest": {"pixels": c.largest, "source": c.largest_source},
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,

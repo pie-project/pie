@@ -350,7 +350,9 @@ def flux3(c, kv = dtype.bf16):
         meta = published(c, {
             # The largest picture it serves, in pixels, and the documentation
             # that states it.
-            "largest": {"pixels": c.largest, "source": c.largest_source},
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": True},
             "latent": {
                 "channels": 32,
                 "spatial_compression": 8,

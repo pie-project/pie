@@ -771,7 +771,9 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// clips' voxels, or a row input's rows; with `tile`, a lane of a voxel
     /// input past what one fire of it seats is read in tiles of at most
     /// `tile` voxels, a fire each; with `multiple`, a voxel input's patches
-    /// padded to the fewest that are a multiple of it.
+    /// padded to the fewest that are a multiple of it. `most` is for what
+    /// the release's code refuses past; `made_for(n)` for its makers'
+    /// largest, past which more may be served.
     fn most(
         #[starlark(require = pos)] n: u32,
         #[starlark(require = named)] tile: Option<u32>,
@@ -792,7 +794,53 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
                     multiple > 0,
                     "rows are a multiple of a positive count, not 0"
                 );
-                poem_ir::RowCount::MultipleUpTo { multiple, most: n }
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: n,
+                    sized: false,
+                }
+            }
+            (Some(tile), None) => {
+                anyhow::ensure!(
+                    tile > 0 && tile <= n,
+                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
+                );
+                poem_ir::RowCount::Tiled { most: n, tile }
+            }
+        })))
+    }
+
+    /// A voxel input's clips, a lane's need sized at `n` voxels as `most(n)`
+    /// sizes it, where `n` is the largest its makers state and its release's
+    /// code refuses none larger (`most` is for what that code refuses past):
+    /// nothing refuses a clip past `n` by it; the deployment's seat does.
+    /// `tile` and `multiple` as `most`'s (a lane past one fire's seat is
+    /// read in tiles, whatever its size).
+    fn made_for(
+        #[starlark(require = pos)] n: u32,
+        #[starlark(require = named)] tile: Option<u32>,
+        #[starlark(require = named)] multiple: Option<u32>,
+    ) -> anyhow::Result<Whole> {
+        anyhow::ensure!(
+            n > 0,
+            "a lane's need is sized at a positive count of voxels, not 0"
+        );
+        Ok(Whole(Held::Rows(match (tile, multiple) {
+            (None, None) => poem_ir::RowCount::Sized(n),
+            (Some(_), Some(_)) => anyhow::bail!(
+                "a lane read a tile a fire pads no tile to a multiple: `made_for` takes `tile` or \
+                 `multiple`, not both"
+            ),
+            (None, Some(multiple)) => {
+                anyhow::ensure!(
+                    multiple > 0,
+                    "rows are a multiple of a positive count, not 0"
+                );
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: n,
+                    sized: true,
+                }
             }
             (Some(tile), None) => {
                 anyhow::ensure!(

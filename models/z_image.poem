@@ -42,7 +42,7 @@ def vae_decoder(c, shift):
         grid = arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         side = c.vae_tile // c.spatial_compression
-        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = most(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side))
+        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side))
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
         z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
@@ -77,7 +77,7 @@ def vae_encoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(c.largest, tile = c.vae_tile * c.vae_tile))
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile))
         h = s.conv_in(x, grid, shape3)[0]
         for block in s.down:
             h, grid = block(h, grid)
@@ -352,7 +352,7 @@ def denoiser(c, tap):
         grid, tgrid = img.grid(), img.token_grid(patch_box)
         # A lane's latents: the largest picture's at most, its patches
         # padded as its context is.
-        latent_rows = most(c.largest // (c.spatial_compression * c.spatial_compression), multiple = 32)
+        latent_rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), multiple = 32)
         x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = latent_rows), grid, patch_box, tgrid)
 
         cap = ctx.input("context", dtype.bf16, "row", c.cap_width, rows = padded_rows)
@@ -455,7 +455,9 @@ def z_image(c, tap = "", kv = dtype.bf16):
             "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
             # The largest picture it serves, in pixels, and the documentation
             # that states it.
-            "largest": {"pixels": c.largest, "source": c.largest_source},
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,

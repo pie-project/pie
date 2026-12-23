@@ -4274,16 +4274,16 @@ fn at_share(most: u64, share: u64) -> u64 {
 /// The rows of the pass its program states is never cut, at `share /
 /// LANE_SCALE` of a lane's stated needs: each input stating the lanes that
 /// pass carries of it (`lanes = k`: a guided pair, a clip's audio rows),
-/// its rows a lane (`most(n)` at the share, an exact count whole) that
-/// many times over, all together; 0 where none states it.
+/// its rows a lane (`most(n)` or `made_for(n)` at the share, an exact count
+/// whole) that many times over, all together; 0 where none states it.
 fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
     (inputs.iter())
         .filter_map(|input| {
             let lanes = u64::from(input.lanes?);
             let rows = match input.rows? {
-                poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
-                    at_share(u64::from(n), share)
-                }
+                poem_ir::RowCount::Most(n)
+                | poem_ir::RowCount::Sized(n)
+                | poem_ir::RowCount::Tiled { most: n, .. } => at_share(u64::from(n), share),
                 poem_ir::RowCount::Exact(n) => u64::from(n),
                 _ => return None,
             };
@@ -4296,7 +4296,10 @@ fn uncut_pass(inputs: &[poem_ir::GuestInput], share: u64) -> u64 {
 /// states and what a deployment seating `share / LANE_SCALE` of its lanes'
 /// needs serves of it ([`seat_of`]): a tiled input one fire of
 /// `fire / LANE_SCALE` of it, at least its tile; none where it seats the
-/// whole, or no share at all.
+/// whole, or no share at all. An input stating its makers' largest
+/// (`made_for(n)`), which refuses nothing, is stated its seat at any share
+/// but none, the whole too, as the `most` a lane past it is refused by: the
+/// need its classes are laid for.
 fn seated_inputs(
     inputs: &[poem_ir::GuestInput],
     share: u64,
@@ -4314,12 +4317,28 @@ fn seated_inputs(
                     let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
                     poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
                 }
-                poem_ir::RowCount::MultipleUpTo { multiple, most } if share < LANE_SCALE => {
-                    poem_ir::RowCount::MultipleUpTo {
-                        multiple,
-                        most: at(most, share).max(1),
-                    }
+                poem_ir::RowCount::Sized(n) if share > 0 => {
+                    let seated = seat_of(u64::from(n), share, LANE_SCALE, whole);
+                    poem_ir::RowCount::Most(u32::try_from(seated).unwrap_or(n))
                 }
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most,
+                    sized: true,
+                } if share > 0 => poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: (at(most, share) / multiple.max(1) * multiple).max(multiple),
+                    sized: false,
+                },
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most,
+                    sized: false,
+                } if share < LANE_SCALE => poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: at(most, share).max(1),
+                    sized: false,
+                },
                 poem_ir::RowCount::Tiled { most, tile } if fire < LANE_SCALE => {
                     poem_ir::RowCount::Tiled {
                         most: at(most, fire).max(tile),
@@ -5047,6 +5066,123 @@ mod lane_share_tests {
         );
         assert!(!passes.is_empty(), "no `{pick}` in the catalog");
         passes
+    }
+
+    /// Each catalog program stating its makers' largest (`made_for(n)`, which
+    /// refuses nothing) is seated at least `n` a lane where the card holds
+    /// it, so the figure is one a deployment meets: on a card of ample room,
+    /// where only a lane's tokens bound the share ([`super::share_and_top`]),
+    /// one lane of the whole of what its program states fires within the
+    /// widest top a fire takes ([`super::MOST_FIRE_ROWS`]), its classes as
+    /// compiled (hunyuan_video's alone does not: no card holds its `n`);
+    /// and the whole share states each sized input its `n` as the `most`
+    /// its drivers bound a lane by. The L40S drew sd15's and sdxl's
+    /// 1024x1024, z_image's 2048x2048 and qwen_image's 2400x1792: their `n`
+    /// is no more.
+    #[test]
+    fn each_makers_largest_is_a_seat_a_deployment_meets() {
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        // (pixels drawn on the L40S, the program's latent pixels a side)
+        let drawn: [(&str, u64, u64); 4] = [
+            ("sd15-", 1024 * 1024, 8),
+            ("sdxl-", 1024 * 1024, 8),
+            ("z_image-", 2048 * 2048, 8),
+            ("qwen_image-", 2400 * 1792, 16),
+        ];
+        let sized = |rows: Option<poem_ir::RowCount>| match rows {
+            Some(rows) if rows.refused_past().is_none() => rows.most(),
+            _ => None,
+        };
+        let met = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let stated: Vec<(usize, u32, String)> = (trace.inputs.iter().enumerate())
+                    .filter_map(|(id, input)| Some((id, sized(input.rows)?, input.name.clone())))
+                    .collect();
+                if stated.is_empty() {
+                    return None;
+                }
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(65536), None, 4)?;
+                let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 4096))
+                    .with_voxels(ladder.clone());
+                let plan = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                let fitted: Vec<VoxelClass> = (classes.classes.iter().enumerate())
+                    .filter(|(_, class)| class.voxel_rows.is_some())
+                    .map(|(class, _)| {
+                        let growth = plan.voxel_growth.get(class).copied().unwrap_or((1, 1));
+                        let stated = needs.iter().find(|need| need.class == class);
+                        let need = stated.and_then(|need| need.need);
+                        VoxelClass {
+                            class,
+                            growth,
+                            floor: super::clip_floor(ladder.max_clips, growth, need.is_some()),
+                            need,
+                            input: stated.map_or_else(String::new, |need| need.input.clone()),
+                            read: stated.map_or_else(Vec::new, |need| {
+                                need.read.iter().map(|&id| id as usize).collect()
+                            }),
+                        }
+                    })
+                    .collect();
+                let lane = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
+                let seated = seated_inputs(&trace.inputs, LANE_SCALE, LANE_SCALE, 0);
+                Some((row.name.clone(), stated, lane, seated))
+            },
+        );
+        let met: Vec<_> = met.into_iter().flatten().collect();
+        // (hunyuan_video's 720x1280 at 129 frames is 118800 patches a lane,
+        // which no fire takes whole: no card holds its `n`, and its seat is
+        // the share of the top its lane gets)
+        let past_top = ["hunyuan_video-"];
+        for (name, stated, lane, seated) in &met {
+            let fires = *lane <= u64::from(super::MOST_FIRE_ROWS);
+            assert_eq!(
+                fires,
+                !past_top.iter().any(|prefix| name.starts_with(prefix)),
+                "{name}: one lane of what it states fires {lane} tokens, against the widest top \
+                 a fire takes, {}",
+                super::MOST_FIRE_ROWS
+            );
+            if !fires {
+                continue;
+            }
+            for &(id, n, _) in stated {
+                let seat = (seated.iter())
+                    .find(|(at, ..)| *at == id)
+                    .and_then(|(.., seated)| seated.refused_past());
+                assert!(
+                    seat.is_some_and(|seat| seat >= n),
+                    "{name}: input {id}, sized at {n}, is seated {seat:?} on the whole share"
+                );
+            }
+            for &(prefix, pixels, f) in &drawn {
+                if name.starts_with(prefix) {
+                    for (id, n, input) in stated {
+                        // (an encode's `pixels` in pixels, a `latents` in latents)
+                        let unit = if input == "pixels" { 1 } else { f * f };
+                        assert!(
+                            u64::from(*n) <= pixels / unit,
+                            "{name}: input {id} sized at {n}, past the {pixels} pixels the L40S \
+                             drew"
+                        );
+                    }
+                }
+            }
+        }
+        for (prefix, ..) in drawn {
+            assert!(
+                met.iter().any(|(name, ..)| name.starts_with(prefix)),
+                "no `{prefix}` program states a sized input"
+            );
+        }
     }
 
     /// The widest token pass a fire holds whole of each `pick` trace in the
