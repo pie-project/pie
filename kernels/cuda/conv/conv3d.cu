@@ -237,17 +237,15 @@ __device__ __forceinline__ void conv3d_direct_impl(
         const int m = m0 + ty * 4 + i;
         if (m >= g.rows_out) continue;
         Lane box;
-        const bool live = lane_of(o_grid, g.lanes, m + g.o_base, box) >= 0;
+        // A row of no clip may be the next class's first: left as it is.
+        if (lane_of(o_grid, g.lanes, m + g.o_base, box) < 0) continue;
         T* orow = o + static_cast<long long>(m) * g.c_out;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tx * 4 + j;
             if (n >= g.c_out) continue;
-            float v = 0.f;
-            if (live) {
-                v = acc[i][j];
-                if (bias != nullptr) v += __ldg(bias + n);
-            }
+            float v = acc[i][j];
+            if (bias != nullptr) v += __ldg(bias + n);
             orow[n] = Elem<T>::from_f32(v);
         }
     }
@@ -451,17 +449,16 @@ __device__ __forceinline__ void conv3d_mma_impl(
         const int n = n0 + c;
         if (m >= g.rows_out || n >= g.c_out) continue;
         Lane box;
-        const bool live = lane_of(o_grid, g.lanes, m + g.o_base, box) >= 0;
+        // A row of no clip may be the next class's first: left as it is.
+        if (lane_of(o_grid, g.lanes, m + g.o_base, box) < 0) continue;
         bf16* dst = o + static_cast<long long>(m) * g.c_out + n;
         const bf16* src = c_tile + r * kMmaLdC + c;
         if (whole_chunks) {
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (live) v = *reinterpret_cast<const uint4*>(src);
-            *reinterpret_cast<uint4*>(dst) = v;
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
         } else {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                if (n + j < g.c_out) dst[j] = live ? src[j] : bf16{static_cast<unsigned short>(0)};
+                if (n + j < g.c_out) dst[j] = src[j];
             }
         }
     }
@@ -483,7 +480,7 @@ __global__ __launch_bounds__(kMmaThreads) void conv3d_mma(
 }
 
 // Each channel convolved alone, an output element a thread: the weight is
-// `[C, taps]`, and a row no lane holds lands zero. Its planes are `T`, summed
+// `[C, taps]`, and a row no lane holds is left as it is. Its planes are `T`, summed
 // in f32 and rounded once, as `conv3d_direct_impl`.
 template <class T>
 __device__ __forceinline__ void conv3d_depthwise_impl(
@@ -501,20 +498,20 @@ __device__ __forceinline__ void conv3d_depthwise_impl(
     const int m = static_cast<int>(e / g.c_out);
     const int n = static_cast<int>(e - static_cast<long long>(m) * g.c_out);
     const OutRow r = out_row(g, grid, o_grid, m);
+    // A row of no clip may be the next class's first: left as it is.
+    if (!r.live) return;
     float acc = 0.f;
-    if (r.live) {
-        const int taps = g.kt * g.kh * g.kw;
-        for (int tap = 0; tap < taps; ++tap) {
-            int it, ih, iw;
-            tap_of(g, tap, it, ih, iw);
-            bool from_cache = false;
-            const int src = tap_row(g, r, it, ih, iw, cache != nullptr, from_cache);
-            if (src < 0) continue;
-            const T* row = (from_cache ? cache : x) + static_cast<long long>(src) * g.c_in;
-            acc += ld_f32(row + n) * ld_f32(w + static_cast<long long>(n) * taps + tap);
-        }
-        if (bias != nullptr) acc += bias[n];
+    const int taps = g.kt * g.kh * g.kw;
+    for (int tap = 0; tap < taps; ++tap) {
+        int it, ih, iw;
+        tap_of(g, tap, it, ih, iw);
+        bool from_cache = false;
+        const int src = tap_row(g, r, it, ih, iw, cache != nullptr, from_cache);
+        if (src < 0) continue;
+        const T* row = (from_cache ? cache : x) + static_cast<long long>(src) * g.c_in;
+        acc += ld_f32(row + n) * ld_f32(w + static_cast<long long>(n) * taps + tap);
     }
+    if (bias != nullptr) acc += bias[n];
     o[e] = Elem<T>::from_f32(acc);
 }
 
