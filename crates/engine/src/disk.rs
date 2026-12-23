@@ -175,22 +175,50 @@ impl Room {
         }
     }
 
-    /// A filesystem's statvfs figures in bytes (`f_bfree`, `f_bavail`,
-    /// each times `f_frsize`): what lies between them is its reserve for
-    /// privileged processes, which this one is not given.
+    /// What an unstated tier leaves free on a filesystem of `total` bytes,
+    /// for everything else that writes there: a tenth of it, or
+    /// [`Self::LEFT_FREE`] where that is less.
     #[must_use]
-    pub fn statvfs(free: u64, available: u64) -> Self {
+    pub fn left_free(total: u64) -> u64 {
+        (total / 10).min(Self::LEFT_FREE)
+    }
+
+    /// The most an unstated tier leaves free.
+    pub const LEFT_FREE: u64 = 20_000_000_000;
+
+    /// The figures of a filesystem of `total` bytes, less `withheld`, what
+    /// the platform keeps of `free` from this process, and
+    /// [`Self::left_free`].
+    fn beside_others(total: u64, free: u64, withheld: u64, withheld_is: &str) -> Self {
+        let left = Self::left_free(total);
         Self {
             free,
-            reserve: free.saturating_sub(available),
-            reserve_is: "the filesystem's reserve for privileged processes (statvfs f_bfree \
-                         less f_bavail)"
-                .to_string(),
+            reserve: withheld.saturating_add(left),
+            reserve_is: format!(
+                "{withheld} bytes of {withheld_is} and {left} bytes left free for everything \
+                 else on the disk (the smaller of a tenth of its {total} bytes and {} bytes; \
+                 budget_disk states a size of its own)",
+                Self::LEFT_FREE
+            ),
         }
     }
 
-    /// Android's: the filesystem's figures as [`Self::statvfs`], less the
-    /// platform's low-storage threshold on a filesystem of `total` bytes
+    /// A filesystem's statvfs figures in bytes (`f_blocks`, `f_bfree`,
+    /// `f_bavail`, each times `f_frsize`): what lies between the last two is
+    /// its reserve for privileged processes, which this one is not given.
+    #[must_use]
+    pub fn statvfs(total: u64, free: u64, available: u64) -> Self {
+        Self::beside_others(
+            total,
+            free,
+            free.saturating_sub(available),
+            "the filesystem's reserve for privileged processes (statvfs f_bfree less f_bavail)",
+        )
+    }
+
+    /// Android's: the filesystem's free space less its reserve for privileged
+    /// processes and, for [`Self::left_free`], the platform's own low-storage
+    /// threshold on a filesystem of `total` bytes
     /// (StorageManager's getStorageLowBytes), which apps are told to stop
     /// writing at.
     #[must_use]
@@ -209,18 +237,18 @@ impl Room {
         }
     }
 
-    /// Windows': GetDiskFreeSpaceExW's free bytes and its
-    /// FreeBytesAvailableToCaller; what lies between is withheld from this
-    /// user (a quota).
+    /// Windows': GetDiskFreeSpaceExW's total and free bytes and its
+    /// FreeBytesAvailableToCaller; what lies between the last two is
+    /// withheld from this user (a quota).
     #[must_use]
-    pub fn windows(free: u64, available: u64) -> Self {
-        Self {
+    pub fn windows(total: u64, free: u64, available: u64) -> Self {
+        Self::beside_others(
+            total,
             free,
-            reserve: free.saturating_sub(available),
-            reserve_is: "what the volume withholds from this user (GetDiskFreeSpaceExW's free \
-                         bytes less FreeBytesAvailableToCaller)"
-                .to_string(),
-        }
+            free.saturating_sub(available),
+            "what the volume withholds from this user (GetDiskFreeSpaceExW's free bytes less \
+             FreeBytesAvailableToCaller)",
+        )
     }
 }
 
@@ -347,6 +375,18 @@ mod budget_tests {
             20 * page,
             "the free space whole, not a quarter of it"
         );
+    }
+
+    /// The Mac whose tier was given all 26.7 GB free of its 494 GB keeps 20
+    /// of them, and a small disk a tenth of its size.
+    #[test]
+    fn an_unstated_tier_leaves_the_disk_usable() {
+        const GB: u64 = 1_000_000_000;
+        let for_us = |total, free, available| Room::statvfs(total, free, available).for_us();
+        assert_eq!(for_us(494 * GB, 27 * GB, 27 * GB), 7 * GB);
+        assert_eq!(for_us(494 * GB, 19 * GB, 19 * GB), 0);
+        assert_eq!(for_us(100 * GB, 50 * GB, 45 * GB), 35 * GB);
+        assert_eq!(Room::windows(100 * GB, 50 * GB, 45 * GB).for_us(), 35 * GB);
     }
 
     /// Android: min(total x 5%, 500 MiB) by default, below f_bavail; the

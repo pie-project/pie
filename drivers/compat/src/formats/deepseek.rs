@@ -18,11 +18,13 @@ pub mod demux;
 
 pub mod prompt;
 
+use crate::Effort;
 use crate::args::Args;
 use serde_json::Value;
 
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";
+const SYSTEM: &str = "<｜System｜>";
 pub const TOOL_CALLS_BEGIN: &str = "<｜tool▁calls▁begin｜>";
 pub const TOOL_CALLS_END: &str = "<｜tool▁calls▁end｜>";
 pub const TOOL_CALL_BEGIN: &str = "<｜tool▁call▁begin｜>";
@@ -54,6 +56,8 @@ pub struct Specials {
     pub user: u32,
     pub assistant: u32,
     pub end_of_sentence: u32,
+    /// `<｜System｜>`, `None` where the tokenizer lacks it (before V4.1).
+    pub system: Option<u32>,
     /// `<|EOT|>`, a second stop, `None` where the tokenizer lacks it (R1's
     /// Llama distills, R1-0528-Qwen3-8B): turns close on the first alone.
     pub end_of_turn: Option<u32>,
@@ -104,6 +108,7 @@ impl Specials {
         // One of the two alone marks no block: refused by the other's name.
         let has_think = id(THINK_OPEN).is_some() || id(THINK_CLOSE).is_some();
         let end_of_turn = id("<|EOT|>");
+        let system = id(SYSTEM);
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -122,6 +127,7 @@ impl Specials {
             user: id("<｜User｜>")?,
             assistant: id("<｜Assistant｜>")?,
             end_of_sentence: id("<｜end▁of▁sentence｜>")?,
+            system,
             end_of_turn,
             think,
             tools,
@@ -153,9 +159,8 @@ pub enum ThinkCue {
     Open,
     /// `<think>` for a request that thinks, `</think>` for one that does not
     /// and on every past turn (DeepSeek-V3.1 and later). `default` is for a
-    /// request that says neither. V3.2's and V4's prompts are checked on plain
-    /// turns only; V4.1's are known to differ from its release's, whose
-    /// system marker and reasoning-effort line this driver does not write.
+    /// request that says neither. V3.2's, V4's and V4.1's prompts are checked on
+    /// plain turns only.
     Switch { default: bool },
 }
 
@@ -177,6 +182,9 @@ pub enum ToolSyntax {
 pub struct Variant {
     pub think_cue: ThinkCue,
     pub tools: ToolSyntax,
+    /// A system message opens on `<｜System｜>`, and so does a thinking
+    /// request's conversation, on its reasoning effort (V4.1).
+    pub system_turn: bool,
 }
 
 /// What a model's `format` names.
@@ -184,16 +192,27 @@ const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
     ("r1_distill", Variant::of(ThinkCue::Open, ToolSyntax::None)),
-    // V3.2, V4 and V4.1.
+    // V3.2's too.
     (
         "v4",
         Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None),
+    ),
+    (
+        "v41",
+        Variant {
+            system_turn: true,
+            ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
+        },
     ),
 ];
 
 impl Variant {
     const fn of(think_cue: ThinkCue, tools: ToolSyntax) -> Self {
-        Self { think_cue, tools }
+        Self {
+            think_cue,
+            tools,
+            system_turn: false,
+        }
     }
 
     /// The variant `args` states. What this driver does not read is
@@ -270,6 +289,11 @@ impl Template {
                 "this model's `think_cue` writes `{THINK_OPEN}`, and its tokenizer has none"
             ));
         }
+        if variant.system_turn && specials.system.is_none() {
+            return Err(format!(
+                "this model's format writes `{SYSTEM}`, and its tokenizer has none"
+            ));
+        }
         let think = specials.think.map(|(open, close)| {
             let mut opens = vec![open];
             if !matches!(variant.think_cue, ThinkCue::Switch { .. }) {
@@ -295,7 +319,8 @@ impl Template {
     }
 
     pub fn system(&self, msg: &str) -> Vec<u32> {
-        self.encode(msg)
+        let mark = self.specials.system.filter(|_| self.variant.system_turn);
+        mark.into_iter().chain(self.encode(msg)).collect()
     }
 
     /// The conversation's opening: BOS, the system prompt, the tool
@@ -313,6 +338,32 @@ impl Template {
         text.extend(further.iter().copied());
         let mut tokens = self.prefix();
         tokens.extend(self.system(&text));
+        tokens
+    }
+
+    /// [`Template::open`] where a system message is a turn: `effort` leads
+    /// the first, which a thinking request has with or without a message.
+    pub fn open_turns(&self, systems: &[&str], effort: Option<Effort>) -> Vec<u32> {
+        let effort = effort.map(|effort| {
+            let budget = match effort {
+                Effort::Low => 50,
+                Effort::Medium => 62,
+                Effort::High => 75,
+                Effort::Xhigh => 100,
+            };
+            format!(
+                "Reasoning Effort: {budget} (range 1-100, the higher the value, the more \
+                 thorough the reasoning)\n\n"
+            )
+        });
+        let (first, further) = match (systems, &effort) {
+            ([], None) => return Vec::new(),
+            ([], Some(_)) => ("", systems),
+            ([first, further @ ..], _) => (*first, further),
+        };
+        let mut tokens = self.prefix();
+        tokens.extend(self.system(&(effort.unwrap_or_default() + first)));
+        tokens.extend(further.iter().flat_map(|msg| self.system(msg)));
         tokens
     }
 

@@ -1655,6 +1655,41 @@ impl engine::load::check::Loaded for CheckLoad<'_> {
 mod tests {
     use super::*;
 
+    /// One name is sold with several core counts: what one measured is
+    /// neither filed nor taken as another's.
+    #[test]
+    fn another_core_count_s_rates_are_not_taken() {
+        use profile::rates::Now;
+        const DEVICE: &str = "Apple M5";
+        let home = std::env::temp_dir().join(format!("pie-tune-cores-{}", std::process::id()));
+        let path = crate::chip::user_path(&home, DEVICE);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the user's directory");
+        let keyed = profile::rates::Rates {
+            launch_ns: Some(4321),
+            measured_on: Some(crate::stored::measured_on(DEVICE, Some(8))),
+            measured_by: Some(vec![(
+                "launch_ns".to_string(),
+                crate::stored::by("launch_ns", &["ssm/conv1d.metal"]),
+            )]),
+            ..Default::default()
+        };
+        let how = crate::rates::provenance(DEVICE);
+        std::fs::write(&path, engine::rates::saved_text(None, &keyed, &how)).unwrap();
+        let taken = |cores| {
+            let facts = crate::chip::facts(10, Some(cores), 4, true);
+            let (chip, _) = crate::chip::resolve_keyed(DEVICE, &facts, Some(&home));
+            chip.tuned().rates.launch_ns
+        };
+        assert_eq!(taken(8), Some(4321));
+        assert_eq!(taken(10), None);
+        let filed = |cores| crate::stored::Keys::of(DEVICE, Some(cores)).filed(DEVICE);
+        assert_eq!(
+            (&*filed(8), &*filed(10)),
+            ("apple-m5-8-core", "apple-m5-10-core")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Keyed rates a load stored are still taken by the next load after a
     /// tune, and the tuned decision stands beside them.
     #[test]
@@ -1665,7 +1700,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("the user's directory");
         let keyed = profile::rates::Rates {
             launch_ns: Some(4321),
-            measured_on: Some(crate::stored::measured_on(DEVICE)),
+            measured_on: Some(crate::stored::measured_on(DEVICE, Some(32))),
             measured_by: Some(vec![(
                 "launch_ns".to_string(),
                 crate::stored::by("launch_ns", &["ssm/conv1d.metal"]),

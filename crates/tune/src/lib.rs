@@ -578,13 +578,13 @@ pub fn export(
         }
     };
     let from = backend.shelf.user_path(profiles, &device);
+    let now = device_now(backend, index, &device);
     let committed = backend
         .shelf
         .seeded
         .iter()
-        .find(|(path, _)| *path == profile::measured_name(&device))
+        .find(|(path, _)| *path == committed_name(&device, now.as_deref()))
         .map(|(_, text)| *text);
-    let now = device_now(backend, index, &device);
     let mut exported = held(
         (backend.registry)(),
         device.clone(),
@@ -597,6 +597,12 @@ pub fn export(
     );
     exported.unprobed = unprobed;
     Ok(exported)
+}
+
+/// The file name `device`'s committed measured profile has, as this build
+/// files it (`now`).
+fn committed_name(device: &str, now: Option<&dyn profile::rates::Now>) -> String {
+    profile::measured_name(&now.map_or_else(|| profile::id_of(device), |now| now.filed(device)))
 }
 
 /// The devices `backend`'s stored measurements in the home are filed
@@ -655,7 +661,7 @@ fn held(
     let committed_rates = committed.map(|text| {
         registry.parse(
             text,
-            &profile::measured_name(&device),
+            &committed_name(&device, now),
             profile::Strict::Measured,
         )
     });
@@ -695,7 +701,7 @@ fn held(
         report.extend(lines);
         let (text, lines) = profile::export_rates(registry, &device, merged, &origin)?;
         report.extend(lines);
-        Ok((profile::measured_name(&device), text))
+        Ok((committed_name(&device, now), text))
     })();
     let covers = stored_on
         .or_else(on)
@@ -728,9 +734,10 @@ fn device_now(backend: &Backend, index: u32, device: &str) -> Option<Box<dyn pro
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(Box::new(backend_metal::stored::Keys {
-            on: backend_metal::stored::measured_on(device),
-        })),
+        "metal" => Some(Box::new(backend_metal::stored::Keys::of(
+            device,
+            backend_metal::chip::probed_cores(),
+        ))),
         _ => None,
     }
 }
@@ -764,7 +771,10 @@ fn device_on(backend: &Backend, index: u32, device: &str) -> Option<String> {
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(backend_metal::stored::measured_on(device)),
+        "metal" => Some(backend_metal::stored::measured_on(
+            device,
+            backend_metal::chip::probed_cores(),
+        )),
         _ => None,
     }
 }

@@ -23,16 +23,21 @@ pub struct Prompt<P = media::Image> {
     pub prefix: usize,
 }
 
-/// Whether `req` asks for a thinking answer. Whether its prompt ends inside
-/// the block is [`Prompt::thinking`].
-pub fn thinks(req: &ChatRequest) -> bool {
-    req.thinking != Thinking::Disabled
+/// Whether `req` is answered with thinking, by its template's default where
+/// it says neither. Whether its prompt ends inside the block is
+/// [`Prompt::thinking`].
+pub fn thinks(req: &ChatRequest, t: &Template) -> bool {
+    match req.thinking {
+        Thinking::ModelDefault => t.variant.think_default,
+        Thinking::Enabled => true,
+        Thinking::Disabled => false,
+    }
 }
 
 /// The reasoning effort the system turn states, `xhigh` where the request
 /// states none: none for a request the model answers without thinking.
-fn effort(req: &ChatRequest) -> Option<Effort> {
-    thinks(req).then(|| req.effort.unwrap_or(Effort::Xhigh))
+fn effort(req: &ChatRequest, t: &Template) -> Option<Effort> {
+    thinks(req, t).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
 /// The prompt, each picture read as the variant's vision reads it: a model
@@ -75,6 +80,9 @@ pub fn build_with<P>(
         {
             return Err("this model's template writes no tools, calls or results".into());
         }
+        if t.variant.always_thinks && !thinks(req, t) {
+            return Err("Disabling thinking is not supported.".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -84,7 +92,7 @@ pub fn build_with<P>(
             .count();
         let system = messages.first().filter(|_| lead > 0);
         let system = system.map(|m| m.content.as_str());
-        t.open(&mut p, system, &req.tools, effort(req));
+        t.open(&mut p, system, &req.tools, effort(req, t));
         let later = if t.variant.later_systems { lead } else { 1 };
         for m in messages.iter().take(later).skip(1) {
             t.system(&mut p, &m.content);
@@ -132,8 +140,8 @@ pub fn build_with<P>(
             }
             at += 1;
         }
-        t.cue(&mut p, thinks(req));
-        thinking = t.cue_opens(thinks(req));
+        t.cue(&mut p, thinks(req, t));
+        thinking = t.cue_opens(thinks(req, t));
     }
     let encoded = crate::prompt::nonempty(t.encode(&p)?, || t.bos)?;
     Ok(Prompt {
@@ -207,6 +215,44 @@ mod tests {
         let mut tokens = asked();
         tokens.prompt_tokens = Some(vec![1, 2]);
         assert!(!thinking(&tokens), "nor a prompt of tokens");
+    }
+
+    /// The template of `format`, over the bytes of a text.
+    fn of(format: &str) -> Template {
+        let model = serde_json::json!({ "format": format });
+        let specials = Specials {
+            im_start: 1000,
+            im_end: 1001,
+            endoftext: 1002,
+            think: Some((1003, 1004)),
+        };
+        let variant = Variant::stated(&model, &serde_json::json!({})).unwrap();
+        Template::new(encode, specials, variant).unwrap()
+    }
+
+    #[test]
+    fn a_request_that_says_neither_thinks_by_the_template_s_default() {
+        for (format, default) in [("qwen35", true), ("qwen35_small", false)] {
+            let t = of(format);
+            for (asked, thinks) in [
+                (Thinking::ModelDefault, default),
+                (Thinking::Enabled, true),
+                (Thinking::Disabled, false),
+            ] {
+                let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+                req.thinking = asked;
+                assert_eq!(build(&req, &t).unwrap().thinking, thinks, "{format}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_template_that_always_thinks_refuses_a_request_not_to() {
+        let t = of("qwen38_max");
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        assert!(build(&req, &t).is_ok());
+        req.thinking = Thinking::Disabled;
+        assert!(build(&req, &t).is_err());
     }
 
     /// Qwen 3.5's template but for `args`, over the bytes of a text.

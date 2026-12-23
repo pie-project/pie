@@ -968,6 +968,10 @@ pub(crate) fn at_load(
         chip = chip.with_tuned(tuned);
     } else if !lacking.is_empty() {
         let began = std::time::Instant::now();
+        tracing::info!(
+            "kernel.dense: timing {} of the model's bf16 shapes",
+            lacking.len()
+        );
         let measured = match measure_at(
             device,
             &chip,
@@ -1006,7 +1010,7 @@ pub(crate) fn at_load(
             };
             let stored = profile::rates::Rates {
                 kernel_curves: Some(fresh.clone()),
-                measured_on: Some(crate::stored::measured_on(&name)),
+                measured_on: Some(crate::stored::measured_on(&name, device.cores())),
                 ..profile::rates::Rates::default()
             };
             if let Err(why) = engine::rates::save_rates(&save, &stored) {

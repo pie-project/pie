@@ -206,8 +206,14 @@ impl Florence {
         let mut tokens = vec![pad; run];
         tokens.extend_from_slice(&text);
 
+        // The encoder's rows fill a set of their own, the decoder's tokens
+        // another: a prompt past one is refused, an answer that fills one ends.
+        inferlet::step::prompt_fits(tokens.len())?;
+        let most = max_tokens
+            .saturating_sub(1)
+            .min(inferlet::step::answer_room(2)?);
         let memory = self.encode(&tokens, &image, &pipe).await?;
-        let seated = self.attending.seat(&memory, max_tokens as u32 + 2, pad)?;
+        let seated = self.attending.seat(&memory, most as u32 + 2, pad)?;
         // The decoder opens on `</s>` with `<s>` forced after it, the second
         // counted among the tokens it writes.
         let mut ban = |seen: &[u32], row: &mut [f32]| {
@@ -217,7 +223,6 @@ impl Florence {
                 }
             }
         };
-        let most = max_tokens.saturating_sub(1);
         let said = seated
             .decode(
                 &[end, bos],

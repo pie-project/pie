@@ -2,7 +2,7 @@
 //! system message and the tools), the conversation, then the generation
 //! cue. The releases read no pictures.
 
-use crate::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Role, Thinking};
 
 use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 
@@ -23,6 +23,13 @@ fn asked(req: &ChatRequest) -> Option<bool> {
         Thinking::Enabled => Some(true),
         Thinking::Disabled => Some(false),
     }
+}
+
+/// The reasoning effort a thinking request's prompt states, `high` where the
+/// request states none.
+fn effort(req: &ChatRequest, t: &Template) -> Option<Effort> {
+    let (_, thinks) = t.cue(asked(req), false);
+    thinks.then(|| req.effort.unwrap_or(Effort::High))
 }
 
 /// Refuses tools, and a conversation holding calls or their results, for a
@@ -70,7 +77,11 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             .count();
         let systems: Vec<&str> = messages[..lead].iter().map(|m| &*m.content).collect();
         let further = systems.get(1..).unwrap_or_default();
-        tokens.extend(t.open(systems.first().copied(), &req.tools, further));
+        tokens.extend(if t.variant.system_turn {
+            t.open_turns(&systems, effort(req, t))
+        } else {
+            t.open(systems.first().copied(), &req.tools, further)
+        });
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
         }
@@ -147,5 +158,67 @@ fn assistant_body(m: &Message, t: &Template) -> String {
             m.reasoning.trim(),
             m.content
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Specials, Variant};
+    use super::*;
+
+    #[test]
+    fn a_system_turn_opens_marked_and_on_a_thinking_request_s_effort() {
+        const MARKS: [&str; 7] = [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜System｜>",
+            "<think>",
+            "</think>",
+        ];
+        let id = |literal: &str| Some(1000 + MARKS.iter().position(|m| *m == literal)? as u32);
+        let model = serde_json::json!({"format": "v41"});
+        let t = Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            Specials::find(id).unwrap(),
+            Variant::stated(&model, &serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let spelled = |system: Option<&str>, thinking| {
+            let mut messages = vec![Message::text(Role::User, "hi")];
+            messages.splice(0..0, system.map(|text| Message::text(Role::System, text)));
+            let mut req = ChatRequest::new(messages);
+            req.thinking = thinking;
+            let tokens = build(&req, &t).unwrap().tokens;
+            (tokens.iter())
+                .map(|&t| match t {
+                    1000.. => MARKS[t as usize - 1000].to_string(),
+                    t => char::from(t as u8).to_string(),
+                })
+                .collect::<String>()
+        };
+        let effort = "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough \
+                      the reasoning)\n\n";
+        assert_eq!(
+            spelled(None, Thinking::ModelDefault),
+            format!(
+                "<｜begin▁of▁sentence｜><｜System｜>{effort}<｜User｜>hi<｜Assistant｜><think>"
+            )
+        );
+        assert_eq!(
+            spelled(Some("Be brief."), Thinking::Enabled),
+            format!(
+                "<｜begin▁of▁sentence｜><｜System｜>{effort}Be brief.<｜User｜>hi<｜Assistant｜><think>"
+            )
+        );
+        assert_eq!(
+            spelled(Some("Be brief."), Thinking::Disabled),
+            "<｜begin▁of▁sentence｜><｜System｜>Be brief.<｜User｜>hi<｜Assistant｜></think>"
+        );
+        assert_eq!(
+            spelled(None, Thinking::Disabled),
+            "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>"
+        );
     }
 }

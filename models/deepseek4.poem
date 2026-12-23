@@ -1422,7 +1422,7 @@ def cut(size, layers, experts, overrides = {}):
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"v4p1_flash": "v4", "v4_flash": "v4", "v4_pro": "v4"}
+FORMATS = {"v4p1_flash": "v41", "v4_flash": "v4", "v4_pro": "v4"}
 
 def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

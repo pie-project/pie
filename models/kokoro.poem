@@ -426,12 +426,16 @@ def vocoder(c):
     return module(s, forward)
 
 def meta_of(c):
-    """What a guest reads the model by (`durations`)."""
+    """The context the model serves, the rows of PLBERT's position table
+    (its config states them under `plbert`, no length of its own), past
+    which the release refuses a text's phonemes; and what a guest reads it
+    by (`durations`)."""
     hop = c.hop
     upsample = 2 * hop
     for r in c.up_rates:
         upsample *= r
     return {
+        "context": c.max_pos,
         "durations": {
             "rate": c.rate,
             "input": "phonemes",

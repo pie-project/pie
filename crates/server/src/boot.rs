@@ -386,8 +386,10 @@ fn load(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
-    // A route's driver that is not there is refused before any weight is read.
+    // A route's driver or a policy that is not there is refused before any
+    // weight is read or kernel timed.
     let routes = translate::configured_routes(user_cfg)?;
+    let policy = translate::configured_policy(user_cfg)?;
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
     // load).
@@ -397,7 +399,7 @@ fn load(
     tracing::info!("{}", runtime::catalog::programs_source());
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, builtins, routes),
+        Engine::None => return load_without_engine(user_cfg, builtins, routes, policy),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -426,7 +428,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, builtins, engines, metadata, routes)
+    let config = translate::build(user_cfg, builtins, engines, metadata, routes, policy)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -444,6 +446,7 @@ fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     routes: Vec<runtime::inferlet::routes::Routed>,
+    policy: Option<translate::Policy>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
     let arch = m.arch()?;
@@ -475,6 +478,7 @@ fn load_without_engine(
         &deployment,
         metadata,
         routes,
+        policy,
     )
     .context("translating to bootstrap::Config")?;
     Ok(Loaded {
