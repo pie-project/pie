@@ -20,6 +20,63 @@ pub struct Vision {
     /// How a page is cut into tiles, each a still of its own run, where the
     /// family reads one so; `None`, a still is one run.
     pub tiles: Option<Tiles>,
+    /// How a picture is cut into overlapping crops beside its whole, where
+    /// the family reads one so.
+    pub crops: Option<Crops>,
+}
+
+/// A picture read whole and as at most `most` crops of `side` pixels
+/// overlapping by `margin` patches of `patch` (Moondream 2's
+/// `overlap_crop_image`): the picture less its margins tiled by
+/// `select_tiling`, stretched so its tiles' windows and margins cover it,
+/// each crop cut from it. The whole is laid in the run; each crop is placed
+/// in the program's mosaic, at its row and column of the tiling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crops {
+    pub side: u32,
+    pub patch: u32,
+    pub margin: u32,
+    pub most: u32,
+}
+
+impl Crops {
+    /// The pixels a crop steps by: its patches less a margin each side.
+    #[must_use]
+    pub const fn window(&self) -> u32 {
+        (self.side / self.patch - 2 * self.margin) * self.patch
+    }
+
+    /// The `(rows, cols)` of crops of an `h` x `w` picture, as
+    /// `select_tiling` reckons them, in floats where it does.
+    #[must_use]
+    pub fn tiling(&self, h: u32, w: u32) -> (u32, u32) {
+        let edge = i64::from(2 * self.margin * self.patch);
+        let (h, w) = (i64::from(h) - edge, i64::from(w) - edge);
+        let crop = i64::from(self.window());
+        let ceil = |n: i64| (n + crop - 1) / crop;
+        if h <= crop || w <= crop {
+            return (1, 1);
+        }
+        let most = f64::from(self.most);
+        let (least_h, least_w) = (ceil(h), ceil(w));
+        if least_h * least_w > i64::from(self.most) {
+            let ratio = (most / (least_h * least_w) as f64).sqrt();
+            let floor = |n: i64| ((n as f64 * ratio).floor() as u32).max(1);
+            return (floor(least_h), floor(least_w));
+        }
+        let (hf, wf) = (h as f64, w as f64);
+        let mut rows = ((most * hf / wf).sqrt().floor() as i64).max(least_h);
+        let mut cols = ((most * wf / hf).sqrt().floor() as i64).max(least_w);
+        if rows * cols > i64::from(self.most) {
+            if cols > rows {
+                cols = i64::from(self.most) / rows;
+            } else {
+                rows = i64::from(self.most) / cols;
+            }
+        }
+        let at_least_one = |n: i64| u32::try_from(n.max(1)).unwrap_or(u32::MAX);
+        (at_least_one(rows), at_least_one(cols))
+    }
 }
 
 /// A page cut into `side`-pixel tiles on the grid of the nearest aspect, of
@@ -219,6 +276,7 @@ impl Vision {
             pad,
             suffix,
             tiles: None,
+            crops: None,
         }
     }
 
@@ -265,14 +323,22 @@ impl Vision {
         )
     }
 
-    /// Moondream 2's global view: the still stretched to 378 pixels square
-    /// (Lanczos, as the release's resize), its 27 x 27 patches each a token;
-    /// the run opens after the text's opening and is followed by the query's
+    /// Moondream 2's: the global view, the still stretched to 378 pixels
+    /// square (Lanczos, as the release's resize), its 27 x 27 patches each
+    /// a token, and up to 12 crops of 378 beside it, overlapping by 4
+    /// patches, that the program pools onto the global view's patches; the
+    /// run opens after the text's opening and is followed by the query's
     /// opening, as the release's `query` template frames a question.
     #[must_use]
     pub fn moondream2() -> Vision {
         Vision {
             filter: media::Filter::Lanczos,
+            crops: Some(Crops {
+                side: 378,
+                patch: 14,
+                margin: 4,
+                most: 12,
+            }),
             ..Vision::marked(
                 Frame::Fixed {
                     height: 378,
@@ -448,9 +514,10 @@ impl Vision {
     /// model's tokenizer does not spell, or a family that cuts a page into
     /// tiles ([`Vision::stills`]).
     pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
-        if self.tiles.is_some() {
+        if self.tiles.is_some() || self.crops.is_some() {
             return Err(
-                "this model reads a picture as tiles, which this template does not write".into(),
+                "this model reads a picture as tiles or crops, which this template does not write"
+                    .into(),
             );
         }
         self.whole(bytes)
@@ -471,6 +538,9 @@ impl Vision {
     ///
     /// As [`Vision::picture`]'s.
     pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Picture)>, String> {
+        if let Some(crops) = &self.crops {
+            return self.cropped(bytes, crops);
+        }
         let one = |(span, image): (Span, media::Image)| vec![(span, image.into())];
         let Some(tiles) = &self.tiles else {
             return Ok(one(self.picture(bytes)?));
@@ -524,6 +594,37 @@ impl Vision {
         Ok(stills)
     }
 
+    /// A picture's whole, laid, and its `crops`, placed, in one run.
+    fn cropped(&self, bytes: &[u8], crops: &Crops) -> Result<Vec<(Span, media::Picture)>, String> {
+        let (span, whole) = self.whole(bytes)?;
+        let page = decoded(bytes)?;
+        let (rows, cols) = crops.tiling(page.height(), page.width());
+        let (window, edge) = (crops.window(), 2 * crops.margin * crops.patch);
+        let canvas = page
+            .resize(cols * window + edge, rows * window + edge, self.filter)
+            .map_err(|e| format!("image: {e}"))?;
+        let at = |v: u32| i32::try_from(v * window).map_err(|_| "image: a picture too large".to_string());
+        let laid = media::Lay::At(media::Strided {
+            offset: 0,
+            stride: whole.grid().w,
+        });
+        let mut stills = vec![(whole, laid)];
+        for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
+            let crop = canvas
+                .crop(at(col)?, at(row)?, crops.side, crops.side, (0, 0, 0))
+                .map_err(|e| format!("image: {e}"))?;
+            let crop = media::Image::from_frames(&crop).map_err(|e| format!("image: {e}"))?;
+            stills.push((crop, media::Lay::Placed(media::Place { row, col })));
+        }
+        let run = media::Stills {
+            rows: stills[0].0.token_count(),
+            stills,
+            row_ends: Vec::new(),
+            ends: Vec::new(),
+        };
+        Ok(vec![(span, media::Picture::Stills(run))])
+    }
+
     /// A page's `rows` x `columns` tiles and its whole in one run, as a
     /// [`Spelling::Mosaic`] lays them.
     fn mosaic(
@@ -545,7 +646,7 @@ impl Vision {
             .into_iter()
             .chain([whole])
             .zip(&mosaic.laid)
-            .map(|(still, &(offset, stride))| (still, Some(media::Strided { offset, stride })))
+            .map(|(still, &(offset, stride))| (still, media::Lay::At(media::Strided { offset, stride })))
             .collect();
         let run = media::Stills {
             rows: mosaic.rows,

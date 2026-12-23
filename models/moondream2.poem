@@ -67,6 +67,44 @@ def vision_block(th, ti, heads, eps):
 
     return module(s, forward)
 
+def crop_pool(v, y, inputs):
+    """Each global row's crops, as the release stitches them
+    (`reconstruct_from_crops`, the `v.margin` patches at a crop's inner
+    edge dropped) and pools the stitched grid to the global view's
+    (`adaptive_avg_pool2d`): one attention a run, a mean over a box being
+    a softmax over equal logits. A crop's kept patch keys the pooled bins
+    its stitched row and column fall in (bin `b` of `n` over `H` holding
+    `[floor(b H / n), ceil((b + 1) H / n))`); a global row at `(i, j)`
+    queries `L onehot(i), L onehot(j)`: `2 L` inside its box, at most `L`
+    outside, `-2 L` at a patch no box keeps."""
+    side, margin, big, hd = v.grid_side, v.margin, 32.0, 64
+    stride = float(side - 2 * margin)
+    _, u, w = ops.gather.split_cols(inputs.patch_positions().cast(dtype.f32), [1, 1, 1])
+    r, c, rows, cols = ops.gather.split_cols(inputs.patch_places().cast(dtype.f32), [1, 1, 1, 1])
+    placed = r.ge(0.0)
+
+    def kept(at, i, n):
+        return (at.ge(float(margin)) + i.eq(0.0)).min(1.0) * (at.lt(float(side - margin)) + (i - n).eq(-1.0)).min(1.0)
+
+    def bins(at, n):
+        b = iota_like(at, side)
+        extent = n * stride + float(2 * margin)
+        lo = (b * extent / float(side)).floor()
+        hi = (((b + 1.0) * extent + float(side - 1)) / float(side)).floor()
+        return (at - lo).ge(0.0) * (hi - at).ge(1.0)
+
+    live = placed * kept(u, r, rows) * kept(w, c, cols)
+    k = ops.gather.concat_cols([bins(r * stride + u, rows), bins(c * stride + w, cols)])
+    k = k * live + (live - 1.0)
+    q = ops.gather.concat_cols([(iota_like(u, side) - u).eq(0.0), (iota_like(w, side) - w).eq(0.0)])
+    q = q * ((fill_like(placed, 1.0) - placed) * big)
+    pad = iota_like(u, hd - 2 * side) * 0.0
+    col = iota_like(u, v.hidden)
+    at = col - (col / float(hd)).floor() * float(hd)
+    q = ops.gather.concat_cols([q, pad]).gather_cols(at).cast(dtype.bf16)
+    k = ops.gather.concat_cols([k, pad]).gather_cols(at).cast(dtype.bf16)
+    return ops.attn.dense(q, k, y, inputs.run_segments(), hd, 1.0)
+
 def vision_tower(v, out_dim):
     th = v.hidden
     patch_w = 3 * v.patch * v.patch
@@ -81,7 +119,9 @@ def vision_tower(v, out_dim):
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(patch_w), MEAN, STD, "chw", 1)
+        # Its code cuts at most 12 crops beside the global view.
+        pixels = inputs.pixels(patch_w, rows = most(13 * positions))
+        x = ops.gather.pixels(pixels, MEAN, STD, "chw", 1)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_emb(x)
@@ -90,7 +130,7 @@ def vision_tower(v, out_dim):
         for b in s.blocks:
             y = b(y, segments)
         y = s.post_ln(y)
-        return s.proj_fc2(gelu_tanh(s.proj_fc1(ops.gather.concat_cols([y, y]))))
+        return s.proj_fc2(gelu_tanh(s.proj_fc1(ops.gather.concat_cols([y, crop_pool(v, y, inputs)]))))
 
     return module(s, forward)
 
@@ -110,7 +150,7 @@ def phi_attention(c):
         q, k, v = ops.gather.split_qkv(s.qkv(x), q_w, kv_w)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
         ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, pictures = True)
         return s.proj(o)
 
     return module(s, forward)
@@ -190,7 +230,7 @@ SIZES = {
         inter = 8192,
         theta = 10000.0,
         eps = 1e-5,
-        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, grid_side = 27, proj_inner = 8192, eps = 1e-5),
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, grid_side = 27, margin = 4, proj_inner = 8192, eps = 1e-5),
     ),
 }
 
