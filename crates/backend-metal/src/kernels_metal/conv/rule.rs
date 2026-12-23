@@ -145,7 +145,12 @@ pub fn cells(
     base: u32,
 ) -> Result<(), Error> {
     const OP: &str = "conv.cells";
-    let clips = super::clips_of(OP, tgrid)?;
+    if tgrid.dtype != Dtype::I32 || tgrid.width != 4 {
+        return Err(refuse(OP, "the token grid is a [clips, 4] i32 table"));
+    }
+    // A window of no clips (a caption beside the picture) cuts the table to
+    // none: every row reads its position.
+    let clips = tgrid.rows;
     if positions.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != axis.max(2) + 4 {
         return Err(refuse(
             OP,
