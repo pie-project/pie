@@ -1443,19 +1443,23 @@ impl Inputs {
 
     /// What a fire of `rows` token rows over `lanes` lanes stages and its
     /// kernels read of these regions: each field's bytes those rows and
-    /// lanes take, from its start, in the span's buffer, and of the mask
+    /// lanes take, from its start, in the span's buffer, of the mask
     /// plane the `mask` bytes it stages (its rows at its own keys' stride,
-    /// [`crate::mask::stage`]). Only these are mapped for it
+    /// [`crate::mask::stage`]) and of each voxel input its rows in `voxels`,
+    /// by their order. Only these are mapped for it
     /// ([`crate::store::Pools::touch`]): a write past them finds no host run
     /// and is refused by name.
     #[must_use]
-    pub fn touched(&self, rows: u32, lanes: u32, mask: u64) -> Vec<(u64, u64)> {
+    pub fn touched(&self, rows: u32, lanes: u32, mask: u64, voxels: &[u32]) -> Vec<(u64, u64)> {
         let (rows, lanes) = (u64::from(rows), u64::from(lanes));
         self.laid
             .iter()
             .map(|&(at, bytes, scales)| {
                 let taken = if at == self.mask_planes {
                     mask
+                } else if let Some(k) = self.clips.iter().position(|&(clip, _)| clip == at) {
+                    let rows = voxels.get(k).copied().unwrap_or(0);
+                    u64::from(rows) * self.clips[k].1.row_bytes
                 } else {
                     scales.of(rows, lanes)
                 };
@@ -2403,7 +2407,7 @@ mod rung_tests {
             heaps.len() as u64
         };
         let mask = crate::mask::row_bytes(inputs.mask_stride);
-        let touched = heaps(&inputs.touched(1, 1, mask));
+        let touched = heaps(&inputs.touched(1, 1, mask, &[]));
         let small: u64 = inputs
             .laid
             .iter()

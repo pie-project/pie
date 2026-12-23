@@ -132,3 +132,44 @@ fn a_larger_room_never_derives_fewer_voxel_rows() {
         last = rows;
     }
 }
+
+/// A carve for smaller clips holds the rows a fire of them takes of every
+/// value, counted as the whole arena counts them, where the classes' own
+/// rows divide unevenly.
+#[test]
+fn a_carve_for_smaller_clips_holds_a_fires_rows() {
+    use poem_compiler::{Budget, Budgets, DeviceProfile, FireRows, Placement};
+    let model = poem_compiler::catalog::parse("depth_anything2-bf16-kv-bf16").expect("a target");
+    let trace = model.trace(poem_ir::Platform::Metal);
+    let budgets = Budgets {
+        voxels: Some(VoxelLadder::new(0, 4).with_class_rows(vec![100_003, 7_000_001, 0])),
+        ..Budgets::of(Budget::new(4, 1024))
+    };
+    let compiled = poem_compiler::compile_axes(&trace, &budgets, &DeviceProfile::default())
+        .expect("the program bakes");
+    let rows = 7_000_001 / 4;
+    let map = poem_compiler::arena_clips(&trace, &budgets, &compiled, rows).expect("it carves");
+    assert!(map.bytes < compiled.arena.bytes / 2);
+    let fire = FireRows {
+        voxels: u64::from(rows),
+        ..FireRows::ceilings(&budgets)
+    };
+    for (at, placement) in map.placements.iter().enumerate() {
+        let Placement::Arena {
+            bytes,
+            rows,
+            width,
+            dtype,
+            ..
+        } = placement
+        else {
+            continue;
+        };
+        let element = poem_compiler::arena::elem_bytes(*dtype).unwrap_or(0);
+        let takes = rows.at(fire) * width * element;
+        assert!(
+            takes <= *bytes,
+            "value {at} takes {takes} bytes of its {bytes}"
+        );
+    }
+}

@@ -1,7 +1,7 @@
 use crate::kernels_metal::Tensor;
 use poem_compiler::{ArenaMap, FireRows};
 use poem_exec::store::arena::rect;
-use poem_ir::ValueId;
+use poem_ir::{ClassSet, ValueId};
 
 use crate::device::{Buffer, Handles};
 use crate::error::Result;
@@ -37,6 +37,9 @@ pub struct Arena {
     /// For fires of up to so many tokens (and lanes), the carve laid for
     /// them, ascending; the last the whole arena, for every fire.
     rungs: Vec<(u32, ArenaMap)>,
+    /// For fires whose widest voxel value is of up to so many rows, a carve
+    /// smaller than the whole arena, ascending.
+    clips: Vec<(u64, ArenaMap)>,
     /// Each rung's staged regions, a frame in flight each, under the plane:
     /// `(inputs, readout)` bytes of one frame's, on the [`ALIGN`] boundary.
     io: Vec<(u64, u64)>,
@@ -133,6 +136,7 @@ impl Arena {
             end: offset + bytes,
             scratch: scratch.into_iter().map(room).collect(),
             rungs,
+            clips: Vec::new(),
             io,
             arms: arms.max(1),
             current: 0,
@@ -145,6 +149,13 @@ impl Arena {
     #[must_use]
     pub fn beyond(mut self, bytes: u64) -> Arena {
         self.beyond = bytes;
+        self
+    }
+
+    /// Fires of few voxel rows take `clips`' carves, `(rows, map)` ascending.
+    #[must_use]
+    pub fn clips(mut self, clips: Vec<(u64, ArenaMap)>) -> Arena {
+        self.clips = clips;
         self
     }
 
@@ -274,7 +285,10 @@ impl Arena {
     }
 
     /// The carve a fire of `rows` takes: the smallest rung that holds its
-    /// tokens and lanes, else the whole arena.
+    /// tokens and lanes, else the whole arena; or the clips' carve that holds
+    /// its voxel rows, where that is smaller. What a fire maps is its rows of
+    /// every value, wherever they lie: a small clip under a wide carve would
+    /// map a heap chunk or more a value.
     #[must_use]
     pub fn carve_for(&self, rows: FireRows) -> &ArenaMap {
         let last = self.rungs.len().saturating_sub(1);
@@ -285,7 +299,7 @@ impl Arena {
                 u64::from(*tokens) >= rows.tokens && u64::from(*tokens) >= rows.lanes
             })
             .unwrap_or(last);
-        &self.rungs[at].1
+        narrower(&self.rungs[at].1, &self.clips, rows.voxels)
     }
 
     /// Where a fire's carve starts under the current rung's staged regions
@@ -337,18 +351,20 @@ impl Arena {
     }
 
     /// What a fire of `rows` touches on the GPU at the current rung, in the
-    /// span's buffer: its rows of every value its carve lays (a value's
-    /// rect, as [`carve`] binds it). Merged and ascending. Its kernel
+    /// span's buffer: its rows of every value its carve lays that some class
+    /// of `classes`, its own, reads or writes (a value's rect, as [`carve`]
+    /// binds it). Merged and ascending. Its kernel
     /// scratch plane's, its staged regions' and its rs scratch's are the
     /// caller's ([`crate::scratch::Scratch::touched`],
     /// [`crate::inputs::Inputs::touched`], [`crate::rs::Seat::touched`]:
     /// what the fire's kernels were handed of the rung's rs scratch, mapped
     /// once the fire is encoded).
     #[must_use]
-    pub fn touched(&self, rows: FireRows) -> Vec<(u64, u64)> {
+    pub fn touched(&self, rows: FireRows, classes: &ClassSet) -> Vec<(u64, u64)> {
         let map = self.carve_for(rows);
         let base = self.carve_top() - room(map.bytes);
         let ranges: Vec<(u64, u64)> = (0..map.placements.len())
+            .filter(|&value| !map.live_in[value].disjoint(classes))
             .filter_map(|value| rect(map, ValueId(value as u32), rows))
             .map(|rect| (base + rect.offset, rect.bytes))
             .collect();
@@ -367,6 +383,16 @@ impl Arena {
             rows,
         )
     }
+}
+
+/// The first of `clips`, ascending, that holds `voxels` rows, where it is
+/// smaller than `rung`; else `rung`.
+fn narrower<'a>(rung: &'a ArenaMap, clips: &'a [(u64, ArenaMap)], voxels: u64) -> &'a ArenaMap {
+    (clips.iter())
+        .find(|(rows, _)| voxels <= *rows)
+        .map(|(_, map)| map)
+        .filter(|map| map.bytes < rung.bytes)
+        .unwrap_or(rung)
 }
 
 /// `ranges` `(at, bytes)` ascending, those that meet or touch joined and
@@ -477,5 +503,26 @@ mod tests {
         );
         assert!(chunks.windows(2).all(|p| p[0].1 <= p[1].1), "{chunks:?}");
         assert_eq!(chunks[2].1, chunks[1].1);
+    }
+
+    /// A fire takes the narrowest clips' carve its voxel rows fit, and its
+    /// rung's where that is smaller.
+    #[test]
+    fn a_small_clip_takes_a_small_carve() {
+        let map = |bytes| ArenaMap {
+            placements: Vec::new(),
+            spans: Vec::new(),
+            live_in: Vec::new(),
+            cover_scratch: Vec::new(),
+            bytes,
+            classes: None,
+        };
+        let clips = [(256, map(10)), (1024, map(40))];
+        let taken = |rung, voxels| narrower(&map(rung), &clips, voxels).bytes;
+        assert_eq!(
+            [0, 256, 257, 1025].map(|voxels| taken(100, voxels)),
+            [10, 10, 40, 100]
+        );
+        assert_eq!(taken(5, 256), 5);
     }
 }

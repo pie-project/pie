@@ -430,6 +430,8 @@ pub struct Shell {
     voxel_seat: Option<crate::inputs::VoxelSeat>,
     /// Each voxel input, by id.
     voxel_inputs: Vec<poem_exec::feeds::Seat>,
+    /// The classes that read each of `voxel_inputs`.
+    voxel_readers: Vec<poem_ir::ClassSet>,
     /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
     /// The classes whose passes read or fold a state row.
@@ -1625,6 +1627,13 @@ impl PreparedLoad<'_> {
         let seats = feeds.seats();
         // Each voxel input, by id: staged at its own width and element.
         let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_readers = (voxel_inputs.iter())
+            .map(|input| {
+                poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
+                    matches!(def, poem_ir::Def::Input(RuntimeInput::Guest { id, .. }) if *id == input.id)
+                })
+            })
+            .collect();
         let voxel_seat = boot.voxels.as_ref().map(|ladder| crate::inputs::VoxelSeat {
             rows: u64::from(ladder.max_voxels),
             clips: u64::from(ladder.max_clips),
@@ -2498,7 +2507,8 @@ impl PreparedLoad<'_> {
             rs_room,
             arms as u64,
         )
-        .beyond(own_bytes);
+        .beyond(own_bytes)
+        .clips(clip_carves(&boot.trace, &budgets, &compiled)?);
         // The runtime holds, from the start, the widest rung whose activation
         // the smallest rung's chunks hold (`SlotPool::rung` over this `act`),
         // and sends no notice for it: frames stage in that rung's regions
@@ -2684,6 +2694,7 @@ impl PreparedLoad<'_> {
             patch_seat,
             voxel_seat,
             voxel_inputs,
+            voxel_readers,
             token_gridded,
             stateful,
             patch_fold,
@@ -4742,6 +4753,34 @@ fn activation_rungs(
     }
     rungs.push((max, compiled.arena.clone()));
     Ok(crate::arena::ascending(rungs))
+}
+
+/// The carves of fires of fewer voxel rows than the load seats, `(rows, map)`
+/// ascending: a quarter of the rows each, as long as each is half the carve
+/// before it or less (what is left is the tokens').
+fn clip_carves(
+    trace: &poem_ir::Trace,
+    budgets: &Budgets,
+    compiled: &poem_compiler::CompiledModel,
+) -> Result<Vec<(u64, poem_compiler::ArenaMap)>> {
+    let Some(ladder) = &budgets.voxels else {
+        return Ok(Vec::new());
+    };
+    let mut carves = Vec::new();
+    let mut wider = compiled.arena.bytes;
+    let mut rows = ladder.max_voxels / 4;
+    while rows > 0 {
+        let map = poem_compiler::arena_clips(trace, budgets, compiled, rows)
+            .map_err(|why| Fault::Residency(format!("the carve of {rows} voxel rows: {why}")))?;
+        if map.bytes > wider / 2 {
+            break;
+        }
+        wider = map.bytes;
+        carves.push((u64::from(rows), map));
+        rows /= 4;
+    }
+    carves.reverse();
+    Ok(carves)
 }
 
 /// `f` under an autorelease pool of its own on Apple: what it autoreleases

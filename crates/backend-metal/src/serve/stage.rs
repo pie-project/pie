@@ -1948,7 +1948,15 @@ impl Shell {
         let mask_bytes = staged
             .as_ref()
             .map_or(0, |staged| staged.bytes.len() as u64);
-        self.touch_staged(arm, rows, lane_count, mask_bytes)?;
+        // Of each voxel input, the fire's voxels where a class of it reads it.
+        let voxels: Vec<u32> = (self.voxel_readers.iter())
+            .map(|readers| {
+                let read =
+                    (composition.lanes().iter()).any(|row| readers.contains(row.class as usize));
+                if read { composition.voxel_rows() } else { 0 }
+            })
+            .collect();
+        self.touch_staged(arm, rows, lane_count, mask_bytes, &voxels)?;
         let fed = lanes.iter().any(|seated| self.fed(seated.lane.word));
         self.pipelines.admit_new(fed);
         let bound = self.inputs[self.arena.current()][arm].write(
@@ -2029,7 +2037,9 @@ impl Shell {
         // What the fire touches on the device: its rows of the carve, its
         // rung's planes, and the own-row chunks its windowed lanes took. The
         // rs scratch its kernels are handed is mapped once it is encoded.
-        let mut touched = self.arena.touched(fire);
+        let classes =
+            poem_ir::ClassSet::of(composition.lanes().iter().map(|row| row.class as usize));
+        let mut touched = self.arena.touched(fire, &classes);
         // Of the rung's kernel scratch plane, what the plane laid for the
         // fire's own rows takes of each room.
         let tokens = self.arena.current_tokens();
@@ -2230,15 +2240,22 @@ impl Shell {
         })
     }
 
-    /// Maps what a fire of `rows` token rows over `lanes` lanes and a mask
-    /// plane of `mask` bytes stages in arm `arm`'s regions of the current
-    /// rung, and hosts what is mapped of
+    /// Maps what a fire of `rows` token rows over `lanes` lanes, `voxels`
+    /// voxels of each voxel input and a mask plane of `mask` bytes stages in
+    /// arm `arm`'s regions of the current rung, and hosts what is mapped of
     /// them: only what it writes is backed. A heap the region shares with
     /// another (an arm's, the readout's) may have been mapped for that one,
     /// so the region is hosted again whatever this touch mapped.
-    fn touch_staged(&mut self, arm: usize, rows: u32, lanes: u32, mask: u64) -> Result<()> {
+    fn touch_staged(
+        &mut self,
+        arm: usize,
+        rows: u32,
+        lanes: u32,
+        mask: u64,
+        voxels: &[u32],
+    ) -> Result<()> {
         let index = self.arena.current();
-        let ranges = self.inputs[index][arm].touched(rows, lanes, mask);
+        let ranges = self.inputs[index][arm].touched(rows, lanes, mask, voxels);
         self.pools.touch(&ranges)?;
         let region = self.inputs[index][arm].store_mut();
         let (at, bytes) = region.extent();
