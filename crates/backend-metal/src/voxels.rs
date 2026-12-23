@@ -19,10 +19,8 @@ pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
         .filter_map(|input| {
             let lanes = u64::from(input.lanes?);
             let rows = match input.rows? {
-                poem_ir::RowCount::Most(n)
-                | poem_ir::RowCount::Tiled { most: n, .. }
-                | poem_ir::RowCount::Exact(n) => n,
-                _ => return None,
+                poem_ir::RowCount::Exact(n) => n,
+                rows => rows.most()?,
             };
             Some(u64::from(rows).saturating_mul(lanes))
         })
@@ -238,6 +236,11 @@ mod tests {
             stated(RowCount::Sized(100), None),
             stated(RowCount::Exact(7), None),
         ];
+        // The pass no fire cuts: two lanes of the one input stating them.
+        assert_eq!(uncut_pass(&inputs), 10_000);
+        inputs[4].lanes = Some(2);
+        assert_eq!(uncut_pass(&inputs), 10_200);
+        inputs[4].lanes = None;
         state_seats(&mut inputs, &[0, 1, 2, 3, 4, 5].map(|id| (id, 1000)));
         assert_eq!(
             inputs.map(|input| input.rows.unwrap()),
