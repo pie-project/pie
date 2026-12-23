@@ -217,7 +217,7 @@ pub(crate) fn compute_capability_major() -> Option<u32> {
     static MAJOR: OnceLock<Mutex<HashMap<i32, Option<u32>>>> = OnceLock::new();
     per_device(&MAJOR, |ordinal| {
         use cudarc::driver::sys as dr;
-        cudarc::driver::result::init().ok()?;
+        crate::kernels_cuda::jit::cache::driver_up()?;
         let mut device: dr::CUdevice = 0;
 
         // SAFETY: the driver was initialised just above and `device` is a
