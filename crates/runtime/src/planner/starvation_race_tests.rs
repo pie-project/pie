@@ -45,6 +45,8 @@ struct RacePool {
     signal: parking_lot::Mutex<Option<crate::store::slots::RoomSignal>>,
     /// The scheduler's fires held for room, each with its set's lease.
     held_fires: HeldFires,
+    /// `PoolPort::others_chunks_most`, as a test sets it.
+    others: parking_lot::Mutex<HashMap<ProcessId, u32>>,
 }
 
 type HeldFires = Arc<parking_lot::Mutex<HashMap<ProcessId, Vec<Box<dyn std::any::Any + Send>>>>>;
@@ -62,6 +64,7 @@ impl RacePool {
             grow: None,
             signal: parking_lot::Mutex::new(None),
             held_fires: HeldFires::default(),
+            others: parking_lot::Mutex::default(),
         }
     }
 
@@ -89,6 +92,9 @@ impl RacePool {
 }
 
 impl PoolPort for RacePool {
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        self.others.lock().get(&pid).copied().unwrap_or(u32::MAX)
+    }
     fn give_back_held(
         &self,
         pid: ProcessId,
@@ -3210,8 +3216,10 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
 }
 
 /// No held fire is without an end: over fleets of any size and room, each
-/// process holding chunks and a fire that lacks some, every one lands, or
-/// fails by name where it would not fit the pool with its process alone. The
+/// process holding chunks and a fire or two that lack some, the tiers below
+/// with room or without, every one lands or its process fails by name: for
+/// good exactly where it would not fit the pool with its process alone, else
+/// for its client to ask again, and that only where no tier takes another. The
 /// scheduler tries each fire by itself on every beat; those that gave way
 /// come back, with their fires, once none is held and their chunks stand free.
 #[tokio::test(flavor = "current_thread")]
@@ -3221,7 +3229,7 @@ async fn every_fire_held_for_room_lands_or_fails_by_name() {
         holds: u32,
         asks: u32,
         resident: bool,
-        fire: Option<RoomHeldFire>,
+        fire: Option<(RoomHeldFire, Option<RoomHeldFire>)>,
     }
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let model = crate::store::registry::register_model(16, &[64], &[2]);
@@ -3234,12 +3242,14 @@ async fn every_fire_held_for_room_lands_or_fails_by_name() {
     };
     crate::rt::test_clock::start();
     let (mut landed, mut failed) = (0, 0);
-    for fleet in 0..200 {
-        let pool = RacePool {
+    let mut again = 0;
+    for fleet in 0..400 {
+        let host = if fleet % 2 == 0 { 64 } else { draw(6) };
+        let pool = Arc::new(RacePool {
             rs_model: Some(model),
-            ..RacePool::with_swap(8, 64)
-        };
-        let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool) as Arc<dyn PoolPort>));
+            ..RacePool::with_swap(8, host)
+        });
+        let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
         let mut lanes: Vec<Lane> = (0..1 + draw(8))
             .map(|_| Lane {
                 one: leaving(&planner, model, false),
@@ -3249,26 +3259,29 @@ async fn every_fire_held_for_room_lands_or_fails_by_name() {
                 fire: None,
             })
             .collect();
-        let most = lanes.iter().map(|lane| lane.holds).sum::<u32>();
-        let total = most + draw(4);
+        let total = lanes.iter().map(|lane| lane.holds).sum::<u32>() + draw(4);
         for beat in 0.. {
             assert!(beat < 400, "fleet {fleet}: {} held for good", lanes.len());
-            let mut free = total
-                - lanes
-                    .iter()
-                    .filter(|lane| lane.resident)
-                    .map(|lane| lane.holds)
-                    .sum::<u32>();
+            let used = |lanes: &[Lane]| -> u32 {
+                let resident = lanes.iter().filter(|lane| lane.resident);
+                resident.map(|lane| lane.holds).sum()
+            };
+            let mut free = total - used(&lanes);
+            for lane in &lanes {
+                let others = used(&lanes) - lane.holds * u32::from(lane.resident);
+                pool.others.lock().insert(lane.one.pid, others);
+            }
             let mut gone = Vec::new();
             let held = lanes.iter().any(|lane| lane.fire.is_some());
             for (at, lane) in lanes.iter_mut().enumerate() {
                 let pid = lane.one.pid;
-                if planner.with_inner(|inner| inner.failed.contains_key(&pid)) {
-                    assert!(
-                        lane.holds + lane.asks > total,
-                        "fleet {fleet}: it fits alone"
-                    );
-                    failed += 1;
+                if let Some(why) = planner.with_inner(|inner| inner.failed.get(&pid).copied()) {
+                    let never = lane.holds + lane.asks > total;
+                    let code = if never { "never_fits" } else { "tiers_full" };
+                    assert_eq!(why.code(), Some(code), "fleet {fleet}: {why}");
+                    assert!(never || host < 16, "fleet {fleet}: another could give way");
+                    failed += u32::from(never);
+                    again += u32::from(!never);
                     gone.push(at);
                     continue;
                 }
@@ -3297,18 +3310,26 @@ async fn every_fire_held_for_room_lands_or_fails_by_name() {
                     drop(planner.fire_in_flight(pid));
                     landed += 1;
                     gone.push(at);
-                } else {
-                    let fire = lane
-                        .fire
-                        .get_or_insert_with(|| planner.fire_held_for_room(pid));
-                    let why = ::engine::Error::Exhausted {
+                    continue;
+                }
+                let (fire, second) = lane.fire.get_or_insert_with(|| {
+                    let hold = || planner.fire_held_for_room(pid);
+                    (hold(), (at % 2 == 1).then(hold))
+                });
+                let why = |wanted: u32| {
+                    let (wanted, available) = (wanted.into(), free.into());
+                    let short = ::engine::Error::Exhausted {
                         resource: "chunks",
-                        wanted: lane.asks.into(),
-                        available: free.into(),
+                        wanted,
+                        available,
                     };
-                    fire.refused(true, &why.to_string());
-                    let short = planner.with_inner(|inner| inner.procs[&pid].refused_alone);
-                    assert_eq!(short.unwrap().1, Some((lane.asks, free)));
+                    short.to_string()
+                };
+                // Beside others first, then each by itself, the second fire
+                // of a process some beats after its first.
+                fire.refused(beat % 7 > 1, &why(lane.asks));
+                if let Some(second) = second {
+                    second.refused(beat % 7 > 3, &why(1));
                 }
             }
             for at in gone.into_iter().rev() {
@@ -3325,7 +3346,7 @@ async fn every_fire_held_for_room_lands_or_fails_by_name() {
     }
     crate::rt::test_clock::stop();
     assert!(
-        landed > 300 && failed > 20,
-        "{landed} landed, {failed} failed"
+        landed > 300 && failed > 20 && again > 20,
+        "{landed} landed, {failed} never fit, {again} may ask again"
     );
 }

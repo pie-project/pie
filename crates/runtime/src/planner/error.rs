@@ -112,15 +112,14 @@ pub enum PlannerError {
         host: (u32, u32),
         disk: (u32, u32),
     },
-    /// A fire held for room, refused again in a batch of its own with nobody
-    /// left to give way ([`super::ResidencyPlanner::take_back_a_held_fire`]):
-    /// it can never run beside what its process holds. What it lacked, as
-    /// the engine counts (wanted, available), the pages its process `held`,
-    /// and the device's free and total pages.
+    /// A fire held for room asks more than the pool has beside its own
+    /// process's state: refused in a batch of its own with nobody else moving,
+    /// it would be with every other process gone. In chunks: what it `wanted`,
+    /// what was `available`, and the most all `others` hold.
     HeldFireAlone {
-        short: Option<(u32, u32)>,
-        held: u32,
-        device: (u32, u32),
+        wanted: u32,
+        available: u32,
+        others: u32,
     },
     /// A newcomer's first ask that fits nowhere: past what the device has
     /// free and what the tiers below could take of the evictions it would
@@ -290,25 +289,15 @@ impl std::fmt::Display for PlannerError {
                 device.0, device.1, host.0, host.1, disk.0, disk.1
             ),
             PlannerError::HeldFireAlone {
-                short,
-                held,
-                device,
-            } => {
-                write!(f, "a fire of this process finds no device room by itself")?;
-                if let Some((wanted, available)) = short {
-                    write!(
-                        f,
-                        " (it asks {wanted} chunks where {available} are to be had)"
-                    )?;
-                }
-                write!(
-                    f,
-                    " beside the {held} pages its process holds, {} of the pool's {} pages free, \
-                     and no other process is left to give way — raise [engine.memory] \
-                     budget_device or ask for less",
-                    device.0, device.1
-                )
-            }
+                wanted,
+                available,
+                others,
+            } => write!(
+                f,
+                "a fire of this process can never fit beside what the process holds: it asks \
+                 {wanted} chunks of the device pool, where {available} are free and all others \
+                 hold {others} at most — raise [engine.memory] budget_device or ask for less"
+            ),
             PlannerError::AdmissionRefused {
                 need,
                 device,

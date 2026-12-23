@@ -35,6 +35,16 @@ pub(crate) const FIRE_PROGRESS: Duration = crate::pipeline::fire::SEAT_WAIT;
 /// (`scheduler::worker::ROOM_RETRY`), which room on its way serves.
 pub(super) const HELD_WHILE: Duration = Duration::from_millis(250);
 
+/// A held fire's last refusal, in a batch of its own ([`RoomHeldFire::refused`]).
+#[derive(Clone, Copy)]
+pub(super) struct RefusedAlone {
+    fire: u64,
+    at: crate::rt::Instant,
+    /// The chunks it wanted and those available, where the engine counted
+    /// them.
+    short: Option<(u32, u32)>,
+}
+
 /// What [`ResidencyPlanner::take_back_a_held_fire`] remembers between beats.
 #[derive(Default)]
 pub(super) struct TookBack {
@@ -150,6 +160,7 @@ impl ResidencyPlanner {
 /// ([`ResidencyPlanner::take_back_a_held_fire`]).
 /// Dropped with the fire: landed, failed or gone.
 pub struct RoomHeldFire {
+    id: u64,
     planner: Weak<ResidencyPlanner>,
     pid: ProcessId,
 }
@@ -191,19 +202,24 @@ impl RoomHeldFire {
         let Some(planner) = self.planner.upgrade() else {
             return;
         };
-        let count = |after: &str| {
-            let (_, rest) = why.split_once(after)?;
-            let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
-            digits.parse::<u32>().ok()
-        };
-        let short = count("wanted ").zip(
-            why.split_once("wanted ")
-                .and_then(|(_, rest)| rest.split_once(", "))
-                .and_then(|(_, rest)| rest.split(' ').next()?.parse().ok()),
-        );
+        // Of chunks alone: pages count in another unit.
+        let short = why
+            .split_once("chunks exhausted: wanted ")
+            .and_then(|(_, counts)| counts.split_once(", "))
+            .and_then(|(wanted, rest)| {
+                let available = rest.split(' ').next()?;
+                Some((wanted.parse().ok()?, available.parse().ok()?))
+            });
         planner.with_inner(|inner| {
             if let Some(proc) = inner.procs.get_mut(&self.pid) {
-                proc.refused_alone = alone.then(|| (crate::rt::Instant::now(), short));
+                proc.refused_alone.retain(|of| of.fire != self.id);
+                if alone {
+                    proc.refused_alone.push(RefusedAlone {
+                        fire: self.id,
+                        at: crate::rt::Instant::now(),
+                        short,
+                    });
+                }
             }
         });
     }
@@ -221,7 +237,9 @@ impl ResidencyPlanner {
         if let Some(signal) = signal {
             signal.notify_waiters();
         }
+        static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         RoomHeldFire {
+            id: HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             planner: Arc::downgrade(self),
             pid,
         }
@@ -249,7 +267,7 @@ impl ResidencyPlanner {
     /// at a time, and none twice before a fire lands, or two would give way
     /// to each other in turns. With nobody left who can, no held fire goes on
     /// for ever: once each was refused by itself since the rest fell quiet,
-    /// the last fails by name ([`super::PlannerError::HeldFireAlone`]).
+    /// the last fails by name ([`Self::fail_a_held_fire`]).
     /// Whether one gave way or failed.
     pub(super) fn take_back_a_held_fire(self: &Arc<Self>) -> bool {
         let quiet = self.with_inner(|inner| inner.only_held_fires_move());
@@ -315,8 +333,11 @@ impl ResidencyPlanner {
     }
 
     /// Fails the last in the policy's order of those holding a fire, where
-    /// each was refused by itself since nobody else moved: the room is what
-    /// it was. Whether it did.
+    /// each held fire was refused by itself since nobody else moved: the room
+    /// is what it was. For good where what it asks passes what is free and
+    /// all others hold ([`super::PlannerError::HeldFireAlone`]); else they hold
+    /// the room and cannot leave it now, and its client may ask again
+    /// ([`super::PlannerError::TiersFull`]). Whether it did.
     fn fail_a_held_fire(self: &Arc<Self>) -> bool {
         let Some(since) = self.took_back.lock().quiet_since else {
             return false;
@@ -326,37 +347,43 @@ impl ResidencyPlanner {
                 .procs
                 .iter()
                 .filter(|(pid, proc)| proc.room_held > 0 && !inner.killing.contains(*pid))
-                .map(|(&pid, proc)| (proc.rank(), proc.seq, pid, proc.refused_alone))
+                .map(|(&pid, proc)| (proc.rank(), proc.seq, pid, proc))
                 .collect();
             held.sort_unstable_by_key(|&(rank, seq, pid, _)| (rank, seq, pid));
-            let alone = |refused: Option<(crate::rt::Instant, _)>| {
-                refused.is_some_and(|(at, _)| at >= since)
+            let alone = |proc: &super::proc::Proc| {
+                let of = &proc.refused_alone;
+                of.len() == proc.room_held as usize && of.iter().all(|of| of.at >= since)
             };
-            if !held.iter().all(|&(.., refused)| alone(refused)) {
+            if !held.iter().all(|&(.., proc)| alone(proc)) {
                 return None;
             }
-            held.last()
-                .map(|&(.., pid, refused)| (pid, refused.and_then(|(_, short)| short)))
+            let &(.., pid, proc) = held.last()?;
+            let short = proc.refused_alone.iter().filter_map(|of| of.short);
+            Some((pid, short.max()))
         });
         let Some((pid, short)) = last else {
             return false;
         };
-        let (model, engine) = self.port.locus();
-        let held = super::holdings::held_page_count(pid, model, engine)
-            .saturating_sub(super::holdings::swapped_page_count(pid, model, engine))
-            .saturating_add(
-                u32::try_from(self.port.guest_device_pages_of(pid)).unwrap_or(u32::MAX),
-            );
-        let error = super::PlannerError::HeldFireAlone {
-            short,
-            held,
-            device: self.port.device_stats(),
+        let others = self.port.others_chunks_most(pid);
+        let error = match short {
+            Some((wanted, available)) if wanted > available.saturating_add(others) => {
+                super::PlannerError::HeldFireAlone {
+                    wanted,
+                    available,
+                    others,
+                }
+            }
+            _ => super::PlannerError::TiersFull {
+                device: self.port.device_stats(),
+                host: self.port.host_stats(),
+                disk: self.port.disk_stats(),
+            },
         };
         if !self.end_process(pid, error, None) {
             return false;
         }
         self.took_back.lock().quiet_since = None;
-        tracing::warn!(%pid, reason = %error.coded(), "planner: a process fails: its held fire has no room by itself");
+        tracing::warn!(%pid, reason = %error.coded(), "planner: a process fails: its held fire has no room and nobody gives way");
         true
     }
 
@@ -431,7 +458,7 @@ impl Drop for RoomHeldFire {
         let freed = planner.with_inner(|inner| {
             inner.procs.get_mut(&self.pid).is_some_and(|proc| {
                 proc.room_held = proc.room_held.saturating_sub(1);
-                proc.refused_alone = None;
+                proc.refused_alone.retain(|of| of.fire != self.id);
                 proc.room_held == 0
             })
         });
