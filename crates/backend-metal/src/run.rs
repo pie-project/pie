@@ -141,6 +141,8 @@ pub struct FireBindings {
     pub mrope_positions: Option<Tensor>,
     /// Each token row's last key, `[rows]` i32, where the trace reads it.
     pub picture_ends: Option<Tensor>,
+    /// Each token row's image mark, `[rows]` i32, where the trace reads it.
+    pub image_marks: Option<Tensor>,
 
     pub group_of_lane: Option<Tensor>,
     pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
@@ -2387,10 +2389,11 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            Def::Input(RuntimeInput::ImageMarks) => Err(run_fault(format!(
-                "value {at} reads this fire's image marks, which this backend does not \
-                 stage; its load refuses a trace that reads them"
-            )))?,
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's image marks, which it staged none of"
+                ))
+            })?,
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.ok_or_else(|| {
                 run_fault(format!(
                     "value {at} reads where this fire's tower rows land, which no lane \

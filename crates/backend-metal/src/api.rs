@@ -2054,6 +2054,7 @@ impl Metal {
                 grids: &row.grids,
                 token_positions: &row.token_positions,
                 ends: &row.ends,
+                marks: &row.marks,
             })
             .collect();
 

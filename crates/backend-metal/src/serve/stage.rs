@@ -1454,6 +1454,23 @@ impl Shell {
             }
         }
 
+        // Each row's image mark: 0 but where its lane's media marks it.
+        let mut image_marks = vec![
+            0i32;
+            if self.states_marks {
+                positions.len()
+            } else {
+                0
+            }
+        ];
+        if self.states_marks {
+            for row in composition.lanes() {
+                let marks = media_of[row.source as usize].map_or(&[][..], |shot| shot.marks);
+                let at = row.row_offset as usize;
+                image_marks[at..at + marks.len()].copy_from_slice(marks);
+            }
+        }
+
         let rs_replay: Vec<i32> = rs_plans.iter().map(|plan| plan.replay as i32).collect();
         let rs_commit: Vec<i32> = rs_plans.iter().map(|plan| plan.commit as i32).collect();
         let rs_page_ints = self.inputs[self.arena.current()][0].rs_page_ints();
@@ -1960,6 +1977,7 @@ impl Shell {
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 picture_ends: self.states_ends.then_some(picture_ends.as_slice()),
+                image_marks: self.states_marks.then_some(image_marks.as_slice()),
                 group_of_lane: &group_of_lane,
                 packings: &packing_fires,
             },
@@ -2099,6 +2117,7 @@ impl Shell {
             patch_grids: patch_seats.map(|seats| seats.grids),
             mrope_positions: bound.mrope_positions,
             picture_ends: bound.picture_ends,
+            image_marks: bound.image_marks,
             group_of_lane: bound.group_of_lane,
             packings: self
                 .feeds
@@ -3345,6 +3364,14 @@ impl Shell {
                     what: "trunk rotation triples",
                     have: shot.token_positions.len() as u64,
                     want: rows_here * 3,
+                });
+            }
+            if !shot.marks.is_empty() && shot.marks.len() as u64 != rows_here {
+                return Err(Fault::PatchPayload {
+                    lane: shot.lane,
+                    what: "image marks",
+                    have: shot.marks.len() as u64,
+                    want: rows_here,
                 });
             }
             let drop = self.drops_patch_rows;
