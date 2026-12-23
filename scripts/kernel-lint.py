@@ -23,7 +23,10 @@ The checks, the ones the rest of the convention leans on:
   * the CUDA and ROCm manifests: a kernel declared `inplace` binds the input
     it may overwrite too. An arena keeps the two apart wherever another way
     of serving the span writes its result apart, and a kernel given its
-    output alone then works on what an earlier fire left there.
+    output alone then works on what an earlier fire left there;
+  * the CUDA, ROCm and Metal manifests: an output a kernel reads before it
+    writes it is written by another launch of its plan, or declared `inplace`
+    (Metal's launcher copies the input there where the two lie apart).
 
 A CUDA entry is a `__global__` function; the host names it in a symbol
 string (`"::pie::attn::kv_append<...>"`), sometimes with a placeholder
@@ -539,6 +542,123 @@ def inplace_inputs(tree):
     return found
 
 
+def balanced(text, at):
+    """The index of the bracket that closes the one at `text[at]`."""
+    close = {"(": ")", "[": "]", "{": "}"}[text[at]]
+    depth = 0
+    for i in range(at, len(text)):
+        depth += (text[i] == text[at]) - (text[i] == close)
+        if depth == 0:
+            return i
+    return len(text)
+
+
+def listed(text):
+    """`text` split at the commas no bracket holds."""
+    parts, depth, at = [], 0, 0
+    for i, c in enumerate(text):
+        depth += (c in "([{<") - (c in ")]}>")
+        if c == "," and depth == 0:
+            parts.append(text[at:i].strip())
+            at = i + 1
+    return [part for part in [*parts, text[at:].strip()] if part]
+
+
+KERNEL_HEAD = re.compile(
+    r"(?:__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s*)?void"
+    r"|\[\[\s*kernel\s*\]\]\s+void)\s+(\w+)\s*\("
+)
+
+
+def kernel_bodies(text):
+    """Each device entry of a unit: `(name, parameters, body)`."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+    for m in KERNEL_HEAD.finditer(text):
+        close = balanced(text, m.end() - 1)
+        opened = re.compile(r"\s*(?:\[\[[^{;]*)?\{").match(text, close + 1)
+        if opened:
+            at = opened.end() - 1
+            yield m.group(1), listed(text[m.end() : close]), text[at : balanced(text, at)]
+
+
+def read_first(name, body):
+    """Whether a kernel reads through its pointer `name` before it writes
+    through it, by index or by dereference, itself or by a pointer it makes of
+    it: `None` where it does neither (handed to a function, or compared)."""
+    names = {name}
+    for m in re.finditer(r"[^;{}]+", body):
+        stmt = m.group(0)
+        alias = re.match(r"\s*(?:const\s+)?[\w:<>]+\s*\*\s*(?:\w+\s+)?(\w+)\s*=(?!=)(.*)", stmt, re.S)
+        if alias and any(re.search(rf"(?<![\w.]){n}\b(?!\s*\[)", alias.group(2)) for n in names):
+            names.add(alias.group(1))
+            continue
+        # The left of an assignment is reached after its right.
+        side = re.match(r"(.*?[^=!<>+\-*/|&^])=(?!=)(.*)", stmt, re.S)
+        left, right = side.groups() if side else ("", stmt)
+        for n in names:
+            if re.search(rf"(?<![\w.]){n}\s*\[", right):
+                return True
+        for n in names:
+            if re.search(rf"(?<![\w.]){n}\s*\[|\*.*\b{n}\b", left):
+                return False
+    return None
+
+
+def unwritten_reads(tree):
+    """Outputs a manifest of `kernels/<tree>` binds where the kernel reads
+    them before it writes them, that no other launch of the function writes
+    and no `inplace` of the kernel's names."""
+    found = []
+    units = {}
+    for path in (REPO / "kernels").rglob("*"):
+        if path.suffix in (".cu", ".cuh", ".hip", ".metal"):
+            units.setdefault(path.name, []).append(path)
+
+    def entries(source):
+        for path in units.get(pathlib.PurePosixPath(source).name, []):
+            where = path.relative_to(REPO / "kernels").as_posix()
+            if where in (source, f"{tree}/{source}") or where.endswith(f"/{source}"):
+                yield from kernel_bodies(path.read_text())
+
+    for path in sorted((REPO / "kernels" / tree).rglob("*.poem")):
+        text = re.sub(r"(?m)#[^\n]*", "", path.read_text())
+        declared = {}
+        for block in re.findall(r"(?ms)^kernel\(\n(.*?)^\)", text):
+            outs = re.findall(r'"(\w+)": "\w+"', "".join(re.findall(r"inplace = \{(.*?)\}", block)))
+            for name in re.findall(r"configure = (\w+)", block):
+                declared.setdefault(name, set()).update(outs)
+        for name, body in manifest_functions(text).items():
+            for m in re.finditer(r"\blaunch\(", body):
+                call = body[m.end() : balanced(body, m.end() - 1)]
+                source = re.search(r'source\s*=\s*"([^"]+)"', call)
+                bound = re.search(r"\bargs\s*=\s*\[", call)
+                entry = re.search(r"entry\s*=\s*([^\n]+)", call)
+                if not (source and bound and entry):
+                    continue
+                args = listed(call[bound.end() : balanced(call, bound.end() - 1)])
+                stated = re.findall(r'"([^"]+)"', entry.group(1)) or re.findall(r'"([^"]+)"', body)
+                stated = [s.split("<")[0].split("::")[-1] for s in stated]
+                for kernel, params, code in entries(source.group(1)):
+                    suffixed = tree == "metal" and any(s.startswith(f"{kernel}_") for s in stated)
+                    if not (kernel in stated or suffixed) or len(params) < len(args):
+                        continue
+                    for arg, param in zip(args, params):
+                        out = re.match(r'OUT\w*\("(\w+)"', arg)
+                        pointer = re.search(r"\*[^*]*?(\w+)\s*(?:\[\[.*)?$", param)
+                        if not out or not pointer or out.group(1) in declared.get(name, ()):
+                            continue
+                        others = body[: m.start()] + body[m.end() + len(call) :]
+                        written = re.search(
+                            rf'OUT\w*\("{out.group(1)}"|blas_gemm\([^\n]*"{out.group(1)}"', others
+                        )
+                        if not written and read_first(pointer.group(1), code):
+                            found.append(
+                                f"{path.relative_to(REPO)}: `{name}` gives `{kernel}` its output "
+                                f"`{out.group(1)}` alone, which it reads before it writes it"
+                            )
+    return sorted(set(found))
+
+
 def host_mirror():
     tree, src = (REPO / d for d in MIRROR)
     # Tier-1 `.poem` manifests launch `.cu` units directly via NVRTC with no
@@ -612,6 +732,8 @@ def main():
     findings += host_mirror()
     for tree in ("cuda", "rocm"):
         findings += inplace_inputs(tree)
+    for tree in ("cuda", "rocm", "metal"):
+        findings += unwritten_reads(tree)
     for f in findings:
         print(f)
     print(f"kernel-lint: {len(findings)} finding(s)", file=sys.stderr)

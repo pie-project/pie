@@ -4431,7 +4431,7 @@ def _cuda_score_scatter(call, dev):
         block = [256, 1, 1],
         args = [
             IN("staged", offset = False),
-            OUT("keys_at", offset = False),
+            IN("keys_at", offset = False),
             lane_offset,
             context,
         ],
