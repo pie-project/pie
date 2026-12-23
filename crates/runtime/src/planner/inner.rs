@@ -1143,7 +1143,9 @@ impl Inner {
             && !self.queue.values().any(Waiter::untaken)
             && !self.queue.values().any(Waiter::rise_untaken)
             && self.procs.values().all(|proc| {
-                (!proc.firing() || proc.bind_waiting || proc.fires <= proc.room_held)
+                (!proc.firing()
+                    || proc.bind_waiting
+                    || proc.fires <= proc.room_held + proc.behind_held)
                     && (proc.state != Residency::Restoring || proc.rebind_waiting.is_some())
             });
         let waits = |pid: ProcessId| {

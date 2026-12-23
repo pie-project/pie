@@ -162,6 +162,53 @@ impl std::fmt::Debug for RoomHeldFire {
     }
 }
 
+/// A fire the scheduler keeps behind a held one of its pipeline
+/// ([`RoomHeldFire`]): it was never refused, and moves no more than that one
+/// does. Dropped as it goes, with the held one or without.
+#[derive(Debug)]
+pub struct FireBehindHeld {
+    planner: Weak<ResidencyPlanner>,
+    pid: ProcessId,
+}
+
+impl Drop for FireBehindHeld {
+    fn drop(&mut self) {
+        if let Some(planner) = self.planner.upgrade() {
+            planner.with_inner(|inner| {
+                if let Some(proc) = inner.procs.get_mut(&self.pid) {
+                    proc.behind_held = proc.behind_held.saturating_sub(1);
+                }
+            });
+        }
+    }
+}
+
+impl RoomHeldFire {
+    /// It was refused, again too: in a batch of its own (`alone`) or beside
+    /// other fires, which it might run without. `why` is the engine's word
+    /// ([`::engine::Error::Exhausted`]).
+    pub fn refused(&self, alone: bool, why: &str) {
+        let Some(planner) = self.planner.upgrade() else {
+            return;
+        };
+        let count = |after: &str| {
+            let (_, rest) = why.split_once(after)?;
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+            digits.parse::<u32>().ok()
+        };
+        let short = count("wanted ").zip(
+            why.split_once("wanted ")
+                .and_then(|(_, rest)| rest.split_once(", "))
+                .and_then(|(_, rest)| rest.split(' ').next()?.parse().ok()),
+        );
+        planner.with_inner(|inner| {
+            if let Some(proc) = inner.procs.get_mut(&self.pid) {
+                proc.refused_alone = alone.then(|| (crate::rt::Instant::now(), short));
+            }
+        });
+    }
+}
+
 impl ResidencyPlanner {
     /// A fire of `pid` is held short of device room until the token drops.
     pub fn fire_held_for_room(self: &Arc<Self>, pid: ProcessId) -> RoomHeldFire {
@@ -180,13 +227,30 @@ impl ResidencyPlanner {
         }
     }
 
+    /// A fire of `pid` waits behind a held one of its pipeline until the
+    /// token drops.
+    pub fn fire_behind_held(self: &Arc<Self>, pid: ProcessId) -> FireBehindHeld {
+        self.with_inner(|inner| {
+            if let Some(proc) = inner.procs.get_mut(&pid) {
+                proc.behind_held += 1;
+            }
+        });
+        FireBehindHeld {
+            planner: Arc::downgrade(self),
+            pid,
+        }
+    }
+
     /// Fires held for room by the processes of a fleet none of whose others
     /// moves wait on each other: each keeps its state for a fire that lacks
     /// what the others keep, and none is a victim. One gives way: its fires
     /// are taken back from the scheduler, never run, and it is evicted as any
     /// other, for the queue's head or, with none, the first of those held. One
     /// at a time, and none twice before a fire lands, or two would give way
-    /// to each other in turns. Whether one did.
+    /// to each other in turns. With nobody left who can, no held fire goes on
+    /// for ever: once each was refused by itself since the rest fell quiet,
+    /// the last fails by name ([`super::PlannerError::HeldFireAlone`]).
+    /// Whether one gave way or failed.
     pub(super) fn take_back_a_held_fire(self: &Arc<Self>) -> bool {
         let quiet = self.with_inner(|inner| inner.only_held_fires_move());
         let landed = self
@@ -224,7 +288,7 @@ impl ResidencyPlanner {
             }
         };
         let Some((pid, head, expected)) = picked else {
-            return false;
+            return self.fail_a_held_fire();
         };
         {
             let mut took = self.took_back.lock();
@@ -247,6 +311,52 @@ impl ResidencyPlanner {
              gives way"
         );
         self.start_evictions(wake, vec![pid]);
+        true
+    }
+
+    /// Fails the last in the policy's order of those holding a fire, where
+    /// each was refused by itself since nobody else moved: the room is what
+    /// it was. Whether it did.
+    fn fail_a_held_fire(self: &Arc<Self>) -> bool {
+        let Some(since) = self.took_back.lock().quiet_since else {
+            return false;
+        };
+        let last = self.with_inner(|inner| {
+            let mut held: Vec<_> = inner
+                .procs
+                .iter()
+                .filter(|(pid, proc)| proc.room_held > 0 && !inner.killing.contains(*pid))
+                .map(|(&pid, proc)| (proc.rank(), proc.seq, pid, proc.refused_alone))
+                .collect();
+            held.sort_unstable_by_key(|&(rank, seq, pid, _)| (rank, seq, pid));
+            let alone = |refused: Option<(crate::rt::Instant, _)>| {
+                refused.is_some_and(|(at, _)| at >= since)
+            };
+            if !held.iter().all(|&(.., refused)| alone(refused)) {
+                return None;
+            }
+            held.last()
+                .map(|&(.., pid, refused)| (pid, refused.and_then(|(_, short)| short)))
+        });
+        let Some((pid, short)) = last else {
+            return false;
+        };
+        let (model, engine) = self.port.locus();
+        let held = super::holdings::held_page_count(pid, model, engine)
+            .saturating_sub(super::holdings::swapped_page_count(pid, model, engine))
+            .saturating_add(
+                u32::try_from(self.port.guest_device_pages_of(pid)).unwrap_or(u32::MAX),
+            );
+        let error = super::PlannerError::HeldFireAlone {
+            short,
+            held,
+            device: self.port.device_stats(),
+        };
+        if !self.end_process(pid, error, None) {
+            return false;
+        }
+        self.took_back.lock().quiet_since = None;
+        tracing::warn!(%pid, reason = %error.coded(), "planner: a process fails: its held fire has no room by itself");
         true
     }
 
@@ -321,6 +431,7 @@ impl Drop for RoomHeldFire {
         let freed = planner.with_inner(|inner| {
             inner.procs.get_mut(&self.pid).is_some_and(|proc| {
                 proc.room_held = proc.room_held.saturating_sub(1);
+                proc.refused_alone = None;
                 proc.room_held == 0
             })
         });
