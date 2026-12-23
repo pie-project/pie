@@ -161,6 +161,9 @@ pub struct Media<'a> {
     pub token_positions: &'a [i32],
     /// Each route, the lane row its picture's last route lands on.
     pub ends: &'a [i32],
+    /// Each token row of the lane, its image mark; none where every row's
+    /// is 0.
+    pub marks: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -432,6 +435,8 @@ pub struct Shell {
     states_mrope: bool,
     /// Whether the trace reads each token row's last key.
     states_ends: bool,
+    /// Whether the trace reads each token row's image mark.
+    states_marks: bool,
     feeds: crate::feeds::Feeds,
 
     copies: bool,
@@ -496,9 +501,11 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
 ];
 
 /// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention, and no stage fills
-/// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+/// kernel here runs relative-position or channel attention.
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
@@ -1576,6 +1583,8 @@ impl PreparedLoad<'_> {
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
         let states_ends = (boot.trace.values.iter())
             .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::PictureEnds)));
+        let states_marks = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)));
 
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
@@ -1659,6 +1668,7 @@ impl PreparedLoad<'_> {
                             &clip_rows,
                             states_mrope,
                             states_ends,
+                            states_marks,
                             &seats,
                             selections,
                             &bands,
@@ -2659,6 +2669,7 @@ impl PreparedLoad<'_> {
             drops_patch_rows,
             states_mrope,
             states_ends,
+            states_marks,
             feeds,
             page_tables,
             copies: false,
