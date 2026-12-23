@@ -968,6 +968,10 @@ pub(crate) fn at_load(
         chip = chip.with_tuned(tuned);
     } else if !lacking.is_empty() {
         let began = std::time::Instant::now();
+        tracing::info!(
+            "kernel.dense: timing {} of the model's bf16 shapes",
+            lacking.len()
+        );
         let measured = match measure_at(
             device,
             &chip,
