@@ -80,7 +80,8 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens.extend(if t.variant.system_turn {
             t.open_turns(&systems, effort(req, t))
         } else {
-            t.open(systems.first().copied(), &req.tools, further)
+            let system = systems.first().copied();
+            t.open(effort(req, t), system, &req.tools, further)
         });
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
@@ -222,6 +223,24 @@ mod tests {
             spelled("v4", &req),
             "<｜begin▁of▁sentence｜><｜User｜>hi\n\nthere<｜Assistant｜><think>"
         );
+    }
+
+    #[test]
+    fn v4_opens_on_its_instruction_at_the_most_effort_alone() {
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        let plain = "<｜User｜>hi<｜Assistant｜><think>";
+        for (effort, opens) in [
+            (Effort::High, ""),
+            (Effort::Xhigh, super::super::MOST_EFFORT),
+        ] {
+            req.effort = Some(effort);
+            assert_eq!(
+                spelled("v4", &req),
+                format!("<｜begin▁of▁sentence｜>{opens}{plain}")
+            );
+        }
+        req.thinking = Thinking::Disabled;
+        assert!(!spelled("v4", &req).contains("Effort"));
     }
 
     #[test]

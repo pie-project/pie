@@ -36,6 +36,9 @@ const JSON_CLOSE: &str = "\n```";
 /// The reference template's tool instructions, word for word.
 const TOOLS_HEAD: &str = "You are a helpful assistant with tool calling capabilities. When a tool call is needed, you MUST use the following format to issue the call:\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>FUNCTION_NAME\n```json\n{\"param1\": \"value1\", \"param2\": \"value2\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n\nMake sure the JSON is valid.\n\n## Tools\n\n### Function\n\nYou have the following functions available:\n\n";
 
+/// What V4 opens a thinking request at the most effort on, word for word.
+const MOST_EFFORT: &str = "Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n";
+
 /// The JSON value production of a tool grammar, as the host's.
 const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
 json-members ::= json-pair (ws "," ws json-pair)*
@@ -200,6 +203,8 @@ pub struct Variant {
     /// request's conversation, on its reasoning effort (V4.1).
     pub system_turn: bool,
     pub unanswered: Unanswered,
+    /// A thinking request at the most effort opens on [`MOST_EFFORT`] (V4).
+    pub most_effort: bool,
 }
 
 /// What a model's `format` names.
@@ -218,6 +223,7 @@ const FORMATS: &[(&str, Variant)] = &[
         "v4",
         Variant {
             unanswered: Unanswered::Joined,
+            most_effort: true,
             ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
         },
     ),
@@ -238,6 +244,7 @@ impl Variant {
             tools,
             system_turn: false,
             unanswered: Unanswered::Turn,
+            most_effort: false,
         }
     }
 
@@ -349,15 +356,24 @@ impl Template {
         mark.into_iter().chain(self.encode(msg)).collect()
     }
 
-    /// The conversation's opening: BOS, the system prompt, the tool
-    /// instructions and any `further` system messages, their text encoded
-    /// whole as a release encodes it; with none of them, nothing
-    /// ([`Template::first_user`] opens it).
-    pub fn open(&self, system: Option<&str>, tools: &[String], further: &[&str]) -> Vec<u32> {
-        if system.is_none() && tools.is_empty() {
+    /// The conversation's opening: BOS, [`MOST_EFFORT`] where the release
+    /// writes it for `effort`, the system prompt, the tool instructions and
+    /// any `further` system messages, their text encoded whole as a release
+    /// encodes it; with none of them, nothing ([`Template::first_user`]
+    /// opens it).
+    pub fn open(
+        &self,
+        effort: Option<Effort>,
+        system: Option<&str>,
+        tools: &[String],
+        further: &[&str],
+    ) -> Vec<u32> {
+        let most = self.variant.most_effort && effort == Some(Effort::Xhigh);
+        if !most && system.is_none() && tools.is_empty() {
             return Vec::new();
         }
-        let mut text = system.unwrap_or_default().to_string();
+        let mut text = String::from(if most { MOST_EFFORT } else { "" });
+        text.push_str(system.unwrap_or_default());
         if !tools.is_empty() && self.calls_tools() {
             text.push_str(&tools_prompt(tools));
         }
