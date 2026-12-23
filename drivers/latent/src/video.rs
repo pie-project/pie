@@ -510,7 +510,13 @@ impl Clip {
                     .map(|i| Ok(self.frames.frame(i)?.encode(ImageFormat::Png)?.bytes()))
                     .collect::<Result<Vec<_>>>()?;
                 (
-                    images::body(created, &pngs, None).into_bytes(),
+                    images::body(
+                        created,
+                        &pngs,
+                        (self.frames.width(), self.frames.height()),
+                        None,
+                    )
+                    .into_bytes(),
                     "application/json",
                 )
             }

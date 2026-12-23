@@ -340,13 +340,20 @@ fn picture(pixels: u64) -> String {
     }
 }
 
-/// The reply: each PNG as `b64_json`, and the trace where one was asked for.
-pub fn body(created: u64, pngs: &[Vec<u8>], trace: Option<Value>) -> String {
+/// The reply: each PNG as `b64_json`, the `size` drawn (`WIDTHxHEIGHT`: the
+/// request's, or what a request naming none is drawn at), and the trace
+/// where one was asked for.
+pub fn body(
+    created: u64,
+    pngs: &[Vec<u8>],
+    (width, height): (u32, u32),
+    trace: Option<Value>,
+) -> String {
     let data: Vec<Value> = pngs
         .iter()
         .map(|png| json!({"b64_json": to_base64(png)}))
         .collect();
-    let mut reply = json!({"created": created, "data": data});
+    let mut reply = json!({"created": created, "data": data, "size": format!("{width}x{height}")});
     if let Some(trace) = trace {
         reply["trace"] = trace;
     }
