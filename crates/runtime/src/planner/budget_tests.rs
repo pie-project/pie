@@ -1055,6 +1055,64 @@ async fn a_bind_short_of_room_two_shard_placed_guests_hold_fails_the_later_one()
     crate::store::vm::unregister_tracker(ENGINE);
 }
 
+/// A bind the shard refuses though the free chunks count for it, no other
+/// process holding any: it is failed by name in the pass that finds no step
+/// for it, never left to a stall's clock.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_alone_refused_the_room_it_counts_fails_by_name_at_once() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const ENGINE: usize = 11;
+    const HELD: u32 = 6;
+    let tracker = Arc::new(VmTracker::new(64));
+    let mut facts = crate::store::shared::tests::facts();
+    facts.segments.committed = facts.segments.max;
+    let shared = Arc::new(Mutex::new(
+        crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+    ));
+    let state = shared.lock().unwrap().pool().free_chunks();
+    let mut engines = vec![EngineStores::default(); ENGINE];
+    engines.push(EngineStores {
+        shared: Some(shared),
+        ..EngineStores::default()
+    });
+    let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+    crate::store::registry::with_kv_lock(&get(model, ENGINE).kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    });
+    crate::store::vm::register_tracker(ENGINE, Arc::clone(&tracker));
+    let port = Arc::new(RegistryPool::new(model, ENGINE, true).with_vm_swap_pages(4096));
+    let planner = Arc::new(ResidencyPlanner::new(port as Arc<dyn PoolPort>));
+    let (pid, _residency) = process(&planner);
+    tracker.on_capacity(stated_net(state - HELD, HELD));
+    let ring = GuestItem::Channel(::engine::ChannelId(1));
+    tracker.guest_bound([ring], 0);
+    tracker.guest_held_by(ring, pid);
+    let bind = crate::rt::spawn({
+        let planner = Arc::clone(&planner);
+        async move {
+            loop {
+                if let Err(why) = planner.wait_bind_room(pid, 1, 2, 1).await {
+                    return why;
+                }
+            }
+        }
+    });
+    super::plan::PROGRESS_STRICT.with(|strict| strict.set(true));
+    for _ in 0..PASSES {
+        planner.plan();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    super::plan::PROGRESS_STRICT.with(|strict| strict.set(false));
+    let error = bind
+        .now_or_never()
+        .expect("failed, not left waiting")
+        .unwrap();
+    assert!(matches!(error, PlannerError::TiersFull { .. }), "{error}");
+    crate::store::vm::unregister_tracker(ENGINE);
+}
+
 /// A bind whose runs stand by count, and which the shard refuses, sleeps in
 /// that room and goes again as what holds the rest is given back: on each
 /// statement of other room, and on a close of guest state that leaves every
