@@ -89,9 +89,15 @@ def _pick(d, cuts, values):
 def _onehot(like, width, at):
     return iota_like(like, width).eq(at)
 
-def attn_geometry(ph, pw, v, window):
+def attn_geometry(ph, pw, v, window, side, tile):
     """How a SAM attention reads its rows: windowed or global, with the
     reference's decomposed relative bias.
+
+    `side` is each row's still's grid (`v.grid` for the whole view, the
+    tile's for a tile; `tile` 1.0 on a tile's rows): a global head reads a
+    tile's rows by the relative table the release interpolates to the
+    tile's `2 * side - 1` entries, linearly, here over the products with the
+    whole table's, as the interpolation is linear in the table.
 
     Each head's query is `[q / sqrt(hd) | rel_h | rel_w]` and its key
     `[k | onehot(kh) | onehot(kw)]`, `rel_h[j] = q . rel_pos_h[qh - j + n - 1]`
@@ -136,6 +142,17 @@ def attn_geometry(ph, pw, v, window):
             h * float(rel) + lh - d + float(dim + hd + n - 1),
             h * float(rel) + lw - d + float(dim + heads * rel + hd + 2 * n - 1),
         ])
+        # A tile's rows read the tile's tables, after the whole's: a key
+        # past the tile (`d` past its side) is none of its, its column any.
+        t = 640 // v.patch
+        t_rel = 2 * t - 1
+        top = float(t_rel - 1)
+        tile_at = _pick(d, [hd, hd + n], [
+            h * float(hd) + d,
+            h * float(t_rel) + (lh - d + float(hd + t - 1)).max(0.0).min(top) + float(dim + 2 * heads * rel),
+            h * float(t_rel) + (lw - d + float(hd + n + t - 1)).max(0.0).min(top) + float(dim + 2 * heads * rel + heads * t_rel),
+        ])
+        q_at = q_at + tile * (tile_at - q_at)
     kv_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd))
     oh, od = _heads(ph, heads, hd)
     v_pad = ops.elemwise.fill_width(ph, width - hd, 0.0)
@@ -158,8 +175,8 @@ def attn_geometry(ph, pw, v, window):
             a_at = iota_like(ph, heads) * float(width) + float(hd),
             ah_at = hn * float(width) + jn + float(hd),
             aw_at = hn * float(width) + jn + float(hd + n + 2),
-            pad_h = iota_like(ph, n).ge((th * -1.0 + float(v.grid)).min(float(n))).gather_cols(jn),
-            pad_w = iota_like(ph, n).ge((tw * -1.0 + float(v.grid)).min(float(n))).gather_cols(jn),
+            pad_h = iota_like(ph, n).ge((side - th).min(float(n))).gather_cols(jn),
+            pad_w = iota_like(ph, n).ge((side - tw).min(float(n))).gather_cols(jn),
         )
     return struct(
         width = width,
@@ -170,6 +187,7 @@ def attn_geometry(ph, pw, v, window):
         kv_at = kv_at,
         o_at = oh * float(width) + od,
         pad = pad,
+        tile_rel = None if window else tile_rel(ph, heads, rel, 2 * (640 // v.patch) - 1),
     )
 
 def _gather_geometry(ph, pw, th, tw, heads):
@@ -189,13 +207,13 @@ def _gather_geometry(ph, pw, th, tw, heads):
     at = d.lt(8.0).select(d, fill_like(ph, 8.0))
     return struct(q = q_src.gather_cols(at), k = k_src.gather_cols(at))
 
-def conv_geometry(ph, pw, v, stride, channels):
+def conv_geometry(ph, pw, side, stride, channels):
     """A 3x3 conv's nine taps over `channels`-wide rows, each a gather by
     attention: tap `t` of the row at `(h, w)` reads the row at
     `(h + stride (kh - 1), w + stride (kw - 1))`. A position is four base-8
     digits, and `[2 L t, -L] . [x, x^2]` over them is `-L |x - t|^2` up to the
     query's constant, so only the target weighs; a tap past the grid's edge
-    reads zero, as the reference pads.
+    reads zero, as the reference pads, `side` each row's still's grid.
     """
     hd = 64
     groups = channels // hd
@@ -205,7 +223,7 @@ def conv_geometry(ph, pw, v, stride, channels):
     kw = t - kh * 3.0
     th = ph + (kh - 1.0) * float(stride)
     tw = pw + (kw - 1.0) * float(stride)
-    last = float(v.grid - 1)
+    last = side - 1.0
     valid = th.ge(0.0) * th.le(last) * tw.ge(0.0) * tw.le(last)
     th, tw = th.max(0.0).min(last), tw.max(0.0).min(last)
     ta, tc = (th / base).floor(), (tw / base).floor()
@@ -266,9 +284,12 @@ def sam_block(v, window):
     def forward(s, y, g, segments):
         q, k, val = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
         qs = ops.elemwise.scale(f32(1.0 / f32(sqrt(hd))), q)
-        parts = [qs, s.rel_h(q), s.rel_w(q)]
+        rel_h, rel_w = s.rel_h(q), s.rel_w(q)
+        parts = [qs, rel_h, rel_w]
         if g.q_extra != None:
             parts.append(g.q_extra)
+        if g.tile_rel != None:
+            parts += [_resized(rel_h, g.tile_rel), _resized(rel_w, g.tile_rel)]
         qx = ops.gather.concat_cols(parts).gather_cols(g.q_at)
         kx = ops.gather.concat_cols([k, g.k_extra]).gather_cols(g.kv_at)
         vx = ops.gather.concat_cols([val, g.v_pad]).gather_cols(g.kv_at)
@@ -280,6 +301,37 @@ def sam_block(v, window):
         return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
 
     return module(s, forward)
+
+def tile_rel(like, heads, rel, t_rel):
+    """How each head's `rel` products are resized to `t_rel` as torch's
+    linear `F.interpolate` (`align_corners = False`) resizes the table:
+    two columns and the second's weight, each column of the resized."""
+    c = iota_like(like, heads * t_rel)
+    h = (c / float(t_rel)).floor()
+    j = c - h * float(t_rel)
+    x = ((j + 0.5) * f32(float(rel) / float(t_rel)) - 0.5).max(0.0)
+    x0 = x.floor()
+    x1 = (x0 + 1.0).min(float(rel - 1))
+    return struct(lo = h * float(rel) + x0, hi = h * float(rel) + x1, t = x - x0)
+
+def _resized(products, r):
+    p = products.cast(dtype.f32)
+    return (p.gather_cols(r.lo) * (fill_like(r.t, 1.0) - r.t) + p.gather_cols(r.hi) * r.t).cast(products.dtype)
+
+def tile_rows(pos, grids, segments, ph, pw, whole, tile):
+    """1.0 on the rows of a still `tile` patches a side, 0.0 on one `whole`
+    patches a side: its image's grid as `grid_taps` reads it, sampling a
+    row's centre on a `n`-side table both sides divide, `k = n / side`,
+    lands it at `k * i + (k - 1) // 2` an axis."""
+    n = whole * tile
+    for k in range(tile, 0, -1):
+        if (whole * k) % tile == 0:
+            n = whole * k
+    ids, _ = ops.gather.grid_taps(pos, grids, segments, "centered", n)
+    first, _ = ops.gather.split_cols(ids.cast(dtype.f32), [1, 3])
+    k = n // tile
+    o = float((k - 1) // 2)
+    return first.eq((ph * float(k) + o) * float(n) + pw * float(k) + o)
 
 def padded(s, p, qs, k, qx, full, o, segments):
     """A windowed attention's output `o` with its window's pad keys (see
@@ -328,9 +380,12 @@ def vision_tower(v, out_dim):
     width = v.clip_hidden
     patch_w = 3 * v.patch * v.patch
     cells = v.grid * v.grid
+    tile = 640 // v.patch
+    # Each table a whole view's `cells` rows, then a tile's.
+    tables = cells + tile * tile
     s = struct(
         patch_embed = linear(patch_w, dim, bias = True, group = "tower"),
-        sam_pos = weight([cells, dim]),
+        sam_pos = weight([tables, dim]),
         sam_blocks = [sam_block(v, i not in v.sam_global) for i in range(v.sam_depth)],
         neck0 = linear(dim, neck, group = "tower"),
         neck1 = layernorm(neck, eps = v.sam_eps),
@@ -339,7 +394,7 @@ def vision_tower(v, out_dim):
         net2 = linear(9 * neck, v.sam_down[0], group = "tower"),
         net3 = linear(9 * v.sam_down[0], v.sam_down[1], group = "tower"),
         cls = weight([width]),
-        clip_pos = weight([cells, width]),
+        clip_pos = weight([tables, width]),
         pre_norm = layernorm(width, eps = v.clip_eps),
         clip_blocks = [clip_block(v) for _ in range(v.clip_depth)],
         projector = linear(v.sam_down[1] + width, out_dim, bias = True, group = "tower"),
@@ -356,26 +411,32 @@ def vision_tower(v, out_dim):
         # A fire's pictures: a row of four 640-pixel tiles, an A-series
         # page's upright or lying (a wider row is read a token line at a
         # time).
-        tile = 640 // v.patch
         pixels = inputs.pixels(patch_w, rows = made_for(4 * tile * tile))
         x = ops.gather.pixels(pixels, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
-        ids, weights = ops.gather.grid_taps(pos, inputs.image_grids(), segments, "bilinear", v.grid)
-        y = residual_add(ops.gather.embed_weighted(ids, weights, s.sam_pos, cells), s.patch_embed(x))
         _, ph, pw = ops.gather.split_cols(pos.cast(dtype.f32), [1, 1, 1])
 
+        # Each row's still: the whole view or a tile, its position tables'
+        # row (a tile's after the whole's).
+        is_tile = tile_rows(pos, inputs.image_grids(), segments, ph, pw, v.grid, tile)
+        side = fill_like(ph, float(v.grid)) + is_tile * float(tile - v.grid)
+        at = (ph * side + pw + is_tile * float(cells)).cast(dtype.i32)
+        one = fill_like(ph, 1.0)
+        y = residual_add(ops.gather.embed_weighted(at, one, s.sam_pos, tables), s.patch_embed(x))
+
         # SAM-ViT-B: windowed blocks and the global ones.
-        local, globe = attn_geometry(ph, pw, v, True), attn_geometry(ph, pw, v, False)
+        local = attn_geometry(ph, pw, v, True, side, is_tile)
+        globe = attn_geometry(ph, pw, v, False, side, is_tile)
         for i, b in enumerate(s.sam_blocks):
             y = b(y, globe if i in v.sam_global else local, segments)
 
         # The neck (1x1 conv, LayerNorm2d, 3x3 conv, LayerNorm2d), then the
         # two 3x3 stride-2 convs: each output at the row of its first input
         # (a stride-2 conv's at every second row, its taps two rows apart).
-        near = conv_geometry(ph, pw, v, 1, neck)
+        near = conv_geometry(ph, pw, side, 1, neck)
         y = s.neck1(s.neck0(y))
         y = s.neck3(s.neck2(conv_taps(y, near, segments)))
         y = s.net2(conv_taps(y, near, segments))
-        sam = s.net3(conv_taps(y, conv_geometry(ph, pw, v, 2, v.sam_down[0]), segments))
+        sam = s.net3(conv_taps(y, conv_geometry(ph, pw, side, 2, v.sam_down[0]), segments))
 
         # CLIP-L over the SAM features, its class row the one at (0, 1);
         # a row whose position is no multiple of 4 is no key.
@@ -383,7 +444,7 @@ def vision_tower(v, out_dim):
         real = (ph - (ph / block).floor() * block).eq(0.0) * (pw - (pw / block).floor() * block).eq(0.0)
         is_cls = ph.eq(0.0) * pw.eq(1.0)
         y = (sam.cast(dtype.f32) * (fill_like(ph, 1.0) - is_cls) + is_cls * s.cls).cast(dt)
-        y = s.pre_norm(residual_add(ops.gather.embed_weighted(ids, weights, s.clip_pos, cells), y))
+        y = s.pre_norm(residual_add(ops.gather.embed_weighted(at, one, s.clip_pos, tables), y))
         heads = v.clip_heads
         hd = width // heads
         h, d = _heads(ph, heads, hd + 2)

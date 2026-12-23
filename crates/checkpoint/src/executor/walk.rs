@@ -1884,7 +1884,7 @@ impl Walk<'_, '_> {
                 | RepackLayout::AwqU4Zeros
                 | RepackLayout::GptqU4Codes
                 | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
-                RepackLayout::Bicubic { from } => {
+                RepackLayout::Bicubic { from, antialias } => {
                     let batch = spec.batch as usize;
                     let width = if from == DType::F32 { 4 } else { 2 };
                     if bytes.len() != batch * rows * cols * width {
@@ -1910,12 +1910,12 @@ impl Walk<'_, '_> {
                             )));
                         }
                     };
-                    let out = crate::bicubic::resize(
-                        &values,
-                        batch,
-                        [rows, cols],
-                        [target_rows, target_cols],
-                    );
+                    let resize = if antialias {
+                        crate::bicubic::resize_antialiased
+                    } else {
+                        crate::bicubic::resize
+                    };
+                    let out = resize(&values, batch, [rows, cols], [target_rows, target_cols]);
                     Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
                 }
                 RepackLayout::Transposed => {
