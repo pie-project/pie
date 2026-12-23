@@ -187,7 +187,7 @@ template of its own.
 | `qwen35(size=d4b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_27b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_max)` | `driver = "chatml.wasm"` | |
-| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | |
+| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | the Instruct release's template: the Thinking one opens `<think>` itself and needs its own format |
 | `qwen35(size=ornith1p5_397b)` | `driver = "chatml.wasm"` | |
 | `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml.wasm"` | |
 | `qwen3_embed(size=embedding_0p6b)` | `driver = "embed.wasm"` | |
