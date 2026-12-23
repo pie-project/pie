@@ -17,6 +17,47 @@ pub struct Vision {
     pub prefix: &'static str,
     pub pad: &'static str,
     pub suffix: &'static str,
+    /// How a page is cut into tiles, each a still of its own run, where the
+    /// family reads one so; `None`, a still is one run.
+    pub tiles: Option<Tiles>,
+}
+
+/// A page cut into `side`-pixel tiles on the grid of the nearest aspect, of
+/// `least..=most` tiles and at most `per_side` along a side (the
+/// processors' `get_optimal_tiled_canvas`): the page stretched to the grid,
+/// each tile cut from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tiles {
+    pub side: u32,
+    pub least: u32,
+    pub most: u32,
+    pub per_side: u32,
+    /// A page whose longer side is this or less is not cut (0: every page).
+    pub from: u32,
+    pub spread: Option<Spread>,
+    pub spelling: Spelling,
+}
+
+/// A wider budget of tiles for a page the grid of `most` reads coarsely:
+/// `most` tiles where the grid's width over the page's is under
+/// `under_scale` and its aspect at most `most_aspect` (Granite-Docling's
+/// `dense_max_patches`, for spreads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spread {
+    pub most: u32,
+    /// A fraction, `(numerator, denominator)`.
+    pub under_scale: (u64, u64),
+    pub most_aspect: (u64, u64),
+}
+
+/// How the tiles' runs are spelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spelling {
+    /// Each tile `around` and its `<row_r_col_c>` marker, then its run of
+    /// the pad; a newline after each row of tiles; past one tile, a blank
+    /// line and then the whole page stretched to one tile, spelled as the
+    /// family's prefix, pad and suffix spell a still (Granite-Docling's).
+    Cells { around: &'static str },
 }
 
 /// How a still's size is chosen.
@@ -135,6 +176,7 @@ impl Vision {
             prefix,
             pad,
             suffix,
+            tiles: None,
         }
     }
 
@@ -232,22 +274,39 @@ impl Vision {
         )
     }
 
-    /// Granite-Docling's: one 512-pixel tile of 16-pixel patches in 2 x 2
-    /// blocks, the still stretched to it (the processor's `crop_to_patches`
-    /// off), framed as the processor frames its global view.
+    /// Granite-Docling's: 512-pixel tiles of 16-pixel patches in 2 x 2
+    /// blocks, up to 32 of them (54 for a spread), 16 a side; past one, the
+    /// page stretched to one tile as well (its processor's thumbnail).
     #[must_use]
     pub fn granite_docling() -> Vision {
-        Vision::marked(
-            Frame::Fixed {
-                height: 512,
-                width: 512,
-            },
-            (
-                "<fake_token_around_image><global-img>",
-                "<image>",
-                "<fake_token_around_image>",
-            ),
-        )
+        Vision {
+            tiles: Some(Tiles {
+                side: 512,
+                least: 1,
+                most: 32,
+                per_side: 16,
+                from: 0,
+                spread: Some(Spread {
+                    most: 54,
+                    under_scale: (3, 4),
+                    most_aspect: (5, 2),
+                }),
+                spelling: Spelling::Cells {
+                    around: "<fake_token_around_image>",
+                },
+            }),
+            ..Vision::marked(
+                Frame::Fixed {
+                    height: 512,
+                    width: 512,
+                },
+                (
+                    "<fake_token_around_image><global-img>",
+                    "<image>",
+                    "<fake_token_around_image>",
+                ),
+            )
+        }
     }
 
     /// Unlimited-OCR's 1024-pixel base view: the still scaled to fit,
@@ -327,13 +386,75 @@ impl Vision {
     ///
     /// # Errors
     ///
-    /// Bytes that are no picture, a still the frame refuses, or markers the
-    /// model's tokenizer does not spell.
+    /// Bytes that are no picture, a still the frame refuses, markers the
+    /// model's tokenizer does not spell, or a family that cuts a page into
+    /// tiles ([`Vision::stills`]).
     pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
+        if self.tiles.is_some() {
+            return Err(
+                "this model reads a picture as tiles, which this template does not write".into(),
+            );
+        }
+        self.whole(bytes)
+    }
+
+    /// The picture of `bytes` as one still, cut into no tiles.
+    fn whole(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
         let (frames, _) = self.frames(bytes)?;
         let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
         let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
         Ok((span, image))
+    }
+
+    /// The stills of `bytes` and their spans, in the order they are
+    /// written: the picture, or a page's tiles.
+    ///
+    /// # Errors
+    ///
+    /// As [`Vision::picture`]'s.
+    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Image)>, String> {
+        let Some(tiles) = &self.tiles else {
+            return Ok(vec![self.picture(bytes)?]);
+        };
+        let page = decoded(bytes)?;
+        let (h, w) = (page.height(), page.width());
+        let image = |frames: &media::Frames| {
+            media::Image::from_frames(frames).map_err(|e| format!("image: {e}"))
+        };
+        let Some((columns, rows)) = tiles.grid(h, w) else {
+            return Ok(vec![self.whole(bytes)?]);
+        };
+        let side = tiles.side;
+        let laid = page
+            .resize(columns * side, rows * side, self.filter)
+            .map_err(|e| format!("image: {e}"))?;
+        let mut stills = Vec::new();
+        for (row, column) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
+            let at =
+                |v: u32| i32::try_from(v * side).map_err(|_| "image: a page too large".to_string());
+            let tile = laid
+                .crop(at(column)?, at(row)?, side, side, (0, 0, 0))
+                .map_err(|e| format!("image: {e}"))?;
+            let tile = image(&tile)?;
+            let spelled = tiles.spelling.tile(row, column, rows, columns);
+            let span = spelled_span(
+                &spelled.0,
+                self.pad,
+                tile.token_count(),
+                &spelled.1,
+                inferlet::pieces::encode_marked,
+            )?;
+            stills.push((span, tile));
+        }
+        if rows * columns > 1 {
+            let whole = page
+                .resize(side, side, self.filter)
+                .map_err(|e| format!("image: {e}"))?;
+            let whole = image(&whole)?;
+            let span = self.span(whole.token_count(), inferlet::pieces::encode_marked)?;
+            stills.push((span, whole));
+        }
+        Ok(stills)
     }
 
     /// The still of `bytes`, decoded (its first frame) and laid out as the
@@ -343,11 +464,7 @@ impl Vision {
     ///
     /// Bytes that are no picture, or a still the frame refuses.
     pub fn frames(&self, bytes: &[u8]) -> Result<(media::Frames, (u32, u32)), String> {
-        let blob = inferlet::frames::Blob::from_bytes(bytes, "");
-        let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
-        if frames.count() > 1 {
-            frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
-        }
+        let mut frames = decoded(bytes)?;
         let size = (frames.height(), frames.width());
         let frame = self.frame.capped(inferlet::model::max_picture_blocks())?;
         let laid = frame.laid(size.0, size.1)?;
@@ -385,26 +502,126 @@ impl Vision {
         count: u32,
         encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
     ) -> Result<Span, String> {
-        let spelled = |text: &str| {
-            if text.is_empty() {
-                Ok(Vec::new())
-            } else {
-                encode(&[(Mark::Control, text)])
+        spelled_span(self.prefix, self.pad, count, self.suffix, encode)
+    }
+}
+
+/// The first frame of the picture of `bytes`, decoded.
+fn decoded(bytes: &[u8]) -> Result<media::Frames, String> {
+    let blob = inferlet::frames::Blob::from_bytes(bytes, "");
+    let frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
+    if frames.count() > 1 {
+        return frames.frame(0).map_err(|e| format!("image: {e}"));
+    }
+    Ok(frames)
+}
+
+/// A run of `count` of `pad` between `prefix` and `suffix`, each as
+/// `encode` spells the template's text.
+fn spelled_span(
+    prefix: &str,
+    pad: &str,
+    count: u32,
+    suffix: &str,
+    encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
+) -> Result<Span, String> {
+    let spelled = |text: &str| {
+        if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            encode(&[(Mark::Control, text)])
+        }
+    };
+    let [pad_token] = spelled(pad)?[..] else {
+        return Err(format!(
+            "this model's tokenizer spells `{pad}` as other than one token: a picture's run is \
+             one token, repeated"
+        ));
+    };
+    Ok(Span::new(
+        &spelled(prefix)?,
+        pad_token,
+        count,
+        &spelled(suffix)?,
+    ))
+}
+
+impl Tiles {
+    /// The `(columns, rows)` of tiles an `h` x `w` page is cut into; `None`,
+    /// a page not cut.
+    #[must_use]
+    pub fn grid(&self, h: u32, w: u32) -> Option<(u32, u32)> {
+        if h.max(w) <= self.from {
+            return None;
+        }
+        let most = self.budget(h, w);
+        if most <= 1 {
+            return Some((1, 1));
+        }
+        Some(self.canvas(h, w, self.least.min(most), most))
+    }
+
+    /// The most tiles of an `h` x `w` page: a spread's, where it is one.
+    fn budget(&self, h: u32, w: u32) -> u32 {
+        let Some(spread) = &self.spread else {
+            return self.most;
+        };
+        let (n, d) = spread.most_aspect;
+        if u64::from(w) * d > u64::from(h) * n {
+            return self.most;
+        }
+        let (columns, _) = self.canvas(h, w, self.least, self.most);
+        let (n, d) = spread.under_scale;
+        if u64::from(columns * self.side) * d < u64::from(w) * n {
+            spread.most
+        } else {
+            self.most
+        }
+    }
+
+    /// The grid of `least..=most` tiles of the aspect nearest the page's, a
+    /// tie to the larger while the page's area is over half of it: in
+    /// floats, as the processors reckon it.
+    fn canvas(&self, h: u32, w: u32, least: u32, most: u32) -> (u32, u32) {
+        let along = most.min(self.per_side);
+        let mut grids: Vec<(u32, u32)> = (1..=along)
+            .flat_map(|gw| (1..=along).map(move |gh| (gw, gh)))
+            .filter(|(gw, gh)| (least..=most).contains(&(gw * gh)))
+            .collect();
+        grids.sort_by_key(|(gw, gh)| gw * gh);
+        let aspect = f64::from(w) / f64::from(h);
+        let area = f64::from(w) * f64::from(h);
+        let side = f64::from(self.side);
+        let (mut best, mut best_diff) = ((1, 1), f64::INFINITY);
+        for (gw, gh) in grids {
+            let diff = (aspect - f64::from(gw) / f64::from(gh)).abs();
+            if diff < best_diff {
+                (best, best_diff) = ((gw, gh), diff);
+            } else if diff == best_diff && area > 0.5 * side * side * f64::from(gw) * f64::from(gh)
+            {
+                best = (gw, gh);
             }
-        };
-        let [pad] = spelled(self.pad)?[..] else {
-            return Err(format!(
-                "this model's tokenizer spells `{}` as other than one token: a picture's run is \
-                 one token, repeated",
-                self.pad
-            ));
-        };
-        Ok(Span::new(
-            &spelled(self.prefix)?,
-            pad,
-            count,
-            &spelled(self.suffix)?,
-        ))
+        }
+        best
+    }
+}
+
+impl Spelling {
+    /// The text before and after the run of the tile at `row`, `column` of
+    /// a `rows` x `columns` grid.
+    #[must_use]
+    pub fn tile(&self, row: u32, column: u32, rows: u32, columns: u32) -> (String, String) {
+        match self {
+            Spelling::Cells { around } => {
+                let before = format!("{around}<row_{}_col_{}>", row + 1, column + 1);
+                let after = match (column + 1 == columns, row + 1 == rows && rows * columns > 1) {
+                    (false, _) => "",
+                    (true, false) => "\n",
+                    (true, true) => "\n\n",
+                };
+                (before, after.to_string())
+            }
+        }
     }
 }
 
