@@ -463,6 +463,7 @@ def flux2(c):
         # (`enforced`: its release's code refuses a larger one; else it is
         # its makers' word, and a deployment serves past it what it holds)
         "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+        "sampling": c.sampling,
         "latent": {
             "channels": 32,
             "spatial_compression": 8,
@@ -515,6 +516,9 @@ SIZES = {
     # FLUX.2 [klein] 4B: 5 double- and 20 single-stream blocks, distilled to four
     # steps, with its Qwen3 4B text encoder and VAE.
     "klein_4b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 4},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
@@ -552,6 +556,9 @@ SIZES = {
     # FLUX.2 [klein] 9B: 8 double- and 24 single-stream blocks, distilled to four
     # steps, with its Qwen3 8B text encoder and VAE.
     "klein_9b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 4},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
@@ -589,6 +596,9 @@ SIZES = {
     # FLUX.2 [dev]: 8 double- and 48 single-stream blocks, guidance-distilled, with
     # its Mistral Small 3.1 text encoder and VAE.
     "dev": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 50, "guidance": 4.0},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).

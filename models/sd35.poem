@@ -299,6 +299,7 @@ def sd35(c, kv = dtype.bf16):
         # (`enforced`: its release's code refuses a larger one; else it is
         # its makers' word, and a deployment serves past it what it holds)
         "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE, "enforced": True},
+        "sampling": c.sampling,
         "latent": {
             "channels": c.latent_ch,
             "spatial_compression": 8,
@@ -352,6 +353,9 @@ SIZES = {
     # Stable Diffusion 3.5 Large: a 38-block MMDiT over CLIP-L, OpenCLIP bigG and
     # T5-XXL.
     "large": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 28, "guidance": 3.5},
         layers = 38,
         vocab = 32128,
         dim = 2432,
@@ -404,6 +408,9 @@ SIZES = {
     # Stable Diffusion 3.5 Medium: a 24-block MMDiT-X, dual image attention on its
     # first 13, over CLIP-L, OpenCLIP bigG and T5-XXL.
     "medium": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 40, "guidance": 4.5},
         layers = 24,
         vocab = 32128,
         dim = 1536,

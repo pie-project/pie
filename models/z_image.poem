@@ -458,6 +458,7 @@ def z_image(c, tap = "", kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,
@@ -492,6 +493,10 @@ def z_image(c, tap = "", kv = dtype.bf16):
 # its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps.
 SIZES = {
     "turbo": struct(
+        # What a request naming none is sampled at: its release's eight steps, a
+        # step a forward of its denoiser (its card's diffusers example asks for
+        # nine, which its pipeline runs as eight forwards), unguided.
+        sampling = {"steps": 8},
         # Its largest picture, 2048 a side: the release states none; its
         # sibling base model's range does (Tongyi-MAI/Z-Image@26f23eda
         # README.md:189).

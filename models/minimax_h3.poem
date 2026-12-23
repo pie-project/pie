@@ -503,6 +503,7 @@ def minimax_h3(c):
             # ids cut at 4096 (minimax_h3_image/encoders.py:147-148, :84;
             # modular_pipeline.py:81-83).
             "text": {"max_tokens": "none", "pad": "none"} if c.temporal_compression > 1 else {"max_tokens": 4096, "cut": "prompt", "pad": "none"},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_channels,
                 "spatial_compression": c.spatial_compression,
@@ -540,6 +541,9 @@ def minimax_h3(c):
 SIZES = {
     # MiniMax H3 FL2VA: the joint video-and-audio DiT with its Qwen3-VL text encoder.
     "fl2va": struct(
+        # What a request naming none is sampled at: its release states no
+        # step count, so none.
+        sampling = {},
         dim = 5376,
         heads = 56,
         head_dim = 128,
@@ -663,6 +667,9 @@ def image_of(c):
         temporal_compression = 1,
         pinned_sigmas = IMAGE_SIGMAS,
         has_audio = False,
+        # (its six sigmas, as its release samples a picture; its least area
+        # 2048² a picture, `min_generation_area`)
+        sampling = {"steps": 6, "size": {"width": 2048, "height": 2048}},
     )
 
 # MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
