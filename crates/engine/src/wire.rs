@@ -1061,6 +1061,7 @@ const KNOWN_RESOURCES: &[&str] = &[
     "segments",
     "chunks",
     "contiguous_chunks",
+    crate::error::FIRE_RUNG,
     "scratch_chunks",
     "channel_ring",
     "page_slots",

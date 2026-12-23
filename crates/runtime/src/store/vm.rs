@@ -838,6 +838,7 @@ impl VmTracker {
                     free_pages = n_free,
                     re_pinned = re_pinned.len(),
                     ensure_rows = need_ensure.then_some(max_step_rows),
+                    standing_rows = cur_max_tokens,
                     %planner,
                     shared = %shared_line(),
                     shard_pinned = self.pinned_pages.load(Ordering::Relaxed),
