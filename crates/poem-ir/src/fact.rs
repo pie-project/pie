@@ -142,6 +142,10 @@ pub struct Facts {
     /// where it states one: what a fire top holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_rows: Option<u32>,
+    /// The rows of the largest fire the model's guests cannot cut, where it
+    /// states them: a memory beside the decoder's tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fire_rows: Option<u32>,
     /// Partitioned pass-entry scalar axes registered by `.piepack` `RegimeSplit`s.
     #[serde(default)]
     pub scalar_axes: Vec<ScalarAxis>,

@@ -359,8 +359,9 @@ def florence2(c, layers = None):
         # and the context it serves: the encoder's rows (a picture's and its
         # prompt's, the memory) and the decoder's tokens each fill a set of
         # their own, and each is at most the `max_pos` its position tables
-        # index.
-        meta = {"added_from": 50265, "context": c.max_pos},
+        # index. A decode fire holds the whole memory beside its tokens, the
+        # two it opens on at most.
+        meta = {"added_from": 50265, "context": c.max_pos, "fire_rows": c.max_pos + 2},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

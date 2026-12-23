@@ -211,7 +211,8 @@ impl Florence {
         inferlet::step::prompt_fits(tokens.len())?;
         let most = max_tokens
             .saturating_sub(1)
-            .min(inferlet::step::answer_room(2)?);
+            .min(inferlet::step::answer_room(2)?)
+            .min(self.attending.room(tokens.len(), 2)?);
         let memory = self.encode(&tokens, &image, &pipe).await?;
         let seated = self.attending.seat(&memory, most as u32 + 2, pad)?;
         // The decoder opens on `</s>` with `<s>` forced after it, the second

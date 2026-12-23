@@ -69,6 +69,18 @@ impl Attending {
         Attending::of_model("decode")
     }
 
+    /// The most tokens a decode that opens on `tokens` writes over a memory
+    /// of `rows` rows: each fire holds the whole memory beside its tokens,
+    /// every token so far where the decoder keeps no rows.
+    ///
+    /// # Errors
+    ///
+    /// One fire holds fewer. The refusal leads with the code a chat route
+    /// answers as a 400 ([`crate::ApiError`]).
+    pub fn room(&self, rows: usize, tokens: usize) -> std::result::Result<usize, String> {
+        room(rows, tokens, model::max_pass_rows() as usize, self.keeps)
+    }
+
     /// `rows`, row-major, seated as the memory of a decode of at most
     /// `slots` tokens. The memory lane binds `filler` for ids it never reads.
     pub fn seat(
@@ -306,6 +318,25 @@ impl Seated {
     }
 }
 
+/// [`Attending::room`] where one fire holds `most` rows and the decoder
+/// `keeps` its own or not.
+fn room(
+    rows: usize,
+    tokens: usize,
+    most: usize,
+    keeps: bool,
+) -> std::result::Result<usize, String> {
+    if let Some(left) = most.checked_sub(rows + tokens) {
+        // The last token written is fired by none.
+        return Ok(if keeps { usize::MAX } else { left + 1 });
+    }
+    Err(format!(
+        "[context_length_exceeded] the prompt is {rows} tokens, past the {} one fire of this \
+         engine holds beside the {tokens} the decoder opens on; send fewer tokens",
+        most.saturating_sub(tokens)
+    ))
+}
+
 /// The likeliest of `row`, the first of a tie.
 fn argmax(row: &[f32]) -> u32 {
     let mut best = 0;
@@ -315,4 +346,21 @@ fn argmax(row: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::room;
+
+    #[test]
+    fn a_memory_past_what_one_fire_holds_is_refused_naming_the_most() {
+        assert_eq!(room(1024, 2, 1026, true), Ok(usize::MAX));
+        assert_eq!(room(1000, 1, 1024, false), Ok(24));
+        let why = room(1023, 2, 1024, true).unwrap_err();
+        assert!(why.starts_with("[context_length_exceeded] "), "{why}");
+        assert!(
+            why.contains("1023") && why.contains("past the 1022"),
+            "{why}"
+        );
+    }
 }

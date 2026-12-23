@@ -140,7 +140,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // The most rows one prompt lays: its context, where the model keeps a
     // lane's rows (kv or recurrent state); a model that keeps none (a
     // diffusion transformer's plan) bounds a lane's rows by nothing the
-    // context sizes, only by the rows the load states. Every rung of the
+    // context sizes, only by the rows the load states. A fire the model's
+    // guests cannot cut (`Facts::fire_rows`) may run past it. Every rung of the
     // lattice to it is a candidate: the fire top (`engine::load::fire_top`)
     // is chosen among them below, that bound and memory its only bounds. A
     // check's load sized for one kind of its fires lays the rungs to their
@@ -154,7 +155,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     } else if boot.voxels.is_some() && boot.budget.max_tokens == 0 {
         boot.context.max(MOST_FIRE_ROWS)
     } else {
-        boot.context.max(1)
+        boot.context
+            .max(boot.trace.facts.fire_rows.unwrap_or(0))
+            .max(1)
     };
     let lattice_top = match boot.knobs.every_rung {
         Some(super::EveryRung::To(rows)) => rows,
@@ -814,14 +817,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
             }
         };
-        let picture_rows = boot.trace.facts.picture_rows;
-        let held = engine::load::holding(&rungs, top_tokens, picture_rows)
+        let facts = &boot.trace.facts;
+        let held = engine::load::holding(&rungs, top_tokens, facts)
             .map_err(|why| refused(Fault::Card(why)))?;
         if held != top_tokens {
             tracing::info!(
-                "top rung {held}, not {top_tokens}: the model reads a still of {} token rows \
-                 in one fire",
-                picture_rows.unwrap_or(0)
+                "top rung {held}, not {top_tokens}: the model runs {} rows in one fire",
+                facts.picture_rows.max(facts.fire_rows).unwrap_or(0)
             );
         }
         let top_tokens = held;
