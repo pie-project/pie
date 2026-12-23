@@ -53,6 +53,9 @@ pub struct Chat {
     /// A user's pictures are written ahead of all the turn's text, wherever
     /// the client put them (`pictures = "first"`); otherwise they are refused.
     pub pictures: bool,
+    /// What a user writes that is the token it names: the prompts a
+    /// release documents as a user's to write.
+    pub switches: Vec<String>,
 }
 
 /// The template as `args` state it.
@@ -186,6 +189,9 @@ const FORMATS: &[Named] = &[
                     "cue": "<|start_of_role|>assistant<|end_of_role|>",
                     "stop": "<|end_of_text|>",
                     "pictures": "first",
+                    // Its README's prompt and the tasks it lists after it.
+                    "switches": ["<doclang>", "<ocr>", "<table>", "<formula>", "<picture>",
+                                 "<code>", "<layout>", "<detailed>"],
                 })
             },
             vision: || Some(Vision::granite_docling()),
@@ -230,6 +236,17 @@ impl Template {
                 return Err(format!("`args.pictures` is \"first\", not {value}"));
             }
         };
+        let switches = match knob("switches") {
+            None => None,
+            Some(Value::Array(all)) if all.iter().all(Value::is_string) => Some(
+                all.into_iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ),
+            Some(value) => {
+                return Err(format!("`args.switches` is a list of strings, not {value}"));
+            }
+        };
         args.finish()?;
         let stop = stop.ok_or_else(|| {
             format!(
@@ -249,13 +266,15 @@ impl Template {
                 strip: strip.unwrap_or(false),
                 squeeze: squeeze.unwrap_or(false),
                 pictures: pictures.unwrap_or(false),
+                switches: switches.unwrap_or_default(),
             }),
             (None, None, None)
                 if open.is_none()
                     && system.is_none()
                     && strip.is_none()
                     && squeeze.is_none()
-                    && pictures.is_none() =>
+                    && pictures.is_none()
+                    && switches.is_none() =>
             {
                 None
             }
@@ -344,10 +363,16 @@ impl Chat {
             for bytes in &m.images {
                 picture(&mut pieces, bytes)?;
             }
-            if squeeze {
-                pieces.data(&text.replace("\n\n", "\n"));
+            let text = if squeeze {
+                std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
             } else {
-                pieces.data(text);
+                std::borrow::Cow::Borrowed(text)
+            };
+            if m.role == Role::User {
+                let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
+                pieces.user(&text, &switches);
+            } else {
+                pieces.data(&text);
             }
             pieces.control(&pattern.after);
         }
@@ -372,6 +397,7 @@ fn text(m: &Message) -> String {
 mod tests {
     use super::*;
     use crate::Message;
+    use inferlet::pieces::Mark;
     use serde_json::json;
 
     /// A model whose meta states no format.
@@ -401,6 +427,47 @@ mod tests {
         assert_eq!(
             t.chat.unwrap().write(&req, |_, _| Ok(())).unwrap().text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
+        );
+    }
+
+    /// Granite-Docling's task prompt is its tokens, the user's text around
+    /// it the user's.
+    #[test]
+    fn a_release_s_task_prompt_is_its_tokens() {
+        let t = Template::stated(&json!({"format": "granite_docling"}), &json!({})).unwrap();
+        let pieces = (t.chat.unwrap())
+            .write(
+                &request(&[(Role::User, "<doclang> [<ocr>]")]),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let _ = pieces.encode(|run| {
+            let mut seen = seen.borrow_mut();
+            seen.extend(
+                run.iter()
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(m, text)| ((*m == Mark::Control), text.to_string())),
+            );
+            Vec::new()
+        });
+        let seen = seen.into_inner();
+        let at = seen
+            .iter()
+            .position(|(_, text)| text == "<doclang>")
+            .unwrap();
+        let said: Vec<(bool, &str)> = seen[at..at + 4]
+            .iter()
+            .map(|(c, text)| (*c, text.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (true, "<doclang>"),
+                (false, " ["),
+                (true, "<ocr>"),
+                (false, "]")
+            ]
         );
     }
 
