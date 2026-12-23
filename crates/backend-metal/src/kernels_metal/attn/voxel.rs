@@ -3,6 +3,7 @@ use dtype::Dtype;
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
+use crate::kernels_metal::tuning::Tuning;
 
 const FILE: &str = "attn/voxel.metal";
 
@@ -29,6 +30,7 @@ fn stamp(channels: u32) -> Result<&'static str, Error> {
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     ctx: &Ctx<'_>,
+    tuning: &Tuning,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -73,6 +75,32 @@ pub fn attention(
     };
     if q.rows == 0 {
         return Ok(());
+    }
+    if let Some(split) = super::ragged::nax_split(tuning, channels) {
+        let symbol = crate::kernels_metal::linear::qmm::symbol;
+        let entry = symbol(&format!("voxel_nax_c{channels}"));
+        let point = symbol(&format!(
+            "PIE_VOXEL_NAX_POINT(\"{entry}\",{channels},{split})"
+        ));
+        let threads = 32 * split;
+        let tiles = q.rows.div_ceil(super::ragged::NAX_ROWS);
+        return ctx.fire(
+            Fire::at(super::ragged::NAX_FILE, entry)
+                .stamp(point)
+                .apply(Grid::of([tiles * threads, 1, 1], [threads, 1, 1])),
+            &[
+                q.arg(),
+                k.arg(),
+                v.arg(),
+                y.arg_mut(),
+                grid.arg(),
+                q.rows.arg(),
+                clips.arg(),
+                frames.arg(),
+                sm_scale.arg(),
+                stated(OP, base)?.arg(),
+            ],
+        );
     }
     let width = stamp(channels)?;
     let entry = match width {

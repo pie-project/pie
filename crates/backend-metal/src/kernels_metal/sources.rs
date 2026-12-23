@@ -41,6 +41,14 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/q8_mpp.metal")),
     ),
     (
+        "attn/ragged_mpp.metal",
+        include_str!(concat!(source_root!(), "/attn/ragged_mpp.metal")),
+    ),
+    (
+        "attn/ragged_span.h",
+        include_str!(concat!(source_root!(), "/attn/ragged_span.h")),
+    ),
+    (
         "attn/sdpa_nax.metal",
         include_str!(concat!(source_root!(), "/attn/sdpa_nax.metal")),
     ),
