@@ -1059,46 +1059,76 @@ pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
     let uncut = |id: u32| trace.inputs.get(id as usize).and_then(|input| input.lanes);
     let mut needs: Vec<Option<ClassNeed>> = vec![None; classes];
     for (class, slot) in needs.iter_mut().enumerate() {
-        let read = inputs.iter().find(|(.., readers)| readers.contains(class));
+        let reading: Vec<_> = (inputs.iter())
+            .filter(|(.., readers)| readers.contains(class))
+            .collect();
         let patches = patched.iter().find(|(_, readers)| readers.contains(class));
-        if read.is_none() && patches.is_none() {
+        if reading.is_empty() && patches.is_none() {
             continue;
         }
-        let input = read.map_or_else(|| "patches".to_string(), |(name, ..)| name.clone());
-        let read_ids: Vec<u32> = (inputs.iter())
-            .filter(|(.., readers)| readers.contains(class))
-            .map(|(_, _, _, _, id, _)| *id)
-            .collect();
+        let input = reading
+            .first()
+            .map_or_else(|| "patches".to_string(), |(name, ..)| name.clone());
+        let read_ids: Vec<u32> = reading.iter().map(|(_, _, _, _, id, _)| *id).collect();
         // An exact count is the rows the clip's tokens are: its patches,
         // each its grid's volume of voxels, where it reads a token grid.
         let volume = patches.map_or(1, |(volume, _)| u64::from(*volume));
-        // (a pass that is never cut carries `lanes` lanes of it together:
-        // a fire of it reads them all)
-        let stated = read.and_then(|(_, _, rows, lanes, ..)| match rows {
-            Some(poem_ir::RowCount::Exact(n)) => Some(VoxelNeed::PerLane(
-                u64::from(*n) * volume * u64::from(*lanes),
-            )),
-            // (a class attending its patches, of a pass a fire may cut, is
-            // read a token at a time, whatever most its input states: that
-            // bounds a lane's tokens; a pass never cut is read whole)
-            Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::MultipleUpTo { .. })
-                if patches.is_some() && read.is_some_and(|(.., id, _)| uncut(*id).is_none()) =>
-            {
-                None
+        // Each input's voxels a lane, and the least of them a fire reads
+        // (a tile's, else all of them). (a pass that is never cut carries
+        // `lanes` lanes of it together: a fire of it reads them all)
+        let stated_of = |(_, _, rows, lanes, id, _): &&VoxelInput| {
+            let lanes = u64::from(*lanes);
+            match rows {
+                Some(poem_ir::RowCount::Exact(n)) => {
+                    let n = u64::from(*n) * volume * lanes;
+                    Some((n, n, false))
+                }
+                // (a class attending its patches, of a pass a fire may cut,
+                // is read a token at a time, whatever most its input states:
+                // that bounds a lane's tokens; a pass never cut is read whole)
+                Some(poem_ir::RowCount::Most(_) | poem_ir::RowCount::MultipleUpTo { .. })
+                    if patches.is_some() && uncut(*id).is_none() =>
+                {
+                    None
+                }
+                Some(
+                    poem_ir::RowCount::Most(n) | poem_ir::RowCount::MultipleUpTo { most: n, .. },
+                ) => {
+                    let n = u64::from(*n) * lanes;
+                    Some((n, n, false))
+                }
+                Some(poem_ir::RowCount::Tiled { most, tile }) => {
+                    Some((u64::from(*most) * lanes, u64::from(*tile) * lanes, true))
+                }
+                _ => None,
             }
-            Some(poem_ir::RowCount::Most(n) | poem_ir::RowCount::MultipleUpTo { most: n, .. }) => {
-                Some(VoxelNeed::PerLane(u64::from(*n) * u64::from(*lanes)))
-            }
-            Some(poem_ir::RowCount::Tiled { most, tile }) => Some(VoxelNeed::Tiled {
-                most: u64::from(*most) * u64::from(*lanes),
-                tile: u64::from(*tile) * u64::from(*lanes),
-            }),
-            _ => None,
-        });
+        };
+        // A lane holds a clip of every input its class reads at once (a
+        // picture and its references): the class needs them all together,
+        // a fire of it each one's whole beside a tile of a tiled one; one
+        // stating none leaves the class none stated.
+        let stated = (reading.iter().map(stated_of))
+            .try_fold(None, |held: Option<(u64, u64, bool)>, one| {
+                let (most, least, tiled) = one?;
+                Some(Some(held.map_or((most, least, tiled), |(m, l, t)| {
+                    (m + most, l + least, t || tiled)
+                })))
+            })
+            .flatten()
+            .map(|(most, least, tiled)| {
+                if tiled {
+                    VoxelNeed::Tiled { most, tile: least }
+                } else {
+                    VoxelNeed::PerLane(most)
+                }
+            });
         let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));
-        let unbounded = read
+        let unbounded_lanes: u64 = (reading.iter())
             .filter(|(_, _, rows, ..)| matches!(rows, Some(poem_ir::RowCount::Unbounded)))
-            .map(|(_, _, _, lanes, ..)| least_clip(trace, compiled, class) * u64::from(*lanes));
+            .map(|(_, _, _, lanes, ..)| u64::from(*lanes))
+            .sum();
+        let unbounded =
+            (unbounded_lanes > 0).then(|| least_clip(trace, compiled, class) * unbounded_lanes);
         *slot = Some(ClassNeed {
             class,
             input,
