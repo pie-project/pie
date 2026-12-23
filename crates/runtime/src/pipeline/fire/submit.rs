@@ -1212,6 +1212,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             // A pass that computes a run a peer streams taps its fires.
             crate::offload::stream::bind(pid, &stores, ws.id, u64::from(lane.kv.held), slots);
         }
+        let folds = fold.of(0).map_or(0, |count| {
+            u64::from(count).min(full.lanes[0].tokens.len() as u64)
+        });
         // Pages below the device come back up first; the run stays held
         // until it is mapped in just below.
         let promoted = match &pass_slots {
@@ -1241,11 +1244,21 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 Supplied::default()
             }
             Some(slots) => {
-                let folds = fold.of(0).map_or(0, |count| {
-                    u64::from(count).min(full.lanes[0].tokens.len() as u64)
-                });
+                let held = if !matches!(attach, Attach::No)
+                    && crate::store::vm::tracker(ws.engine).is_some()
+                {
+                    let engine = ws.engine;
+                    let pin = |pins| crate::scheduler::pin_vm(engine, pins);
+                    let held = super::promote::hold_cached(
+                        &stores, ws.id, &full, slots, attach, folds, page_size, pin,
+                    );
+                    Some(held.await)
+                } else {
+                    None
+                };
+                let cached = held.as_ref().map(super::promote::HeldRun::run);
                 super::promote::supply_async(
-                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size,
+                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size, cached,
                 )
                 .await
             }

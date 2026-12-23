@@ -1118,7 +1118,7 @@ pub(crate) fn reset() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::kv::KvStore;
     use crate::store::kv::write::PageCommit;
@@ -1269,7 +1269,7 @@ mod tests {
         }
     }
 
-    fn open_mock_vm_group(
+    pub(crate) fn open_mock_vm_group(
         reject_pin: bool,
     ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
         let reject = Arc::new(AtomicBool::new(reject_pin));
