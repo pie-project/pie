@@ -77,6 +77,27 @@ __global__ void ragged_schedule(
     if (tid == 0) *kv_chunk_size = kv_chunk_sentinel;
 }
 
+// One row a block: its `heads` heads `width` wide copied to heads `padded`
+// wide, each head's tail zero, for the tensor-core kernel stamped at
+// `padded`; or, `back`, the `width` leading columns of each padded head
+// copied out. Elements move as 16-bit words.
+template <bool BACK>
+__global__ void ragged_pad(
+    const u16* __restrict__ src, int heads, int width, int padded, u16* __restrict__ dst)
+{
+    const long long row = blockIdx.x;
+    const int n = heads * (BACK ? width : padded);
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+        if constexpr (BACK) {
+            const int h = i / width, c = i - h * width;
+            dst[row * n + i] = src[(row * heads + h) * padded + c];
+        } else {
+            const int h = i / padded, c = i - h * padded;
+            dst[row * n + i] = c < width ? src[(row * heads + h) * width + c] : u16(0);
+        }
+    }
+}
+
 template <int HEAD_DIM_MAX, int WARPS, int MASK_MODE>
 __global__ void ragged_general(
     const bf16* __restrict__ q,

@@ -15,8 +15,8 @@ use poem_ir::InputAxis;
 
 const VOCAB: u32 = 64;
 const WIDTH: u32 = 64;
-// (a head width the scheduled kernels take none of: the general kernel's,
-// which finds each query row's group in its bounds, as a UNet's heads do)
+// (a head width the scheduled kernels are stamped at none of: run padded to
+// the next, its groups read from its bounds, as a UNet's heads are)
 const HEAD_DIM: u32 = 40;
 const SM_SCALE: f32 = 0.125;
 const CONTEXT: u32 = 5;

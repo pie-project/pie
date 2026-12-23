@@ -22,6 +22,14 @@ const SCHEDULE: &str = "attn.ragged.schedule";
 
 const SCHEDULE_BLOCK: u32 = 1024;
 
+/// The slabs a head narrower than its stamp is padded into: the queries
+/// (the output lands over them), the keys and the values.
+const PAD_Q: &str = "attn.ragged.pad_q";
+const PAD_K: &str = "attn.ragged.pad_k";
+const PAD_V: &str = "attn.ragged.pad_v";
+
+const PAD_BLOCK: u32 = 256;
+
 const HEAD_DIMS: [u32; 3] = [64, 128, 256];
 
 const MAX_GENERAL_HEAD_DIM: u32 = 512;
@@ -57,6 +65,42 @@ fn row_heads(what: &str, width: u32, head_dim: u32) -> Result<u32, Error> {
         ));
     }
     Ok(width / head_dim)
+}
+
+/// The stamped width a `head_dim`-wide head is padded to, where it is no
+/// stamp itself and one is wider.
+#[must_use]
+pub fn pad_width(head_dim: u32) -> Option<u32> {
+    if HEAD_DIMS.contains(&head_dim) {
+        return None;
+    }
+    HEAD_DIMS.into_iter().find(|&stamp| head_dim < stamp)
+}
+
+/// The slabs, by name and bytes, a ragged attention pads its heads into:
+/// `q_rows` query rows `q_width` wide and `kv_rows` key and value rows
+/// `kv_width` wide, of `head_dim`-wide heads, elements `element` bytes.
+/// Empty where the head is stamped as it is.
+#[must_use]
+pub fn padded_scratch(
+    q_rows: u32,
+    q_width: u32,
+    kv_rows: u32,
+    kv_width: u32,
+    head_dim: u32,
+    element: usize,
+) -> Vec<(&'static str, usize)> {
+    let Some(padded) = pad_width(head_dim).filter(|_| head_dim > 0) else {
+        return Vec::new();
+    };
+    let bytes = |rows: u32, width: u32| {
+        rows as usize * (width / head_dim) as usize * padded as usize * element
+    };
+    vec![
+        (PAD_Q, bytes(q_rows, q_width)),
+        (PAD_K, bytes(kv_rows, kv_width)),
+        (PAD_V, bytes(kv_rows, kv_width)),
+    ]
 }
 
 #[must_use]
@@ -172,7 +216,20 @@ pub fn ragged(
         q_indptr
     };
     let groups = kv::lanes_of(OP, shorter)?;
+    if let Some(padded) = pad_width(head_dim) {
+        return ragged_padded(
+            ctx, q, k, v, q_indptr, kv_indptr, head_dim, padded, sm_scale, mask, o,
+        );
+    }
     if !HEAD_DIMS.contains(&head_dim) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                head_dim,
+                "ragged attention runs a head wider than {} on the scalar kernel",
+                HEAD_DIMS[HEAD_DIMS.len() - 1]
+            );
+        });
         if half {
             return Err(refuse(
                 OP,
@@ -353,6 +410,71 @@ pub fn ragged(
             )
         }
     }
+}
+
+/// A head narrower than its stamp, run at the stamp: q, k and v copied with
+/// each head zero-padded to `padded` (the zero columns add nothing to a
+/// score or an output), scaled at the true width, the output landing over
+/// the padded queries (a block reads its own query rows whole before it
+/// writes the same rows) and copied back out at `head_dim`.
+#[allow(clippy::too_many_arguments)]
+fn ragged_padded(
+    ctx: &Ctx,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    q_indptr: Tensor,
+    kv_indptr: Tensor,
+    head_dim: u32,
+    padded: u32,
+    sm_scale: f32,
+    mask: RaggedMask,
+    o: &mut Tensor,
+) -> Result<(), Error> {
+    if q.rows == 0 {
+        return Ok(());
+    }
+    let element = q.dtype.bytes_ceil() as usize;
+    let slabs = padded_scratch(q.rows, q.width, k.rows, k.width, head_dim, element);
+    let mut at = [0u64; 3];
+    for (slot, (name, bytes)) in at.iter_mut().zip(slabs) {
+        *slot = ctx.scratch_stream(OP, name, bytes)? as u64;
+    }
+    let wide = |t: Tensor, ptr: u64| Tensor::new(ptr, t.rows, t.width / head_dim * padded, t.dtype);
+    let (pq, pk, pv) = (wide(q, at[0]), wide(k, at[1]), wide(v, at[2]));
+    let pad = |back: bool, src: &Tensor, dst: &Tensor, rows: u32, heads: u32| {
+        ctx.fire(
+            OP,
+            Fire::at(kernel(RAGGED, &format!("::pie::attn::ragged_pad<{back}>")))
+                .apply(Launch::per_row(rows, PAD_BLOCK)),
+            &[
+                src.arg(),
+                stated(OP, heads)?.arg(),
+                stated(OP, head_dim)?.arg(),
+                stated(OP, padded)?.arg(),
+                dst.arg(),
+            ],
+        )
+    };
+    pad(false, &q, &pq, q.rows, q.width / head_dim)?;
+    if k.rows > 0 {
+        pad(false, &k, &pk, k.rows, k.width / head_dim)?;
+        pad(false, &v, &pv, v.rows, v.width / head_dim)?;
+    }
+    let mut po = pq;
+    ragged(
+        ctx,
+        pq,
+        pk,
+        pv,
+        q_indptr,
+        kv_indptr,
+        padded,
+        sm_scale_or_default(sm_scale, head_dim),
+        mask,
+        &mut po,
+    )?;
+    pad(true, &po, o, q.rows, q.width / head_dim)
 }
 
 #[allow(clippy::too_many_arguments)]
