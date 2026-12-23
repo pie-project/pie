@@ -502,10 +502,11 @@ def gemma4(c):
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
             # A picture's rows read each layer's own table at the pad id, 0,
             # as the release reads them, not at the token that holds their
-            # place.
+            # place. Only the rows the tower lands on: `fact.media` holds for
+            # every row of a lane with a picture, its text included.
+            blank = ops.gather.slice(towered, 0, 1).cast(dtype.f32) * f32(0.0)
             numbered = ids.cast(dtype.f32)
-            held = numbered.on(fact.media)
-            layer_ids = merge([held - held, numbered.on(~fact.media)]).cast(dtype.i32)
+            layer_ids = ops.gather.scatter_live_rows(blank, inputs.patch_routes(), numbered.on(fact.media)).everywhere().cast(dtype.i32)
 
         h_block = None
         if dr != None:
