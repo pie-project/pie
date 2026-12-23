@@ -966,6 +966,7 @@ pub enum WireError {
         runs: Vec<(u32, u32)>,
         singles: u32,
         free: u32,
+        lacks: u32,
     },
     Impossible(String),
     Placement {
@@ -1015,10 +1016,12 @@ impl From<&Error> for WireError {
                 runs,
                 singles,
                 free,
+                lacks,
             } => Self::GuestShort {
                 runs: runs.clone(),
                 singles: *singles,
                 free: *free,
+                lacks: *lacks,
             },
             Error::Impossible(s) => Self::Impossible(s.clone()),
             Error::Placement { chunks, reason } => Self::Placement {
@@ -1142,10 +1145,12 @@ impl WireError {
                 runs,
                 singles,
                 free,
+                lacks,
             } => Error::GuestShort {
                 runs,
                 singles,
                 free,
+                lacks,
             },
             Self::Impossible(s) => Error::Impossible(s),
             Self::Placement { chunks, reason } => Error::Placement { chunks, reason },
