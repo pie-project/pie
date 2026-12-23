@@ -517,7 +517,7 @@ pub(super) fn seats(ours: Option<u32>, main: u32, prompt: u32) -> Seats {
 /// The least of a cache room of `bytes` another counts as holding as much:
 /// within 2% of it.
 pub(super) fn within(bytes: u64) -> u64 {
-    bytes - bytes / 50
+    bytes - bytes / super::AS_MUCH
 }
 
 pub(super) fn worse(ours: &Served, main: &Served, bar: u64) -> Option<String> {

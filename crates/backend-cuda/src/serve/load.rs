@@ -4480,20 +4480,23 @@ fn silent_pass_nets(top: u32, main_top: u32, context: u32) -> bool {
 /// The voxel room a lane needing `whole` bytes is seated in, where the
 /// configured `room` misses some of it: grown by what it misses, no more,
 /// while the cache past it keeps `floor` of the room `after_weights`
-/// leaves, and only where that is at most a hundredth of the room
-/// ([`GROWN_AT_MOST`]); `None` where nothing is missing or it cannot grow.
+/// leaves, and only where that is at most a fiftieth of the room (2%,
+/// [`AS_MUCH`]); `None` where nothing is missing or it cannot grow.
 /// A picture's guest state binds from the same pool as its prompts, and
 /// its size is its driver's, unknown here: only a shortfall that leaves
 /// the cache practically as it was may be taken from it. A lane missing
 /// more stays short, and the net compares it.
 fn grown_room(room: u64, whole: u64, after_weights: u64, floor: u64) -> Option<u64> {
     let missing = whole.saturating_sub(room);
-    (missing > 0 && missing <= room / GROWN_AT_MOST && whole <= after_weights.saturating_sub(floor))
+    (missing > 0 && missing <= room / AS_MUCH && whole <= after_weights.saturating_sub(floor))
         .then_some(whole)
 }
 
-/// The room grows by no more than its `1 / GROWN_AT_MOST` ([`grown_room`]).
-const GROWN_AT_MOST: u64 = 100;
+/// The part of a room within which another counts as holding as much:
+/// `1 / AS_MUCH` of it, 2%. A picture's lane is seated whole at the cost of
+/// up to that much of the cache's room ([`grown_room`]), and one fit's cache
+/// room that much under another's is no loss ([`net::within`]).
+const AS_MUCH: u64 = 50;
 
 /// Each class's most rows, by class: the widest voxel value's rows past
 /// which a kernel its fire binds declines it ([`taken_rows`]). A class the
@@ -5278,36 +5281,26 @@ mod main_seat_tests {
 
     /// A picture's lane short of its whole in the configured share grows
     /// the room by exactly what it misses, from the cache down to its
-    /// floor, where that is at most a hundredth of the room (sdxl on the
-    /// 4090: 30 of 11105 MiB); where nothing is missing the room is as
-    /// configured, and a cache that cannot give it, or a shortfall past
-    /// that, leaves the room as it was.
+    /// floor, where that is at most 2% of the room: sdxl on a 24 GB card,
+    /// 11105 MiB configured, misses 217 MiB of 1024² with the products laid
+    /// in 32 MiB runs and is seated whole; at 64 MiB runs it misses 313 and
+    /// stays short. Where nothing is missing the room is as configured, and
+    /// a cache that cannot give it leaves the room as it was.
     #[test]
     fn a_lane_short_of_its_whole_grows_the_room_by_what_it_misses() {
         let mib = 1u64 << 20;
-        // sdxl on the 4090: 11105 MiB configured, 11135 for 1024² at a
-        // 35734-token rung, 32922 tokens a lane; the cache keeps one
-        // picture's prompts (62720 KiB) and its staged seats (143 MiB),
-        // under one sequence at the context (784 MiB)
-        let prompts = super::net::pages_bar(Some(62720 << 10), 512, 35734, 32922, 0);
-        let floor = (prompts + 143 * mib).max(784 * mib);
-        assert_eq!(floor, 784 * mib);
+        let room = 11105 * mib;
+        // (the cache past it keeps one sequence at the context, 784 MiB)
+        let floor = 784 * mib;
+        let whole = |missing: u64| room + missing * mib;
         assert_eq!(
-            grown_room(11105 * mib, 11135 * mib, 17085 * mib, floor),
-            Some(11135 * mib)
+            grown_room(room, whole(217), 17085 * mib, floor),
+            Some(whole(217))
         );
-        assert_eq!(grown_room(11105 * mib, 11000 * mib, 17085 * mib, 0), None);
-        // a shortfall of 2% of the room stays short, whatever the cache has
-        assert_eq!(grown_room(10000 * mib, 10200 * mib, 17085 * mib, 0), None);
-        assert_eq!(
-            grown_room(10000 * mib, 10100 * mib, 17085 * mib, 0),
-            Some(10100 * mib)
-        );
-        assert_eq!(grown_room(11105 * mib, 11105 * mib, 17085 * mib, 0), None);
-        assert_eq!(
-            grown_room(11105 * mib, 11130 * mib, 17085 * mib, 6000 * mib),
-            None
-        );
+        assert_eq!(grown_room(room, whole(313), 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, 11000 * mib, 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, room, 17085 * mib, floor), None);
+        assert_eq!(grown_room(room, whole(30), 17085 * mib, 6000 * mib), None);
     }
     use poem_exec::feeds::VoxelNeed;
 
