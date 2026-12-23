@@ -422,6 +422,7 @@ def krea2(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
@@ -457,6 +458,9 @@ SIZES = {
     # Krea-2: a 12B single-stream gated-attention DiT with TextFusion over a
     # Qwen3-VL 4B text encoder read at twelve taps.
     "12b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 8},
         # Its largest picture, 2048x2048: krea-ai/krea-2@db3984fb README.md
         # (":56", "1k ~ 2k resolution"; ":73", `--width/--height` 1024 ~ 2048).
         largest = 2048 * 2048,

@@ -353,6 +353,7 @@ def flux3(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": True},
+            "sampling": c.sampling,
             "latent": {
                 "channels": 32,
                 "spatial_compression": 8,
@@ -392,6 +393,9 @@ SIZES = {
     # FLUX.3 [klein]: a flow-map image generator, 5 triple-mode and 28 single-stream
     # blocks over a Qwen3-VL text encoder read at eight taps.
     "klein": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 16},
         # Its largest picture, 4096 a side: "up to 4K" in
         # black-forest-labs/flux-3-image-klein@bfc8889a README.md:28, its
         # pipeline's MAX_SIDE = 4096 (pipeline.py:25).

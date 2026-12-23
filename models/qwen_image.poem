@@ -344,6 +344,7 @@ def qwen_image(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
             "latent": {
                 # The text rows attend only those before them.
                 "context": "causal",
@@ -378,6 +379,9 @@ SIZES = {
     # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
     # encoder and the AutoencoderKLQwenImage21 VAE.
     "2p1": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 40},
         # Its largest picture, 2400x1792, the largest area of the aspect
         # ratios its card lists (Qwen/Qwen-Image-2.1@d26bb61231c3
         # README.md:112-124).
