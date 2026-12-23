@@ -167,20 +167,16 @@ fn hazards(trace: &Trace, compiled: &CompiledModel) -> Vec<String> {
 #[test]
 fn regions_side_by_side_share_no_bytes() {
     let formats = [(Dtype::Bf16, Dtype::Bf16)];
-    let checked = poem_compiler::testing::sweep_over(
-        poem_compiler::testing::targets(&formats),
-        Platform::Cuda,
-        |row, trace| {
-            let mut budgets = Budgets::of(Budget::new(4, 64));
-            if let Some(ladder) = VoxelLadder::of(&trace, Some(4096), None, 4) {
-                budgets = budgets.with_voxels(ladder);
-            }
-            let compiled = compile_axes(&trace, &budgets, &forking())
-                .map_err(|why| format!("{}: does not compile: {why}", row.name))?;
-            let forked = compiled.regions.iter().any(|region| region.stream != 0);
-            Ok((row.name.clone(), forked, hazards(&trace, &compiled)))
-        },
-    );
+    let checked = poem_compiler::testing::over_traced(&formats, Platform::Cuda, |row, trace| {
+        let mut budgets = Budgets::of(Budget::new(4, 64));
+        if let Some(ladder) = VoxelLadder::of(trace, Some(4096), None, 4) {
+            budgets = budgets.with_voxels(ladder);
+        }
+        let compiled = compile_axes(trace, &budgets, &forking())
+            .map_err(|why| format!("{}: does not compile: {why}", row.name))?;
+        let forked = compiled.regions.iter().any(|region| region.stream != 0);
+        Ok((row.name.clone(), forked, hazards(trace, &compiled)))
+    });
     let (checked, refused): (Vec<_>, Vec<_>) = checked.into_iter().partition(Result::is_ok);
     let refused: Vec<String> = refused.into_iter().filter_map(Result::err).collect();
     assert!(

@@ -279,6 +279,74 @@ pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deploymen
     })
 }
 
+/// Each of [`targets`] in `formats` with its trace on `platform`, where that
+/// builds, traced once a process: a test binary's catalog sweeps share what
+/// the first of them traces, and only it pays for the tracing.
+pub fn traced(
+    formats: &[(Dtype, Dtype)],
+    platform: Platform,
+) -> &'static [(&'static Deployment, Trace)] {
+    type Traced = &'static [(&'static Deployment, Trace)];
+    // (by the formats and the platform traced)
+    type Key = (Vec<(Dtype, Dtype)>, Platform);
+    static TRACED: LazyLock<Mutex<Vec<(Key, Traced)>>> = LazyLock::new(Default::default);
+    // (held while the first traces: another sweep asking waits for it, not
+    // tracing the catalog beside it)
+    let mut held = TRACED.lock().expect("the traced lock");
+    if let Some((_, traced)) = held
+        .iter()
+        .find(|(key, _)| key.0 == formats && key.1 == platform)
+    {
+        return traced;
+    }
+    let rows: Vec<&'static Deployment> = targets(formats).collect();
+    let slots: Vec<Mutex<Option<Trace>>> = rows.iter().map(|_| Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(rows.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(row) = rows.get(at) else {
+                break;
+            };
+            if let Ok(trace) = row.try_trace(platform) {
+                *slots[at].lock().expect("sweep slot") = Some(trace);
+            }
+        }
+    });
+    let traced: Traced = Vec::leak(
+        (rows.into_iter().zip(slots))
+            .filter_map(|(row, slot)| Some((row, slot.into_inner().expect("sweep slot")?)))
+            .collect(),
+    );
+    held.push(((formats.to_vec(), platform), traced));
+    traced
+}
+
+/// `f` over each of [`traced`]'s programs, on up to 32 threads; the results
+/// in the order [`targets`] lists them.
+pub fn over_traced<T: Send>(
+    formats: &[(Dtype, Dtype)],
+    platform: Platform,
+    f: impl Fn(&Deployment, &Trace) -> T + Sync,
+) -> Vec<T> {
+    let traced = traced(formats, platform);
+    let slots: Vec<Mutex<Option<T>>> = traced.iter().map(|_| Mutex::new(None)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(traced.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((row, trace)) = traced.get(at) else {
+                break;
+            };
+            *slots[at].lock().expect("sweep slot") = Some(f(row, trace));
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().expect("sweep slot"))
+        .collect()
+}
+
 /// `work` on as many threads as `items` and the machine allow, up to 32, each
 /// taking items until none are left. On wasm32, which spawns no thread, the
 /// caller's thread takes them all.

@@ -4679,22 +4679,20 @@ mod main_seat_tests {
                 .saturating_mul(multiple)
                 .min(u64::from(context))
         };
-        let lanes = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::targets(&formats),
-            poem_ir::Platform::Cuda,
-            |row, trace| {
-                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(65536), None, 4)?;
+        let lanes =
+            poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(trace, Some(65536), None, 4)?;
                 let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, context))
                     .with_voxels(ladder.clone());
                 let plan = poem_compiler::compile_axes(
-                    &trace,
+                    trace,
                     &budgets,
                     &poem_compiler::DeviceProfile::default(),
                 )
                 .ok()?;
-                let classes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
-                let text = denoiser_text(&trace, &plan, &classes);
-                let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                let classes = poem_exec::feeds::lane_classes(trace, &plan, &[]);
+                let text = denoiser_text(trace, &plan, &classes);
+                let needs = poem_exec::feeds::voxel_needs(trace, &plan);
                 let fitted: Vec<VoxelClass> = (classes.classes.iter().enumerate())
                     .filter(|(_, class)| class.voxel_rows.is_some())
                     .map(|(class, _)| {
@@ -4719,7 +4717,7 @@ mod main_seat_tests {
                     .map(|whole| whole.positions.map_or(context, |rows| rows.min(context)))
                     .collect();
                 let lengths = (!lengths.is_empty()).then_some(lengths);
-                let passes = super::whole_passes(&trace, &plan, &classes);
+                let passes = super::whole_passes(trace, &plan, &classes);
                 let patches = lane_tokens(&fitted, &trace.inputs, LANE_SCALE);
                 let rides = lane_text(lengths.as_deref(), &passes, text, context);
                 let before = super::riding_rows(lengths.as_deref(), &passes);
@@ -4729,8 +4727,7 @@ mod main_seat_tests {
                     (patches, rides, admitted(&row.meta())),
                     (text.is_some(), before, prompts == lengths),
                 ))
-            },
-        );
+            });
         type Lane = (String, (u64, u64, u64), (bool, u64, bool));
         let lanes: Vec<Lane> = lanes.into_iter().flatten().collect();
         let row = |name: &str| {

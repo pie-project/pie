@@ -2091,9 +2091,15 @@ mod slab_tests {
     // rows, or it is a product's stream slab or a pack's.
     #[test]
     fn every_voxel_model_counts_the_slabs_its_walk_lays() {
-        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        // (the recorded families alone: a walk is recorded of no other)
+        let named: Vec<String> = (WALKED.iter())
+            .map(|(name, _)| format!("{name}-bf16-kv-bf16"))
+            .collect();
+        let named: Vec<&str> = (named.iter().map(String::as_str))
+            .chain(PARTS.iter().copied())
+            .collect();
         let checked = poem_compiler::testing::sweep_over(
-            poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
+            poem_compiler::testing::rows(&named),
             poem_ir::Platform::Cuda,
             |row, trace| {
                 poem_compiler::VoxelLadder::of(&trace, None, None, 1)?;

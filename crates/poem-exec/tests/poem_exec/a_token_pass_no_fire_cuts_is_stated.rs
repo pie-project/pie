@@ -53,13 +53,12 @@ fn silent(name: &str, trace: &poem_ir::Trace) -> Result<Vec<String>, String> {
 #[test]
 fn every_class_attending_its_token_pass_states_it_whole() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-    let (checked, refused): (Vec<_>, Vec<_>) = poem_compiler::testing::sweep_over(
-        poem_compiler::testing::targets(&formats),
-        poem_ir::Platform::Cuda,
-        |row, trace| silent(&row.name, &trace),
-    )
-    .into_iter()
-    .partition(Result::is_ok);
+    let (checked, refused): (Vec<_>, Vec<_>) =
+        poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
+            silent(&row.name, trace)
+        })
+        .into_iter()
+        .partition(Result::is_ok);
     let refused: Vec<String> = refused.into_iter().filter_map(Result::err).collect();
     assert!(refused.is_empty(), "{refused:#?}");
     let silent: Vec<String> = checked

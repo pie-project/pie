@@ -175,14 +175,13 @@ const SILENT: &[&str] = &[
 #[test]
 fn every_voxel_input_states_its_bound_or_none() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
-    let silent: Vec<(String, Vec<String>)> = poem_compiler::testing::sweep_over(
-        poem_compiler::testing::targets(&formats),
-        poem_ir::Platform::Cuda,
-        |row, trace| (family(&row.name).to_string(), silent_voxel_inputs(&trace)),
-    )
-    .into_iter()
-    .filter(|(_, inputs)| !inputs.is_empty())
-    .collect();
+    let silent: Vec<(String, Vec<String>)> =
+        poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, |row, trace| {
+            (family(&row.name).to_string(), silent_voxel_inputs(trace))
+        })
+        .into_iter()
+        .filter(|(_, inputs)| !inputs.is_empty())
+        .collect();
     let families: Vec<&str> = silent.iter().map(|(stem, _)| stem.as_str()).collect();
     assert_eq!(families, SILENT, "voxel inputs stating nothing: {silent:?}");
 }
@@ -232,24 +231,24 @@ fn a_class_reads_no_bound_through_another_inputs_name() {
     // (flux2 states its denoiser's and its decode's `latents` alike, so it
     // shares no name under different statements; its classes are still read,
     // as a release's other size and sdxl's)
-    let also = [
-        "wan2(size=t2v_a14b)-bf16-kv-bf16",
-        "sdxl-bf16-kv-bf16",
-        "flux2-bf16-kv-bf16",
-    ];
-    let checked = poem_compiler::testing::sweep_over(
-        poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(&also)),
+    let also = ["sdxl-bf16-kv-bf16", "flux2-bf16-kv-bf16"];
+    let sizes = ["wan2(size=t2v_a14b)-bf16-kv-bf16"];
+    let check = |row: &poem_compiler::catalog::Deployment, trace: &poem_ir::Trace| {
+        let shared = !shared_names(trace).is_empty();
+        let read =
+            shared || also.contains(&row.name.as_str()) || sizes.contains(&row.name.as_str());
+        (
+            row.name.clone(),
+            shared,
+            read.then(|| misread(&row.name, trace)),
+        )
+    };
+    let mut checked = poem_compiler::testing::over_traced(&formats, poem_ir::Platform::Cuda, check);
+    checked.extend(poem_compiler::testing::sweep_over(
+        poem_compiler::testing::rows(&sizes),
         poem_ir::Platform::Cuda,
-        |row, trace| {
-            let shared = !shared_names(&trace).is_empty();
-            let read = shared || also.contains(&row.name.as_str());
-            (
-                row.name.clone(),
-                shared,
-                read.then(|| misread(&row.name, &trace)),
-            )
-        },
-    );
+        |row, trace| check(row, &trace),
+    ));
     // (the picture and video families: a release's every size, and one
     // reading a guided pair whole)
     for name in [
