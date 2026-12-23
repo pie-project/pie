@@ -418,12 +418,8 @@ fn a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends() {
     apply_piece_media(&mut piece, &matched, 100, 200);
     let m = &piece.media[0];
     m.validate(100).expect("the piece's media validates");
-    for (&route, &end) in m.routes.iter().zip(&m.ends) {
-        if route >= 0 {
-            assert_eq!(
-                end, 35,
-                "row {route} of the piece's picture ends at its last"
-            );
-        }
+    assert!(!m.ends.is_empty());
+    for &[row, end] in &m.ends {
+        assert_eq!(end, 35, "row {row} of the piece's picture ends at its last");
     }
 }

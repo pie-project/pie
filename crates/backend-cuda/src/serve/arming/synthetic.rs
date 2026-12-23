@@ -360,7 +360,7 @@ impl Shell {
                     positions: &shot.positions,
                     token_positions: &[],
                     marks: &[],
-                    ends: &shot.routes,
+                    ends: &[],
                     grids: &shot.grids,
                     runs: &[],
                     places: &[],

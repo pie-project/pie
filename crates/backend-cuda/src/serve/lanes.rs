@@ -139,8 +139,8 @@ pub struct Media<'a> {
     /// Each token row of the lane, its image mark; empty where no row is
     /// marked.
     pub marks: &'a [i32],
-    /// Each route, the lane row its picture's last route lands on.
-    pub ends: &'a [i32],
+    /// Each row of a picture's run and the run's last row.
+    pub ends: &'a [[i32; 2]],
     /// Each span, its run of the lane; empty, each its own.
     pub runs: &'a [u32],
     /// Each payload row, its still's place; empty where none is placed.

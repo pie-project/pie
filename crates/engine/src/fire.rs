@@ -1375,9 +1375,10 @@ pub struct StepMedia {
     /// 1 where a row of blocks ends, 2 where a still ends, 0 elsewhere.
     /// Empty where no span of the lane marks a row: every row 0.
     pub marks: Vec<i32>,
-    /// Each route, the lane row its span's last route lands on: where the
-    /// picture's rows read to, one another (`inputs.picture_ends()`).
-    pub ends: Vec<i32>,
+    /// Each lane row of a picture's run, its routed rows and its marks, and
+    /// the run's last row: where the picture's rows read to, one another
+    /// (`inputs.picture_ends()`).
+    pub ends: Vec<[i32; 2]>,
     /// Each span, the run of the lane it is a still of, counted from 0.
     pub runs: Vec<u32>,
     /// Each payload row, where its still is placed in its run's mosaic
@@ -1461,15 +1462,6 @@ impl StepMedia {
                  empty (no still placed) or four a row",
                 self.lane,
                 self.places.len()
-            )));
-        }
-        if self.ends.len() != self.routes.len() {
-            return Err(Error::Invalid(format!(
-                "lane {}'s media carries {} picture ends for {} routes; each route \
-                 states its picture's last row",
-                self.lane,
-                self.ends.len(),
-                self.routes.len()
             )));
         }
         Ok(())

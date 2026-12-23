@@ -37,6 +37,10 @@ pub struct Crops {
     pub patch: u32,
     pub margin: u32,
     pub most: u32,
+    /// A picture written first takes the conversation's opening, where it
+    /// is the still's pad, as its run's first row: the release's prefix,
+    /// the opening and the picture, read both ways.
+    pub opens: bool,
 }
 
 impl Crops {
@@ -338,6 +342,7 @@ impl Vision {
                 patch: 14,
                 margin: 4,
                 most: 12,
+                opens: true,
             }),
             ..Vision::marked(
                 Frame::Fixed {
@@ -537,9 +542,17 @@ impl Vision {
     /// # Errors
     ///
     /// As [`Vision::picture`]'s.
-    pub fn stills(&self, bytes: &[u8]) -> Result<Vec<(Span, media::Picture)>, String> {
+    pub fn stills(
+        &self,
+        bytes: &[u8],
+        opening: &mut Option<&str>,
+    ) -> Result<Vec<(Span, media::Picture)>, String> {
         if let Some(crops) = &self.crops {
-            return self.cropped(bytes, crops);
+            let opened = crops.opens && *opening == Some(self.pad);
+            if opened {
+                *opening = None;
+            }
+            return self.cropped(bytes, crops, opened);
         }
         let one = |(span, image): (Span, media::Image)| vec![(span, image.into())];
         let Some(tiles) = &self.tiles else {
@@ -594,9 +607,18 @@ impl Vision {
         Ok(stills)
     }
 
-    /// A picture's whole, laid, and its `crops`, placed, in one run.
-    fn cropped(&self, bytes: &[u8], crops: &Crops) -> Result<Vec<(Span, media::Picture)>, String> {
-        let (span, whole) = self.whole(bytes)?;
+    /// A picture's whole, laid, and its `crops`, placed, in one run: where
+    /// `opened`, after the conversation's opening as the run's first row,
+    /// a mark, that its program leaves the opening's token.
+    fn cropped(
+        &self,
+        bytes: &[u8],
+        crops: &Crops,
+        opened: bool,
+    ) -> Result<Vec<(Span, media::Picture)>, String> {
+        let (_, whole) = self.whole(bytes)?;
+        let first = u32::from(opened);
+        let span = self.span(first + whole.token_count(), inferlet::pieces::encode_marked)?;
         let page = decoded(bytes)?;
         let (rows, cols) = crops.tiling(page.height(), page.width());
         let (window, edge) = (crops.window(), 2 * crops.margin * crops.patch);
@@ -605,7 +627,7 @@ impl Vision {
             .map_err(|e| format!("image: {e}"))?;
         let at = |v: u32| i32::try_from(v * window).map_err(|_| "image: a picture too large".to_string());
         let laid = media::Lay::At(media::Strided {
-            offset: 0,
+            offset: first,
             stride: whole.grid().w,
         });
         let mut stills = vec![(whole, laid)];
@@ -617,10 +639,10 @@ impl Vision {
             stills.push((crop, media::Lay::Placed(media::Place { row, col })));
         }
         let run = media::Stills {
-            rows: stills[0].0.token_count(),
+            rows: first + stills[0].0.token_count(),
             stills,
             row_ends: Vec::new(),
-            ends: Vec::new(),
+            ends: if opened { vec![0] } else { Vec::new() },
         };
         Ok(vec![(span, media::Picture::Stills(run))])
     }
