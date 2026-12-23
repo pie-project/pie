@@ -549,6 +549,9 @@ pub struct CapacityUpdate {
     /// target. A pool that holds the guest's chunks beside its state counts
     /// those it holds against these, never against the target again.
     pub guest_chunks: u32,
+    /// The chunks guest state holds open now, no reserve kept for it among
+    /// them.
+    pub guest_open: u32,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,

@@ -1270,6 +1270,7 @@ impl ResidencyPlanner {
                     // in one step: it waits for the gate, which moves as
                     // those ahead of it finish.
                     if rise.is_none()
+                        && !self.bind_refused_here(key, run)
                         && self.port.guest_room_free(run, pieces)
                         && (singles == 0
                             || self.port.guest_room_free(

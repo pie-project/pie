@@ -418,6 +418,12 @@ impl SchedulerHandle {
             settle,
         )
         .await?;
+        if let Some(tracker) = crate::store::vm::tracker(engine) {
+            tracker.guest_held_by(
+                crate::store::vm::GuestItem::Instance(bound.instance_id),
+                pid,
+            );
+        }
         Ok((registered, bound))
     }
 

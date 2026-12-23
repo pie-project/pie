@@ -1165,6 +1165,19 @@ pub trait PoolPort: Send + Sync + 'static {
     fn guest_device_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_pages_of(pid)
     }
+    /// The closes so far of guest state a shard placed
+    /// ([`crate::store::vm::VmTracker::guest_closes`]).
+    fn guest_closes(&self) -> u64 {
+        0
+    }
+    /// [`Self::guest_device_pages_of`]'s share no park moves: guest state a
+    /// shard placed itself, which leaves the device as its instances close.
+    /// `None` where it holds none; 0 where all it holds lies in chunks
+    /// others opened.
+    fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
+        let _ = pid;
+        None
+    }
     /// The chunks the governor's target holds back from state
     /// ([`crate::store::shared::SharedPool::held_back_chunks`]): room only
     /// the target's rise gives. 0 where none is held back.
@@ -1892,10 +1905,21 @@ impl PoolPort for RegistryPool {
 
     fn guest_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_bytes_as_pages(|roles| roles.footprint_of(pid))
+            + self.guest_fixed_pages_of(pid).unwrap_or(0)
     }
 
     fn guest_device_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_bytes_as_pages(|roles| roles.device_footprint_of(pid))
+            + self.guest_fixed_pages_of(pid).unwrap_or(0)
+    }
+
+    fn guest_closes(&self) -> u64 {
+        crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.guest_closes())
+    }
+
+    fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
+        let chunks = crate::store::vm::tracker(self.engine)?.guest_chunks_of(pid)?;
+        Some(u64::from(self.chunks_as_pages(chunks)))
     }
 
     fn held_back(&self) -> u32 {

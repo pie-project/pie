@@ -17,6 +17,7 @@ use super::stats::SchedulerStats;
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::with_kv_lock;
 use crate::store::roles::Pump;
+use crate::store::vm::GuestItem;
 
 use super::worker::{BindRespond, HostKvOp, PoolOp, PreLaunchCopy, QueuedItem};
 
@@ -2167,6 +2168,8 @@ impl Lane {
                         "register_channels_bind: flush_reclaim_ops failed"
                     );
                 }
+                let tracker = crate::store::vm::tracker(engine_idx);
+                let guest = tracker.as_ref().map_or(0, |tracker| tracker.guest_open());
                 // Fast batched path: when the engine holds every planned channel
                 // and supports programs, open all channels and bind the instance
                 // in a single coalesced `Shard::apply` round-trip.
@@ -2288,6 +2291,15 @@ impl Lane {
                                 },
                             );
                             pool.standing_stated(standing);
+                        }
+                        if let Some(tracker) = &tracker {
+                            let rings = registered.iter().map(|channel| channel.binding.channel_id);
+                            tracker.guest_bound(
+                                rings
+                                    .map(GuestItem::Channel)
+                                    .chain([GuestItem::Instance(bound.instance_id)]),
+                                guest,
+                            );
                         }
                         LaneCommit::BindInstance {
                             pipeline_id,
@@ -2458,8 +2470,13 @@ impl Lane {
                 LaneCommit::None
             }
             QueuedItem::CloseInstance { id, .. } => {
+                let tracker = crate::store::vm::tracker(engine_idx);
+                let guest = tracker.as_ref().map_or(0, |tracker| tracker.guest_open());
                 let closed = backend(engine)
                     .and_then(|engine| engine.close_instance(id).map_err(anyhow::Error::from));
+                if let Some(tracker) = &tracker {
+                    tracker.guest_closed([GuestItem::Instance(id)], guest);
+                }
                 let shared = crate::store::registry::try_get(0, engine_idx).and_then(|s| s.shared);
                 close_books(
                     id,
@@ -2471,6 +2488,9 @@ impl Lane {
                 LaneCommit::CloseInstance { id }
             }
             QueuedItem::CloseChannels { ids } => {
+                let tracker = crate::store::vm::tracker(engine_idx);
+                let guest = tracker.as_ref().map_or(0, |tracker| tracker.guest_open());
+                let closing = ids.clone();
                 let mut valid = Vec::with_capacity(ids.len());
                 for id in ids {
                     if !channels.contains(id) {
@@ -2534,6 +2554,9 @@ impl Lane {
                             }
                         }
                     }
+                }
+                if let Some(tracker) = &tracker {
+                    tracker.guest_closed(closing.into_iter().map(GuestItem::Channel), guest);
                 }
                 LaneCommit::None
             }

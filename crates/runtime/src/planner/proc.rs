@@ -103,6 +103,13 @@ pub(super) struct Proc {
     /// has moved past it, never on the same map twice (a refusal the map
     /// disagrees with re-sent every plan pass was a hot loop).
     pub(super) roles_short_gives: Option<u64>,
+    /// Its bind's last serve and what came of it ([`BindTries`]).
+    pub(super) bind_tries: Option<BindTries>,
+    /// The room its bind began to wait in, refused there.
+    pub(super) bind_waits_from: Option<BindRoomNow>,
+    /// The free chunks and runs its bind was last sent on for want of
+    /// another move, and the fires landed and guest state closed by then.
+    pub(super) bind_sent: Option<(u32, u32, u64, u64)>,
     /// The length its last unpark refusal named, and the free runs of that
     /// length (within the state budget) then: it goes again on runs only
     /// once more of them stand. A count of room given back moved with every refused
@@ -186,6 +193,37 @@ pub(super) struct Proc {
     /// ([`super::inner::Inner::arrived`]): it moves no victim twice for one
     /// head ([`super::ResidencyPlanner::last_resort_evict`]).
     pub(super) last_resort_for: Option<ProcessId>,
+}
+
+/// The device room a bind is weighed against: free chunks, free runs of its
+/// length, and the count of gives.
+pub(super) type BindRoomNow = (u32, u32, u64);
+
+/// A bind served its room and refused it all the same (what it takes and what
+/// the planner counts differ): sent again on the same room it is refused
+/// again, without end. Two refusals alike hold it until the room changes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BindTries {
+    /// `(run, pieces, singles)` it asked.
+    pub(super) need: (u32, u32, u32),
+    /// The room it was last served in.
+    pub(super) served: BindRoomNow,
+    /// The gives counted from that serve to its refusal, where the free
+    /// chunks and runs stood as before: its own take given back, and any
+    /// other's since. A second refusal that counts the same saw no other's.
+    pub(super) refused: Option<u64>,
+    /// The room it is held in: served again once it is another.
+    pub(super) held: Option<BindRoomNow>,
+}
+
+impl BindTries {
+    /// Asked again, in the room `now`: after a refusal of what it was served.
+    pub(super) fn asked_again(&mut self, now: BindRoomNow) {
+        let same = (now.0, now.1) == (self.served.0, self.served.1);
+        let gives = same.then(|| now.2.wrapping_sub(self.served.2));
+        self.held = (same && self.refused == gives).then_some(now);
+        self.refused = gives;
+    }
 }
 
 /// The guest-state room a suspended process's pending bind asks:
@@ -283,6 +321,9 @@ impl Proc {
             roles_free_short: None,
             roles_free_short_at: 0,
             roles_short_gives: None,
+            bind_tries: None,
+            bind_waits_from: None,
+            bind_sent: None,
             roles_short_runs: None,
             roles_short_free: None,
             roles_short_quiet: false,
