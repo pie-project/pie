@@ -1863,6 +1863,8 @@ impl Shell {
             .as_ref()
             .map_or(0, |staged| staged.bytes.len() as u64);
         self.touch_staged(arm, rows, lane_count, mask_bytes)?;
+        let fed = lanes.iter().any(|seated| self.fed(seated.lane.word));
+        self.pipelines.admit_new(fed);
         let bound = self.inputs[self.arena.current()][arm].write(
             &self.handles,
             &crate::inputs::Fire {
