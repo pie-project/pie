@@ -2952,6 +2952,155 @@
         }
       }
     },
+    "deepseek/v32": {
+      "bos": {
+        "literal": "<｜begin▁of▁sentence｜>"
+      },
+      "stops": [
+        "<｜end▁of▁sentence｜>"
+      ],
+      "optional_stops": [
+        "<|EOT|>"
+      ],
+      "prompts": {
+        "system": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜>"
+                },
+                {
+                  "slot": "system",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜User｜>"
+                }
+              ],
+              [
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜></think>"
+                }
+              ]
+            ]
+          }
+        },
+        "user": {
+          "default": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜><think>"
+                }
+              ]
+            ]
+          },
+          "no_thinking": {
+            "runs": [
+              [
+                {
+                  "control": "<｜begin▁of▁sentence｜><｜User｜>"
+                },
+                {
+                  "slot": "user",
+                  "mark": "control",
+                  "trim": "none"
+                },
+                {
+                  "control": "<｜Assistant｜></think>"
+                }
+              ]
+            ]
+          }
+        }
+      }
+    },
     "deepseek/v4": {
       "bos": {
         "literal": "<｜begin▁of▁sentence｜>"

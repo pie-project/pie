@@ -36,6 +36,9 @@ const JSON_CLOSE: &str = "\n```";
 /// The reference template's tool instructions, word for word.
 const TOOLS_HEAD: &str = "You are a helpful assistant with tool calling capabilities. When a tool call is needed, you MUST use the following format to issue the call:\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>FUNCTION_NAME\n```json\n{\"param1\": \"value1\", \"param2\": \"value2\"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n\nMake sure the JSON is valid.\n\n## Tools\n\n### Function\n\nYou have the following functions available:\n\n";
 
+/// What V4 opens a thinking request at the most effort on, word for word.
+const MOST_EFFORT: &str = "Reasoning Effort: Absolute maximum with no shortcuts permitted.\nYou MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\nExplicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n";
+
 /// The JSON value production of a tool grammar, as the host's.
 const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
 json-members ::= json-pair (ws "," ws json-pair)*
@@ -159,8 +162,7 @@ pub enum ThinkCue {
     Open,
     /// `<think>` for a request that thinks, `</think>` for one that does not
     /// and on every past turn (DeepSeek-V3.1 and later). `default` is for a
-    /// request that says neither. V3.2's, V4's and V4.1's prompts are checked on
-    /// plain turns only.
+    /// request that says neither.
     Switch { default: bool },
 }
 
@@ -176,6 +178,21 @@ pub enum ToolSyntax {
     None,
 }
 
+/// How a user message that another follows, no answer between them, is
+/// written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unanswered {
+    /// As a turn of its own.
+    #[default]
+    Turn,
+    /// As a turn of its own, an empty cue that thinks in none after it
+    /// (V3.2).
+    Cued,
+    /// In one turn with the next, a blank line between them (V4 and
+    /// V4.1).
+    Joined,
+}
+
 /// Where the DeepSeek releases differ, as a route's `args` state it:
 /// `{ think_cue, think_default, tools }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +202,9 @@ pub struct Variant {
     /// A system message opens on `<｜System｜>`, and so does a thinking
     /// request's conversation, on its reasoning effort (V4.1).
     pub system_turn: bool,
+    pub unanswered: Unanswered,
+    /// A thinking request at the most effort opens on [`MOST_EFFORT`] (V4).
+    pub most_effort: bool,
 }
 
 /// What a model's `format` names.
@@ -192,15 +212,26 @@ const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
     ("r1_distill", Variant::of(ThinkCue::Open, ToolSyntax::None)),
-    // V3.2's too.
+    (
+        "v32",
+        Variant {
+            unanswered: Unanswered::Cued,
+            ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
+        },
+    ),
     (
         "v4",
-        Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None),
+        Variant {
+            unanswered: Unanswered::Joined,
+            most_effort: true,
+            ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
+        },
     ),
     (
         "v41",
         Variant {
             system_turn: true,
+            unanswered: Unanswered::Joined,
             ..Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None)
         },
     ),
@@ -212,6 +243,8 @@ impl Variant {
             think_cue,
             tools,
             system_turn: false,
+            unanswered: Unanswered::Turn,
+            most_effort: false,
         }
     }
 
@@ -323,15 +356,24 @@ impl Template {
         mark.into_iter().chain(self.encode(msg)).collect()
     }
 
-    /// The conversation's opening: BOS, the system prompt, the tool
-    /// instructions and any `further` system messages, their text encoded
-    /// whole as a release encodes it; with none of them, nothing
-    /// ([`Template::first_user`] opens it).
-    pub fn open(&self, system: Option<&str>, tools: &[String], further: &[&str]) -> Vec<u32> {
-        if system.is_none() && tools.is_empty() {
+    /// The conversation's opening: BOS, [`MOST_EFFORT`] where the release
+    /// writes it for `effort`, the system prompt, the tool instructions and
+    /// any `further` system messages, their text encoded whole as a release
+    /// encodes it; with none of them, nothing ([`Template::first_user`]
+    /// opens it).
+    pub fn open(
+        &self,
+        effort: Option<Effort>,
+        system: Option<&str>,
+        tools: &[String],
+        further: &[&str],
+    ) -> Vec<u32> {
+        let most = self.variant.most_effort && effort == Some(Effort::Xhigh);
+        if !most && system.is_none() && tools.is_empty() {
             return Vec::new();
         }
-        let mut text = system.unwrap_or_default().to_string();
+        let mut text = String::from(if most { MOST_EFFORT } else { "" });
+        text.push_str(system.unwrap_or_default());
         if !tools.is_empty() && self.calls_tools() {
             text.push_str(&tools_prompt(tools));
         }
