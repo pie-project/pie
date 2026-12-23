@@ -251,10 +251,12 @@ pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
                 runs,
                 singles,
                 free,
+                lacks,
             }) => Some(RolesError::EngineShort {
                 runs: runs.clone(),
                 singles: *singles,
                 free: *free,
+                lacks: *lacks,
             }),
             _ => None,
         });

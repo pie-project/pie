@@ -484,8 +484,7 @@ impl ResidencyPlanner {
         }
         let kv_out = self.port.device_out();
         let idle = self.port.reclaimable_idle();
-        let (rs_free, rs_total) = self.port.rs_stats();
-        let rs_held = rs_total.sub(rs_free);
+        let rs_held = self.port.rs_held();
         format!(
             "kv: out={kv_out} resident={kv_resident} not_resident={kv_away} idle={idle} \
              unnamed={}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",

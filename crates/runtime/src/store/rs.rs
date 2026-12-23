@@ -2548,6 +2548,19 @@ impl RsStore {
         self.units(held)
     }
 
+    /// What every set and checkpoint holds on the device: where records share
+    /// their room with kv, not what [`Self::capacity`] is past
+    /// [`Self::available`], which others' chunks lower as well.
+    pub fn held_by_all(&self) -> RsUnits {
+        let held: BTreeSet<_> = self
+            .working_sets
+            .iter()
+            .flat_map(|(_, entry)| Self::slots(entry))
+            .filter(|&id| !self.is_host(id))
+            .collect();
+        self.units(held)
+    }
+
     /// The device slots of `working_sets` that a holder outside them shares
     /// too (a checkpoint, kept or still being taken; another set forked from
     /// the same state), each once. A write to one copies it to a fresh slot

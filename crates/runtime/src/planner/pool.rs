@@ -777,6 +777,11 @@ pub trait PoolPort: Send + Sync + 'static {
         free.covers(need) && self.rs_short_chunks(need) == 0
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
+    /// The state every set and checkpoint holds on the device.
+    fn rs_held(&self) -> RsUnits {
+        let (free, total) = self.rs_stats();
+        total.sub(free)
+    }
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
     /// runs it once a demote had nothing to move.
@@ -1487,6 +1492,10 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+
+    fn rs_held(&self) -> RsUnits {
+        self.with_rs(|rs| rs.held_by_all())
     }
 
     fn rs_short_chunks(&self, need: RsUnits) -> u32 {
