@@ -2430,14 +2430,24 @@ mod slab_tests {
                             ));
                         }
                     }
-                    // Every class at its bound, held where the carve's
-                    // growths stay in u32 (a class's growth times the
-                    // widest rows; 2^24 rows past any class's need).
-                    let most = (0..bounds.len())
-                        .filter(|&class| bound(class) < u32::MAX)
-                        .map(|class| u32::MAX / plan.voxel_growth[class].0.max(1))
-                        .fold(1 << 24, u32::min);
-                    let at = super::super::bounded(ladder.clone().at(most), &bounds);
+                    // Every class at its bound, the rung 2^24 rows (past
+                    // any class's need): a class's carve growth, its growth
+                    // times the widest rows over its own, passes u32 there
+                    // (stable_audio's decoder grows a latent 2048 times,
+                    // mimi's a frame 1920), and keeps its ratio.
+                    let seated: Vec<super::super::VoxelClass> = (lanes.classes.iter())
+                        .enumerate()
+                        .filter(|(_, lane)| lane.voxel_rows.is_some())
+                        .map(|(class, _)| super::super::VoxelClass {
+                            class,
+                            growth: (1, 1),
+                            floor: 1,
+                            need: None,
+                            input: String::new(),
+                            read: Vec::new(),
+                        })
+                        .collect();
+                    let at = super::super::bounded(ladder.clone().at(1 << 24), &bounds, &seated);
                     let declined = declined(&budget.clone().with_voxels(at))?;
                     if !declined.is_empty() {
                         return Err(format!(
