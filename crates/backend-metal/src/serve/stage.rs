@@ -3430,6 +3430,8 @@ impl Shell {
             None => None,
         };
         let have = match ports.as_ref().filter(|ports| ports.owns_slots()) {
+            // Its rows land in no cache, so none lies before them.
+            _ if seated.kv_less => 0,
             Some(ports) => {
                 let after = ports.reach(row.rows as usize)?.ok_or_else(|| {
                     Fault::program(
