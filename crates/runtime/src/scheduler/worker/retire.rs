@@ -39,6 +39,70 @@ impl BatchScheduler {
         pending.replace(kept);
     }
 
+    /// Fires held of a process (or a pipeline) that has ended leave their
+    /// batches, and what they queued behind them: each fails unfired, its
+    /// completion settled, so the ended process's teardown, which waits for
+    /// every fire of its pipelines, gives its leases back. A batch that
+    /// keeps others' fires goes again at once (the room may be there now);
+    /// one left empty goes. Whatever is already posted to the card is
+    /// waited for as before.
+    pub(super) fn reject_ended_held(
+        held: &mut Vec<HeldForPlacement>,
+        ended: &HashSet<ProcessId>,
+    ) -> bool {
+        if ended.is_empty() || held.is_empty() {
+            return false;
+        }
+        let gone = |process: Option<ProcessId>, pipeline: Option<ProcessId>| {
+            [process, pipeline]
+                .into_iter()
+                .flatten()
+                .any(|pid| ended.contains(&pid))
+        };
+        const WHY: &str = "process left while its fire was held";
+        let mut moved = false;
+        for batch in held.iter_mut() {
+            let before = batch.requests.len() + batch.later.len();
+            batch.requests.retain(|request| {
+                let keep = !gone(request.process_id, request.pipeline_id);
+                if !keep {
+                    request.completion.reject_unsubmitted(WHY);
+                }
+                keep
+            });
+            batch.later.retain(|item| {
+                let keep = match item {
+                    QueuedItem::Launch(launch) => !gone(launch.process_id, launch.pipeline_id),
+                    QueuedItem::PreLaunchCopy {
+                        process_id,
+                        pipeline_id,
+                        ..
+                    } => !gone(*process_id, *pipeline_id),
+                    _ => true,
+                };
+                if !keep {
+                    match item {
+                        QueuedItem::Launch(launch) => launch.completion.reject_unsubmitted(WHY),
+                        QueuedItem::PreLaunchCopy {
+                            logical_completion, ..
+                        } => logical_completion.reject_unsubmitted(WHY),
+                        _ => {}
+                    }
+                }
+                keep
+            });
+            if batch.requests.len() + batch.later.len() < before {
+                moved = true;
+                batch.room_after = None;
+                batch.held_at = None;
+            }
+        }
+        // A batch whose own fires all left hands what others queued behind
+        // them back to the order: `release_held` posts them.
+        held.retain(|batch| !(batch.requests.is_empty() && batch.later.is_empty()));
+        moved
+    }
+
     pub(super) fn release_held(
         held: &mut Vec<HeldForPlacement>,
         pending: &mut PendingQueue,
