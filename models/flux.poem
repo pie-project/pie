@@ -237,6 +237,7 @@ def flux(c, kv = dtype.bf16):
             # (`enforced`: its release's code refuses a larger one; else it is
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
@@ -270,6 +271,9 @@ SIZES = {
     # FLUX.1 [dev]: a 12B rectified-flow MMDiT, 19 double- and 38 single-stream
     # blocks, guidance-distilled, over CLIP-L and T5-XXL.
     "dev": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 50, "guidance": 3.5},
         largest = LARGEST,
         largest_source = LARGEST_SOURCE,
         layers = 24,
@@ -319,6 +323,9 @@ SIZES = {
     ),
     # FLUX.1 [schnell]: FLUX.1's 12B MMDiT, timestep-distilled to few steps.
     "schnell": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 4},
         largest = LARGEST,
         largest_source = LARGEST_SOURCE,
         layers = 24,

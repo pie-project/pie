@@ -173,6 +173,29 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     })
 }
 
+/// A clip's size: the request's where it names any of it, else its
+/// release's the meta states (`sampling.size`), else the API's default.
+fn clip_size(req: &VideoRequest, stated: crate::Sampling) -> (u32, u32) {
+    match (req.sized, stated.size) {
+        (false, Some(size)) => size,
+        _ => (req.width, req.height),
+    }
+}
+
+/// A clip's step count and guidance: the request's, else its release's
+/// the meta states (`sampling`); no steps either names is a 400, guidance
+/// neither names 1, unguided.
+fn clip_sampling(
+    req: &VideoRequest,
+    stated: crate::Sampling,
+) -> std::result::Result<(u32, f32), ApiError> {
+    let steps = req
+        .steps
+        .or(stated.steps)
+        .ok_or_else(images::steps_required)?;
+    Ok((steps, req.guidance.or(stated.guidance).unwrap_or(1.0)))
+}
+
 /// The latent cells of a clip of `lt` latent frames of `latents` (`size`
 /// pixels a frame): a 400 on `size` past what a `u32` counts.
 fn clip_cells(
@@ -640,8 +663,12 @@ pub async fn generate(
     let (frames, lt) = grid.clip(req.frames)?;
     let model_fps = stated_fps()?;
     let fps = req.fps.or(model_fps).unwrap_or(DEFAULT_FPS);
-    let mut width = (req.width / sc).max(1) * sc;
-    let mut height = (req.height / sc).max(1) * sc;
+    // A clip naming no size is its release's (`sampling.size`), else the
+    // API's default; one naming any of it is as asked.
+    let stated = sampling()?;
+    let (width, height) = clip_size(req, stated);
+    let mut width = (width / sc).max(1) * sc;
+    let mut height = (height / sc).max(1) * sc;
     within_decode(
         lt,
         width,
@@ -655,13 +682,7 @@ pub async fn generate(
     // beside it that are drawn, by the size check before the loop)
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
 
-    let stated = sampling()?;
-    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
-    let steps = req
-        .steps
-        .or(stated_steps)
-        .ok_or_else(images::steps_required)?;
-    let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
+    let (steps, guidance) = clip_sampling(req, stated)?;
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
         model::Guidance::Cfg => guidance != 1.0,
@@ -1039,6 +1060,24 @@ mod tests {
         // (a clip naming none of its size is drawn at what is seated of its
         // default; one naming any of it, as asked)
         assert!(req.sized);
+        // (a request's own size, steps and guidance over its release's)
+        let stated = crate::Sampling {
+            steps: Some(8),
+            guidance: Some(3.0),
+            size: Some((960, 544)),
+        };
+        assert_eq!(clip_size(&req, stated), (640, DEFAULT_SIZE.1));
+        let named = parse(&json!({"prompt": "a", "steps": 4, "guidance": 1.5})).unwrap();
+        assert_eq!(clip_sampling(&named, stated).ok(), Some((4, 1.5)));
+        assert_eq!(clip_size(&named, stated), (960, 544));
+        assert_eq!(
+            clip_sampling(&named, crate::Sampling::default()).ok(),
+            Some((4, 1.5))
+        );
+        let bare = parse(&json!({"prompt": "a"})).unwrap();
+        assert_eq!(clip_sampling(&bare, stated).ok(), Some((8, 3.0)));
+        assert_eq!(clip_size(&bare, crate::Sampling::default()), DEFAULT_SIZE);
+        assert!(clip_sampling(&bare, crate::Sampling::default()).is_err());
         let plain = parse(&json!({"prompt": "an apple", "frames": 81})).unwrap();
         assert_eq!(
             (plain.width, plain.height, plain.sized),

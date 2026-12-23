@@ -562,6 +562,7 @@ def ltx2(c, kv = None):
             # (models/condition_embedders/condition_embedder_ltx2.py:288-318):
             # no pad's row reaches the denoiser.
             "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": 32,
@@ -584,6 +585,9 @@ SIZES = {
     # LTX-2.5: an audio-video DiT with its Gemma 4 12B text encoder and its causal
     # 3D VAE decoder.
     "2p5": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 8, "size": {"width": 960, "height": 544}},
         layers = 48,
         vocab = 0,
         heads = 32,

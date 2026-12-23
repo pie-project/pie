@@ -203,7 +203,7 @@ fn encode(
 struct Sampling {
     steps: Option<u32>,
     guidance: Option<f32>,
-    /// `size`, `{"width", "height"}` in pixels: read by pictures.
+    /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
     size: Option<(u32, u32)>,
 }
 
