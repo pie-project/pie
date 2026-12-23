@@ -1178,6 +1178,12 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = pid;
         None
     }
+    /// Whether every chunk of guest state a shard placed itself is `pid`'s:
+    /// no other process's close, nor one under way, gives any back.
+    fn guest_state_all_of(&self, pid: ProcessId) -> bool {
+        let _ = pid;
+        false
+    }
     /// The chunks the governor's target holds back from state
     /// ([`crate::store::shared::SharedPool::held_back_chunks`]): room only
     /// the target's rise gives. 0 where none is held back.
@@ -1915,6 +1921,12 @@ impl PoolPort for RegistryPool {
 
     fn guest_closes(&self) -> u64 {
         crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.guest_closes())
+    }
+
+    fn guest_state_all_of(&self, pid: ProcessId) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| {
+            tracker.guest_open() <= tracker.guest_chunks_of(pid).unwrap_or(0)
+        })
     }
 
     fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {

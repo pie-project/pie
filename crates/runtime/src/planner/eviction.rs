@@ -985,10 +985,21 @@ impl ResidencyPlanner {
             // its chunks either: they are read as none a move empties.
             let none_lands =
                 || !residents.is_empty() && residents.iter().all(|&pid| !self.victim_room(pid).0);
+            // Nor does a bind not sent above have a step left where all guest
+            // state is its own process's: refused in this very room, whatever
+            // the counts say of it, it is refused again, and nobody is left
+            // to give any back.
+            let refused_here = || {
+                self.waits_at_bind(victims.head) && self.port.guest_state_all_of(victims.head_pid)
+            };
             let tier_full = self.with_inner(|inner| inner.truly_wedged())
                 && !self.port.readers_hold()
                 && !self.waits_on_policy()
-                && (host_short || !unhostable.is_empty() || blocked || none_lands());
+                && (host_short
+                    || !unhostable.is_empty()
+                    || blocked
+                    || none_lands()
+                    || refused_here());
             // Before anyone fails, the device's room after a compaction:
             // where moving chunks stands the head's runs, a compaction is
             // asked and no one fails (the simulation's Metal seed 44: 445
@@ -1017,7 +1028,11 @@ impl ResidencyPlanner {
                 self.note_short(victims.head, 0, 0);
                 return;
             }
-            if tier_full && self.fail_tiers_full(None) {
+            // The bind itself, where no other holds room its failure gives.
+            if tier_full
+                && (self.fail_tiers_full(None)
+                    || refused_here() && self.fail_tiers_full(Some(victims.head_pid)))
+            {
                 return;
             }
             if victims.deficit.pages == 0 {

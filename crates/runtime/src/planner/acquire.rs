@@ -1053,6 +1053,25 @@ impl ResidencyPlanner {
         send
     }
 
+    /// Whether `key` is a bind waiting for its runs, not for idle cache's
+    /// room alone nor for a rung's.
+    pub(super) fn waits_at_bind(&self, key: EntryKey) -> bool {
+        self.with_inner(|inner| {
+            let waiter = inner.queue.get(&inner.locate(key)?)?;
+            Some(matches!(
+                waiter.kind,
+                WaitKind::BindRoom {
+                    rise: None,
+                    idle: None,
+                    served: false,
+                    withdrawn: false,
+                    ..
+                }
+            ))
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether the bind waiting at `key` was refused this very room when
     /// served it ([`super::proc::BindTries`]).
     pub(super) fn bind_refused_here(&self, key: EntryKey, run: u32) -> bool {
