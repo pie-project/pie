@@ -1598,6 +1598,8 @@ impl PreparedLoad<'_> {
             }),
         });
         let clip_rows = crate::voxels::clip_rows(&boot.trace, &compiled);
+        let seated = crate::voxels::seats(&boot.trace, &compiled);
+        crate::voxels::state_seats(&mut boot.trace.inputs, &seated);
         let selections = feeds.selections.len();
         // The activation span: the range's top, the kernel
         // scratch plane, under it each rung's staged regions (a frame in

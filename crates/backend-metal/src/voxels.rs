@@ -29,27 +29,76 @@ pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// The rows a fire of each class reading voxel input `id` carries at most.
+fn reader_rows(trace: &Trace, plan: &CompiledModel, id: u32) -> impl Iterator<Item = u64> {
+    (trace.values.iter().enumerate())
+        .filter(move |(_, decl)| {
+            matches!(decl.def, Def::Input(RuntimeInput::Guest { id: of, .. }) if of == id)
+        })
+        .flat_map(|(at, _)| {
+            let readers = poem_exec::feeds::reader_classes(trace, plan, ValueId(at as u32));
+            voxel_ceilings(&plan.voxel_growth, &readers, plan.max_voxels)
+        })
+        .flatten()
+}
+
 /// Each voxel input's rectangle, in the order of their ids: the most rows a
 /// fire of any class reading it carries, at its own row.
 pub fn clip_rows(trace: &Trace, plan: &CompiledModel) -> Vec<ClipRows> {
     (poem_exec::feeds::voxel_inputs(trace).iter())
-        .map(|input| {
-            let rows = (trace.values.iter().enumerate())
-                .filter(|(_, decl)| {
-                    matches!(decl.def, Def::Input(RuntimeInput::Guest { id, .. }) if id == input.id)
-                })
-                .flat_map(|(at, _)| {
-                    let readers = poem_exec::feeds::reader_classes(trace, plan, ValueId(at as u32));
-                    voxel_ceilings(&plan.voxel_growth, &readers, plan.max_voxels)
-                })
-                .flatten()
-                .max();
-            ClipRows {
-                rows: rows.unwrap_or(1),
-                row_bytes: input.row_bytes(),
-            }
+        .map(|input| ClipRows {
+            rows: reader_rows(trace, plan, input.id).max().unwrap_or(1),
+            row_bytes: input.row_bytes(),
         })
         .collect()
+}
+
+/// Each voxel input's id and the rows every class reading it serves: the
+/// fewest of theirs, for a clip one reads another reads too.
+pub fn seats(trace: &Trace, plan: &CompiledModel) -> Vec<(u32, u64)> {
+    (poem_exec::feeds::voxel_inputs(trace).iter())
+        .filter_map(|input| Some((input.id, reader_rows(trace, plan, input.id).min()?)))
+        .collect()
+}
+
+/// States in `inputs` what `seats` ([`seats`]) serves of each: where a fire
+/// carries fewer rows than a lane of the program's most reads (times the
+/// lanes a pass never cut carries), the most a lane has here, so a guest
+/// reads it and a larger clip is refused by the input's name. An input of no
+/// bound is told its seat.
+pub fn state_seats(inputs: &mut [poem_ir::GuestInput], seats: &[(u32, u64)]) {
+    use poem_ir::RowCount;
+    for &(id, rows) in seats {
+        let Some(input) = inputs.get_mut(id as usize) else {
+            continue;
+        };
+        let lanes = u64::from(input.lanes.unwrap_or(1).max(1));
+        let lane = u32::try_from(rows / lanes).unwrap_or(u32::MAX).max(1);
+        let seated = match input.rows {
+            Some(RowCount::Most(most)) => RowCount::Most(most.min(lane)),
+            Some(RowCount::Unbounded(most)) => {
+                RowCount::Most(most.map_or(lane, |most| most.min(lane)))
+            }
+            Some(RowCount::Tiled { most, tile }) => RowCount::Tiled {
+                most: most.min(lane),
+                tile,
+            },
+            Some(RowCount::MultipleUpTo { multiple, most }) => RowCount::MultipleUpTo {
+                multiple,
+                most: most.min(lane),
+            },
+            _ => continue,
+        };
+        if input.rows != Some(seated) {
+            tracing::info!(
+                input = input.name,
+                stated = ?input.rows,
+                ?seated,
+                "a voxel input is seated below what its program states a lane"
+            );
+            input.rows = Some(seated);
+        }
+    }
 }
 
 /// `budgets` with its unstated voxel ceiling fitted to `room`: a class whose
@@ -145,4 +194,41 @@ pub fn fit(
     }
     budgets.voxels = Some(fitted);
     Ok(budgets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poem_ir::RowCount;
+
+    /// A guest reads what the load seats: a lane's share of the fire, never
+    /// past what the program states.
+    #[test]
+    fn a_seat_under_the_stated_most_is_what_a_guest_reads() {
+        let stated = |rows, lanes| poem_ir::GuestInput {
+            rows: Some(rows),
+            lanes,
+            name: String::new(),
+            grid: None,
+        };
+        let tiled = |most| RowCount::Tiled { most, tile: 300 };
+        let mut inputs = [
+            stated(RowCount::Most(100), None),
+            stated(RowCount::Most(5000), Some(2)),
+            stated(tiled(5000), None),
+            stated(RowCount::Unbounded(None), None),
+            stated(RowCount::Exact(7), None),
+        ];
+        state_seats(&mut inputs, &[0, 1, 2, 3, 4].map(|id| (id, 1000)));
+        assert_eq!(
+            inputs.map(|input| input.rows.unwrap()),
+            [
+                RowCount::Most(100),
+                RowCount::Most(500),
+                tiled(1000),
+                RowCount::Most(1000),
+                RowCount::Exact(7),
+            ]
+        );
+    }
 }
