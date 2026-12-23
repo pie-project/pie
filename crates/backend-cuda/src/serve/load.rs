@@ -732,8 +732,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // the planes its dense gemms decode (bounded by their stated
         // formats), the readout's indices (eight bytes a lane and row), the
         // recurrences' extended run (`store::rs::extended_run_bytes`). The
-        // graph bodies are held apart ([`Baked::bodies_cap`]). The inputs' reserve and the lane
-        // arenas (a few hundred MiB) are laid after the fit from what it
+        // graph bodies are not counted: both plans arm the same bodies, out
+        // of the same room. The inputs' reserve and the lane arenas (a few hundred MiB) are laid after the fit from what it
         // does not know, alike for both plans, and are not counted. The
         // voxel fit's own plan is sized beside them; the uniform plan keeps
         // main's working set, and only what it is compared by drops by
@@ -1839,9 +1839,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // no choice between the fits: a group's ranks take the uniform fit
     // without comparing, each by its own room, as main's ranks do.
     let across = boot.world.size > 1 || boot.expert.size > 1;
-    // (what arming's bodies may take of the pool, where the voxel fit's own
-    // plan is taken beside the uniform one's: [`Baked::bodies_cap`])
-    let bodies_cap = std::cell::Cell::new(None);
     let (tokens, voxels, slots, seated, net_taken, text) = match (own, net_fit) {
         (_, Some((r, net_voxels, net_slots, .., net_seated, _, _, net_text))) if across => {
             tracing::info!(
@@ -1985,13 +1982,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     ))
                 };
                 match lower {
-                    None => {
-                        // (the bodies of a plan taken beside the uniform
-                        // one's are held to what leaves the pool that
-                        // one's cache, within the margin it is compared at)
-                        bodies_cap.set(Some(ours.room.saturating_sub(net::within(main.room))));
-                        (tokens, voxels, slots, seated, false, riding)
-                    }
+                    None => (tokens, voxels, slots, seated, false, riding),
                     Some(lower) => {
                         tracing::warn!(
                             "the voxel fit is not taken: {lower}; this load is served main's fit \
@@ -2200,7 +2191,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     }
     Ok(Baked {
         anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
-        bodies_cap: bodies_cap.get(),
         least,
         netted: net_taken,
         banks_beside: banks > 0,
@@ -2252,7 +2242,6 @@ impl Shell {
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
             anchor_run,
-            bodies_cap,
             least,
             netted,
             banks_beside,
@@ -3569,20 +3558,7 @@ impl Shell {
         shell.lay_workspace()?;
         // Arming is allowed what the fit held the bodies: a record's figure,
         // or all the card has past the least range.
-        let bodies = match bodies_cap {
-            Some(cap) if cap < fitted.bodies => {
-                tracing::info!(
-                    "the graph bodies are held to {} MiB of the {} MiB the fit leaves them: what \
-                     the voxel fit's plan has past the uniform plan's cache; a composition past \
-                     it fires eagerly",
-                    cap >> 20,
-                    fitted.bodies >> 20,
-                );
-                cap
-            }
-            _ => fitted.bodies,
-        };
-        shell.bodies_mem = usize::try_from(bodies).unwrap_or(usize::MAX);
+        shell.bodies_mem = usize::try_from(fitted.bodies).unwrap_or(usize::MAX);
         Ok(Staged {
             shell,
             rank: boot.world.rank,
@@ -3782,12 +3758,6 @@ pub(super) struct Baked {
     /// The run the unfused leg's products are laid at a stream
     /// ([`room::Kernels::anchor_run`]).
     pub(super) anchor_run: u64,
-    /// The most arming's bodies may take where the voxel fit's own plan is
-    /// taken beside the uniform one's: its room past what leaves the pool
-    /// the uniform plan's cache (net of every term both count, its bodies
-    /// held 0), so the bodies spend only what the uniform plan would not
-    /// have had; `None` where the bodies take what the fit leaves them.
-    pub(super) bodies_cap: Option<u64>,
     /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
     /// the inputs as seated fire a lane; 0 for a load seating none.
     pub(super) least: u32,
