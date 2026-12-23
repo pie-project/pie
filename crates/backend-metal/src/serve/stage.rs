@@ -4007,6 +4007,15 @@ impl Shell {
             }
             _ => record.clone(),
         };
+        if state.is_empty() && self.stateful.contains(row.class as usize) {
+            return Err(Fault::program(
+                "serve::rs",
+                format!(
+                    "lane {source} reads recurrent state and names the null record, which holds \
+                     no lane's state"
+                ),
+            ));
+        }
         *state_top = state
             .iter()
             .map(|&id| id.saturating_add(1))

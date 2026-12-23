@@ -1581,27 +1581,17 @@ impl Pools {
 
     /// A lane's record as kernels address it, one physical id a piece:
     /// `refs` (slot refs of the fixed shape, a piece each), or seat
-    /// `seat`'s record. The null record (ref 0 a piece), a lane's that
-    /// carries no state, has none.
+    /// `seat`'s record. The null record has none.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
         }
         let pieces = self.layout.pieces;
         match refs {
-            Some(refs) if refs.iter().all(|&r| r == 0) => Ok(Vec::new()),
-            Some(refs) => {
-                if refs.len() != pieces as usize {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "a record named by {} slot refs, where this pool's records are {pieces} \
-                             pieces",
-                            refs.len()
-                        ),
-                    });
-                }
-                refs.iter().map(|&r| self.physical(FIXED, r)).collect()
-            }
+            Some(refs) => stated(refs, pieces)?
+                .iter()
+                .map(|&r| self.physical(FIXED, r))
+                .collect(),
             None => {
                 let fixed = *self.shape(FIXED)?;
                 (0..pieces)
@@ -3419,6 +3409,36 @@ impl Pools {
                 .flatten()
                 .any(|slot| seats.contains(&(slot / cache.shape.per_chunk.max(1))))
         })
+    }
+}
+
+/// The slot refs a lane states its record by, one for each of `pieces`; none
+/// of the null record's (ref 0 a piece), a lane's that carries no state.
+fn stated(refs: &[u32], pieces: u32) -> Result<&[u32]> {
+    if refs.len() != pieces as usize {
+        return Err(Fault::Unbound {
+            what: format!(
+                "a record named by {} slot refs, where this pool's records are {pieces} pieces",
+                refs.len()
+            ),
+        });
+    }
+    Ok(if refs.iter().all(|&r| r == 0) {
+        &[]
+    } else {
+        refs
+    })
+}
+
+#[cfg(test)]
+mod record_tests {
+    /// The null record names no slot; a record of no refs is no null record.
+    #[test]
+    fn a_record_is_stated_whole_or_null() {
+        assert_eq!(super::stated(&[3, 0], 2).unwrap(), [3, 0]);
+        assert!(super::stated(&[0, 0], 2).unwrap().is_empty());
+        assert!(super::stated(&[], 2).is_err());
+        assert!(super::stated(&[0], 2).is_err());
     }
 }
 
