@@ -4712,7 +4712,7 @@ fn activation_rungs(
         }
     }
     rungs.push((max, compiled.arena.clone()));
-    Ok(rungs)
+    Ok(crate::arena::ascending(rungs))
 }
 
 /// `f` under an autorelease pool of its own on Apple: what it autoreleases
