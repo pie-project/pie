@@ -436,6 +436,7 @@ impl Layout {
             chunk_bytes: self.chunk_bytes,
             total_chunks: self.total_chunks,
             segment_chunks: self.segment_chunks,
+            run_chunks: 0,
             segments: SegmentFacts {
                 committed: if growth == Growth::Fixed {
                     segments

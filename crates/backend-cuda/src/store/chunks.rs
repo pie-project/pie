@@ -1099,6 +1099,7 @@ impl Chunks {
             chunk_bytes: layout.chunk_bytes,
             total_chunks: total,
             segment_chunks: layout.segment_chunks,
+            run_chunks: 0,
             segments: SegmentFacts {
                 committed: if flat { max } else { self.committed_segments() },
                 max,

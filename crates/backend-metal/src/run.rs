@@ -2424,8 +2424,8 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            // Each voxel input its own rectangle, as wide as the widest
-            // voxel input row; each read at its own width and element.
+            // Each voxel input its own rectangle, read at its own width and
+            // element.
             Def::Input(RuntimeInput::Guest {
                 id,
                 axis: poem_ir::InputAxis::Voxel,

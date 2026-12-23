@@ -322,9 +322,10 @@ SIZES = {
         eps = 1e-6,
         audio_mels = 128,
         audio_chunk = 100,
-        # The chunks one convolution pass takes: its release's `config.json`
-        # `"conv_chunksize": 500`.
-        audio_conv_chunks = 500,
+        # The chunks one convolution pass takes, each convolved alone: half a
+        # minute. (Its release's `"conv_chunksize": 500` answers the same and
+        # holds seventeen times the memory.)
+        audio_conv_chunks = 30,
         # The longest clip one pass hears, in seconds: its release's
         # `qwen_asr/inference/utils.py` `MAX_ASR_INPUT_SECONDS = 1200`.
         largest = 1200,
@@ -351,9 +352,10 @@ SIZES = {
         eps = 1e-6,
         audio_mels = 128,
         audio_chunk = 100,
-        # The chunks one convolution pass takes: its release's `config.json`
-        # `"conv_chunksize": 500`.
-        audio_conv_chunks = 500,
+        # The chunks one convolution pass takes, each convolved alone: half a
+        # minute. (Its release's `"conv_chunksize": 500` answers the same and
+        # holds seventeen times the memory.)
+        audio_conv_chunks = 30,
         # The longest clip one pass hears, in seconds: its release's
         # `qwen_asr/inference/utils.py` `MAX_ASR_INPUT_SECONDS = 1200`.
         largest = 1200,

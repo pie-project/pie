@@ -4,6 +4,18 @@ using namespace metal;
 
 #include "../prim/kv_page.h"
 
+// The head width of a launch no kernel is stamped at: the next stamp up runs
+// it, its rows this wide and every element past it zero. Undefined, a head is
+// its stamp's width.
+constant uint sdpa_fc_head [[function_constant(14)]];
+constant bool sdpa_narrow = is_function_constant_defined(sdpa_fc_head);
+template <int D> METAL_FUNC size_t sdpa_head() {
+  return sdpa_narrow ? size_t(sdpa_fc_head) : size_t(D);
+}
+METAL_FUNC bool sdpa_in_head(uint element) {
+  return !sdpa_narrow || element < sdpa_fc_head;
+}
+
 METAL_FUNC void sdpa_online_update(
     float score, thread float& max_score, thread float& sum_exp_score,
     thread float& history_scale, thread float& score_scale) {
@@ -136,7 +148,7 @@ inline void sdpa_paged_decode_body(
   k_pages = pie_kv_plane(k_pages, kv.k_offset);
   v_pages = pie_kv_plane(v_pages, kv.v_offset);
   constexpr size_t kv_unit = PACKED ? 1 : sizeof(T);
-  constexpr size_t kv_head_width = PACKED ? size_t(sdpa_kv_u4_bytes<D>()) : size_t(D);
+  const size_t kv_head_width = PACKED ? size_t(sdpa_kv_u4_bytes<D>()) : sdpa_head<D>();
   // A page and a row are each under 4 GiB: a cell is a 32x32 -> 64-bit
   // product (the page's start) plus a 32-bit offset into the page, not a
   // 64-bit product a token.
@@ -168,11 +180,14 @@ inline void sdpa_paged_decode_body(
       FAST_FULL ? 0 : ((extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0);
   const int page_base  = int(kv_page_indptr[r]);
 
-  queries += (size_t(row) * n_q_heads + q_batch_head_idx) * D + simd_lid * qk_per_thread;
-  out     += (size_t(row) * n_q_heads + q_batch_head_idx) * V;
+  queries += (size_t(row) * n_q_heads + q_batch_head_idx) * sdpa_head<D>() + simd_lid * qk_per_thread;
+  out     += (size_t(row) * n_q_heads + q_batch_head_idx) * sdpa_head<V>();
   if constexpr (BN == 32) out += simd_gid * v_per_thread;
 
-  for (int i = 0; i < qk_per_thread; i++) q[i] = static_cast<U>(scale) * queries[i];
+  const uint qk_at = simd_lid * qk_per_thread;
+  const uint v_at = simd_lid * v_per_thread;
+  for (int i = 0; i < qk_per_thread; i++)
+    q[i] = sdpa_in_head(qk_at + i) ? static_cast<U>(scale) * queries[i] : U(0);
   for (int i = 0; i < v_per_thread; i++) o[i] = 0;
 
   U rel_tau = 1;
@@ -213,11 +228,11 @@ inline void sdpa_paged_decode_body(
                       sdpa_kv_u4_scale(vblk, nib), v);
     } else {
       const device T* kptr = pie_page(k_pages, page, k_page, kv_unit) + kcell +
-                             size_t(kv_head_idx) * D + simd_lid * qk_per_thread;
+                             size_t(kv_head_idx) * sdpa_head<D>() + qk_at;
       const device T* vptr = pie_page(v_pages, page, v_page, kv_unit) + vcell +
-                             size_t(kv_head_idx) * D + simd_lid * v_per_thread;
-      for (int j = 0; j < qk_per_thread; j++) k[j] = kptr[j];
-      for (int j = 0; j < v_per_thread; j++) v[j] = static_cast<U>(vptr[j]);
+                             size_t(kv_head_idx) * sdpa_head<V>() + v_at;
+      for (int j = 0; j < qk_per_thread; j++) k[j] = sdpa_in_head(qk_at + j) ? U(kptr[j]) : U(0);
+      for (int j = 0; j < v_per_thread; j++) v[j] = sdpa_in_head(v_at + j) ? U(vptr[j]) : U(0);
     }
     U score = 0;
     for (int j = 0; j < qk_per_thread; j++) score += q[j] * k[j];
@@ -338,7 +353,8 @@ inline void sdpa_paged_decode_body(
     }
 
     if (simd_lid == 0)
-      for (int i = 0; i < v_per_thread; i++) out[i] = static_cast<T>(o[i]);
+      for (int i = 0; i < v_per_thread; i++)
+        if (sdpa_in_head(simd_gid * v_per_thread + i)) out[i] = static_cast<T>(o[i]);
   } else {
     if (simd_gid == 0) {
       const U lane_max = simd_lid < BN ? max_scores[simd_lid] : NEG_INF;
@@ -371,8 +387,8 @@ inline void sdpa_paged_decode_body(
         for (int s = 0; s < BN; ++s)
           acc += outputs[s * BD + simd_lid] * factors[s];
         const U denom = final_sum[0];
-        out[simd_lid * v_per_thread + i] =
-            static_cast<T>(denom == 0 ? acc : acc / denom);
+        if (sdpa_in_head(v_at + i))
+          out[v_at + i] = static_cast<T>(denom == 0 ? acc : acc / denom);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -730,7 +746,7 @@ inline void sdpa_paged_tiled_body(
   k_pages = pie_kv_plane(k_pages, kv.k_offset);
   v_pages = pie_kv_plane(v_pages, kv.v_offset);
   constexpr size_t kv_unit = PACKED ? 1 : sizeof(T);
-  constexpr size_t kv_head_width = PACKED ? size_t(sdpa_kv_u4_bytes<D>()) : size_t(D);
+  const size_t kv_head_width = PACKED ? size_t(sdpa_kv_u4_bytes<D>()) : sdpa_head<D>();
   const size_t k_page = size_t(kv.k_page) / kv_unit;
   const size_t v_page = size_t(kv.v_page) / kv_unit;
   const size_t k_row = size_t(n_kv_heads) * kv_head_width;
@@ -756,19 +772,22 @@ inline void sdpa_paged_tiled_body(
   const bool live     = row < n_rows;
   const uint lid      = simd_gid * 32u + simd_lid;
 
+  const uint lane_at  = simd_lid * per_lane;
+
   thread U q[per_lane];
   thread U o[per_lane];
   for (int i = 0; i < per_lane; i++) o[i] = 0;
   if (live) {
     const device T* qp =
         queries + (q_row_pitch > 0 ? size_t(row) * size_t(q_row_pitch)
-                                  : size_t(row) * size_t(n_q_heads) * size_t(D)) +
-        size_t(q_head) * size_t(D) + simd_lid * per_lane;
-    for (int i = 0; i < per_lane; i++) q[i] = static_cast<U>(scale) * static_cast<U>(qp[i]);
+                                  : size_t(row) * size_t(n_q_heads) * sdpa_head<D>()) +
+        size_t(q_head) * sdpa_head<D>() + simd_lid * per_lane;
+    for (int i = 0; i < per_lane; i++)
+      q[i] = sdpa_in_head(lane_at + i) ? static_cast<U>(scale) * static_cast<U>(qp[i]) : U(0);
 
     if (KEY_PER_LANE) {
       for (int i = 0; i < per_lane; i++)
-        qtile[simd_gid * D + simd_lid * per_lane + i] = qp[i];
+        qtile[simd_gid * D + lane_at + i] = sdpa_in_head(lane_at + i) ? qp[i] : T(0);
     }
   } else {
     for (int i = 0; i < per_lane; i++) q[i] = 0;
@@ -861,8 +880,9 @@ inline void sdpa_paged_tiled_body(
           ktile[kk * kstride + d] = static_cast<T>(kdq);
           vtile[e] = static_cast<T>(vdq);
         } else {
-          ktile[kk * kstride + d] = pie_page_word_at(k_pages, kcell)[d];
-          vtile[e] = pie_page_word_at(v_pages, vcell)[d];
+          const bool in_head = sdpa_in_head(uint(d));
+          ktile[kk * kstride + d] = in_head ? pie_page_word_at(k_pages, kcell)[d] : T(0);
+          vtile[e] = in_head ? pie_page_word_at(v_pages, vcell)[d] : T(0);
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -965,11 +985,11 @@ inline void sdpa_paged_tiled_body(
 
   device T* op = out +
                  (o_row_pitch > 0 ? size_t(row) * size_t(o_row_pitch)
-                                  : size_t(row) * size_t(n_q_heads) * size_t(V)) +
-                 size_t(q_head) * size_t(V) + simd_lid * per_lane;
+                                  : size_t(row) * size_t(n_q_heads) * sdpa_head<V>()) +
+                 size_t(q_head) * sdpa_head<V>() + simd_lid * per_lane;
   for (int j = 0; j < per_lane; j++) {
     const U x = o[j] * orescale;
-    op[j] = static_cast<T>(sum_exp_score == 0 ? x : x / sum_exp_score);
+    if (sdpa_in_head(lane_at + j)) op[j] = static_cast<T>(sum_exp_score == 0 ? x : x / sum_exp_score);
   }
 }
 

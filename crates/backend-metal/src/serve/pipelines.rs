@@ -216,7 +216,24 @@ impl Shell {
             })?;
         }
         self.pipelines.seal();
+        if !self.feeds.inputs.is_empty() {
+            tracing::info!(
+                "the kernels of the classes guest inputs feed build in the first fire that meets \
+                 them: only a request shapes their clips"
+            );
+        }
         Ok(())
+    }
+
+    /// Whether a lane of `word` runs in a class that reads a guest input: a
+    /// lane the walk, which feeds none, cannot fire.
+    pub(super) fn fed(&self, word: u64) -> bool {
+        (self.compiled.classes.class_of(word)).is_some_and(|class| {
+            self.feeds
+                .inputs
+                .iter()
+                .any(|(_, readers)| readers.contains(class))
+        })
     }
 
     /// Fires refused for an unbuilt pipeline since the last call.
@@ -491,6 +508,9 @@ impl Shell {
                     .iter()
                     .filter(|(_, scores, _)| !scores || octaves.contains(&rung))
                 {
+                    if self.fed(word(rows, form)) {
+                        continue;
+                    }
                     for verb in verbs_of(shape.treatment) {
                         let key = (rung, rows, reads, form, verb);
                         if fired.insert(key) {

@@ -28,6 +28,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 }
 
 mod a_catalog_load_times_no_dense_curve;
+mod a_convolution_answers_its_host_reference;
 mod a_grid_tap_answers_the_host_reference;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
@@ -35,6 +36,7 @@ mod a_scattered_pool_serves_the_same_logits;
 mod a_segment_pool_answers_the_host_reference;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
 mod an_airborne_pass_samples_its_own_row;
+mod an_attention_over_spans_answers_its_host_reference;
 mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;
 mod an_operator_declared_adapter_is_refused;
 mod common;

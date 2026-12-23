@@ -62,6 +62,10 @@ pub struct ChunkFacts {
     /// `state chunks + act_chunks(rung) <= total_chunks`.
     pub total_chunks: u32,
     pub segment_chunks: u32,
+    /// The chunks a run of adjacent chunks may lie across: whole segments of
+    /// one buffer the engine binds, chunk 0 the first's. 0: a segment's.
+    #[serde(default)]
+    pub run_chunks: u32,
     pub segments: SegmentFacts,
     /// Chunks the runtime never hands out, lowest ids first; chunk 0 is
     /// always [`Reserved::Null`].

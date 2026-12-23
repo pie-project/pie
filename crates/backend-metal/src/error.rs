@@ -181,6 +181,12 @@ pub enum Fault {
     /// fire's activation under the device's allowance: the load's fit.
     FitShort(engine::chunk::FitShort),
 
+    /// No rung's span lies in one buffer: the narrowest is `over` bytes past.
+    SpanPast {
+        over: u64,
+        why: String,
+    },
+
     /// The device budget does not hold the load (`engine::Error::DoesNotFit`):
     /// `needed` bytes beside the weights that stay on the device, against
     /// the `room` the budget leaves.
@@ -504,7 +510,7 @@ impl fmt::Display for Fault {
                  than compiled while serving"
             ),
             Self::FitShort(short) => write!(f, "{short}"),
-            Self::DoesNotFit { why, .. } => write!(f, "{why}"),
+            Self::SpanPast { why, .. } | Self::DoesNotFit { why, .. } => write!(f, "{why}"),
         }
     }
 }

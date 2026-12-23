@@ -1451,9 +1451,13 @@ def _metal_modulate_bf16(call, dev):
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     m_width = (2 if form == 0 else 1) * w
     has_lanes = call.has("lane_of_row")
+    # The vectors ride f32 where the pattern binds them so, else the rows' bf16.
+    entry = {dtype.f32: "modulate_bfloat16_f32", dtype.bf16: "modulate_bfloat16"}.get(call.dtype("m"))
+    if entry == None:
+        return None
     return launch(
         source = "modulate.metal",
-        entry = "modulate_bfloat16",
+        entry = entry,
         grid = _cols_bounded(w, _rows(call))[0],
         block = _cols_bounded(w, _rows(call))[1],
         args = [

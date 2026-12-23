@@ -277,29 +277,14 @@ impl ChannelShape {
         held::ring_slots(self.cell_count(), self.cell_stride() as u64, slot_bytes)
     }
 
-    /// Zeroed cells for this ring in `slots`, the `Channel` slot refs the
-    /// runtime took for it. A ring whose cells pass a slot lies in one run,
-    /// which lies in one chunk: a ring past that is refused, never held
-    /// beside the pool.
-    pub fn cells(&self, pools: &Pools, slots: &[u32]) -> Result<Cells> {
+    /// Zeroed cells for this ring where the runtime placed it: its
+    /// `Channel` slots, or the run of chunks of one larger than a chunk.
+    pub fn cells(&self, pools: &Pools, ring: &engine::RingSlots) -> Result<Cells> {
         let stride = self.cell_stride() as u64;
-        let slot = pools.slot_bytes(CHANNEL)?;
-        let per_chunk = pools.slots_per_chunk(CHANNEL)?;
-        let fits = self.ring_slots(slot).is_some()
-            || held::ring_run(self.cell_count(), stride, slot, per_chunk).is_some();
-        if fits {
-            return Cells::pooled(pools, CHANNEL, slots, self.cell_count(), stride);
+        match ring.chunks {
+            Some(chunks) => Cells::in_chunks(pools, chunks, self.cell_count(), stride),
+            None => Cells::pooled(pools, CHANNEL, &ring.slots, self.cell_count(), stride),
         }
-        Err(Fault::program(
-            "program::launch",
-            format!(
-                "a ring of {} cells of {stride} bytes: its cells pass a {slot}-byte channel slot, \
-                 so it lies in one run of adjacent slots, and the run's {} bytes pass a chunk \
-                 of {per_chunk} slots; declare fewer cells or a smaller cell",
-                self.cell_count(),
-                self.cell_count() * stride,
-            ),
-        ))
     }
 }
 
@@ -313,7 +298,7 @@ pub struct Rings {
 }
 
 impl Rings {
-    /// `rings`: the `Channel` slots the runtime took for each ring this
+    /// `rings`: where the runtime placed each ring this
     /// instance holds itself, by channel.
     pub fn allocate(
         shapes: &[ChannelShape],
@@ -346,11 +331,12 @@ impl Rings {
                 shared.push(Some(Arc::clone(ring)));
                 continue;
             }
-            let slots = rings
+            let none = engine::RingSlots::default();
+            let ring = rings
                 .iter()
                 .find(|ring| ring.channel as usize == channel)
-                .map_or(&[][..], |ring| ring.slots.as_slice());
-            own.push(Some(shape.cells(pools, slots)?));
+                .unwrap_or(&none);
+            own.push(Some(shape.cells(pools, ring)?));
             shared.push(None);
         }
         Ok(Rings {
@@ -385,7 +371,7 @@ impl Rings {
                         ),
                     )
                 })?;
-            cells.retarget(pools, &ring.slots)?;
+            cells.retarget(pools, ring)?;
         }
         Ok(())
     }

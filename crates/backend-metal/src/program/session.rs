@@ -77,6 +77,9 @@ pub struct Pooled<'a> {
     pub pools: &'a Pools,
     /// `Instance` slot refs for its bind-time tables.
     pub instance: &'a [u32],
+    /// The run of chunks its tables lie in instead, where they are larger
+    /// than one (`engine::InstanceBinding::instance_chunks`).
+    pub chunks: Option<(u32, u32)>,
     /// `Channel` slot refs for the rings it holds itself.
     pub rings: &'a [engine::program::RingSlots],
 }
@@ -459,7 +462,13 @@ impl Session {
         let rings = Rings::allocate(&shapes, adopted, pooled.pools, pooled.rings)?;
         let sizes = Session::table_sizes(compiled, shapes.len(), rows, capture, beam, set_count);
         let tables_run = TableLayout::of(&sizes, pooled.pools.slot_bytes(INSTANCE)?).run;
-        let mut tables = Tables::pooled(pooled.pools, INSTANCE, pooled.instance, &sizes)?;
+        let mut tables = Tables::pooled(
+            pooled.pools,
+            INSTANCE,
+            pooled.instance,
+            pooled.chunks,
+            &sizes,
+        )?;
         let cursors = vec![Cursor { head: 0, tail: 0 }; shapes.len()];
 
         let mut sets = Vec::with_capacity(set_count.max(MIN_SETS));

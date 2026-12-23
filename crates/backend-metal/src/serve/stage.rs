@@ -638,17 +638,30 @@ impl Shell {
                 let (row, held) = row_of(at, output.decl.readout)?;
                 (at_row(u64::from(row)), width, dtype, width, held)
             }
-            poem_ir::InputAxis::Voxel if output.grid.is_some() => {
-                let (offset, width, dtype) = self.grid_seat(prepared, at, out)?;
-                (offset, width, dtype, width, Self::lane_voxels(prepared, at))
+            // An output on a scaled voxel axis (a decoder's pixels) holds its
+            // lane's voxels at its own scale.
+            poem_ir::InputAxis::Voxel => {
+                let shape = match self.trace.values.get(output.values[0].0 as usize) {
+                    Some(poem_ir::ValueDecl {
+                        ty: poem_ir::Ty::Tensor { shape, .. },
+                        ..
+                    }) => shape.first(),
+                    _ => None,
+                };
+                let (num, den) = shape.and_then(|dim| dim.voxel_scale()).unwrap_or((1, 1));
+                let (first, held) = poem_ir::value::scaled_span(
+                    num,
+                    den,
+                    Self::first_voxel(prepared, at),
+                    Self::lane_voxels(prepared, at),
+                );
+                let seat = if output.grid.is_some() {
+                    self.grid_seat(prepared, at, out)?.0
+                } else {
+                    at_row(u64::from(first))
+                };
+                (seat, width, dtype, width, held)
             }
-            poem_ir::InputAxis::Voxel => (
-                at_row(u64::from(Self::first_voxel(prepared, at))),
-                width,
-                dtype,
-                width,
-                Self::lane_voxels(prepared, at),
-            ),
         })
     }
 
@@ -1851,10 +1864,27 @@ impl Shell {
             table
         };
 
-        let readouts_ceiling = poem_compiler::arena::readouts_ceiling(&self.budgets.tokens);
+        // Readout rows are gathered into the readouts-carved plane; a row or
+        // voxel output is read off a tokens-shaped plane and is bounded by
+        // the fire's own rows.
+        let budget = &self.budgets.tokens;
+        let plane = poem_compiler::arena::readouts_ceiling(budget);
+        let readouts_ceiling = composition
+            .lanes()
+            .iter()
+            .filter(|row| readout_count[row.source as usize] > 0)
+            .map(|row| match self.readback(row.class as usize) {
+                Some(out) if out.decl.readout => (self.compiled.arena)
+                    .readout_ceiling_of(out.values[0])
+                    .unwrap_or(plane),
+                None if self.outputs.iter().any(|out| out.decl.readout) => plane,
+                _ => u64::from(budget.max_tokens),
+            })
+            .min()
+            .unwrap_or(plane);
         if readout_rows.len() as u64 > readouts_ceiling {
             return Err(Fault::Ceiling {
-                what: "rows one fire reads logits for",
+                what: "rows one fire reads out through its readout plane",
                 need: readout_rows.len() as u64,
                 have: readouts_ceiling,
             });
@@ -1863,6 +1893,8 @@ impl Shell {
             .as_ref()
             .map_or(0, |staged| staged.bytes.len() as u64);
         self.touch_staged(arm, rows, lane_count, mask_bytes)?;
+        let fed = lanes.iter().any(|seated| self.fed(seated.lane.word));
+        self.pipelines.admit_new(fed);
         let bound = self.inputs[self.arena.current()][arm].write(
             &self.handles,
             &crate::inputs::Fire {

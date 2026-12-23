@@ -1249,6 +1249,7 @@ impl SharedPool {
             chunk_bytes: facts.chunk_bytes,
             total_chunks: facts.total_chunks,
             segment_chunks: facts.segment_chunks,
+            run_chunks: facts.run_chunks,
             committed_segments: facts.segments.committed,
             reserved_chunks: reserved,
             shapes,

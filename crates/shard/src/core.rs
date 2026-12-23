@@ -1174,9 +1174,11 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                                 self.emit(event);
                             }
                             return Err(match &guest_need_read {
-                                Some(need) if takes_guest => {
-                                    guest_short(err, need, self.vm_pool.free_chunks_below_limit())
-                                }
+                                Some(need) if takes_guest => guest_short(
+                                    err,
+                                    need.asked(self.vm_pool.safe_state_chunks_capacity()),
+                                    self.vm_pool.free_chunks_below_limit(),
+                                ),
                                 _ => err,
                             });
                         }
@@ -1275,25 +1277,21 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
 }
 
 /// A guest take refused short of room (`Exhausted` of "chunks", or of a
-/// run of them) is refused for `need`, all its batch's guest takes open at
-/// most in the shape they lay it ([`Error::GuestShort`]), not the part it
+/// run of them) is refused for all its batch's guest takes open at most
+/// ([`GuestNeed::asked`], [`Error::GuestShort`]), not the part it
 /// stopped at: the parts taken before that went back with the refusal, and
 /// the runtime waits for the whole bind's room before it sends it again.
 /// Room for the part alone stands at once and is short again at the next
 /// part; room counted in single chunks stands where a run does not. `free`:
 /// the chunks free after the refusal. Any other refusal stands as it is.
-fn guest_short(err: Error, need: &GuestNeed, free: u32) -> Error {
+fn guest_short(err: Error, (runs, singles): (Vec<(u32, u32)>, u32), free: u32) -> Error {
     match err {
         Error::Exhausted {
             resource: "chunks" | "contiguous_chunks",
             ..
-        } if !need.is_empty() => Error::GuestShort {
-            runs: need
-                .runs
-                .iter()
-                .map(|(&run, &pieces)| (run, pieces))
-                .collect(),
-            singles: need.singles,
+        } if singles > 0 || !runs.is_empty() => Error::GuestShort {
+            runs,
+            singles,
             free,
         },
         err => err,
@@ -1485,25 +1483,25 @@ mod tests {
                 runs,
                 singles,
                 free,
-            } = super::guest_short(short(resource), &need, 4)
+            } = super::guest_short(short(resource), need.asked(8), 4)
             else {
                 panic!("a guest refusal of {resource}");
             };
             assert_eq!((runs, singles, free), (vec![(3, 2)], 2, 4));
         }
         assert!(matches!(
-            super::guest_short(short("kv_pages"), &need, 4),
+            super::guest_short(short("kv_pages"), need.asked(8), 4),
             Error::Exhausted {
                 resource: "kv_pages",
                 ..
             }
         ));
         assert!(matches!(
-            super::guest_short(short("chunks"), &GuestNeed::default(), 4),
+            super::guest_short(short("chunks"), GuestNeed::default().asked(8), 4),
             Error::Exhausted { .. }
         ));
         assert!(matches!(
-            super::guest_short(Error::Invalid("no".into()), &need, 4),
+            super::guest_short(Error::Invalid("no".into()), need.asked(8), 4),
             Error::Invalid(_)
         ));
     }

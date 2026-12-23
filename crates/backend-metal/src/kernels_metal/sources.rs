@@ -41,6 +41,14 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/q8_mpp.metal")),
     ),
     (
+        "attn/ragged_mpp.metal",
+        include_str!(concat!(source_root!(), "/attn/ragged_mpp.metal")),
+    ),
+    (
+        "attn/ragged_span.h",
+        include_str!(concat!(source_root!(), "/attn/ragged_span.h")),
+    ),
+    (
         "attn/sdpa_nax.metal",
         include_str!(concat!(source_root!(), "/attn/sdpa_nax.metal")),
     ),
@@ -79,6 +87,14 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "conv/conv3d.metal",
         include_str!(concat!(source_root!(), "/conv/conv3d.metal")),
+    ),
+    (
+        "conv/conv3d_mpp.metal",
+        include_str!(concat!(source_root!(), "/conv/conv3d_mpp.metal")),
+    ),
+    (
+        "conv/conv_tap.h",
+        include_str!(concat!(source_root!(), "/conv/conv_tap.h")),
     ),
     (
         "conv/grid.h",

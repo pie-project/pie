@@ -81,7 +81,8 @@ impl DispatchFused for Run<'_> {
                 "fused.softcap" => {
                     let x = self.tensor(call.req_in(0)).map_err(crate::error::kernel)?;
                     let cap = call.attr(0).as_f32();
-                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap);
+                    let y = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
+                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap, y);
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -921,34 +922,41 @@ impl Run<'_> {
                     });
                 }
                 let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
-                if self.try_conv_primitive(
-                    "conv.conv3d",
-                    vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)],
-                    vec![Some(*y)],
-                    vec![
-                        poem_ir::BoundAttr::U32(k[0]),
-                        poem_ir::BoundAttr::U32(k[1]),
-                        poem_ir::BoundAttr::U32(k[2]),
-                        poem_ir::BoundAttr::U32(stride[0]),
-                        poem_ir::BoundAttr::U32(stride[1]),
-                        poem_ir::BoundAttr::U32(stride[2]),
-                        poem_ir::BoundAttr::U32(pad[0]),
-                        poem_ir::BoundAttr::U32(pad[1]),
-                        poem_ir::BoundAttr::U32(pad[2]),
-                        poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
-                        poem_ir::BoundAttr::U32(dilation[0]),
-                        poem_ir::BoundAttr::U32(dilation[1]),
-                        poem_ir::BoundAttr::U32(dilation[2]),
-                        poem_ir::BoundAttr::Bool(*depthwise),
-                        poem_ir::BoundAttr::Bool(true),
-                    ],
-                    bases,
-                )? {
+                // The tensor-op form is the host's: a manifest knows no GPU's.
+                let (c_in, c_out) = (self.tensor(*x)?.width, self.tensor(*y)?.width);
+                let tensor_ops =
+                    conv::conv3d::mpp_tile(self.tuning(), c_in, c_out, *depthwise).is_some();
+                if !tensor_ops
+                    && self.try_conv_primitive(
+                        "conv.conv3d",
+                        vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(k[0]),
+                            poem_ir::BoundAttr::U32(k[1]),
+                            poem_ir::BoundAttr::U32(k[2]),
+                            poem_ir::BoundAttr::U32(stride[0]),
+                            poem_ir::BoundAttr::U32(stride[1]),
+                            poem_ir::BoundAttr::U32(stride[2]),
+                            poem_ir::BoundAttr::U32(pad[0]),
+                            poem_ir::BoundAttr::U32(pad[1]),
+                            poem_ir::BoundAttr::U32(pad[2]),
+                            poem_ir::BoundAttr::Bool(*causal_t),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(dilation[0]),
+                            poem_ir::BoundAttr::U32(dilation[1]),
+                            poem_ir::BoundAttr::U32(dilation[2]),
+                            poem_ir::BoundAttr::Bool(*depthwise),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                        bases,
+                    )?
+                {
                     return Ok(());
                 }
                 conv::conv3d::conv3d(
                     self.ctx(),
+                    self.tuning(),
                     self.tensor(*x)?,
                     self.tensor(*grid)?,
                     self.tensor(*w)?,
@@ -1290,15 +1298,27 @@ impl Run<'_> {
 impl poem_exec::DispatchProbe for Run<'_> {
     fn probe(&mut self, node: &poem_ir::Node) {
         use poem_ir::Operands as _;
-        if !crate::diag::on().nan_check {
-            return;
+        if crate::diag::on().nan_check {
+            let mut outs: Vec<poem_ir::ValueId> = Vec::new();
+            node.op.outputs(&mut outs);
+            self.nan_check(&outs);
         }
+    }
+
+    fn probe_cover(&mut self, cover: &poem_ir::Cover) {
+        if crate::diag::on().nan_check {
+            self.nan_check(&cover.outs);
+        }
+    }
+}
+
+impl Run<'_> {
+    /// Flags each of `outs` that holds a value past the limit, or none.
+    fn nan_check(&self, outs: &[poem_ir::ValueId]) {
         let Some(flags) = self.bindings().nan_flags else {
             return;
         };
-        let mut outs: Vec<poem_ir::ValueId> = Vec::new();
-        node.op.outputs(&mut outs);
-        for id in outs {
+        for &id in outs {
             if !self.resolvable(id) {
                 continue;
             }
