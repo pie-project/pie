@@ -11,7 +11,11 @@
 //! is a short tail of near silence (Whisper made text up of one) and none
 //! is at the bound, where a model's own release hears worst (Moonshine's
 //! loops near its 64 s). Each cut is at the quietest point within
-//! [`SEARCH`] seconds of its even share, never past the bound: the window
+//! [`SEARCH`] seconds of its even share, and within half the share's own
+//! length, never past the bound: so no piece is shorter than a quarter of
+//! the bound, nor a half of a halved piece shorter than a quarter of it
+//! (quiet at a clip's edge would otherwise take a cut of a few samples,
+//! which a model refuses or hears as a window of silence). The window
 //! of [`WINDOW`] seconds whose samples sum least in magnitude, the nearest
 //! the share of a tie, and its quietest sample within. There is no
 //! overlap.
@@ -21,7 +25,8 @@ use inferlet::model;
 use serde::Deserialize;
 use std::ops::Range;
 
-/// The seconds either side of each even share a cut is looked for in.
+/// The most seconds either side of each even share a cut is looked for
+/// in; never more than half the share's own length.
 pub const SEARCH: f64 = 5.0;
 /// The seconds of the window whose loudness places a cut.
 pub const WINDOW: f64 = 0.1;
@@ -130,7 +135,7 @@ impl Span {
     }
 
     /// A cut past `start` at the quietest point within [`SEARCH`] seconds
-    /// of `share`, never past `limit`.
+    /// of `share` and half of `start..share`, never past `limit`.
     fn cut_near(
         &self,
         start: usize,
@@ -139,7 +144,7 @@ impl Span {
         samples: &mut impl FnMut(usize, usize) -> Result<Vec<f32>>,
     ) -> Result<usize> {
         let rate = f64::from(self.rate);
-        let search = (SEARCH * rate) as usize;
+        let search = ((SEARCH * rate) as usize).min((share - start) / 2);
         let window = ((WINDOW * rate) as usize).max(4);
         let from = share.saturating_sub(search).max(start + 1);
         let to = (share + search).min(limit);
@@ -367,6 +372,130 @@ mod tests {
             span.halves(0..100, true, read).unwrap(),
             Some((0..50, 50..100))
         );
+    }
+
+    /// A fixed-seed xorshift: the same curves every run.
+    struct Draws(u64);
+
+    impl Draws {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+
+        fn loud(&mut self) -> f32 {
+            0.05 + (self.next() % 1000) as f32 / 1000.0
+        }
+    }
+
+    #[test]
+    fn no_piece_is_shorter_than_a_quarter_of_the_bound() {
+        // 100 samples a second: limits from 3 s to 64 s, clips up to four
+        // limits long, each loud by a random curve but for 0.3 s of quiet
+        // at a random place.
+        let rate = 100usize;
+        let mut draws = Draws(0x5eed_cafe_f00d_d00d);
+        for limit in [3.0, 5.0, 8.0, 10.0, 12.0, 20.0, 30.0, 35.0, 64.0] {
+            let span = Span {
+                rate: rate as u32,
+                largest: Some(limit),
+                seated: None,
+                context: None,
+            };
+            let bound = (limit * rate as f64) as usize;
+            for _ in 0..150 {
+                let len = 1 + draws.below(4 * bound);
+                let mut clip: Vec<f32> = Vec::with_capacity(len);
+                while clip.len() < len {
+                    let (level, run) = (draws.loud(), 1 + draws.below(rate));
+                    clip.extend(std::iter::repeat_n(level, run.min(len - clip.len())));
+                }
+                let quiet = draws.below(len);
+                for s in &mut clip[quiet..(quiet + 3 * rate / 10).min(len)] {
+                    *s = 0.0;
+                }
+                let read = |start: usize, n: usize| Ok(clip[start..start + n].to_vec());
+                let pieces = span.pieces(len, read).unwrap();
+                let at = format!("limit {limit} s, {len} samples, quiet at {quiet}: {pieces:?}");
+                assert_eq!(pieces.first().map(|p| p.start), Some(0), "{at}");
+                assert_eq!(pieces.last().map(|p| p.end), Some(len), "{at}");
+                assert!(pieces.windows(2).all(|w| w[0].end == w[1].start), "{at}");
+                assert!(
+                    pieces.iter().all(|p| !p.is_empty() && p.len() <= bound),
+                    "{at}"
+                );
+                if len > bound {
+                    assert!(pieces.iter().all(|p| p.len() >= bound / 4), "{at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halving_with_quiet_at_an_edge_leaves_no_sliver() {
+        // Pieces from 10 s to 30 s, loud but for 0.6 s of silence at the
+        // start, the end or the middle, each stopping at its room every
+        // pass: every piece of 10 s or more is halved again.
+        let rate = 100usize;
+        let span = Span {
+            rate: rate as u32,
+            largest: None,
+            seated: None,
+            context: None,
+        };
+        let shortest = (SHORTEST * rate as f64) as usize;
+        for seconds in [10.0, 10.05, 10.5, 11.0, 12.0, 14.0, 20.0, 30.0] {
+            let len = (seconds * rate as f64) as usize;
+            let quiet = 6 * rate / 10;
+            for place in [0, len - quiet, (len - quiet) / 2] {
+                let mut clip = vec![1.0f32; len];
+                for s in &mut clip[place..place + quiet] {
+                    *s = 0.0;
+                }
+                let read = |start: usize, n: usize| Ok(clip[start..start + n].to_vec());
+                let mut pending = std::iter::once(0..len).collect::<Vec<_>>();
+                let mut finished = Vec::new();
+                let mut passes = 0;
+                while let Some(piece) = pending.pop() {
+                    passes += 1;
+                    assert!(
+                        passes <= 16,
+                        "{seconds} s, quiet at {place}: {passes} passes"
+                    );
+                    match span.halves(piece.clone(), true, read).unwrap() {
+                        Some((a, b)) => {
+                            let at =
+                                format!("{seconds} s, quiet at {place}: {piece:?} -> {a:?} {b:?}");
+                            assert_eq!(
+                                (a.start, a.end, b.end),
+                                (piece.start, b.start, piece.end),
+                                "{at}"
+                            );
+                            assert!(
+                                a.len() >= piece.len() / 4 && b.len() >= piece.len() / 4,
+                                "{at}"
+                            );
+                            assert!(a.len() >= shortest / 4 && b.len() >= shortest / 4, "{at}");
+                            pending.push(b);
+                            pending.push(a);
+                        }
+                        None => {
+                            assert!(piece.len() < shortest, "{piece:?}");
+                            finished.push(piece);
+                        }
+                    }
+                }
+                finished.sort_by_key(|p| p.start);
+                assert!(finished.windows(2).all(|w| w[0].end == w[1].start));
+                assert_eq!((finished[0].start, finished.last().unwrap().end), (0, len));
+            }
+        }
     }
 
     #[test]
