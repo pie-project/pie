@@ -1352,3 +1352,118 @@ async fn a_burst_granted_past_a_refused_segment_is_served() {
         crate::store::vm::unregister_tracker(engine);
     }
 }
+
+/// Every process has a fire held for the pages a burst was granted past a
+/// refused segment, one of them another fire behind it, and the memory never
+/// comes back. One after another gives way, its fires given back, until the
+/// rest have their pages; those run, and it comes back and runs too. All of it
+/// within the stall's limit, the first at once: a fire that waits behind a held
+/// one never has its process read as running. Nobody fails.
+#[tokio::test(flavor = "current_thread")]
+async fn fires_held_for_memory_that_stays_away_give_way_until_the_rest_run() {
+    use super::in_flight::{FireBehindHeld, FireInFlight, RoomHeldFire};
+    struct Fires {
+        // Dropped in this order: a held one is never read as running.
+        flying: Vec<FireInFlight>,
+        behind: Vec<FireBehindHeld>,
+        held: Option<RoomHeldFire>,
+    }
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const WHOLE: u32 = 14;
+    for (engine, refused) in [(20, 7), (21, 5)] {
+        let mut test_lane = crate::scheduler::worker::test_lane::TestLane::install(engine);
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut facts = crate::store::shared::tests::facts();
+        facts.segments.committed = facts.segments.max;
+        let shared = crate::store::shared::SharedPool::new(&facts, 256).unwrap();
+        let mut engines = vec![EngineStores::default(); engine];
+        engines.push(EngineStores {
+            shared: Some(Arc::new(Mutex::new(shared))),
+            ..EngineStores::default()
+        });
+        let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+        crate::store::registry::with_kv_lock(&get(model, engine).kv, "test-attach-vm", |kv| {
+            kv.attach_vm_tracker(Arc::clone(&tracker));
+        });
+        crate::store::vm::register_tracker(engine, Arc::clone(&tracker));
+        let port = Arc::new(RegistryPool::new(model, engine, true).with_vm_swap_pages(4096));
+        let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+        tracker.on_capacity(stated(WHOLE));
+        test_clock::start();
+        let mut lanes: Vec<_> = (0..6)
+            .map(|at| {
+                let (pid, residency) = kv_holder_on(&planner, model, engine, u64::from(2 * LIST));
+                let fires = 1 + usize::from(at == 5);
+                let fires = Fires {
+                    flying: (0..fires).map(|_| planner.fire_in_flight(pid)).collect(),
+                    behind: (1..fires).map(|_| planner.fire_behind_held(pid)).collect(),
+                    held: Some(planner.fire_held_for_room(pid)),
+                };
+                (pid, residency, fires)
+            })
+            .collect();
+        tracker.on_capacity(::engine::CapacityUpdate {
+            refused_at: Some(refused),
+            ..stated(refused)
+        });
+        assert!(port.device_out() > refused * LIST, "granted past it");
+        let (began, mut first) = (crate::rt::Instant::now(), None);
+        while !lanes.is_empty() {
+            assert!(
+                began.elapsed() < super::plan::STALL_LIMIT,
+                "refused at {refused}: {} wait; plan: {}",
+                lanes.len(),
+                head_end(&planner)
+            );
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                test_lane.take(&mut |_| Ok(()));
+                for (pid, answer) in std::mem::take(&mut test_lane.give_backs) {
+                    let of = lanes.iter_mut().find(|(of, ..)| *of == pid);
+                    let went = of.map_or(0, |(.., fires)| {
+                        let went = fires.flying.len();
+                        fires.behind = (0..went).map(|_| planner.fire_behind_held(pid)).collect();
+                        fires.held = None;
+                        went
+                    });
+                    first.get_or_insert_with(|| began.elapsed());
+                    let _ = answer.send(went);
+                }
+            }
+            // The shard has a chunk for every page that is out: what is held
+            // lands, and what was given back once its process is resident.
+            let fits = port.device_out() <= refused * LIST;
+            lanes.retain_mut(|(pid, residency, fires)| {
+                assert!(
+                    planner.with_inner(|inner| inner.procs.contains_key(pid)),
+                    "refused at {refused}: one failed"
+                );
+                let resident = planner
+                    .with_inner(|inner| inner.procs[pid].state == super::proc::Residency::Resident);
+                if !fits || !resident {
+                    return true;
+                }
+                *fires = Fires {
+                    flying: Vec::new(),
+                    behind: Vec::new(),
+                    held: None,
+                };
+                planner.unregister(*pid);
+                let sets = std::mem::take(&mut residency.lock().unwrap().kv_working_sets);
+                crate::store::registry::with_kv_lock(&get(model, engine).kv, "test-ends", |kv| {
+                    for (_, _, ws) in sets.into_keys() {
+                        kv.release_working_set(ws, 0);
+                    }
+                });
+                planner.pages_freed();
+                false
+            });
+            test_clock::advance(crate::policy::pressure::AGAIN);
+            planner.tick();
+        }
+        let first = first.expect("one gave way");
+        assert!(first < std::time::Duration::from_secs(1), "{first:?}");
+        test_clock::stop();
+        crate::store::vm::unregister_tracker(engine);
+    }
+}
