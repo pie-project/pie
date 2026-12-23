@@ -1851,7 +1851,24 @@ impl Shell {
             table
         };
 
-        let readouts_ceiling = poem_compiler::arena::readouts_ceiling(&self.budgets.tokens);
+        // Readout rows are gathered into the readouts-carved plane; a row or
+        // voxel output is read off a tokens-shaped plane and is bounded by
+        // the fire's own rows.
+        let budget = &self.budgets.tokens;
+        let plane = poem_compiler::arena::readouts_ceiling(budget);
+        let readouts_ceiling = composition
+            .lanes()
+            .iter()
+            .filter(|row| readout_count[row.source as usize] > 0)
+            .map(|row| match self.readback(row.class as usize) {
+                Some(out) if out.decl.readout => (self.compiled.arena)
+                    .readout_ceiling_of(out.values[0])
+                    .unwrap_or(plane),
+                None if self.outputs.iter().any(|out| out.decl.readout) => plane,
+                _ => u64::from(budget.max_tokens),
+            })
+            .min()
+            .unwrap_or(plane);
         if readout_rows.len() as u64 > readouts_ceiling {
             return Err(Fault::Ceiling {
                 what: "rows one fire reads logits for",

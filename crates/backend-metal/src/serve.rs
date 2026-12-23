@@ -3470,7 +3470,7 @@ impl Shell {
 
     /// What a lane of `class` is read back through on the host: the last
     /// float row or voxel output its class writes.
-    fn readback(&self, class: usize) -> Option<&poem_exec::feeds::ClassOutput> {
+    pub(crate) fn readback(&self, class: usize) -> Option<&poem_exec::feeds::ClassOutput> {
         self.outputs
             .iter()
             .rfind(|out| out.classes.contains(class) && read_back(out))
