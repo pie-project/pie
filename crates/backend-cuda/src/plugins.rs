@@ -5295,6 +5295,7 @@ fn works_on_unread_output(
     })
 }
 
+#[cfg(feature = "device")]
 fn build_call_snapshot_from_run(
     run: &Run<'_>,
     call: &BoundCall,
