@@ -50,7 +50,16 @@ def _make_model() -> types.ModuleType:
     m.OutputDecl = OutputDeclStub
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
-    m.RowCount = RowCountExactStub | RowCountMultipleStub
+    m.RowCount_PatchesPlus = RowCountPatchesPlusStub
+    m.RowCount_Most = RowCountMostStub
+    m.RowCount_MultipleUpTo = RowCountMultipleUpToStub
+    m.RowCount = (
+        RowCountExactStub
+        | RowCountMultipleStub
+        | RowCountPatchesPlusStub
+        | RowCountMostStub
+        | RowCountMultipleUpToStub
+    )
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
     m.meta = lambda: "{}"
@@ -75,6 +84,21 @@ class RowCountExactStub:
 @dataclass
 class RowCountMultipleStub:
     value: int
+
+
+@dataclass
+class RowCountPatchesPlusStub:
+    value: object
+
+
+@dataclass
+class RowCountMostStub:
+    value: int
+
+
+@dataclass
+class RowCountMultipleUpToStub:
+    value: object
 
 
 @dataclass

@@ -40,8 +40,8 @@ import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
 from ..imports import blob
-from ..imports import frames
 from ..imports import channel
+from ..imports import frames
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
@@ -124,7 +124,10 @@ class Audio:
         """
         Encoded audio (WAV / RIFF: integer PCM or float, any channels and
         rate) held in `b`, decoded where it is: the host mixes it to mono,
-        resamples it to the model's rate and computes its log-mel. Errors
+        resamples it to the model's rate, pads it where the model's
+        `meta.audio` says (`pad_to`) and computes its log-mel, or keeps the
+        samples themselves (`"features": "samples"`: one band, a frame a
+        sample). Errors
         if the model states no `meta.audio`, the bytes are no WAV (the
         container they are is named), or the clip is shorter than a frame.
         
@@ -150,6 +153,28 @@ class Audio:
     def seconds(self) -> float:
         """
         Its length, in seconds of the samples decoded.
+        """
+        raise NotImplementedError
+    def length(self) -> int:
+        """
+        Its samples, at the model's rate, as decoded (before any padding).
+        """
+        raise NotImplementedError
+    def samples(self, start: int, len: int) -> List[float]:
+        """
+        `len` of its samples from `start`, as decoded. A span past the
+        clip is refused by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def piece(self, start: int, len: int) -> Self:
+        """
+        The samples `start..start + len` heard as a clip of their own, as
+        `decode` hears one (its log-mel, and any normalization, over them
+        alone). A span past the clip is refused by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
     def to_channel(self, ch: channel.Channel, start: int, len: int, count: int, by_frame: bool) -> None:

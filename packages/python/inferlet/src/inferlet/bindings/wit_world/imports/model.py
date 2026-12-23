@@ -30,6 +30,16 @@ class InputAxis(Enum):
     ROW = 1
     VOXEL = 2
 
+@dataclass
+class MultipleUpTo:
+    multiple: int
+    most: int
+
+@dataclass
+class RowsPastPatches:
+    rows: int
+    patches: Optional[int]
+
 
 @dataclass
 class RowCount_Exact:
@@ -41,10 +51,32 @@ class RowCount_Multiple:
     value: int
 
 
-RowCount = Union[RowCount_Exact, RowCount_Multiple]
+@dataclass
+class RowCount_PatchesPlus:
+    value: RowsPastPatches
+
+
+@dataclass
+class RowCount_Most:
+    value: int
+
+
+@dataclass
+class RowCount_MultipleUpTo:
+    value: MultipleUpTo
+
+
+RowCount = Union[RowCount_Exact, RowCount_Multiple, RowCount_PatchesPlus, RowCount_Most, RowCount_MultipleUpTo]
 """
 The rows a lane binding an input carries: exactly `n`, or the fewest
 multiple of `n` holding the guest's own; the guest zero-pads to them.
+`patches-plus`: a voxel input's clips' patches and `rows` rows after
+them, which the program makes; the guest binds the clip alone, of
+exactly `patches` patches where the model states them. `most`: at
+most `n` a lane, the most the model serves (a voxel input's clips'
+voxels, a row input's rows); more are refused by the input's name.
+`multiple-up-to`: both, the fewest multiple of `multiple` holding the
+guest's own, and at most `most` a lane.
 """
 
 
@@ -53,7 +85,7 @@ class InputDecl:
     """
     One input the model reads from its guest: `width` values of `dtype`
     per `axis` entry; `rows` is set when the family fixes the row count
-    (Wan 2.2 attends its reference's 512 zero-padded context rows).
+    (a model that attends a fixed number of zero-padded context rows).
     """
     name: str
     axis: InputAxis
@@ -92,6 +124,7 @@ class LaneDecl:
     state: bool
     embeds: bool
     outputs: List[OutputDecl]
+
 
 def name() -> str:
     """
@@ -137,7 +170,7 @@ def max_picture_blocks() -> int:
     raise NotImplementedError
 def output_vocab_size() -> int:
     """
-    Logits/output dimension (= hf_config.vocab_size). May EXCEED the
+    Logits/output dimension (the model's output vocab). May EXCEED the
     tokenizer's vocabs() token count due to padding. Use THIS for
     sampler-program lowering and any logits-shaped op; use vocabs() only for
     token-space work. Sourced from the model (not hardcoded) so the

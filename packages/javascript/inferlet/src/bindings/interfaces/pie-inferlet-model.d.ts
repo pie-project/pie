@@ -122,11 +122,26 @@ export interface SwitchDecl {
  * ## `"voxel"`
  */
 export type InputAxis = "lane" | "row" | "voxel";
+export interface MultipleUpTo {
+  multiple: number,
+  most: number,
+}
+export interface RowsPastPatches {
+  rows: number,
+  patches?: number,
+}
 /**
  * The rows a lane binding an input carries: exactly `n`, or the fewest
  * multiple of `n` holding the guest's own; the guest zero-pads to them.
+ * `patches-plus`: a voxel input's clips' patches and `rows` rows after
+ * them, which the program makes; the guest binds the clip alone, of
+ * exactly `patches` patches where the model states them. `most`: at
+ * most `n` a lane, the most the model serves (a voxel input's clips'
+ * voxels, a row input's rows); more are refused by the input's name.
+ * `multiple-up-to`: both, the fewest multiple of `multiple` holding the
+ * guest's own, and at most `most` a lane.
  */
-export type RowCount = RowCountExact | RowCountMultiple;
+export type RowCount = RowCountExact | RowCountMultiple | RowCountPatchesPlus | RowCountMost | RowCountMultipleUpTo;
 export interface RowCountExact {
   tag: 'exact',
   val: number,
@@ -134,6 +149,18 @@ export interface RowCountExact {
 export interface RowCountMultiple {
   tag: 'multiple',
   val: number,
+}
+export interface RowCountPatchesPlus {
+  tag: 'patches-plus',
+  val: RowsPastPatches,
+}
+export interface RowCountMost {
+  tag: 'most',
+  val: number,
+}
+export interface RowCountMultipleUpTo {
+  tag: 'multiple-up-to',
+  val: MultipleUpTo,
 }
 /**
  * One input the model reads from its guest: `width` values of `dtype`
