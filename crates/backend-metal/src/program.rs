@@ -146,6 +146,9 @@ pub struct Plane {
     /// program states ([`Self::program_rows`]), never the frame shape; a
     /// program stating more than these is refused at registration.
     span_rows: u32,
+    /// The most rows one fire carries: its token top, or its voxel seat's
+    /// rows ([`Plane::set_fire_rows`]).
+    fire_rows: u32,
     /// The bytes a capturing lane's score rows take
     /// (`crate::serve::CaptureLayout`): state of each instance of a program
     /// that reads them out, held in its `Instance` slots after its tables;
@@ -212,6 +215,7 @@ impl Plane {
             arms: 1,
             rows: 1,
             span_rows: 1,
+            fire_rows: u32::MAX,
             capture: 0,
             beam_bounds: (0, 1),
             beam_max_lanes: 0,
@@ -230,13 +234,14 @@ impl Plane {
     /// does not grow with the lanes' scratch.
     fn pair_sets(&self, program: &Program, extents: &Extents) -> Result<Vec<(usize, usize, u64)>> {
         let rows = self.rows_for(program, extents)?;
+        let lanes = self.pair_lanes(program);
         let channels = u32::try_from(program.plan.package.channels.len()).unwrap_or(u32::MAX);
         let mut sets = Vec::new();
         for (stage, plan) in program.compiled.plans.iter().enumerate() {
             if !session::launches(&program.compiled, stage) || !plan.needs.grouped_valid {
                 continue;
             }
-            let bytes = launch::Batch::bytes_for(plan, channels, self.lanes, rows);
+            let bytes = launch::Batch::bytes_for(plan, channels, lanes, rows);
             for arm in 0..self.arms {
                 sets.push((stage, arm, bytes));
             }
@@ -396,7 +401,7 @@ impl Plane {
                 step: Step::Registered(existing),
             });
         }
-        let stated = Self::stated_rows(&registration.launch);
+        let stated = Self::port_rows(&registration.launch).unwrap_or(1);
         if stated > self.span_rows {
             return Err(Fault::program(
                 "program::plane",
@@ -1007,10 +1012,25 @@ impl Plane {
         self.span_rows = rows.max(self.rows);
     }
 
-    /// The readout rows `program` states a lane: its readout port's rows,
+    pub fn set_fire_rows(&mut self, rows: u32) {
+        self.fire_rows = rows.max(1);
+    }
+
+    /// The lanes a batch set of `program` is laid for: a fire's most, and,
+    /// where its rows are its outputs' (every lane reads them all), no more
+    /// than carry that many rows in one fire.
+    fn pair_lanes(&self, program: &Program) -> u32 {
+        let package = &program.plan.package;
+        match Self::port_rows(package) {
+            Some(_) => self.lanes,
+            None => (self.fire_rows / Self::stated_rows(package)).clamp(1, self.lanes),
+        }
+    }
+
+    /// The readout rows `program`'s ports state a lane: its readout port's,
     /// else its embedded rows (its `EmbedIndptr` boundaries less one), as
-    /// the DSL counts the rows a pass reads; one where it states neither.
-    fn stated_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> u32 {
+    /// the DSL counts the rows a pass reads.
+    fn port_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> Option<u32> {
         use eta_ir::registry::Port;
         let numel = |port: Port| -> Option<u32> {
             let binding = package.ports.iter().find(|binding| binding.port == port)?;
@@ -1023,8 +1043,19 @@ impl Plane {
         };
         numel(Port::Readout)
             .or_else(|| numel(Port::EmbedIndptr).map(|n| n.saturating_sub(1)))
-            .unwrap_or(1)
-            .max(1)
+            .map(|rows| rows.max(1))
+    }
+
+    /// The rows `program` reads a lane: its ports', else the most of its
+    /// outputs' (a denoiser's rows, which land in no readout plane), as the
+    /// runtime prices its binds; one where nothing states any.
+    fn stated_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> u32 {
+        Self::port_rows(package).unwrap_or_else(|| {
+            (package.values.iter())
+                .filter(|value| value.output.is_some())
+                .filter_map(|value| value.shape.first().copied())
+                .fold(1, u32::max)
+        })
     }
 
     /// The readout rows an instance of `program` is laid and priced for:
@@ -1059,6 +1090,9 @@ impl Plane {
     /// [`Plane::lay_pair`].
     fn plan_pair(&mut self, device: &Context, pair: u64, id: InstanceId) -> Result<()> {
         let empty = crate::device::Buffer::zeroed(device, 0)?;
+        let lanes = (self.instances.get(&id))
+            .and_then(|bound| self.programs.get(&bound.program_id))
+            .map_or(self.lanes, |program| self.pair_lanes(program));
         let Some(bound) = self.instances.get_mut(&id) else {
             return Ok(());
         };
@@ -1072,7 +1106,7 @@ impl Plane {
             for arm in 0..self.arms {
                 self.batches.insert(
                     (pair, stage, arm),
-                    launch::Batch::plan(prepared, self.lanes, &empty)?,
+                    launch::Batch::plan(prepared, lanes, &empty)?,
                 );
             }
         }

@@ -2621,6 +2621,11 @@ impl PreparedLoad<'_> {
                     u32::try_from(poem_compiler::arena::readouts_ceiling(&boot.budget))
                         .unwrap_or(u32::MAX),
                 );
+                plane.set_fire_rows(
+                    (boot.voxels.as_ref())
+                        .map_or(0, |ladder| ladder.max_voxels)
+                        .max(boot.budget.max_tokens),
+                );
                 plane.set_capture(capture_bytes);
                 // A beam group's lists span at most a sequence's pages, and
                 // a page it frees waits out the frames in flight.
