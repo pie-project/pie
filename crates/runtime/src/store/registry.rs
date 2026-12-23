@@ -43,7 +43,9 @@ pub struct Stores {
     pub rs: Arc<Mutex<RsStore>>,
     pub seats: Arc<Mutex<Seats>>,
     pub kv_page_size: u32,
-    pub context_pages: u64,
+    /// The tokens one sequence holds (0: unbounded), as the engine states
+    /// them: not rounded to its pages, whose last may stand part empty.
+    pub context: u64,
     /// Whether a row takes kv pages: not in a pool whose program states no
     /// kv layers (no kv list, not even one of no bytes beside windowed
     /// rows), which holds its rows at none. A set's ledger (its slots,
@@ -66,10 +68,6 @@ impl Stores {
     pub fn page_rows(&self) -> Option<u32> {
         self.rows_take_pages.then_some(self.kv_page_size)
     }
-}
-
-fn context_pages(max_context: usize, kv_page_size: u32) -> u64 {
-    (max_context as u64).div_ceil(u64::from(kv_page_size.max(1)))
 }
 
 static REGISTRY: LazyLock<boxcar::Vec<RwLock<Vec<Option<Stores>>>>> =
@@ -191,7 +189,7 @@ pub fn register_model_with_chunks(kv_page_size: u32, engines: &[EngineStores]) -
                 rs: Arc::new(Mutex::new(rs)),
                 seats: Arc::new(Mutex::new(Seats::new(slots))),
                 kv_page_size,
-                context_pages: context_pages(max_context, kv_page_size),
+                context: max_context as u64,
                 rows_take_pages: pools.kv.device > 0,
                 shared: None,
                 host: None,
@@ -302,7 +300,7 @@ pub fn shared_stores(
         rs: Arc::new(Mutex::new(rs)),
         seats: Arc::new(Mutex::new(Seats::new(records))),
         kv_page_size,
-        context_pages: context_pages(max_context, kv_page_size),
+        context: max_context as u64,
         // A kv list of no bytes (a load windowed in every kv row) is paged
         // all the same: its lanes name its slot refs, as any list's do.
         rows_take_pages: list.is_some(),

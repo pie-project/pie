@@ -152,7 +152,7 @@ def kv_page_size() -> int:
 def max_sequence_tokens() -> int:
     """
     Tokens one sequence may hold before a fire growing it is refused:
-    the engine's context in whole KV pages, the least across engines; 0
+    the engine's context, the least across engines; 0
     when no engine sets one.
     """
     raise NotImplementedError

@@ -1199,7 +1199,7 @@ impl Engine for Metal {
                 max_lanes: budgets.max_lanes,
                 max_tokens: budgets.max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 prefill_rows: shell
                     .neural_engine()
                     .map_or(0, crate::ane::Ane::prefill_rows),
