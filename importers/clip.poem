@@ -1,6 +1,8 @@
 # How a release of CLIP is read onto the program `models/clip.poem`
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   vit_base_patch32  openai/clip-vit-base-patch32@3d74acf9 pytorch_model.bin
 
 load("./lib/codec.poem", "read_wb", "told")
 

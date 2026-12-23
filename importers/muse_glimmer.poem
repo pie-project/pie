@@ -4,6 +4,8 @@
 # its adapter beside it) or MLX's (under `language_model.model.`, its
 # projections as stored). Each weight is read under its canonical name, the
 # path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   1p5_30b  meta-models/Muse-Glimmer-1.5-30B@4bc2b405
 
 load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight", "told")
 
