@@ -2652,7 +2652,7 @@ mod tests {
             lane: 0,
             anchor: 4,
             rows: 1024,
-            run: crate::pipeline::media::Run::one(huge),
+            run: crate::pipeline::media::Run::one(Arc::clone(&huge)),
         }];
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &matched, &limits, false).unwrap_err();
@@ -2664,6 +2664,41 @@ mod tests {
                 && err.contains("can never fit"),
             "{err}"
         );
+
+        // Cut by still, each still need only fit a fire; with a still laid
+        // at no row the run is no cut's, and its stills count together.
+        let run = |unlaid: bool| {
+            use crate::pipeline::media::{Laid, Run, Strided};
+            let at = |still: bool| {
+                (!(unlaid && still)).then_some(Strided {
+                    offset: 0,
+                    stride: 32,
+                })
+            };
+            vec![crate::pipeline::media::BoundRun {
+                lane: 0,
+                anchor: 4,
+                rows: 1024,
+                run: Arc::new(Run {
+                    rows: 1024,
+                    stills: (0..2)
+                        .map(|i| Laid {
+                            span: Arc::clone(&huge),
+                            at: at(i == 1).map(|at| Strided {
+                                offset: at.offset + 512 * i,
+                                ..at
+                            }),
+                        })
+                        .collect(),
+                    marks: Vec::new(),
+                }),
+            }]
+        };
+        crate::pipeline::fire::admit_pass_media(&req, &run(false), &limits, true)
+            .expect("each still fits a fire");
+        let err =
+            crate::pipeline::fire::admit_pass_media(&req, &run(true), &limits, true).unwrap_err();
+        assert!(err.contains("8192") && err.contains("4096"), "{err}");
     }
 
     /// A decoder's memory lane (no kv, no tokens) rides a pass whose other

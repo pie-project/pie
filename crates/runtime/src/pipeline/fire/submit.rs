@@ -633,9 +633,13 @@ fn pass_media_fits(
     limits: &crate::engine::SchedulerLimits,
     split_rows: bool,
 ) -> Result<(), String> {
+    // A run a fire holds whole: one no split cuts, or one with a still laid
+    // at no row, which no cut by still divides; its stills count together.
+    let whole = |run: &&crate::pipeline::media::BoundRun| !split_rows || !run.run.cuts_by_still();
     if split_rows {
         // A fire holds some of a run's stills: each must fit one.
-        for laid in matched.iter().flat_map(|run| &run.run.stills) {
+        let cut = matched.iter().filter(|run| run.run.cuts_by_still());
+        for laid in cut.flat_map(|run| &run.run.stills) {
             if limits.max_patch_rows > 0 && laid.span.rows as usize > limits.max_patch_rows {
                 return Err(format!(
                     "pipeline: a still of {} patch rows exceeds the {} patch rows a fire holds — \
@@ -645,10 +649,14 @@ fn pass_media_fits(
             }
         }
     }
-    let total_images = if split_rows {
+    let total_images = if !matched.is_empty() {
+        matched
+            .iter()
+            .filter(whole)
+            .map(|run| run.run.stills.len())
+            .sum()
+    } else if split_rows {
         0
-    } else if !matched.is_empty() {
-        matched.iter().map(|run| run.run.stills.len()).sum()
     } else {
         req.media
             .iter()
@@ -668,7 +676,7 @@ fn pass_media_fits(
             return Err(picture_width_refusal(run.rows, capacity));
         }
         let patches = run.run.patch_rows();
-        if !split_rows && limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
+        if whole(&run) && limits.max_patch_rows > 0 && patches as usize > limits.max_patch_rows {
             return Err(format!(
                 "pipeline: indivisible media span of {} patch rows exceeds the {} patch rows a \
                  fire holds — this request can never fit on this engine",
@@ -1065,6 +1073,18 @@ pub async fn submit_pass_stamped<C: FireContext>(
         if let Err(error) = attn_mask.apply_to(&mut req) {
             return Ok(Err(format!("pipeline: fire attention mask: {error}")));
         }
+        // Admitted before its stills' payloads are copied into the fire.
+        let spec = crate::engine::get_spec(ws.engine).ok();
+        let split_images = carries_media
+            && !fire_wide_mask
+            && spec.as_ref().is_some_and(|spec| spec.picture_row_cuts)
+            && matches!(req.lanes.as_slice(), [lane] if lane.mask.is_none())
+            && crate::model::model().splits_picture_rows();
+        if let Some(spec) = &spec
+            && let Err(refusal) = admit_pass_media(&req, &matched, &spec.limits, split_images)
+        {
+            return Ok(Err(refusal));
+        }
         if !matched.is_empty() {
             let lane_rows: Vec<u32> = req
                 .lanes
@@ -1077,17 +1097,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .map(|lane| lane.positions.first().copied().unwrap_or(lane.kv.held))
                 .collect();
             req.media = crate::pipeline::media::lane_media(&matched, &lane_rows, &lane_base);
-        }
-        let spec = crate::engine::get_spec(ws.engine).ok();
-        let split_images = carries_media
-            && !fire_wide_mask
-            && spec.as_ref().is_some_and(|spec| spec.picture_row_cuts)
-            && matches!(req.lanes.as_slice(), [lane] if lane.mask.is_none())
-            && crate::model::model().splits_picture_rows();
-        if let Some(spec) = &spec
-            && let Err(refusal) = admit_pass_media(&req, &matched, &spec.limits, split_images)
-        {
-            return Ok(Err(refusal));
         }
         if carries_media
             && crate::model::model().picture_ceilings()

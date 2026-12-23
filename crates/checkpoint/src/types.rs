@@ -270,7 +270,6 @@ pub enum RepackLayout {
     /// with `antialias=True`.
     Bicubic {
         from: DType,
-        #[serde(default)]
         antialias: bool,
     },
 }

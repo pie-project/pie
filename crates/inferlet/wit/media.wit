@@ -92,7 +92,8 @@ interface media {
     // gives them their meaning. Every row of the run is one still's block
     // or one mark. Refused by name at `forward-pass.media`: no stills, a
     // still of more than one row laid at a stride under its width, two
-    // stills or marks on one row, a row neither fills, a row past the run,
+    // stills or marks on one row, blocks and marks that are not `rows`
+    // rows, a row past the run,
     // or any run on a model placing its tokens by M-RoPE.
     record stills-run {
         rows: u32,
