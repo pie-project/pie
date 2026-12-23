@@ -108,9 +108,9 @@ fn admitted(planner: &ResidencyPlanner, pid: ProcessId) {
 }
 
 /// A working set of `pages` kv pages written and settled, under the budget.
-fn kv_set(model: usize, pages: u64) -> crate::store::kv::page_table::WorkingSetId {
+fn kv_set(model: usize, engine: usize, pages: u64) -> crate::store::kv::page_table::WorkingSetId {
     use crate::store::kv::write::PageCommit;
-    let stores = get(model, 0);
+    let stores = get(model, engine);
     crate::store::registry::with_kv_lock(&stores.kv, "test-holder", |kv| {
         let ws = kv.create_working_set();
         kv.reserve(ws, pages).unwrap();
@@ -139,15 +139,24 @@ fn kv_holder(
     model: usize,
     pages: u64,
 ) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
+    kv_holder_on(planner, model, 0, pages)
+}
+
+fn kv_holder_on(
+    planner: &ResidencyPlanner,
+    model: usize,
+    engine: usize,
+    pages: u64,
+) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
     use crate::store::kv::working_set::KvSuspendHandle;
-    let ws = kv_set(model, pages);
+    let ws = kv_set(model, engine, pages);
     let pid = ProcessId::new_v4();
     let residency = Arc::new(Mutex::new(ProcessResidency::default()));
     residency
         .lock()
         .unwrap()
         .kv_working_sets
-        .insert((model, 0, ws), KvSuspendHandle::detached());
+        .insert((model, engine, ws), KvSuspendHandle::detached());
     register_residency(pid, Arc::downgrade(&residency));
     admitted(planner, pid);
     (pid, residency)
@@ -613,7 +622,7 @@ async fn a_victim_of_pin_debt_is_moved_off_only_once_its_fire_lands() {
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
     let held = u64::from(2 * LIST);
-    let ws = kv_set(model, held);
+    let ws = kv_set(model, 0, held);
     let set = KvWorkingSet::new(model, 0, ws, PAGE_TOKENS);
     let victim = ProcessId::new_v4();
     let residency = Arc::new(Mutex::new(ProcessResidency::default()));
@@ -1186,4 +1195,135 @@ async fn a_bind_refused_the_room_it_counts_goes_again_as_guest_state_closes() {
     bind.now_or_never().expect("bound").unwrap().expect("bound");
     planner.unregister(pid);
     crate::store::vm::unregister_tracker(ENGINE);
+}
+
+/// Another program holds the memory of the pool's last segments, and a burst
+/// was granted its pages before the device refused one: more pages are out
+/// than the pool then has. Where processes may be moved they are, for the
+/// pages past it as for the head's own need. Where each has a fire held for
+/// those very pages nobody is, and the device is asked for them beside the
+/// need, so that one answer serves the burst once the memory comes free, not a
+/// segment a second. Nobody fails.
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_granted_past_a_refused_segment_is_served() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    const WHOLE: u32 = 14;
+    for (engine, refused, free_after, held) in [
+        (16, 7, 30, false),
+        (17, 5, 400, false),
+        (18, 7, 30, true),
+        (19, 5, 120, true),
+    ] {
+        let mut test_lane = crate::scheduler::worker::test_lane::TestLane::install(engine);
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut facts = crate::store::shared::tests::facts();
+        facts.segments.committed = facts.segments.max;
+        let shared = Arc::new(Mutex::new(
+            crate::store::shared::SharedPool::new(&facts, 256).unwrap(),
+        ));
+        let mut engines = vec![EngineStores::default(); engine];
+        engines.push(EngineStores {
+            shared: Some(shared),
+            ..EngineStores::default()
+        });
+        let model = register_model_with_chunks(PAGE_TOKENS, &engines);
+        crate::store::registry::with_kv_lock(&get(model, engine).kv, "test-attach-vm", |kv| {
+            kv.attach_vm_tracker(Arc::clone(&tracker));
+        });
+        crate::store::vm::register_tracker(engine, Arc::clone(&tracker));
+        let port = Arc::new(RegistryPool::new(model, engine, true).with_vm_swap_pages(4096));
+        let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+        tracker.on_capacity(stated(WHOLE));
+        test_clock::start();
+        // Each holds a chunk's pages and more, and asks for its next.
+        let mut lanes: Vec<_> = (0..6)
+            .map(|_| {
+                let (pid, residency) = kv_holder_on(&planner, model, engine, u64::from(2 * LIST));
+                (pid, residency, None::<Ask<'_>>, 0u32)
+            })
+            .collect();
+        let out = |at: u32| ::engine::CapacityUpdate {
+            refused_at: (at < WHOLE).then_some(at),
+            ..stated(at)
+        };
+        tracker.on_capacity(out(refused));
+        assert!(port.device_out() > refused * LIST, "granted past it");
+        // The shard has no chunk for some of what each was granted.
+        let mut fires: Vec<_> = lanes
+            .iter()
+            .filter(|_| held)
+            .map(|&(pid, ..)| planner.fire_held_for_room(pid))
+            .collect();
+        let (mut backed, mut asks_after) = (refused, 0);
+        for beat in 0u32.. {
+            assert!(
+                beat < 900,
+                "refused at {refused}, free after {free_after}: {} wait for good; plan: {}",
+                lanes.len(),
+                head_end(&planner)
+            );
+            for (pid, _, slot, steps) in &mut lanes {
+                let (planner, pid) = (&planner, *pid);
+                let ask = slot.get_or_insert_with(|| {
+                    Box::pin(async move {
+                        loop {
+                            planner.wait_resident(pid).await?;
+                            let asked = planner.acquire(pid, pid, pages(1)).await?;
+                            if matches!(asked, Acquired::Granted(_)) {
+                                return Ok(asked);
+                            }
+                        }
+                    })
+                });
+                if let Some(served) = ask.as_mut().now_or_never() {
+                    let granted = served.unwrap_or_else(|why| {
+                        panic!("refused at {refused}, free after {free_after}: beat {beat}: {why}")
+                    });
+                    // Its fire runs and lands on the page.
+                    drop(planner.fire_in_flight(pid));
+                    drop(granted);
+                    (*slot, *steps) = (None, *steps + 1);
+                }
+            }
+            lanes.retain(|(pid, residency, _, steps)| {
+                if *steps == 4 {
+                    planner.unregister(*pid);
+                    let sets = std::mem::take(&mut residency.lock().unwrap().kv_working_sets);
+                    let stores = get(model, engine);
+                    crate::store::registry::with_kv_lock(&stores.kv, "test-ends", |kv| {
+                        for (_, _, ws) in sets.into_keys() {
+                            kv.release_working_set(ws, 0);
+                        }
+                    });
+                    planner.pages_freed();
+                }
+                *steps < 4
+            });
+            if lanes.is_empty() {
+                break;
+            }
+            if port.device_out() <= backed * LIST {
+                fires.clear();
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                test_lane.take(&mut |_| Ok(()));
+            }
+            for chunks in std::mem::take(&mut test_lane.asked) {
+                if beat >= free_after && backed < WHOLE {
+                    // One at least, then as many as leave the need free: the
+                    // pages it had no chunk for hold none.
+                    let free = port.device_stats().0 / LIST;
+                    backed = (backed + chunks.saturating_sub(free).max(1)).min(WHOLE);
+                    asks_after += 1;
+                    tracker.on_capacity(out(backed));
+                }
+            }
+            test_clock::advance(crate::policy::pressure::AGAIN);
+            planner.tick();
+        }
+        assert!(asks_after <= 2, "{asks_after} asks for one burst");
+        test_clock::stop();
+        crate::store::vm::unregister_tracker(engine);
+    }
 }

@@ -502,28 +502,38 @@ impl ResidencyPlanner {
     }
 
     /// Asks the device again for the segments it refused the pool, where
-    /// the queue's head is short and it is time to
-    /// ([`super::pool::PoolPort::ask_again`]). Whether an answer is out:
-    /// nobody fails for want of room before it.
+    /// the queue's head is short, or a fire held for room, and it is time to
+    /// ([`super::pool::PoolPort::ask_again`]): for the head's need and the
+    /// pages out past the pool's total, granted before the refusal, which the
+    /// shard has no chunk for. Whether an answer is out: nobody fails for want
+    /// of room before it.
     pub(super) fn ask_device_again(self: &Arc<Self>) -> bool {
-        let Some((key, kv, rs)) = self.with_inner(|inner| {
-            let (key, waiter) = inner.unmet_head()?;
-            let gathered = inner.accum.len() as u32;
-            let kv = waiter.kv_need().saturating_sub(gathered);
-            Some((key, kv, waiter.rs_need()))
-        }) else {
+        let (head, held) = self.with_inner(|inner| {
+            let head = inner.unmet_head().map(|(key, waiter)| {
+                let gathered = inner.accum.len() as u32;
+                let kv = waiter.kv_need().saturating_sub(gathered);
+                (key, kv, waiter.rs_need())
+            });
+            (head, inner.procs.values().any(|proc| proc.room_held > 0))
+        });
+        if head.is_none() && !held {
             return false;
-        };
+        }
         if self.port.ask_again() {
             // A restore's room counts its pages and state itself.
-            let (room, kv, rs) = match self.head_room(key) {
-                Some(need) => (need.chunks(), 0, RsUnits::default()),
-                None => (0, kv, rs),
+            let (room, kv, rs) = match head {
+                Some((key, kv, rs)) => match self.head_room(key) {
+                    Some(need) => (need.chunks(), 0, RsUnits::default()),
+                    None => (0, kv, rs),
+                },
+                None => (0, 0, RsUnits::default()),
             };
+            let (_, total) = self.port.device_stats();
+            let past = self.port.device_out().saturating_sub(total);
             let planner = Arc::downgrade(self);
             self.port.back_more(
                 room,
-                kv,
+                kv.saturating_add(past),
                 rs,
                 Box::new(move || {
                     if let Some(planner) = planner.upgrade() {
