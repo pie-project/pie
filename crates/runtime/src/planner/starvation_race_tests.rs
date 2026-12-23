@@ -1640,6 +1640,24 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
     );
 }
 
+/// A bind refused though the chunks free count for it, in pieces no move
+/// joins, waits for as many more as the refusal says they lack: by its runs
+/// alone its room stood, and nobody was moved for it.
+#[test]
+fn a_bind_waits_for_what_the_free_chunks_lack_in_pieces() {
+    let short = |free, lacks| {
+        let short = crate::store::roles::RolesError::EngineShort {
+            runs: vec![(11, 3)],
+            singles: 3,
+            free,
+            lacks,
+        };
+        crate::store::roles::RolesError::BindShort(Box::new(short)).room_runs()
+    };
+    assert_eq!(short(20, 16), Some((11, 3, 3)), "short by count");
+    assert_eq!(short(43, 11), Some((11, 3, 21)), "54 chunks in all");
+}
+
 /// A bind whose room can never fit the device is refused by its code, and
 /// the code goes with the text the bind's failure becomes: a driver reads
 /// it there (`[never_fits] `, the request's own to shrink), as it reads a
@@ -1659,6 +1677,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
                 runs: vec![(3, 3)],
                 singles: 0,
                 free: 2,
+                lacks: 7,
             },
         )))
     };

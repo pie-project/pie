@@ -4719,6 +4719,31 @@ impl VmPool {
         stretches
     }
 
+    /// The chunks a refused `need` lacks of those free: by count, and by the
+    /// runs of it the best arrangement of the pool leaves out, where chunks
+    /// may move and moves lead there. No more than are in use.
+    pub fn lacks(&self, need: &GuestNeed) -> u32 {
+        let limit = self.committed_phys_limit();
+        let free = self.free_below(limit);
+        let count = u32::try_from(free.len()).unwrap_or(u32::MAX);
+        let runs = need.lengths();
+        let left_out = if self.supports_pool && self.kv_pages_may_move() {
+            let (stretches, placed) = self.stretches(limit);
+            packing::left_out(&stretches, &placed, &runs)
+        } else {
+            0
+        };
+        let left_out = match left_out {
+            0 => packing::left_out(&self.stretches_of(&free), &[], &runs),
+            left_out => left_out,
+        };
+        let used = self.safe_state_chunks_capacity().saturating_sub(count);
+        need.chunks()
+            .saturating_sub(count)
+            .max(left_out)
+            .clamp(1, used.max(1))
+    }
+
     /// The bind the windows were kept for is over, however it ended.
     pub fn forget_windows(&mut self) {
         self.windows.clear();
@@ -4738,11 +4763,7 @@ impl VmPool {
         if need.runs.is_empty() || !self.supports_pool {
             return Ok(());
         }
-        let runs: Vec<u32> = need
-            .runs
-            .iter()
-            .flat_map(|(&run, &pieces)| std::iter::repeat_n(run, pieces as usize))
-            .collect();
+        let runs = need.lengths();
         // As the free chunks lie, the single ones in what the runs leave:
         // then nothing moves.
         loop {
@@ -5714,6 +5735,14 @@ impl GuestNeed {
             let at = self.runs.entry(run).or_default();
             *at = at.saturating_add(pieces);
         }
+    }
+
+    /// The length of each of its runs.
+    fn lengths(&self) -> Vec<u32> {
+        self.runs
+            .iter()
+            .flat_map(|(&run, &pieces)| std::iter::repeat_n(run, pieces as usize))
+            .collect()
     }
 
     /// A part of footprint `fp` in shape `meta`, a chunk for each chunk's

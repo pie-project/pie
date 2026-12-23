@@ -147,6 +147,47 @@ fn unlaid(stretches: &[Run], placed: &[Run], need: &[u32]) -> u32 {
     left
 }
 
+/// The fewest chunks of the runs `need` (lengths) that no arrangement of
+/// `stretches` holds beside the runs `placed` there: 0 where one holds them
+/// all.
+pub fn left_out(stretches: &[Run], placed: &[Run], need: &[u32]) -> u32 {
+    let whole: Vec<u32> = stretches.iter().map(|&(_, len)| len).collect();
+    // Every choice of runs to leave out, alike ones once.
+    let mut choices: HashSet<Vec<u32>> = HashSet::from([Vec::new()]);
+    for &run in need {
+        if choices.len() >= STATES {
+            break;
+        }
+        let more: Vec<Vec<u32>> = choices
+            .iter()
+            .map(|out| {
+                let mut out = out.clone();
+                out.push(run);
+                out.sort_unstable();
+                out
+            })
+            .collect();
+        choices.extend(more);
+    }
+    let mut choices: Vec<(u32, Vec<u32>)> = choices
+        .into_iter()
+        .map(|out| (out.iter().sum(), out))
+        .collect();
+    choices.sort_unstable();
+    choices
+        .into_iter()
+        .find(|(_, out)| {
+            let mut runs: Vec<u32> = placed.iter().map(|&(_, len)| len).collect();
+            let mut out = out.clone();
+            runs.extend(need.iter().filter(|run| {
+                let gone = out.iter().position(|left| left == *run);
+                gone.map(|at| out.swap_remove(at)).is_none()
+            }));
+            lay(&whole, &runs).is_ok()
+        })
+        .map_or_else(|| need.iter().sum(), |(chunks, _)| chunks)
+}
+
 /// Room for runs of `need` (lengths) in `stretches` beside the runs `placed`
 /// there, few chunks moved. `free` chunks stand free in all,
 /// which a run is moved onto (the loose ones among them move out of its way).
@@ -265,6 +306,7 @@ mod tests {
                 .chain(need.iter().copied())
                 .collect();
             let fits = fit(&mut whole, &runs);
+            assert_eq!(left_out(&stretches, &placed, &need) == 0, fits);
             match make_room(&stretches, &placed, &need, free) {
                 Packed::Never => {
                     assert!(!fits, "{stretches:?} {placed:?} {need:?}");
@@ -292,5 +334,19 @@ mod tests {
             }
         }
         assert!(never > 100 && moved > 100);
+    }
+
+    /// Forty-five chunks free in parts of 34 and 77, which hold ten runs of
+    /// eleven, six of them placed: four more fit once they lie well, a fifth is
+    /// left out, and so is one no part is long enough for.
+    #[test]
+    fn what_no_arrangement_holds_is_left_out() {
+        let parts = [(0, 34), (43, 77)];
+        let placed = [(22, 11), (43, 11), (57, 11), (71, 11), (85, 11), (99, 11)];
+        assert_eq!(left_out(&parts, &placed, &[11; 4]), 0);
+        assert_eq!(left_out(&parts, &placed, &[11; 5]), 11);
+        assert_eq!(left_out(&parts, &placed, &[35]), 0);
+        assert_eq!(left_out(&parts, &placed, &[11, 35]), 11);
+        assert_eq!(left_out(&parts, &placed, &[78, 11]), 78);
     }
 }
