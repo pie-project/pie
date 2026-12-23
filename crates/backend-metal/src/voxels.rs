@@ -9,6 +9,25 @@ use poem_ir::Trace;
 
 use crate::error::Result;
 
+/// The rows of the pass its program states is never cut: each input stating
+/// the lanes that pass carries of it (`lanes = k`: a guided pair, a clip's
+/// audio rows), the most rows it states a lane that many times over, all
+/// together; 0 where none states it.
+pub fn uncut_pass(inputs: &[poem_ir::GuestInput]) -> u64 {
+    (inputs.iter())
+        .filter_map(|input| {
+            let lanes = u64::from(input.lanes?);
+            let rows = match input.rows? {
+                poem_ir::RowCount::Most(n)
+                | poem_ir::RowCount::Tiled { most: n, .. }
+                | poem_ir::RowCount::Exact(n) => n,
+                _ => return None,
+            };
+            Some(u64::from(rows).saturating_mul(lanes))
+        })
+        .fold(0, u64::saturating_add)
+}
+
 /// The bytes `frames` frames stage of `trace`'s voxel inputs at `ladder`.
 fn staged(trace: &Trace, ladder: &VoxelLadder, frames: u64) -> u64 {
     let inputs = poem_exec::feeds::voxel_inputs(trace);

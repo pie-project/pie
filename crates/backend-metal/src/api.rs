@@ -968,6 +968,14 @@ impl Engine for Metal {
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
         let mut budgets = budgets;
+        // A pass its program states is never cut (a guided pair at the
+        // largest picture) is one fire: the top offered holds it, and
+        // narrows below as any other. A narrower fire asked is kept.
+        if budgets.max_tokens >= FIRE_CEILING.tokens {
+            let pass = crate::voxels::uncut_pass(&trace.inputs);
+            let pass = u32::try_from(pass).unwrap_or(u32::MAX);
+            budgets.max_tokens = budgets.max_tokens.max(pass);
+        }
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
         // refuses, and the widest fire halves until it fits, once at load
