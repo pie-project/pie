@@ -1290,15 +1290,27 @@ impl Run<'_> {
 impl poem_exec::DispatchProbe for Run<'_> {
     fn probe(&mut self, node: &poem_ir::Node) {
         use poem_ir::Operands as _;
-        if !crate::diag::on().nan_check {
-            return;
+        if crate::diag::on().nan_check {
+            let mut outs: Vec<poem_ir::ValueId> = Vec::new();
+            node.op.outputs(&mut outs);
+            self.nan_check(&outs);
         }
+    }
+
+    fn probe_cover(&mut self, cover: &poem_ir::Cover) {
+        if crate::diag::on().nan_check {
+            self.nan_check(&cover.outs);
+        }
+    }
+}
+
+impl Run<'_> {
+    /// Flags each of `outs` that holds a value past the limit, or none.
+    fn nan_check(&self, outs: &[poem_ir::ValueId]) {
         let Some(flags) = self.bindings().nan_flags else {
             return;
         };
-        let mut outs: Vec<poem_ir::ValueId> = Vec::new();
-        node.op.outputs(&mut outs);
-        for id in outs {
+        for &id in outs {
             if !self.resolvable(id) {
                 continue;
             }
