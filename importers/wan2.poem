@@ -1,6 +1,8 @@
 # How a release is read onto the program `models/wan2.poem` makes. Each
 # weight is read under its canonical name, the path of its field in the
 # model's state.
+# Read against, by its config and every tensor's name and shape:
+#   t2v_1p3b  Wan-AI/Wan2.1-T2V-1.3B-Diffusers@0fad780a
 
 load("./lib/codec.poem", "told")
 load("../models/wan2.poem", "config")
