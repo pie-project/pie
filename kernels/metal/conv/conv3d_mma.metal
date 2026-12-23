@@ -124,12 +124,11 @@ METAL_FUNC thread vec<T, 2>& pair(thread simdgroup_matrix<T, 8, 8>& m) {
 
   for (int r = 0; r < R; ++r) {
     const int landed = first + r * 8 + row;
-    if (landed >= rows_out) continue;
+    if (landed >= rows_out || !lies[r]) continue;
     for (int c = 0; c < C; ++c) {
       const int channel = column + c * 8 + at;
       float2 sum = pair(total[r][c]);
       if (has_bias != 0) sum += float2(bias[channel], bias[channel + 1]);
-      if (!lies[r]) sum = 0.0f;
       device bfloat* out = o + size_t(landed) * c_out + channel;
       out[0] = bfloat(sum.x);
       out[1] = bfloat(sum.y);

@@ -80,10 +80,7 @@
   device bfloat* out = y + size_t(r) * c + col;
 
   SpatialClip g;
-  if (clip_of(grid, clips, r + base, g) < 0) {
-    for (int e = 0; e < per; ++e) out[32 * e] = bfloat(0);
-    return;
-  }
+  if (clip_of(grid, clips, r + base, g) < 0) return;
   const int first = g.off - base;
   int begin = first, end = first + clip_voxels(g);
   if (chunk > 0) {

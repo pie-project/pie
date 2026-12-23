@@ -146,14 +146,13 @@ template <int M, int N, int K>
     });
   }
   if (!whole) {
-    // Rows past the last and rows of no clip (zero) land an element at a time.
+    // Rows past the last and rows of no clip land nothing, the others an element at a time.
     if (lid < M) from[lid] = clip;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) {
       auto index = total.get_multidimensional_index(i);
-      if (index[1] < held)
-        o[size_t(first + index[1]) * c_out + column + index[0]] =
-            from[index[1]] < 0 ? bfloat(0) : bfloat(total[i]);
+      if (index[1] < held && from[index[1]] >= 0)
+        o[size_t(first + index[1]) * c_out + column + index[0]] = bfloat(total[i]);
     });
     return;
   }

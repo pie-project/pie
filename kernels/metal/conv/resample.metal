@@ -26,10 +26,7 @@ template <typename T>
   SpatialClip og;
   const int fire_row = int(row) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   const SpatialVoxel o = unravel(og, fire_row - og.off);
@@ -74,10 +71,7 @@ template <typename T>
   SpatialClip og;
   const int fire_row = int(row) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   const SpatialVoxel o = unravel(og, fire_row - og.off);
@@ -124,10 +118,7 @@ template <typename T>
   SpatialClip og;
   const int fire_row = int(row) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   const SpatialVoxel o = unravel(og, fire_row - og.off);
@@ -176,10 +167,7 @@ template <typename T>
   SpatialClip og;
   const int fire_row = int(row) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   const SpatialVoxel o = unravel(og, fire_row - og.off);
@@ -363,10 +351,7 @@ inline void bilinear_taps(int n_in, int n_out, int o, bool align,
   SpatialClip og;
   const int fire_row = int(tid.y) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = 0.0bf;
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   if (ig.h <= 0 || ig.w <= 0 || og.t > ig.t) {
@@ -408,10 +393,7 @@ inline void bilinear_taps(int n_in, int n_out, int o, bool align,
   SpatialClip og;
   const int fire_row = int(tid.y) + int(y_base);
   const int l = clip_of(o_grid, int(clips), fire_row, og);
-  if (l < 0) {
-    y[e] = 0.0bf;
-    return;
-  }
+  if (l < 0) return;
   SpatialClip ig = clip_at(grid, l);
   ig.off -= int(x_base);
   const SpatialVoxel o = unravel(og, fire_row - og.off);
@@ -450,8 +432,8 @@ inline Tiles tiles_of(SpatialClip g, int wh, int ww) {
   return s;
 }
 
-// `x`'s raster rows window-major, a padding row (or a row past every clip's)
-// zero. `y`'s rows start at the first clip's.
+// `x`'s raster rows window-major, a padding row zero. `y`'s rows start at the
+// first clip's.
 [[kernel]] void windows(
     const device bfloat* x            [[buffer(0)]],
     const device int* grid            [[buffer(1)]],
@@ -463,7 +445,6 @@ inline Tiles tiles_of(SpatialClip g, int wh, int ww) {
     const constant uint& x_base       [[buffer(7)]],
     uint2 tid                         [[thread_position_in_grid]]) {
   const size_t e = size_t(tid.y) * channels + tid.x;
-  y[e] = 0.0bf;
   int local = int(tid.y);
   for (uint l = 0; l < clips; ++l) {
     const SpatialClip g = clip_at(grid, int(l));
@@ -475,10 +456,8 @@ inline Tiles tiles_of(SpatialClip g, int wh, int ww) {
       const int at = window % (s.nh * s.nw);
       const int h = at / s.nw * s.wh + in / s.ww;
       const int w = at % s.nw * s.ww + in % s.ww;
-      if (h < g.h && w < g.w) {
-        const int src = ravel(g, window / (s.nh * s.nw), h, w) - int(x_base);
-        y[e] = x[size_t(src) * channels + tid.x];
-      }
+      const int src = ravel(g, window / (s.nh * s.nw), h, w) - int(x_base);
+      y[e] = h < g.h && w < g.w ? x[size_t(src) * channels + tid.x] : 0.0bf;
       return;
     }
     local -= rows;
@@ -524,10 +503,7 @@ inline Tiles tiles_of(SpatialClip g, int wh, int ww) {
   SpatialClip g;
   const int fire_row = int(tid.y) + int(y_base);
   const int l = clip_of(grid, int(clips), fire_row, g);
-  if (l < 0) {
-    y[e] = 0.0bf;
-    return;
-  }
+  if (l < 0) return;
   int base = 0;
   for (int k = 0; k < l; ++k) {
     const SpatialClip before = clip_at(grid, k);

@@ -96,7 +96,8 @@ fn a_carried_convolution_answers_the_whole_clips() {
             }
             let (xb, gb) = (upload(&bytes(&fed)), upload(&words(&grid)));
             let cache = upload(&vec![0xa5; held * c_in * 2]);
-            let out = upload(&vec![0xa5; rows * c_out * 2]);
+            // Three rows past the last clip's: left as they were.
+            let out = upload(&vec![0xa5; (rows + 3) * c_out * 2]);
             let frame = dev.frame().unwrap();
             let sink = Sink::new(&dev, &frame, &pipes, &handles);
             let slab = bound(&slab, 2, stride, Dtype::Bf16);
@@ -125,7 +126,7 @@ fn a_carried_convolution_answers_the_whole_clips() {
                     depthwise: false,
                 },
                 grid,
-                bound(&out, rows, c_out, Dtype::Bf16),
+                bound(&out, rows + 3, c_out, Dtype::Bf16),
                 [0; 2],
             )
             .unwrap();
@@ -134,6 +135,10 @@ fn a_carried_convolution_answers_the_whole_clips() {
             let raw = handles
                 .read(handles.bind(&out, 0, out.bytes()).unwrap(), out.bytes())
                 .unwrap();
+            assert!(
+                raw[rows * c_out * 2..].iter().all(|b| *b == 0xa5),
+                "a row of no clip was written"
+            );
             let size = (want.iter().map(|v| v * v).sum::<f64>() / want.len() as f64).sqrt();
             for (cell, (got, want)) in f32s(&raw).iter().zip(&want).enumerate() {
                 assert!(

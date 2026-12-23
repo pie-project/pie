@@ -12,6 +12,8 @@ use backend_metal::kernels_metal::conv::resample::{max_down, resize_bilinear, un
 use poem_ir::{Dtype, Tiling};
 
 const C: usize = 5;
+/// What bf16 `0xa5a5` holds.
+const UNWRITTEN: f32 = f32::from_bits(0xa5a5_0000);
 
 fn table(clips: &[[usize; 3]]) -> (Vec<u8>, usize) {
     let mut rows = 0;
@@ -170,8 +172,8 @@ fn a_resampled_plane_answers_its_host_reference() {
                 bounds.push((want.len() / C) as i32);
             }
         }
-        // Three rows and two bounds past the last window's.
-        want.extend([0.0; 3 * C]);
+        // Three rows, left as they were, and two bounds past the last window's.
+        want.extend([UNWRITTEN; 3 * C]);
         bounds.extend([*bounds.last().unwrap(); 2]);
         let (yb, pb) = (
             upload(&vec![0xa5; want.len() * 2]),

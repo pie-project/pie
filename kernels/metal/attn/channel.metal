@@ -62,11 +62,10 @@
   const int i = int(at.x), r = int(at.y);
   SpatialClip g;
   const int clip = clip_of(grid, clips, r + base, g);
+  if (clip < 0) return;
   float sum = 0.0f;
-  if (clip >= 0) {
-    const device float* w = weights + (size_t(clip) * c + i) * dim;
-    const device bfloat* vr = v + size_t(r) * c + i / dim * dim;
-    for (int j = 0; j < dim; ++j) sum += w[j] * float(vr[j]);
-  }
+  const device float* w = weights + (size_t(clip) * c + i) * dim;
+  const device bfloat* vr = v + size_t(r) * c + i / dim * dim;
+  for (int j = 0; j < dim; ++j) sum += w[j] * float(vr[j]);
   y[size_t(r) * c + i] = bfloat(sum);
 }
