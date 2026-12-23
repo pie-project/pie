@@ -335,6 +335,7 @@ async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
         target_capacity_pages: 2,
         guest_chunks: 0,
         guest_open: 0,
+        refused_at: None,
         pinned_pages: 6,
         max_fire_tokens: 64,
         pressure: 0.95,

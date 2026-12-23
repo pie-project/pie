@@ -508,6 +508,40 @@ impl ResidencyPlanner {
         });
     }
 
+    /// Asks the device again for the segments it refused the pool, where
+    /// the queue's head is short and it is time to
+    /// ([`super::pool::PoolPort::ask_again`]). Whether an answer is out:
+    /// nobody fails for want of room before it.
+    pub(super) fn ask_device_again(self: &Arc<Self>) -> bool {
+        let Some((key, kv, rs)) = self.with_inner(|inner| {
+            let (key, waiter) = inner.unmet_head()?;
+            let gathered = inner.accum.len() as u32;
+            let kv = waiter.kv_need().saturating_sub(gathered);
+            Some((key, kv, waiter.rs_need()))
+        }) else {
+            return false;
+        };
+        if self.port.ask_again() {
+            // A restore's room counts its pages and state itself.
+            let (room, kv, rs) = match self.head_room(key) {
+                Some(need) => (need.chunks(), 0, RsUnits::default()),
+                None => (0, kv, rs),
+            };
+            let planner = Arc::downgrade(self);
+            self.port.back_more(
+                room,
+                kv,
+                rs,
+                Box::new(move || {
+                    if let Some(planner) = planner.upgrade() {
+                        planner.poke();
+                    }
+                }),
+            );
+        }
+        self.port.asking()
+    }
+
     /// The drain task's beat while anyone waits, once a
     /// [`crate::policy::pressure::AGAIN`] for the whole planner, never one
     /// per waiter: a shortfall that stands is said again, fires stood unsettled past their window are noted (a fleet that
@@ -534,6 +568,7 @@ impl ResidencyPlanner {
             // the room it planned on, never a change that plans again.
             self.quiet_unplanned();
         }
+        self.ask_device_again();
         self.take_back_a_held_fire();
         self.say_held_in_flight();
         self.report_short();

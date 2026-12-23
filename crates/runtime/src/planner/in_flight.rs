@@ -372,6 +372,10 @@ impl ResidencyPlanner {
         let Some((pid, short)) = last else {
             return false;
         };
+        // The device may back what it refused: its answer is waited for.
+        if self.ask_device_again() {
+            return false;
+        }
         let others = self.port.others_chunks_most(pid);
         let error = match short {
             Some((wanted, available)) if wanted > available.saturating_add(others) => {

@@ -552,6 +552,11 @@ pub struct CapacityUpdate {
     /// The chunks guest state holds open now, no reserve kept for it among
     /// them.
     pub guest_open: u32,
+    /// The segments the shard's pool ends at because its device refused to
+    /// back the next: another program holds the memory, and may let it go
+    /// ([`crate::wire::ShardMutation::BackMore`]). `None` where none was
+    /// refused.
+    pub refused_at: Option<u32>,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,
