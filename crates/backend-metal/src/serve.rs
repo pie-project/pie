@@ -2634,6 +2634,12 @@ impl PreparedLoad<'_> {
                     fire_top,
                 })
         });
+        // A load carving no plane at the readouts ceiling reads out as many
+        // rows as a fire holds.
+        let readout_span = match poem_compiler::arena::plane_readouts(&boot.trace, &boot.budget) {
+            0 => boot.budget.max_tokens,
+            rows => u32::try_from(rows).unwrap_or(u32::MAX),
+        };
         let shell = Shell {
             sized_for: boot.context,
             addressing,
@@ -2717,10 +2723,7 @@ impl PreparedLoad<'_> {
             programs: {
                 let mut plane = crate::program::Plane::new();
                 plane.set_flight(boot.budget.max_lanes, arms, boot.budget.readouts_per_lane);
-                plane.set_readout_span(
-                    u32::try_from(poem_compiler::arena::readouts_ceiling(&boot.budget))
-                        .unwrap_or(u32::MAX),
-                );
+                plane.set_readout_span(readout_span);
                 plane.set_fire_rows(
                     (boot.voxels.as_ref())
                         .map_or(0, |ladder| ladder.max_voxels)
