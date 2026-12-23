@@ -1327,10 +1327,13 @@ impl Pool {
             .zip(grown)
             .flat_map(|(part, grown)| {
                 let start = u64::from(part.first) * self.chunk_bytes;
+                // A growth maps whole tiles, so its last may pass the
+                // part's chunks: what lies past them is no chunk's.
+                let end = u64::from(part.chunks) * self.chunk_bytes;
                 grown
                     .iter()
                     .flat_map(|grown| &grown.fresh)
-                    .map(move |&(at, bytes)| (start + at, bytes))
+                    .map(move |&(at, bytes)| (start + at, bytes.min(end.saturating_sub(at))))
             })
             .collect();
         fresh.sort_unstable();
