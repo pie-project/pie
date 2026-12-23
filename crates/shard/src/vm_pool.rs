@@ -288,7 +288,6 @@ pub struct VmPool {
     weight_residency: Option<WeightResidency>,
     committed_segments: u32,
     trim_open_chunks: Option<usize>,
-    trim_disabled: bool,
     max_segments: u32,
     segment_chunks: u32,
     budget_chunks: u32,
@@ -400,7 +399,6 @@ impl VmPool {
             weight_residency: None,
             committed_segments: 0,
             trim_open_chunks: None,
-            trim_disabled: false,
             max_segments: 0,
             segment_chunks: 1,
             budget_chunks: 0,
@@ -3436,7 +3434,7 @@ impl VmPool {
     pub(crate) fn idle(&mut self, engine: &mut dyn DeviceDriver, trim: Trim<'_>) -> Option<f64> {
         let elastic = self.supports_pool && self.facts.segments.growth != Growth::Fixed;
         let poll = elastic && self.committed_segments > 1 && self.yield_ratio > 0.0;
-        let poll = poll && engine.kind() == "metal" && !self.trim_disabled;
+        let poll = poll && engine.kind() == "metal";
         let reading = poll.then(|| self.sample_pressure(engine, trim.is_some()));
         let idle = trim
             .filter(|_| reading.unwrap_or_default() > 0.0)
@@ -3447,7 +3445,7 @@ impl VmPool {
         {
             self.trim_open_chunks = occupancy;
         }
-        reading.filter(|_| !self.trim_disabled)
+        reading
     }
 
     fn reclaim_to_budget(
@@ -3495,9 +3493,6 @@ impl VmPool {
     }
 
     fn release_tail(&mut self, engine: &mut dyn DeviceDriver, target_limit: u32) -> bool {
-        if self.trim_disabled {
-            return false;
-        }
         if self.supports_pool && self.facts.segments.growth != Growth::Fixed {
             let target_segs = target_limit
                 .div_ceil(self.segment_chunks)
@@ -3525,7 +3520,6 @@ impl VmPool {
                 if let Err(error) = engine.release_segments(target) {
                     static WARN: std::sync::Once = std::sync::Once::new();
                     WARN.call_once(|| tracing::warn!(%error, "segment release failed"));
-                    self.trim_disabled = !matches!(error, Error::Exhausted { .. });
                     return false;
                 }
                 self.committed_segments = target;

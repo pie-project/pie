@@ -333,7 +333,7 @@ const TEARDOWN_PROBES: u32 = 12;
 
 /// Hand a Metal object's last reference to nobody, on purpose.
 ///
-/// This is used when the GPU has not been
+/// The one situation this is reached from is a teardown the GPU has not been
 /// proven past -- see [`Elastic::drop`]. Releasing there is not the safe
 /// choice and leaking is, so the leak is spelled out rather than left as an
 /// omission a later reader would take for a bug.
@@ -342,13 +342,14 @@ fn leak<T: ?Sized + objc2::Message>(object: Retained<T>) {
     let _ = Retained::into_raw(object);
 }
 
+/// Waits for an unmap. If the wait expires, the GPU may still use the
+/// emptied heaps, so neither freeing them nor further Metal work is safe:
+/// the process ends.
 #[cfg(target_vendor = "apple")]
-fn flush_unmap<'a>(sparse: &Sparse, chunks: impl Iterator<Item = &'a Chunk>) -> Result<u64> {
-    sparse.flush().inspect_err(|_| {
-        for chunk in chunks {
-            leak(chunk.heap.clone());
-            leak(chunk.alias.clone());
-        }
+fn flush_unmap(sparse: &Sparse) -> u64 {
+    sparse.flush().unwrap_or_else(|error| {
+        tracing::error!(%error, "Metal unmap did not land; exiting");
+        comm::hard_exit(2)
     })
 }
 
@@ -939,7 +940,7 @@ impl Elastic {
             return Ok(());
         }
         let released: u64 = emptied.iter().map(|chunk| chunk.mapped).sum();
-        let through = flush_unmap(&self.sparse, emptied.iter())?;
+        let through = flush_unmap(&self.sparse);
         self.fence_at(through);
         let Some(arena) = self.arena() else {
             drop(emptied);
@@ -1781,11 +1782,6 @@ fn shrink(buffer: &mut Elastic, bytes: u64) -> (bool, Vec<Chunk>) {
 /// No frame may be reading the tiles this takes away; frames over the tiles
 /// below them may run on. The mapping queue cannot check that, because the
 /// frame queue signals nothing.
-///
-/// # Errors
-///
-/// [`Fault::Device`] when the mapping queue does not reach the unmap; the
-/// emptied heaps and aliases are kept alive in that case.
 #[cfg(target_vendor = "apple")]
 pub unsafe fn shrink_all(targets: &mut [Target<'_>]) -> Result<()> {
     let mut issued = false;
@@ -1804,7 +1800,7 @@ pub unsafe fn shrink_all(targets: &mut [Target<'_>]) -> Result<()> {
         .first()
         .map(|target| target.buffer.sparse.clone())
         .expect("something was issued from some target");
-    let through = flush_unmap(&sparse, emptied.iter().flat_map(|(_, chunks)| chunks))?;
+    let through = flush_unmap(&sparse);
     for target in targets.iter_mut() {
         target.buffer.fence_at(through);
     }

@@ -324,8 +324,14 @@ impl Sparse {
         self.queue
             .signalEvent_value(ProtocolObject::from_ref(&*self.event), value);
         if !self.await_value(value) {
-            self.landed(value, false);
-            return self.settle().map(|()| value);
+            return Err(Fault::Device {
+                call: "updateBufferMappings",
+                why: format!(
+                    "the mapping queue did not reach {value} within {} s; the kv pool's \
+                     memory cannot be trusted",
+                    u64::from(WAIT_PROBES) * WAIT_PROBE_MS / 1000
+                ),
+            });
         }
         self.ticks().landed = value;
         Ok(value)
