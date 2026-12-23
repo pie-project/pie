@@ -1238,14 +1238,13 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         // card past the weights (`engine.working_set_percent`), less one
         // sequence's cache.
         let share = after_weights / 100 * u64::from(engine.working_set_percent);
-        // (shared: a picture's lane short of its whole grows it, from the
-        // cache, by what it misses; see the split)
-        let voxel_room = std::sync::atomic::AtomicU64::new({
+        // (a picture's lane short of its whole grows a fit's room from it,
+        // from the cache, by what it misses; see the split)
+        let configured_room = {
             let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
             let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
             share.min(after_weights.saturating_sub(cache))
-        });
-        let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
+        };
         // One sequence of `tokens`' cache, and a picture's prompts: its texts'
         // sequences summed (none where it reads no text whole), each at its
         // stated length, else the served context, past which no text encoder's
@@ -1265,6 +1264,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if let Some(why) = &refused_own {
         return Err(Fault::Card(why.clone()));
     }
+    // (each fit starts from the configured share, whatever a fit at
+    // another run grew it to: the room a run is given is its own)
+    let voxel_room = std::sync::atomic::AtomicU64::new(configured_room);
+    let voxels_room = || voxel_room.load(std::sync::atomic::Ordering::Relaxed);
     let (fitted_classes, uncut, stated_lengths, staged, passes, text, bounds) =
         classes_at(tokens)?;
     let lengths = texts(&stated_lengths);
@@ -1460,14 +1463,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             {
                 let whole = whole_at(rung);
                 let floor = floor_at(picture, rung, lane_tokens(LANE_SCALE))?;
-                if let Some(grown) = grown_room(voxels_room(), whole, after_weights, floor) {
+                if let Some(grown) = grown_room(configured_room, whole, after_weights, floor) {
                     tracing::info!(
                         "voxel fit: a lane of the stated most is seated whole beside a {rung} \
                          token fire in {} MiB, {} MiB past the configured share: the room grows \
                          by that from the cache, which keeps {} MiB (its fire's prompts and its \
                          staged inputs)",
                         whole >> 20,
-                        (grown - voxels_room()) >> 20,
+                        (grown - configured_room) >> 20,
                         floor >> 20,
                     );
                     voxel_room.store(grown, std::sync::atomic::Ordering::Relaxed);
@@ -1897,11 +1900,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             if let Some(input) = cut(&own) {
                 use std::sync::atomic::Ordering::Relaxed;
                 let most_run = anchor_run.load(Relaxed);
-                // (what a fit leaves beside its plan: the text its lane
-                // rides at and the room a lane grew, restored with the fit
-                // the search keeps)
-                let left = || (own_riding.load(Relaxed), voxel_room.load(Relaxed));
-                let mut kept = (most_run, left());
+                // (what a fit leaves beside its plan, the text its lane
+                // rides at, restored with the fit the search keeps)
+                let mut kept = (most_run, own_riding.load(Relaxed));
                 let seating = widest_seating(
                     most_run,
                     crate::kernels_cuda::linear::gemm::ANCHOR_WORKING_BYTES,
@@ -1911,15 +1912,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         let whole = refit.is_ok() && cut(&refit).is_none();
                         if whole {
                             own = refit;
-                            kept = (run, left());
+                            kept = (run, own_riding.load(Relaxed));
                         }
                         whole
                     },
                 );
-                let (run, (rides, room)) = kept;
+                let (run, rides) = kept;
                 anchor_run.store(run, Relaxed);
                 own_riding.store(rides, Relaxed);
-                voxel_room.store(room, Relaxed);
                 // (where none seats it, the fit at the full run stands, as fitted)
                 if let Some(run) = seating {
                     tracing::info!(
@@ -5482,6 +5482,39 @@ mod main_seat_tests {
         assert_eq!(grown_room(room, 11000 * mib, 17085 * mib, floor), None);
         assert_eq!(grown_room(room, room, 17085 * mib, floor), None);
         assert_eq!(grown_room(room, whole(30), 17085 * mib, 6000 * mib), None);
+    }
+
+    /// The room a run is given is grown from the configured share alone,
+    /// never from what a fit at a run asked before it grew: sdxl on a 24 GB
+    /// card (4090's profile), 11210 MiB configured, is whole at 16 MiB runs
+    /// in 11378 (+168), at 32 in 11426 (+216), at 64 in 11522 (+312, past
+    /// the 224 a fiftieth allows). Asked 16, 128, 64, 32, it takes 32; from
+    /// the 16 fit's room the 64 one would be +144 and taken.
+    #[test]
+    fn the_room_a_run_is_given_does_not_hang_on_the_runs_asked_before_it() {
+        let mib = |n: u64| n << 20;
+        let configured = mib(11210);
+        let (after_weights, floor) = (mib(17085), mib(784));
+        // (128 MiB is not seated whole either: at least 64's)
+        let whole = |run: u64| match run >> 20 {
+            16 => mib(11378),
+            32 => mib(11426),
+            _ => mib(11522),
+        };
+        let room_at = |run: u64| {
+            grown_room(configured, whole(run), after_weights, floor).unwrap_or(configured)
+        };
+        let mut asked = Vec::new();
+        let run = super::widest_seating(mib(256), mib(16), |run| {
+            asked.push(run >> 20);
+            whole(run) <= room_at(run)
+        });
+        assert_eq!(asked, [16, 128, 64, 32]);
+        assert_eq!(run, Some(mib(32)));
+        assert_eq!(room_at(mib(32)), mib(11426));
+        assert_eq!(room_at(mib(64)), configured);
+        // (the room the 16 fit grew would have taken 64)
+        assert!(grown_room(whole(mib(16)), whole(mib(64)), after_weights, floor).is_some());
     }
     use poem_exec::feeds::VoxelNeed;
 
