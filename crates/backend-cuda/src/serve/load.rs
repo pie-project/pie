@@ -2377,7 +2377,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     Ok(Baked {
         anchor_run: anchor_run.load(std::sync::atomic::Ordering::Relaxed),
         least,
-        netted: net_taken,
         banks_beside: banks > 0,
         device,
         engine,
@@ -2428,7 +2427,6 @@ impl Shell {
         let Baked {
             anchor_run,
             least,
-            netted,
             banks_beside,
             mut device,
             engine,
@@ -3559,15 +3557,15 @@ impl Shell {
             );
         }
         let placed = walked.as_ref().map(crate::sizing::Footprint::placed);
-        // (a host build lays no slab: which fit is taken changes nothing there)
-        #[cfg(not(feature = "device"))]
-        let _ = netted;
         // A voxel load lays each slab at what its fit's ledger counts of it,
         // not at what the walk's synthetic fires asked: the fit admits fires
-        // past them, up to its ceilings, and each finds its scratch laid.
+        // past them, up to its ceilings, and each finds its scratch laid. So
+        // does a load served the uniform fit, whose room is counted beside
+        // its whole ledger (`net::left_by_uniform`): a fire its walk did not
+        // reach finds its slab laid as the ledger counts it.
         #[cfg(feature = "device")]
         let placed = match placed {
-            Some(placed) if boot.voxels.is_some() && !netted => {
+            Some(placed) if boot.voxels.is_some() => {
                 let slabs = voxel_slabs(
                     &shell.trace,
                     &shell.compiled,
@@ -3954,9 +3952,6 @@ pub(super) struct Baked {
     /// The fewest rows the refit keeps the top to ([`seats_floor`]): what
     /// the inputs as seated fire a lane; 0 for a load seating none.
     pub(super) least: u32,
-    /// The load is served the uniform fit: its slabs are laid as its walk
-    /// asks.
-    pub(super) netted: bool,
     /// Whether the routed banks the weight cache takes are held beside the
     /// fires ([`room::beside`]), or streamed, the fires sized in the room
     /// as it is.
