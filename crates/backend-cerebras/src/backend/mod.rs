@@ -523,10 +523,9 @@ impl Engine for CerebrasEngine {
                     ring_pages.map_or(paging.pages_per_slot, |_| model_context / page_size.max(1)),
                     |(_, pages, _)| pages,
                 ),
-                // (whole pages: the runtime grants a sequence its last page whole)
                 max_context: wafer_pages.map_or(
                     paging
-                        .context()
+                        .admits(budgets.max_context)
                         .min(model_context / page_size.max(1) * page_size.max(1)),
                     |(_, p, s)| p * s,
                 ),
