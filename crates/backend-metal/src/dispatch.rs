@@ -31,16 +31,14 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
         matches!(
             op,
             Operation::Attn(
-                Attn::Channel { .. }
-                    | Attn::MlaPaged {
-                        window: Some(_),
-                        ..
-                    }
-                    | Attn::MlaPaged {
-                        selection: None,
-                        lse: Some(_),
-                        ..
-                    }
+                Attn::MlaPaged {
+                    window: Some(_),
+                    ..
+                } | Attn::MlaPaged {
+                    selection: None,
+                    lse: Some(_),
+                    ..
+                }
             ) | Operation::Linear(
                 Linear::BatchedMatmul { .. }
                     | Linear::MixHeads { .. }

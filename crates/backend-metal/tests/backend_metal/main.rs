@@ -28,6 +28,7 @@ pub(crate) fn device_alone() -> DeviceAlone {
 }
 
 mod a_catalog_load_times_no_dense_curve;
+mod a_channel_attention_answers_its_host_reference;
 mod a_convolution_answers_its_host_reference;
 mod a_grid_tap_answers_the_host_reference;
 mod a_picture_reads_on_to_its_ceiling;

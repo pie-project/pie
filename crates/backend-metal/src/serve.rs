@@ -502,10 +502,10 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
-/// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs channel attention.
+/// What a trace may ask of this backend beyond the ops every backend runs.
 const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::RelPosAttn,
+    poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::ImageMarks,
 ];

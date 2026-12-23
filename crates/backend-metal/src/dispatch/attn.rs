@@ -145,8 +145,32 @@ impl Run<'_> {
                     self.grid_base(*grid, *q)?,
                 )
             }
-            // No kernel here: named at load too (`dispatch::unserved`).
-            Attn::Channel { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (held, clips) = (self.tensor(*q)?, self.tensor(*grid)?);
+                let rows = clips.rows * held.width;
+                let weights = self.channel_weights(rows, *head_dim)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!("this load reserved no weights of {rows}x{head_dim}"),
+                    }
+                })?;
+                attn::channel::attention(
+                    self.ctx(),
+                    [held, self.tensor(*k)?, self.tensor(*v)?],
+                    clips,
+                    *head_dim,
+                    weights,
+                    self.tensor(*o)?,
+                    self.grid_base(*grid, *q)?,
+                )
+            }
             Attn::Voxel {
                 q,
                 k,

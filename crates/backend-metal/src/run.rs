@@ -2839,6 +2839,18 @@ impl<'c> Run<'c> {
             })
     }
 
+    pub(crate) fn channel_weights(&self, rows: u32, width: u32) -> Ran<Option<Tensor>> {
+        self.table.set(None);
+        self.scratch
+            .channels(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the channel weights this load reserved do not mint: {fault}"
+                ))
+            })
+    }
+
     pub(crate) fn distances(&self, rows: u32, width: u32) -> Ran<Option<[Tensor; 2]>> {
         self.table.set(None);
         self.scratch

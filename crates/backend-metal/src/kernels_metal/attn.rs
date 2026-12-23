@@ -1,4 +1,5 @@
 pub mod arbiter;
+pub mod channel;
 pub mod dense;
 pub mod kv_codec;
 pub mod merge;
