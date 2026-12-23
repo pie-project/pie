@@ -168,7 +168,7 @@ pub async fn generate(
     // request's to fix: a 400 naming both, before any pass.
     let vae = lane("vae.decode", "latents")?;
     for input in vae.inputs.iter().filter(|i| i.name == "latents") {
-        if let Some(inferlet::model::RowCount::Most(most)) = input.rows
+        if let Some(most) = input.rows.and_then(inferlet::model::RowCount::most)
             && frames > most
         {
             return Err(invalid(

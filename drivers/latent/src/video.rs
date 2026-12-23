@@ -701,10 +701,7 @@ pub async fn generate(
     let vae = lane("vae.decode", &streams[clip_at].name)?;
     let one_fire = (vae.inputs.iter())
         .find(|i| i.name == "latents")
-        .and_then(|i| match i.rows {
-            Some(model::RowCount::Most(most)) => Some(most),
-            _ => None,
-        });
+        .and_then(|i| i.rows.and_then(model::RowCount::most));
     let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
     let least = stated_count("decode_frames")?.unwrap_or(0);
     let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {

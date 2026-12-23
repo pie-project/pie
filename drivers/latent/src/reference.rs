@@ -296,10 +296,7 @@ fn encode_seat(
 ) -> std::result::Result<(Option<u32>, Option<tile::Tiling>), Failed> {
     let one_fire = (vae.inputs.iter())
         .filter(|i| i.name == "pixels")
-        .find_map(|i| match i.rows {
-            Some(model::RowCount::Most(most)) => Some(most),
-            _ => None,
-        });
+        .find_map(|i| i.rows.and_then(model::RowCount::most));
     let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
     Ok((one_fire, tiling))
 }

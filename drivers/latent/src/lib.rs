@@ -118,7 +118,10 @@ fn encode(
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
-            Some(model::RowCount::Multiple(n)) => len.next_multiple_of(n),
+            Some(
+                model::RowCount::Multiple(n)
+                | model::RowCount::MultipleUpTo(model::MultipleUpTo { multiple: n, .. }),
+            ) => len.next_multiple_of(n),
             Some(rows) => {
                 return Err(format!(
                     "the prompt is {len} tokens and `context` takes {rows:?} rows"
@@ -749,7 +752,7 @@ async fn generate(
     let mut bounds = Vec::new();
     for (reading, decl) in [("denoise", &latents), ("vae.decode", &vae)] {
         for input in decl.inputs.iter().filter(|i| i.name == "latents") {
-            if let Some(model::RowCount::Most(most)) = input.rows {
+            if let Some(most) = input.rows.and_then(model::RowCount::most) {
                 if reading == "vae.decode" {
                     one_fire = Some(most);
                     if tiling.is_some() {
@@ -759,6 +762,20 @@ async fn generate(
                 bounds.push((reading, most));
             }
         }
+    }
+    // A size past what a reading seats is refused before the prompt is
+    // encoded, by those seats alone; the fire's rows, which the prompt's
+    // make, are judged with them before the loop.
+    let seated = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+        for &(reading, most) in &bounds {
+            if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
+                return Ok(Some(refused));
+            }
+        }
+        Ok(decode_refusal(tiling, one_fire, 1, w * h))
+    };
+    if let Some(refused) = size_refusal(step, asked, !req.sized, (lw, lh), seated)? {
+        return Err(refused.into());
     }
     // One seating less than a tile draws only what it decodes whole
     // ([`decode_refusal`], a size's check below).
@@ -1318,6 +1335,40 @@ mod tests {
         // refusal of its own.
         assert!(decode_refusal(None, Some(8), 1, 64 * 64).is_none());
         assert!(decode_refusal(Some(qwen), None, 1, 64 * 64).is_none());
+    }
+
+    #[test]
+    fn a_padded_input_bounded_reaches_the_driver_as_its_most() {
+        // z_image's denoiser: `most(16384, multiple = 32)`, its latents of
+        // 8 pixels in tokens of 2x2. Read as its most, 3072x2048 (384x256
+        // latents) is refused by its seat, naming the largest size in its
+        // shape the seat holds, before the prompt is encoded.
+        let rows = model::RowCount::MultipleUpTo(model::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+        });
+        assert_eq!(rows.most(), Some(16384));
+        assert_eq!(model::RowCount::Most(16384).most(), Some(16384));
+        assert_eq!(model::RowCount::Multiple(32).most(), None);
+        let most = rows.most().expect("a most");
+        let refused = size_refusal(
+            SizeStep { sc: 8, grid: 2 },
+            (3072, 2048),
+            false,
+            (384, 256),
+            |(w, h)| Ok(images::voxels_fit("denoise", w * h, most, None).err()),
+        )
+        .ok()
+        .flatten()
+        .expect("98304 latents past 16384");
+        assert_eq!((refused.status, refused.param()), (400, Some("size")));
+        assert!(
+            refused
+                .message()
+                .contains("draws at most 1248x832 in this shape"),
+            "{}",
+            refused.message()
+        );
     }
 
     #[test]
