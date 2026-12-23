@@ -233,3 +233,19 @@ fn a_page_s_tiles_and_its_whole_are_one_mosaic() {
     assert_eq!(mosaic.row_ends[20], tiles + 16);
     assert_eq!(mosaic.ends, [tiles + base - 1]);
 }
+
+#[test]
+fn a_picture_is_cropped_as_moondream_s_select_tiling_crops_it() {
+    let crops = vision_of("turns/moondream2").unwrap().crops.unwrap();
+    assert_eq!(crops.window(), 266);
+    // `select_tiling(h - 112, w - 112, 266, 12)`, as the release reckons it.
+    for ((h, w), tiling) in [
+        ((480, 640), (2, 4)),
+        ((2304, 1792), (3, 3)),
+        ((378, 378), (1, 1)),
+        ((1000, 3000), (2, 5)),
+        ((4000, 300), (1, 1)),
+    ] {
+        assert_eq!(crops.tiling(h, w), tiling, "{h} x {w}");
+    }
+}
