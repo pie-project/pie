@@ -1335,6 +1335,7 @@ impl Backend for CpuBackend {
                 max_page_refs: max_context.div_ceil(page_size).max(1) * max_lanes,
                 max_context,
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
                 max_plane_readouts: 0,

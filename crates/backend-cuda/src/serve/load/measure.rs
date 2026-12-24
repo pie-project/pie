@@ -4,7 +4,59 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// The share of a program's period a prompt's piece takes beside it: a fire
+/// waits for the pieces before it, two in flight and one the step builder
+/// holds, and has its own work to do after.
+const PIECE_SHARE: u32 = 6;
+
+/// The rows a prompt's piece takes beside a conversation where the load
+/// times nothing.
+const PIECE_UNTIMED: u32 = 256;
+
 impl Shell {
+    /// Lays the rows a prompt's piece takes beside other requests where the
+    /// program states how often it is served: the widest bucket whose prompt
+    /// fire takes at most a [`PIECE_SHARE`]th of that on this card.
+    pub(super) fn time_pieces(&mut self) -> Result<()> {
+        let period_us = self.period_us;
+        if period_us == 0 {
+            return Ok(());
+        }
+        self.beside_rows = PIECE_UNTIMED;
+        let prompt = (0..self.landing.len()).find(|&class| {
+            !self.decoding.contains(class)
+                && self.tiers.plain.contains(class)
+                && self.landing[class].iter().any(poem_ir::Request::plain)
+        });
+        if let Some(prompt) = prompt
+            && self.routes_measuring != engine::rates::Measuring::Skip
+        {
+            let within = std::time::Duration::from_micros((period_us / PIECE_SHARE).into());
+            let buckets = self.budget.buckets.clone();
+            let page = self.pools.paging().page_size;
+            let mut timed = Vec::new();
+            for rows in buckets.into_iter().filter(|&rows| rows >= page.max(1)) {
+                let took = self.time_prompt(prompt, rows)?;
+                timed.push(format!("{rows}: {:.1} ms", took.as_secs_f64() * 1e3));
+                if took > within && timed.len() > 1 {
+                    break;
+                }
+                self.beside_rows = rows;
+                if took > within {
+                    break;
+                }
+            }
+            tracing::info!("a prompt's piece by its rows: {}", timed.join(", "));
+        }
+        tracing::info!(
+            "this program is served every {:.1} ms: a prompt beside another request goes in \
+             pieces of {} rows",
+            f64::from(period_us) / 1e3,
+            self.beside_rows,
+        );
+        Ok(())
+    }
+
     /// A measuring load's second fit: the bodies armed over the least range
     /// The decode product shapes the armed bodies met with no measured time
     /// (`crate::kernels_cuda::linear::routes`): each chosen by its decode body's

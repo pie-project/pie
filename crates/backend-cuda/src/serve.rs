@@ -227,6 +227,12 @@ pub struct Shell {
     copies: bool,
     /// `engine.prefill_lanes`.
     prefill_lanes: u32,
+    /// The rows a prompt's piece takes beside other requests
+    /// ([`Shell::time_pieces`]); 0 where the program states no period.
+    beside_rows: u32,
+    /// How often a conversation with the program is served, in microseconds
+    /// (`engine::StepRules::period_us`).
+    period_us: u32,
     /// `engine.fire_lanes` (`Shell::fire_lanes`).
     fire_lanes: u32,
     pad: bool,
@@ -1367,6 +1373,11 @@ impl Shell {
         self.compiled
             .classes
             .adapted_word(&self.corrected, bit, word)
+    }
+
+    #[must_use]
+    pub fn beside_rows(&self) -> u32 {
+        self.beside_rows
     }
 
     /// Whether a fire launches its bucket's rows. A sizing walk's eager fire
