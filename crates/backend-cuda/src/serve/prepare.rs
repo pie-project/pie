@@ -961,8 +961,12 @@ impl Shell {
             .min()
             .unwrap_or_else(|| poem_compiler::arena::readouts_ceiling(&self.budget));
         let received = !self.compiled.expert.is_empty();
-        let launched =
-            super::launched_rows(self.pad, received, composition.rows(), composition.bucket());
+        let launched = super::launched_rows(
+            self.pads(),
+            received,
+            composition.rows(),
+            composition.bucket(),
+        );
         let readout_extent = readout_extent(composition.rows(), launched, readout_rows.len());
         if readout_extent > readouts_ceiling {
             return Err(Fault::Ceiling {
@@ -1169,7 +1173,7 @@ impl Shell {
 
         // The patch rows the fire launches over, the padded ones inert.
         let patch_rows = super::launched_rows(
-            self.pad,
+            self.pads(),
             false,
             composition.patch_rows(),
             composition.patch_bucket(),
