@@ -123,14 +123,9 @@ pub struct Shell {
     /// Set by `resolve_step_control` when prologues for the upcoming step have
     /// already run ahead of `fire`.
     skip_next_prologues: bool,
-    /// The passes whose prologue is done for the step being prepared, each
-    /// with what it is (`Attached::pass`): taken by its prepare, which holds
-    /// them where it refuses other lanes ([`Shell::hold_prologues`]).
-    prologued: Vec<(Attached, u64)>,
-    /// The passes whose prologue ran for a step refused other lanes, and
-    /// that go to the engine again without them: the next prologue asked
-    /// runs none of theirs, and holds them no longer.
-    held_prologues: Vec<(engine::InstanceId, u64)>,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
     /// The token bucket the next fire composes at, where its group agreed
     /// one: taken by that fire.
     forced_bucket: Option<u32>,
@@ -2276,6 +2271,7 @@ impl Shell {
             engine::live::Tally::HostSyncUs,
             sync0.elapsed().as_micros() as u64,
         );
+        self.prologues.begin();
         self.prologue(attachments, |attached| {
             attached.pass(|lane| {
                 let lane = lanes.get(lane as usize)?;
