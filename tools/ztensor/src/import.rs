@@ -1508,7 +1508,7 @@ fn yields<'a>(
             .find(|declared| declared.name == *name)
             .map(|declared| &declared.encoding),
         Expr::Fill { ty, .. } | Expr::Const { ty, .. } => Some(&ty.encoding),
-        Expr::Cast { to, .. } => Some(to),
+        Expr::Cast { to, .. } | Expr::Coded { to, .. } => Some(to),
         Expr::Sum { .. } => Some(&Encoding::Raw(DType::F32)),
         Expr::Transmute { to, .. } | Expr::Repack { to, .. } => Some(&to.encoding),
         Expr::Slice { src, .. }

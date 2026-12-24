@@ -618,7 +618,8 @@ impl Builder<'_> {
             | Expr::Scale { .. }
             | Expr::Bias { .. }
             | Expr::Unary { .. }
-            | Expr::Sum { .. } => Err(Error::Contract(format!(
+            | Expr::Sum { .. }
+            | Expr::Coded { .. } => Err(Error::Contract(format!(
                 "{} needs a kernel and cannot be lowered to byte runs",
                 expr.node_name()
             ))),

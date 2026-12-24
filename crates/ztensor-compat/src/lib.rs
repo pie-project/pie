@@ -7,6 +7,9 @@ mod safe;
 #[cfg(feature = "safetensors")]
 mod safetensors;
 
+#[cfg(feature = "safetensors")]
+mod entries;
+
 #[cfg(feature = "gguf")]
 mod gguf;
 
@@ -22,4 +25,4 @@ mod hdf5;
 #[cfg(feature = "onnx")]
 mod onnx;
 
-pub use detect::{detect, index, index_all, open, open_all, options, Open, FORMATS};
+pub use detect::{FORMATS, Open, detect, index, index_all, open, open_all, options};
