@@ -238,7 +238,8 @@ mod tests {
 
     #[test]
     fn a_stream_that_fails_once_open_ends_with_its_error_event() {
-        let error = compat::ApiError::openai_server("the pool has no room for the clip");
+        let error =
+            compat::ApiError::openai_server("[tiers_full] the pool has no room for the clip");
         let event = failed(&error);
         assert_eq!(event["type"], "error");
         assert_eq!(event["error"], error.body["error"]);
