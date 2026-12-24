@@ -293,14 +293,15 @@ impl Deployment {
             }
             // A weight stored at a format the platform (or, `unread`, the
             // engine serving it) reads only widened lands at the model's own
-            // precision.
+            // precision, any other at the dtype the platform reads it as.
             let axes = |name: &str| src.tensor(name).map_or(0, |tensor| tensor.shape().len());
             let read: BTreeMap<String, Dtype> = formats
                 .iter()
-                .filter(|(name, dtype)| {
-                    platform.reads_stored(**dtype, axes(name)) && !unread.contains(dtype)
+                .filter(|(_, dtype)| !unread.contains(dtype))
+                .filter_map(|(name, dtype)| {
+                    let read = platform.reads_stored(*dtype, axes(name))?;
+                    Some((name.clone(), read))
                 })
-                .map(|(name, dtype)| (name.clone(), *dtype))
                 .collect();
             let precisions = program.artifact_precisions(&read, &[]);
             let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;

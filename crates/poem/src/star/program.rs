@@ -1808,6 +1808,7 @@ impl Program {
             crate::import::join_read(src, &mut contract, join).map_err(illegible)?;
         }
         crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(illegible)?;
+        crate::import::offset_zero_points(&mut contract);
         if let Some(read) = &lowering.read {
             crate::import::prune(&mut contract, read);
         }

@@ -755,7 +755,9 @@ pub fn own_contract(
             }
         }
     }
-    b.build()
+    let mut contract = b.build()?;
+    offset_zero_points(&mut contract);
+    Ok(contract)
 }
 
 /// Each joined `[gate | up]` weight `interleaved` names stored with its
@@ -1090,10 +1092,13 @@ pub fn join_read(
                 continue;
             }
         }
-        // Quantized legs are joined before quantizing, so the joined weight's scales are the loader's.
+        // Quantized legs are joined before quantizing, so the joined weight's scales are the
+        // loader's; a plane of factors cast as it is read, before the cast.
         fn quantized(t: &TensorContract) -> Option<(&Expr, &checkpoint::types::Encoding)> {
             match &t.expr {
-                Expr::Cast { src, to, chunks: 0 } if t.scales.is_none() => Some((&**src, to)),
+                Expr::Cast { src, to, chunks: 0 } if t.scales.is_none() || src.is_affine() => {
+                    Some((&**src, to))
+                }
                 _ => None,
             }
         }
@@ -1101,7 +1106,10 @@ pub fn join_read(
             .iter()
             .map(|t| quantized(t))
             .collect::<Option<Vec<(&Expr, &checkpoint::types::Encoding)>>>()
-            .filter(|casts| plane.is_empty() && casts.iter().all(|(_, to)| *to == casts[0].1));
+            .filter(|casts| {
+                (plane.is_empty() || casts.iter().all(|(src, _)| src.is_affine()))
+                    && casts.iter().all(|(_, to)| *to == casts[0].1)
+            });
         let expr = if let Some(casts) = cast {
             inlined.extend(legs.iter().map(|t| t.name.clone()));
             let to = casts[0].1.clone();
@@ -1469,6 +1477,32 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
         stored_shape(src, &name).as_deref(),
         &stored,
     );
+    if offset_binary(&stored, &encoding) {
+        let codes = TensorType {
+            shape: shape.clone(),
+            encoding: encoding.clone(),
+        };
+        tensors.push(TensorContract::inferred(
+            name.clone(),
+            read.transmute(codes),
+            encoding.clone(),
+        ));
+        let pairing = scales.expect("an affine bank pairs its codes with factors");
+        // Its gains are the scales, in bf16; its zero points are read off
+        // those once they are laid (`offset_zero_points`).
+        let gains = Scales {
+            form: ScaleForm::F16Gains,
+            ..pairing.clone()
+        };
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let read = interned(src, &name, &shape, bands, gains)?.into_iter();
+        tensors.extend(read.map(|gains| {
+            let scales = gains.expr.cast(bf16.clone());
+            let extents = gains.shape.expect("a gains plane states its shape");
+            TensorContract::new(gains.name, scales, extents, bf16.clone()).scaling(pairing.clone())
+        }));
+        return Ok(tensors);
+    }
     if let Some(gains) = offset_gains(&name, &stored, &shape, &encoding) {
         return widened(src, name, shape, bands, encoding, gains);
     }
@@ -1563,6 +1597,42 @@ fn widened(
         want,
     ));
     Ok(out)
+}
+
+/// Whether `stored` is offset-binary codes (i4g32, `s·(c − 8)`) read as the
+/// affine codes `want` (u4g32): the same codes, two neighbours a byte.
+fn offset_binary(stored: &Encoding, want: &Encoding) -> bool {
+    matches!((stored, want), (Encoding::Quant(from), Encoding::Quant(to))
+        if from.scheme == QuantScheme::Int4B8
+            && to.scheme == QuantScheme::MlxAffineU4
+            && to.normalized_bits() == 4
+            && from.normalized_group_size() == to.normalized_group_size())
+}
+
+/// The zero points of each affine bank of `contract` read from offset-binary
+/// codes ([`offset_binary`]), which holds none: `−8` of each scale. Added once
+/// the banks are joined and their rows laid, so they follow the scales.
+pub fn offset_zero_points(contract: &mut ModelContract) {
+    let held: std::collections::BTreeSet<String> = (contract.tensors.iter())
+        .filter_map(|t| t.zero_points.clone())
+        .collect();
+    let mut tensors = Vec::with_capacity(contract.tensors.len());
+    for scales in contract.tensors.drain(..) {
+        let bank = (scales.scales.as_ref())
+            .filter(|pairing| pairing.form == ScaleForm::Bf16AffineFactors)
+            .map(|pairing| pairing.of.clone())
+            .filter(|bank| !held.contains(bank));
+        let zeros = bank.map(|bank| TensorContract {
+            name: crate::biases_name(&bank),
+            expr: Expr::out(scales.name.clone()).scale(-8.0),
+            scales: None,
+            zero_points: Some(bank),
+            ..scales.clone()
+        });
+        tensors.push(scales);
+        tensors.extend(zeros);
+    }
+    contract.tensors = tensors;
 }
 
 /// The encoding `w` is declared at, which names one stored plane: a weight
@@ -4621,7 +4691,69 @@ mod tests {
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
         every_joined_leg_s_input_scale_is_consulted();
+        offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
+    }
+
+    /// Where u4g32 is asked of i4g32 codes, they land as they are, their gains
+    /// in bf16 and −8 of each the zero point; where bf16 is asked of i8g32
+    /// codes, each lands under its gain.
+    fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
+        use checkpoint::executor::Execution;
+        use checkpoint::executor::sink::MemorySink;
+        use checkpoint::plan::{StorageTarget, compile};
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        let gains = [0.5f32, -0.25, 1.0, 2.0];
+        let stored: Vec<u8> = [0x3800u16, 0xB400, 0x3C00, 0x4000] // f16
+            .iter()
+            .flat_map(|g| g.to_le_bytes())
+            .collect();
+        let nibbles: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(73)).collect();
+        let bytes: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(37)).collect();
+        for (name, term, codes) in [
+            ("w", "g32_i4_f16_n", &nibbles),
+            ("wide", "g32_i8_f16_n", &bytes),
+        ] {
+            let term = ztensor::Term::parse(term).expect("a type");
+            let bank = [&codes[..], &stored[..]];
+            writer
+                .object(name, |o| o.shape([2, 64]).term(term).planes(bank))
+                .expect("the bank lands");
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let param = |name: &str, dtype| crate::Param {
+            name: name.into(),
+            shape: vec![2, 64],
+            shard: crate::Split::Replicated,
+            dtype,
+            layout: poem_ir::ParamLayout::Natural,
+            placement: poem_ir::ParamPlacement::Device,
+            experts: None,
+            format: None,
+        };
+        let params = [param("w", Dtype::U4g32), param("wide", Dtype::Bf16)];
+        let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
+        let plan = compile(&metadata, &contract, target).expect("a Metal load compiles it");
+        let mut sink = MemorySink::default();
+        (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("the plan executes");
+        let floats = |name: &str| -> Vec<f32> {
+            (sink.tensors[name].as_chunks::<2>().0.iter())
+                .map(|b| f32::from_le_bytes([0, 0, b[0], b[1]]))
+                .collect()
+        };
+        assert_eq!(sink.tensors["w"], nibbles);
+        assert_eq!(floats("w.scales"), gains);
+        assert_eq!(floats("w.biases"), gains.map(|g| -8.0 * g));
+        let want: Vec<f32> = (bytes.iter().enumerate())
+            .map(|(i, &c)| gains[i / 32] * (f32::from(c) - 128.0))
+            .collect();
+        assert_eq!(floats("wide"), want);
     }
 
     fn a_bank_of_two_block_formats_is_refused_by_name() {
