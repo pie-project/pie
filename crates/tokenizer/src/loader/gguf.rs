@@ -43,13 +43,20 @@ const BYTE_LEVEL_BPE: &str = "gpt2";
 const SENTENCEPIECE_BPE: &str = "llama";
 
 /// The tables read with the pipeline `spec` states. Only the vocabulary,
-/// merges (or the scores that order them) and token types come from the GGUF;
+/// merges (or, where it states none, the scores that order them) and token
+/// types come from the GGUF;
 /// the split and normalization are the spec's, which also pins the specials,
 /// and `tokenizer.ggml.pre` selects nothing.
 pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokenizer> {
     if tables.model == SENTENCEPIECE_BPE {
         let pipeline = spec.kind.sentencepiece_pipeline("GGUF")?;
-        return read(tables, pipeline, Some(merges_by_score(tables)?));
+        // A GGUF of a `tokenizer.json` states its merges, and may score
+        // nothing beside them.
+        let merges = match tables.merges {
+            [] => merges_by_score(tables)?,
+            _ => stated_merges(tables)?,
+        };
+        return read(tables, pipeline, merges);
     }
     ensure!(
         tables.model == BYTE_LEVEL_BPE,
@@ -60,7 +67,18 @@ pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokeniz
         tables.model
     );
     let pipeline = spec.kind.byte_level_pipeline("GGUF")?;
-    read(tables, pipeline, None)
+    read(tables, pipeline, stated_merges(tables)?)
+}
+
+/// The merges `tokenizer.ggml.merges` states, in order.
+fn stated_merges(tables: &Tables) -> Result<Vec<(String, String)>> {
+    let pair = |merge: &String| {
+        let (left, right) = merge
+            .split_once(' ')
+            .ok_or_else(|| anyhow::anyhow!("merge {merge:?} is not a `left right` pair"))?;
+        Ok((left.to_string(), right.to_string()))
+    };
+    tables.merges.iter().map(pair).collect()
 }
 
 /// The merges a SentencePiece BPE's scores order: every two pieces that join
@@ -73,6 +91,16 @@ fn merges_by_score(tables: &Tables) -> Result<Vec<(String, String)>> {
          vocabulary scores each",
         tables.scores.len(),
         tables.tokens.len()
+    );
+    let mut scored = (tables.scores.iter().zip(tables.token_types))
+        .filter(|(_, kind)| **kind == NORMAL)
+        .map(|(score, _)| score);
+    let first = scored.next();
+    ensure!(
+        scored.any(|score| Some(score) != first),
+        "this GGUF states no tokenizer.ggml.merges and scores every token \
+         alike, so nothing orders its merges; it is read from a \
+         tokenizer.json beside the checkpoint instead"
     );
     let ids: HashMap<&str, usize> = (tables.tokens.iter().enumerate())
         .map(|(id, token)| (token.as_str(), id))
@@ -103,13 +131,8 @@ fn merges_by_score(tables: &Tables) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The tables' vocabulary under `pipeline`: byte-level tokens and the
-/// tables' own merges, or `pieces`' merges over a SentencePiece one.
-fn read(
-    tables: &Tables,
-    pipeline: Pipeline,
-    pieces: Option<Vec<(String, String)>>,
-) -> Result<Tokenizer> {
+/// The tables' vocabulary and `merges` under `pipeline`.
+fn read(tables: &Tables, pipeline: Pipeline, merges: Vec<(String, String)>) -> Result<Tokenizer> {
     ensure!(
         !tables.tokens.is_empty(),
         "this GGUF carries no tokenizer.ggml.tokens"
@@ -165,19 +188,9 @@ fn read(
     for token in added.iter().filter(|token| token.id < last) {
         vocab.entry(token.content.clone()).or_insert(token.id);
     }
-    let byte_level = pieces.is_none();
-    let stated = tables.merges.iter().map(|merge| {
-        let (left, right) = merge
-            .split_once(' ')
-            .ok_or_else(|| anyhow::anyhow!("merge {merge:?} is not a `left right` pair"))?;
-        Ok((left.to_string(), right.to_string()))
-    });
-    let merge_pairs = match pieces {
-        Some(merges) => merges,
-        None => stated.collect::<Result<Vec<_>>>()?,
-    };
+    let byte_level = tables.model == BYTE_LEVEL_BPE;
 
-    let mut bpe = BpeTable::from_vocab_and_merges(&vocab, &merge_pairs, byte_level)?;
+    let mut bpe = BpeTable::from_vocab_and_merges(&vocab, &merges, byte_level)?;
     ensure!(
         !byte_level || bpe.has_all_byte_atoms(),
         "byte-level profile requires all 256 byte atoms"
@@ -244,6 +257,22 @@ mod tests {
         assert_eq!(first.encode("abc bc</s>"), [marked, 265, marker, bc, 2]);
         assert_eq!(first.encode("aé"), [marker, a, 3 + 0xC3, 3 + 0xA9]);
         assert_eq!(read("none").expect("it reads").encode("bc"), [bc]);
+        // Merges the header states go before any score.
+        let merges = ["b c".to_string()];
+        let stated = Tables {
+            merges: &merges,
+            scores: &vec![0.0; tokens.len()],
+            ..tables
+        };
+        let read = Tokenizer::from_spec(&spec("first"), Source::Gguf(stated)).expect("it reads");
+        assert_eq!(read.encode("abc"), [marker, a, bc]);
+        let alike = Tables {
+            merges: &[],
+            ..stated
+        };
+        let why = Tokenizer::from_spec(&spec("first"), Source::Gguf(alike)).err();
+        let why = format!("{:#}", why.expect("nothing orders its merges"));
+        assert!(why.contains("tokenizer.ggml.merges"), "{why}");
         let short = Tables {
             scores: &scores[1..],
             ..tables
