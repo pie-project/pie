@@ -1749,7 +1749,7 @@ impl PreparedLoad<'_> {
                 .map_err(Fault::Recipe)?;
         let grid_chains = outputs
             .iter()
-            .map(|out| out.grid.and_then(&grid_chain))
+            .map(|out| out.grid.and_then(grid_chain))
             .collect();
         let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's

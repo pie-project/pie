@@ -61,6 +61,7 @@ fn crate_relative(file: &'static str) -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "beside what it tests")]
 mod span_tests {
     /// A caller's file is named from its crate on, however it was built.
     #[test]

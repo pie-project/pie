@@ -1484,6 +1484,7 @@ pub fn mamba2_chunked(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "beside what it tests")]
 mod tests {
     use super::*;
 

@@ -1681,7 +1681,7 @@ impl Program {
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
-                formats::yields_kept(&reads).map_err(&illegible)?;
+                formats::yields_kept(&reads).map_err(illegible)?;
                 for read in reads {
                     read.onto(&mut built)?;
                 }
@@ -1800,11 +1800,11 @@ impl Program {
                 .collect();
             crate::import::format::read_one(&self.entry, src, formats_read)
         })?;
-        extents_agree(&contract, src).map_err(&illegible)?;
+        extents_agree(&contract, src).map_err(illegible)?;
         for join in &lowering.joins {
-            crate::import::join_read(src, &mut contract, join).map_err(&illegible)?;
+            crate::import::join_read(src, &mut contract, join).map_err(illegible)?;
         }
-        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(&illegible)?;
+        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(illegible)?;
         if let Some(read) = &lowering.read {
             crate::import::prune(&mut contract, read);
         }
