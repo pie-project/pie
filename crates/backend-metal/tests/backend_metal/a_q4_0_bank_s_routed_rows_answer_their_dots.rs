@@ -1,7 +1,7 @@
 #![cfg(target_vendor = "apple")]
 
-//! A routed 4-bit affine bank of 32-code groups (what a GGUF's Q4_0 is
-//! imported to) answers each route's dot with its expert's decoded rows: a
+//! A routed affine bank of 4-bit codes in 32-code groups (what a GGUF's Q4_0
+//! is imported to) or 8-bit ones in 64-code groups (its Q6_K) answers each route's dot with its expert's decoded rows: a
 //! route at a time, under an expert bias and without, and sorted at each row
 //! tile its batched kernels take, with tensor ops and without; and one
 //! expert's rows, a dense weight, answer a prompt's.
@@ -18,15 +18,22 @@ const K: u32 = 256;
 const N: u32 = 192;
 const TOP_K: u32 = 2;
 
-const GROUP: u32 = 32;
-
-/// The 4-bit code of weight `at`.
-fn code(at: u64) -> u8 {
-    noise(at) % 16
+#[test]
+fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
+    answer(4, 32);
 }
 
 #[test]
-fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
+fn an_8_bit_bank_s_rows_answer_their_dots() {
+    answer(8, 64);
+    answer(8, 32);
+}
+
+/// The bank's codes `bits` wide, `group` of them under a scale. The routed
+/// kernels read 8-bit codes in 64-code groups alone.
+fn answer(bits: u32, group: u32) {
+    let routed = (bits, group) != (8, 32);
+    let code = |at: u64| noise(at) & (0xff >> (8 - bits));
     let _device = crate::device_alone();
     let Ok(device) = Context::bind() else {
         return;
@@ -50,8 +57,12 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
             let tuning = backend_metal::chip::tuning(&format!("[kernel]\n{tiles}\n{ops}\n"), false)
                 .with_family(family);
             let pairs = tokens * TOP_K;
-            let scale = |group: u64| bf16_round(0.003 + f32::from(noise(group ^ 0x55)) * 1e-5);
-            let zero = |group: u64| -8.0 * scale(group);
+            let scale = |at: u64| {
+                bf16_round(
+                    (0.003 + f32::from(noise(at ^ 0x55)) * 1e-5) / f32::from(1u8 << (bits - 4)),
+                )
+            };
+            let zero = |at: u64| -f32::from(1u8 << (bits - 1)) * scale(at);
             let bias = |at: u32| bf16_round((f32::from(noise(u64::from(at) ^ 0x77)) - 127.0) / 9.0);
             let activation = |row: u32, at: u32| {
                 (f32::from(noise(u64::from(row * K + at) ^ 0xabcd)) - 127.0) / 64.0
@@ -62,14 +73,17 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 buffer.write(0, &bytes).expect("upload");
                 buffer
             };
-            let groups = u64::from(experts * N * (K / GROUP));
+            let groups = u64::from(experts * N * (K / group));
             let sorted = moe::sorted_rows(pairs, experts, &tuning).max(pairs);
             let zeroed =
                 |bytes: u32| Buffer::zeroed(&device, u64::from(bytes)).expect("a scratch plane");
             let planes = [
                 upload(
-                    (0..u64::from(experts * N * K / 2))
-                        .map(|at| code(2 * at) | code(2 * at + 1) << 4)
+                    (0..u64::from(experts * N * K * bits / 8))
+                        .map(|at| match bits {
+                            4 => code(2 * at) | code(2 * at + 1) << 4,
+                            _ => code(at),
+                        })
                         .collect(),
                 ),
                 upload((0..groups).flat_map(|at| bf16(scale(at))).collect()),
@@ -100,13 +114,22 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 Tensor::new(handle, rows, width, dtype)
             };
             let bank = Bank {
-                codes: at(0, experts * N, K, Dtype::U4g32),
+                codes: at(
+                    0,
+                    experts * N,
+                    K,
+                    if bits == 4 {
+                        Dtype::U4g32
+                    } else {
+                        Dtype::U8g64
+                    },
+                ),
                 mpp_codes: None,
-                scales: at(1, experts * N, K / GROUP, Dtype::Bf16),
-                biases: Some(at(12, experts * N, K / GROUP, Dtype::Bf16)),
+                scales: at(1, experts * N, K / group, Dtype::Bf16),
+                biases: Some(at(12, experts * N, K / group, Dtype::Bf16)),
                 gains: None,
-                group: GROUP,
-                bits: 4,
+                group,
+                bits,
                 ld: K,
             };
             let x = at(2, tokens, K, Dtype::Bf16);
@@ -124,7 +147,8 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 sums: at(11, sorted, K / 4, Dtype::F32),
             };
             let expert_bias = biased.then(|| at(13, experts, N, Dtype::Bf16));
-            let batched = tile > 1
+            let batched = routed
+                && tile > 1
                 && moe::matmul_select_batched(
                     &sink,
                     "linear.indexed_matmul",
@@ -142,8 +166,12 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 .expect("the sorted rows fire");
             // The tensor-op tile alone lands an expert's bias.
             let nax = tile == 64 && tuning.tensor_ops();
-            assert_eq!(batched, tile > 1 && (nax || !biased), "a {tile}-row tile");
-            if !batched {
+            assert_eq!(
+                batched,
+                routed && tile > 1 && (nax || !biased),
+                "a {tile}-row tile"
+            );
+            if routed && !batched {
                 match expert_bias {
                     None => moe::matmul_select_quant(&sink, x, bank, None, routes, y, None),
                     Some(bias) => {
@@ -158,8 +186,8 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 let (mut want, mut size) = (0.0f64, 0.0f64);
                 for k in 0..K {
                     let at = u64::from((expert * N + col) * K + k);
-                    let group = at / u64::from(GROUP);
-                    let weight = f32::from(code(at)) * scale(group) + zero(group);
+                    let factor = at / u64::from(group);
+                    let weight = f32::from(code(at)) * scale(factor) + zero(factor);
                     let input = bf16_round(activation(token, k));
                     let product = f64::from(weight) * f64::from(input);
                     want += product;
@@ -178,6 +206,7 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
             let near = |have: f64, (want, size): (f64, f64), rounded: f64| {
                 (have - want).abs() <= 0.005 * want.abs() + rounded * size
             };
+            let pairs = if routed { pairs } else { 0 };
             for (at, have) in (0..).zip(read(pairs)) {
                 let (pair, col) = (at / N, at % N);
                 let expert = route(pair / TOP_K, pair % TOP_K);
@@ -199,7 +228,7 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
             let few = [(5, staged, false), (8, staged, false), (8, staged, true)];
             for (rows, file, coop) in [(tokens, prompt, false), (tokens / 64 * 64, prompt, false)]
                 .into_iter()
-                .chain(few.into_iter().filter(|_| nax))
+                .chain(few.into_iter().filter(|_| nax && bits == 4))
             {
                 if tile != 64 || biased {
                     continue;

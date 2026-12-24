@@ -27,7 +27,7 @@ pub enum Qmm {
     /// 8 rows, a whole number of its column tiles.
     #[partial]
     Mpp,
-    /// The staged tensor-op tile: 4-bit, 64-group banks decoded to bfloat
+    /// The staged tensor-op tile: 4- and 8-bit banks of 64- or 32-code groups decoded to bfloat
     /// in threadgroup memory a step ahead of Apple10's tensor ops, in 64x64
     /// tiles of whole 64-column tiles; no scratch.
     #[partial]
@@ -123,7 +123,7 @@ impl Qmm {
                 at.bits == 4 && at.group == 64 && at.rows >= 8 && at.n % i64::from(bn) == 0
             }
             Qmm::Nax => {
-                at.bits == 4 && matches!(at.group, 32 | 64) && at.n % 64 == 0 && at.k % 64 == 0
+                matches!((at.bits, at.group), (4 | 8, 32 | 64)) && at.n % 64 == 0 && at.k % 64 == 0
             }
             Qmm::Staged => {
                 at.bits == 4 && matches!(at.group, 32 | 64) && at.rows <= 8 && at.n % 64 == 0
