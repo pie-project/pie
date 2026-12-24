@@ -227,7 +227,7 @@ impl Detector {
             Ok(())
         })?;
         self.next = slot;
-        Ok(said.take_host::<Vec<f32>>().await?)
+        said.take_host::<Vec<f32>>().await
     }
 
     /// Two tokens into the trunk, read by what `read` adds.
@@ -295,9 +295,8 @@ impl Talk {
             }
             self.playing = heard.playing;
             let pcm = compat::image::base64(&heard.pcm).map_err(|why| format!("`pcm`: {why}"))?;
-            let pcm = pcm
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]));
+            let pcm = pcm.as_chunks::<2>().0.iter();
+            let pcm = pcm.map(|b| i16::from_le_bytes(*b));
             self.samples.extend(pcm.map(|v| f32::from(v) / 32768.0));
         }
         Ok(true)
