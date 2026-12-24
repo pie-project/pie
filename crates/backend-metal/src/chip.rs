@@ -140,6 +140,7 @@ seeded!(
     "apple10/apple-m5-pro.toml",
     // Committed measured profiles (`pie tune export --engine metal`).
     "apple-m5-8-core.measured.toml",
+    "apple-m5-max-40-core.measured.toml",
     "apple-m1-max-24-core.measured.toml",
 );
 
