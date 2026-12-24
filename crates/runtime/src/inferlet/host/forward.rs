@@ -1406,7 +1406,7 @@ impl ProcessCtx {
                 rows,
             ) {
                 Ok(p) => p,
-                Err(e) => return Ok(Err(e.to_string())),
+                Err(e) => return Ok(Err(e.coded())),
             };
             let t_register = t0.elapsed();
             crate::inferlet::process::ensure_bind_admitted(self).await;
