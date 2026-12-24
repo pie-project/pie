@@ -99,6 +99,64 @@ mod deepseek3 {
     }
 }
 
+mod lfm2_moe {
+    use super::*;
+
+    /// mlx_lm's export of LFM2-8B-A1B cut to three layers and four experts,
+    /// unquantized and wide: two layers of a short convolution, one attending
+    /// and routing.
+    fn mlx_export() -> Vec<Held> {
+        const HIDDEN: u64 = 2048;
+        let mut tensors: Vec<Held> = Vec::new();
+        let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "F32"));
+        put("model.embed_tokens.weight".into(), vec![65536, HIDDEN]);
+        put("model.embedding_norm.weight".into(), vec![HIDDEN]);
+        for l in 0..3 {
+            let n = |leaf: &str| format!("model.layers.{l}.{leaf}");
+            put(n("operator_norm.weight"), vec![HIDDEN]);
+            put(n("ffn_norm.weight"), vec![HIDDEN]);
+            let (at, lead, inter) = if l < 2 {
+                put(n("conv.in_proj.weight"), vec![3 * HIDDEN, HIDDEN]);
+                put(n("conv.conv.weight"), vec![HIDDEN, 3, 1]);
+                put(n("conv.out_proj.weight"), vec![HIDDEN, HIDDEN]);
+                ("feed_forward", vec![], 7168)
+            } else {
+                for (leg, rows, columns) in [
+                    ("q_proj", HIDDEN, HIDDEN),
+                    ("k_proj", 512, HIDDEN),
+                    ("v_proj", 512, HIDDEN),
+                    ("out_proj", HIDDEN, HIDDEN),
+                ] {
+                    put(n(&format!("self_attn.{leg}.weight")), vec![rows, columns]);
+                }
+                put(n("self_attn.q_layernorm.weight"), vec![64]);
+                put(n("self_attn.k_layernorm.weight"), vec![64]);
+                put(n("feed_forward.gate.weight"), vec![4, HIDDEN]);
+                put(n("feed_forward.expert_bias"), vec![4]);
+                ("feed_forward.switch_mlp", vec![4], 1792)
+            };
+            for (leg, rows, columns) in [
+                ("gate_proj", inter, HIDDEN),
+                ("up_proj", inter, HIDDEN),
+                ("down_proj", HIDDEN, inter),
+            ] {
+                let shape = [&lead[..], &[rows, columns]].concat();
+                put(n(&format!("{at}.{leg}.weight")), shape);
+            }
+        }
+        tensors
+    }
+
+    #[test]
+    fn lfm2_moe_reads_a_wide_mlx_export_whole() {
+        reads_whole(
+            "lfm2_moe.poem",
+            &["experts=4", "layers=3", "size=8b_a1b"],
+            &written(mlx_export()),
+        );
+    }
+}
+
 mod minimax_m2 {
     use super::*;
 
