@@ -68,6 +68,70 @@ pub fn embed_ptq1_0(
     )
 }
 
+/// The bits and the super-block's bytes of a GGUF K-quant an import keeps
+/// stored as it is (`Dtype::U2g16k`, `I3g16k`: llama.cpp's Q2_K and Q3_K;
+/// the wider ones land in affine codes); `None` for any other dtype.
+#[must_use]
+pub fn k_quant_block(dtype: Dtype) -> Option<(u32, u32)> {
+    Some(match dtype {
+        Dtype::U2g16k => (2, 84),
+        Dtype::I3g16k => (3, 110),
+        _ => return None,
+    })
+}
+
+/// [`embed`] of a GGUF K-quant table stored as it is ([`k_quant_block`]),
+/// its rows' super-blocks decoded to bf16 as they land: the tied table a
+/// head reads as stored stays once in memory.
+pub fn embed_kquant(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    let Some((bits, block_bytes)) = k_quant_block(table.dtype) else {
+        return Err(refuse(
+            OP,
+            format!("a {:?} table is no GGUF K-quant", table.dtype),
+        ));
+    };
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let hidden = nonzero(OP, "the embedded row's width", y.width)?;
+    let blocks = hidden / 256;
+    if !hidden.is_multiple_of(256) || table.width != blocks * block_bytes {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {:?} table of {}-byte rows lands {hidden}-wide rows: its rows are \
+                 whole 256-weight super-blocks of {block_bytes} bytes",
+                table.dtype, table.width
+            ),
+        ));
+    }
+    let (table_rows, offset, band) = vocab_band(OP, ctx, vocab, table.rows)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::gather::embed_kquant<{bits}, {block_bytes}>"),
+        ))
+        .apply(Launch::grid([rows, blocks, 1], [256, 1, 1])),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            stated(OP, hidden)?.arg(),
+            table_rows.arg(),
+            offset.arg(),
+            band.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 /// The ids a stored table of `rows` rows reads of a `vocab`-id table, as the
 /// decoding gathers take them: the whole table (its rows, no offset, no
 /// band), or a rank's band of whole rows (`rows` from the rank's offset),
@@ -796,6 +860,99 @@ mod tests {
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 84), Some(64));
         assert_eq!(affine_band_group(262_144, 100_000, 5376, 84), None);
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 0), None);
+    }
+
+    /// A Q2_K or Q3_K table's rows land as the checkpoint's own decode of
+    /// their blocks reads them (llama.cpp's `dequantize_row_q2_K`, `_q3_K`),
+    /// each weight rounded once to bf16; an id out of the table lands row 0,
+    /// as the plain gather's does.
+    #[cfg(all(feature = "cuda", feature = "device"))]
+    #[test]
+    fn a_k_quant_table_s_rows_land_as_their_blocks_decode() {
+        use crate::device::{Buffer, Context};
+        use crate::kernels_cuda::tensor::Tensor;
+        use checkpoint::executor::walk::decode_gguf_block_into;
+        use checkpoint::types::QuantScheme;
+        use dtype::Dtype;
+
+        if !crate::device::present() {
+            return;
+        }
+        let dev = Context::bind(0, None).expect("cuda device 0");
+        const VOCAB: usize = 6;
+        const HIDDEN: usize = 512;
+        const BLOCKS: usize = HIDDEN / 256;
+        let ids_host: [i32; 5] = [3, 0, 5, -1, 3];
+        let kinds = [
+            (Dtype::U2g16k, QuantScheme::GgufQ2K, 84, &[80usize, 82][..]),
+            (Dtype::I3g16k, QuantScheme::GgufQ3K, 110, &[108][..]),
+        ];
+        let mut ids_buf = Buffer::zeroed(ids_host.len() * 4).unwrap();
+        let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ids_buf.write(0, &ids_bytes).unwrap();
+        let ids = Tensor::new(ids_buf.ptr(), ids_host.len() as u32, 1, Dtype::I32);
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for (dtype, scheme, block_bytes, factors) in kinds {
+            let mut table = vec![0u8; VOCAB * BLOCKS * block_bytes];
+            for b in &mut table {
+                *b = next() as u8;
+            }
+            // Each super-block's f16 factors finite and of either sign.
+            for block in table.chunks_mut(block_bytes) {
+                for &at in factors {
+                    let f = (f32::from(next() as u16 % 2000) - 1000.0) * 1e-6;
+                    block[at..at + 2].copy_from_slice(&half::f16::from_f32(f).to_le_bytes());
+                }
+            }
+            let mut table_buf = Buffer::zeroed(table.len()).unwrap();
+            table_buf.write(0, &table).unwrap();
+            let y_buf = Buffer::zeroed(ids_host.len() * HIDDEN * 2).unwrap();
+            let table_t = Tensor::new(
+                table_buf.ptr(),
+                VOCAB as u32,
+                (BLOCKS * block_bytes) as u32,
+                dtype,
+            );
+            let mut y = Tensor::new(
+                y_buf.ptr(),
+                ids_host.len() as u32,
+                HIDDEN as u32,
+                Dtype::Bf16,
+            );
+            super::embed_kquant(dev.ctx(), ids, table_t, VOCAB as u32, &mut y)
+                .unwrap_or_else(|e| panic!("{dtype:?} gather: {e}"));
+            dev.synchronize().expect("sync");
+            let mut got = vec![0u8; ids_host.len() * HIDDEN * 2];
+            y_buf.read(0, &mut got).unwrap();
+
+            for (r, &id) in ids_host.iter().enumerate() {
+                let row = if (0..VOCAB as i32).contains(&id) {
+                    id as usize
+                } else {
+                    0
+                };
+                let mut values = vec![0f32; HIDDEN];
+                for (b, out) in values.chunks_mut(256).enumerate() {
+                    let at = (row * BLOCKS + b) * block_bytes;
+                    decode_gguf_block_into(scheme, &table[at..at + block_bytes], out);
+                }
+                for (e, v) in values.iter().enumerate() {
+                    let at = (r * HIDDEN + e) * 2;
+                    let landed = half::bf16::from_le_bytes([got[at], got[at + 1]]);
+                    assert_eq!(
+                        landed.to_bits(),
+                        half::bf16::from_f32(*v).to_bits(),
+                        "{dtype:?}: row {r} (id {id}) weight {e} lands {landed}, its block decodes {v}"
+                    );
+                }
+            }
+        }
     }
 
     /// A Q4_0 or Q8_0 table landed as the import lands it (offset-binary
