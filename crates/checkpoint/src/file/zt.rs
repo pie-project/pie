@@ -122,12 +122,23 @@ fn tokenizer_tables_of(source: &Source) -> TokenizerTables {
             .collect(),
         _ => Vec::new(),
     };
+    let floats = |name: &str| match find(name) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Float(value) => Some(*value),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     TokenizerTables {
         model: text("tokenizer.ggml.model").unwrap_or_default(),
         pre: text("tokenizer.ggml.pre"),
         tokens: texts("tokenizer.ggml.tokens"),
         token_types: ints("tokenizer.ggml.token_type"),
         merges: texts("tokenizer.ggml.merges"),
+        scores: floats("tokenizer.ggml.scores"),
     }
 }
 
