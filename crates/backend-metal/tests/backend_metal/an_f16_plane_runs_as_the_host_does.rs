@@ -4,8 +4,9 @@
 //! f64 over f16 planes: a dense product, the convolutions, both rotations and
 //! the two attentions. Their terms run past f16's largest, 65504, so a sum or
 //! a score kept in f16 would answer an infinity. What only moves rows lands
-//! their bits, infinities and NaNs among them. A product and a convolution
-//! that mixes its channels take the tensor ops where the GPU has them.
+//! their bits, infinities and NaNs among them. A product, a
+//! convolution that mixes its channels and the attentions take the tensor ops
+//! where the GPU has them.
 
 use backend_metal::chip::tuning;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
@@ -14,7 +15,7 @@ use backend_metal::kernels_metal::attn::{ragged, voxel};
 use backend_metal::kernels_metal::conv::conv3d::{Conv3d, conv3d};
 use backend_metal::kernels_metal::elemwise::rope;
 use backend_metal::kernels_metal::linear::gemm::matmul;
-use backend_metal::kernels_metal::{Error, Tensor, gather};
+use backend_metal::kernels_metal::{Error, Tensor, Tuning, gather};
 use poem_ir::{Dtype, PadMode, VoxelSegment};
 
 /// `v`, which an f16 holds exactly, as its bits.
@@ -113,13 +114,17 @@ impl Bench {
 
     /// `t` holds `want`, each value within `ulps` of an f16's last place.
     fn close(&self, what: &str, t: Tensor, want: &[f64], ulps: f64) {
+        self.near(what, t, want, |want| (want.abs() / 1024.0).max(1e-4) * ulps);
+    }
+
+    /// `t` holds `want`, each value as near it as `near` says of it.
+    fn near(&self, what: &str, t: Tensor, want: &[f64], near: impl Fn(f64) -> f64) {
         let got = self.read(t);
         assert_eq!(got.len(), want.len(), "{what}");
         for (at, (&got, &want)) in got.iter().zip(want).enumerate() {
             let got = f16_value(got);
-            let near = (want.abs() / 1024.0).max(1e-4) * ulps;
             assert!(
-                (got - want).abs() <= near,
+                (got - want).abs() <= near(want),
                 "{what} [{at}] = {got}, not {want}"
             );
         }
@@ -305,37 +310,49 @@ fn an_f16_plane_runs_as_the_host_does() {
         bits: bench.plane(&[0xff; 4], 1, Dtype::U8),
         indptr: bench.ints(&[0, 2, 4], 3),
     };
-    for mask in [ragged::RaggedMask::Segments, kept] {
+    // The tensor-op form weighs values, here of up to 60, by an f16 softmax.
+    let near = |want: f64| want.abs() / 512.0 + 60.0 / 2048.0;
+    let took = |tuning: &Tuning, plain| {
+        ["attn/ragged_mpp.metal", plain][usize::from(!tuning.tensor_ops())]
+    };
+    for (mask, tuning) in [ragged::RaggedMask::Segments, kept]
+        .iter()
+        .flat_map(|mask| [(mask, &tuning), (mask, &plain)])
+    {
         let y = bench.zeros(rows, 2 * head);
-        bench.run(|sink| {
+        let fired = bench.run(|sink| {
             let head = head as u32;
             ragged::forward(
-                sink, &tuning, qt, kt, vt, indptr, indptr, head, 2, scale, &mask, y,
+                sink, tuning, qt, kt, vt, indptr, indptr, head, 2, scale, mask, y,
             )
         });
-        bench.close("lanes attended", y, &want, 2.0);
+        assert_eq!(fired, [took(tuning, "attn/ragged.metal")]);
+        bench.near(&format!("lanes attended by {}", fired[0]), y, &want, near);
     }
 
     let clip = bench.ints(&[7, 1, 1, 0], 1);
     let want: Vec<f64> = (q.chunks(2 * head))
         .flat_map(|q| attended(q, &k, &v, scale.into()))
         .collect();
-    let y = bench.zeros(rows, 2 * head);
-    bench.run(|sink| {
-        voxel::attention(
-            sink,
-            &tuning,
-            qt,
-            kt,
-            vt,
-            clip,
-            VoxelSegment::Clip,
-            scale,
-            y,
-            0,
-        )
-    });
-    bench.close("a clip attended", y, &want, 2.0);
+    for tuning in [&tuning, &plain] {
+        let y = bench.zeros(rows, 2 * head);
+        let fired = bench.run(|sink| {
+            voxel::attention(
+                sink,
+                tuning,
+                qt,
+                kt,
+                vt,
+                clip,
+                VoxelSegment::Clip,
+                scale,
+                y,
+                0,
+            )
+        });
+        assert_eq!(fired, [took(tuning, "attn/voxel.metal")]);
+        bench.near(&format!("a clip attended by {}", fired[0]), y, &want, near);
+    }
 
     // Rows moved: their bits.
     let (rows, width) = (5usize, 3usize);

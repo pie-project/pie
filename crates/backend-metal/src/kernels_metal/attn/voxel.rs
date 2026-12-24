@@ -2,6 +2,7 @@ use dtype::Dtype;
 
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated, unstamped};
 use crate::kernels_metal::error::Error;
+use crate::kernels_metal::linear::gemm::{BF16, Element, F16};
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
 
@@ -79,11 +80,12 @@ pub fn attention(
     if q.rows == 0 {
         return Ok(());
     }
-    if let Some(split) = super::ragged::nax_split(tuning, channels).filter(|_| !half) {
+    if let Some(split) = super::ragged::nax_split(tuning, channels) {
         let symbol = crate::kernels_metal::linear::qmm::symbol;
-        let entry = symbol(&format!("voxel_nax_c{channels}"));
+        let Element { suffix, name } = if half { F16 } else { BF16 };
+        let entry = symbol(&format!("voxel_nax_c{channels}{suffix}"));
         let point = symbol(&format!(
-            "PIE_VOXEL_NAX_POINT(\"{entry}\",{channels},{split})"
+            "PIE_VOXEL_NAX_POINT(\"{entry}\",{name},{channels},{split})"
         ));
         let threads = 32 * split;
         let tiles = q.rows.div_ceil(super::ragged::NAX_ROWS);
