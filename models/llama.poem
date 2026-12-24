@@ -216,11 +216,19 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"2_13b_instruct": "sys", "2_70b_instruct": "sys", "2_7b_instruct": "sys", "mistral_7b_v0p1_instruct": "v1", "mistral_7b_v0p3_instruct": "v3", "mixtral_8x22b": "v3", "mixtral_8x7b_instruct": "v1"}
 
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "2_7b_instruct": {"temperature": 0.6, "top_p": 0.9},
+    "2_13b_instruct": {"temperature": 0.6, "top_p": 0.9},
+    "2_70b_instruct": {"temperature": 0.6, "top_p": 0.9},
+}
+
 def config(size = "2_7b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Llama", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    c = sized("Llama", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
     if experts != None:
         if getattr(c, "experts", None) == None:
             fail("Llama `{}` routes no experts: `experts` is a routed size's".format(size))

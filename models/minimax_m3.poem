@@ -250,11 +250,15 @@ SIZES["m3p1_flash"] = amended(SIZES["m3"], theta = 10000000.0, index_from = 0)
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"m3": "m3", "m3p1_flash": "m3p1"}
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95}
+
 def config(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
 
 def model(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
     """MiniMax-M3's language model of the size `size` names (`SIZES`),

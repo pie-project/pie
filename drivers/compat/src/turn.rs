@@ -69,7 +69,10 @@ pub fn open<M>(
     } else {
         parse_chat
     };
-    let (protocol, req) = parse(&incoming)?;
+    let (protocol, mut req) = parse(&incoming)?;
+    inferlet::meta::meta_value()
+        .and_then(|meta| req.sampling.or_release(&meta))
+        .map_err(|why| Response::from(protocol.server(why)))?;
     let short_id = inferlet::runtime::instance_id()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())

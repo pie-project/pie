@@ -30,7 +30,7 @@ load(
 )
 load("./lib/peft.poem", "lora")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # Hy4's tokenizer: byte-level BPE, its 120000 merges' vocabulary then 832
 # added tokens, each pinned where the release spells it: 35 named, and
@@ -343,7 +343,7 @@ def hunyuan4(c):
         drafting = ["mtp"],
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
-        meta = {"draft": {"depth": 1}} if drafts else {},
+        meta = published(c, {"draft": {"depth": 1}} if drafts else {}),
         # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
         # states.
         acts = [dtype.mxfp8a8g32],
@@ -388,12 +388,16 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 0.9}
+
 def config(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     stated = {"experts": experts} if experts != None else {}
-    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, **stated)
     if drafter != None and drafter not in c.drafters:
         fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
     return amended(c, drafters = [drafter] if drafter != None else [])

@@ -2,6 +2,8 @@
 
 use crate::image::Picture;
 use crate::reply::Finish;
+use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -441,10 +443,12 @@ pub struct Sampling {
     /// Draft above temperature zero too; off unless the request asks for
     /// speculation outright.
     pub speculative_sampled: bool,
-    pub temperature: f32,
-    pub top_p: f32,
+    /// `None`, as of `top_p` and `top_k`: the request names none, and the
+    /// model's release says ([`Sampling::or_release`]).
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
     /// 0 means off.
-    pub top_k: u32,
+    pub top_k: Option<u32>,
     /// `None`: the request names none, and the driver draws one fresh.
     pub seed: Option<u32>,
     pub presence_penalty: f32,
@@ -469,9 +473,9 @@ impl Default for Sampling {
         Self {
             speculative: true,
             speculative_sampled: false,
-            temperature: 1.0,
-            top_p: 1.0,
-            top_k: 0,
+            temperature: None,
+            top_p: None,
+            top_k: None,
             seed: None,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
@@ -484,17 +488,48 @@ impl Default for Sampling {
     }
 }
 
+/// What a release samples by where a request says nothing: the `sampling` of
+/// its model's meta.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+}
+
 impl Sampling {
+    /// Each of the temperature, top-p and top-k the request does not name, as
+    /// the release whose model states `meta` says, where it does.
+    ///
+    /// # Errors
+    ///
+    /// The model states a `sampling` that is not one.
+    pub fn or_release(&mut self, meta: &Value) -> Result<(), String> {
+        let Some(stated) = meta.get("sampling") else {
+            return Ok(());
+        };
+        let release = Release::deserialize(stated).map_err(|why| why.to_string());
+        release
+            .and_then(|release| {
+                self.temperature = self.temperature.or(release.temperature);
+                self.top_p = self.top_p.or(release.top_p);
+                self.top_k = self.top_k.or(release.top_k);
+                self.validate()
+            })
+            .map_err(|why| format!("the model's `sampling` is {stated}: {why}"))
+    }
+
     /// A request's seed, folded to the sampler's 32 bits.
     pub fn set_seed(&mut self, seed: i64) {
         self.seed = Some((seed as u64 as u32) ^ ((seed as u64 >> 32) as u32));
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !self.temperature.is_finite() || self.temperature < 0.0 {
+        if self.temperature.is_some_and(|t| !t.is_finite() || t < 0.0) {
             return Err("temperature must be a finite number >= 0".into());
         }
-        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+        if self.top_p.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
             return Err("top_p must be in (0, 1]".into());
         }
         if !self.presence_penalty.is_finite() || !self.frequency_penalty.is_finite() {
@@ -521,6 +556,7 @@ impl Sampling {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn prompt_logprobs_past_the_cap_are_refused() {
@@ -581,6 +617,38 @@ mod tests {
         assert!(req.read_token(&[2], 7, 4, || false).is_some());
         req.ignore_eos = true;
         assert_eq!(req.read_token(&[2], 2, 4, || false), None);
+    }
+
+    #[test]
+    fn a_value_is_the_request_s_else_the_release_s_else_the_api_s() {
+        let release = json!({"sampling": {"temperature": 0.6, "top_k": 20}});
+        let none = json!({"format": "f"});
+        let asked = |temperature, top_p, top_k| Sampling {
+            temperature,
+            top_p,
+            top_k,
+            ..Sampling::default()
+        };
+        for (mut request, meta, used) in [
+            (asked(None, None, None), &none, (1.0, 1.0, 0)),
+            (asked(None, None, None), &release, (0.6, 1.0, 20)),
+            (asked(Some(0.0), None, None), &release, (0.0, 1.0, 20)),
+            (asked(Some(1.0), Some(0.5), None), &release, (1.0, 0.5, 20)),
+            (asked(None, None, Some(0)), &release, (0.6, 1.0, 0)),
+        ] {
+            request.or_release(meta).unwrap();
+            let step = crate::turn::sampling::sampling(&request);
+            assert_eq!((step.temperature, step.top_p, step.top_k), used);
+        }
+        for stated in [
+            json!(1),
+            json!({"temperature": "warm"}),
+            json!({"top_p": 0}),
+            json!({"repetition_penalty": 1.05}),
+        ] {
+            let why = Sampling::default().or_release(&json!({"sampling": stated}));
+            assert!(why.unwrap_err().contains("`sampling`"), "{stated}");
+        }
     }
 
     #[test]

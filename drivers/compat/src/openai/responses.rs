@@ -334,13 +334,13 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
         req.max_tokens = max;
     }
     if let Some(t) = body.temperature {
-        req.sampling.temperature = t;
+        req.sampling.temperature = Some(t);
     }
     if let Some(p) = body.top_p {
-        req.sampling.top_p = p;
+        req.sampling.top_p = Some(p);
     }
     if let Some(k) = body.top_k {
-        req.sampling.top_k = k;
+        req.sampling.top_k = Some(k);
     }
     req.sampling.validate().map_err(|e| invalid(e, None))?;
     Ok(req)

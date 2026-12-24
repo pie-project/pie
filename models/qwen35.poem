@@ -875,6 +875,25 @@ SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"3p8_27b": "qwen38", "3p8_max": "qwen38_max", "next_80b_a3b": "qwen3_next", "ornith1p5_397b": "ornith15", "d0p8b": "qwen35_small", "d2b": "qwen35_small"}
 
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    # The cards of the four small ones, for text in the mode each speaks in by
+    # default.
+    "d0p8b": {"top_k": 20},
+    "d2b": {"top_k": 20},
+    "d4b": {"top_p": 0.95, "top_k": 20},
+    "d9b": {"top_p": 0.95, "top_k": 20},
+    "a3b": {"top_p": 0.95, "top_k": 20},
+    "122b_a10b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "397b_a17b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "3p6_27b": {"top_p": 0.95, "top_k": 20},
+    "3p6_35b_a3b": {"top_p": 0.95, "top_k": 20},
+    "3p8_27b": {"top_p": 0.95, "top_k": 20},
+    "next_80b_a3b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "ornith1p5_397b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+}
+
 def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
@@ -889,7 +908,7 @@ def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision
         fields["trunk_dtype"] = getattr(dtype, trunk_dtype)
     if rotate_kv:
         fields["rotate_kv"] = True
-    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size, "qwen35"), **fields)
+    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size, "qwen35"), **fields)
     if experts != None and not routed(c):
         fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
     return amended(c, drafters = [d for d in [drafter] if d in ["mtp", "eagle"]])

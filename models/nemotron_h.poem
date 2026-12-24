@@ -326,12 +326,20 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"nano": "nano", "nano_4b": "nano", "super": "super", "ultra": "ultra"}
 
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "nano_4b": {"top_p": 0.95},
+    "super": {"top_p": 0.95},
+    "ultra": {"top_p": 0.95},
+}
+
 def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
-    return sized("Nemotron-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size), **fields)
+    return sized("Nemotron-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size), **fields)
 
 def model(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """Nemotron-3 of the size `size` names (`SIZES`), `layers` deep and

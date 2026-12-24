@@ -35,8 +35,8 @@ def sized(family, sizes, size, layers = None, kv_dtype = None, overrides = {}, *
 
 def published(c, meta = {}):
     """What a program of `c` publishes of itself (`program(..., meta = ...)`):
-    `meta`, and the chat format its release writes its prompts in where `c`
-    states one (`format`), by its name among the chat formats."""
-    if getattr(c, "format", None) == None:
-        return meta
-    return dict(meta, format = c.format)
+    `meta`, and where `c` states them the chat format its release writes its
+    prompts in (`format`), by its name among the chat formats, and what its
+    release samples by where a request says nothing (`sampling`)."""
+    stated = {key: getattr(c, key, None) for key in ["format", "sampling"]}
+    return dict(meta, **{key: value for key, value in stated.items() if value != None})

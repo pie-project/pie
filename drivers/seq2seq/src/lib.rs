@@ -50,9 +50,10 @@ async fn serve(
         },
     };
     let sampling = &call.req.sampling;
-    let pick = if sampling.temperature > 0.0 {
+    let temperature = sampling.temperature.unwrap_or(1.0);
+    let pick = if temperature > 0.0 {
         Pick::Draw {
-            temperature: sampling.temperature,
+            temperature,
             seed: sampling.seed.unwrap_or(0),
         }
     } else {

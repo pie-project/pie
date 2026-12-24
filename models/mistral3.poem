@@ -197,11 +197,15 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"devstral_small_24b": "devstral", "ministral_8b": "v3_tight", "small_3p1_24b": "mistral_small_3p1"}
 
+# What each release samples by where a request says nothing, of the sizes
+# whose release says (its card).
+SAMPLING = {"small_3p1_24b": {"temperature": 0.15}}
+
 def config(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where

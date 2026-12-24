@@ -139,11 +139,15 @@ SIZES["m2p7"] = SIZES["m2p5"]
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"m2p5": "m25", "m2p7": "m27"}
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95, "top_k": 40}
+
 def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
 
 def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, **overrides):
     """MiniMax-M2 of the size `size` names (`SIZES`), `layers` deep and

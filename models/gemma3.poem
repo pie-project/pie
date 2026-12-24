@@ -342,11 +342,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95, "top_k": 64}
+
 def config(size = "4b", layers = None, vision = True, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Gemma 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "gemma3")
+    c = sized("Gemma 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "gemma3")
     if not vision:
         c = amended(c, vision = None)
     return c

@@ -609,6 +609,36 @@ mod tests {
         assert_eq!(names, stated);
     }
 
+    /// Every size of a chat driver's families states a `sampling` a request
+    /// takes its unnamed values from, or none.
+    #[test]
+    fn every_size_states_a_sampling_a_request_reads() {
+        const OTHERS: [&str; 5] = ["asr", "embed", "latent", "marked", "tts"];
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+        let source = poem::star::Source::dir(models);
+        let families: BTreeSet<String> = routes()
+            .into_iter()
+            .filter(|(_, driver)| !OTHERS.contains(&driver.as_str()))
+            .filter_map(|(program, _)| program.split('(').next().map(str::to_string))
+            .collect();
+        let mut stated = 0;
+        for family in families {
+            let entry = format!("{family}.poem");
+            let args = poem::Args::new();
+            let program = poem::star::Program::open_with_args(&source, &entry, &args)
+                .unwrap_or_else(|e| panic!("`{family}`: {e:#}"));
+            for size in program.sizes() {
+                let meta = meta(&format!("{family}(size={size})"));
+                let mut sampling = crate::Sampling::default();
+                sampling
+                    .or_release(&meta)
+                    .unwrap_or_else(|why| panic!("`{family}` `{size}`: {why}"));
+                stated += usize::from(sampling != crate::Sampling::default());
+            }
+        }
+        assert!(stated > 0);
+    }
+
     #[test]
     fn a_bare_format_names_the_one_driver_that_has_it() {
         assert_eq!(resolve("qwen3"), Ok("chatml/qwen3"));
