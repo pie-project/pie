@@ -324,50 +324,45 @@ fn build_model(
     let engines = engines
         .groups
         .into_iter()
-        .enumerate()
-        .map(|(group, g)| {
-            let disk_kept = kept_disk(&user.engine.memory, group, &g);
-            runtime::bootstrap::EngineConfig {
-                chunks: g.caps.chunks.clone(),
-                windowed_state: g.caps.windowed_state,
-                disk_kept,
-                has_attn_page_mask: g.caps.has_attn_page_mask,
-                pages_per_lane: g.caps.pages_per_lane,
-                hold_for_arrivals: g.caps.hold_for_arrivals,
-                has_lora: g.caps.has_lora,
-                adapter_attachments: g.caps.adapter_attachments,
-                rs_snapshots: g.caps.rs_snapshots,
-                picture_row_cuts: g.caps.picture_row_cuts,
-                picture_ceilings: g.caps.picture_ceilings,
-                guest_cost: g.caps.guest_cost,
-                frames_in_flight: g.caps.frames_in_flight,
-                ring_cells: g.caps.ring_cells,
-                device_geometry_port_mask: g.caps.ports,
-                host_ops: g.caps.host_ops,
-                facts: g.caps.facts.clone(),
-                inputs: g.caps.inputs.clone(),
-                classes: g.caps.classes.clone(),
-                limits: runtime::engine::SchedulerLimits {
-                    max_forward_requests: g.caps.limits.max_lanes as usize,
-                    max_forward_tokens: g.caps.limits.max_tokens as usize,
-                    max_page_refs: g.caps.limits.max_page_refs as usize,
-                    max_context: g.caps.limits.max_context as usize,
-                    prefill_rows: g.caps.limits.prefill_rows as usize,
-                    prefill_lanes: g.caps.limits.prefill_lanes as usize,
-                    max_readouts: g.caps.limits.max_readouts as usize,
-                    max_plane_readouts: g.caps.limits.max_plane_readouts as usize,
-                    max_replayed_rows: g.caps.limits.replayed_rows as usize,
-                    max_images: g.caps.limits.max_images as usize,
-                    max_patch_rows: g.caps.limits.max_patch_rows as usize,
-                    max_clips: g.caps.limits.max_clips as usize,
-                    max_mask_bits: usize::try_from(g.caps.limits.mask_bits).unwrap_or(usize::MAX),
-                    shapes: None,
-                    readout_store: 0,
-                },
-                steps: g.caps.steps.clone(),
-                mixed_lanes: g.caps.mixed_lanes.clone(),
-                engine_backend: g.backend,
-            }
+        .map(|g| runtime::bootstrap::EngineConfig {
+            chunks: g.caps.chunks.clone(),
+            windowed_state: g.caps.windowed_state,
+            has_attn_page_mask: g.caps.has_attn_page_mask,
+            pages_per_lane: g.caps.pages_per_lane,
+            hold_for_arrivals: g.caps.hold_for_arrivals,
+            has_lora: g.caps.has_lora,
+            adapter_attachments: g.caps.adapter_attachments,
+            rs_snapshots: g.caps.rs_snapshots,
+            picture_row_cuts: g.caps.picture_row_cuts,
+            picture_ceilings: g.caps.picture_ceilings,
+            guest_cost: g.caps.guest_cost,
+            frames_in_flight: g.caps.frames_in_flight,
+            ring_cells: g.caps.ring_cells,
+            device_geometry_port_mask: g.caps.ports,
+            host_ops: g.caps.host_ops,
+            facts: g.caps.facts.clone(),
+            inputs: g.caps.inputs.clone(),
+            classes: g.caps.classes.clone(),
+            limits: runtime::engine::SchedulerLimits {
+                max_forward_requests: g.caps.limits.max_lanes as usize,
+                max_forward_tokens: g.caps.limits.max_tokens as usize,
+                max_page_refs: g.caps.limits.max_page_refs as usize,
+                max_context: g.caps.limits.max_context as usize,
+                prefill_rows: g.caps.limits.prefill_rows as usize,
+                prefill_lanes: g.caps.limits.prefill_lanes as usize,
+                max_readouts: g.caps.limits.max_readouts as usize,
+                max_plane_readouts: g.caps.limits.max_plane_readouts as usize,
+                max_replayed_rows: g.caps.limits.replayed_rows as usize,
+                max_images: g.caps.limits.max_images as usize,
+                max_patch_rows: g.caps.limits.max_patch_rows as usize,
+                max_clips: g.caps.limits.max_clips as usize,
+                max_mask_bits: usize::try_from(g.caps.limits.mask_bits).unwrap_or(usize::MAX),
+                shapes: None,
+                readout_store: 0,
+            },
+            steps: g.caps.steps.clone(),
+            mixed_lanes: g.caps.mixed_lanes.clone(),
+            engine_backend: g.backend,
         })
         .collect();
 
@@ -396,33 +391,6 @@ fn media_device(engine: &config::EngineConfig) -> u32 {
         .and_then(|device| device.strip_prefix("cuda:"))
         .and_then(|index| index.parse().ok())
         .unwrap_or(0)
-}
-
-/// The disk tier `g` keeps for the next run, its journal beside its slot
-/// files, when `[engine.memory] disk_persistent` asked for one and the
-/// engine kept it.
-fn kept_disk(
-    memory: &config::MemoryConfig,
-    group: usize,
-    g: &crate::backend::GroupEngine,
-) -> Option<runtime::bootstrap::KeptDisk> {
-    let chunks = &g.caps.chunks;
-    match (&g.disk_kv_dir, chunks.disk_persistent) {
-        (Some(dir), true) => Some(runtime::bootstrap::KeptDisk {
-            journal: dir.join(format!("g{group}.journal")),
-            kept: chunks.disk_kept,
-        }),
-        _ => {
-            if memory.disk_persistent {
-                tracing::warn!(
-                    engine = %g.backend.kind(),
-                    disk_pages = chunks.kv_disk_pages(),
-                    "disk_persistent: this engine keeps no disk tier across runs; it is scratch"
-                );
-            }
-            None
-        }
-    }
 }
 
 #[cfg(test)]

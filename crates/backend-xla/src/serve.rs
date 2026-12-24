@@ -1666,12 +1666,8 @@ impl Shell {
 
     /// Seats the host tier, `host` bytes of whole chunks (`None`: as many as
     /// the device pool holds), and the slot file `disk` names
-    /// (`(dir, bytes, persistent)`), kv list slots.
-    pub fn seat_tiers(
-        &mut self,
-        host: Option<u64>,
-        disk: Option<(&Path, u64, bool)>,
-    ) -> Result<()> {
+    /// (`(dir, bytes)`), kv list slots.
+    pub fn seat_tiers(&mut self, host: Option<u64>, disk: Option<(&Path, u64)>) -> Result<()> {
         let chunk = self.pools.layout().chunk_bytes;
         let chunks = match host {
             // the bound holds the worker's resident memory: the tier is what
@@ -1697,9 +1693,9 @@ impl Shell {
         self.host = crate::store::tier::Host::new(chunks, chunk);
         self.disk = match (disk, self.pools.layout().kv()) {
             // A kv list of no bytes (beside the rings) parks nothing.
-            (Some((dir, bytes, persistent)), Some(kv)) if bytes > 0 && kv.slot_bytes > 0 => Some(
-                crate::store::tier::Disk::open(dir, bytes, kv.slot_bytes, persistent)?,
-            ),
+            (Some((dir, bytes)), Some(kv)) if bytes > 0 && kv.slot_bytes > 0 => {
+                Some(crate::store::tier::Disk::open(dir, bytes, kv.slot_bytes)?)
+            }
             _ => None,
         };
         Ok(())
@@ -1746,8 +1742,6 @@ impl Shell {
         if let (Some(disk), Some(kv)) = (&self.disk, self.pools.layout().kv()) {
             let spc = self.pools.layout().slots_per_chunk(kv).max(1);
             facts.disk_chunks = disk.slots() / spc;
-            facts.disk_persistent = disk.persistent();
-            facts.disk_kept = disk.kept();
         }
         facts
     }

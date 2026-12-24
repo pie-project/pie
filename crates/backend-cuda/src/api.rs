@@ -989,7 +989,6 @@ impl Engine for Cuda {
             .seat_disk_kv(
                 residency.disk_kv_budget,
                 residency.disk_kv_dir.as_deref(),
-                residency.disk_kv_persistent,
                 residency.kv_seats.unwrap_or(budgets.max_lanes),
                 context,
                 self.boot.world,
@@ -1003,9 +1002,8 @@ impl Engine for Cuda {
             );
         }
 
-        let mut chunk_facts = shell.chunk_facts().map_err(fault)?;
+        let chunk_facts = shell.chunk_facts().map_err(fault)?;
         let windowed_state = !chunk_facts.windowed.is_empty();
-        chunk_facts.disk_persistent = residency.disk_kv_persistent && chunk_facts.disk_chunks > 0;
         chunk_facts.validate()?;
         let trace_name = shell.trace().name.clone();
         let (weight_bytes, arena_bytes, pool_bytes, input_bytes) = shell.footprint();

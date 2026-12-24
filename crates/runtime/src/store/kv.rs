@@ -1,5 +1,4 @@
 pub mod hash;
-pub mod journal;
 pub mod page_table;
 pub mod working_set;
 pub mod write;
@@ -97,10 +96,6 @@ pub struct KvResidencyTxn {
     /// The list shape the pages are slots of, where they are a shared
     /// pool's (CONTRACT-BC 22): the copy is the engine's `copy_slots`.
     shape: Option<::engine::chunk::ShapeId>,
-    /// A demote's sealed pages, by place, that a persistent disk tier keeps
-    /// as copies once they land on disk: the journal names them, so the next
-    /// run takes them back.
-    records: HashMap<TriePageLocation, journal::PageRecord>,
 }
 
 impl KvResidencyTxn {
@@ -142,9 +137,6 @@ impl KvResidencyTxn {
 pub struct KvSpillTxn {
     pages: Vec<(TriePageLocation, HostKvSlotId, DiskKvSlotId)>,
     shape: ::engine::chunk::ShapeId,
-    /// The sealed pages a persistent disk tier keeps as copies once they
-    /// land: journaled, so the next run takes them back.
-    records: HashMap<TriePageLocation, journal::PageRecord>,
 }
 
 impl KvSpillTxn {
@@ -269,8 +261,8 @@ pub struct KvStore {
     /// Logical KV pages held in VM-suspended state (`Unpin(Preserve)`) per working set.
     vm_suspended: HashMap<WorkingSetId, Vec<PhysicalKvPageId>>,
     /// The model's domain ([`state::identity::ModelIdentity::domain`]):
-    /// what every set's own domain is derived under, and what the disk
-    /// journal and snapshots are checked against.
+    /// what every set's own domain is derived under, and what snapshots are
+    /// checked against.
     domain: Hash256,
     /// Each live set's domain, and the scope it asked if it did
     /// ([`crate::policy::share`]).
@@ -309,8 +301,6 @@ pub struct KvStore {
     /// a prompt waits ([`crate::store::waiting::watched`]).
     joined: HashSet<Hash256>,
     left: HashSet<Hash256>,
-    /// A persistent disk tier's journal, and the slots it names.
-    persisted: Option<Persisted>,
     /// The last count of reclaimable cache pages, when it was taken and what
     /// the walk took: see [`Self::reclaimable_cache_pages`].
     reclaimable: std::cell::Cell<Option<(Instant, std::time::Duration, u32)>>,
@@ -355,101 +345,6 @@ pub struct KvStore {
     cache_key_nodes: HashMap<u64, Vec<NodeId>>,
 }
 
-/// A persistent disk tier: a copy on disk of sealed pages, by key. A page
-/// is immutable once sealed, so a copy serves every place its key is found.
-/// A copy beside a page held on the device or the host costs nothing there;
-/// a page settled on disk is backed by its copy.
-struct Persisted {
-    journal: journal::Journal,
-    /// Each copy's page, by its slot.
-    slots: HashMap<DiskKvSlotId, Hash256>,
-    by_key: HashMap<Hash256, DiskKvSlotId>,
-    /// The copies pages are backed by now, with how many places each backs.
-    backing: HashMap<DiskKvSlotId, u32>,
-    /// The retention key each copy's page was demoted under: swap takes the
-    /// lowest first.
-    retention: HashMap<DiskKvSlotId, i64>,
-}
-
-impl Persisted {
-    fn back(&mut self, slot: DiskKvSlotId) {
-        *self.backing.entry(slot).or_insert(0) += 1;
-    }
-
-    /// A place backed by `slot` lets it go: true when `slot` is a copy, which
-    /// stays.
-    fn let_go(&mut self, slot: DiskKvSlotId) -> bool {
-        if !self.slots.contains_key(&slot) {
-            return false;
-        }
-        if let Some(count) = self.backing.get_mut(&slot) {
-            *count -= 1;
-            if *count == 0 {
-                self.backing.remove(&slot);
-            }
-        }
-        true
-    }
-}
-
-type HeldPage = (DiskKvSlotId, journal::PageRecord);
-
-/// The pages a journal names, as runs to import in order, each after the
-/// keys of the pages before it (from token 0); and the slots of pages that
-/// follow on from no page held, or do not span a page, which nothing can
-/// take back.
-#[allow(clippy::type_complexity)]
-fn runs(
-    mut held: HashMap<Hash256, HeldPage>,
-    page_size: usize,
-) -> (Vec<(Vec<Hash256>, Vec<HeldPage>)>, Vec<DiskKvSlotId>) {
-    let mut orphans: Vec<DiskKvSlotId> = Vec::new();
-    held.retain(|_, (slot, record)| {
-        let whole = record.tokens.len() == page_size;
-        if !whole {
-            orphans.push(*slot);
-        }
-        whole
-    });
-    let mut children: HashMap<Option<Hash256>, Vec<Hash256>> = HashMap::new();
-    for (page, (_, record)) in &held {
-        children.entry(record.parent).or_default().push(*page);
-    }
-    for pages in children.values_mut() {
-        pages.sort_unstable();
-    }
-    let mut out = Vec::new();
-    let mut stack: Vec<(Vec<Hash256>, Hash256)> = children
-        .get(&None)
-        .into_iter()
-        .flatten()
-        .rev()
-        .map(|&page| (Vec::new(), page))
-        .collect();
-    while let Some((prefix, first)) = stack.pop() {
-        let mut run = Vec::new();
-        let mut at = first;
-        while let Some(page) = held.remove(&at) {
-            run.push(page);
-            match children.get(&Some(at)).map(Vec::as_slice) {
-                Some([only]) => at = *only,
-                Some(next) => {
-                    let mut keys = prefix.clone();
-                    keys.extend(run.iter().map(|(_, record)| record.page));
-                    stack.extend(next.iter().rev().map(|&page| (keys.clone(), page)));
-                    break;
-                }
-                None => break,
-            }
-        }
-        if !run.is_empty() {
-            out.push((prefix, run));
-        }
-    }
-    orphans.extend(held.into_values().map(|(slot, _)| slot));
-    (out, orphans)
-}
-
 #[derive(Debug)]
 #[must_use]
 pub struct ReaderPin {
@@ -475,13 +370,11 @@ struct IdleChunk {
 }
 
 /// The reclaim order ([`KvStore::kept_order`]) a reclaim left, and the
-/// revisions it was read under: the entries' and the keys', and the
-/// table's where the disk tier keeps copies.
+/// revision of the keys it was read under.
 /// Any change to what the order reads moves one of them, and the order is
 /// walked again; the reclaim's own drops and settles leave it in order.
 #[derive(Debug)]
 struct KeptOrder {
-    table: u64,
     keys: u64,
     order: Order,
 }
@@ -625,7 +518,6 @@ impl KvStore {
             changed: Arc::new(tokio::sync::Notify::new()),
             joined: HashSet::new(),
             left: HashSet::new(),
-            persisted: None,
             reclaimable: std::cell::Cell::new(None),
             idle_moved: std::cell::Cell::new(false),
             below_cached: std::cell::Cell::new(None),
@@ -1181,7 +1073,6 @@ impl KvStore {
                 freed += self.release_entry(entry);
             }
         }
-        self.forget_lost_copies();
         freed
     }
 
@@ -1193,10 +1084,9 @@ impl KvStore {
     /// demote had nothing to move (`prepare_demote` goes first where the
     /// planner demotes): what may sit on a lower tier with room moved there,
     /// so what is left has none, and cached KV yields to running work,
-    /// whatever its key. Pages the disk tier keeps a copy of settle there
-    /// instead, at no cost, and their entries stay; so do those of entries
-    /// their rows let on the host, where a shard keeps its own tiers, set
-    /// aside with their room given back ([`Self::set_aside`]).
+    /// whatever its key. Entries their rows let on the host stay, where a
+    /// shard keeps its own tiers, their pages set aside with their room given
+    /// back ([`Self::set_aside`]).
     pub fn reclaim_cache(&mut self, short: usize, keys: impl Keys) -> usize {
         // Pages an earlier reclaim freed are on their way back: what they
         // cover is not short.
@@ -1232,15 +1122,11 @@ impl KvStore {
                 }
                 let key = *key;
                 let before = freed;
-                freed += self.settle_on_disk(ids, key, &keys, short - freed);
-                if freed == before {
-                    freed += self.set_aside(ids, &keys, short - freed);
-                }
+                freed += self.set_aside(ids, &keys, short - freed);
                 if freed == before {
                     let ids: Vec<u64> = ids
                         .iter()
                         .copied()
-                        .filter(|id| !self.cache.get(id).is_some_and(|e| self.persisted_whole(e)))
                         .filter(|&id| !self.lies_aside(id))
                         .collect();
                     tracing::debug!(target: "pie::kv", key, entries = ids.len(), "reclaim drops");
@@ -1475,15 +1361,9 @@ impl KvStore {
     /// The device chunks to open for `want` from idle cache, each held by
     /// nothing else: the lowest retention key first, as far as the keys let
     /// it, and of one key's chunks the one whose newest entry was used
-    /// longest ago. None while the disk tier keeps copies (a page settles
-    /// there at no cost, whatever its chunk).
+    /// longest ago.
     fn idle_chunks(&mut self, want: u32, keys: &impl Keys) -> Vec<IdleChunk> {
-        if want == 0
-            || self
-                .persisted
-                .as_ref()
-                .is_some_and(|p| !p.by_key.is_empty())
-        {
+        if want == 0 {
             return Vec::new();
         }
         let Some((shared, shape)) = self.pool.shared_shape() else {
@@ -1563,15 +1443,9 @@ impl KvStore {
     /// cached entry under the lock every guest's fire waits on, each time.
     /// What is in use or off the device is read as the reclaim reaches it, so
     /// a decode's appends and a fork move the order not at all. All of it is
-    /// walked where a column's default changed, or where pages of persisted
-    /// heads, which split entries too, moved.
+    /// walked where a column's default changed.
     fn kept_order(&mut self, keys: &impl Keys) -> Order {
-        let copies = self
-            .persisted
-            .as_ref()
-            .is_some_and(|p| !p.by_key.is_empty());
         if let Some(kept) = self.order.take()
-            && (!copies || (kept.table == self.table.revision() && self.reorder.is_empty()))
             && let Some(rows) = keys.changed_since(kept.keys)
         {
             let mut changed = std::mem::take(&mut self.reorder);
@@ -1579,7 +1453,6 @@ impl KvStore {
             return self.reordered(kept.order, changed, keys);
         }
         self.split_at_steps(keys, self.cache.keys().copied().collect());
-        self.split_persisted();
         self.reorder.clear();
         let mut order = Order::default();
         for (place, group) in self.placed(keys, self.cache.keys().copied()) {
@@ -1651,7 +1524,6 @@ impl KvStore {
             return;
         };
         self.order = Some(KeptOrder {
-            table: self.table.revision(),
             keys: revision,
             order,
         });
@@ -1665,64 +1537,6 @@ impl KvStore {
             .filter(|entry| keys.key_at(entry.owner, self.key_token(entry.path.pages)) > key)
             .map(|entry| entry.path.terminal)
             .collect()
-    }
-
-    /// Moves the device pages only `ids` read, that the disk tier keeps a
-    /// copy of, onto their copies, up to `most`: no copy is made. Answers
-    /// the device pages freed.
-    fn settle_on_disk(&mut self, ids: &[u64], key: i64, keys: &impl Keys, most: usize) -> usize {
-        if self.persisted.as_ref().is_none_or(|p| p.by_key.is_empty()) {
-            return 0;
-        }
-        let above = self.above(key, keys);
-        let moves: Vec<(TriePageLocation, PhysicalKvPageId, DiskKvSlotId)> = self
-            .table
-            .cache_only_pages(&self.roots(ids), &above)
-            .into_iter()
-            .filter_map(|(location, gpu)| Some((location, gpu, self.copy_of(&location)?)))
-            .take(most)
-            .collect();
-        if moves.is_empty() {
-            return 0;
-        }
-        let replacements: Vec<_> = moves
-            .iter()
-            .map(|&(location, gpu, slot)| {
-                (
-                    location,
-                    KvPageBacking::Resident(gpu),
-                    KvPageBacking::OnDisk(slot),
-                )
-            })
-            .collect();
-        if self.table.replace_backings(&replacements).is_err() {
-            return 0;
-        }
-        self.reindex_cache_after_replace(&replacements);
-        if let Some(persisted) = &mut self.persisted {
-            moves.iter().for_each(|&(_, _, slot)| persisted.back(slot));
-        }
-        let freed = moves.len();
-        let epoch = moves
-            .iter()
-            .map(|(location, ..)| self.table.node_read_through(location.node))
-            .max()
-            .unwrap_or(0);
-        tracing::debug!(
-            target: "runtime::store::kv",
-            pages = ?moves.iter().map(|&(_, gpu, slot)| (gpu.0, slot.0)).collect::<Vec<_>>(),
-            "cache-only device pages settled on their disk copies"
-        );
-        let gpu: Vec<PhysicalKvPageId> = moves.into_iter().map(|(_, gpu, _)| gpu).collect();
-        if let Some(reclaiming) = &mut self.reclaiming {
-            reclaiming.extend(&gpu);
-        }
-        self.pool.recycle_after_epoch(gpu, epoch);
-        // With no fire in flight the epoch has retired already: the pages
-        // are free now, not at a next fire that may wait on them.
-        self.retire_idle();
-        tracing::debug!(target: "pie::kv", pages = freed, "settled on disk");
-        freed
     }
 
     /// The token an entry's key is read at: its last page's first, where a
@@ -1756,33 +1570,6 @@ impl KvStore {
                 if pages > 0 && pages < entry.path.pages && !self.splits.contains(&(id, pages)) {
                     heads.push((id, *entry, pages));
                 }
-            }
-        }
-        self.keep_heads(heads);
-    }
-
-    /// Keeps the head of each entry whose first pages the disk tier keeps a
-    /// copy of, as an entry of its own, so that the tail can go alone while
-    /// the head settles on disk.
-    fn split_persisted(&mut self) {
-        let Some(persisted) = &self.persisted else {
-            return;
-        };
-        if persisted.by_key.is_empty() || !self.keeps {
-            return;
-        }
-        let mut heads = Vec::new();
-        for (&id, entry) in &self.cache {
-            let Some(keys) = self.table.path_keys(entry.path.terminal) else {
-                continue;
-            };
-            let pages = keys
-                .iter()
-                .take(entry.path.pages as usize)
-                .take_while(|key| persisted.by_key.contains_key(*key))
-                .count() as u64;
-            if pages > 0 && pages < entry.path.pages && !self.splits.contains(&(id, pages)) {
-                heads.push((id, *entry, pages));
             }
         }
         self.keep_heads(heads);
@@ -1878,8 +1665,7 @@ impl KvStore {
 
     /// Moves idle cache off the device, host first and what the host
     /// cannot take to disk (as a suspend's pages go), lowest retention key
-    /// first: one group, up to `room` pages. A persistent disk tier keeps
-    /// what lands on disk as its copies, journaled. Only cache whose tiers
+    /// first: one group, up to `room` pages. Only cache whose tiers
     /// name the host moves: the rest is dropped when its room is wanted.
     pub fn prepare_demote(
         &mut self,
@@ -2039,9 +1825,6 @@ impl KvStore {
                 // What a higher key also covers stays with it.
                 let above = self.above(key, &keys);
                 let mut pages = self.table.cache_only_pages(&self.roots(&ids), &above);
-                // A page with a copy on disk settles there when its room is
-                // wanted, at no cost: host room is for the rest.
-                pages.retain(|(location, _)| self.copy_of(location).is_none());
                 if pages.is_empty() {
                     continue;
                 }
@@ -2065,7 +1848,6 @@ impl KvStore {
                     if self.drop_entries_off_device(host, &keys, Some(key)) > 0 {
                         // Dropping can compact the pages just listed.
                         pages = self.table.cache_only_pages(&self.roots(&ids), &above);
-                        pages.retain(|(location, _)| self.copy_of(location).is_none());
                     }
                 }
                 let free = self.host_pool.available() + disk;
@@ -2079,22 +1861,7 @@ impl KvStore {
                 }
                 pages.truncate(room.min(free));
                 tracing::debug!(target: "pie::kv", pages = pages.len(), "demote");
-                let records = self.demote_records(&ids, pages.iter().map(|&(at, _)| at), key);
-                // A run split over the tiers would leave its disk tail
-                // following on from pages a restart loses: a persistent
-                // tier takes a group the host cannot hold whole.
-                let host = self.host_pool.available();
-                let on_host = if disk == 0
-                    || pages.len() <= host
-                    || records.is_empty()
-                    || self.disk_pool.available() < pages.len()
-                {
-                    host.min(pages.len())
-                } else {
-                    0
-                };
-                let mut txn = self.prepare_move_out_split(&HashSet::new(), pages, on_host)?;
-                txn.records = records;
+                let txn = self.prepare_move_out(&HashSet::new(), pages)?;
                 return Ok(Some(txn));
             }
             groups = later;
@@ -2102,95 +1869,9 @@ impl KvStore {
         Ok(None)
     }
 
-    /// The journal records of the sealed whole pages of `pages`, read off
-    /// the paths of entries `ids`, kept under `retention`; none where the
-    /// disk tier is not kept.
-    fn demote_records(
-        &self,
-        ids: &[u64],
-        pages: impl IntoIterator<Item = TriePageLocation>,
-        retention: i64,
-    ) -> HashMap<TriePageLocation, journal::PageRecord> {
-        if self.persisted.is_none() || !self.keeps {
-            return HashMap::new();
-        }
-        let wanted: HashSet<TriePageLocation> = pages.into_iter().collect();
-        let mut records = HashMap::new();
-        for terminal in self.roots(ids) {
-            let mut parent = None;
-            for (at, key) in self.table.path_pages(terminal) {
-                let Some(key) = key else {
-                    break;
-                };
-                if wanted.contains(&at) && !records.contains_key(&at) {
-                    let tokens = self.table.token_hashes_at(&at).unwrap_or_default();
-                    if tokens.len() == self.page_size as usize {
-                        records.insert(
-                            at,
-                            journal::PageRecord {
-                                page: key,
-                                parent,
-                                tokens: tokens.to_vec(),
-                                retention,
-                            },
-                        );
-                    }
-                }
-                parent = Some(key);
-            }
-        }
-        records
-    }
-
-    /// The demoted pages that landed on disk become the persistent tier's
-    /// copies, each backing its page: journaled, durably.
-    fn keep_demoted(
-        &mut self,
-        pages: impl IntoIterator<Item = (TriePageLocation, KvPageBacking)>,
-        mut records: HashMap<TriePageLocation, journal::PageRecord>,
-    ) {
-        let Some(persisted) = &mut self.persisted else {
-            return;
-        };
-        let mut kept = 0;
-        let mut written = Ok(());
-        for (location, backing) in pages {
-            let KvPageBacking::OnDisk(slot) = backing else {
-                continue;
-            };
-            let Some(record) = records.remove(&location) else {
-                continue;
-            };
-            if persisted.by_key.contains_key(&record.page) || persisted.slots.contains_key(&slot) {
-                continue;
-            }
-            written = persisted.journal.put(slot.0, &record);
-            if written.is_err() {
-                break;
-            }
-            persisted.slots.insert(slot, record.page);
-            persisted.by_key.insert(record.page, slot);
-            persisted.retention.insert(slot, record.retention);
-            persisted.back(slot);
-            kept += 1;
-        }
-        if let Err(error) = written.and_then(|()| persisted.journal.sync()) {
-            tracing::error!(target: "pie::kv", %error, "disk kv journal not written; the tier is kept no longer");
-            self.abandon_persisted();
-            return;
-        }
-        if kept > 0 {
-            tracing::debug!(target: "pie::kv", pages = kept, "demoted to disk, journaled");
-        }
-    }
-
     /// Moves idle cache parked on the host on down to disk, lowest
     /// retention key first, until `wanted` pages go or the disk is full:
-    /// what a host short of room would otherwise drop. A page the disk tier
-    /// keeps a copy of settles on it here, nothing copied. On a persistent
-    /// tier a group goes whole or not at all (a run split over host and
-    /// disk would leave its disk tail an orphan at restart), so more than
-    /// `wanted` may go; what lands is journaled. Only a shared pool's kv
+    /// what a host short of room would otherwise drop. Only a shared pool's kv
     /// list moves host -> disk (CONTRACT-BC 22), and only cache whose tiers
     /// name the disk is copied: the rest on the host is dropped when the
     /// host's room is wanted (`prepare_suspend`). `None`
@@ -2199,10 +1880,8 @@ impl KvStore {
         let shape = self.shape?;
         let mut room = self.disk_pool.available();
         self.split_at_steps(&keys, self.cache.keys().copied().collect());
-        self.split_persisted();
         let mut pages: Vec<(TriePageLocation, HostKvSlotId)> = Vec::new();
         let mut taken: HashSet<TriePageLocation> = HashSet::new();
-        let mut records = HashMap::new();
         for (key, ids, _) in self.order_where(&keys, KvPageTable::holds_on_host) {
             if pages.len() >= wanted || room == 0 {
                 break;
@@ -2220,20 +1899,10 @@ impl KvStore {
             let above = self.above(key, &keys);
             let mut group = self.table.cache_only_host_slots(&self.roots(&ids), &above);
             group.retain(|(location, _)| !taken.contains(location));
-            self.settle_host_on_disk(&mut group);
-            if group.is_empty() {
-                continue;
-            }
-            let kept = self.demote_records(&ids, group.iter().map(|&(at, _)| at), key);
-            if kept.is_empty() {
-                group.truncate(room.min(wanted - pages.len()));
-            } else if group.len() > room {
-                continue;
-            }
+            group.truncate(room.min(wanted - pages.len()));
             room -= group.len();
             taken.extend(group.iter().map(|&(at, _)| at));
             pages.extend(group);
-            records.extend(kept);
         }
         self.below_cached.set(None);
         self.droppable_below.set(None);
@@ -2254,7 +1923,6 @@ impl KvStore {
                 .map(|((location, host), disk)| (location, host, disk))
                 .collect(),
             shape,
-            records,
         })
     }
 
@@ -2558,8 +2226,7 @@ impl KvStore {
     /// `order` first (the victim order: what would be evicted first), until
     /// `wanted` pages go or the disk is full: host room for a parked
     /// process's role slots, older parked kv going below the newer role
-    /// state. A page the disk tier keeps a copy of
-    /// settles on it, nothing copied; a page another move holds stays.
+    /// state. A page another move holds stays.
     /// `None` when nothing goes.
     pub fn prepare_parked_spill(
         &mut self,
@@ -2587,10 +2254,7 @@ impl KvStore {
                     !taken.contains(&location) && !self.table.page_location_pinned(location)
                 })
                 .collect();
-            let before = group.len();
-            self.settle_host_on_disk(&mut group);
-            let settled = before - group.len();
-            group.truncate(room.min(wanted.saturating_sub(pages.len() + settled)));
+            group.truncate(room.min(wanted.saturating_sub(pages.len())));
             room -= group.len();
             taken.extend(group.iter().map(|&(at, _)| at));
             pages.extend(group);
@@ -2614,7 +2278,6 @@ impl KvStore {
                 .map(|((location, host), disk)| (location, host, disk))
                 .collect(),
             shape,
-            records: HashMap::new(),
         })
     }
 
@@ -2635,45 +2298,9 @@ impl KvStore {
         self.prepare_spill(short, keys)
     }
 
-    /// Moves the host pages of `group` the disk tier keeps a copy of onto
-    /// their copies, giving their host slots back; leaves the rest.
-    fn settle_host_on_disk(&mut self, group: &mut Vec<(TriePageLocation, HostKvSlotId)>) {
-        let settled: Vec<(TriePageLocation, HostKvSlotId, DiskKvSlotId)> = group
-            .iter()
-            .filter_map(|&(location, host)| Some((location, host, self.copy_of(&location)?)))
-            .collect();
-        if settled.is_empty() {
-            return;
-        }
-        let replacements: Vec<_> = settled
-            .iter()
-            .map(|&(location, host, slot)| {
-                (
-                    location,
-                    KvPageBacking::Swapped(host),
-                    KvPageBacking::OnDisk(slot),
-                )
-            })
-            .collect();
-        if self.table.replace_backings(&replacements).is_err() {
-            return;
-        }
-        self.reindex_cache_after_replace(&replacements);
-        if let Some(persisted) = &mut self.persisted {
-            settled
-                .iter()
-                .for_each(|&(_, _, slot)| persisted.back(slot));
-        }
-        let gone: HashSet<TriePageLocation> = settled.iter().map(|&(at, ..)| at).collect();
-        group.retain(|(location, _)| !gone.contains(location));
-        tracing::debug!(target: "pie::kv", pages = settled.len(), "host pages settled on disk");
-        self.host_pool
-            .release_reserved(settled.into_iter().map(|(_, host, _)| host).collect());
-    }
-
-    /// The spill's pages are on disk now: their host slots go back, and a
-    /// persistent tier keeps what it journals. Answers the pages moved.
-    pub fn commit_spill(&mut self, mut txn: KvSpillTxn) -> usize {
+    /// The spill's pages are on disk now: their host slots go back. Answers
+    /// the pages moved.
+    pub fn commit_spill(&mut self, txn: KvSpillTxn) -> usize {
         let replacements: Vec<_> = txn
             .pages
             .iter()
@@ -2693,15 +2320,6 @@ impl KvStore {
         let freed = self
             .table
             .unpin_swap_locations(txn.pages.iter().map(|&(location, ..)| location));
-        let records = std::mem::take(&mut txn.records);
-        if !records.is_empty() {
-            let landed: Vec<_> = txn
-                .pages
-                .iter()
-                .map(|&(location, _, disk)| (location, KvPageBacking::OnDisk(disk)))
-                .collect();
-            self.keep_demoted(landed, records);
-        }
         let count = txn.pages.len();
         self.host_pool
             .release_reserved(txn.pages.into_iter().map(|(_, host, _)| host).collect());
@@ -2841,7 +2459,6 @@ impl KvStore {
             pages,
             pinned: vec![last.node],
             shape: self.shape,
-            records: HashMap::new(),
         }))
     }
 
@@ -2949,7 +2566,7 @@ impl KvStore {
         self.check_given_back(&device, "reserved backings given back");
         self.pool.release_reserved(device);
         self.host_pool.release_reserved(host);
-        self.release_disk(disk);
+        self.disk_pool.release_reserved(disk);
     }
 
     pub fn free_host_slots(&mut self, slots: Vec<HostKvSlotId>) {
@@ -3853,188 +3470,7 @@ impl KvStore {
             }
         }
         self.host_pool.release_reserved(host);
-        self.release_disk(disk);
-    }
-
-    /// Gives disk slots back; a persistent tier's copies stay, for the pages
-    /// they hold (given up by [`Self::forget_lost_copies`] once no page is).
-    fn release_disk(&mut self, slots: Vec<DiskKvSlotId>) {
-        let slots = match &mut self.persisted {
-            Some(persisted) => slots
-                .into_iter()
-                .filter(|&slot| !persisted.let_go(slot))
-                .collect(),
-            None => slots,
-        };
-        self.disk_pool.release_reserved(slots);
-    }
-
-    /// Gives up copies no page is backed by, in the journal, durably, then
-    /// gives their slots back.
-    fn give_up_copies(&mut self, slots: Vec<DiskKvSlotId>) {
-        let Some(persisted) = &mut self.persisted else {
-            return;
-        };
-        let slots: Vec<DiskKvSlotId> = slots
-            .into_iter()
-            .filter(|slot| !persisted.backing.contains_key(slot))
-            .filter(|slot| match persisted.slots.remove(slot) {
-                Some(key) => {
-                    persisted.by_key.remove(&key);
-                    persisted.retention.remove(slot);
-                    true
-                }
-                None => false,
-            })
-            .collect();
-        if slots.is_empty() {
-            return;
-        }
-        let named: Vec<u32> = slots.iter().map(|slot| slot.0).collect();
-        if let Err(error) = persisted.journal.give_up(&named) {
-            tracing::error!(target: "pie::kv", %error, "disk kv journal not written; the tier is kept no longer");
-            self.abandon_persisted();
-        }
-        self.disk_pool.release_reserved(slots);
-    }
-
-    /// Gives up the copies of pages no longer held anywhere here.
-    fn forget_lost_copies(&mut self) {
-        let Some(persisted) = &self.persisted else {
-            return;
-        };
-        if persisted.slots.is_empty() {
-            return;
-        }
-        let live = self.table.sealed_keys();
-        let lost: Vec<DiskKvSlotId> = persisted
-            .slots
-            .iter()
-            .filter(|(_, key)| !live.contains(*key))
-            .map(|(&slot, _)| slot)
-            .collect();
-        self.give_up_copies(lost);
-    }
-
-    /// Stops keeping the disk tier, and removes its journal so that the
-    /// next run trusts none of its slots. Copies no page is backed by are
-    /// free again; the rest go back as their pages let them go.
-    fn abandon_persisted(&mut self) {
-        let Some(persisted) = self.persisted.take() else {
-            return;
-        };
-        let spare: Vec<DiskKvSlotId> = persisted
-            .slots
-            .keys()
-            .filter(|slot| !persisted.backing.contains_key(slot))
-            .copied()
-            .collect();
-        if let Err(error) = persisted.journal.abandon() {
-            tracing::error!(target: "pie::kv", %error, "disk kv journal not removed");
-        }
-        self.disk_pool.release_reserved(spare);
-    }
-
-    /// The copy of the page at `location`, if the disk tier keeps one.
-    fn copy_of(&self, location: &TriePageLocation) -> Option<DiskKvSlotId> {
-        let persisted = self.persisted.as_ref()?;
-        persisted
-            .by_key
-            .get(&self.table.page_key_at(location)?)
-            .copied()
-    }
-
-    /// Whether every page of `entry` has a copy on disk.
-    fn persisted_whole(&self, entry: &KeptEntry) -> bool {
-        let Some(persisted) = &self.persisted else {
-            return false;
-        };
-        let pages = entry.path.pages as usize;
-        pages > 0
-            && !persisted.by_key.is_empty()
-            && self
-                .table
-                .path_keys(entry.path.terminal)
-                .is_some_and(|keys| {
-                    keys.len() >= pages
-                        && keys[..pages]
-                            .iter()
-                            .all(|key| persisted.by_key.contains_key(key))
-                })
-    }
-
-    /// Keeps the disk tier for the next run, its journal at `path`, and
-    /// takes back what the last run left there, as ownerless cache entries
-    /// whose pages are on disk: a hit promotes them as it would pages this
-    /// run demoted. `kept`: the engine found its slot files as it left
-    /// them. Answers the pages taken back.
-    pub fn keep_disk(&mut self, path: &std::path::Path, kept: bool) -> std::io::Result<usize> {
-        if !self.keeps {
-            tracing::warn!(target: "pie::kv", "a model with recurrent state or a window resumes from kv alone nowhere; the disk tier is not kept");
-            return Ok(0);
-        }
-        let header = journal::Header {
-            domain: self.domain,
-            page_size: self.page_size,
-            slots: self.disk_pool.capacity(),
-            build: env!("CARGO_PKG_VERSION"),
-        };
-        let (mut journal, held) = journal::Journal::open(path, header, kept)?;
-        let mut pages: HashMap<Hash256, HeldPage> = HashMap::new();
-        let mut doubled = Vec::new();
-        for (slot, record) in held {
-            let slot = DiskKvSlotId(slot);
-            if pages.contains_key(&record.page) || !self.disk_pool.take(slot) {
-                doubled.push(slot.0);
-            } else {
-                pages.insert(record.page, (slot, record));
-            }
-        }
-        if !doubled.is_empty() {
-            journal.give_up(&doubled)?;
-        }
-        let mut persisted = Persisted {
-            journal,
-            slots: HashMap::new(),
-            by_key: HashMap::new(),
-            backing: HashMap::new(),
-            retention: HashMap::new(),
-        };
-        for (key, (slot, record)) in &pages {
-            persisted.slots.insert(*slot, *key);
-            persisted.by_key.insert(*key, *slot);
-            persisted.retention.insert(*slot, record.retention);
-        }
-        self.persisted = Some(persisted);
-        let (runs, _) = runs(pages, self.page_size as usize);
-        let mut taken = 0;
-        for (prefix, run) in runs {
-            let (mut tokens, mut keys, mut backings) = (Vec::new(), Vec::new(), Vec::new());
-            for (slot, record) in run {
-                keys.push(record.page);
-                tokens.push(record.tokens);
-                backings.push(KvPageBacking::OnDisk(slot));
-            }
-            let slots: Vec<DiskKvSlotId> = backings
-                .iter()
-                .map(|backing| match backing {
-                    KvPageBacking::OnDisk(slot) => *slot,
-                    _ => unreachable!("taken back on disk"),
-                })
-                .collect();
-            if let Some(persisted) = &mut self.persisted {
-                slots.iter().for_each(|&slot| persisted.back(slot));
-            }
-            let len = keys.len();
-            if self.import_cached_at(&prefix, tokens, keys, backings) {
-                taken += len;
-            }
-        }
-        // Pages that followed on from nothing, or did not take: no page
-        // holds their copies.
-        self.forget_lost_copies();
-        tracing::info!(target: "pie::kv", pages = taken, "disk kv tier kept; pages taken back");
-        Ok(taken)
+        self.disk_pool.release_reserved(disk);
     }
 
     pub fn write_demand(
@@ -4608,11 +4044,11 @@ impl KvStore {
             .collect();
         let order = &order[..];
         let mut pages = self.table.stranded_pages(keep, order, wanted, spare_heads);
-        if self.swap_available(keys) < pages.len().min(room) {
+        if self.swap_available() < pages.len().min(room) {
             let wanted = pages
                 .len()
                 .min(room)
-                .saturating_sub(self.disk_swap_free(keys));
+                .saturating_sub(self.disk_pool.available());
             self.drop_entries_off_device(wanted, keys, None);
             // Dropping can compact the pages just listed: list them again.
             pages = self.table.stranded_pages(keep, order, wanted, spare_heads);
@@ -4628,12 +4064,12 @@ impl KvStore {
         Ok(Some(self.prepare_move_out(&readers, pages)?))
     }
 
-    fn swap_available(&self, keys: &impl Keys) -> usize {
-        self.host_pool.available() + self.disk_swap_free(keys)
+    fn swap_available(&self) -> usize {
+        self.host_pool.available() + self.disk_pool.available()
     }
 
-    /// Frees swap slots for `wanted` pages, giving up the disk tier's copies
-    /// if it must ([`Self::disk_yield_plan`]): the disk is the last tier, so
+    /// Frees swap slots for `wanted` pages, dropping idle cache on the disk
+    /// if it must ([`Self::idle_on_disk`]): the disk is the last tier, so
     /// what it holds has nowhere lower to go, and yields to running work
     /// whatever its key. Answers the slots free.
     fn make_swap_room(&mut self, wanted: usize, keys: &impl Keys) -> usize {
@@ -4650,70 +4086,12 @@ impl KvStore {
         free
     }
 
-    /// Copies whose pages are held on the device or the host, lowest
-    /// retention key first; and the unused entries kept only on disk: first
-    /// those whose tiers row does not name the disk, then the rest, each at
-    /// the lowest key among their pages, then least recently used. Keys and
-    /// rows only order: everything here may go (the disk has no lower
-    /// tier), and dropping an entry gives up all its copies.
-    fn disk_yield_plan(&self, keys: &impl Keys) -> (Vec<DiskKvSlotId>, Vec<(Instant, u64)>) {
-        let Some(persisted) = &self.persisted else {
-            return (Vec::new(), self.unkept_on_disk(keys));
-        };
-        let key = |slot: &DiskKvSlotId| persisted.retention.get(slot).copied().unwrap_or(0);
-        let mut spare: Vec<DiskKvSlotId> = persisted
-            .slots
-            .keys()
-            .filter(|slot| !persisted.backing.contains_key(slot))
-            .copied()
-            .collect();
-        spare.sort_unstable_by_key(|slot| (key(slot), slot.0));
-        if persisted.backing.is_empty() {
-            return (spare, Vec::new());
-        }
-        let unused: HashSet<NodeId> = self.table.unused_cache_roots().into_iter().collect();
-        // An entry goes at the lowest key among its pages' copies, and only
-        // where the highest says it may.
-        let copies = |entry: &KeptEntry| -> (i64, i64) {
-            self.table
-                .path_keys(entry.path.terminal)
-                .into_iter()
-                .flatten()
-                .take(entry.path.pages as usize)
-                .filter_map(|page| persisted.by_key.get(&page))
-                .map(key)
-                .fold(None, |range: Option<(i64, i64)>, key| {
-                    Some(range.map_or((key, key), |(lo, hi)| (lo.min(key), hi.max(key))))
-                })
-                .unwrap_or((0, 0))
-        };
-        let mut whole: Vec<(bool, i64, Instant, u64)> = self
-            .cache
-            .iter()
-            .filter(|(_, entry)| {
-                let root = entry.path.terminal;
-                unused.contains(&root)
-                    && !self.table.holds_resident(root)
-                    && !self.table.in_move_at(root)
-                    && self.persisted_whole(entry)
-            })
-            .map(|(&id, entry)| {
-                let (lowest, _) = copies(entry);
-                let kept = self.tiers_of(id, keys) & retention::DISK != 0;
-                (kept, lowest, entry.last_use, id)
-            })
-            .collect();
-        whole.sort_unstable();
-        (
-            spare,
-            whole.into_iter().map(|(_, _, at, id)| (at, id)).collect(),
-        )
-    }
-
-    /// The unused entries holding pages on a disk tier that keeps no copies,
-    /// as [`Self::disk_yield_plan`] orders entries; one with pages on the
-    /// device too goes after those with none.
-    fn unkept_on_disk(&self, keys: &impl Keys) -> Vec<(Instant, u64)> {
+    /// The unused entries holding pages on disk, in the order they go: one
+    /// with pages on the device too after those with none, first those whose
+    /// tiers row does not name the disk, then the lowest retention key, then
+    /// the least recently used. Keys and rows only order: everything here may
+    /// go (the disk has no lower tier).
+    fn idle_on_disk(&self, keys: &impl Keys) -> Vec<(Instant, u64)> {
         if self.disk_pool.capacity() == 0 || self.cache.is_empty() {
             return Vec::new();
         }
@@ -4738,40 +4116,19 @@ impl KvStore {
         entries.into_iter().map(|(.., at, id)| (at, id)).collect()
     }
 
-    /// Gives up the disk tier's copies until `wanted` slots are free:
-    /// [`Self::disk_yield_plan`] in order.
+    /// Drops idle cache on the disk until `wanted` slots are free:
+    /// [`Self::idle_on_disk`] in order.
     fn yield_disk(&mut self, wanted: usize, keys: &impl Keys) {
-        let (spare, whole) = self.disk_yield_plan(keys);
+        let idle = self.idle_on_disk(keys);
         let start = self.disk_pool.available();
         let freed = |store: &Self| store.disk_pool.available().saturating_sub(start);
-        let spare: Vec<DiskKvSlotId> = spare.into_iter().take(wanted).collect();
-        self.give_up_copies(spare);
-        for (_, id) in whole {
+        for (_, id) in idle {
             if freed(self) >= wanted {
                 break;
             }
             self.drop_entries(vec![id], By::Host);
         }
-        tracing::debug!(target: "pie::kv", wanted, freed = freed(self), "disk copies given up for swap");
-    }
-
-    /// The pages the disk tier keeps a copy of, by key.
-    pub fn persisted_keys(&self) -> Vec<Hash256> {
-        self.persisted
-            .as_ref()
-            .map(|p| p.by_key.keys().copied().collect())
-            .unwrap_or_default()
-    }
-
-    /// Whether the disk tier is kept across runs.
-    pub fn disk_persistent(&self) -> bool {
-        self.persisted.is_some()
-    }
-
-    /// Pages the disk tier keeps a copy of.
-    #[cfg(test)]
-    pub fn persisted_pages(&self) -> usize {
-        self.persisted.as_ref().map_or(0, |p| p.slots.len())
+        tracing::debug!(target: "pie::kv", wanted, freed = freed(self), "idle cache on disk dropped for swap");
     }
 
     /// Drops idle cache held on the host until it has `wanted` slots free:
@@ -4795,7 +4152,6 @@ impl KvStore {
             .filter(|(_, entry)| {
                 unused.contains(&entry.path.terminal)
                     && !self.table.settled_on_device(entry.path.terminal)
-                    && !self.persisted_whole(entry)
                     && self.table.holds_on_host(entry.path.terminal)
             })
             .map(|(&id, entry)| {
@@ -4872,7 +4228,6 @@ impl KvStore {
             pages,
             pinned,
             shape: self.shape,
-            records: HashMap::new(),
         })
     }
 
@@ -4891,7 +4246,7 @@ impl KvStore {
         self.moved.notify_waiters();
     }
 
-    pub fn commit_suspend(&mut self, mut txn: KvResidencyTxn) -> Result<usize, KvStoreError> {
+    pub fn commit_suspend(&mut self, txn: KvResidencyTxn) -> Result<usize, KvStoreError> {
         let replacements: Vec<_> = txn
             .pages
             .iter()
@@ -4912,15 +4267,6 @@ impl KvStore {
         let freed = self.unpin_move(&txn);
         for &ws in &txn.working_sets {
             self.refresh_flat(ws);
-        }
-        let records = std::mem::take(&mut txn.records);
-        if !records.is_empty() {
-            let landed: Vec<_> = txn
-                .pages
-                .iter()
-                .map(|page| (page.location, page.swapped))
-                .collect();
-            self.keep_demoted(landed, records);
         }
         let count = txn.pages.len();
         tracing::debug!(
@@ -5106,7 +4452,6 @@ impl KvStore {
             pages,
             pinned,
             shape: self.shape,
-            records: HashMap::new(),
         })
     }
 
@@ -5216,39 +4561,10 @@ impl KvStore {
         self.host_pool.capacity()
     }
 
-    /// Free disk slots, and those the disk tier's copies would give up for
-    /// swap.
-    /// The disk tier's free slots, and those copies the retention keys let
-    /// go hold ([`Self::disk_yield_plan`]).
-    pub fn disk_swap_available(&self, keys: impl Keys) -> usize {
-        self.disk_swap_free(&keys)
-    }
-
-    fn disk_swap_free(&self, keys: &impl Keys) -> usize {
-        // With no copies kept, what idle cache would give is counted apart
-        // ([`Self::droppable_below_device`]).
-        if self.persisted.is_none() {
-            return self.disk_pool.available();
-        }
-        let (spare, whole) = self.disk_yield_plan(keys);
-        let mut backing: HashSet<DiskKvSlotId> = HashSet::new();
-        if let Some(persisted) = &self.persisted {
-            for (_, id) in &whole {
-                let Some(entry) = self.cache.get(id) else {
-                    continue;
-                };
-                let keys = self
-                    .table
-                    .path_keys(entry.path.terminal)
-                    .unwrap_or_default();
-                backing.extend(
-                    keys.iter()
-                        .take(entry.path.pages as usize)
-                        .filter_map(|key| persisted.by_key.get(key)),
-                );
-            }
-        }
-        self.disk_pool.available() + spare.len() + backing.len()
+    /// The disk tier's free slots. What idle cache there would give is
+    /// counted apart ([`Self::droppable_below_device`]).
+    pub fn disk_swap_available(&self) -> usize {
+        self.disk_pool.available()
     }
 
     pub fn disk_swap_capacity(&self) -> u32 {

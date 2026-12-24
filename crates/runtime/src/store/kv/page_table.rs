@@ -260,10 +260,6 @@ pub struct KvPageTable {
     /// The nodes that hold a sealed page under each key, latest last. A key
     /// names its page's whole prefix, so any of them serves a lookup of it.
     sealed_nodes: HashMap<Hash256, SmallVec<[NodeId; 1]>>,
-    /// Bumped by every change to the table's nodes, backings, leases, pins
-    /// or moves (a working set's log and fold counts move it not): what was
-    /// read of those under one revision stands until the next.
-    rev: u64,
     /// Per trie node, the epoch through which a fire may read its pages past
     /// what its live readers hold ([`Self::stamp_path`]): only those not
     /// yet retired.
@@ -278,13 +274,7 @@ impl KvPageTable {
         Self::default()
     }
 
-    /// See the `rev` field.
-    pub fn revision(&self) -> u64 {
-        self.rev
-    }
-
     pub fn create_working_set(&mut self) -> WorkingSetId {
-        self.rev += 1;
         self.working_sets.insert(WorkingSetEntry::new(None, 0, 0))
     }
 
@@ -296,7 +286,6 @@ impl KvPageTable {
     /// settles, nor once such a fold settled untold: the child would take a
     /// folded length behind the device's.
     pub fn fork(&mut self, ws: WorkingSetId) -> Result<WorkingSetId, KvTableError> {
-        self.rev += 1;
         let entry = self.entry(ws)?;
         if entry.unsettled > 0 {
             return Err(KvTableError::FoldUnsettled);
@@ -406,7 +395,6 @@ impl KvPageTable {
     }
 
     pub fn reserve(&mut self, ws: WorkingSetId, pages: u64) -> Result<Range<u64>, KvTableError> {
-        self.rev += 1;
         let entry = self.entry_mut(ws)?;
         let start = entry.page_len;
         entry.page_len += pages;
@@ -418,7 +406,6 @@ impl KvPageTable {
         ws: WorkingSetId,
         pages: Vec<PublishedPage>,
     ) -> Result<(), KvTableError> {
-        self.rev += 1;
         let entry = self.entry(ws)?;
         let (terminal, page_len, mapped_len) = (entry.terminal, entry.page_len, entry.mapped_len);
         let count = pages.len() as u64;
@@ -496,7 +483,6 @@ impl KvPageTable {
         from: u64,
         pages: Vec<PublishedPage>,
     ) -> Result<Vec<KvPageBacking>, KvTableError> {
-        self.rev += 1;
         let entry = self.entry(ws)?;
         let (terminal, page_len, mapped_len) = (entry.terminal, entry.page_len, entry.mapped_len);
         if from > mapped_len {
@@ -571,7 +557,6 @@ impl KvPageTable {
             *cut = (*cut).min(rows);
         }
         if !rows.is_multiple_of(page) && rows / page < kept {
-            self.rev += 1;
             let (owner, local) = self.page_owner(ws, rows / page)?;
             let node = self.nodes.get_mut(owner).expect("live node");
             if let Pages::Owned { token_hashes, .. } = &mut node.pages {
@@ -590,7 +575,6 @@ impl KvPageTable {
         token_hashes: Vec<Option<Hash256>>,
         page_hash: Option<Hash256>,
     ) -> Result<(), KvTableError> {
-        self.rev += 1;
         let (owner, owner_local) = self.page_owner(ws, index)?;
         let node = self.nodes.get_mut(owner).expect("live node");
         match &mut node.pages {
@@ -652,7 +636,6 @@ impl KvPageTable {
     }
 
     pub fn reach_prompt(&mut self, ws: WorkingSetId, pages: u64) -> Result<(), KvTableError> {
-        self.rev += 1;
         let entry = self.entry_mut(ws)?;
         entry.prompt_pages = entry.prompt_pages.max(pages);
         Ok(())
@@ -743,7 +726,6 @@ impl KvPageTable {
         pages: Vec<(Vec<Option<Hash256>>, Option<Hash256>)>,
         published: bool,
     ) -> Result<(), KvTableError> {
-        self.rev += 1;
         let entry = self.entry(ws)?;
         let end = first + pages.len() as u64;
         if end > entry.mapped_len {
@@ -835,7 +817,6 @@ impl KvPageTable {
 
     #[cfg(test)]
     pub fn release_working_set(&mut self, ws: WorkingSetId) -> Vec<PhysicalKvPageId> {
-        self.rev += 1;
         self.release_working_set_backings(ws)
             .into_iter()
             .filter_map(|backing| match backing {
@@ -849,7 +830,6 @@ impl KvPageTable {
     }
 
     pub fn release_working_set_backings(&mut self, ws: WorkingSetId) -> Vec<KvPageBacking> {
-        self.rev += 1;
         let Some(entry) = self.working_sets.remove(ws) else {
             return Vec::new();
         };
@@ -927,7 +907,6 @@ impl KvPageTable {
         node: NodeId,
         local: u64,
     ) -> Result<u64, KvTableError> {
-        self.rev += 1;
         let node_len = self.contribution_len(node);
         debug_assert!(local < node_len);
         let end = self.path_prefix_len(node, local);
@@ -986,7 +965,6 @@ impl KvPageTable {
     }
 
     pub(super) fn keep_prefix_of(&mut self, path: KeptPath, pages: u64) -> KeptPath {
-        self.rev += 1;
         let segs = self.segments(Some(path.terminal), path.pages);
         let terminal = self.boundary_terminal(&segs, pages);
         KeptPath { terminal, pages }
@@ -997,7 +975,6 @@ impl KvPageTable {
         ws: WorkingSetId,
         pages: u64,
     ) -> Result<KeptPath, KvTableError> {
-        self.rev += 1;
         let entry = self.entry(ws)?;
         let segs = self.segments(entry.terminal, entry.mapped_len);
         let terminal = self.boundary_terminal(&segs, pages);
@@ -1005,7 +982,6 @@ impl KvPageTable {
     }
 
     pub fn set_owner(&mut self, ws: WorkingSetId, owner: ProcessId) -> Result<(), KvTableError> {
-        self.rev += 1;
         self.entry_mut(ws)?.owner = Some(owner);
         Ok(())
     }
@@ -1074,18 +1050,6 @@ impl KvPageTable {
             .collect()
     }
 
-    /// Every sealed page's key, on any tier: what this worker can give a
-    /// peer that asks by key.
-    pub fn sealed_keys(&self) -> std::collections::HashSet<Hash256> {
-        let mut keys = std::collections::HashSet::new();
-        for (_, node) in self.nodes.iter() {
-            if let Pages::Owned { page_hashes, .. } = &node.pages {
-                keys.extend(page_hashes.iter().flatten().copied());
-            }
-        }
-        keys
-    }
-
     pub fn node_ids(&self) -> Vec<NodeId> {
         self.nodes.iter().map(|(id, _)| id).collect()
     }
@@ -1142,7 +1106,6 @@ impl KvPageTable {
         token_hashes: Vec<Vec<Option<Hash256>>>,
         page_hashes: Vec<Hash256>,
     ) -> NodeId {
-        self.rev += 1;
         let parent = after.map(|at| {
             let pages = match &self.nodes.get(at.node).expect("live node").pages {
                 Pages::Owned { backings, .. } => backings.len() as u64,
@@ -1181,14 +1144,12 @@ impl KvPageTable {
     }
 
     pub fn lease_cache_root(&mut self, node: NodeId) {
-        self.rev += 1;
         if hold(&mut self.cache_roots, node) {
             self.add_anchor(node);
         }
     }
 
     pub fn release_cache_root(&mut self, node: NodeId) -> Vec<KvPageBacking> {
-        self.rev += 1;
         if !let_go(&mut self.cache_roots, node) {
             return Vec::new();
         }
@@ -1196,14 +1157,12 @@ impl KvPageTable {
     }
 
     pub fn pin(&mut self, node: NodeId) {
-        self.rev += 1;
         if hold(&mut self.pins, node) {
             self.add_anchor(node);
         }
     }
 
     pub fn unpin(&mut self, node: NodeId) -> Vec<KvPageBacking> {
-        self.rev += 1;
         if !let_go(&mut self.pins, node) {
             return Vec::new();
         }
@@ -2267,7 +2226,6 @@ impl KvPageTable {
     }
 
     pub fn set_suspended(&mut self, working_sets: &HashSet<WorkingSetId>, suspended: bool) {
-        self.rev += 1;
         for &ws in working_sets {
             if let Ok(entry) = self.entry_mut(ws) {
                 entry.suspended = suspended;
@@ -2395,7 +2353,6 @@ impl KvPageTable {
         backings: Vec<KvPageBacking>,
         indexed: bool,
     ) -> Result<WorkingSetId, KvTableError> {
-        self.rev += 1;
         let mapped_len = backings.len() as u64;
         let (token_hashes, page_hashes): (Vec<_>, Vec<_>) = set
             .pages
@@ -2437,7 +2394,6 @@ impl KvPageTable {
         &mut self,
         working_sets: &HashSet<WorkingSetId>,
     ) -> Result<Vec<NodeId>, KvTableError> {
-        self.rev += 1;
         let mut terminals = HashSet::new();
         for &ws in working_sets {
             if let Some(terminal) = self.entry(ws)?.terminal {
@@ -2451,7 +2407,6 @@ impl KvPageTable {
     }
 
     pub fn unpin_terminals(&mut self, terminals: &[NodeId]) -> Vec<KvPageBacking> {
-        self.rev += 1;
         let mut freed = Vec::new();
         for &terminal in terminals {
             freed.extend(self.unpin(terminal));
@@ -2552,7 +2507,6 @@ impl KvPageTable {
     /// One move has a page at a time: every move leaves out, or waits for, the
     /// pages another holds.
     pub fn pin_swap_locations<I: IntoIterator<Item = TriePageLocation>>(&mut self, locations: I) {
-        self.rev += 1;
         for location in locations {
             let fresh = self.swap_locations.insert(location);
             debug_assert!(fresh, "a page in two residency moves");
@@ -2563,7 +2517,6 @@ impl KvPageTable {
         &mut self,
         locations: I,
     ) -> Vec<KvPageBacking> {
-        self.rev += 1;
         let mut owners = HashSet::new();
         for location in locations {
             if self.swap_locations.remove(&location) {
@@ -2581,7 +2534,6 @@ impl KvPageTable {
         &mut self,
         replacements: &[(TriePageLocation, KvPageBacking, KvPageBacking)],
     ) -> Result<(), KvTableError> {
-        self.rev += 1;
         for (location, expected, _) in replacements {
             if self.backing_at(location)? != *expected {
                 return Err(KvTableError::BackingChanged);

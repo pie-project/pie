@@ -2295,7 +2295,6 @@ impl Pools {
         };
         facts.host_chunks = self.tier_chunks();
         facts.disk_chunks = self.disk_chunks();
-        facts.disk_kept = self.disk_kept();
         Ok(facts)
     }
 
