@@ -38,7 +38,7 @@ TOKENIZER = tokenizer.byte_bpe(
 # LFM2's: byte-level BPE over 64400 ids, its specials first, a text begun
 # with `<|startoftext|>` (LFM2.5's file adds nothing), split as Llama 3's. Two
 # of its added tokens are words, which a request's text spells as any other.
-LFM2_TOKENIZER = tokenizer.byte_bpe(
+lfm2_tokenizer = lambda **stated: tokenizer.byte_bpe(
     vocab = 64400,
     split = LLAMA3_SPLIT_REGEX,
     specials = {
@@ -50,6 +50,7 @@ LFM2_TOKENIZER = tokenizer.byte_bpe(
     },
     roles = {"bos": "<|startoftext|>"},
     text = ["Mathias", "python"],
+    **stated
 )
 
 # The gated short convolution: one projection to B, C and x, the conv over
@@ -173,7 +174,8 @@ SIZES = {
         scaling = 1.0,
         theta = 1000000.0,
         eps = 1e-5,
-        tokenizer = LFM2_TOKENIZER,
+        # Its calls' markers are no specials, as LFM2 1.2B's are.
+        tokenizer = lfm2_tokenizer(shown = ["<|tool_call_start|>", "<|tool_call_end|>"]),
     ),
     # LiquidAI/LFM2-1.2B: the same graph with every layer dense.
     "1p2b": struct(
@@ -193,7 +195,7 @@ SIZES = {
         scaling = 1.0,
         theta = 1000000.0,
         eps = 1e-5,
-        tokenizer = LFM2_TOKENIZER,
+        tokenizer = lfm2_tokenizer(),
     ),
     # LiquidAI/LFM2.5-24B-A2B.
     "24b_a2b": struct(

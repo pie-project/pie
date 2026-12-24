@@ -56,7 +56,7 @@ pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokeniz
             [] => merges_by_score(tables)?,
             _ => stated_merges(tables)?,
         };
-        return read(tables, pipeline, merges);
+        return read(tables, pipeline, merges, spec);
     }
     ensure!(
         tables.model == BYTE_LEVEL_BPE,
@@ -67,7 +67,7 @@ pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokeniz
         tables.model
     );
     let pipeline = spec.kind.byte_level_pipeline("GGUF")?;
-    read(tables, pipeline, stated_merges(tables)?)
+    read(tables, pipeline, stated_merges(tables)?, spec)
 }
 
 /// The merges `tokenizer.ggml.merges` states, in order.
@@ -131,8 +131,14 @@ fn merges_by_score(tables: &Tables) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// The tables' vocabulary and `merges` under `pipeline`.
-fn read(tables: &Tables, pipeline: Pipeline, merges: Vec<(String, String)>) -> Result<Tokenizer> {
+/// The tables' vocabulary and `merges` under `pipeline`, its specials the
+/// control tokens but those `spec` states an answer shows.
+fn read(
+    tables: &Tables,
+    pipeline: Pipeline,
+    merges: Vec<(String, String)>,
+    spec: &TokenizerSpec,
+) -> Result<Tokenizer> {
     ensure!(
         !tables.tokens.is_empty(),
         "this GGUF carries no tokenizer.ggml.tokens"
@@ -150,12 +156,18 @@ fn read(tables: &Tables, pipeline: Pipeline, merges: Vec<(String, String)>) -> R
     let mut trailing_unused = 0usize;
     for (id, (token, kind)) in tables.tokens.iter().zip(tables.token_types).enumerate() {
         let id = u32::try_from(id).expect("a vocabulary that size cannot be indexed");
+        // A marker past the ids the model states is padding to it: a larger
+        // sibling's (Qwen 3.5's audio markers), which its release lacks.
+        let kind = match *kind {
+            CONTROL | USER_DEFINED if id >= spec.vocab => UNUSED,
+            kind => kind,
+        };
         ensure!(
-            trailing_unused == 0 || *kind == UNUSED,
+            trailing_unused == 0 || kind == UNUSED,
             "token {id} ({token:?}) follows an unused token; only the padding \
              at the end of tokenizer.ggml.tokens may be unused"
         );
-        match *kind {
+        match kind {
             NORMAL | BYTE => {
                 ensure!(
                     vocab.insert(token.clone(), id).is_none(),
@@ -166,7 +178,7 @@ fn read(tables: &Tables, pipeline: Pipeline, merges: Vec<(String, String)>) -> R
             UNKNOWN | CONTROL | USER_DEFINED => added.push(AddedToken {
                 id,
                 content: token.clone(),
-                special: *kind != USER_DEFINED,
+                special: kind != USER_DEFINED && !spec.shown.contains(token),
                 lstrip: false,
                 rstrip: false,
                 text: false,
@@ -283,5 +295,33 @@ mod tests {
             format!("{why:#}").contains("tokenizer.ggml.scores"),
             "{why:#}"
         );
+    }
+
+    /// A control token the model states an answer shows is no special, and a
+    /// marker past the ids it states is none of its tokens.
+    #[test]
+    fn a_control_token_is_what_the_model_states_of_it() {
+        let byte = |b: u8| crate::bpe::byte_level_symbol(b).to_string();
+        let mut tokens: Vec<String> = (0..=255).map(byte).collect();
+        tokens.extend(["<|end|>", "<|fim|>", "<|audio|>"].map(String::from));
+        let kinds: Vec<i64> = [NORMAL; 256].into_iter().chain([CONTROL; 3]).collect();
+        let tables = Tables {
+            model: BYTE_LEVEL_BPE,
+            pre: None,
+            tokens: &tokens,
+            token_types: &kinds,
+            merges: &[],
+            scores: &[],
+        };
+        let spec: TokenizerSpec = serde_json::from_value(serde_json::json!({
+            "kind": {"type": "byte_bpe", "split": "\\S+|\\s+"},
+            "vocab": 258,
+            "specials": {"<|end|>": 256},
+            "shown": ["<|fim|>"],
+        }))
+        .expect("a spec");
+        let read = Tokenizer::from_spec(&spec, Source::Gguf(tables)).expect("it reads");
+        assert_eq!(read.special_token_ids(), [256]);
+        assert_eq!(read.encode("<|audio|>").len(), "<|audio|>".len());
     }
 }

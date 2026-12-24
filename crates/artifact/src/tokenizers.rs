@@ -616,6 +616,7 @@ mod tests {
             specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
             roles: BTreeMap::new(),
             text: std::collections::BTreeSet::new(),
+            shown: std::collections::BTreeSet::new(),
             offset: 0,
         }
     }
