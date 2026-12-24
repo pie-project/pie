@@ -216,7 +216,8 @@ def denoiser(c):
         # their projection, its pads masked (Tencent-Hunyuan/HunyuanVideo@4eda9cb4
         # hyvideo/modules/token_refiner.py:222-229): here the rows of its
         # lane, read unpadded.
-        context = txt_in.input("context", dtype.bf16, "row", c.text_dim)
+        # (at most the 256 rows its release reads past its template's 95)
+        context = txt_in.input("context", dtype.bf16, "row", c.text_dim, rows = most(256))
         pooled_txt = ops.gather.segment_pool(
             ops.gather.pack_rows(context, txt_in.row_permutation()),
             txt_in.lane_indptr(),
