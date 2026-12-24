@@ -492,6 +492,15 @@ def two_experts(c):
         fail("a Wan model is one denoiser or two experts, not {}".format(experts))
     return experts == 2
 
+def stated_sampling(c):
+    """What a request naming none of it is sampled at (`c.sampling`): its
+    `guidance` one number, or one an expert, in their order."""
+    guidance = c.sampling.get("guidance")
+    experts = getattr(c, "experts", 1)
+    if type(guidance) == "list" and len(guidance) != experts:
+        fail("`sampling.guidance` states {} numbers, one an expert; this model's experts are {}".format(len(guidance), experts))
+    return c.sampling
+
 def wan2(c):
     """The Wan model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
@@ -566,13 +575,11 @@ def wan2(c):
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source, "enforced": True},
             "latent": latent,
-            # The release's pipeline's defaults, and its scheduler's solver
-            # (UniPCMultistepScheduler: `solver_order`, `solver_type`,
-            # `lower_order_final`; its flow sigmas are the `schedule`
-            # reading's).
-            "sampling": {
-                "steps": 50,
-                "guidance": 5.0,
+            # Its size's release's defaults (`c.sampling`), and its
+            # scheduler's solver (UniPCMultistepScheduler: `solver_order`,
+            # `solver_type`, `lower_order_final`; its flow sigmas are the
+            # `schedule` reading's).
+            "sampling": stated_sampling(c) | {
                 "solver": {"kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": True},
             },
         }),
@@ -586,6 +593,10 @@ SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
+        # What a request naming none of it is sampled at: its pipeline's
+        # defaults (diffusers v0.43.0 pipelines/wan/pipeline_wan.py:391-392),
+        # its card's guidance (Wan-AI/Wan2.1-T2V-1.3B-Diffusers README.md:188).
+        sampling = {"steps": 50, "guidance": 5.0},
         # Its largest frame, 832x480: its release serves only 480P
         # (480*832, 832*480), of any 4n+1 frames.
         largest = 832 * 480,
@@ -617,6 +628,13 @@ SIZES = {
     # whose timestep is at or past `boundary · 1000`, the low-noise one
     # (`transformer_2`) the rest.
     "t2v_a14b": struct(
+        # What a request naming none of it is sampled at: its card's 40 steps,
+        # the high-noise expert's steps guided at 4.0 and the low-noise one's
+        # at 3.0 (Wan-AI/Wan2.2-T2V-A14B-Diffusers@5be7df96 README.md:192-194,
+        # `guidance_scale`, `guidance_scale_2`); a request's one `guidance`
+        # guides both, as its pipeline's `guidance_scale_2` unset does
+        # (pipeline_wan.py:517-518).
+        sampling = {"steps": 40, "guidance": [4.0, 3.0]},
         # Its largest frame, 1280x720: its release serves 480P and 720P
         # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
         largest = 1280 * 720,
@@ -648,6 +666,9 @@ SIZES = {
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
     "ti2v_5b": struct(
+        # What a request naming none of it is sampled at: its pipeline's
+        # defaults, its card's (Wan-AI/Wan2.2-TI2V-5B-Diffusers README.md:169-170).
+        sampling = {"steps": 50, "guidance": 5.0},
         # Its largest frame, 1280x704: its release serves only 704*1280 and
         # 1280*704, of any 4n+1 frames.
         largest = 1280 * 704,
