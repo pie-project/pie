@@ -4,6 +4,7 @@ use crate::kernels_metal::encode::{
     Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated, unstamped,
 };
 use crate::kernels_metal::error::Error;
+use crate::kernels_metal::linear::gemm::{BF16, Element, F16};
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
 
@@ -59,6 +60,8 @@ impl RaggedMask {
 pub enum Arm {
     /// The tensor ops, as many simdgroups a head ([`nax_split`]).
     Nax(u32),
+    /// [`Arm::Nax`] over f16 rows.
+    NaxF16(u32),
     Tiled,
     Scalar,
     /// The tiled form `attn.dense` takes, over f16 rows: it keeps its scores
@@ -73,7 +76,7 @@ impl Arm {
     const fn element(self) -> Dtype {
         match self {
             Arm::Nax(_) | Arm::Tiled | Arm::Scalar => Dtype::Bf16,
-            Arm::TiledF16 | Arm::ScalarF16 => Dtype::F16,
+            Arm::NaxF16(_) | Arm::TiledF16 | Arm::ScalarF16 => Dtype::F16,
         }
     }
 }
@@ -94,7 +97,7 @@ pub fn nax_split(tuning: &Tuning, head_dim: u32) -> Option<u32> {
 
 fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
     match arm {
-        Arm::Nax(_) => Ok(""),
+        Arm::Nax(_) | Arm::NaxF16(_) => Ok(""),
         Arm::Tiled => match head_dim {
             64 => Ok("64"),
             128 => Ok("128"),
@@ -309,11 +312,17 @@ fn arm(tuning: &Tuning, head_dim: u32) -> Arm {
 fn kernel(arm: Arm, head_dim: u32, (suffix, code): (&str, u32)) -> Result<Fire, Error> {
     let width = stamp(arm, head_dim)?;
     Ok(match arm {
-        Arm::Nax(split) => {
+        Arm::Nax(split) | Arm::NaxF16(split) => {
             let symbol = crate::kernels_metal::linear::qmm::symbol;
-            let entry = symbol(&format!("ragged_nax_d{head_dim}_{suffix}"));
+            let element = if arm.element() == Dtype::F16 {
+                F16
+            } else {
+                BF16
+            };
+            let Element { suffix: of, name } = element;
+            let entry = symbol(&format!("ragged_nax_d{head_dim}_{suffix}{of}"));
             Fire::at(NAX_FILE, entry).stamp(symbol(&format!(
-                "PIE_RAGGED_NAX_POINT(\"{entry}\",{head_dim},{split},{code})"
+                "PIE_RAGGED_NAX_POINT(\"{entry}\",{name},{head_dim},{split},{code})"
             )))
         }
         Arm::Tiled => Fire::at(
@@ -358,9 +367,10 @@ pub fn forward(
 ) -> Result<(), Error> {
     fire(
         ctx,
-        match (q.dtype, mask) {
-            (Dtype::F16, RaggedMask::Segments) => Arm::TiledF16,
-            (Dtype::F16, _) => Arm::ScalarF16,
+        match (q.dtype, nax_split(tuning, head_dim), mask) {
+            (Dtype::F16, Some(split), _) => Arm::NaxF16(split),
+            (Dtype::F16, None, RaggedMask::Segments) => Arm::TiledF16,
+            (Dtype::F16, None, _) => Arm::ScalarF16,
             _ => arm(tuning, head_dim),
         },
         q,
@@ -409,7 +419,7 @@ pub fn fire(
     let kv_heads = i32::try_from(s.kv_heads).expect("a checked head count");
 
     match arm {
-        Arm::Nax(split) => {
+        Arm::Nax(split) | Arm::NaxF16(split) => {
             // The heads a threadgroup's four simdgroups hold together.
             let heads = (1..=4 / split)
                 .rev()
