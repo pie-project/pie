@@ -17,18 +17,26 @@ use std::collections::BTreeSet;
 use poem_exec::{Dispatch as _, KernelError};
 use poem_ir::{Def, Dim, Guard, Request, Trace, Ty};
 
-use crate::device::{Context, Handles, handles::NIL};
+use crate::device::{Handles, handles::NIL};
 use crate::error::{Fault, Result};
 use crate::kernels_metal::Tensor;
 use crate::run::{FireBindings, Readers, Run, SlotTable, WeightRow, WeightTable};
 use crate::scratch::Scratch;
 use crate::window::Windows;
 
-/// Refuses `trace` where a request can reach an op no kernel here runs,
-/// before a weight is read: the readings that do, and what each lacks.
-pub(crate) fn admit(device: &Context, trace: &Trace) -> Result<()> {
+/// Refuses `trace` where no load of it could serve every request, before a
+/// weight is read and with no device: a feature no backend staging here has, or
+/// an op a request can reach that no kernel runs, by the readings that do and
+/// what each lacks.
+pub(crate) fn admit(trace: &Trace) -> Result<()> {
+    if let Err(engine::Error::Load(why)) =
+        engine::load::refuse_unserved_products("metal", trace, engine::load::f16_reads_f16)
+    {
+        return Err(Fault::Unserved(why));
+    }
+    poem_exec::admit(trace, SERVES)?;
     let mut lacks: Vec<(&Guard, String)> = Vec::new();
-    for (at, why) in without_a_kernel(device, trace)? {
+    for (at, why) in without_a_kernel(trace)? {
         let lack = (&trace.nodes[at].guard, why.to_string());
         if !lacks.contains(&lack) {
             lacks.push(lack);
@@ -78,9 +86,9 @@ pub(crate) fn admit(device: &Context, trace: &Trace) -> Result<()> {
 /// The nodes of `trace` whose own dispatch says no kernel here runs them, or
 /// none at their element. Each is dispatched over a fire that stages nothing
 /// and an encode that launches nothing, its operands at their declared widths
-/// and elements; any other refusal is of what this fire leaves out (a cache's
-/// pool, a quantized bank), and says nothing of the kernels.
-fn without_a_kernel(device: &Context, trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
+/// and elements; any other refusal is of what this fire leaves out (a
+/// cache's pool, a quantized bank), and says nothing of the kernels.
+fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
     let width = |dims: &[u64]| u32::try_from(dims.iter().product::<u64>()).unwrap_or(u32::MAX);
     let arena = SlotTable(
         (trace.values.iter())
@@ -111,7 +119,7 @@ fn without_a_kernel(device: &Context, trace: &Trace) -> Result<Vec<(usize, Kerne
     let weights = WeightTable(dense, Vec::new(), Vec::new());
     let (caches, place) = Default::default();
     let windows = Windows::one_row(1 << 20);
-    let (handles, scratch) = (Handles::new(), Scratch::none(device)?);
+    let (handles, scratch) = (Handles::new(), Scratch::none());
     let (readers, tuning) = (Readers::new(trace), crate::chip::tuning("", false));
     let mut run = Run::new(
         &Unfired,
@@ -136,6 +144,15 @@ fn without_a_kernel(device: &Context, trace: &Trace) -> Result<Vec<(usize, Kerne
         })
         .collect())
 }
+
+/// What a trace may ask of this backend beyond the ops every backend runs.
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
+    poem_exec::Feature::ChannelAttn,
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
+];
 
 /// An encode that launches nothing.
 struct Unfired;
@@ -165,11 +182,7 @@ mod tests {
     /// not.
     #[test]
     fn a_load_names_the_op_it_cannot_run() {
-        let Ok(device) = crate::device::Context::bind() else {
-            eprintln!("not asked: no Metal device");
-            return;
-        };
-        let refused = |trace: &poem_ir::Trace| super::admit(&device, trace).err();
+        let refused = |trace: &poem_ir::Trace| super::admit(trace).err();
         for name in ["deepseek3-bf16-kv-bf16", "wan2-bf16-kv-bf16"] {
             let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
             let refused = refused(&model.trace(poem_ir::Platform::Metal));

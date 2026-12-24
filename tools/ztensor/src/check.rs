@@ -55,6 +55,8 @@ pub struct Checked {
     pub verdict: Verdict,
     /// Why it is unsupported.
     pub reason: Option<String>,
+    /// What a load may still refuse a ready model for.
+    pub unchecked: Option<String>,
     /// The package whose model it is.
     pub package: Option<String>,
     /// The deployment an import builds (or the `.zt` artifact serves).
@@ -221,15 +223,11 @@ pub(crate) fn of_zt_file(
     };
     match entry_serves(arch, path, platform) {
         Ok(served) => {
-            let quant = quant_of(&served);
-            Checked {
-                verdict: Verdict::Ready,
+            let checked = Checked {
                 package: Some(entry),
-                backend: Some(format!("{platform:?}").to_lowercase()),
-                deployment: Some(served.name),
-                quant,
                 ..checked
-            }
+            };
+            admitted(checked, &served, platform)
         }
         Err(e) => unsupported(checked, &format!("{e:#}")),
     }
@@ -286,6 +284,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         kind,
         verdict: Verdict::Unsupported,
         reason: None,
+        unchecked: None,
         package: None,
         deployment: None,
         backend: None,
@@ -300,7 +299,47 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
     checked.reason = Some(reason.to_string());
     checked.deployment = None;
     checked.backend = None;
+    checked.unchecked = None;
     checked
+}
+
+/// `served` as `platform`'s engine would load it: ready, or refused by what
+/// that load refuses before it reads a weight.
+fn admitted(
+    checked: Checked,
+    served: &runtime::catalog::Deployment,
+    platform: Platform,
+) -> Checked {
+    let ready = Checked {
+        verdict: Verdict::Ready,
+        backend: Some(format!("{platform:?}").to_lowercase()),
+        deployment: Some(served.name.clone()),
+        quant: quant_of(served),
+        ..checked
+    };
+    let trace = match served.try_trace(platform) {
+        Ok(trace) => trace,
+        Err(why) => return unsupported(ready, &why.0),
+    };
+    let unchecked = match platform {
+        #[cfg(unix)]
+        Platform::Metal => {
+            if let Err(why) = backend_metal::admit(trace) {
+                return unsupported(ready, &why.to_string());
+            }
+            "whether it fits in memory, the kernels attention reads its KV cache by, and what \
+             only reading the weights tells"
+        }
+        _ => {
+            drop(trace);
+            "whether it fits in memory, and whether this engine has a kernel for every op at \
+             these weights"
+        }
+    };
+    Checked {
+        unchecked: Some(unchecked.to_string()),
+        ..ready
+    }
 }
 
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
@@ -319,24 +358,21 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {
         use runtime::catalog::Unidentified;
-        let ready = Checked {
-            verdict: Verdict::Ready,
-            backend: Some(format!("{platform:?}").to_lowercase()),
-            ..blank(source_name, Kind::Model)
-        };
         match runtime::catalog::identify_entry(dir, source, metadata) {
             Ok(served) => {
-                return Checked {
+                let checked = Checked {
                     package: Some(served.origin_name().to_string()),
-                    deployment: Some(served.name.clone()),
-                    quant: quant_of(&served),
-                    ..ready
+                    ..checked
                 };
+                return admitted(checked, &served, platform);
             }
             Err(several @ Unidentified::Several { .. }) => {
                 return Checked {
+                    verdict: Verdict::Ready,
+                    backend: Some(format!("{platform:?}").to_lowercase()),
                     reason: Some(several.naming_each(|entry| crate::import::naming(dir, entry))),
-                    ..ready
+                    unchecked: Some("which of them it is, and all a load asks of that one".into()),
+                    ..checked
                 };
             }
             Err(Unidentified::None { .. }) => {}
@@ -521,6 +557,23 @@ fn peft(source: &str, dir: &Path) -> Checked {
 #[cfg(test)]
 mod platform_tests {
     use super::*;
+
+    /// A check refuses what the engine's load does, on a host of any kind, and
+    /// a ready one says what is left to the load.
+    #[cfg(unix)]
+    #[test]
+    fn a_check_refuses_what_a_metal_load_refuses() {
+        let asked = |name: &str, platform| {
+            let served = poem_compiler::catalog::deployment(name).expect("the catalog holds it");
+            admitted(blank(name, Kind::Model), served, platform)
+        };
+        let ready = asked("f5_tts(size=base)-f16-kv-bf16", Platform::Metal);
+        assert_eq!((ready.verdict, ready.reason), (Verdict::Ready, None));
+        assert!(ready.unchecked.is_some());
+        let refused = asked("f5_tts(size=base)-bf16-kv-bf16", Platform::Metal);
+        assert_eq!(refused.verdict, Verdict::Unsupported);
+        assert!(refused.reason.is_some_and(|why| why.contains("F16")));
+    }
 
     /// A check asks of the engine the config boots, not this build's first.
     #[test]
