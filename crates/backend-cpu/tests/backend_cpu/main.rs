@@ -38,5 +38,6 @@ mod sd35_s_clip_l_reads_out_its_rows_projected;
 mod sd35_s_denoiser_lays_its_patches_as_diffusers;
 mod the_cpu_engine_s_fire_limits_fit_its_room;
 mod the_flux_2_schedule_is_diffusers;
+mod the_hunyuan_video_schedule_is_its_release_s;
 mod the_krea_2_schedule_is_diffusers;
 mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;
