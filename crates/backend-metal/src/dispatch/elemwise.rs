@@ -32,8 +32,8 @@ fn yarn_ramp_bounds(
     (low_dim, high_dim)
 }
 
-fn unary_op_meta(op: poem_ir::UnaryOp) -> Option<(&'static str, u32)> {
-    Some(match op {
+fn unary_op_meta(op: poem_ir::UnaryOp) -> (&'static str, u32) {
+    match op {
         poem_ir::UnaryOp::Exp => ("exp", 0),
         poem_ir::UnaryOp::Log => ("log", 1),
         poem_ir::UnaryOp::Recip => ("recip", 2),
@@ -51,9 +51,8 @@ fn unary_op_meta(op: poem_ir::UnaryOp) -> Option<(&'static str, u32)> {
         poem_ir::UnaryOp::Silu => ("silu", 14),
         poem_ir::UnaryOp::Gelu { tanh: false } => ("gelu", 15),
         poem_ir::UnaryOp::Gelu { tanh: true } => ("gelu_tanh", 16),
-        // No Metal kernel computes an arctangent yet: refused by name.
-        poem_ir::UnaryOp::Atan => return None,
-    })
+        poem_ir::UnaryOp::Atan => ("atan", 17),
+    }
 }
 
 fn binary_op_meta(op: poem_ir::BinaryOp) -> (&'static str, u32) {
@@ -295,9 +294,7 @@ impl Run<'_> {
                 Ok(())
             }
             Elemwise::Unary { x, op: uop, y } => {
-                let Some((name, op_code)) = unary_op_meta(*uop) else {
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
-                };
+                let (name, op_code) = unary_op_meta(*uop);
                 if self.try_elemwise_primitive(
                     "elemwise.unary",
                     vec![Some(*x)],
