@@ -22,6 +22,7 @@ members = [
     "prefix-tree-kv-cache",
     "promptable-segmentation",
     "robot-actions",
+    "mel-vocoder",
     "open-vocabulary-detection",
     "repetition-penalty",
     "dry-repetition-penalty",
