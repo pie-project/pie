@@ -88,7 +88,7 @@ pub use window::{Copies, Gathered, GatheredTable, Window, Windows};
 ///
 /// What `trace` asks that this backend does not serve, by name.
 pub fn admit(trace: poem_ir::Trace) -> Result<()> {
-    dispatch::admit(&legs::a16(trace))
+    dispatch::admit(&poem_exec::metal::a16(trace))
 }
 
 /// The built-in kernel specs this backend implements (`kernels/metal/optim.star`).
