@@ -336,6 +336,29 @@ pub fn refuse_unserved_products(
     }
 }
 
+/// Refuses, by the op's name, a route drawing its top-k only from its best
+/// groups of experts (`linear.moe_route` with `groups`, DeepSeek-V3's) on an
+/// engine `kind` with no kernel for it: refused at load, not at the fire
+/// that would dispatch it.
+pub fn refuse_grouped_routes(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    let grouped = trace.nodes.iter().position(|node| {
+        matches!(
+            node.op,
+            poem_ir::Operation::Linear(poem_ir::Linear::MoeRoute {
+                groups: Some(_),
+                ..
+            })
+        )
+    });
+    match grouped {
+        Some(at) => Err(crate::Error::Load(format!(
+            "the {kind} engine has no `linear.moe_route` drawing its top-k from the best groups \
+             of experts, which node {at} states"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Refuses, by the op's name, a program that computes in f16 (`dtype.f16`
 /// compute, `poem_ir::Trace::computes_f16`) on an engine `kind` with no f16
 /// kernels: its rows are never read at another width.

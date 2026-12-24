@@ -813,6 +813,10 @@ impl Engine for Cuda {
         // A product computing in f16 reads f16 weights only: there is no
         // kernel dequantizing another storage to f16.
         engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
+        // ROCm has no kernel drawing a route's top-k from its best groups of
+        // experts: refused here, by name, not at the fire that dispatches it.
+        #[cfg(feature = "rocm")]
+        engine::load::refuse_grouped_routes("rocm", &trace)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
