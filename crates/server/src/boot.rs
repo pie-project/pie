@@ -51,6 +51,10 @@ pub(crate) fn load_model_engines(
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
     engine::memory::on_return_freed_heap(crate::return_freed_heap);
+    // A Mac holds none from the first: what its landing's threads free stays
+    // committed past the landing's end, in the memory the model has.
+    #[cfg(all(feature = "net", target_vendor = "apple"))]
+    crate::hold_no_freed_heap();
     let loaded = load_engines(
         user_cfg,
         opened,
