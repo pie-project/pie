@@ -62,9 +62,7 @@ impl Run<'_> {
             } if self.rs_seat().is_some() => {
                 const OP: &str = "gather.ngram_ids_committed";
                 let seat = self.rs_seat().expect("guarded");
-                let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
-                };
+                let hash = self.ple_hash(mults, primes, offsets)?;
                 // Each n-gram window buffers the ids in its own state's row.
                 let window = match self.values().get(state.0 as usize).map(|d| &d.def) {
                     Some(poem_ir::Def::Cache(row)) => Some(*row),
@@ -98,9 +96,7 @@ impl Run<'_> {
                 map,
                 ngram_ids,
             } => {
-                let Some(hash) = self.ple_hash(mults, primes, offsets)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported { op: op.name() });
-                };
+                let hash = self.ple_hash(mults, primes, offsets)?;
                 if self.is_step_window() {
                     gather::ngram::ngram_ids(
                         self.ctx(),

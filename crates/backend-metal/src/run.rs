@@ -177,6 +177,76 @@ pub struct FireBindings {
     pub capture: Option<CaptureSeat>,
 }
 
+impl FireBindings {
+    /// A fire of one row a lane that stages nothing: `trace`'s guest inputs
+    /// at their widths and elements, and what a load reserves by its shape
+    /// left out.
+    pub(crate) fn unstaged(trace: &poem_ir::Trace) -> FireBindings {
+        use crate::device::handles::NIL;
+        let ints = |rows: u32| Tensor::new(NIL, rows, 1, poem_ir::Dtype::I32);
+        let (mut inputs, mut payloads) = (Vec::new(), Vec::new());
+        for decl in &trace.values {
+            if let Def::Input(RuntimeInput::Guest {
+                id,
+                axis,
+                width,
+                dtype,
+            }) = &decl.def
+            {
+                let fed = (*id, Tensor::new(NIL, 1, *width, *dtype));
+                match axis {
+                    poem_ir::InputAxis::Voxel => payloads.push(fed),
+                    poem_ir::InputAxis::Row | poem_ir::InputAxis::Lane => inputs.push(fed),
+                }
+            }
+        }
+        FireBindings {
+            tokens: ints(1),
+            positions: ints(1),
+            rotations: ints(1),
+            adapter_routes: None,
+            readout_rows: ints(1),
+            readout_indptr: vec![0, 1],
+            nan_flags: None,
+            patches: None,
+            patch_segments: None,
+            patch_routes: None,
+            patch_positions: None,
+            patch_grids: None,
+            patch_places: None,
+            run_segments: None,
+            mrope_positions: None,
+            picture_ends: None,
+            image_marks: None,
+            group_of_lane: None,
+            packings: Vec::new(),
+            group_masks: Vec::new(),
+            inputs,
+            voxels: Some(crate::inputs::VoxelHandles {
+                payloads,
+                grid: ints(1),
+                token_grid: Some(ints(1)),
+                slots: Vec::new(),
+            }),
+            geometry: Vec::new(),
+            window_tables: Vec::new(),
+            tables: FireTables {
+                request_of_token: ints(1),
+                readout_positions: ints(1),
+                readout_request_of_token: ints(1),
+                readout_mask_enabled: ints(1),
+                mask: ints(1),
+                mask_enabled: ints(1),
+                mask_stride: 0,
+            },
+            rs: None,
+            rs_snaps: None,
+            rs_snap_bands: Vec::new(),
+            capture: None,
+        }
+    }
+}
+
 /// A fire's capturing lanes' rows, as its score kernels read them: each
 /// fire lane's key row and page row, f32 at its GPU address (its reader
 /// instance's rows, wherever they lie this fire; 0 for a lane that captures
@@ -2775,9 +2845,7 @@ impl<'c> Run<'c> {
             .index_scores(self.handles, score, ratio)
             .transpose()
             .map_err(|fault| run_fault(format!("binding index scores failed: {fault}")))?
-            .ok_or(crate::kernels_metal::Error::Unsupported {
-                op: "attn.index_topk",
-            })
+            .ok_or_else(|| run_fault("this load reserved no room for index scores".into()))
     }
 
     /// The page table of the fire's that geometry input `kind` reads: the
@@ -2893,30 +2961,27 @@ impl<'c> Run<'c> {
         }
     }
 
-    pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<Option<PoolSlabs>> {
+    pub(crate) fn pool_state(&self, pages: ValueId) -> Ran<PoolSlabs> {
         let at = pages.0 as usize;
         let Some(Def::Cache(row)) = self.values.get(at).map(|v| &v.def) else {
             return Err(run_fault(format!(
                 "value {at} is not a cache row; the pooled state is keyed by one"
             )));
         };
-        Ok(self
-            .caches
-            .compressed
-            .iter()
+        (self.caches.compressed.iter())
             .find(|(held, _)| *held == *row)
-            .map(|&(_, slabs)| slabs))
+            .map(|&(_, slabs)| slabs)
+            .ok_or_else(|| {
+                run_fault(format!(
+                    "this load holds no pooled state for cache row {row}"
+                ))
+            })
     }
 
-    pub(crate) fn ple_hash(
-        &self,
-        mults: &[u64],
-        primes: &[u64],
-        offsets: &[u64],
-    ) -> Ran<Option<Tensor>> {
+    pub(crate) fn ple_hash(&self, mults: &[u64], primes: &[u64], offsets: &[u64]) -> Ran<Tensor> {
         self.scratch
             .ple_hash(self.handles, mults, primes, offsets)
-            .transpose()
+            .ok_or_else(|| run_fault("this load wrote no such PLE hash plane".into()))?
             .map_err(|fault| {
                 run_fault(format!(
                     "the PLE hash plane this load wrote does not mint: {fault}"

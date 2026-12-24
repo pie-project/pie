@@ -758,14 +758,14 @@ impl Shell {
             ..boot
         };
         poem_exec::admit(&boot.trace, SERVES)?;
-        if let Some(found) = crate::dispatch::unserved(&boot.trace) {
-            let op = found.op;
+        let device = Context::bind()?;
+        if let Some(found) = crate::dispatch::unserved(&device, &boot.trace)? {
+            let why = found.why;
             if !found.some_served {
-                return Err(poem_exec::KernelError::Unsupported { op }.into());
+                return Err(why.into());
             }
             tracing::warn!(
-                "no kernel of this backend runs `{op}`: a request whose reading needs it fails, \
-                 the model's others are served"
+                "{why}: a request whose reading needs it fails, the model's others are served"
             );
         }
         // Diffusion and conditioning activations leave the fp16 range.
@@ -774,7 +774,6 @@ impl Shell {
             .values
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
-        let device = Context::bind()?;
         let load_memory = device.load_memory();
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
