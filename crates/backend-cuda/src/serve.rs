@@ -2251,6 +2251,16 @@ impl Shell {
         self.gpu_comm.as_ref()
     }
 
+    /// The engine refused `lanes` of a step before the shell was asked of
+    /// it: where its prologues ran ahead (`resolve_step_control`), the
+    /// passes beside the lanes, submitted again, run theirs once, and the
+    /// next step runs its own.
+    pub fn refused_lanes(&mut self, lanes: &[u32]) {
+        if std::mem::take(&mut self.skip_next_prologues) {
+            self.prologues.refused(lanes);
+        }
+    }
+
     /// Resolves Eta prologue/envelope token feeds into `control` ahead of a
     /// multi-shard wave so sibling shards without Eta receive concrete tokens.
     pub fn resolve_step_control(

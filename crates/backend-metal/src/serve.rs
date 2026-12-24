@@ -2904,6 +2904,16 @@ impl Shell {
         out
     }
 
+    /// The engine refused `lanes` of a step before the shell was asked of
+    /// it: where its prologues ran ahead (`resolve_step_control`), the
+    /// passes beside the lanes, submitted again, run theirs once, and the
+    /// next step runs its own.
+    pub fn refused_lanes(&mut self, lanes: &[u32]) {
+        if std::mem::take(&mut self.pre_resolved_prologues) {
+            self.prologues.refused(lanes);
+        }
+    }
+
     /// `passes`: what each attached pass is
     /// ([`poem_exec::prologue::attached`]).
     pub fn resolve_step_control(

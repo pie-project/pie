@@ -2124,6 +2124,10 @@ impl Cuda {
                 Some(vocab) => step.refuse_out_of_range_tokens(vocab),
                 None => Ok(()),
             };
+            if let (Err(Error::Lanes(refused)), Some(shell)) = (&checked, self.shell.as_mut()) {
+                let lanes: Vec<u32> = refused.iter().map(|fault| fault.lane).collect();
+                shell.refused_lanes(&lanes);
+            }
             let split = self
                 .replay
                 .zip(self.shell.as_ref())

@@ -1997,8 +1997,14 @@ impl Metal {
     ) -> EngineResult<(FireTicket, PendingStep)> {
         // A lane stating a token id past the vocabulary is refused by name
         // before the step runs: the device would read another row.
-        if let Some(vocab) = self.vocab {
-            submission.refuse_out_of_range_tokens(vocab)?;
+        if let Some(vocab) = self.vocab
+            && let Err(error) = submission.refuse_out_of_range_tokens(vocab)
+        {
+            if let (Error::Lanes(refused), Some(shell)) = (&error, self.shell.as_mut()) {
+                let lanes: Vec<u32> = refused.iter().map(|fault| fault.lane).collect();
+                shell.refused_lanes(&lanes);
+            }
+            return Err(error);
         }
         let attached: Vec<Attached> = submission
             .attachments
