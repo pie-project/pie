@@ -41,7 +41,8 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
             .flat_map(|biased| [(biased, device.family()), (biased, 9)])
         {
             let ops = if family >= 10 {
-                "moe.path = \"nax\"\nqmm = [\"nax\", \"qmv\"]"
+                "moe.path = \"nax\"\n\
+                 qmm = [{ when = \"rows <= 8\", use = \"staged\" }, \"nax\", \"qmv\"]"
             } else {
                 "qmm = [{ use = \"tiled\", crossover_tg = 160 }, \"qmv\"]"
             };
@@ -191,9 +192,15 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 );
             }
 
-            // The first expert's rows as a dense weight, a prompt's rows whole
-            // tiles and not.
-            for rows in [tokens, tokens / 64 * 64] {
+            // The first expert's rows as a dense weight: a prompt's rows whole
+            // tiles and not, and with tensor ops a few on the eight-row tiles.
+            let staged = "linear/qmm_staged.metal";
+            let prompt = ["linear/qmm_t.metal", "linear/qmm_nax.metal"][usize::from(nax)];
+            let few = [(5, staged, false), (8, staged, false), (8, staged, true)];
+            for (rows, file, coop) in [(tokens, prompt, false), (tokens / 64 * 64, prompt, false)]
+                .into_iter()
+                .chain(few.into_iter().filter(|_| nax))
+            {
                 if tile != 64 || biased {
                     continue;
                 }
@@ -201,24 +208,23 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 let frame = device.frame().expect("frame");
                 let x = at(2, rows, K, Dtype::Bf16);
                 let y = at(4, rows, N, Dtype::Bf16);
-                qmm::matmul(
-                    &Sink::new(&device, &frame, &pipelines, &handles),
-                    &tuning,
-                    x,
-                    bank,
-                    y,
-                    qmm::Scratch {
+                let sink = Sink::new(&device, &frame, &pipelines, &handles);
+                if coop {
+                    let zeros = bank.biases.expect("an affine bank");
+                    let [m, n, k] = [rows, N, K].map(u32::cast_signed);
+                    qmm::staged::coop(&sink, x, bank, zeros, y, (m, n, k, n, k), 1)
+                } else {
+                    let scratch = qmm::Scratch {
                         precast: &|_, _| None,
                         partials: &|_, _| None,
                         table: None,
-                    },
-                    rows,
-                )
+                    };
+                    qmm::matmul(&sink, &tuning, x, bank, y, scratch, rows.max(8))
+                }
                 .expect("the product fires");
                 frame.commit().expect("commit");
-                let file = ["linear/qmm_t.metal", "linear/qmm_nax.metal"];
                 let fired = backend_metal::encode::record_fired(false);
-                assert_eq!(fired, [file[usize::from(nax)]], "{rows} rows");
+                assert_eq!(fired, [file], "{rows} rows");
                 for (at, have) in (0..).zip(read(rows)) {
                     let want = dot(at / N, 0, at % N);
                     assert!(
