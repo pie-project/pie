@@ -3301,10 +3301,13 @@ impl Shell {
         };
 
         let mut windows = Windows::of(
+            &self.trace,
             &self.compiled,
-            composition.classes(),
-            composition.patch_classes(),
-            composition.voxel_classes(),
+            poem_ir::PerAxis::new([
+                composition.classes(),
+                composition.patch_classes(),
+                composition.voxel_classes(),
+            ]),
             &indptr_host,
             &[],
             &[],
