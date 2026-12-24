@@ -209,6 +209,8 @@ pub(crate) struct Saving {
     kept: Option<ShareKept>,
     /// The units taken.
     pub(crate) taken: usize,
+    /// The least a piece past a turn's first took.
+    pub(crate) quickest: Option<std::time::Duration>,
 }
 
 impl Saving {
@@ -244,6 +246,7 @@ impl Saving {
             writer: Some(writer),
             kept: None,
             taken: 0,
+            quickest: None,
         })
     }
 
@@ -295,6 +298,8 @@ pub(crate) struct Loading {
     count: usize,
     /// The units handed out.
     pub(crate) taken: usize,
+    /// The least a piece past a turn's first took.
+    pub(crate) quickest: Option<std::time::Duration>,
 }
 
 impl Loading {
@@ -339,6 +344,7 @@ impl Loading {
             held,
             count,
             taken: 0,
+            quickest: None,
         })
     }
 
