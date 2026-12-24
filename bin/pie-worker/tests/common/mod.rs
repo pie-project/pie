@@ -373,7 +373,7 @@ impl TestCluster {
                     listen: any,
                     worker_listen: any,
                     controller: controller_addr.to_string(),
-                    ..gateway::Config::default()
+                    advertise: None,
                 })
                 .await
                 .expect("start TestCluster gateway");
