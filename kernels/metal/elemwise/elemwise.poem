@@ -826,6 +826,14 @@ def _div_tg(n):
             return t
     return 1
 
+# The entry of a bf16 kernel that reads its weight planes, named by `slots`, at
+# the element they are held in; None where no entry reads them.
+def _planes(call, entry, slots):
+    dts = [call.dtype(slot) for slot in slots]
+    if dts == [dtype.bf16] * len(slots):
+        return entry
+    return entry + "_f32" if dts == [dtype.f32] * len(slots) else None
+
 # 1. fused.rmsnorm
 def _metal_rmsnorm_bf16(call, dev):
     w = call.cols("x")
@@ -848,19 +856,20 @@ def _metal_rmsnorm_bf16(call, dev):
             block = [tg, 1, 1],
             args = [IN("x"), OUT("y"), eps, axis_size],
         )
-    if call.dtype("weight") != dtype.bf16:
+    entry = _planes(call, "rms_grouped_row_bfloat16" if axis_kind == "grouped" else "rms_single_row_bfloat16", ["weight"])
+    if entry == None:
         return None
     if axis_kind == "grouped":
         return launch(
             source = "norm.metal",
-            entry = "rms_grouped_row_bfloat16",
+            entry = entry,
             grid = [_rows(call) * heads, 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0, heads],
         )
     return launch(
         source = "norm.metal",
-        entry = "rms_single_row_bfloat16",
+        entry = entry,
         grid = [_rows(call) * heads, 1, 1],
         block = [rms_tg, 1, 1],
         args = [IN("x"), IN("weight", offset = False), OUT("y"), eps, axis_size, 1, plus_one, 1.0],
@@ -919,14 +928,15 @@ kernel(
 # 3. fused.residual_add_rmsnorm
 def _metal_residual_add_rmsnorm_bf16(call, dev):
     w = call.cols("x")
-    if w <= 0:
+    entry = _planes(call, "residual_add_rms_single_row_bfloat16", ["weight"])
+    if w <= 0 or entry == None:
         return None
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
     tg = _rms_tg(w)
     return launch(
         source = "norm.metal",
-        entry = "residual_add_rms_single_row_bfloat16",
+        entry = entry,
         grid = [_rows(call), 1, 1],
         block = [tg, 1, 1],
         args = [IN("x"), OUT("y_out"), IN("weight", offset = False), OUT("out"), eps, w, 1, plus_one, 1.0],
@@ -1092,7 +1102,7 @@ def _metal_clamp_bf16(call, dev):
             block = _flat(w * _rows(call))[1],
             args = [OUT("y"), lo_attr, hi_attr],
         )
-    if call.has("lo") and call.has("hi"):
+    if call.has("lo") and call.has("hi") and _planes(call, "", ["lo", "hi"]) == "":
         return launch(
             source = "pointwise.metal",
             entry = "clamp_learned_bfloat16",
@@ -1114,11 +1124,12 @@ kernel(
 # 7. fused.add_bias
 def _metal_add_bias_bf16(call, dev):
     w = call.cols("out")
-    if w <= 0 or call.dtype("bias") != dtype.bf16:
+    entry = _planes(call, "add_bias_bfloat16", ["bias"])
+    if w <= 0 or entry == None:
         return None
     return launch(
         source = "pointwise.metal",
-        entry = "add_bias_bfloat16",
+        entry = entry,
         grid = _cols(w, _rows(call))[0],
         block = _cols(w, _rows(call))[1],
         args = [OUT("y_out"), IN("bias", offset = False), w],
@@ -1141,9 +1152,12 @@ def _metal_layernorm_bf16(call, dev):
     eps = call.attr("eps", 1e-5)
     tg = _tg(w)
     if call.has("weight") and call.has("bias"):
+        entry = _planes(call, "layernorm_bfloat16", ["weight", "bias"])
+        if entry == None:
+            return None
         return launch(
             source = "norm.metal",
-            entry = "layernorm_bfloat16",
+            entry = entry,
             grid = [_rows(call), 1, 1],
             block = [tg, 1, 1],
             args = [IN("x"), IN("weight", offset = False), IN("bias", offset = False), OUT("y"), eps, w],
@@ -1239,11 +1253,12 @@ kernel(
 # 11. fused.standardize
 def _metal_standardize_bf16(call, dev):
     w = call.cols("x")
-    if w <= 0:
+    entry = _planes(call, "standardize_bfloat16", ["bias", "scale"])
+    if w <= 0 or entry == None:
         return None
     return launch(
         source = "norm.metal",
-        entry = "standardize_bfloat16",
+        entry = entry,
         grid = _cols(w, _rows(call))[0],
         block = _cols(w, _rows(call))[1],
         args = [OUT("y"), IN("bias", offset = False), IN("scale", offset = False), w],

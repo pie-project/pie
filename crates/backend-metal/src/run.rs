@@ -1036,11 +1036,15 @@ impl<'c> Run<'c> {
         eps: f32,
     ) -> Option<(ValueId, ValueId, ValueId)> {
         let (nodes, _) = self.region_nodes()?;
+        let bf16 = |w: ValueId| {
+            self.tensor(w)
+                .is_ok_and(|t| t.dtype == poem_ir::Dtype::Bf16)
+        };
         let (at, len1) = self.readers_of(x).iter().copied().find_map(|at| {
             let (len, m) = poem_ir::decode_rmsnorm_ops_prefix(self.nodes.get(at as usize..)?)?;
             (m.x == x
                 && m.y == y
-                && matches!(m.weight, NormWeight::PlusOne(_))
+                && matches!(m.weight, NormWeight::PlusOne(w) if bf16(w))
                 && matches!(m.axis, NormAxis::Head(_)))
             .then_some((at, len))
         })?;
@@ -1058,7 +1062,13 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        if !nodes.contains(&at) || !nodes.contains(&at2) || d2 != head_dim || e2 != eps || x2 == y {
+        if !nodes.contains(&at)
+            || !nodes.contains(&at2)
+            || d2 != head_dim
+            || e2 != eps
+            || x2 == y
+            || !bf16(w2)
+        {
             return None;
         }
         let span = |v: ValueId| {
