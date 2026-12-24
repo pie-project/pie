@@ -186,6 +186,30 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
 }
 
 impl Windows {
+    /// One region's window over a lane of one row and a clip of `voxels`.
+    pub(crate) fn one_row(voxels: u32) -> Windows {
+        let row = MaskSpan {
+            rows: 1,
+            lanes: 1,
+            ..MaskSpan::default()
+        };
+        Windows {
+            windows: vec![Window {
+                span: row,
+                indptr_host: vec![0, 1],
+                indptr: Tensor::new(NIL, 2, 1, Dtype::I32),
+                gathered: None,
+                patch: row,
+                voxel: MaskSpan {
+                    rows: voxels,
+                    ..row
+                },
+            }],
+            runs: vec![0],
+            of_region: vec![(0, 1)],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn of(
         trace: &Trace,

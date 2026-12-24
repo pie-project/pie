@@ -1203,7 +1203,6 @@ impl Run<'_> {
             // Inkling's: sink experts past the routed top-k, always taken.
             // A pick limited to its best groups of experts: by a sigmoid over
             // corrected scores alone.
-            // No kernel here: named at load too (`dispatch::unserved`).
             Linear::MoeRoute {
                 bias: None,
                 groups: Some(_),
@@ -1280,7 +1279,6 @@ impl Run<'_> {
                 *w_transposed,
                 self.tensor(*y)?,
             ),
-            // No kernel here: named at load too (`dispatch::unserved`).
             Linear::BatchedMatmul { .. }
             | Linear::Matmul {
                 quant: Some(_),
