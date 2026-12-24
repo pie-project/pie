@@ -93,7 +93,8 @@ __global__ void ragged_general(
     const u8* __restrict__ mask_bits,
     const i64* __restrict__ mask_indptr,
     const float* __restrict__ rel_bias,
-    u32 max_len)
+    u32 max_len,
+    const float* __restrict__ gate)
 {
     constexpr int VPT = HEAD_DIM_MAX / 32;
     const int threads = WARPS * 32;
@@ -221,7 +222,11 @@ __global__ void ragged_general(
                 ? 0u
                 : (d_rel >= static_cast<long long>(rel_span) ? rel_span - 1u
                                                              : static_cast<u32>(d_rel));
-            score += head_bias[at];
+            float b = head_bias[at];
+            if (gate != nullptr) {
+                b *= gate[static_cast<usize>(row) * num_q_heads + head];
+            }
+            score += b;
         }
 
         const float widened = fmaxf(running_max, score);

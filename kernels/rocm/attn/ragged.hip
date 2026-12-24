@@ -18,7 +18,8 @@ namespace pie::attn {
 // The arms, one per kernels-cuda fa2 ragged variant.
 constexpr int RAGGED_FULL = 0;
 constexpr int RAGGED_CUSTOM = 1;   // keep bit qo·kv_len + kv of group g's bits, from byte indptr[g]
-constexpr int RAGGED_BIAS = 2;     // logit · scale + bias[head][clamp(kv − qo + max_len − 1)]
+constexpr int RAGGED_BIAS = 2;     // logit · scale + bias[head][clamp(kv − qo + max_len − 1)],
+                                   // the bias times gate[row][head] where there is one
 
 // An arm reads only its own operands; group g's `bits` start at byte `mask_indptr[g]`,
 // a negative offset stating no mask (a group none of whose lanes states one:
@@ -63,7 +64,7 @@ __global__ __launch_bounds__(WAVES * 64) void ragged(
     bf16* __restrict__ o, const i32* __restrict__ q_indptr, const i32* __restrict__ kv_indptr,
     int groups, int num_q_heads, int num_kv_heads, int head_dim, float sm_scale, int rows,
     const unsigned char* __restrict__ bits, const long long* __restrict__ mask_indptr,
-    const float* __restrict__ bias, int max_len) {
+    const float* __restrict__ bias, int max_len, const float* __restrict__ gate) {
     static_assert(D % 16 == 0, "the stamp is whole 16-wide MFMA steps");
     constexpr int BC = 32, KT = BC / 16, KS = D / 16;
     constexpr int TILE = WAVES * 16;
@@ -173,7 +174,9 @@ __global__ __launch_bounds__(WAVES * 64) void ragged(
                     const int kv = key - seg_lo;
                     if constexpr (ARM == RAGGED_BIAS) {
                         const int d = min(max(kv - qo + mask.max_len - 1, 0), span - 1);
-                        x = (s[kt][t] * sm_scale + bias_row[d]) * LOG2E;
+                        float b = bias_row[d];
+                        if (gate != nullptr) b *= gate[static_cast<long long>(row) * num_q_heads + head];
+                        x = (s[kt][t] * sm_scale + b) * LOG2E;
                     } else if (ragged_keeps<ARM>(mask, g, qo, kv, seg_hi - seg_lo)) {
                         x = s[kt][t] * scale_log2;
                     }

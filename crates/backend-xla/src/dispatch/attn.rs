@@ -436,12 +436,18 @@ impl Run<'_> {
                         | poem_ir::RaggedMask::Stated,
                         None,
                     ) => attn::ragged::RaggedMask::Segments,
-                    (poem_ir::RaggedMask::RelativeBias { table, max_len }, None) => {
-                        attn::ragged::RaggedMask::RelativeBias {
-                            table: self.tensor(*table),
-                            max_len: *max_len,
-                        }
-                    }
+                    (
+                        poem_ir::RaggedMask::RelativeBias {
+                            table,
+                            max_len,
+                            gate,
+                        },
+                        None,
+                    ) => attn::ragged::RaggedMask::RelativeBias {
+                        table: self.tensor(*table),
+                        max_len: *max_len,
+                        gate: gate.map(|gate| self.tensor(gate)),
+                    },
                 };
                 crate::lower::attn::ragged::forward(
                     self.ctx(),
