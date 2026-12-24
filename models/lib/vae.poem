@@ -38,7 +38,7 @@ def _shapes(causal, space_pad):
     `"replicate"`), its height and width as `space_pad` names."""
     if causal == None:
         return conv([3, 3], [1, 1], [1, 1], space_pad = space_pad), conv([1, 1], [1, 1], [0, 0]), 9
-    return conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = causal, space_pad = space_pad), conv([1, 1, 1], [1, 1, 1], [0, 0, 0]), 27
+    return conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal " + causal, space_pad = space_pad), conv([1, 1, 1], [1, 1, 1], [0, 0, 0]), 27
 
 def vae_resnet(c_in, c_out, eps, groups = None, causal = None, space_pad = "zero"):
     """Norm-SiLU-Conv residual block (`s.norm1`, `s.conv1`, `s.norm2`,
