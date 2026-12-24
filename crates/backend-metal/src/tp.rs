@@ -759,8 +759,8 @@ fn imp_page() -> usize {
 
 #[cfg(all(test, target_vendor = "apple"))]
 mod tests {
-    use std::io::{BufRead, Write};
-    use std::process::{Command, Stdio};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, Command, Stdio};
 
     use crate::kernels_metal::Tensor;
     use crate::kernels_metal::collective::{self, TpSlots};
@@ -975,13 +975,31 @@ mod tests {
                 .unwrap()
         };
         let (mut a, mut b) = (spawn(0), spawn(1));
-        writeln!(a.stdin.take().unwrap(), "{}", b.id()).unwrap();
-        writeln!(b.stdin.take().unwrap(), "{}", a.id()).unwrap();
-        let (oa, ob) = (a.wait_with_output().unwrap(), b.wait_with_output().unwrap());
-        (
-            String::from_utf8_lossy(&oa.stdout).into_owned(),
-            String::from_utf8_lossy(&ob.stdout).into_owned(),
-        )
+        let (mut to_a, mut to_b) = (a.stdin.take().unwrap(), b.stdin.take().unwrap());
+        writeln!(to_a, "{}", b.id()).unwrap();
+        writeln!(to_b, "{}", a.id()).unwrap();
+        // What a rank says once it is done, or all it said if it died. A
+        // rank that is done stays until it is told to go: one that left
+        // while its peer still checked its sums would read there as dead.
+        let said = |child: &mut Child, rank: u32| {
+            let mut out = BufReader::new(child.stdout.take().unwrap());
+            let mut text = String::new();
+            while !text.contains(&format!("rank {rank}: ")) && out.read_line(&mut text).unwrap() > 0
+            {
+            }
+            (out, text)
+        };
+        let told = [said(&mut a, 0), said(&mut b, 1)];
+        for to in [&mut to_a, &mut to_b] {
+            // One that died reads nothing.
+            let _ = writeln!(to, "go");
+        }
+        let [a_said, b_said] = told.map(|(mut out, mut text)| {
+            out.read_to_string(&mut text).unwrap();
+            text
+        });
+        let _ = (a.wait().unwrap(), b.wait().unwrap());
+        (a_said, b_said)
     }
 
     /// A segment its creator has made but not yet sized: a later rank
@@ -1082,6 +1100,8 @@ mod tests {
             std::env::var("PIE_TEST_TP_MODE"),
         ) {
             worker(rank.parse().unwrap(), &shm, &mode);
+            // Its peer may not be done yet (`run_pair`).
+            let _ = std::io::stdin().lock().read_line(&mut String::new());
         }
     }
 
