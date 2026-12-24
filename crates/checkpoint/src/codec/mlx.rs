@@ -1,3 +1,7 @@
+use half::bf16;
+
+/// The scale and bias of a group's codes, each at the bf16 it is stored as: a
+/// code is chosen against the values it is read back with.
 pub fn mlx_affine_group_params_bits(values: &[f64], bits: u32) -> (f32, f32) {
     #[allow(clippy::cast_precision_loss)]
     let n_bins = ((1u32 << bits) - 1) as f32;
@@ -21,5 +25,8 @@ pub fn mlx_affine_group_params_bits(values: &[f64], bits: u32) -> (f32, f32) {
         scale = edge / q0;
         bias = edge;
     }
-    (scale, bias)
+    (
+        bf16::from_f32(scale).to_f32(),
+        bf16::from_f32(bias).to_f32(),
+    )
 }
