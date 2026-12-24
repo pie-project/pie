@@ -901,6 +901,25 @@ impl Shell {
             }
         }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
+        // Before anything of the step is seated: a fire whose classes lie
+        // apart where a region asks one run refuses the lanes that break it.
+        // Tables a memo holds passed the same checks in `Windows::of`, and
+        // the last that passed here pass again.
+        let laid = [
+            composition.table(poem_ir::RowAxis::Tokens),
+            composition.table(poem_ir::RowAxis::Patches),
+            composition.table(poem_ir::RowAxis::Voxels),
+        ];
+        let same = |tables: &[poem_exec::fire::WindowTable; 3]| {
+            tables.iter().zip(laid).all(|(held, laid)| held == laid)
+        };
+        if !(self.laid_whole.as_ref().is_some_and(same)
+            || self.windows_memo.iter().any(|memo| same(&memo.tables)))
+        {
+            crate::window::lays_whole(&self.trace, &self.compiled, poem_ir::PerAxis::new(laid))
+                .map_err(|fault| fault.of_lanes(composition.lanes()))?;
+            self.laid_whole = Some(laid.map(Clone::clone));
+        }
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];
         let mut readout_count = vec![0u32; lanes.len()];

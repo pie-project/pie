@@ -132,10 +132,69 @@ pub fn side_span(
     region: &Region,
     axis: RowAxis,
 ) -> Result<MaskSpan, usize> {
-    match table.span(&region.mask) {
-        Ok(span) => Ok(span.unwrap_or_default()),
-        Err(runs) if reads_axis(trace, region.nodes.clone(), axis) => Err(runs),
-        Err(_) => Ok(MaskSpan::default()),
+    let mut spans = Vec::new();
+    side_runs(trace, table, region, axis, &mut spans)?;
+    Ok(if spans.len() == 1 {
+        spans[0]
+    } else {
+        MaskSpan::default()
+    })
+}
+
+/// [`side_span`]'s rule over `spans`, a buffer the caller keeps: `region`'s
+/// runs on `axis` laid into it, refused as there.
+///
+/// # Errors
+///
+/// As [`side_span`].
+pub fn side_runs(
+    trace: &Trace,
+    table: &WindowTable,
+    region: &Region,
+    axis: RowAxis,
+    spans: &mut Vec<MaskSpan>,
+) -> Result<(), usize> {
+    table.spans_into(&region.mask, spans);
+    if spans.len() > 1 && reads_axis(trace, region.nodes.clone(), axis) {
+        return Err(spans.len());
+    }
+    Ok(())
+}
+
+/// The classes whose going lays `mask` in one run of `table` (one run,
+/// though a region's bound may allow more: a net refuses to one run), of
+/// the fewest lanes of two: those of the mask past its first run, or those
+/// of no class of it laid between its runs. Empty where it is one run
+/// already.
+#[must_use]
+pub fn breaking(table: &WindowTable, mask: &ClassSet) -> Vec<u32> {
+    let mut laid: Vec<u32> = table
+        .present_in_order()
+        .filter(|&class| table.class(class as usize).rows > 0)
+        .collect();
+    laid.sort_by_key(|&class| table.class(class as usize).row_offset);
+    let held = |class: &u32| mask.contains(*class as usize);
+    let (Some(first), Some(last)) = (laid.iter().position(held), laid.iter().rposition(held))
+    else {
+        return Vec::new();
+    };
+    let first_run = laid[first..].iter().take_while(|c| held(c)).count();
+    let later: Vec<u32> = laid[first + first_run..=last]
+        .iter()
+        .copied()
+        .filter(held)
+        .collect();
+    let between: Vec<u32> = laid[first..=last]
+        .iter()
+        .copied()
+        .filter(|c| !held(c))
+        .collect();
+    let lanes =
+        |classes: &[u32]| -> u32 { classes.iter().map(|&c| table.class(c as usize).lanes).sum() };
+    if lanes(&between) < lanes(&later) {
+        between
+    } else {
+        later
     }
 }
 
@@ -331,6 +390,36 @@ mod tests {
                 lanes: 2,
             })
         );
+    }
+
+    /// A mask in two runs is laid in one by the fewer lanes of two: the one
+    /// lane laid between them before the two of its second run, its second
+    /// run's two before the three laid between, and its one before them.
+    #[test]
+    fn a_mask_is_laid_in_one_run_by_the_fewer_lanes_of_two() {
+        let lanes = |widths: &[u32]| {
+            let mut at = 0;
+            WindowTable::new(
+                widths
+                    .iter()
+                    .map(|&lanes| {
+                        let window = crate::fire::ClassWindow {
+                            row_offset: at,
+                            rows: lanes,
+                            lane_offset: at,
+                            lanes,
+                        };
+                        at += lanes;
+                        window
+                    })
+                    .collect(),
+            )
+        };
+        let mask = ClassSet::of([0, 2, 3]);
+        assert_eq!(breaking(&lanes(&[1, 1, 1, 1]), &mask), vec![1]);
+        assert_eq!(breaking(&lanes(&[1, 3, 1, 1]), &mask), vec![2, 3]);
+        assert_eq!(breaking(&lanes(&[1, 3, 1, 0]), &mask), vec![2]);
+        assert!(breaking(&lanes(&[1, 0, 1, 1]), &mask).is_empty());
     }
 
     #[test]

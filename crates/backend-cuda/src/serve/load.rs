@@ -3381,6 +3381,7 @@ impl Shell {
             live: engine::live::Live::armed(),
             segments: std::collections::HashMap::new(),
             windows_memo: Vec::new(),
+            laid_whole: None,
             cache: {
                 let mut cache = GraphCache::new();
                 cache.watch(airborne.clone());
@@ -6376,6 +6377,79 @@ mod side_span_tests {
         WindowTable::seriated(classes, laid.iter().map(|&c| u32::from(c)).collect())
     }
 
+    /// `stem` served with its picture parts.
+    fn served(stem: &str) -> &'static poem_compiler::catalog::Deployment {
+        let one_rank =
+            || poem_compiler::catalog::one_rank(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16);
+        let plain = poem_compiler::catalog::target(stem, one_rank())
+            .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
+        let program = &plain.served.program;
+        let parts: Vec<String> = program
+            .media(&poem::star::Knobs::default())
+            .into_keys()
+            .filter(|part| program.parts().any(|p| p == part))
+            .collect();
+        assert!(!parts.is_empty(), "{stem} serves no picture part");
+        let mut deploy = one_rank();
+        deploy.parts = parts;
+        poem_compiler::catalog::target(stem, deploy)
+            .unwrap_or_else(|why| panic!("{stem} with its pictures: {}", why.0))
+    }
+
+    /// `opened` shaped as the load shapes it (`super::shape`, the L40S's
+    /// profile, its side streams on or off) and its plan compiled.
+    fn as_served(
+        stem: &str,
+        opened: &poem_ir::Trace,
+        streams: bool,
+    ) -> (poem_ir::Trace, poem_compiler::CompiledModel) {
+        let (chip, _) = crate::chip::resolve("NVIDIA L40S", &crate::chip::facts(8, 9, 142), None);
+        let grouped = crate::chip::Engine::of(&chip).grouped;
+        let mut trace = opened.clone();
+        let shaped = super::shape(&mut trace, &chip, 142, grouped, &crate::Knobs::default())
+            .unwrap_or_else(|why| panic!("{stem} shapes: {why:?}"));
+        let mut profile = shaped.profile;
+        if !streams {
+            profile.side_streams = 0;
+            profile.branches = false;
+            profile.dag_streams = false;
+        }
+        let load = engine::load::Budgets {
+            max_lanes: 8,
+            max_tokens: 2048,
+            ..engine::load::Budgets::default()
+        };
+        let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(8, 2048));
+        if let Some(ladder) = crate::api::patch_ladder(&trace, &load) {
+            budgets = budgets.with_patches(ladder);
+        }
+        if let Some(ladder) =
+            poem_compiler::VoxelLadder::of(&trace, Some(4096), None, load.max_lanes)
+        {
+            budgets = budgets.with_voxels(ladder);
+        }
+        let compiled = poem_compiler::compile_axes_remembering(
+            &trace,
+            &budgets,
+            &profile,
+            &poem_compiler::Carves::default(),
+        )
+        .unwrap_or_else(|why| panic!("{stem} compiles: {why:?}"));
+        (trace, compiled)
+    }
+
+    /// The classes of `compiled` each axis's regions hold.
+    fn on_axes(compiled: &poem_compiler::CompiledModel) -> PerAxis<Vec<bool>> {
+        let n = compiled.classes.classes.len();
+        let mut on: PerAxis<Vec<bool>> = PerAxis::from_fn(|_| vec![false; n]);
+        for (at, region) in compiled.template().iter().enumerate() {
+            for class in region.mask.iter().filter(|&c| c < n) {
+                on[compiled.axis_of(at)][class] = true;
+            }
+        }
+        on
+    }
+
     /// Every catalog program served with its picture parts, shaped as the
     /// load shapes it (`super::shape`, the L40S's profile, its side streams
     /// on and off), and every set of its classes laid in the order the plan
@@ -6388,34 +6462,11 @@ mod side_span_tests {
     /// merge into the text) is, and keeps its one run.
     #[test]
     fn every_set_of_a_picture_program_s_classes_windows() {
-        let (chip, _) = crate::chip::resolve("NVIDIA L40S", &crate::chip::facts(8, 9, 142), None);
-        let grouped = crate::chip::Engine::of(&chip).grouped;
         // Each rule's programs: an adapter's linears beside pictures
         // (Qwen3-VL), a scored attention's plan (Qwen4), and both in sixteen
         // classes (Gemma 3); every set of up to four classes, the three that
         // laid the patch axis apart among them.
-        let served: Vec<&'static poem_compiler::catalog::Deployment> =
-            ["qwen3_vl", "qwen4", "gemma3"]
-                .iter()
-                .map(|stem| {
-                    let one_rank = || {
-                        poem_compiler::catalog::one_rank(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)
-                    };
-                    let plain = poem_compiler::catalog::target(stem, one_rank())
-                        .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
-                    let program = &plain.served.program;
-                    let parts: Vec<String> = program
-                        .media(&poem::star::Knobs::default())
-                        .into_keys()
-                        .filter(|part| program.parts().any(|p| p == part))
-                        .collect();
-                    assert!(!parts.is_empty(), "{stem} serves no picture part");
-                    let mut deploy = one_rank();
-                    deploy.parts = parts;
-                    poem_compiler::catalog::target(stem, deploy)
-                        .unwrap_or_else(|why| panic!("{stem} with its pictures: {}", why.0))
-                })
-                .collect();
+        let served: Vec<_> = ["qwen3_vl", "qwen4", "gemma3"].map(served).into();
         let readers = poem_compiler::testing::sweep_over(
             served,
             poem_ir::Platform::Cuda,
@@ -6423,46 +6474,10 @@ mod side_span_tests {
                 let stem = &row.name;
                 let mut readers = 0usize;
                 for streams in [true, false] {
-                    let mut trace = opened.clone();
-                    let shaped =
-                        super::shape(&mut trace, &chip, 142, grouped, &crate::Knobs::default())
-                            .unwrap_or_else(|why| panic!("{stem} shapes: {why:?}"));
-                    let mut profile = shaped.profile;
-                    if !streams {
-                        profile.side_streams = 0;
-                        profile.branches = false;
-                        profile.dag_streams = false;
-                    }
-                    let load = engine::load::Budgets {
-                        max_lanes: 8,
-                        max_tokens: 2048,
-                        ..engine::load::Budgets::default()
-                    };
-                    let mut budgets =
-                        poem_compiler::Budgets::of(poem_compiler::Budget::new(8, 2048));
-                    if let Some(ladder) = crate::api::patch_ladder(&trace, &load) {
-                        budgets = budgets.with_patches(ladder);
-                    }
-                    if let Some(ladder) =
-                        poem_compiler::VoxelLadder::of(&trace, Some(4096), None, load.max_lanes)
-                    {
-                        budgets = budgets.with_voxels(ladder);
-                    }
-                    let compiled = poem_compiler::compile_axes_remembering(
-                        &trace,
-                        &budgets,
-                        &profile,
-                        &poem_compiler::Carves::default(),
-                    )
-                    .unwrap_or_else(|why| panic!("{stem} compiles: {why:?}"));
+                    let (trace, compiled) = as_served(stem, &opened, streams);
                     let n = compiled.classes.classes.len();
+                    let on = on_axes(&compiled);
                     let template = compiled.template();
-                    let mut on: PerAxis<Vec<bool>> = PerAxis::from_fn(|_| vec![false; n]);
-                    for (at, region) in template.iter().enumerate() {
-                        for class in region.mask.iter().filter(|&c| c < n) {
-                            on[compiled.axis_of(at)][class] = true;
-                        }
-                    }
                     // The regions of another axis that read a picture's rows, each
                     // still asked its one run there: laid apart, it is refused.
                     for (at, region) in template.iter().enumerate() {
@@ -6534,5 +6549,79 @@ mod side_span_tests {
             },
         );
         assert_eq!(readers.len(), 3, "each program traces");
+    }
+
+    /// A fire that lays a region's classes apart where it reads their rows
+    /// (Qwen3-VL's picture merge into its text, a class of no picture laid
+    /// between three of its pictures' on the patch axis) refuses the lanes
+    /// whose going lays it in one run, that class's alone: its two
+    /// neighbours of other classes, and the pictures' three, are not named,
+    /// and go to the engine again (`engine::Error::Lanes`).
+    #[test]
+    fn a_fire_laying_a_reader_s_classes_apart_refuses_the_lanes_that_break_it() {
+        let row = served("qwen3_vl");
+        let opened = row
+            .try_trace(poem_ir::Platform::Cuda)
+            .expect("qwen3_vl traces");
+        let (trace, compiled) = as_served("qwen3_vl", &opened, true);
+        let n = compiled.classes.classes.len();
+        let on = on_axes(&compiled);
+        let (at, region) = (compiled.template().iter().enumerate())
+            .find(|(at, region)| {
+                compiled.axis_of(*at) == RowAxis::Tokens
+                    && reads_axis(&trace, region.nodes.clone(), RowAxis::Patches)
+            })
+            .expect("a token region reads the pictures' rows");
+        let pictures: Vec<u8> = (region.mask.iter())
+            .filter(|&c| c < n && on[RowAxis::Patches][c])
+            .map(|c| c as u8)
+            .take(3)
+            .collect();
+        let apart = (0..n as u8)
+            .find(|&c| !region.mask.contains(c as usize))
+            .expect("a class the merge does not hold");
+        let innocent: Vec<u8> = (0..n as u8)
+            .filter(|&c| !on[RowAxis::Patches][c as usize] && c != apart)
+            .take(2)
+            .collect();
+        assert_eq!((pictures.len(), innocent.len()), (3, 2), "region {at}");
+        // A lane a class: the pictures', the innocent two, and the one apart.
+        let lanes: Vec<u8> = [&pictures[..], &innocent[..], &[apart][..]].concat();
+        let present = ClassSet::of(lanes.iter().map(|&c| c as usize));
+        let tokens = table(
+            n,
+            &compiled
+                .order_for(RowAxis::Tokens)
+                .expect("a token order")
+                .class_order(&present),
+        );
+        let patches = table(n, &[pictures[0], apart, pictures[1], pictures[2]]);
+        let voxels = WindowTable::default();
+        let fault = crate::window::lays_whole(
+            &trace,
+            &compiled,
+            PerAxis::new([&tokens, &patches, &voxels]),
+        )
+        .expect_err("the merge's pictures lie apart");
+        let rows: Vec<poem_exec::fire::LaneRow> = (lanes.iter().enumerate())
+            .map(|(source, &class)| poem_exec::fire::LaneRow {
+                source: source as u32,
+                class: u32::from(class),
+                ..Default::default()
+            })
+            .collect();
+        let fault = fault.of_lanes(&rows);
+        let crate::error::Fault::Fragmented { classes, .. } = &fault else {
+            panic!("not a fragmented fire: {fault}");
+        };
+        assert_eq!(classes, &[u32::from(apart)], "{fault}");
+        let engine::Error::Lanes(refused) = crate::api::fault(fault) else {
+            panic!("the fire is refused whole");
+        };
+        assert_eq!(
+            refused.iter().map(|lane| lane.lane).collect::<Vec<_>>(),
+            vec![5],
+            "the lane apart alone"
+        );
     }
 }
