@@ -117,6 +117,9 @@ instantiate_dense_gemm_t(bfloat16, bfloat, 32, 32, 32, 2, 2)
 
 instantiate_dense_gemm_t(bfloat16, bfloat, 8, 64, 32, 1, 2)
 
+instantiate_dense_gemm_t(float16, half, 32, 32, 32, 2, 2)
+instantiate_dense_gemm_t(float16, half, 8, 64, 32, 1, 2)
+
 // A routed bank's dense (bf16) experts over a sorted stack of routed rows:
 // row tile tid.y belongs to expert tile_expert[tid.y] (none past the stack's
 // end), whose [N][K] plane sits in the contiguous bank or where its table
