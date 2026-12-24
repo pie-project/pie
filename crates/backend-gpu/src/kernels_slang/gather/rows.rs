@@ -1,5 +1,5 @@
 //! Row movement (`gather.rows`, `scatter_rows`, `scatter_live_rows`,
-//! `pack_rows`, `unpack_rows`, `pool_rows`, `merge_rows`, `select`,
+//! `pack_rows`, `unpack_rows`, `pool_rows`, `segment_pool`, `merge_rows`, `select`,
 //! `split_rows`, `split_qkv`, `split_q_gate`, `rs_copy`) from
 //! `kernels/gather/rows.slang`. The movers copy 32-bit words: a bf16 row is
 //! half as many words as values (so an even width), an f32 or i32 row one
@@ -392,6 +392,50 @@ pub fn pool_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), E
     ctx.fire(
         Fire::at(ROWS, "gather_rows_pool_bf16").apply(grid(OP, pitch, out)?),
         &[x.arg(), y.arg_mut(), pitch.arg(), block.arg(), out.arg()],
+    )
+}
+
+/// One f32 row a lane of `x`'s rows, the segments the i32 `csr` (`[lanes +
+/// 1]`, rows of `x`) bounds: the first (`pooling` 0), the last (1) or their
+/// mean (2); zeros for a lane of none.
+pub fn segment_pool(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    csr: Tensor,
+    pooling: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.segment_pool";
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "gather_rows_segment_pool_bf16",
+        F32 => "gather_rows_segment_pool_f32",
+    });
+    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
+                 {} columns of {:?}",
+                x.width, csr.dtype, y.width, y.dtype
+            ),
+        ));
+    }
+    let lanes = u64::from(csr.rows) * u64::from(csr.width);
+    let lanes = u32::try_from(lanes.saturating_sub(1))
+        .unwrap_or(0)
+        .min(y.rows);
+    nonzero(OP, "lanes", lanes)?;
+    ctx.fire(
+        Fire::at(ROWS, entry).apply(grid(OP, x.width, lanes)?),
+        &[
+            x.arg(),
+            csr.arg(),
+            y.arg_mut(),
+            stated(OP, x.width)?.arg(),
+            stated(OP, x.rows)?.arg(),
+            lanes.arg(),
+            stated(OP, pooling)?.arg(),
+        ],
     )
 }
 

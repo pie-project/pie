@@ -644,10 +644,16 @@ impl<B: GpuApi> Run<'_, B> {
 
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
-            // No Slang kernel pools a lane's rows yet: refused by name, not
-            // read as some other row.
-            Gather::SegmentPool { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            // The bounds name the fire's rows (a selection's packing starts
+            // at its first), whichever window pools them: `x` bound whole.
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                crate::kernels_slang::gather::rows::segment_pool(
+                    self.ctx,
+                    self.uncut(*x),
+                    self.tensor(*csr),
+                    pooling.code(),
+                    self.tensor(*y),
+                )
             }
 
             Gather::PackRows { x, perm, y } => {
