@@ -643,6 +643,7 @@ def _metal_attn_dense(call, dev):
             i32_val(rows),
             NULL_PTR,
             NULL_PTR,
+            GRID_BASE(0),
         ],
     )
 
@@ -725,6 +726,7 @@ def _metal_attn_ragged(call, dev):
                 i32_val(fire_rows),
                 NULL_PTR,
                 NULL_PTR,
+                i32_val(0),
             ],
         )
     if head_dim <= 32:
