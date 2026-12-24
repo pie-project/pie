@@ -222,10 +222,12 @@ impl Run<'_> {
                             return Ok(());
                         }
                     }
+                    // The kernel reads a lane's state at its lane in the fire
+                    // under a stage, as every state op's does.
                     return crate::kernels_cuda::gather::ngram_ids(
                         self.ctx(),
                         self.tensor(*ids),
-                        &self.recurrent(*state),
+                        &self.recurrent_absolute(*state),
                         *eos,
                         mults,
                         primes,

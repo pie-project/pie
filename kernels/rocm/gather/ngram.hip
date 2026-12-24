@@ -66,8 +66,10 @@ __device__ __forceinline__ void ple_ngram_ids_update_impl(
     const bool live = local < per_block && r < n_rows && window_.live(r);
     const long long r_row = live ? window_.plane(r) : 0;
     // The id window is uncuttable: the row is its first piece.
-    const int slot = live ? rows.first(r) : -1;
-    int* state = slot >= 0 ? rows.piece<int>(rows.row(r), 0) : nullptr;
+    // A staged launch's state rows are the whole fire's.
+    const int lane = live ? window_.lane(r) : 0;
+    const int slot = live ? rows.first(lane) : -1;
+    int* state = slot >= 0 ? rows.piece<int>(rows.row(lane), 0) : nullptr;
     const int span = h.ngram - 1;
     int token = 0;
     if (slot >= 0) {

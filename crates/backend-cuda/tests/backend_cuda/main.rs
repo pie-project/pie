@@ -111,6 +111,7 @@ mod a_small_ring_table_copies_what_a_large_one_does;
 #[cfg(feature = "cuda")]
 mod a_softmax_route_over_f32_scores_answers_the_host;
 mod a_star_piepack_loads_without_rebuilding_rust;
+mod a_state_step_behind_another_class_keeps_to_its_own_lane;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;

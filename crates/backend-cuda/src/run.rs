@@ -3438,6 +3438,10 @@ impl<'c> Run<'c> {
         Some((skip(lanes, span.lane_offset, span.lanes), base))
     }
 
+    /// `id`'s state rows cut to the window's lanes, for a kernel that counts
+    /// its lanes from the window's first under a stage too (the conv
+    /// caches' clip lanes, less their base). Every other state op reads
+    /// [`Self::recurrent_absolute`], its lane `r + win[3]` under a stage.
     pub(crate) fn recurrent(&self, id: ValueId) -> RecurrentPool {
         RecurrentPool {
             begin_at: Tensor::ABSENT,

@@ -584,7 +584,9 @@ impl Run<'_> {
                             *y,
                         );
                     }
-                    let pool = one_token(self.recurrent(*state));
+                    // The kernel reads a lane's state at its lane in the fire
+                    // under a stage, as every state op's does.
+                    let pool = one_token(self.recurrent_absolute(*state));
                     if Self::plain_state(&pool)
                         && pool.slab.dtype == dtype::Dtype::F32
                         && self.try_ssm_primitive(
