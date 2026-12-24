@@ -554,12 +554,17 @@ impl Clip {
     }
 }
 
+/// What a clip's side stream is refused naming where the model states none
+/// of its rows: rows a second a channel.
+pub const BESIDE_A_CLIP: (&str, &str) = ("the clip", "latent.stream_rates");
+
 /// The sample `stream` of the denoiser denoises, from the inputs it reads
 /// (`(name, axis, width)`) and the outputs it reads out: the clip's latent
 /// where it reads `latents` of voxels, `clip` (`[frames, h, w]`) its shape;
 /// else rows of a latent of its own, read as `latents` or as the stream's
 /// own name with a velocity of its own (`<stream>.velocity`), `rows` (the
-/// rows the model states a stream of the clip's duration takes) its rows.
+/// rows the model states the stream takes beside `beside`, by the key
+/// `stated_by`, which a stream stating none is refused naming) its rows.
 /// A stream reading neither conditions the samples (`None`). A sample's
 /// velocity is `<stream>.velocity` where the lane reads one out, else
 /// `velocity`.
@@ -569,6 +574,7 @@ pub fn sample_of(
     outputs: &[&str],
     clip: [u32; 3],
     rows: Option<u32>,
+    (beside, stated_by): (&str, &str),
 ) -> std::result::Result<Option<Sample>, String> {
     let own = format!("{stream}.velocity");
     let reads_own = outputs.contains(&own.as_str());
@@ -589,8 +595,8 @@ pub fn sample_of(
         InputAxis::Row => {
             let rows = rows.filter(|&r| r > 0).ok_or_else(|| {
                 format!(
-                    "`denoise` stream `{stream}` denoises rows of `{input}` beside the clip, \
-                     and the model states no rows a second for it (`latent.stream_rates`)"
+                    "`denoise` stream `{stream}` denoises rows of `{input}` beside {beside}, \
+                     and the model states no rows for it (`{stated_by}`)"
                 )
             })?;
             Shape::Rows([rows, width])
@@ -708,7 +714,7 @@ pub async fn generate(
                 .collect();
             let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
             let rows = stated_stream_rows(name, frames, model_fps)?;
-            sample_of(name, &inputs, &outputs, [lt, lh, lw], rows)
+            sample_of(name, &inputs, &outputs, [lt, lh, lw], rows, BESIDE_A_CLIP)
         })
     };
     let streams = lay(frames, lt, (lw, lh))?;
@@ -1125,6 +1131,7 @@ mod tests {
             &["velocity"],
             clip,
             None,
+            BESIDE_A_CLIP,
         );
         assert_eq!(
             video,
@@ -1138,7 +1145,14 @@ mod tests {
         // stream, its velocity its own, as many rows as the model states
         // the clip's duration takes.
         let inputs = [("audio", Row, 32), ("timestep", Lane, 1)];
-        let audio = sample_of("audio", &inputs, &["audio.velocity"], clip, Some(90));
+        let audio = sample_of(
+            "audio",
+            &inputs,
+            &["audio.velocity"],
+            clip,
+            Some(90),
+            BESIDE_A_CLIP,
+        );
         assert_eq!(
             audio,
             Ok(Some(Sample {
@@ -1149,8 +1163,25 @@ mod tests {
         );
         assert_eq!(Shape::Rows([90, 32]).rows_and_width(), (90, 32));
         assert_eq!(Shape::Clip([3, 16, 16, 24]).rows_and_width(), (768, 24));
-        let unstated = sample_of("audio", &inputs, &["audio.velocity"], clip, None);
-        assert!(unstated.is_err_and(|e| e.contains("latent.stream_rates")));
+        let unstated = sample_of(
+            "audio",
+            &inputs,
+            &["audio.velocity"],
+            clip,
+            None,
+            BESIDE_A_CLIP,
+        );
+        assert!(
+            unstated
+                .is_err_and(|e| e.contains("beside the clip") && e.contains("latent.stream_rates"))
+        );
+        // Beside a picture, the key its refusal names is the caller's.
+        let beside = ("a picture", "latent.stream_rows");
+        let unstated = sample_of("audio", &inputs, &["audio.velocity"], clip, None, beside);
+        assert!(
+            unstated
+                .is_err_and(|e| e.contains("beside a picture") && e.contains("latent.stream_rows"))
+        );
         // A stream reading a value of its own name and stepping none of it
         // conditions the samples; so does the prompt's.
         let reference = sample_of(
@@ -1159,9 +1190,17 @@ mod tests {
             &[],
             clip,
             None,
+            BESIDE_A_CLIP,
         );
         assert_eq!(reference, Ok(None));
-        let context = sample_of("context", &[("context", Row, 5120)], &[], clip, None);
+        let context = sample_of(
+            "context",
+            &[("context", Row, 5120)],
+            &[],
+            clip,
+            None,
+            BESIDE_A_CLIP,
+        );
         assert_eq!(context, Ok(None));
     }
 

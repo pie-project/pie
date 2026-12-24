@@ -24,14 +24,18 @@
 //! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
 //! prompt's inputs go, where its latent space says `negative = "zeros"`).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
-//! in pixels. With `trace: true` the reply carries what was handed the
-//! host ([`Trace`]), recorded as text-to-media records it.
+//! in pixels. A stream whose rows beside a picture the model's latent
+//! states (`stream_rows`), reading a latent of its own in rows, is denoised
+//! beside the picture, as many rows as stated. With `trace: true` the reply
+//! carries what was handed the host ([`Trace`]), recorded as
+//! text-to-media records it.
 
 use std::collections::BTreeMap;
 
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
+use inferlet::model::InputAxis;
 
 use compat::formats::latent as template;
 
@@ -379,6 +383,17 @@ fn most_below(
         }
     }
     Ok(Some(lo))
+}
+
+/// The rows `stream`'s latent takes beside a picture, as the model's latent
+/// states them (`stream_rows`).
+fn rows_beside_a_picture(meta: &serde_json::Value, stream: &str) -> Option<u32> {
+    let rows = meta
+        .get("latent")?
+        .get("stream_rows")?
+        .get(stream)?
+        .as_u64()?;
+    u32::try_from(rows).ok()
 }
 
 /// The largest picture `meta` states (`largest`: its `pixels`, `source`, and
@@ -1012,6 +1027,27 @@ async fn generate(
             given: Vec::new(),
         },
     ];
+    // A stream whose rows beside a picture the model's latent states
+    // (`latent.stream_rows`) and which denoises rows of its own is a sample
+    // of that many rows, denoised beside the picture, its noise drawn after
+    // the picture's.
+    for beside in sampler::streams(|name, decl| {
+        if name == "latents" {
+            return Ok(None);
+        }
+        let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
+            .map(|i| (i.name.as_str(), i.axis, i.width))
+            .collect();
+        let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
+        let rows = rows_beside_a_picture(&meta, name);
+        let beside = ("a picture", "latent.stream_rows");
+        let sample = video::sample_of(name, &inputs, &outputs, [1, lh, lw], rows, beside)?;
+        Ok(sample.filter(|s| matches!(s.shape, sampler::Shape::Rows(_))))
+    })? {
+        if beside.sample.is_some() {
+            streams.push(beside);
+        }
+    }
 
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
@@ -1093,7 +1129,9 @@ async fn generate(
     readings.dedup();
     let shape = |streams: &mut [sampler::Stream], lat: [u32; 4]| {
         for sample in streams.iter_mut().filter_map(|s| s.sample.as_mut()) {
-            sample.shape = sampler::Shape::Clip(lat);
+            if let sampler::Shape::Clip(_) = sample.shape {
+                sample.shape = sampler::Shape::Clip(lat);
+            }
         }
     };
     let mut check = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
@@ -1349,6 +1387,19 @@ async fn decode_tiled(
 
 #[cfg(test)]
 mod tests {
+    /// A stream beside a picture takes the rows the model's latent states
+    /// for it, and none where it states none.
+    #[test]
+    fn a_stream_beside_a_picture_takes_the_rows_its_latent_states() {
+        let meta = serde_json::json!({"latent": {"stream_rows": {"audio": 4}}});
+        assert_eq!(super::rows_beside_a_picture(&meta, "audio"), Some(4));
+        assert_eq!(super::rows_beside_a_picture(&meta, "reference"), None);
+        assert_eq!(
+            super::rows_beside_a_picture(&serde_json::json!({}), "audio"),
+            None
+        );
+    }
+
     /// The keys nothing reads are one log line, each quoted and cut, the
     /// first few named with their count.
     #[test]
