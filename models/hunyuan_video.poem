@@ -204,8 +204,13 @@ def denoiser(c):
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
+            # Its release hands the guidance over in the transformer's
+            # dtype times 1000, a product of that dtype: bf16(bf16(g) * 1000),
+            # 6016 at its 6.0 (hyvideo/diffusion/pipelines/
+            # pipeline_hunyuan_video.py:976-985).
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0)))
+            g = ((g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16)).cast(dtype.f32)
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_vid = stemb.on(text), stemb.on(~text)
