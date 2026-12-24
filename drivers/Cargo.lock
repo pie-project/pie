@@ -316,9 +316,11 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 name = "compat"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "grammar",
  "inferlet",
  "marked",
+ "media",
  "pie-poem",
  "serde",
  "serde_json",
@@ -1769,6 +1771,7 @@ dependencies = [
  "compat",
  "futures",
  "inferlet",
+ "media",
  "serde",
  "serde_json",
 ]

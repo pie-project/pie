@@ -41,6 +41,7 @@ mod anthropic;
 pub mod args;
 mod chat;
 pub mod demux;
+pub mod detect;
 pub mod embeddings;
 pub mod error;
 pub mod fetch;

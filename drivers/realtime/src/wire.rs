@@ -16,6 +16,14 @@ pub enum Ask {
     Clear,
     /// `response.create`, its `response`.
     Respond(Value),
+    /// `conversation.item.create`, its `item`.
+    Item(Value),
+    /// `response.cancel`.
+    Cancel,
+    /// `conversation.item.truncate`: of `item`, `ms` were heard.
+    Truncate { item: String, ms: u64 },
+    /// `input_audio_buffer.commit`.
+    Commit,
     /// An event this driver does not serve, or not one it can read.
     Refused(String),
 }
@@ -53,15 +61,13 @@ impl Event {
             "input_audio_buffer.clear" => Ask::Clear,
             "response.create" => Ask::Respond(event["response"].take()),
             "" => Ask::Refused("the event states no `type`".into()),
-            "input_audio_buffer.commit" => {
-                Ask::Refused("this model takes no turns: it hears audio as it comes".into())
-            }
-            "response.cancel" | "conversation.item.truncate" | "output_audio_buffer.clear" => {
-                Ask::Refused(format!(
-                    "`{kind}` is not served: this model hears itself speak, and stops when it \
-                     is spoken over"
-                ))
-            }
+            "input_audio_buffer.commit" => Ask::Commit,
+            "conversation.item.create" => Ask::Item(event["item"].take()),
+            "response.cancel" => Ask::Cancel,
+            "conversation.item.truncate" => Ask::Truncate {
+                item: event["item_id"].as_str().unwrap_or_default().into(),
+                ms: event["audio_end_ms"].as_u64().unwrap_or(0),
+            },
             _ => Ask::Refused(format!("`{kind}` is not served by this model")),
         };
         Event { id, ask }
@@ -107,6 +113,12 @@ impl Wire {
             session,
             sent: 0,
         }
+    }
+
+    /// What this session's ids are told apart by.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.session
     }
 
     /// The id of this session's `n`th `kind`.

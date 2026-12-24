@@ -1,13 +1,15 @@
-//! The pictures a request names by URL, fetched over `wasi:http`: http(s)
-//! only, at most [`LIMIT`] bytes, the whole fetch bounded by [`DEADLINE`].
-//! A fetch that fails, or answers other than 2xx, is the request's mistake.
+//! Requests a driver makes itself, over `wasi:http`. The pictures a request
+//! names by URL are fetched ([`get`]): http(s) only, at most [`LIMIT`] bytes,
+//! the whole fetch bounded by [`DEADLINE`]. A fetch that fails, or answers
+//! other than 2xx, is the request's mistake. Another route is asked with a
+//! body and read as its answer comes ([`post`]).
 
 use std::future::Future;
 use std::pin::pin;
 use std::task::Poll;
 
 use inferlet::wasi::http::{client, types};
-use inferlet::wit_bindgen::StreamResult;
+use inferlet::wit_bindgen::{FutureReader, FutureWriter, StreamReader, StreamResult};
 
 use crate::request::ChatRequest;
 
@@ -15,11 +17,10 @@ use crate::request::ChatRequest;
 pub const LIMIT: usize = 20 << 20;
 /// The whole fetch, its body read included, in nanoseconds.
 pub const DEADLINE: u64 = 60_000_000_000;
-/// The host's own timeouts on the connection: to connect, to the first byte,
-/// between bytes.
+/// The host's own timeouts on the connection: to connect, and to the first
+/// byte and between two.
 const CONNECT: u64 = 10_000_000_000;
 const FIRST_BYTE: u64 = 30_000_000_000;
-const BETWEEN_BYTES: u64 = 30_000_000_000;
 
 /// An http(s) URL split as a request states it.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,16 +92,27 @@ pub async fn get(url: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
+/// What says a request was sent: held while its answer is read, since the
+/// host ends a request whose sending no one waits for.
+type Sent = FutureReader<Result<(), types::ErrorCode>>;
+
+/// A request to `target` with `headers`, its body `contents`, the host
+/// waiting `quiet` nanoseconds for the first byte and between two.
+fn request(
+    target: &Target,
+    headers: types::Fields,
+    contents: Option<StreamReader<u8>>,
+    quiet: u64,
+) -> Result<(types::Request, Sent), String> {
     let options = types::RequestOptions::new();
-    // A host that keeps none of these refuses them; the deadline still holds.
+    // A host that keeps none of these refuses them; a deadline still holds.
     _ = options.set_connect_timeout(Some(CONNECT));
-    _ = options.set_first_byte_timeout(Some(FIRST_BYTE));
-    _ = options.set_between_bytes_timeout(Some(BETWEEN_BYTES));
+    _ = options.set_first_byte_timeout(Some(quiet));
+    _ = options.set_between_bytes_timeout(Some(quiet));
     let (no_trailers, trailers) =
         inferlet::wit_future::new::<Result<Option<types::Trailers>, types::ErrorCode>>(|| Ok(None));
-    let (request, _sent) = types::Request::new(types::Fields::new(), None, trailers, Some(options));
-    // Dropped, it sends its default: no body, no trailers.
+    let (request, sent) = types::Request::new(headers, contents, trailers, Some(options));
+    // Dropped, it sends its default: no trailers.
     drop(no_trailers);
     let scheme = if target.https {
         types::Scheme::Https
@@ -112,6 +124,94 @@ async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
         .and_then(|()| request.set_authority(Some(target.authority.as_str())))
         .and_then(|()| request.set_path_with_query(Some(target.path.as_str())))
         .map_err(|()| "not a URL a request can name".to_string())?;
+    Ok((request, sent))
+}
+
+/// The nanoseconds another route may be silent.
+const SILENCE: u64 = 120_000_000_000;
+
+/// Another route's answer, as it comes. Dropped, the request ends.
+pub struct Answer {
+    pub status: u16,
+    body: StreamReader<u8>,
+    ended: Option<FutureReader<Result<Option<types::Trailers>, types::ErrorCode>>>,
+    /// Held while the body is read: gone, the host takes it for refused.
+    _read: FutureWriter<Result<(), types::ErrorCode>>,
+    _sent: Sent,
+}
+
+impl Answer {
+    /// The next of its bytes; none where it has ended.
+    ///
+    /// # Errors
+    /// It broke off.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, String> {
+        while let Some(ended) = self.ended.take() {
+            let (result, chunk) = self.body.read(Vec::with_capacity(64 << 10)).await;
+            if matches!(result, StreamResult::Complete(_)) {
+                self.ended = Some(ended);
+                if !chunk.is_empty() {
+                    return Ok(Some(chunk));
+                }
+                continue;
+            }
+            ended.await.map_err(|e| format!("it broke off: {e:?}"))?;
+            return Ok((!chunk.is_empty()).then_some(chunk));
+        }
+        Ok(None)
+    }
+
+    /// What is left of it, as text, at most `most` bytes.
+    pub async fn text(mut self, most: usize) -> String {
+        let mut bytes = Vec::new();
+        while let Ok(Some(chunk)) = self.next().await {
+            bytes.extend(chunk);
+            if bytes.len() >= most {
+                bytes.truncate(most);
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// The answer of `url` to `body`, a JSON object, sent with `headers`.
+///
+/// # Errors
+/// It is no URL, or did not answer.
+pub async fn post(url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<Answer, String> {
+    let target = target(url)?;
+    let fields = types::Fields::new();
+    let json = [("content-type", "application/json")];
+    for (name, value) in json.iter().chain(headers) {
+        (fields.append(name, value.as_bytes()))
+            .map_err(|e| format!("the header `{name}`: {e:?}"))?;
+    }
+    let (mut writer, reader) = inferlet::wit_stream::new::<u8>();
+    let (request, sent) = request(&target, fields, Some(reader), SILENCE)?;
+    request
+        .set_method(&types::Method::Post)
+        .map_err(|()| "the host sends no POST".to_string())?;
+    let sending = async move {
+        // What is left unsent, the other side did not want.
+        drop(writer.write_all(body).await);
+    };
+    let (response, ()) = futures::join!(client::send(request), sending);
+    let response = response.map_err(|e| format!("`{url}` did not answer: {e:?}"))?;
+    let status = response.get_status_code();
+    let (read, done) = inferlet::wit_future::new::<Result<(), types::ErrorCode>>(|| Ok(()));
+    let (body, ended) = types::Response::consume_body(response, done);
+    Ok(Answer {
+        status,
+        body,
+        ended: Some(ended),
+        _read: read,
+        _sent: sent,
+    })
+}
+
+async fn fetch(target: &Target) -> Result<Vec<u8>, String> {
+    let (request, _sent) = request(target, types::Fields::new(), None, FIRST_BYTE)?;
     let response = client::send(request).await.map_err(|e| format!("{e:?}"))?;
     let status = response.get_status_code();
     if !(200..300).contains(&status) {
