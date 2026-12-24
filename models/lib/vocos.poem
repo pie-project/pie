@@ -44,10 +44,8 @@ def convnext_rows(dim, ffn, eps, taps = 7):
     )
 
     def forward(s, x, arm):
-        # The op lands `conv(x) + x`; the block's conv adds no residual, so
-        # its input comes back off in f32.
-        both = ops.ssm.causal_conv1d(x, s.dwconv, arm.state(s.past), taps, residual = True)
-        h = (both.cast(dtype.f32) - x.cast(dtype.f32) + s.dwbias).cast(x.dtype)
+        h = ops.ssm.causal_conv1d(x, s.dwconv, arm.state(s.past), taps, plain = True)
+        h = (h.cast(dtype.f32) + s.dwbias).cast(x.dtype)
         h = s.pwconv2(ops.elemwise.gelu(s.pwconv1(s.norm(h)), False))
         return residual_add(h, x)
 

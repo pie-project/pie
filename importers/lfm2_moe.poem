@@ -36,9 +36,8 @@ def read_release(b, s, mlx):
         else:
             v = w.conv
             tensor(v.in_proj, n("conv.in_proj.weight"))
-            # The taps 1024 times the checkpoint's (see `short_conv`).
             conv = n("conv.conv.weight")
-            read_expr(b, v.w, conv, lambda: squeezed(conv).scale(1024.0))
+            read_expr(b, v.conv, conv, lambda: squeezed(conv))
             tensor(v.out_proj, n("conv.out_proj.weight"))
         f = w.mlp
         if not hasattr(f, "router"):

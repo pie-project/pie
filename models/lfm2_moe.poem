@@ -52,27 +52,21 @@ LFM2_TOKENIZER = tokenizer.byte_bpe(
 
 # The gated short convolution: one projection to B, C and x, the conv over
 # `B * x` (its window of `conv_width` rows the request's state), gated by C.
-# Every engine's `ssm.short_conv` lands `conv(u) + u`, and LFM2's conv adds no
-# input back: the conv reads `u = B * x / 1024` through taps read 1024 times
-# the checkpoint's (both exact in bf16), so it lands `conv(B * x) + u`, and
-# `u` is taken back off in f32.
 
 def short_conv(c):
     h = c.hidden
     s = struct(
         in_proj = linear(h, 3 * h, group = "proj"),
         # A few taps a channel: read as stored, whatever the projections are.
-        w = weight([h, c.conv_width], dtype.bf16),
+        conv = weight([h, c.conv_width], dtype.bf16),
         out_proj = linear(h, h, group = "proj"),
         state = state([c.conv_width, h], dtype.bf16),
     )
 
     def forward(s, x, inputs, _positions = None):
         b, g, v = ops.gather.split_cols(s.in_proj(x), [h, h, h])
-        u = (b.cast(dtype.f32) * v.cast(dtype.f32)).cast(x.dtype).cast(dtype.f32) * (1.0 / 1024.0)
-        u = u.cast(x.dtype)
-        landed = ops.ssm.short_conv(u, s.w, inputs.state(s.state), c.conv_width)
-        conv = (landed.cast(dtype.f32) + u.cast(dtype.f32) * -1.0).cast(x.dtype)
+        bx = (b.cast(dtype.f32) * v.cast(dtype.f32)).cast(x.dtype)
+        conv = ops.ssm.causal_conv1d(bx, s.conv, inputs.state(s.state), c.conv_width, plain = True)
         return s.out_proj((g.cast(dtype.f32) * conv.cast(dtype.f32)).cast(x.dtype))
 
     return module(s, forward)
