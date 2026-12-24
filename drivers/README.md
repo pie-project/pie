@@ -126,6 +126,7 @@ template of its own.
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |
 | `krea2(size=12b)` | `driver = "latent.wasm"` | |
+| `lfm2_moe(size=1p2b)` | `driver = "lfm.wasm"` | |
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm.wasm"` | |
 | `lfm2_moe(size=8b_a1b)` | `driver = "lfm.wasm"` | |
 | `lfm3` | `driver = "lfm.wasm"` | |
