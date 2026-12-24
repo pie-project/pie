@@ -5,7 +5,9 @@
 # `mtp.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
+load("../models/llama3.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 
 def read_mtp(b, d):
     """The MTP head under `mtp.`, read as the part `mtp`."""
@@ -42,8 +44,10 @@ def read_hf(b, s):
         read_mtp(b, s.mtp)
 
 def checkpoints(b, s, m):
-    """The formats a Llama 3 release is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    """The formats a Llama 3 release is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     return [
         checkpoint(
             "hf",
@@ -51,4 +55,5 @@ def checkpoints(b, s, m):
             recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),
+        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads])),
     ]
