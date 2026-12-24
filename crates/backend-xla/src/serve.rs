@@ -1264,7 +1264,17 @@ impl Shell {
                 if !e.decl.readout {
                     continue;
                 }
-                match crate::rows::readout_slice(&boot.trace, &e.decl.name) {
+                let slice = crate::rows::readout_slice(&boot.trace, &e.decl.name).and_then(
+                    |(values, slice)| match crate::rows::cut_cover(
+                        &boot.trace,
+                        &compiled.arena.placements,
+                        &slice,
+                    ) {
+                        Some(why) => Err(why),
+                        None => Ok((values, slice)),
+                    },
+                );
+                match slice {
                     Ok((values, slice)) => {
                         for v in values {
                             if !entries.contains(&v) {
@@ -4671,14 +4681,15 @@ impl Shell {
             .with_packing_rowed(&self.packing_rowed)
             .with_streamed(self.fire_streamed.clone())
             .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
+            let mut only = vec![false; self.trace.nodes.len()];
             for &node in &self.readout_slice.0 {
-                poem_exec::dispatch::Dispatch::exec(&mut run, &self.trace.nodes[node]).map_err(
-                    |e| Fault::Program {
-                        at: "serve::readout_program",
-                        why: format!("node {node}: {e}"),
-                    },
-                )?;
+                only[node] = true;
             }
+            poem_exec::fire::walk_nodes(&self.trace, &self.compiled, &mut run, &only, rows)
+                .map_err(|e| Fault::Program {
+                    at: "serve::readout_program",
+                    why: e.to_string(),
+                })?;
         }
         for &export in &self.readout_slice.1 {
             let out = &self.exports[export];

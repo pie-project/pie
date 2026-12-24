@@ -76,6 +76,49 @@ pub fn readout_probe(trace: &Trace) -> Option<ValueId> {
         .map(|(at, _)| ValueId(at as u32))
 }
 
+/// Why a readout program cannot walk `slice` (its nodes, as
+/// [`readout_slice`] gives them): a cover the slice cuts, whose kernel the
+/// walk therefore does not offer, while a node of the slice inside it reads a
+/// value only that kernel holds (one the arena seats nowhere,
+/// `Placement::Elided`). `None`: every value the slice reads outside a cover
+/// it runs whole holds a slot.
+#[must_use]
+pub fn cut_cover(
+    trace: &Trace,
+    placements: &[poem_compiler::arena::Placement],
+    slice: &[usize],
+) -> Option<String> {
+    let mut marked = vec![false; trace.nodes.len()];
+    for &at in slice {
+        marked[at] = true;
+    }
+    let mut ins = Vec::new();
+    for cover in &trace.covers {
+        let span = cover.span.start as usize..cover.span.end as usize;
+        let inside = span.clone().filter(|&j| marked[j]).count();
+        if inside == 0 || inside == span.len() {
+            continue;
+        }
+        for j in span.clone().filter(|&j| marked[j]) {
+            ins.clear();
+            trace.nodes[j].op.inputs(&mut ins);
+            if let Some(v) = ins.iter().find(|v| {
+                matches!(
+                    placements.get(v.0 as usize),
+                    Some(poem_compiler::arena::Placement::Elided)
+                )
+            }) {
+                return Some(format!(
+                    "its readout slice cuts the cover of nodes {span:?}, and node {j} of the \
+                     slice reads value {} inside it, which only the cover's kernel holds",
+                    v.0
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// The values a readout program reads to land readout output `name` at any
 /// rows of a fire: the token-rowed values the output's backward slice over
 /// readout-rowed nodes reads (the final hidden rows, for a plain model's
