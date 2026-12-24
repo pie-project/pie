@@ -53,13 +53,12 @@ const SERVED: [&str; 13] = [
 const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
 /// The video families it serves (`/v1/videos/generations`).
-const FILMED: [&str; 1] = ["wan2(size=t2v_1p3b)"];
+const FILMED: [&str; 2] = ["wan2(size=t2v_1p3b)", "hunyuan_video(size=13b)"];
 
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 6] = [
-    "hunyuan_video(size=13b)",
+const APART: [&str; 5] = [
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
     "ltx2(size=2p5)",
@@ -165,8 +164,12 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
         let reads = |reading: &str| {
             (trace.facts.check("reading", reading)).unwrap_or_else(|e| panic!("{entry}: {e}"));
         };
-        if conditions(&program).is_empty() {
+        let stated = conditions(&program);
+        if stated.is_empty() {
             assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
+        }
+        // (`context` the `text` reading's rows where no condition makes it)
+        if !stated.iter().any(|(input, _)| input == "context") {
             reads("text");
         }
         stated_as_it_has(entry, &program);
@@ -240,7 +243,13 @@ fn each_program_stating_conditions_names_what_it_has() {
     stating.sort();
     assert_eq!(
         stating,
-        ["flux.poem", "sd15.poem", "sd35.poem", "sdxl.poem"]
+        [
+            "flux.poem",
+            "hunyuan_video.poem",
+            "sd15.poem",
+            "sd35.poem",
+            "sdxl.poem"
+        ]
     );
 }
 
@@ -325,10 +334,11 @@ fn each_latent_program_states_how_its_release_guides_it() {
     );
 }
 
-/// Every latent program reading its prompt through `text` (not through `conditions`, whose
-/// encodings each state their own `tokens`) states how its release reads one, never left to a
-/// default the driver would refuse when it reads the meta: `text.max_tokens` a count or `none`,
-/// `text.pad` a `multiple` or `none`.
+/// Every latent program reading its prompt through `text` as `context` (not
+/// through a condition making `context`, whose encodings each state their own
+/// `tokens`) states how its release reads one, never left to a default the
+/// driver would refuse when it reads the meta: `text.max_tokens` a count or
+/// `none`, `text.pad` a `multiple` or `none`.
 #[test]
 fn each_latent_program_states_how_its_release_reads_a_prompt() {
     let dir = crate::programs::models();
@@ -358,7 +368,9 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
             continue;
         };
         let meta = meta(&program);
-        if meta["latent"]["channels"].is_null() || !conditions(&program).is_empty() {
+        let made = conditions(&program);
+        if meta["latent"]["channels"].is_null() || made.iter().any(|(input, _)| input == "context")
+        {
             continue;
         }
         let trace = program
@@ -557,6 +569,22 @@ fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
     }
 }
 
+/// HunyuanVideo's release reads a prompt twice: in its video template through Llama
+/// (`context`, the `text` reading's rows, its format's), and as given through CLIP-L, cut or
+/// padded to 77, its pooled row at the end of text (`pooled`, a condition's).
+#[test]
+fn hunyuan_video_states_its_pooled_text_as_clip_l_s_end_of_text() {
+    let meta = meta(&opened("hunyuan_video(size=13b)"));
+    assert_eq!(meta["format"], "hunyuan_video");
+    assert_eq!(
+        meta["conditions"],
+        serde_json::json!([{"input": "pooled", "blocks": [[{
+            "reading": "clip", "tokenizer": "tokenizer_2", "output": "hidden", "tokens": 77,
+            "rows": "end"
+        }]]}])
+    );
+}
+
 /// Krea 2's release cuts a prompt's own ids before writing its template's 5-token suffix whole,
 /// 546 ids in all: the model states the cut on the prompt.
 #[test]
@@ -731,17 +759,9 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
 
 /// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
 /// count of its release's to state, or no request of the driver's to answer.
-const NO_STEPS: [(&str, &str); 8] = [
+const NO_STEPS: [(&str, &str); 6] = [
     ("hunyuan3_image.poem", "no driver serves it"),
     ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
-    (
-        "hunyuan_video.poem",
-        "the driver binds not its `pooled` inputs",
-    ),
-    (
-        "hunyuan_video(size=13b)",
-        "the driver binds not its `pooled` inputs",
-    ),
     (
         "kandinsky_sr.poem",
         "its `denoise` states no `stream`: a 501",
