@@ -1,7 +1,9 @@
 //! The latent driver: `/v1/images/generations` and
 //! `/v1/images/edits` over a model that states a latent space and its
 //! schedule: its `schedule` reading, or the fact where it has none; an
-//! edit's pictures are read in its `reference` stream ([`reference`]);
+//! edit's pictures are read in its `reference` stream ([`reference`]), or,
+//! for a one-step restorer its meta states, restored larger
+//! ([`restore`]);
 //! `/v1/audio/generations` ([`audio`]) over one
 //! whose latent decodes to a waveform (its meta's `audio`); and
 //! `/v1/videos/generations` ([`video`]) over one whose latent compresses
@@ -41,6 +43,7 @@ use compat::formats::latent as template;
 
 mod audio;
 mod reference;
+mod restore;
 mod sampler;
 mod tile;
 mod video;
@@ -83,6 +86,20 @@ fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -
         pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
     }
     Ok(per)
+}
+
+/// The rows the decode appends that the program embeds by id, a lane a
+/// stream beside the picture's in its group, and whether a lane of the
+/// decode holds state (`stateful`, its picture's lane's).
+fn decode_appended(stateful: bool) -> Result<(Vec<(String, u32)>, bool)> {
+    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
+        lane("vae.decode", name).is_ok()
+    })?;
+    let mut stateful = stateful;
+    for (name, _) in &appended {
+        stateful |= lane("vae.decode", name)?.state;
+    }
+    Ok((appended, stateful))
 }
 
 /// A decode pass's state, where a lane of it holds any: a set a lane.
@@ -380,13 +397,17 @@ async fn serve(
     };
     // (a program it cannot sample before any prompt it cannot read)
     streamed(model::switch("stream").is_some())?;
-    let template = inferlet::meta::meta_value()
-        .and_then(|meta| template::stated(&meta, &args))
-        .map_err(ApiError::openai_server)?;
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
     let modality = Modality::of_model().map_err(ApiError::openai_server)?;
     let routes = modality.routes();
     let asked = incoming.path.trim_end_matches('/');
     incoming.asks_for(routes.iter().find(|r| **r == asked).unwrap_or(&routes[0]))?;
+    // A one-step restorer reads no prompt: it draws its edit's picture
+    // larger from the picture's own latent ([`restore`]).
+    if let Some(restorer) = restore::Restore::stated(&meta).map_err(ApiError::openai_server)? {
+        return serve_restore(&incoming, &req, &restorer).await;
+    }
+    let template = template::stated(&meta, &args).map_err(ApiError::openai_server)?;
     match modality {
         Modality::Image => serve_image(&incoming, &req, &template).await,
         Modality::Audio => serve_audio(&incoming, &template).await,
@@ -792,14 +813,15 @@ fn size_refusal(
     Ok(Some(ApiError::openai(message, Some("size"))))
 }
 
-async fn serve_image(
+/// An image request of `http`, a form or a JSON body, and the whole body
+/// its pictures are read from; what it names that is not read is logged.
+async fn image_request(
     incoming: &Incoming,
     http: &inferlet::Request,
-    template: &PromptTemplate,
-) -> std::result::Result<inferlet::Response, inferlet::Response> {
+) -> std::result::Result<(images::ImageRequest, inferlet::serve::Blob), inferlet::Response> {
     // (a JSON body is read by now, its pictures with it)
     let form = compat::incoming::whole(http).await?;
-    let mut req = if is_form(http) {
+    let req = if is_form(http) {
         images::parse_form(http.header("content-type").unwrap_or_default(), &form)?
     } else {
         images::parse(&incoming.body)?
@@ -807,6 +829,33 @@ async fn serve_image(
     if let Some(line) = unread_line(&req.unread) {
         eprintln!("{line}");
     }
+    Ok((req, form))
+}
+
+/// An edit of `http` restored by the model `restorer` states.
+async fn serve_restore(
+    incoming: &Incoming,
+    http: &inferlet::Request,
+    restorer: &restore::Restore,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let (req, form) = image_request(incoming, http).await?;
+    let (png, size) = restore::draw(&req, &form, restorer)
+        .await
+        .map_err(Failed::into_error)?;
+    Ok(compat::reply(&images::body(
+        incoming.time,
+        &[png],
+        size,
+        None,
+    )))
+}
+
+async fn serve_image(
+    incoming: &Incoming,
+    http: &inferlet::Request,
+    template: &PromptTemplate,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let (mut req, form) = image_request(incoming, http).await?;
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
@@ -1294,15 +1343,7 @@ async fn generate(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
-    // The rows the decode appends that the program embeds by id, a lane a
-    // stream beside the picture's in its group.
-    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
-        lane("vae.decode", name).is_ok()
-    })?;
-    let mut stateful = vae.state;
-    for (name, _) in &appended {
-        stateful |= lane("vae.decode", name)?.state;
-    }
+    let (appended, stateful) = decode_appended(vae.state)?;
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
@@ -1323,32 +1364,8 @@ async fn generate(
             pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
-        let pass = ForwardPass::new();
-        let lanes = decode_lanes(&pass, &appended, 1)?;
-        let _sets = decode_state(&pass, lanes, stateful)?;
-        let frame = Channel::new([lh, lw, c], dtype::f32).queued();
-        pass.input(0, "latents", &frame)?;
-        pass.prologue(move || {
-            frame.put(reshape(
-                gather(
-                    reshape(x.read(), [1, lh * lw * c]),
-                    Tensor::constant([0u32]),
-                ),
-                [lh, lw, c],
-            ));
-        });
-        let rows = height * width;
-        let pixels = Channel::new([rows, 3], dtype::f32);
-        pass.epilogue(move || {
-            frame.take();
-            let read = intrinsics::output_rows(0, "pixels", rows);
-            pixels.put(if colours == 3 {
-                read
-            } else {
-                transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
-            });
-        });
-        pass.submit(&pipe)?;
+        let (pixels, _held) =
+            decode_whole(&pipe, x, [lh, lw, c], (&appended, stateful), colours, sc)?;
         if let Some(trace) = &mut trace {
             trace.passes.push("vae.decode".into());
         }
@@ -1362,6 +1379,50 @@ async fn generate(
     pipe.close();
     let size = window.map_or((width, height), |(_, _, w, h)| (w, h));
     Ok(Drawn { pngs, size, trace })
+}
+
+/// A picture's latent `x` (`[1, lh, lw, c]`) decoded in one fire of
+/// `vae.decode` on `pipe`: its RGB pixels, `[lh * sc * lw * sc, 3]` in the
+/// model's own range, [-1, 1], `sc` pixels a latent a side; a decoder
+/// reading out `colours` past 3 has the rest left out. Beside it in its
+/// group, the rows its decode appends (`appended`, [`decode_appended`]).
+/// The working sets it returns hold a stateful decoder's state until its
+/// pixels are read.
+fn decode_whole(
+    pipe: &Pipeline,
+    x: Channel,
+    [lh, lw, c]: [u32; 3],
+    (appended, stateful): (&[(String, u32)], bool),
+    colours: u32,
+    sc: u32,
+) -> std::result::Result<(Channel, Vec<WorkingSet>), Failed> {
+    let pass = ForwardPass::new();
+    let lanes = decode_lanes(&pass, appended, 1)?;
+    let sets = decode_state(&pass, lanes, stateful)?;
+    let frame = Channel::new([lh, lw, c], dtype::f32).queued();
+    pass.input(0, "latents", &frame)?;
+    pass.prologue(move || {
+        frame.put(reshape(
+            gather(
+                reshape(x.read(), [1, lh * lw * c]),
+                Tensor::constant([0u32]),
+            ),
+            [lh, lw, c],
+        ));
+    });
+    let rows = lh * sc * lw * sc;
+    let pixels = Channel::new([rows, 3], dtype::f32);
+    pass.epilogue(move || {
+        frame.take();
+        let read = intrinsics::output_rows(0, "pixels", rows);
+        pixels.put(if colours == 3 {
+            read
+        } else {
+            transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+        });
+    });
+    pass.submit(pipe)?;
+    Ok((pixels, sets))
 }
 
 /// A picture's latent `x` (`[height, width, channels]` latents) decoded a
