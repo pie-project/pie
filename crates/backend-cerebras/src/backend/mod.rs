@@ -530,6 +530,7 @@ impl Engine for CerebrasEngine {
                     |(_, p, s)| p * s,
                 ),
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: budgets.max_tokens,
                 max_plane_readouts: 0,

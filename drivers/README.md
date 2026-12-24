@@ -77,9 +77,6 @@ is ended.
 client streams 16-bit mono at the model's rate and gets the same back:
 
 ```toml
-[engine]
-max_context = 28500      # a row a frame of 133 ms, and the prompt: an hour of Haru
-
 [routes."/v1/realtime"]
 driver = "realtime.wasm"
 args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 WAV>" } } }
@@ -90,6 +87,9 @@ args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 
   text input and transcripts of the user are refused by name.
 - `instructions` and `voice` are read as the conversation begins: at the first
   audio, or at a `response.create`, which has the model speak first.
+- A model whose meta states `period_ms` is served on time beside other
+  requests: a prompt that shares the card with any goes in pieces the load
+  timed to a sixth of the period (alone, it goes as wide as ever).
 - Ours, not the release's: a response opens at the first frame with text and
   closes after `quiet_frames` (8) silent ones, and the silence between two is
   not sent; a session more than `max_lag_ms` (2000) behind its audio ends with
@@ -153,7 +153,7 @@ template of its own.
 | `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony.wasm"` | |
 | `granite_docling` | `driver = "turns.wasm"` | |
-| `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; set `[engine] max_context`, a row a frame of 133 ms: the default 4096 ends a conversation after nine minutes; `voice` is a clip of the route's `references` |
+| `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
 | `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling` | `driver = "inkling.wasm"` | |

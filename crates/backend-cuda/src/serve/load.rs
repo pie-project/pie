@@ -3305,6 +3305,8 @@ impl Shell {
             graphs,
             copies: engine.copies,
             prefill_lanes: engine.prefill_lanes,
+            beside_rows: 0,
+            period_us: boot.steps.period_us,
             fire_lanes: engine.fire_lanes,
             pad: recording.pad(),
             golden_arm: Golden::Off,

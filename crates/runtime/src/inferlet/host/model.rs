@@ -288,6 +288,7 @@ mod tests {
             max_page_refs: 64,
             max_context: 0,
             prefill_rows,
+            beside_rows: 0,
             prefill_lanes: 0,
         };
         assert_eq!(super::prefill_budget(limits(10240, 0)), 10240);
@@ -315,6 +316,7 @@ mod tests {
             max_page_refs: 64,
             max_context: 0,
             prefill_rows: 0,
+            beside_rows: 0,
             prefill_lanes: 0,
         };
         let output = poem_ir::OutputDecl {

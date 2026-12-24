@@ -36,6 +36,12 @@ pub struct FireLimits {
     /// this many rows.
     #[serde(default)]
     pub prefill_rows: u32,
+    /// The rows a prompt's piece takes beside other requests, where the
+    /// engine states them: a load whose program is served every so often
+    /// ([`crate::StepRules::period_us`]) holds none of it up (0: the
+    /// runtime's own).
+    #[serde(default)]
+    pub beside_rows: u32,
     /// The most lanes a fire of prompts only (no lane decoding) carries,
     /// past which the engine holds no body for it (0: as many as
     /// `max_lanes`).
@@ -389,6 +395,7 @@ mod mixed_lanes {
                 max_page_refs: 0,
                 max_context: 0,
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
                 max_plane_readouts: 0,

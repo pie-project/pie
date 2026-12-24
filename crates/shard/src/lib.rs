@@ -1242,6 +1242,7 @@ mod tests {
                 max_page_refs: 256,
                 max_context: 2048,
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
                 max_plane_readouts: 0,

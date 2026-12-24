@@ -259,6 +259,7 @@ fn request_inner(
         // compositions it will be sent from them before its arm walk.
         steps: ::engine::StepRules {
             draft_depth: draft_depth_of(&meta),
+            period_us: poem::meta::period_us(&meta).unwrap_or(0),
             ..::engine::StepRules::runtime()
         },
         contract: None,
