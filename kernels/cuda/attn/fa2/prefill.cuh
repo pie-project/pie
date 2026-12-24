@@ -257,6 +257,24 @@ struct KernelTraits {
 #endif
 };
 
+// A head HELD wide, a multiple of 8 below its tile's: the columns past it are
+// zeroed as they load and left out of the store, so they add nothing.
+template <typename Tile, uint32_t HELD>
+struct NarrowHead : Tile {
+  static_assert(HELD % 8 == 0 && HELD < Tile::HEAD_DIM_VO && Tile::HEAD_DIM_QK == Tile::HEAD_DIM_VO &&
+                Tile::NUM_D_VO_TILES == 1 && sizeof(typename Tile::DTypeKV) == 2);
+};
+
+// The columns a narrow head holds of its tile; 0 of any other.
+template <typename KTraits>
+struct HeldColumns {
+  enum : uint32_t { value = 0 };
+};
+template <typename Tile, uint32_t HELD>
+struct HeldColumns<NarrowHead<Tile, HELD>> {
+  enum : uint32_t { value = HELD };
+};
+
 namespace {
 
 template <typename KTraits>
@@ -338,6 +356,12 @@ __device__ __forceinline__ void q_frag_apply_llama_rope_with_pos(T* x_first_half
   }
 }
 
+// Whether 16-byte column `col` of a tile's row is one its narrow head has.
+template <typename KTraits, typename DType>
+__device__ __forceinline__ constexpr bool holds_column(uint32_t col) {
+  return col * upcast_size<DType>() < HeldColumns<KTraits>::value;
+}
+
 template <bool produce_v, SharedMemFillMode fill_mode, typename KTraits>
 __device__ __forceinline__ void produce_kv(smem_t<KTraits::SWIZZLE_MODE_KV> smem,
                                            uint32_t* smem_offset, typename KTraits::DTypeKV** gptr,
@@ -366,6 +390,10 @@ __device__ __forceinline__ void produce_kv(smem_t<KTraits::SWIZZLE_MODE_KV> smem
 
         if constexpr (IS_FP4) {
           smem.template load_64b_async<fill_mode>(*smem_offset, *gptr, kv_idx < kv_len);
+        } else if constexpr (HeldColumns<KTraits>::value != 0) {
+          smem.template load_128b_async<SharedMemFillMode::kFillZero>(
+              *smem_offset, *gptr,
+              kv_idx < kv_len && holds_column<KTraits, DTypeKV>(j * 8 + lane_idx % 8));
         } else {
           smem.template load_128b_async<fill_mode>(*smem_offset, *gptr, kv_idx < kv_len);
         }
@@ -747,8 +775,14 @@ __device__ __forceinline__ void load_q_global_smem(
 #pragma unroll
         for (uint32_t mma_do = 0; mma_do < KTraits::NUM_MMA_D_QK / 4; ++mma_do) {
 
-          q_smem->template load_128b_async<SharedMemFillMode::kNoFill>(q_smem_offset_w, q_ptr,
-                                                                       q_idx < qo_upper_bound);
+          if constexpr (HeldColumns<KTraits>::value != 0) {
+            q_smem->template load_128b_async<SharedMemFillMode::kFillZero>(
+                q_smem_offset_w, q_ptr,
+                q_idx < qo_upper_bound && holds_column<KTraits, DTypeQ>(mma_do * 8 + lane_idx % 8));
+          } else {
+            q_smem->template load_128b_async<SharedMemFillMode::kNoFill>(q_smem_offset_w, q_ptr,
+                                                                         q_idx < qo_upper_bound);
+          }
           q_smem_offset_w = q_smem->template advance_offset_by_column<8>(q_smem_offset_w, mma_do);
           q_ptr += 8 * upcast_size<DTypeQ>();
         }
@@ -1814,7 +1848,12 @@ __device__ __forceinline__ void write_o_reg_gmem(
               o_ptr_base + q * o_stride_n + r * o_stride_h + (lane_idx % 8) * upcast_size<DTypeO>();
 #pragma unroll
           for (uint32_t mma_do = 0; mma_do < KTraits::NUM_MMA_D_VO_TILE / 4; ++mma_do) {
-            if (o_idx < qo_upper_bound) {
+            if constexpr (HeldColumns<KTraits>::value != 0) {
+              if (o_idx < qo_upper_bound &&
+                  holds_column<KTraits, DTypeO>(mma_do * 8 + lane_idx % 8)) {
+                o_smem->store_128b(o_smem_offset_w, o_ptr);
+              }
+            } else if (o_idx < qo_upper_bound) {
               o_smem->store_128b(o_smem_offset_w, o_ptr);
             }
             o_ptr += 8 * upcast_size<DTypeO>();
@@ -2003,7 +2042,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchPrefillWithRaggedKV
     const uint32_t qo_packed_idx_base =
         (qo_tile_idx * NUM_WARPS_Q + get_warp_idx_q<KTraits>(tid.y)) * NUM_MMA_Q * 16;
     smem_t<SWIZZLE_MODE_Q> qo_smem(smem_storage.q_smem);
-    const uint32_t o_stride_n = num_qo_heads * HEAD_DIM_VO, o_stride_h = HEAD_DIM_VO;
+    constexpr uint32_t HELD = HeldColumns<KTraits>::value != 0 ? HeldColumns<KTraits>::value : HEAD_DIM_VO;
+    const uint32_t o_stride_n = num_qo_heads * HELD, o_stride_h = HELD;
 
     DTypeQ* q_ptr_base =
         q + q_indptr[request_idx] * q_stride_n + kv_head_idx * group_size * q_stride_h;

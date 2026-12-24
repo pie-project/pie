@@ -1,6 +1,6 @@
 #![cfg(feature = "device")]
-//! An attention over groups at a head width the tiled kernel does not stamp
-//! (the general kernel's) answers its groups' rows and writes no other: the
+//! An attention over groups, on the scalar kernel (a head 36 wide) and on the
+//! tiled one (48), answers its groups' rows and writes no other: the
 //! rows of no group are another lane's, whose memory the carve may give it.
 //! A group with no keys lands zero.
 
@@ -61,19 +61,23 @@ fn on_device(device: &Context, head_dim: usize) {
         Tensor::new(buf.ptr(), rows as u32, width as u32, dtype)
     };
     let sm_scale = 1.0 / (head_dim as f32).sqrt();
-    ragged(
-        device.ctx(),
-        t(&d_q, ROWS, qw, Dtype::Bf16),
-        t(&d_k, KEYS, kw, Dtype::Bf16),
-        t(&d_v, KEYS, kw, Dtype::Bf16),
-        t(&d_qi, Q_INDPTR.len(), 1, Dtype::I32),
-        t(&d_ki, KV_INDPTR.len(), 1, Dtype::I32),
-        head_dim as u32,
-        sm_scale,
-        RaggedMask::None,
-        &mut t(&d_o, ROWS, qw, Dtype::Bf16),
-    )
-    .unwrap_or_else(|why| panic!("head {head_dim}: it launches: {why}"));
+    let attend = || {
+        ragged(
+            device.ctx(),
+            t(&d_q, ROWS, qw, Dtype::Bf16),
+            t(&d_k, KEYS, kw, Dtype::Bf16),
+            t(&d_v, KEYS, kw, Dtype::Bf16),
+            t(&d_qi, Q_INDPTR.len(), 1, Dtype::I32),
+            t(&d_ki, KV_INDPTR.len(), 1, Dtype::I32),
+            head_dim as u32,
+            sm_scale,
+            RaggedMask::None,
+            &mut t(&d_o, ROWS, qw, Dtype::Bf16),
+        )
+        .unwrap_or_else(|why| panic!("head {head_dim}: it launches: {why}"));
+    };
+    let _scratch = backend_cuda::sizing::laid(attend).expect("the schedule is laid");
+    attend();
     device.synchronize().expect("the stream drains");
     let mut raw = vec![0u8; ROWS * qw * 2];
     d_o.read(0, &mut raw).expect("it reads back");
