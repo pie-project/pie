@@ -246,6 +246,7 @@ fn refused_limits() -> SchedulerLimits {
         max_page_refs: 64,
         max_context: 0,
         prefill_rows: 0,
+        beside_rows: 0,
         prefill_lanes: 0,
         max_readouts: 0,
         readout_store: 0,

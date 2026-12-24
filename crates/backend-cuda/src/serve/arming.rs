@@ -578,6 +578,22 @@ impl Shell {
         Ok(())
     }
 
+    /// How long a prompt fire of `rows` rows of `class` takes on the device:
+    /// its second, the first making what it finds made.
+    pub(in crate::serve) fn time_prompt(
+        &mut self,
+        class: usize,
+        rows: u32,
+    ) -> Result<std::time::Duration> {
+        let lane = self.synthetic_lanes_with(&[(class, rows)], &[]);
+        self.fire_synthetic(&lane)?;
+        self.device.synchronize()?;
+        let started = std::time::Instant::now();
+        self.fire_synthetic(&lane)?;
+        self.device.synchronize()?;
+        Ok(started.elapsed())
+    }
+
     /// Deterministically resolves every instantiation reachable across the
     /// load's stated `(lanes, rung)` space and built-in fallback arms under
     /// `crate::sizing` (no GPU launches, no hardcoded kernel lists).

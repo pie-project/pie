@@ -1045,6 +1045,7 @@ impl Engine for Cuda {
                     .saturating_mul(shell.budget().max_lanes),
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
+                beside_rows: shell.beside_rows(),
                 prefill_lanes: shell.prefill_lanes(),
                 max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
                     .unwrap_or(u32::MAX),

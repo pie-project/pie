@@ -1256,6 +1256,7 @@ where
                     .submit_bound()
                     .and_then(|held| held.prefill_rows(paging.context()))
                     .unwrap_or(0),
+                beside_rows: 0,
                 prefill_lanes: 0,
                 max_readouts,
                 max_plane_readouts,

@@ -719,6 +719,7 @@ impl Engine for Xla {
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
+                beside_rows: 0,
                 prefill_lanes: shell.prefill_lanes(),
                 max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(&budget))
                     .unwrap_or(u32::MAX),
