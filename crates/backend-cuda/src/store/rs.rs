@@ -951,8 +951,9 @@ pub struct Predicate {
     at_indptr: u64,
     at_mask: u64,
     at_snap: Option<[u64; 3]>,
-    /// The lane bounds the last fire left nonzero, which the next fire that
-    /// takes no snapshot zeroes; a run of fires taking none stages nothing.
+    /// The lane bounds the fires since the last zeroing left nonzero, which
+    /// the next fire that takes no snapshot zeroes; a run of fires taking
+    /// none stages nothing.
     snap_dirty: usize,
     lanes: u32,
 }
@@ -1068,14 +1069,18 @@ impl Predicate {
             });
         }
         if !table.rows.is_empty() {
+            // A wider fire's bounds may stand past this one's: its last bound
+            // goes over them, so a lane past the fire's own lands nothing.
+            self.snap_dirty = self.snap_dirty.max(table.indptr.len());
+            let mut indptr = table.indptr.clone();
+            indptr.resize(self.snap_dirty, table.rows.len() as i32);
             for (at, values) in at_snap
                 .into_iter()
-                .zip([&table.indptr, &table.rows, &table.slots])
+                .zip([&indptr, &table.rows, &table.slots])
             {
                 let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
                 self.region.stage(stream, at, &bytes)?;
             }
-            self.snap_dirty = table.indptr.len();
         } else if self.snap_dirty > 0 {
             self.region
                 .stage(stream, at_snap[0], &vec![0u8; self.snap_dirty * 4])?;
@@ -1102,6 +1107,44 @@ mod tests {
     const HEADS: u64 = 4;
     const HEAD_DIM: u64 = 32;
     const PAGE: u32 = 16;
+
+    /// The bounds a fire of several lanes left in the snapshot table are
+    /// zeroed though a fire of fewer staged its own over the first of them: a
+    /// lane past those then lands nothing.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_narrow_fires_snapshot_leaves_no_wider_fires_bounds() {
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let device = crate::device::Context::bind(0, None).expect("a device");
+        let stream = device.stream();
+        let mut predicate = Predicate::reserve(8, true, 1).expect("reserved");
+        let span = Buffer::zeroed(predicate.bytes() as usize).expect("the span");
+        predicate.lay(span.ptr()).expect("laid");
+        let table = |lanes: i32| SnapTable {
+            indptr: (0..=lanes).collect(),
+            rows: vec![1; lanes as usize],
+            slots: vec![7; lanes as usize],
+        };
+        let mut staged = |table: &SnapTable| {
+            let planes = predicate.snapshots(stream, table).expect("staged");
+            crate::device::ctx::sync(stream).expect("landed");
+            let mut read = [0u8; 9 * 4];
+            (span.read(planes.indptr.ptr - span.ptr(), &mut read)).expect("read");
+            read.chunks(4)
+                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(staged(&table(4)), [0, 1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(staged(&table(1)), [0, 1, 1, 1, 1, 0, 0, 0, 0]);
+        let none = SnapTable {
+            indptr: vec![0; 5],
+            ..SnapTable::default()
+        };
+        assert_eq!(staged(&none), [0; 9]);
+    }
 
     /// Haru's extended run at a 60097-token top takes 6624 MiB once
     /// arming has fired it, the term no fit counted (the A40's ledger:
