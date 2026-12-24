@@ -22,6 +22,7 @@ mod a_device_open_keeps_the_process_signal_handlers;
 mod a_double_block_fires_two_streams_through_the_engine;
 mod a_padded_decode_leaves_another_lanes_state;
 mod a_parked_working_set_decodes_on_as_it_would_have;
+mod a_pooled_encoder_s_fire_lowers;
 mod a_prompt_length_reuses_its_programs;
 mod an_epilogue_agrees_with_the_host_interpreter;
 mod kernels_act;

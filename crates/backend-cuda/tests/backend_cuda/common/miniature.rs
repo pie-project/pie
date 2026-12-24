@@ -4,9 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-use backend_cuda::{Lane, Shell};
+#[cfg(feature = "cuda")]
+use backend_cuda::Lane;
+use backend_cuda::Shell;
+#[cfg(feature = "cuda")]
+use poem::Request;
 use poem::star::{Deploy, Program, Source};
-use poem::{Dtype, Platform, Request};
+use poem::{Dtype, Platform};
 use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
 use poem_ir::Trace;
@@ -149,6 +153,7 @@ pub fn load_with(
 
 /// One fire of `lanes` (a slot and its tokens each), each lane's last row
 /// of logits, every one finite.
+#[cfg(feature = "cuda")]
 pub fn fire(shell: &mut Shell, trace: &Trace, lanes: &[(u32, &[u32])]) -> Vec<Vec<f32>> {
     let lanes: Vec<Lane<'_>> = lanes
         .iter()
@@ -177,6 +182,7 @@ pub fn finite(out: &[Vec<f32>]) {
 
 /// How far `got` stands from `want`: the largest difference over the
 /// largest logit `want` answers.
+#[cfg(feature = "cuda")]
 pub fn drift(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len(), "one row of logits each");
     let scale = want.iter().fold(1e-3f32, |m, v| m.max(v.abs()));
@@ -188,6 +194,7 @@ pub fn drift(got: &[f32], want: &[f32]) -> f32 {
 }
 
 /// The decoded tokens a lane steps through: none a prompt holds.
+#[cfg(feature = "cuda")]
 pub fn steps(lane: u32, count: u32) -> Vec<u32> {
     (0..count).map(|k| 2000 + lane * 97 + k * 31).collect()
 }
@@ -195,6 +202,7 @@ pub fn steps(lane: u32, count: u32) -> Vec<u32> {
 /// Two lanes prefilled together and decoded `count` steps together; each
 /// step's logits then answer what a fresh prefill of the same prefix
 /// answers on `fresh`, within `tolerance`. Their worst drift.
+#[cfg(feature = "cuda")]
 pub fn decodes_as_it_prefills(
     shell: &mut Shell,
     trace: &Trace,

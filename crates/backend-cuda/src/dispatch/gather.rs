@@ -963,7 +963,6 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                // (ROCm ships no `gather.segment_pool` kernel)
                 Err(crate::kernels_cuda::Error::Unsupported {
                     op: "gather.segment_pool",
                 })

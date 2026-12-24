@@ -447,9 +447,12 @@ impl Dit {
                     out.resize(rows as usize, -1);
                     out
                 };
+                let mut lane_bounds = packed.lane_bounds.clone();
+                lane_bounds.resize(lane_count as usize, [0; 2]);
                 let bindings = PackingBindings {
                     group_indptr: inputs.i32s(handles, &lane_table(&packed.group_indptr), 1),
                     lane_indptr: inputs.i32s(handles, &lane_table(&packed.lane_indptr), 1),
+                    lane_bounds: inputs.i32s(handles, lane_bounds.as_flattened(), 2),
                     permutation: inputs.i32s(handles, &row_table(&packed.permutation), 1),
                 };
                 staged.bindings.packings.push((packing, bindings));
