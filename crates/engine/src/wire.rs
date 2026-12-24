@@ -287,10 +287,27 @@ pub enum PageKind {
     Record,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// What becomes of a page no fire reads when its device room is wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum UnpinMode {
+    /// Work set aside: moved to a tier below, never dropped.
     Preserve,
+    /// Idle cache: dropped ([`ShardEvent::EvictedDroppable`]).
     Droppable,
+    /// Idle cache its retention lets on the host: moved there where the
+    /// tier has room past what is set aside, else dropped as
+    /// [`UnpinMode::Droppable`] is, and dropped from there, the oldest
+    /// first, when the tier's room is wanted. An engine with no host tier
+    /// drops it.
+    Movable,
+}
+
+impl UnpinMode {
+    /// Whether the page is idle cache, which may be dropped.
+    #[must_use]
+    pub const fn is_idle(self) -> bool {
+        !matches!(self, UnpinMode::Preserve)
+    }
 }
 
 /// Static channel-holding policy advertised in [`ShardFacts`] (replaces per-channel RPCs).
