@@ -377,6 +377,34 @@ pub(crate) fn hybrid_facts() -> ChunkFacts {
     facts
 }
 
+/// Nine buffered rows a step of eight folds as it runs: a load of windowed
+/// layers alone reads them from the window buffer, so the step fits the rung
+/// of its own rows. A hybrid's recurrent layers replay them: they count.
+#[test]
+fn buffered_rows_a_step_folds_count_against_its_rung_only_where_replayed() {
+    use ::engine::{Attachments, StepComposition, StepFacts, StepRules, StepShapes};
+    for (mut facts, carried, rung) in [(windowed_facts(), 0, 8), (hybrid_facts(), 9, 16)] {
+        let (shared, stores) = stores_of(&facts);
+        let mut rs = stores.rs.lock().unwrap();
+        let ws = warm(&mut rs, 5);
+        let out = prepare_many(&mut rs, &[ws], &one(vec![0], 5..14, GroupFold::None), None);
+        settle(&mut rs, out.unwrap().txn);
+        let folding = one(vec![0], 14..22, GroupFold::Host(9));
+        let out = prepare_many(&mut rs, &[ws], &folding, None).unwrap();
+        let lanes = lanes_of(&out, &shared, &[(14, 8)], 5);
+        assert_eq!(lanes[0].window.unwrap().fold, ::engine::FoldLen::Host(9));
+
+        facts.act_chunks = vec![(8, 1), (16, 2)];
+        let facts = StepFacts::of(&facts, 1, 16, 0, Attachments::default());
+        let shapes = StepShapes::of(&StepRules::runtime(), &facts);
+        let step = StepComposition::of(&lanes);
+        assert_eq!(step.carried, carried);
+        let at = shapes.holds(&step).unwrap_or_else(|gap| panic!("{gap}"));
+        assert_eq!(shapes.shapes[at].rung, rung);
+        settle(&mut rs, out.txn);
+    }
+}
+
 fn hybrid_growth_facts() -> ChunkFacts {
     let mut facts = hybrid_facts();
     let state = facts
