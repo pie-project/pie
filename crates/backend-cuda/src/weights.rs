@@ -790,6 +790,9 @@ impl Weights {
                 "the weights landed in {} ms",
                 landing_started.elapsed().as_millis()
             );
+            // The landing's blobs freed, their pages go back now and the
+            // allocator holds none from here on.
+            engine::memory::return_freed_heap();
             // What this machine's landing measured, where it measured it
             // (every rate stated, none from the profile).
             let all = [
