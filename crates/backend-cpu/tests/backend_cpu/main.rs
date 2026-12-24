@@ -32,6 +32,7 @@ mod depth_anything2_reads_each_patch_at_its_own_position;
 mod each_resolution_shifted_schedule_is_diffusers;
 mod ernie5_s_fidelity_answers_its_reference;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
+mod hunyuan_video_s_guidance_is_its_release_s_bf16_product;
 mod qwen35_micro;
 mod schedule;
 mod sd35_s_clip_l_reads_out_its_rows_projected;
