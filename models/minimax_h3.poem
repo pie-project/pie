@@ -542,6 +542,11 @@ def minimax_h3(c):
                 "frame_period": c.frame_period,
                 "latent_period": c.latent_period,
                 "fps": c.fps,
+                # Its release plays at 24 a second alone ("Number of frames to
+                # generate, at the fixed 24 fps", diffusers@64e6f041
+                # modular_pipelines/minimax_h3/before_encoder.py:250); its sound's
+                # rows are counted at it (modular_pipeline.py:147).
+                "fps_rates": [c.fps],
                 "decode_frames": c.vae_clip,
                 "decode_pixels": c.vae_pixels,
                 "decode_streams": {"registers": c.vae_registers},

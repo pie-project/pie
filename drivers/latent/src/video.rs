@@ -485,6 +485,38 @@ pub fn within_decode(
     Ok(())
 }
 
+/// The rate a clip plays at: the request's, else its model's (`fps`),
+/// else [`DEFAULT_FPS`]. A release that plays at stated rates alone
+/// (`latent.fps_rates`) refuses another by name; one stating none takes
+/// any rate past 0.
+fn clip_fps(
+    asked: Option<f32>,
+    stated: Option<f32>,
+    rates: &[f32],
+) -> std::result::Result<f32, ApiError> {
+    if let Some(fps) = asked.filter(|fps| !rates.is_empty() && !rates.contains(fps)) {
+        let rates: Vec<String> = rates.iter().map(f32::to_string).collect();
+        return Err(invalid(
+            format!(
+                "this model plays its clips at {} fps alone, not {fps}",
+                rates.join(" or ")
+            ),
+            "fps",
+        ));
+    }
+    Ok(asked.or(stated).unwrap_or(DEFAULT_FPS))
+}
+
+/// The rates the model's release plays a clip at alone (`fps_rates`); none
+/// stated, any.
+fn stated_fps_rates() -> std::result::Result<Vec<f32>, String> {
+    let meta = inferlet::model::meta_value()?;
+    Ok((meta.get("latent").and_then(|l| l.get("fps_rates")))
+        .and_then(Value::as_array)
+        .map(|rates| rates.iter().filter_map(Value::as_f64).map(|r| r as f32).collect())
+        .unwrap_or_default())
+}
+
 /// What the clip is played at, as the model's latent states (`fps`).
 fn stated_fps() -> std::result::Result<Option<f32>, String> {
     let meta = inferlet::model::meta_value()?;
@@ -790,8 +822,9 @@ pub async fn generate(
         space.temporal_compression,
     );
     let (frames, lt) = grid.clip(req.frames)?;
-    let model_fps = stated_fps()?;
-    let fps = req.fps.or(model_fps).unwrap_or(DEFAULT_FPS);
+    // One rate the clip plays at, taken once: its `fps` input, its streams'
+    // rows and its MP4's all read it.
+    let fps = clip_fps(req.fps, stated_fps()?, &stated_fps_rates()?)?;
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
     let stated = sampling()?;
@@ -827,15 +860,14 @@ pub async fn generate(
 
     // The denoiser's streams that bind inputs, those it conditions on first;
     // a stream that reads a latent of its own is a sample ([`sample_of`]).
-    // A stream beside the clip is as long as the clip at the model's rate.
-    let model_fps = model_fps.unwrap_or(DEFAULT_FPS);
+    // A stream beside the clip is as long as the clip at its rate.
     let lay = |frames: u32, lt: u32, (lw, lh): (u32, u32)| {
         sampler::streams(|name, decl| {
             let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
                 .map(|i| (i.name.as_str(), i.axis, i.width))
                 .collect();
             let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
-            let rows = stated_stream_rows(name, frames, model_fps)?;
+            let rows = stated_stream_rows(name, frames, fps)?;
             sample_of(name, &inputs, &outputs, [lt, lh, lw], rows, BESIDE_A_CLIP)
         })
     };
@@ -919,7 +951,7 @@ pub async fn generate(
             cfg,
             guides: &guides,
             rescale: &rescale,
-            constants: Vec::new(),
+            constants: vec![("fps", fps)],
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -1019,7 +1051,7 @@ pub async fn generate(
             cfg,
             guides: &guides,
             rescale: &rescale,
-            constants: Vec::new(),
+            constants: vec![("fps", fps)],
             zeroed: Vec::new(),
         },
     )
@@ -1280,6 +1312,22 @@ mod tests {
         }
         let why = parse(&json!({"prompt": "x", "n": 2})).unwrap_err();
         assert_eq!(why.body["error"]["param"], "n");
+    }
+
+    #[test]
+    fn a_clip_plays_at_one_rate_its_release_takes() {
+        // A release stating no rates takes any; one asked for none plays at
+        // the model's, else the default.
+        assert_eq!(clip_fps(Some(30.0), Some(24.0), &[]).ok(), Some(30.0));
+        assert_eq!(clip_fps(None, Some(25.0), &[]).ok(), Some(25.0));
+        assert_eq!(clip_fps(None, None, &[]).ok(), Some(DEFAULT_FPS));
+        // A release playing at 24 alone (minimax_h3): 24 and none pass,
+        // another is the request's to fix.
+        assert_eq!(clip_fps(Some(24.0), Some(24.0), &[24.0]).ok(), Some(24.0));
+        assert_eq!(clip_fps(None, Some(24.0), &[24.0]).ok(), Some(24.0));
+        let why = clip_fps(Some(30.0), Some(24.0), &[24.0]).unwrap_err();
+        assert_eq!(why.body["error"]["param"], "fps");
+        assert!(why.body["error"]["message"].as_str().is_some_and(|m| m.contains("24 fps alone, not 30")));
     }
 
     #[test]
