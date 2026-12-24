@@ -511,6 +511,10 @@ pub struct Shell {
     /// The readout outputs' slice (`crate::rows::readout_slice`): its nodes
     /// in trace order, and the exports it lands.
     readout_slice: (Vec<usize>, Vec<usize>),
+    /// Each readout output no readout program reads again, by name, and why
+    /// (`crate::rows::readout_slice`, `crate::rows::cut_cover`): what a lane
+    /// reading every row of one is refused with.
+    readout_refused: Vec<(String, String)>,
     /// The readout program of each fire row count, traced once.
     readout_programs: std::collections::HashMap<u32, std::sync::Arc<crate::device::Program>>,
     /// The row counts of the warm ladder's fires that return the readout
@@ -1257,6 +1261,7 @@ impl Shell {
         });
         let adapter_fact = compiled.classes.adapter_fact(&corrected);
         let adapters = crate::adapter::Landings::default();
+        let mut readout_refused = Vec::new();
         let (readout_entries, readout_slice) = {
             let mut entries = Vec::new();
             let (mut nodes, mut covered) = (Vec::new(), Vec::new());
@@ -1288,11 +1293,14 @@ impl Shell {
                         }
                         covered.push(export);
                     }
-                    Err(why) => tracing::info!(
-                        output = %e.decl.name,
-                        %why,
-                        "xla readout: no lane reads every row of it"
-                    ),
+                    Err(why) => {
+                        tracing::info!(
+                            output = %e.decl.name,
+                            %why,
+                            "xla readout: no lane reads every row of it"
+                        );
+                        readout_refused.push((e.decl.name.clone(), why));
+                    }
                 }
             }
             nodes.sort_unstable();
@@ -1392,6 +1400,7 @@ impl Shell {
             packing_rowed,
             readout_entries,
             readout_slice,
+            readout_refused,
             readout_programs: std::collections::HashMap::new(),
             entry_rows: std::collections::BTreeSet::new(),
         })
@@ -2697,12 +2706,23 @@ impl Shell {
                     })
         };
         let every_row = lanes.iter().any(reads_again);
-        if every_row && (self.readout_slice.1.is_empty() || self.readout_store_rows().is_none()) {
+        if every_row && self.readout_store_rows().is_none() {
             return Err(Fault::Program {
                 at: "serve::readout_program",
-                why: "a lane reads every row of itself and this load reads no readout output \
-                      again (no readout store, or every readout output's slice writes a cache)"
-                    .into(),
+                why: "a lane reads every row of itself and this load lays no readout store".into(),
+            });
+        }
+        if every_row && self.readout_slice.1.is_empty() {
+            let why = (self.readout_refused.iter())
+                .map(|(name, why)| format!("`{name}`: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Fault::Program {
+                at: "serve::readout_program",
+                why: format!(
+                    "a lane reads every row of itself and this load reads no readout output \
+                     again: {why}"
+                ),
             });
         }
         let cut: Vec<Seated<'_>> = lanes
@@ -4163,12 +4183,13 @@ impl Shell {
                     && !self.readout_slice.1.contains(&plane.export)
             });
             if let Some(plane) = uncovered {
+                let name = &self.exports[plane.export].decl.name;
                 return Err(Fault::Program {
                     at: "serve::readout_program",
                     why: format!(
-                        "a lane reads every row of itself and this fire reads out `{}`, which no \
-                         readout program reads again (its slice writes a cache)",
-                        self.exports[plane.export].decl.name
+                        "a lane reads every row of itself and this fire reads out `{name}`, \
+                         which no readout program reads again: {}",
+                        self.readout_refusal(name)
                     ),
                 });
             }
@@ -4729,6 +4750,13 @@ impl Shell {
             })?;
         }
         Ok(tracer.finish(&[]))
+    }
+
+    /// Why no readout program reads output `name` again.
+    fn readout_refusal(&self, name: &str) -> &str {
+        (self.readout_refused.iter())
+            .find(|(refused, _)| refused == name)
+            .map_or("the load traced no slice of it", |(_, why)| why.as_str())
     }
 
     /// Lays the readout program of every row count a laid fire returns the
