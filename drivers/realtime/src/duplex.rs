@@ -6,7 +6,7 @@
 //! The model stays a frame ahead of the user. A frame is one fire (the
 //! `frame` reading): the user's samples encoded, the row, the next latent
 //! drawn and decoded. The prompt is rows of the `duplex` reading but its
-//! last, a `frame` that hears nothing and says the first.
+//! last, a `first`, which says the first frame.
 
 use crate::draw::{DryState, Rng, TextDraw, bf16, text};
 use crate::meta::{Card, Duplex, Reference, Sampling};
@@ -114,17 +114,9 @@ pub struct Rows<'a> {
     pub user_mask: &'a [f32],
 }
 
-/// A stream's part of a row: its latent, `[1, width]`, where it has one.
-pub type Part<'a> = Option<&'a Channel>;
-
-/// The row that says a frame.
+/// What a row that says a frame reads beside its streams.
 pub struct Row<'a> {
     pub token: u32,
-    pub model: Part<'a>,
-    /// The user's samples, where the row hears any.
-    pub heard: Option<&'a [f32]>,
-    /// The user's latent, or, of what is heard, its offset from the mean.
-    pub user: Option<&'a [f32]>,
     /// What the frame's latent is drawn from.
     pub noise: &'a [f32],
     pub guidance: f32,
@@ -133,6 +125,7 @@ pub struct Row<'a> {
 /// The trunk's state over the conversation's rows, and both audio streams'.
 pub struct Trunk {
     lane: Lane,
+    first: Lane,
     frame: Lane,
     pub ws: WorkingSet,
     rows: u32,
@@ -147,6 +140,7 @@ impl Trunk {
             latent: lane.input("model_latent")? as usize,
             vocab: lane.output("logits")?,
             lane,
+            first: Lane::of("first")?,
             frame: Lane::of("frame")?,
             ws: WorkingSet::new(),
             rows: 0,
@@ -182,41 +176,73 @@ impl Trunk {
         Ok(())
     }
 
-    /// `row` read and the frame after it said, of `samples`: its logits and
-    /// its samples for the host, and its latent, `[1, width]`, for the row
-    /// after. (A process keeps the channels it makes until it lets them go:
-    /// a fire's inputs once it is on its way, `row.model` among them.)
-    pub fn frame(&mut self, row: &Row<'_>, samples: usize, on: &Pipeline) -> Result<Said> {
+    /// The prompt's last row read and the first frame said, of `samples`:
+    /// `model` and `user`, each stream's latent where the row carries it.
+    pub fn first(
+        &mut self,
+        row: &Row<'_>,
+        model: Option<&[f32]>,
+        user: Option<&[f32]>,
+        samples: usize,
+        on: &Pipeline,
+    ) -> Result<Said> {
+        let l = self.latent as u32;
+        let zero = vec![0.0; self.latent];
+        let latent = |x: Option<&[f32]>| Channel::from_shaped([1, l], x.unwrap_or(&zero));
+        let mask = |x: Option<&[f32]>| Channel::from_shaped([1, 1], &[f32::from(x.is_some())][..]);
+        let inputs = vec![
+            ("draw", Channel::from_shaped([1, 1, 1, l], row.noise)),
+            ("model_latent", latent(model)),
+            ("model_mask", mask(model)),
+            ("user_latent", latent(user)),
+            ("user_mask", mask(user)),
+        ];
+        self.say(true, row, inputs, samples, on)
+    }
+
+    /// `heard`, the user's samples, read with the frame the model said last
+    /// (its latent, `model`), and the next said. `offset`: the heard
+    /// latent's draw about its mean.
+    pub fn frame(
+        &mut self,
+        row: &Row<'_>,
+        model: Channel,
+        heard: &[f32],
+        offset: &[f32],
+        on: &Pipeline,
+    ) -> Result<Said> {
+        let (l, n) = (self.latent as u32, heard.len() as u32);
+        let inputs = vec![
+            ("waveform", Channel::from_shaped([n, 1, 1, 1], heard)),
+            ("offset", Channel::from_shaped([1, l], offset)),
+            ("model_latent", model),
+            ("noise", Channel::from_shaped([1, l], row.noise)),
+        ];
+        self.say(false, row, inputs, heard.len(), on)
+    }
+
+    /// `row` read by its reading with `inputs`, and the frame after it said:
+    /// its logits and its samples for the host, and its latent, `[1, width]`,
+    /// for the row after. (A process keeps the channels it makes until it
+    /// lets them go: a fire's inputs once it is on its way.)
+    fn say(
+        &mut self,
+        first: bool,
+        row: &Row<'_>,
+        mut inputs: Vec<(&str, Channel)>,
+        samples: usize,
+        on: &Pipeline,
+    ) -> Result<Said> {
         let (at, l, n) = (self.rows, self.latent as u32, samples as u32);
         self.ws.reserve(at + 1)?;
-        let pass = self.frame.pass()?;
+        let lane = if first { &self.first } else { &self.frame };
+        let pass = lane.pass()?;
         let (token, ends) = (Channel::from([row.token as i32]), Channel::from([0u32, 1]));
         pass.embed(&token, &ends)?;
-        let silence = vec![0.0; samples];
-        let samples = Channel::from_shaped([n, 1, 1, 1], row.heard.unwrap_or(&silence));
-        pass.input(0, "waveform", &samples)?;
-        let zero = vec![0.0; self.latent];
-        let latent = |x: &[f32]| Channel::from_shaped([1, l], x);
-        let model = (row.model.copied()).unwrap_or_else(|| latent(&zero));
-        let mut bound = vec![token, ends, samples, model];
-        pass.input(0, "model_latent", &model)?;
-        for (name, x) in [
-            ("user_latent", row.user.unwrap_or(&zero)),
-            ("noise", row.noise),
-        ] {
-            let x = latent(x);
-            pass.input(0, name, &x)?;
-            bound.push(x);
-        }
-        for (name, x) in [
-            ("hears", f32::from(row.heard.is_some())),
-            ("model_mask", f32::from(row.model.is_some())),
-            ("user_mask", f32::from(row.user.is_some())),
-            ("guidance", row.guidance),
-        ] {
-            let x = Channel::from_shaped([1, 1], &[x][..]);
-            pass.input(0, name, &x)?;
-            bound.push(x);
+        let guidance = Channel::from_shaped([1, 1], &[row.guidance][..]);
+        inputs.push(("guidance", guidance));
+        for (name, x) in &inputs {
+            pass.input(0, name, x)?;
         }
         let slots = Channel::from([at]);
         let kv_len = Channel::from([at + 1]);
@@ -230,7 +256,6 @@ impl Trunk {
         pass.state(&[&self.ws], geometry)?;
         let last = Channel::from([0u32]);
         pass.readout(&last)?;
-        bound.extend([slots, kv_len, last]);
         let said = Said {
             logits: Channel::new([self.vocab], dtype::f32),
             latent: Channel::new([1, l], dtype::f32).queued(),
@@ -241,8 +266,9 @@ impl Trunk {
             said.latent.put(intrinsics::output_rows(0, "latent", 1));
             said.audio.put(intrinsics::output_rows(0, "waveform", n));
         });
-        self.frame.fire(&pass, on)?;
-        bound.into_iter().for_each(Channel::release);
+        lane.fire(&pass, on)?;
+        let bound = [token, ends, slots, kv_len, last];
+        (inputs.into_iter().map(|(_, x)| x).chain(bound)).for_each(Channel::release);
         self.rows = at + 1;
         Ok(said)
     }
@@ -402,16 +428,14 @@ impl Conversation {
             self.trunk.read(&rows, &self.on)?;
         }
         let noise = self.rng.normals_bf16(l);
-        let model = Channel::from_shaped([1, l as u32], &model[last * l..]);
         let row = Row {
             token: tokens[last],
-            model: (last >= card).then_some(&model),
-            heard: None,
-            user: (last >= spoken).then_some(&user[last * l..]),
             noise: &noise,
             guidance: self.sampling.guidance,
         };
-        let said = self.trunk.frame(&row, fs, &self.on)?;
+        let model = (last >= card).then_some(&model[last * l..]);
+        let user = (last >= spoken).then_some(&user[last * l..]);
+        let said = self.trunk.first(&row, model, user, fs, &self.on)?;
         self.say(said).await
     }
 
@@ -428,13 +452,10 @@ impl Conversation {
         let model = self.latent.take().ok_or("the conversation is not open")?;
         let row = Row {
             token: self.token,
-            model: Some(&model),
-            heard: Some(user),
-            user: Some(&offset),
             noise: &noise,
             guidance: self.sampling.guidance,
         };
-        let said = self.trunk.frame(&row, self.d.frame_samples, &self.on)?;
+        let said = self.trunk.frame(&row, model, user, &offset, &self.on)?;
         self.say(said).await
     }
 
