@@ -1767,6 +1767,15 @@ fn reencoded_from_block(
 ) -> Result<Vec<TensorContract>, Error> {
     let bf16 = encoding(Dtype::Bf16);
     let want = grouped(w);
+    // Where some of the blocks are `w`'s own codes, the others would have it
+    // quantized again: one bank of two formats is refused by name.
+    for part in values.sources() {
+        if let (Encoding::Quant(from), Encoding::Quant(to)) = (stored_encoding(src, part)?, &want)
+            && from.splits_to(to)
+        {
+            agreed(src, &w.name, &values)?;
+        }
+    }
     let mut tensors = Vec::new();
     let values = match over_decoded(src, w, values, &mut tensors)? {
         Expr::Out(decoded) => decoded,
@@ -1809,14 +1818,15 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         })?,
         Encoding::Raw(_) => false,
     };
-    // Blocks that are `w`'s codes and gains interleaved (GGUF's Q4_0 for
-    // i4g32) are moved whole and split as they land, every weight kept.
+    // Blocks that are `w`'s codes and factors interleaved (GGUF's Q4_0 for
+    // i4g32, its Q4_1 for u4g32) are moved whole and split as they land, every
+    // code kept.
     let split = match &want {
         Encoding::Quant(to) => expr.sources().into_iter().try_fold(true, |all, part| {
             Ok::<bool, Error>(
                 all && matches!(
                     stored_encoding(src, part)?,
-                    Encoding::Quant(from) if from.scheme.splits_to(to.scheme)
+                    Encoding::Quant(from) if from.splits_to(to)
                 ),
             )
         })?,
@@ -2037,7 +2047,7 @@ fn planes(
         // transcodes the block bytes, no decode to fp and no re-encode.
         if let (Encoding::Quant(stored), Encoding::Quant(want)) =
             (stored_encoding(src, &from)?, encoding(w.dtype))
-            && (stored.scheme.transcodes_to(want.scheme) || stored.scheme.splits_to(want.scheme))
+            && (stored.scheme.transcodes_to(want.scheme) || stored.splits_to(&want))
         {
             return Ok(vec![copy(src, w, from)?]);
         }
@@ -2102,9 +2112,13 @@ fn planes_fused(
         // Native pass-through of fused self-contained blocks: when every leg is
         // already stored as exactly the declared scheme (e.g. PTQ1_0), concatenate
         // the raw block bytes along the row axis — no decode, no re-encode.
+        // Blocks of its codes and factors interleaved are split as they land.
         let want = encoding(w.dtype);
         if parts.iter().try_fold(true, |all, part| {
-            Ok::<bool, Error>(all && stored_encoding(src, part)? == want)
+            let stored = stored_encoding(src, part)?;
+            let splits = matches!((&stored, &want), (Encoding::Quant(from), Encoding::Quant(to))
+                if from.splits_to(to));
+            Ok::<bool, Error>(all && (stored == want || splits))
         })? {
             return Ok(vec![fused(src, w, parts)?]);
         }
@@ -3946,6 +3960,14 @@ pub(crate) fn stored_type(src: &ztensor::Source, name: &str) -> Result<Dtype, Er
                         .and_then(|f| Dtype::of_fmt(&f))
                         .filter(|d| names_a_plane(*d))
                 })
+                // Blocks of a dtype's codes and their factors interleaved (Q4_1's,
+                // u4g32's) are held at it, split on read.
+                .or_else(|| {
+                    Dtype::ALL
+                        .into_iter()
+                        .filter(|d| names_a_plane(*d) && !d.placed())
+                        .find(|d| matches!(encoding(*d), Encoding::Quant(q) if spec.splits_to(&q)))
+                })
                 // Blocks holding a dtype's weights in another layout (TQ1_0's
                 // halves are PTQ1_0 blocks) are held at it, transcoded on read.
                 .or_else(|| {
@@ -4000,11 +4022,9 @@ fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<
         (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.transcodes_to(w.scheme) => {
             Ok(expr.cast(want.clone()))
         }
-        // A block of codes and their gain interleaved (Q4_0 for i4g32) is
+        // A block of codes and their factors interleaved (Q4_0 for i4g32) is
         // split: its numbers land as they are, in planes of their own.
-        (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.splits_to(w.scheme) => {
-            Ok(expr.cast(want.clone()))
-        }
+        (Encoding::Quant(s), Encoding::Quant(w)) if s.splits_to(w) => Ok(expr.cast(want.clone())),
         (Encoding::Quant(_), Encoding::Quant(_)) => Err(Error::Incompatible {
             name: name.to_string(),
             stored: stored.clone(),
@@ -4544,6 +4564,25 @@ mod tests {
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
         every_joined_leg_s_input_scale_is_consulted();
+        a_bank_of_two_block_formats_is_refused_by_name();
+    }
+
+    fn a_bank_of_two_block_formats_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let shape = [ROWS as i64, 256];
+        let src = blocks(
+            dir.path(),
+            &[
+                ("expert.0", shape, QuantScheme::GgufQ4_1),
+                ("expert.1", shape, QuantScheme::GgufQ4_0),
+            ],
+        );
+        let bank = Expr::concat(0, vec![Expr::src("expert.0"), Expr::src("expert.1")]);
+        let w = Weight::sym("bank", [2 * ROWS, 256], Dtype::U4g32);
+        let why = computed(&src, &w, bank).expect_err("one bank, two formats");
+        for named in ["`expert.0`", "`expert.1`"] {
+            assert!(why.to_string().contains(named), "{why}");
+        }
     }
 
     /// Each leg's static input scale an import compares is consulted,
@@ -4977,7 +5016,7 @@ mod tests {
         assert_eq!((scales[0], scales[scales.len() - 1]), (0x39, 0x3a));
     }
 
-    /// A container of K-quant blocks, `(name, [rows, cols], scheme)`.
+    /// A container of GGUF blocks, `(name, [rows, cols], scheme)`.
     fn blocks(dir: &std::path::Path, tensors: &[(&str, [i64; 2], QuantScheme)]) -> ztensor::Source {
         use checkpoint::types::{TensorDecl, TensorId};
         let path = dir.join("blocks.zt");
@@ -4999,7 +5038,8 @@ mod tests {
                 visibility: Visibility::default(),
             };
             let block = match scheme {
-                QuantScheme::GgufQ4K => 144,
+                QuantScheme::GgufQ4K | QuantScheme::GgufQ4_0 => 144,
+                QuantScheme::GgufQ4_1 => 160,
                 _ => 210,
             };
             let bytes = vec![0u8; (shape[0] * shape[1] / 256) as usize * block];
