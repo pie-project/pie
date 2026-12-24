@@ -69,8 +69,7 @@ A request's `body` comes whole (`req.json().await`, `req.body.whole().await`)
 or as its client sends it (`req.body.next().await`). A WebSocket is a request
 too: `req.websocket` says so, and a response opened with status 101 accepts
 it. What a side has not read holds the other back, 4 MiB at each hop; a
-request that passes nothing either way for the gateway's `idle_secs` (300)
-is ended.
+request that passes nothing either way for 300 s is ended.
 
 ## A live conversation
 
