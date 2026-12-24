@@ -20,5 +20,6 @@ mod memory_mount;
 mod release;
 mod serving_artifact;
 mod storage_compiler;
+mod two_computed_halves_interleave_a_block_at_a_time;
 mod ztensor_convert;
 mod ztensor_roundtrip;
