@@ -45,6 +45,11 @@ pub struct Config {
     /// Unset, it is this host's address on the route to the controller.
     #[serde(default)]
     pub advertise: Option<IpAddr>,
+    /// Seconds a request whose body comes as a stream (a WebSocket, or a
+    /// body of no stated length) may pass nothing either way before it is
+    /// ended.
+    #[serde(default = "default_idle_secs")]
+    pub idle_secs: u64,
 }
 
 fn default_listen() -> SocketAddr {
@@ -52,6 +57,9 @@ fn default_listen() -> SocketAddr {
 }
 fn default_worker_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8081))
+}
+fn default_idle_secs() -> u64 {
+    300
 }
 fn default_controller() -> String {
     "127.0.0.1:7000".to_string()
@@ -64,6 +72,7 @@ impl Default for Config {
             worker_listen: default_worker_listen(),
             controller: default_controller(),
             advertise: None,
+            idle_secs: default_idle_secs(),
         }
     }
 }
@@ -84,6 +93,8 @@ pub struct GatewayState {
     pub blobs: Arc<GatewayOriginStore>,
     /// The routing table, for what model a request is for.
     pub routing: RoutingHandle,
+    /// How long a streamed request may pass nothing either way.
+    pub idle: std::time::Duration,
 }
 
 struct RouteBackend {
@@ -216,6 +227,20 @@ impl TurnRouter for RouteBackend {
             router.dispatched(req, worker);
         }
         Ok(worker)
+    }
+
+    async fn feed(
+        &self,
+        worker: WorkerId,
+        req: ReqId,
+        part: client::BodyPart,
+    ) -> std::result::Result<(), String> {
+        let gone = || "the worker serving this request went away".to_string();
+        let client = self.workers.client(worker).ok_or_else(gone)?;
+        client
+            .feed(fabric::gateway::until_link_lost(), req, part)
+            .await
+            .map_err(|_| gone())?
     }
 
     async fn cancel(&self, worker: WorkerId, req: ReqId) {
@@ -492,6 +517,7 @@ pub async fn bind<C: GatewayControl>(config: Config, control: C) -> Result<Gatew
         router,
         blobs: blobs.clone(),
         routing,
+        idle: std::time::Duration::from_secs(config.idle_secs),
     };
 
     let worker_server = worker::serve(config.worker_listen, sessions, workers)

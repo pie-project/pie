@@ -919,8 +919,24 @@ impl Session {
             .await;
             return;
         };
+        use crate::inferlet::host::serve::Arriving;
+        let websocket = matches!(
+            body,
+            client::ServeBody::Open {
+                websocket: true,
+                ..
+            }
+        );
         let body = match body {
-            client::ServeBody::Inline(bytes) => Bytes::from(bytes.into_vec()),
+            client::ServeBody::Inline(bytes) => Arriving::Whole(bytes.into_vec().into()),
+            client::ServeBody::Open { id, .. } => match super::body::BodyOut::take(id) {
+                Some(body) => Arriving::Open(body),
+                None => {
+                    self.send_response(corr_id, false, "the request's body is gone".to_string())
+                        .await;
+                    return;
+                }
+            },
             client::ServeBody::Blob { hash, .. } => {
                 self.send_response(
                     corr_id,
@@ -950,6 +966,7 @@ impl Session {
                 path,
                 query,
                 headers,
+                websocket,
                 body,
             },
             args: mount.args.to_string(),
@@ -977,6 +994,7 @@ impl Session {
         // session that can take no more of it ends the driver.
         let out = self.out_tx.clone();
         let serving = self.serving.clone();
+        let room = super::unsent::Room::open(self.id, corr_id);
         crate::rt::spawn(async move {
             let gone = || {
                 let ours = {
@@ -1009,27 +1027,23 @@ impl Session {
                         },
                         false,
                     ),
-                    ServeEvent::Chunk(data) => {
+                    ServeEvent::Chunk { data, text } => {
                         // Each chunk fits a link frame with room to spare.
                         let mut rest = data;
-                        while rest.len() > SERVE_CHUNK_MAX {
-                            let part = rest.split_to(SERVE_CHUNK_MAX);
+                        while !rest.is_empty() {
+                            let part = rest.split_to(rest.len().min(SERVE_CHUNK_MAX));
                             let chunk = ServerMessage::ServeChunk {
                                 corr_id,
                                 data: part.to_vec(),
+                                text,
+                                more: !rest.is_empty(),
                             };
-                            if out.send(chunk).await.is_err() {
+                            if !room.take(part.len()).await || out.send(chunk).await.is_err() {
                                 gone();
                                 return;
                             }
                         }
-                        (
-                            ServerMessage::ServeChunk {
-                                corr_id,
-                                data: rest.to_vec(),
-                            },
-                            false,
-                        )
+                        continue;
                     }
                     ServeEvent::End => (ServerMessage::ServeEnd { corr_id }, true),
                     ServeEvent::Abort => (
@@ -1165,6 +1179,8 @@ fn answered(corr_id: u32, status: u16, content_type: &str, body: String) -> Vec<
         ServerMessage::ServeChunk {
             corr_id,
             data: body.into_bytes(),
+            text: false,
+            more: false,
         },
         ServerMessage::ServeEnd { corr_id },
     ]
@@ -1186,6 +1202,8 @@ impl Session {
             ServerMessage::ServeChunk {
                 corr_id,
                 data: text.into_bytes(),
+                text: false,
+                more: false,
             },
             ServerMessage::ServeEnd { corr_id },
         ] {

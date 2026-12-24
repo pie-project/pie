@@ -41,7 +41,7 @@ async fn serve(
     req: inferlet::Request,
     args: Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let incoming = Incoming::of(&req)?;
+    let incoming = Incoming::of(&req).await?;
     let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
     let rule = Rule::of_meta(&meta).map_err(ApiError::openai_server)?;
     if incoming.path.trim_end_matches('/') == RERANK {

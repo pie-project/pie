@@ -37,6 +37,10 @@ pub trait GatewayInbound {
 pub trait WorkerControl {
     async fn dispatch(req: Request) -> Accepted;
 
+    /// The next of the request's open body, answered once the worker has
+    /// room for it, or with why it takes no more.
+    async fn feed(req_id: ReqId, part: client::BodyPart) -> Result<(), String>;
+
     async fn cancel(req_id: ReqId);
 
     /// The workers the request's process may prefill on, best first, from

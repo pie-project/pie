@@ -6,10 +6,16 @@
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::blob::Blob;
 use crate::inferlet::host::pie;
+use crate::inferlet::host::session::idle_while;
+use crate::server::body::BodyOut;
 use anyhow::Result;
 use bytes::Bytes;
+use client::message::BodyPart;
+use pie::inferlet::serve::Message;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::Sender;
-use wasmtime::component::Resource;
+use wasmtime::component::{Accessor, HasSelf, Resource};
 use wasmtime_wasi::WasiView;
 
 /// What a served request's client is sent, in order: one head, its body's
@@ -20,7 +26,10 @@ pub enum ServeEvent {
         status: u16,
         headers: Vec<(String, String)>,
     },
-    Chunk(Bytes),
+    Chunk {
+        data: Bytes,
+        text: bool,
+    },
     End,
     Abort,
 }
@@ -31,6 +40,55 @@ pub type ServeSink = Sender<ServeEvent>;
 
 /// How many events a served response holds unsent before its driver waits.
 pub const SERVE_EVENTS_HELD: usize = 16;
+
+/// The most bytes [`HostBody::whole`] gathers: a request's largest.
+///
+/// [`HostBody::whole`]: pie::inferlet::serve::HostBody
+const WHOLE_MAX: usize = 64 << 20;
+
+/// A request's body as the driver is handed it: here already, or to come.
+pub(crate) enum Arriving {
+    Whole(Bytes),
+    Open(BodyOut),
+}
+
+/// A request's body, read by its driver.
+pub struct Body {
+    left: Arc<Mutex<Arriving>>,
+    content_type: String,
+}
+
+impl Body {
+    pub(crate) fn new(body: Arriving, content_type: String) -> Body {
+        Body {
+            left: Arc::new(Mutex::new(body)),
+            content_type,
+        }
+    }
+}
+
+impl Arriving {
+    async fn next(&mut self) -> Option<Message> {
+        match self {
+            Arriving::Whole(bytes) => {
+                let bytes = std::mem::take(bytes);
+                (!bytes.is_empty()).then(|| Message::Binary(bytes.to_vec()))
+            }
+            Arriving::Open(body) => body.next().await.map(|part| match part {
+                BodyPart::Text(text) => Message::Text(text),
+                BodyPart::Binary(bytes) => Message::Binary(bytes.into_vec()),
+                BodyPart::End => Message::Binary(Vec::new()),
+            }),
+        }
+    }
+
+    async fn whole(&mut self) -> Result<Bytes, String> {
+        match self {
+            Arriving::Whole(bytes) => Ok(std::mem::take(bytes)),
+            Arriving::Open(body) => body.whole(WHOLE_MAX).await,
+        }
+    }
+}
 
 /// A whole response, or the end of a streamed one.
 #[derive(Debug)]
@@ -60,7 +118,12 @@ impl Response {
         {
             let _ = sink.send(ServeEvent::Head { status, headers }).await;
             if !body.is_empty() {
-                let _ = sink.send(ServeEvent::Chunk(body)).await;
+                let _ = sink
+                    .send(ServeEvent::Chunk {
+                        data: body,
+                        text: false,
+                    })
+                    .await;
             }
         }
         let _ = sink.send(ServeEvent::End).await;
@@ -88,6 +151,57 @@ fn refuse_whole_after_stream(ctx: &ProcessCtx) -> Result<()> {
 }
 
 impl pie::inferlet::serve::Host for ProcessCtx {}
+
+impl pie::inferlet::serve::HostBody for ProcessCtx {
+    async fn drop(&mut self, this: Resource<Body>) -> Result<()> {
+        self.ctx().table.delete(this)?;
+        Ok(())
+    }
+}
+
+impl pie::inferlet::serve::HostBodyWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
+    async fn next(
+        accessor: &Accessor<ProcessCtx, Self>,
+        this: Resource<Body>,
+    ) -> Result<Option<Message>> {
+        let (pid, left) = accessor.with(|mut access| {
+            let ctx = access.get();
+            let left = ctx.ctx().table.get(&this)?.left.clone();
+            anyhow::Ok((ctx.id(), left))
+        })?;
+        Ok(idle_while(pid, async { left.lock().await.next().await }).await)
+    }
+
+    async fn whole(
+        accessor: &Accessor<ProcessCtx, Self>,
+        this: Resource<Body>,
+    ) -> Result<Result<Resource<Blob>, String>> {
+        let (pid, left, content_type) = accessor.with(|mut access| {
+            let ctx = access.get();
+            let body = ctx.ctx().table.get(&this)?;
+            let (left, content_type) = (body.left.clone(), body.content_type.clone());
+            anyhow::Ok((ctx.id(), left, content_type))
+        })?;
+        match idle_while(pid, async { left.lock().await.whole().await }).await {
+            Ok(bytes) => Ok(Ok(accessor.with(|mut access| {
+                (access.get().ctx().table).push(Blob::new(bytes, content_type))
+            })?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+}
+
+impl pie::inferlet::serve::HostBodyStreamWithStore<ProcessCtx> for HasSelf<ProcessCtx> {
+    async fn ready(accessor: &Accessor<ProcessCtx, Self>, _: Resource<BodyStream>) -> Result<()> {
+        let sink = accessor.with(|mut access| access.get().serve_sink().cloned());
+        if let Some(sink) = sink
+            && sink.reserve().await.is_err()
+        {
+            anyhow::bail!("the served request's client is gone");
+        }
+        Ok(())
+    }
+}
 
 impl pie::inferlet::serve::HostResponse for ProcessCtx {
     async fn bytes(
@@ -147,14 +261,15 @@ impl pie::inferlet::serve::HostBodyStream for ProcessCtx {
         Ok(Ok(self.ctx().table.push(BodyStream)?))
     }
 
-    async fn write(&mut self, this: Resource<BodyStream>, chunk: Vec<u8>) -> Result<()> {
+    async fn write(&mut self, this: Resource<BodyStream>, message: Message) -> Result<()> {
         self.ctx().table.get(&this)?;
-        if !chunk.is_empty() {
-            send_served(
-                self.serve_sink().cloned(),
-                ServeEvent::Chunk(Bytes::from(chunk)),
-            )
-            .await?;
+        let (data, text) = match message {
+            Message::Text(text) => (Bytes::from(text), true),
+            Message::Binary(bytes) => (Bytes::from(bytes), false),
+        };
+        if !data.is_empty() {
+            let chunk = ServeEvent::Chunk { data, text };
+            send_served(self.serve_sink().cloned(), chunk).await?;
         }
         Ok(())
     }
@@ -167,7 +282,8 @@ impl pie::inferlet::serve::HostBodyStream for ProcessCtx {
         self.ctx().table.get(&this)?;
         let data = self.ctx().table.get(&chunk)?.data.clone();
         if !data.is_empty() {
-            send_served(self.serve_sink().cloned(), ServeEvent::Chunk(data)).await?;
+            let chunk = ServeEvent::Chunk { data, text: false };
+            send_served(self.serve_sink().cloned(), chunk).await?;
         }
         Ok(())
     }

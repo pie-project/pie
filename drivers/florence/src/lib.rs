@@ -36,7 +36,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let (mut call, florence) = compat::turn::open(&req, &args, true, Florence::load)?;
+    let (mut call, florence) = compat::turn::open(&req, &args, true, Florence::load).await?;
     let ask = Ask::of(&call.req)
         .map_err(|why| -> inferlet::Response { call.protocol.invalid(why).into() })?;
     let max_tokens = call.req.max_tokens;
