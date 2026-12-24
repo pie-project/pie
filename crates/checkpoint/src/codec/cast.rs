@@ -80,7 +80,7 @@ pub fn decode_values(bytes: &[u8], dtype: DType) -> Result<Vec<f64>, Error> {
                 | DType::Ptq1_0 => {
                     return Err(invalid("host Cast does not implement the sub-byte codes"));
                 }
-                DType::U8g64 => {
+                DType::U8g64 | DType::U8g32 => {
                     return Err(invalid(
                         "host Cast does not implement affine codes: an U8g64 byte means \
                          nothing without its group's scale and offset",
@@ -143,7 +143,7 @@ pub fn encode_values(values: &[f64], dtype: DType) -> Result<Vec<u8>, Error> {
             | DType::Ptq1_0 => {
                 return Err(invalid("host Cast does not implement the sub-byte codes"));
             }
-            DType::U8g64 => {
+            DType::U8g64 | DType::U8g32 => {
                 return Err(invalid(
                     "host Cast does not encode to affine codes: choosing an U8g64 byte \
                      is a quantization, which picks the group's scale and offset too",

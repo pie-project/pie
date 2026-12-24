@@ -1395,6 +1395,7 @@ fn claim_kind(dtype: Dtype) -> Kind {
         | Dtype::E4m3tensor
         | Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::I4g32
         | Dtype::I8g32
@@ -1412,7 +1413,7 @@ fn group_of(dtype: Dtype) -> u32 {
         Dtype::Nvfp4 => 16,
         Dtype::E4m3tensor => 1,
         Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 | Dtype::U4g64tiled => 64,
-        Dtype::U4g32 | Dtype::U2g32 | Dtype::I4g32 | Dtype::I8g32 => 32,
+        Dtype::U8g32 | Dtype::U4g32 | Dtype::U2g32 | Dtype::I4g32 | Dtype::I8g32 => 32,
         Dtype::U2g128 | Dtype::E4m3tile128 | Dtype::E4m3g128 => 128,
         other => panic!("`{other:?}` blocks no axis; only a packed bank has groups"),
     }
@@ -1449,6 +1450,7 @@ fn claim(w: &Weight, tp: u32) -> Claim {
         | Dtype::E4m3tensor
         | Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::I4g32
         | Dtype::I8g32
@@ -1657,21 +1659,22 @@ fn widened(
     Ok(out)
 }
 
-/// Whether `stored` is offset-binary codes (i4g32, `s·(c − 8)`) read as the
-/// affine codes `want` (u4g32): the same codes, two neighbours a byte.
+/// Whether `stored` is offset-binary codes (i4g32, `s·(c − 8)`, or i8g32,
+/// `s·(c − 128)`) read as the affine codes `want` (u4g32, u8g32): the same
+/// codes in the same order.
 fn offset_binary(stored: &Encoding, want: &Encoding) -> bool {
     matches!((stored, want), (Encoding::Quant(from), Encoding::Quant(to))
-        if from.scheme == QuantScheme::Int4B8
+        if matches!(from.scheme, QuantScheme::Int4B8 | QuantScheme::Int8B128)
             && to.scheme == QuantScheme::MlxAffineU4
-            && to.normalized_bits() == 4
+            && to.normalized_bits() == from.normalized_bits()
             && from.normalized_group_size() == to.normalized_group_size())
 }
 
 /// The zero points of each affine bank of `contract` read from offset-binary
-/// codes of `src` ([`offset_binary`]), which hold none: `−8` of each scale.
-/// Added once the banks are joined and their rows laid, so they follow the
-/// scales. Any other bank without zero points keeps none, for its load to
-/// refuse.
+/// codes of `src` ([`offset_binary`]), which hold none: `−8` of each scale,
+/// `−128` under 8-bit codes. Added once the banks are joined and their rows
+/// laid, so they follow the scales. Any other bank without zero points keeps
+/// none, for its load to refuse.
 pub fn offset_zero_points(src: &ztensor::Source, contract: &mut ModelContract) {
     let held: std::collections::BTreeSet<String> = (contract.tensors.iter())
         .filter_map(|t| t.zero_points.clone())
@@ -1686,13 +1689,18 @@ pub fn offset_zero_points(src: &ztensor::Source, contract: &mut ModelContract) {
             continue;
         };
         let stored = stored_as(src, contract, &bank);
-        let offset = |stored: &Encoding| matches!(stored, Encoding::Quant(spec) if spec.scheme == QuantScheme::Int4B8);
-        if stored.is_empty() || !stored.iter().all(offset) {
-            continue;
-        }
+        let of = |scheme: QuantScheme| {
+            let of = |stored: &Encoding| matches!(stored, Encoding::Quant(s) if s.scheme == scheme);
+            !stored.is_empty() && stored.iter().all(of)
+        };
+        let zero = match () {
+            () if of(QuantScheme::Int4B8) => -8.0,
+            () if of(QuantScheme::Int8B128) => -128.0,
+            () => continue,
+        };
         zeros.push(TensorContract {
             name: crate::biases_name(&bank),
-            expr: Expr::out(scales.name.clone()).scale(-8.0),
+            expr: Expr::out(scales.name.clone()).scale(zero),
             scales: None,
             zero_points: Some(bank),
             ..scales.clone()
@@ -2365,6 +2373,7 @@ fn planes(
         Dtype::U4g64tiled => tiled_planes(src, w, vec![from]),
         Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::U2g32
         | Dtype::U2g64
@@ -2442,6 +2451,7 @@ fn planes_fused(
         Dtype::U4g64tiled => tiled_planes(src, w, parts),
         Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::U2g32
         | Dtype::U2g64
@@ -4540,6 +4550,7 @@ pub fn scaling(w: &Weight) -> Scales {
         Dtype::E4m3tile128 | Dtype::E4m3g128 => ScaleForm::F32Factors,
         Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::U4g64tiled
         | Dtype::U2g32
@@ -4672,6 +4683,13 @@ pub fn encoding(dtype: Dtype) -> Encoding {
             logical_dtype: DType::Bf16,
             bits_per_element: 8,
             group_size: 64,
+            channel_axis: None,
+        }),
+        Dtype::U8g32 => Encoding::Quant(QuantSpec {
+            scheme: QuantScheme::MlxAffineU4,
+            logical_dtype: DType::Bf16,
+            bits_per_element: 8,
+            group_size: 32,
             channel_axis: None,
         }),
         Dtype::U4g32 => Encoding::Quant(QuantSpec {
@@ -4869,8 +4887,8 @@ mod tests {
         a_k_quant_lands_affine_and_what_it_rounds_is_told();
     }
 
-    /// Where u4g32 is asked of i4g32 codes, they land as they are, their gains
-    /// in bf16 and −8 of each the zero point; where bf16 is asked of i8g32
+    /// Where u4g32 is asked of i4g32 codes, or u8g32 of i8g32 ones, they land
+    /// as they are, their gains in bf16 and −8 (−128) of each the zero point; where bf16 is asked of i8g32
     /// codes, each lands under its gain.
     fn offset_binary_codes_are_read_as_affine_ones_or_widened() {
         use checkpoint::executor::Execution;
@@ -4888,6 +4906,7 @@ mod tests {
         let nibbles: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(73)).collect();
         let bytes: Vec<u8> = (0..128u8).map(|i| i.wrapping_mul(37)).collect();
         for (name, term, codes) in [
+            ("b", "g32_i8_f16_n", &bytes),
             ("w", "g32_i4_f16_n", &nibbles),
             ("wide", "g32_i8_f16_n", &bytes),
         ] {
@@ -4909,7 +4928,11 @@ mod tests {
             experts: None,
             format: None,
         };
-        let params = [param("w", Dtype::U4g32), param("wide", Dtype::Bf16)];
+        let params = [
+            param("w", Dtype::U4g32),
+            param("b", Dtype::U8g32),
+            param("wide", Dtype::Bf16),
+        ];
         let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         let target = StorageTarget::for_backend(checkpoint::types::BackendKind::Metal, 0, 1);
@@ -4922,8 +4945,11 @@ mod tests {
                 .collect()
         };
         assert_eq!(sink.tensors["w"], nibbles);
-        assert_eq!(floats("w.scales"), gains);
-        assert_eq!(floats("w.biases"), gains.map(|g| -8.0 * g));
+        assert_eq!(sink.tensors["b"], bytes);
+        for (name, zero) in [("w", -8.0), ("b", -128.0)] {
+            assert_eq!(floats(&format!("{name}.scales")), gains);
+            assert_eq!(floats(&format!("{name}.biases")), gains.map(|g| zero * g));
+        }
         let want: Vec<f32> = (bytes.iter().enumerate())
             .map(|(i, &c)| gains[i / 32] * (f32::from(c) - 128.0))
             .collect();
