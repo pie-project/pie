@@ -3,6 +3,7 @@ pub mod gemm;
 pub mod glu_gemm;
 pub mod kquant;
 pub mod lora;
+pub mod mix;
 pub mod mlp;
 pub mod moe;
 pub mod moe_gmm;

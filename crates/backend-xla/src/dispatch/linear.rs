@@ -337,8 +337,32 @@ impl Run<'_> {
                 },
             },
 
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let act_v = l.read(self.tensor(*act))?;
+                let w_v = l.read(self.tensor(*w))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mix::mix_heads(
+                    l.f(),
+                    act_v,
+                    w_v,
+                    *heads,
+                    *n,
+                    *d,
+                    *w_transposed,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
             // The forms no builder makes.
-            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } | Linear::MixHeads { .. } => {
+            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Linear::RelBias {

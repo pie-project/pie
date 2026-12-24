@@ -175,3 +175,61 @@ fn a_lora_correction_adds_each_rows_own_adapter() {
     }
     assert_close(&got, &want, 2e-2, 1e-2);
 }
+
+/// `linear.mix_heads` against the host's sum: each of `n` output heads a
+/// weighted sum of the `heads` input heads, by either weight order.
+#[test]
+fn a_head_mix_answers_the_host_s_sum() {
+    use backend_xla::lower::stablehlo::linear::mix::mix_heads;
+    let (rows, heads, n, d) = (3usize, 4usize, 2usize, 8usize);
+    let act: Vec<f32> = (0..rows * heads * d)
+        .map(|i| backend_xla::bench::round_bf16(((i * 37 % 23) as f32 - 11.0) / 8.0))
+        .collect();
+    let w: Vec<f32> = (0..heads * n).map(|i| (i as f32 - 3.0) / 4.0).collect();
+    let mut b = backend_xla::bench::Bench::new();
+    let a = b.bf16(rows as u32, (heads * d) as u32, &act);
+    let wt = b.f32(1, (heads * n) as u32, &w);
+    let outs = [false, true].map(|_| b.zeros(dtype::Dtype::F32, rows as u32, (n * d) as u32));
+    if !b
+        .run(|ctx| {
+            for (transposed, o) in [false, true].into_iter().zip(outs) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (a_v, w_v) = (l.read(a)?, l.read(wt)?);
+                    let v = mix_heads(
+                        l.f(),
+                        a_v,
+                        w_v,
+                        heads as u32,
+                        n as u32,
+                        d as u32,
+                        transposed,
+                        o.landing(),
+                    )?;
+                    l.land(o, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (transposed, o) in [false, true].into_iter().zip(outs) {
+        let mut want = vec![0.0f32; rows * n * d];
+        for t in 0..rows {
+            for out in 0..n {
+                for h in 0..heads {
+                    let wv = if transposed {
+                        w[out * heads + h]
+                    } else {
+                        w[h * n + out]
+                    };
+                    for c in 0..d {
+                        want[t * n * d + out * d + c] += wv * act[t * heads * d + h * d + c];
+                    }
+                }
+            }
+        }
+        backend_xla::bench::assert_close(&b.read_f32(o), &want, 1e-5, 1e-5);
+    }
+}
