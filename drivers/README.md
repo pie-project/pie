@@ -209,6 +209,7 @@ template of its own.
 | `granite_docling` | `driver = "turns.wasm"` | |
 | `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
+| `hunyuan4(size=v4p1_flash)` | `driver = "hunyuan.wasm"` | |
 | `hunyuan_video(size=13b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
 | `infix` | `driver = "turns.wasm"` | |
 | `inkling` | `driver = "inkling.wasm"` | |
