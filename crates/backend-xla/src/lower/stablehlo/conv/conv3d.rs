@@ -28,6 +28,12 @@ fn conv_checks(
     if w.dtype() != Dtype::Bf16 || y.dtype() != Dtype::Bf16 {
         return Err(refuse(op, "the weight and the landing are bf16"));
     }
+    if conv.pad_mode.contains(&PadMode::Reflect) {
+        return Err(refuse(
+            op,
+            "a pad by reflection: zeros or the edge voxel alone",
+        ));
+    }
     nonzero(op, "the input channels", x.width())?;
     nonzero(op, "the output channels", y.width())?;
     for (i, a) in ["kt", "kh", "kw"].into_iter().enumerate() {

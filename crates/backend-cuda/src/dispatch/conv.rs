@@ -255,6 +255,7 @@ impl Run<'_> {
                             poem_ir::BoundAttr::U32(pad[2]),
                             poem_ir::BoundAttr::Bool(*causal_t),
                             poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
                             poem_ir::BoundAttr::U32(dilation[0]),
                             poem_ir::BoundAttr::U32(dilation[1]),
                             poem_ir::BoundAttr::U32(dilation[2]),

@@ -946,10 +946,20 @@ impl Shell {
             if inputs.is_empty() {
                 continue;
             }
-            let Some((boxes, rows)) = self
-                .seat_patches(class)
-                .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
-            else {
+            let Some((patches, clips)) = self.seat_patches(class) else {
+                continue;
+            };
+            let Some((boxes, rows)) = self.clips_of(class, patches, clips) else {
+                // The most the seat lays too small for a conv reflecting its
+                // pads to mirror: no fire of the class is one it serves.
+                if let Some(why) = self.unmirrored(class, patches, clips) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "class {class}: the largest clips its seat lays, {patches} \
+                             patch(es) in at most {clips} clip(s): {why}"
+                        ),
+                    });
+                }
                 continue;
             };
             let payloads: Vec<Vec<u8>> = (inputs.iter())

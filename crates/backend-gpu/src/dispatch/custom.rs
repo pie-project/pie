@@ -647,6 +647,11 @@ impl<B: GpuApi> Run<'_, B> {
                         op: "conv.conv3d (with a frame cache)",
                     });
                 }
+                if pad_mode.contains(&poem_ir::PadMode::Reflect) {
+                    return Err(crate::kernels_slang::Error::Unsupported {
+                        op: "conv.conv3d (padded by reflection)",
+                    });
+                }
                 if self.try_conv_primitive(
                     "conv.conv3d",
                     vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
