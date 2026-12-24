@@ -178,6 +178,34 @@ struct ListRow {
     planes: Vec<(What, Dtype, u32)>,
 }
 
+/// The width, in elements, a kv row of `width` `dtype` elements lies at in
+/// the pool: the row's pitch. Its own width where its bytes are one pool
+/// row or less, or whole pool rows; else rounded up to whole pool rows, the
+/// only rows past one the pool's row-pair order lays (`crate::store`'s
+/// `kv_order`). Its content is the leading `width` columns (the pool's
+/// sequence stride, `KvPool::seq_stride`); an appender writes the rest as
+/// zeros and no reader takes it. The one place a kv row's pitch is
+/// computed: the layout, the pool's demand and every kv kernel read it
+/// here. A dtype of no element size keeps its width.
+#[must_use]
+pub fn kv_pitch(width: u32, dtype: Dtype) -> u32 {
+    poem_compiler::arena::elem_bytes(dtype).map_or(width, |elem| kv_pitch_at(width, elem))
+}
+
+/// [`kv_pitch`] of elements of `elem` bytes (a kernel's view of its plane's
+/// element type).
+#[must_use]
+pub fn kv_pitch_at(width: u32, elem: u64) -> u32 {
+    if elem == 0 || !ROW_BYTES.is_multiple_of(elem) {
+        return width;
+    }
+    let bytes = u64::from(width) * elem;
+    if bytes <= ROW_BYTES || bytes.is_multiple_of(ROW_BYTES) {
+        return width;
+    }
+    u32::try_from(bytes.next_multiple_of(ROW_BYTES) / elem).unwrap_or(width)
+}
+
 pub(crate) fn elem_bytes(name: &str, dtype: Dtype) -> Result<u64> {
     poem_compiler::arena::elem_bytes(dtype).ok_or_else(|| Fault::Unbound {
         what: format!("`{name}` in {dtype:?}, which has no element size"),

@@ -332,7 +332,14 @@ pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
                 } else {
                     planes.values
                 };
-                cells * (lanes(planes.keys) + lanes(values)) * elem_bytes(name, *dtype)?
+                let pitch = |width: u64| {
+                    u64::from(layout::kv_pitch(
+                        u32::try_from(width).unwrap_or(u32::MAX),
+                        *dtype,
+                    ))
+                };
+                let values = if values == 0 { 0 } else { pitch(values) };
+                cells * (lanes(pitch(planes.keys)) + lanes(values)) * elem_bytes(name, *dtype)?
             }
             CacheRow::State {
                 name, slab, dtype, ..
@@ -411,9 +418,24 @@ fn layout_rows<'a>(
                 let kv_heads = restated.map_or(1, |seat| u64::from(seat.kv_heads));
                 heads[index] = (narrow(head_dim), narrow(kv_heads));
                 let shared = split.shared || split.values == 0;
+                let keys = narrow(split.keys);
+                let pitch = layout::kv_pitch(keys, *dtype);
+                // Mosaic's paged and flash kernels (128-wide heads) address
+                // a row's heads at its content width: a padded row is
+                // refused here, never misaddressed in a fire.
+                if pitch != keys && head_dim.is_multiple_of(128) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "cache `{name}`: {} kv heads of {head_dim} ({keys} of {dtype:?}) lie \
+                             padded to {pitch} in the pool, which the Mosaic paged and flash \
+                             kernels its 128-wide heads take do not read past",
+                            kv_heads
+                        ),
+                    });
+                }
                 kv[index] = Some((
-                    narrow(split.keys),
-                    (!shared).then(|| narrow(split.values)),
+                    pitch,
+                    (!shared).then(|| layout::kv_pitch(narrow(split.values), *dtype)),
                     *dtype,
                     windowed_row(paging, *window),
                 ));

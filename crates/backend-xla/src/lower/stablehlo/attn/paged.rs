@@ -265,6 +265,22 @@ impl Heads {
     }
 }
 
+/// `rows` (`[n, w]`, rows read from a kv plane) cut to their content's
+/// `width` columns where `w` is the pitch the pool lays a `width`-wide row
+/// at (`crate::store::layout::kv_pitch`): a padded row's padding is never
+/// read. Rows of any other width are as they are.
+pub(crate) fn content(f: &mut Func, rows: Val, width: i64) -> Built<Val> {
+    let dims = f.dims(rows).to_vec();
+    let elem = u64::from(f.elem(rows).bits() / 8);
+    let pitch = u32::try_from(width).map_or(width, |w| {
+        i64::from(crate::store::layout::kv_pitch_at(w, elem))
+    });
+    if dims.len() != 2 || dims[1] == width || dims[1] != pitch {
+        return Ok(rows);
+    }
+    f.slice(rows, &[0, 0], &[dims[0], width], &[1, 1])
+}
+
 /// Keys `[n, kvh, d]` and values `[n, kvh, dv]` at flat indices `x` (`[n]`).
 pub(crate) fn fetch(f: &mut Func, planes: &Planes, h: &Heads, x: Val) -> Built<(Val, Val)> {
     let n = f.dims(x)[0];
@@ -301,7 +317,8 @@ pub(crate) fn fetch(f: &mut Func, planes: &Planes, h: &Heads, x: Val) -> Built<(
             let kr = if w < row && row % w == 0 {
                 super::pool::entry_rows(f, keys, slot, row / w)?
             } else {
-                f.take_rows(keys, slot)?
+                let kr = f.take_rows(keys, slot)?;
+                content(f, kr, row)?
             };
             if latent {
                 let v = f.reshape(kr, &[n, 1, h.dv])?;
@@ -315,6 +332,7 @@ pub(crate) fn fetch(f: &mut Func, planes: &Planes, h: &Heads, x: Val) -> Built<(
                 Ok((k, v))
             } else {
                 let vr = f.take_rows(values, vslot)?;
+                let vr = content(f, vr, h.kvh * h.dv)?;
                 let k = f.reshape(kr, &[n, h.kvh, h.d])?;
                 let v = f.reshape(vr, &[n, h.kvh, h.dv])?;
                 Ok((k, v))
@@ -380,7 +398,8 @@ pub(crate) fn fetch_pages(
             },
             &[1, ps, w],
         )?;
-        f.reshape(b, &[n, w * div])
+        let b = f.reshape(b, &[n, w * div])?;
+        content(f, b, row)
     };
     let kr = blocks(f, keys, if latent { h.dv } else { h.kvh * h.d }, keys_map)?;
     if latent {
@@ -1975,11 +1994,14 @@ pub fn attend_fresh(
         ));
     }
     let width = kv_heads * call.head_dim;
-    if pool.keys.width != width || pool.values.width != width {
+    let pitch = crate::store::layout::kv_pitch(width, pool.keys.dtype);
+    let laid = |w: u32| w == width || w == pitch;
+    if !laid(pool.keys.width) || !laid(pool.values.width) {
         return Err(refuse(
             op,
             format!(
-                "the pool planes are {} and {} wide; {kv_heads} kv heads of {} want {width}",
+                "the pool planes are {} and {} wide; {kv_heads} kv heads of {} want {width} \
+                 (laid at {pitch})",
                 pool.keys.width, pool.values.width, call.head_dim
             ),
         ));
@@ -3633,6 +3655,36 @@ fn head_split(op: &'static str, seq_stride: u64, head_stride: u64, row: u32) -> 
     Ok(())
 }
 
+/// `rows` (a kv row's content, `[n, w]`) at the pool plane's `pitch`: its
+/// own where the plane is as wide, else padded with zero columns to the
+/// pitch the pool lays a `w`-wide row at (`crate::store::layout::kv_pitch`),
+/// so the padding is written as zeros. A plane of any other width keeps the
+/// rows as they are (the caller refuses it).
+pub(crate) fn to_pitch(
+    f: &mut Func,
+    op: &'static str,
+    rows: Operand,
+    pitch: u32,
+) -> Result<Operand, Error> {
+    if pitch == rows.width || pitch != crate::store::layout::kv_pitch(rows.width, rows.dtype) {
+        return Ok(rows);
+    }
+    let elem = crate::lower::stablehlo::check::elem_of(op, rows.dtype)?;
+    let zero = f.const_f(elem, 0.0, &[]);
+    let val = f.pad(
+        rows.val,
+        zero,
+        &[0, 0],
+        &[0, i64::from(pitch - rows.width)],
+        &[0, 0],
+    )?;
+    Ok(Operand {
+        val,
+        width: pitch,
+        ..rows
+    })
+}
+
 /// `(keys, values)`, the pool planes with the rows appended.
 fn append(
     f: &mut Func,
@@ -3661,6 +3713,8 @@ fn append(
         ));
     }
     head_split(op, seq_stride, head_stride, k.width)?;
+    let k = to_pitch(f, op, k, keys.width)?;
+    let v = to_pitch(f, op, v, values.width)?;
     if keys.width != k.width || values.width != v.width {
         return Err(refuse(
             op,

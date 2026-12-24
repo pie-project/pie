@@ -38,6 +38,21 @@ struct Pool {
     /// Where `bind` lays each plane's pages (the pool's maps).
     keys_map: PageMap,
     values_map: PageMap,
+    /// The width `bind` lays a row at: `kvh · d`, or the pitch a padded row
+    /// lies at (`backend_xla::store::layout::kv_pitch`), its padding NaN.
+    pitch: usize,
+}
+
+/// `plane`'s `w`-wide rows each at `pitch`, the padding NaN.
+fn pitched(plane: &[f32], w: usize, pitch: usize) -> Vec<f32> {
+    plane
+        .chunks(w)
+        .flat_map(|row| {
+            row.iter()
+                .copied()
+                .chain(std::iter::repeat_n(f32::NAN, pitch - w))
+        })
+        .collect()
 }
 
 const IDENTITY: (PageMap, PageMap) = (PageMap::IDENTITY, PageMap::IDENTITY);
@@ -75,7 +90,16 @@ impl Pool {
             max_pages,
             keys_map: PageMap::IDENTITY,
             values_map: PageMap::IDENTITY,
+            pitch: kvh * d,
         }
+    }
+
+    /// The same pool laid at the pitch the store lays its rows at.
+    fn pitched(mut self) -> Self {
+        let w = (self.kvh * self.d) as u32;
+        self.pitch = backend_xla::store::layout::kv_pitch(w, Dtype::Bf16) as usize;
+        assert!(self.pitch > self.kvh * self.d, "the case's row is padded");
+        self
     }
 
     /// The same pool laid by `maps` (keys, values) when bound.
@@ -112,13 +136,21 @@ impl Pool {
         let (ps, wu) = (self.ps, w as usize);
         let keys = b.bf16(
             rows as u32,
-            w,
-            &lay(&self.keys, ps, wu, pages, self.keys_map, rows),
+            self.pitch as u32,
+            &pitched(
+                &lay(&self.keys, ps, wu, pages, self.keys_map, rows),
+                wu,
+                self.pitch,
+            ),
         );
         let values = b.bf16(
             rows as u32,
-            w,
-            &lay(&self.values, ps, wu, pages, self.values_map, rows),
+            self.pitch as u32,
+            &pitched(
+                &lay(&self.values, ps, wu, pages, self.values_map, rows),
+                wu,
+                self.pitch,
+            ),
         );
         let mut indptr = vec![0i32];
         let mut indices = Vec::new();
@@ -813,4 +845,71 @@ fn a_wide_lanes_causal_windowed_rows_read_no_later_key() {
             .any(|r| !same(&before, &before_twin, r)),
         "flag 2 and a plane of ones read the later key"
     );
+}
+
+/// A kv row of six 64-wide heads (768 bytes of bf16) lies padded to 1024
+/// bytes (`kv_pitch`), its padding NaN here: a decode reads each row's
+/// content alone (a read of the padding would poison its answer), and an
+/// append writes its padding as zeros.
+#[test]
+fn a_padded_kv_row_s_padding_is_written_as_zeros_and_never_read() {
+    let mut rng = Rng(11);
+    let (qh, kvh, d) = (12, 6, 64);
+    let pool = Pool::new(&mut rng, 4, kvh, d, 6, vec![vec![3, 1], vec![0, 5]], 2).pitched();
+    let fire = Fire::plain(&[(0, 6), (1, 7)]);
+    let rows = fire.positions.len();
+    let q = rng.bf16s(rows * qh * d, 1.0);
+    let scale = 1.0 / (d as f64).sqrt();
+    let (w, pitch, n) = (kvh * d, pool.pitch, 2usize);
+    let k = rng.bf16s(n * w, 1.0);
+    let v = rng.bf16s(n * w, 1.0);
+    let (page, off) = (vec![2, 4], vec![1, 3]);
+    let mut b = Bench::new();
+    let kv = pool.bind(&mut b);
+    let appended = pool.bind(&mut b);
+    let plan = fire.decode(&mut b);
+    let qt = b.bf16(rows as u32, (qh * d) as u32, &q);
+    let o = b.zeros(Dtype::Bf16, rows as u32, (qh * d) as u32);
+    let kt = b.bf16(n as u32, w as u32, &k);
+    let vt = b.bf16(n as u32, w as u32, &v);
+    let pt = b.i32(n as u32, 1, &page);
+    let ot = b.i32(n as u32, 1, &off);
+    if !b
+        .run(|ctx| {
+            low::attend(
+                ctx,
+                attn::decode(qt, &plan, None, d as u32, scale as f32, o)?,
+                kv,
+            )?;
+            low::kv_append(ctx, kt, vt, &appended, pt, ot).map(drop)
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let (want, _) = sdpa(
+        &q,
+        rows,
+        qh,
+        kvh,
+        d,
+        d,
+        &pool.keys,
+        &pool.values,
+        scale,
+        &|r| fire.admitted(&pool, r, 0, true),
+        &no_bias,
+        &unit,
+    );
+    check_rows(&b.read_f32(o), &want, qh * d, rows, 1e-3);
+    let got = b.read_f32(appended.keys);
+    for (i, (&p, &at)) in page.iter().zip(&off).enumerate() {
+        let slot = p as usize * pool.ps + at as usize;
+        let row = &got[slot * pitch..(slot + 1) * pitch];
+        assert_close(&row[..w], &k[i * w..(i + 1) * w], 0.0, 0.0);
+        assert!(
+            row[w..].iter().all(|x| *x == 0.0),
+            "slot {slot}'s padding is zeros"
+        );
+    }
 }
