@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::codec::coded::Code;
 use crate::error::{Error, OrOverflow};
 pub use crate::types::Visibility;
 use crate::types::{Axis, DType, Encoding, QuantGranularity, RepackLayout, ScaleForm};
@@ -103,6 +104,14 @@ pub enum Expr {
     Sum {
         src: Box<Expr>,
         axes: Vec<u32>,
+    },
+    /// The values a release's own codes hold, read out as `to`: `src` its
+    /// first plane, `by` the others (each a declared tensor), `code` how.
+    Coded {
+        src: Box<Expr>,
+        by: Vec<Expr>,
+        code: Box<Code>,
+        to: Encoding,
     },
 }
 
@@ -492,6 +501,7 @@ impl Expr {
             Expr::Bias { .. } => "Bias",
             Expr::Unary { .. } => "Unary",
             Expr::Sum { .. } => "Sum",
+            Expr::Coded { .. } => "Coded",
             Expr::SrcIndexed(_) => "SrcIndexed",
             Expr::Select { .. } => "Select",
         }
@@ -530,6 +540,7 @@ impl Expr {
                     }
             }
             Expr::Concat { parts, .. } => parts.iter().any(Expr::is_sharded),
+            Expr::Coded { src, by, .. } => src.is_sharded() || by.iter().any(Expr::is_sharded),
         }
     }
 
@@ -651,6 +662,17 @@ impl Expr {
         }
     }
 
+    /// The values this release plane's codes hold, read with the declared
+    /// tensors `by` ([`Expr::Coded`]).
+    pub fn coded(self, by: Vec<Expr>, code: Code, to: Encoding) -> Self {
+        Expr::Coded {
+            src: Box::new(self),
+            by,
+            code: Box::new(code),
+            to,
+        }
+    }
+
     pub fn bias(self, by: f32) -> Self {
         Expr::Bias {
             src: Box::new(self),
@@ -717,7 +739,8 @@ impl Expr {
             | Expr::Scale { .. }
             | Expr::Bias { .. }
             | Expr::Unary { .. }
-            | Expr::Sum { .. } => false,
+            | Expr::Sum { .. }
+            | Expr::Coded { .. } => false,
         }
     }
 
@@ -778,6 +801,12 @@ impl Expr {
             }
             Expr::Concat { parts, .. } => {
                 for part in parts {
+                    part.visit(seen);
+                }
+            }
+            Expr::Coded { src, by, .. } => {
+                src.visit(seen);
+                for part in by {
                     part.visit(seen);
                 }
             }
@@ -851,6 +880,12 @@ impl Expr {
             Expr::Sum { src, axes } => Expr::Sum {
                 src: boxed(src)?,
                 axes,
+            },
+            Expr::Coded { src, by, code, to } => Expr::Coded {
+                src: boxed(src)?,
+                by: by.into_iter().map(f).collect::<Result<_, _>>()?,
+                code,
+                to,
             },
             Expr::Cast { src, to, chunks } => Expr::Cast {
                 src: boxed(src)?,
