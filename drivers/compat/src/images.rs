@@ -259,6 +259,25 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
     Ok(())
 }
 
+/// A 400 for a pass one group of which (a prompt's lanes: its latent and
+/// the references read beside it) binds more pictures or clips than one
+/// fire of this deployment carries (`most`, `model.max-pass-clips()`; 0:
+/// unbounded), naming both: its driver fires a request's groups apart past
+/// the seat, so only a group alone past it is refused.
+pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && clips > most {
+        return Err(ApiError::openai(
+            format!(
+                "this request denoises {clips} pictures or clips at once (its output and the \
+                 references read beside it); this deployment carries at most {most} in one \
+                 pass: a larger memory budget serves it, as do fewer references where it has any"
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// The largest picture a model's meta states (`largest`): its latents, its
 /// pixels, the source stating it, and whether its release's code refuses a
 /// larger one (`enforced`) or it is its makers' word, past which a
@@ -340,13 +359,20 @@ fn picture(pixels: u64) -> String {
     }
 }
 
-/// The reply: each PNG as `b64_json`, and the trace where one was asked for.
-pub fn body(created: u64, pngs: &[Vec<u8>], trace: Option<Value>) -> String {
+/// The reply: each PNG as `b64_json`, the `size` drawn (`WIDTHxHEIGHT`: the
+/// request's, or what a request naming none is drawn at), and the trace
+/// where one was asked for.
+pub fn body(
+    created: u64,
+    pngs: &[Vec<u8>],
+    (width, height): (u32, u32),
+    trace: Option<Value>,
+) -> String {
     let data: Vec<Value> = pngs
         .iter()
         .map(|png| json!({"b64_json": to_base64(png)}))
         .collect();
-    let mut reply = json!({"created": created, "data": data});
+    let mut reply = json!({"created": created, "data": data, "size": format!("{width}x{height}")});
     if let Some(trace) = trace {
         reply["trace"] = trace;
     }

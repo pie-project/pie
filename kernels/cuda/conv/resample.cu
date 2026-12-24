@@ -29,10 +29,8 @@ __global__ __launch_bounds__(256) void upsample_nearest(
     const int col = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int ti = keep_first ? (o.t == 0 ? 0 : (o.t - 1) / ft + 1) : o.t / ft;
@@ -75,10 +73,8 @@ __global__ __launch_bounds__(256) void resize_bilinear(
     const int col = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     // (frames alike on both grids, as the trace holds them: a bound, no more)
     if (ig.h <= 0 || ig.w <= 0 || og.t > ig.t) {
@@ -123,10 +119,8 @@ __global__ __launch_bounds__(256) void pixel_shuffle(
     const int col = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = Elem<T>::from_f32(0.0f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int ot = o.t + trim_t;
@@ -159,10 +153,8 @@ __global__ __launch_bounds__(256) void pixel_unshuffle(
     const int col = static_cast<int>(e % c_out);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = Elem<T>::from_f32(0.0f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int cin = col / r;
@@ -198,10 +190,8 @@ __global__ __launch_bounds__(256) void avg_down(
     const int n = static_cast<int>(e % c_out);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int pad_t = (r1 - ig.t % r1) % r1;
@@ -245,10 +235,8 @@ __global__ __launch_bounds__(256) void max_down(
     const int cin = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int pad_t = (r1 - ig.t % r1) % r1;
@@ -290,8 +278,8 @@ __device__ __forceinline__ Tiles tiles_of(const Lane& g, int wh, int ww) {
     return s;
 }
 
-// `x`'s raster rows window-major, a padding row (or a row past every clip's)
-// zero. `y`'s rows start at the first clip's.
+// `x`'s raster rows window-major, a padding row zero; a row past every
+// clip's left as it is. `y`'s rows start at the first clip's.
 template <class T>
 __global__ __launch_bounds__(256) void windows(
     const T* __restrict__ x,
@@ -333,7 +321,6 @@ __global__ __launch_bounds__(256) void windows(
         }
         base += n;
     }
-    y[e] = T{static_cast<unsigned short>(0)};
 }
 
 // Each window's first window-major row, then the end of the last, repeated
@@ -385,10 +372,8 @@ __global__ __launch_bounds__(256) void unwindows(
     const int col = static_cast<int>(e % c);
     Lane g;
     const int l = lane_of(grid, lanes, row, g);
-    if (l < 0) {
-        y[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     long long base = 0;
     for (int k = 0; k < l; ++k) {
         const Lane before = lane_at(grid, k);

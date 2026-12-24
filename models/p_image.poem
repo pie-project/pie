@@ -462,6 +462,7 @@ def p_image(c, kv = dtype.bf16):
             # its mask all ones (diffusers@64e6f041 modular_pipelines/
             # p_image_oss/encoders.py:161, :104).
             "text": {"max_tokens": "none", "pad": "none"},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,
@@ -482,6 +483,9 @@ SIZES = {
     # P-Image-OSS: an 8-step 33.1B image generation and editing model, the
     # MiniMax-H3 DiT over a Qwen3-VL 4B text encoder, with its ViT-decoder VAE.
     "oss": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 8, "size": {"width": 2912, "height": 2912}},
         layers = 36,
         vocab = 151936,
         hidden = 5376,

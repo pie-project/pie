@@ -1,6 +1,7 @@
 # Stable Diffusion 3.5's miniature, the tests' own: narrow and shallow, every
 # encoder too.
 SIZES["mini"] = struct(
+    sampling = {},
     layers = 2,
     vocab = 0,
     dim = 128,

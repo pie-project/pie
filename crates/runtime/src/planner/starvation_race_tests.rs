@@ -1,6 +1,6 @@
 use super::*;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -43,7 +43,13 @@ struct RacePool {
     grow: Option<crate::store::shared::SharedGrow>,
     /// The room signal the planner set (`PoolPort::set_room_signal`).
     signal: parking_lot::Mutex<Option<crate::store::slots::RoomSignal>>,
+    /// The scheduler's fires held for room, each with its set's lease.
+    held_fires: HeldFires,
+    /// `PoolPort::others_chunks_most`, as a test sets it.
+    others: parking_lot::Mutex<HashMap<ProcessId, u32>>,
 }
+
+type HeldFires = Arc<parking_lot::Mutex<HashMap<ProcessId, Vec<Box<dyn std::any::Any + Send>>>>>;
 
 impl RacePool {
     fn new(total: u32) -> Self {
@@ -57,6 +63,8 @@ impl RacePool {
             rs_model: None,
             grow: None,
             signal: parking_lot::Mutex::new(None),
+            held_fires: HeldFires::default(),
+            others: parking_lot::Mutex::default(),
         }
     }
 
@@ -84,6 +92,16 @@ impl RacePool {
 }
 
 impl PoolPort for RacePool {
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        self.others.lock().get(&pid).copied().unwrap_or(u32::MAX)
+    }
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let taken = self.held_fires.lock().remove(&pid);
+        Box::pin(std::future::ready(taken.map_or(0, |fires| fires.len())))
+    }
     fn set_room_signal(&self, signal: crate::store::slots::RoomSignal) {
         *self.signal.lock() = Some(signal);
     }
@@ -1622,6 +1640,24 @@ async fn a_need_past_the_whole_pool_is_refused_by_name_at_once() {
     );
 }
 
+/// A bind refused though the chunks free count for it, in pieces no move
+/// joins, waits for as many more as the refusal says they lack: by its runs
+/// alone its room stood, and nobody was moved for it.
+#[test]
+fn a_bind_waits_for_what_the_free_chunks_lack_in_pieces() {
+    let short = |free, lacks| {
+        let short = crate::store::roles::RolesError::EngineShort {
+            runs: vec![(11, 3)],
+            singles: 3,
+            free,
+            lacks,
+        };
+        crate::store::roles::RolesError::BindShort(Box::new(short)).room_runs()
+    };
+    assert_eq!(short(20, 16), Some((11, 3, 3)), "short by count");
+    assert_eq!(short(43, 11), Some((11, 3, 21)), "54 chunks in all");
+}
+
 /// A bind whose room can never fit the device is refused by its code, and
 /// the code goes with the text the bind's failure becomes: a driver reads
 /// it there (`[never_fits] `, the request's own to shrink), as it reads a
@@ -1641,6 +1677,7 @@ async fn a_bind_that_can_never_fit_fails_led_by_its_code() {
                 runs: vec![(3, 3)],
                 singles: 0,
                 free: 2,
+                lacks: 7,
             },
         )))
     };
@@ -2998,6 +3035,244 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
     assert!(planner.with_inner(
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
+}
+
+/// Ten processes' fires in one batch, refused for room and held, each
+/// keeping its state for a fire that lacks what the others keep: nobody was
+/// a victim, and the batch went again for good. The last in the policy's
+/// order gives way: its fire is taken back from the scheduler, its lease with
+/// it, and it is evicted. One at a time, none twice before a fire lands, and
+/// never the first, whom it is done for; nor the queue's head.
+#[tokio::test(flavor = "current_thread")]
+async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let pool = RacePool {
+        rs_model: Some(model),
+        ..RacePool::with_swap(8, 64)
+    };
+    let scheduler = pool.held_fires.clone();
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool) as Arc<dyn PoolPort>));
+    let ten: Vec<Leaving> = (0..10).map(|_| leaving(&planner, model, false)).collect();
+    let pids: Vec<ProcessId> = ten.iter().map(|one| one.pid).collect();
+    crate::rt::test_clock::start();
+    for one in &ten {
+        let lease = one.ws.fire_lease().expect("a fire leases its set");
+        let fire = planner.fire_in_flight(one.pid);
+        let held = planner.fire_held_for_room(one.pid);
+        // Its pipeline's next fire, reserved and queued behind it.
+        let next = planner.fire_in_flight(one.pid);
+        let behind = planner.fire_behind_held(one.pid);
+        scheduler
+            .lock()
+            .insert(one.pid, vec![Box::new((held, fire, next, behind, lease))]);
+    }
+    let evicting =
+        || planner.with_inner(|inner| inner.evicting.keys().copied().collect::<Vec<_>>());
+    planner.tick();
+    assert!(evicting().is_empty(), "they go again by themselves first");
+    crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
+    planner.tick();
+    crate::rt::test_clock::advance(super::in_flight::HELD_WHILE);
+    planner.tick();
+    assert_eq!(evicting(), [pids[9]], "the last, and one at a time");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!scheduler.lock().contains_key(&pids[9]), "taken back");
+    assert_eq!(scheduler.lock().len(), 9, "no other's");
+    assert!(!planner.room_held(pids[9]));
+
+    // Its move ended, and still no fire landed: the next, down to the first.
+    let parked = |pid: ProcessId, state| {
+        planner.with_inner(|inner| {
+            inner.settle_eviction(pid);
+            inner.procs.get_mut(&pid).unwrap().state = state;
+        });
+    };
+    parked(pids[9], Residency::Evicted);
+    planner.tick();
+    assert!(evicting().is_empty(), "what it freed is tried first");
+    // Its restore, alone in the queue, waits for the fire it was done for.
+    let restore = planner.with_inner(|inner| {
+        let demand = Demand {
+            kv_pages: 2,
+            rs: RsUnits::default(),
+        };
+        let key = inner.enqueue(pids[9], WaitKind::Restore { demand });
+        assert!(inner.unmet_head().is_none());
+        key
+    });
+    planner.with_inner(|inner| inner.queue.remove(&restore));
+    let tried = |of: &[ProcessId]| of.iter().copied().collect::<HashSet<_>>();
+    let next =
+        |of: &[ProcessId]| planner.with_inner(|inner| inner.held_fire_to_take_back(&tried(of)));
+    assert_eq!(next(&pids[9..]), Some((pids[8], pids[0])));
+    assert_eq!(next(&pids[1..]), None, "never the first");
+    // One that could fire: what it frees comes.
+    let alone = || planner.with_inner(|inner| inner.only_held_fires_move());
+    assert!(alone());
+    parked(pids[9], Residency::Resident);
+    assert!(!alone(), "another moves");
+    parked(pids[9], Residency::Evicted);
+
+    // With a head in the queue it is done for the head, never by it.
+    let ask = |pid| {
+        planner.with_inner(|inner| {
+            inner.enqueue(
+                pid,
+                allocation(Demand {
+                    kv_pages: 2,
+                    rs: RsUnits::default(),
+                }),
+            )
+        })
+    };
+    ask(pids[8]);
+    assert_eq!(next(&pids[9..]), Some((pids[7], pids[8])));
+    assert_eq!(
+        next(&pids[1..]),
+        Some((pids[0], pids[8])),
+        "all but the head"
+    );
+    crate::rt::test_clock::stop();
+    drop(ten);
+}
+
+/// No held fire is without an end: over fleets of any size and room, each
+/// process holding chunks and a fire or two that lack some, the tiers below
+/// with room or without, every one lands or its process fails by name: for
+/// good exactly where it would not fit the pool with its process alone, else
+/// for its client to ask again, and that only where no tier takes another. The
+/// scheduler tries each fire by itself on every beat; those that gave way
+/// come back, with their fires, once none is held and their chunks stand free.
+#[tokio::test(flavor = "current_thread")]
+async fn every_fire_held_for_room_lands_or_fails_by_name() {
+    struct Lane {
+        one: Leaving,
+        holds: u32,
+        asks: u32,
+        resident: bool,
+        fire: Option<(RoomHeldFire, Option<RoomHeldFire>)>,
+    }
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let mut seed = 5u64;
+    let mut draw = |n: u32| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        u32::try_from((seed >> 33) % u64::from(n)).unwrap()
+    };
+    crate::rt::test_clock::start();
+    let (mut landed, mut failed) = (0, 0);
+    let mut again = 0;
+    for fleet in 0..400 {
+        let host = if fleet % 2 == 0 { 64 } else { draw(6) };
+        let pool = Arc::new(RacePool {
+            rs_model: Some(model),
+            ..RacePool::with_swap(8, host)
+        });
+        let planner = Arc::new(ResidencyPlanner::new(pool.clone() as Arc<dyn PoolPort>));
+        let mut lanes: Vec<Lane> = (0..1 + draw(8))
+            .map(|_| Lane {
+                one: leaving(&planner, model, false),
+                holds: 1 + draw(6),
+                asks: 1 + draw(8),
+                resident: true,
+                fire: None,
+            })
+            .collect();
+        let total = lanes.iter().map(|lane| lane.holds).sum::<u32>() + draw(4);
+        for beat in 0.. {
+            assert!(beat < 400, "fleet {fleet}: {} held for good", lanes.len());
+            let used = |lanes: &[Lane]| -> u32 {
+                let resident = lanes.iter().filter(|lane| lane.resident);
+                resident.map(|lane| lane.holds).sum()
+            };
+            let mut free = total - used(&lanes);
+            for lane in &lanes {
+                let others = used(&lanes) - lane.holds * u32::from(lane.resident);
+                pool.others.lock().insert(lane.one.pid, others);
+            }
+            let mut gone = Vec::new();
+            let held = lanes.iter().any(|lane| lane.fire.is_some());
+            for (at, lane) in lanes.iter_mut().enumerate() {
+                let pid = lane.one.pid;
+                if let Some(why) = planner.with_inner(|inner| inner.failed.get(&pid).copied()) {
+                    let never = lane.holds + lane.asks > total;
+                    let code = if never { "never_fits" } else { "tiers_full" };
+                    assert_eq!(why.code(), Some(code), "fleet {fleet}: {why}");
+                    assert!(never || host < 16, "fleet {fleet}: another could give way");
+                    failed += u32::from(never);
+                    again += u32::from(!never);
+                    gone.push(at);
+                    continue;
+                }
+                let evicting = planner.with_inner(|inner| inner.evicting.contains_key(&pid));
+                if evicting {
+                    lane.fire = None;
+                    lane.resident = false;
+                    planner.with_inner(|inner| {
+                        inner.settle_eviction(pid);
+                        inner.procs.get_mut(&pid).unwrap().state = Residency::Evicted;
+                    });
+                    free += lane.holds;
+                } else if !lane.resident && !held && free >= lane.holds {
+                    lane.resident = true;
+                    planner.with_inner(|inner| {
+                        inner.procs.get_mut(&pid).unwrap().state = Residency::Resident;
+                    });
+                    free -= lane.holds;
+                }
+                if !lane.resident {
+                    continue;
+                }
+                if free >= lane.asks {
+                    // It lands, its process ends, and its chunks are free.
+                    lane.fire = None;
+                    drop(planner.fire_in_flight(pid));
+                    landed += 1;
+                    gone.push(at);
+                    continue;
+                }
+                let (fire, second) = lane.fire.get_or_insert_with(|| {
+                    let hold = || planner.fire_held_for_room(pid);
+                    (hold(), (at % 2 == 1).then(hold))
+                });
+                let why = |wanted: u32| {
+                    let (wanted, available) = (wanted.into(), free.into());
+                    let short = ::engine::Error::Exhausted {
+                        resource: "chunks",
+                        wanted,
+                        available,
+                    };
+                    short.to_string()
+                };
+                // Beside others first, then each by itself, the second fire
+                // of a process some beats after its first.
+                fire.refused(beat % 7 > 1, &why(lane.asks));
+                if let Some(second) = second {
+                    second.refused(beat % 7 > 3, &why(1));
+                }
+            }
+            for at in gone.into_iter().rev() {
+                let lane = lanes.remove(at);
+                drop(lane.fire);
+                terminate(&planner, lane.one);
+            }
+            if lanes.is_empty() {
+                break;
+            }
+            crate::rt::test_clock::advance(Duration::from_millis(50));
+            planner.tick();
+        }
+    }
+    crate::rt::test_clock::stop();
+    assert!(
+        landed > 300 && failed > 20 && again > 20,
+        "{landed} landed, {failed} never fit, {again} may ask again"
+    );
 }
 
 /// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word

@@ -1432,15 +1432,17 @@ fn plan_with(
         slots.push(buffer);
     }
     // A ring at chunk starts: a fixed shape of one slot a chunk, its pieces
-    // whole atoms, equal, the last padded; before the state record's shape,
-    // as the engine states them (`SlotRole::Ring` first).
+    // the whole atoms a chunk holds, the last padded; before the state
+    // record's shape, as the engine states them (`SlotRole::Ring` first). A
+    // ring that grows by the rows a lane reaches takes its next piece only
+    // once a piece's worth of pages is full (`ChunkFacts::ring_grows`).
     if let Some(windowed) = windowed_recipe.as_mut()
         && windowed.region.placement == RingPlacement::ChunkStart
         && let Some(atom) = ring_atom
     {
         let per_piece = (chunk_bytes / atom.bytes.max(1)).max(1);
         let pieces = atom.extent.div_ceil(per_piece).max(1);
-        let atoms_per_piece = atom.extent.div_ceil(pieces);
+        let atoms_per_piece = per_piece.min(atom.extent);
         let pieces = u32::try_from(pieces).unwrap_or(u32::MAX);
         atoms.insert(RowId::Ring, atom);
         windowed.ring_shape = Some(slots.len());

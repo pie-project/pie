@@ -1375,9 +1375,17 @@ pub struct StepMedia {
     /// 1 where a row of blocks ends, 2 where a still ends, 0 elsewhere.
     /// Empty where no span of the lane marks a row: every row 0.
     pub marks: Vec<i32>,
-    /// Each route, the lane row its span's last route lands on: where the
-    /// picture's rows read to, one another (`inputs.picture_ends()`).
-    pub ends: Vec<i32>,
+    /// Each lane row of a picture's run, its routed rows and its marks, and
+    /// the run's last row: where the picture's rows read to, one another
+    /// (`inputs.picture_ends()`).
+    pub ends: Vec<[i32; 2]>,
+    /// Each span, the run of the lane it is a still of, counted from 0.
+    pub runs: Vec<u32>,
+    /// Each payload row, where its still is placed in its run's mosaic
+    /// (`inputs.patch_places()`): `(row, col, rows, cols)`, the mosaic
+    /// `rows` x `cols` places; `-1` four times for a still laid at rows.
+    /// Empty where no still of the lane is placed.
+    pub places: Vec<i32>,
 }
 
 impl StepMedia {
@@ -1440,17 +1448,47 @@ impl StepMedia {
                 self.marks.len()
             )));
         }
-        if self.ends.len() != self.routes.len() {
+        if self.runs.len() != self.rows.len() {
             return Err(Error::Invalid(format!(
-                "lane {}'s media carries {} picture ends for {} routes; each route \
-                 states its picture's last row",
+                "lane {}'s media names the run of {} spans of its {}",
                 self.lane,
-                self.ends.len(),
-                self.routes.len()
+                self.runs.len(),
+                self.rows.len()
+            )));
+        }
+        if !self.places.is_empty() && self.places.len() != 4 * rows as usize {
+            return Err(Error::Invalid(format!(
+                "lane {}'s media places {} entries for {rows} payload rows; they are \
+                 empty (no still placed) or four a row",
+                self.lane,
+                self.places.len()
             )));
         }
         Ok(())
     }
+}
+
+/// A fire's patch rows by run (`inputs.run_segments()`), of each image's
+/// rows and its run, `(lane, run)`, where one is known (an image of none
+/// is a run alone): an indptr of `rows.len() + 1`, one segment a run in
+/// order, the rest empty at the end.
+#[must_use]
+pub fn run_segments(rows: &[u32], runs: &[Option<(u32, u32)>]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    let mut at = 0i32;
+    out.push(at);
+    for (i, &n) in rows.iter().enumerate() {
+        let run = runs.get(i).copied().flatten();
+        let joins = i > 0 && run.is_some() && run == runs.get(i - 1).copied().flatten();
+        at += i32::try_from(n).unwrap_or(i32::MAX);
+        if joins {
+            *out.last_mut().expect("an indptr opens at 0") = at;
+        } else {
+            out.push(at);
+        }
+    }
+    out.resize(rows.len() + 1, at);
+    out
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

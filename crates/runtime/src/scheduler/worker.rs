@@ -128,6 +128,20 @@ pub(crate) fn notify_guest_runs(pid: ProcessId) {
     broadcast(|| SchedulerItem::GuestRuns(pid));
 }
 
+/// Asks `handle`'s scheduler to give `pid`'s held fires back
+/// ([`BatchScheduler::give_back_held`]).
+pub(crate) fn ask_give_back(
+    handle: &SchedulerHandle,
+    pid: ProcessId,
+    engine: EngineId,
+) -> Option<tokio::sync::oneshot::Receiver<usize>> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    handle
+        .send(SchedulerItem::GiveBackHeld(pid, engine, reply))
+        .ok()?;
+    Some(answer)
+}
+
 pub(crate) fn notify_process_resume(pid: ProcessId) {
     broadcast(|| SchedulerItem::ProcessResume(pid));
 }
@@ -215,6 +229,17 @@ pub(crate) struct PendingRequest {
     /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
     /// its process is no victim until the fire lands or goes.
     pub(crate) room_held: Option<crate::planner::RoomHeldFire>,
+    /// Waiting in a held batch behind a held fire, or given back, and not
+    /// held for room itself ([`crate::planner::FireBehindHeld`]): dropped as
+    /// it is posted, or as a refusal of its own holds it for room; never
+    /// held beside `room_held`.
+    pub(crate) behind_held: Option<crate::planner::FireBehindHeld>,
+    /// Since when it is refused for room, gone again whole or not: a batch
+    /// refused so past [`crate::planner::HELD_WHILE`] goes again cut.
+    pub(crate) held_since: Option<Instant>,
+    /// What it gives back while its process is away
+    /// ([`super::FireGiveBack`]); none, and it is never taken out.
+    pub(crate) give_back: Option<Arc<super::FireGiveBack>>,
 }
 
 impl PendingRequest {
@@ -250,6 +275,9 @@ impl PendingRequest {
             frame,
             lora_program,
             room_held: None,
+            behind_held: None,
+            held_since: None,
+            give_back: None,
         }
     }
 
@@ -319,6 +347,9 @@ enum SchedulerItem {
     AdmissionQueued(ProcessId),
     AdmissionDequeued(ProcessId),
     ProcessResume(ProcessId),
+    /// The process's fires held for room are taken out, their leases given
+    /// back ([`super::give_back_held`]): how many.
+    GiveBackHeld(ProcessId, EngineId, tokio::sync::oneshot::Sender<usize>),
     /// The process's guest runs again after every task of it waited.
     GuestRuns(ProcessId),
     /// The process waits on something the frame's firing would free (a
@@ -899,7 +930,8 @@ struct HeldForPlacement {
     )]
     requests: Vec<Box<PendingRequest>>,
     /// Fired again one by one: refused again after the move landed, so
-    /// only the fires the engine still refuses alone fail.
+    /// only the fires the engine still refuses alone fail; or one fire
+    /// refused the pool's room alone, which goes alone until it lands.
     solo: bool,
     /// The planner was asked for the free chunks its move lacks.
     funding: bool,
@@ -913,6 +945,13 @@ struct HeldForPlacement {
     /// When it was held for room: it goes again after [`ROOM_RETRY`]
     /// whatever moved, so a wake that never came holds nothing for good.
     held_at: Option<Instant>,
+    /// Fires refused together for the pool's room (chunks or kv pages):
+    /// they may go again one by one ([`BatchScheduler::release_held`]).
+    for_room: bool,
+    /// Taken out by its process's eviction, every fire its process's, their
+    /// leases given back ([`BatchScheduler::give_back_held`]): it goes
+    /// again only once they are granted again, the process resident.
+    away: bool,
 }
 
 /// How long a fire held for room waits before it goes again unwoken.
@@ -962,6 +1001,28 @@ impl HeldForPlacement {
             .any(|held| {
                 held.logical_fire_id < request.logical_fire_id
                     && sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set))
+            })
+    }
+
+    /// Whether a fire it holds, or one waiting behind those, must go before
+    /// `request`: one with a lower id, of its pipeline or of a kv set it
+    /// names. What a waiting batch holds in `later` counts as what it
+    /// holds; only lower ids count, so a batch never waits on one that
+    /// waits on it (the ids are one counter over every pipeline). Asked by
+    /// a batch's release and by each launch it releases alike.
+    fn holds_earlier(&self, request: &PendingRequest) -> bool {
+        let later = self.later.iter().filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(&*launch.request),
+            _ => None,
+        });
+        self.requests
+            .iter()
+            .map(|held| &**held)
+            .chain(later)
+            .any(|held| {
+                held.logical_fire_id < request.logical_fire_id
+                    && ((held.pipeline_id.is_some() && held.pipeline_id == request.pipeline_id)
+                        || sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set)))
             })
     }
 
@@ -1484,6 +1545,7 @@ impl BatchScheduler {
                 progress = true;
                 Self::enqueue_item(
                     &mut pending,
+                    &mut held_for_placement,
                     &mut terminated_processes,
                     &mut in_flight_control,
                     &instances,
@@ -1504,8 +1566,13 @@ impl BatchScheduler {
                 engine_id,
             );
             progress |= Self::reject_ended_held(&mut held_for_placement, &terminated_processes);
-            Self::hold_behind(&mut held_for_placement, &mut pending);
-            progress |= Self::release_held(&mut held_for_placement, &mut pending, engine_id);
+            Self::hold_behind(&mut held_for_placement, &mut pending, engine_id);
+            progress |= Self::release_held(
+                &mut held_for_placement,
+                &mut pending,
+                engine_id,
+                in_flight_launches.front().map(|batch| batch.started),
+            );
             progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);
             // A step's tokens stay within the pool's activation rung (SPEC
             // decision 6): smaller while the system is critical.
@@ -1842,6 +1909,7 @@ impl BatchScheduler {
             if let Some(item) = item {
                 Self::enqueue_item(
                     &mut pending,
+                    &mut held_for_placement,
                     &mut terminated_processes,
                     &mut in_flight_control,
                     &instances,

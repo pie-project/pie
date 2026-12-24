@@ -777,12 +777,33 @@ pub trait PoolPort: Send + Sync + 'static {
         free.covers(need) && self.rs_short_chunks(need) == 0
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
+    /// The state every set and checkpoint holds on the device.
+    fn rs_held(&self) -> RsUnits {
+        let (free, total) = self.rs_stats();
+        total.sub(free)
+    }
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
     /// runs it once a demote had nothing to move.
     fn reclaim_idle(&self, short: IdleShort) -> IdleReclaim;
     /// Called until it frees nothing, without freeing them.
     fn reclaimable_idle(&self) -> u32;
+    /// The most chunks that would come free with every process but `pid` gone,
+    /// idle cache and guest state too: `u32::MAX` where that is not known.
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let _ = pid;
+        u32::MAX
+    }
+    /// Takes `pid`'s fires held for room back out of their batches, what its
+    /// pipelines queued behind them too, their leases given back; they go
+    /// again once it is resident again. How many, 0 where none was held.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let _ = pid;
+        Box::pin(std::future::ready(0))
+    }
     /// Whether idle cache may hold device room, read without counting it.
     fn holds_idle(&self) -> bool {
         self.reclaimable_idle() > 0
@@ -1170,6 +1191,20 @@ pub trait PoolPort: Send + Sync + 'static {
     fn guest_closes(&self) -> u64 {
         0
     }
+    /// Whether the device refused the pool a segment and is asked for it
+    /// again now, a need being short; it is asked by [`Self::back_more`].
+    fn ask_again(&self) -> bool {
+        false
+    }
+    /// Whether the device was so asked and has not answered.
+    fn asking(&self) -> bool {
+        false
+    }
+    /// Asks it for the room of a need short of `room` whole chunks, `kv`
+    /// pages and `rs`, and calls `then` once it answered.
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let _ = (room, kv, rs, then);
+    }
     /// [`Self::guest_device_pages_of`]'s share no park moves: guest state a
     /// shard placed itself, which leaves the device as its instances close.
     /// `None` where it holds none; 0 where all it holds lies in chunks
@@ -1430,6 +1465,21 @@ impl RegistryPool {
 }
 
 impl PoolPort for RegistryPool {
+    /// Where the pool's pages keep their ids across a move (the shard
+    /// swaps them, [`super::exec::vm_backed`]) a fire held out of the
+    /// engine finds its pages and records where it left them once its
+    /// process is back; elsewhere none is given back.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let stores = crate::store::registry::get(self.model, self.engine);
+        if !super::exec::vm_backed(self.engine, &stores) {
+            return Box::pin(std::future::ready(0));
+        }
+        Box::pin(crate::scheduler::give_back_held(self.engine, pid))
+    }
+
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
             pages: self.device_stats(),
@@ -1487,6 +1537,10 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+
+    fn rs_held(&self) -> RsUnits {
+        self.with_rs(|rs| rs.held_by_all())
     }
 
     fn rs_short_chunks(&self, need: RsUnits) -> u32 {
@@ -1823,6 +1877,21 @@ impl PoolPort for RegistryPool {
             .map_or(u32::MAX, |shared| shared.lock().unwrap().state_chunks_now())
     }
 
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
+            return u32::MAX;
+        };
+        let Some(shared) = stores.shared.clone() else {
+            return u32::MAX;
+        };
+        // Its own as they pack at best, and the guest state a shard states,
+        // whose ever: neither figure says too little is others'.
+        let own = self.own_chunks(&stores, &shared, pid);
+        let used = shared.lock().unwrap().used_state_chunks();
+        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.stated().1);
+        used.saturating_sub(own).saturating_add(guest)
+    }
+
     fn state_chunks_most(&self) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
@@ -1927,6 +1996,34 @@ impl PoolPort for RegistryPool {
         crate::store::vm::tracker(self.engine).is_some_and(|tracker| {
             tracker.guest_open() <= tracker.guest_chunks_of(pid).unwrap_or(0)
         })
+    }
+
+    fn ask_again(&self) -> bool {
+        crate::rt::has_runtime()
+            && crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.ask_again())
+    }
+
+    fn asking(&self) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.asking())
+    }
+
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let state = crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .map_or(0, |shared| shared.lock().unwrap().chunks_for(rs));
+        let kv = u64::from(kv.div_ceil(self.chunks_as_pages(1).max(1)));
+        let chunks = u32::try_from(room + state + kv).unwrap_or(u32::MAX);
+        let engine = self.engine;
+        crate::rt::spawn(async move {
+            let ask = vec![::engine::wire::ShardMutation::BackMore { chunks }];
+            if let Err(why) = crate::scheduler::pin_vm(engine, ask).await {
+                tracing::warn!(%why, chunks, "the device was not asked for the segments it refused");
+            }
+            if let Some(tracker) = crate::store::vm::tracker(engine) {
+                tracker.answered();
+            }
+            then();
+        });
     }
 
     fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {

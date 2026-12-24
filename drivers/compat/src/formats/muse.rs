@@ -91,6 +91,7 @@ pub fn vision() -> Vision {
         pad: "<|patch|>",
         suffix: "<|image_end|>",
         tiles: None,
+        crops: None,
     }
 }
 

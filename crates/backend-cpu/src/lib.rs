@@ -1292,6 +1292,7 @@ impl Backend for CpuBackend {
             target_capacity_pages: self.target_capacity_pages,
             guest_chunks: 0,
             guest_open: 0,
+            refused_at: None,
             pinned_pages: 0,
             max_fire_tokens: self.max_fire_tokens,
             pressure: 0.0,
@@ -1567,6 +1568,7 @@ impl CpuBackend {
                 }
                 // No weight cache of its own: nothing lent.
                 ShardMutation::CapWeightLoan(_) => ApplyResult::U64(0),
+                ShardMutation::BackMore { .. } => ApplyResult::Unit,
                 ShardMutation::UpdateBudget {
                     device_bytes,
                     yield_ratio,
@@ -1591,6 +1593,7 @@ impl CpuBackend {
                         target_capacity_pages: self.target_capacity_pages,
                         guest_chunks: 0,
                         guest_open: 0,
+                        refused_at: None,
                         pinned_pages: pinned,
                         max_fire_tokens: self.max_fire_tokens,
                         pressure: yield_ratio.clamp(0.0, 1.0),

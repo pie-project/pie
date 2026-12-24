@@ -300,6 +300,9 @@ pub struct VmPool {
     weight_residency: Option<WeightResidency>,
     committed_segments: u32,
     max_segments: u32,
+    /// The segments the device refused to back more than, until it is asked
+    /// again ([`Self::back_more`]).
+    refused_at: Option<u32>,
     segment_chunks: u32,
     /// The chunks a run of chunks may lie across (`ChunkFacts::run_chunks`).
     run_chunks: u32,
@@ -311,9 +314,9 @@ pub struct VmPool {
     last_pressure_failed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     last_pressure_at: Option<std::time::Instant>,
-    /// The kv target (pages) and the open guest chunks last stated in a
-    /// `CapacityChanged`.
-    reported_kv_target: Option<(u32, u32)>,
+    /// The kv target (pages), the open guest chunks and the segments the
+    /// device refused more than, last stated in a `CapacityChanged`.
+    reported_kv_target: Option<(u32, u32, Option<u32>)>,
     #[cfg(not(target_arch = "wasm32"))]
     last_tick_at: Option<std::time::Instant>,
     current_rung_idx: usize,
@@ -421,6 +424,7 @@ impl VmPool {
             weight_residency: None,
             committed_segments: 0,
             max_segments: 0,
+            refused_at: None,
             segment_chunks: 1,
             run_chunks: 1,
             budget_chunks: 0,
@@ -775,6 +779,7 @@ impl VmPool {
         self.run_chunks = facts.run_chunks.max(self.segment_chunks);
         self.committed_segments = facts.segments.committed;
         self.max_segments = facts.segments.max.max(facts.segments.committed);
+        self.refused_at = None;
         let held = if facts.chunk_bytes > 0 {
             u32::try_from(facts.held_bytes.div_ceil(facts.chunk_bytes)).unwrap_or(0)
         } else {
@@ -1650,6 +1655,7 @@ impl VmPool {
             target_capacity_pages,
             guest_chunks,
             guest_open: self.guest_chunks_used(),
+            refused_at: self.refused_at,
             pinned_pages: self.pinned_kv_pages(),
             max_fire_tokens: self.max_fire_tokens(),
             pressure,
@@ -1666,7 +1672,11 @@ impl VmPool {
         if !self.initialized || self.kv_shape.is_none() {
             return None;
         }
-        let target = (self.target_kv_capacity_pages(), self.guest_chunks_used());
+        let target = (
+            self.target_kv_capacity_pages(),
+            self.guest_chunks_used(),
+            self.refused_at,
+        );
         if self.reported_kv_target == Some(target) {
             return None;
         }
@@ -1691,15 +1701,69 @@ impl VmPool {
         Some(chosen)
     }
 
+    /// The segments state may take under the budget, of those the engine
+    /// states and did not refuse.
+    fn segments_wanted(&self) -> u32 {
+        self.state_phys_limit()
+            .div_ceil(self.segment_chunks.max(1))
+            .min(self.max_segments)
+            .min(self.refused_at.unwrap_or(u32::MAX))
+    }
+
+    /// The chunks the pool ends at where the device refused it a segment,
+    /// the activation's among them.
+    fn chunks_not_refused(&self) -> u32 {
+        self.refused_at.map_or(u32::MAX, |at| {
+            at.saturating_mul(self.segment_chunks)
+                .saturating_add(self.max_reserved_top_chunks())
+        })
+    }
+
+    /// Asks the device again for the segments it refused, which another
+    /// program may have let go since: one at least, then more until `chunks`
+    /// stand free, it refuses again or the budget ends. The pool states no
+    /// more than what is backed after it, so nothing is promised that the
+    /// next segment, not asked for, might be refused.
+    pub fn back_more(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        chunks: u32,
+        events: &mut Vec<ShardEvent>,
+    ) -> Result<()> {
+        let Some(at) = self.refused_at.take() else {
+            return Ok(());
+        };
+        let budget = |this: &Self, engine: &dyn DeviceDriver| {
+            this.compute_effective_budget_chunks(engine, this.last_pressure)
+        };
+        self.budget_chunks = budget(self, engine).0;
+        let mut asked = false;
+        while !asked || self.free_chunks_below_limit() < chunks {
+            asked = true;
+            if self.committed_segments >= self.segments_wanted()
+                || engine.commit_segments(self.committed_segments + 1).is_err()
+            {
+                break;
+            }
+            self.committed_segments += 1;
+        }
+        let backed = self.committed_segments.max(at);
+        self.refused_at = (backed < self.max_segments).then_some(backed);
+        if backed > at {
+            tracing::info!(
+                "the device backs {backed} segments of the state pool, where it refused more \
+                 than {at}"
+            );
+        }
+        let (target, host_room) = budget(self, engine);
+        self.apply_effective_budget(engine, target, self.last_pressure, host_room, events)
+    }
+
     fn try_commit_more_segments(&mut self, engine: &mut dyn DeviceDriver) -> Result<bool> {
         if !self.supports_pool || self.facts.segments.growth == Growth::Fixed {
             return Ok(false);
         }
-        let max_segs = self
-            .state_phys_limit()
-            .div_ceil(self.segment_chunks)
-            .min(self.max_segments);
-        if self.committed_segments >= max_segs {
+        if self.committed_segments >= self.segments_wanted() {
             return Ok(false);
         }
         let next = self.committed_segments + 1;
@@ -1711,12 +1775,8 @@ impl VmPool {
             // chunks stated and never backed would fail the request that
             // came to need them.
             let before = self.safe_state_chunks_capacity();
-            self.max_segments = self.committed_segments;
-            self.budget_chunks = self.budget_chunks.min(
-                self.committed_segments
-                    .saturating_mul(self.segment_chunks)
-                    .saturating_add(self.max_reserved_top_chunks()),
-            );
+            self.refused_at = Some(self.committed_segments);
+            self.budget_chunks = self.budget_chunks.min(self.chunks_not_refused());
             tracing::warn!(
                 "the device backs no segment of the state pool past its {} ({why}): the pool \
                  holds {} chunks where {before} were stated",
@@ -1750,10 +1810,7 @@ impl VmPool {
         {
             return Ok(());
         }
-        let max_segs = self
-            .state_phys_limit()
-            .div_ceil(self.segment_chunks)
-            .min(self.max_segments);
+        let max_segs = self.segments_wanted();
         if self.committed_segments >= max_segs {
             return Ok(());
         }
@@ -3765,7 +3822,8 @@ impl VmPool {
     }
 
     /// The budget before the pressure governor's yield: the stated
-    /// `budget_device`, else the pool less the held weights.
+    /// `budget_device`, else the pool less the held weights; no more than
+    /// the device backs where it refused a segment.
     fn hard_budget_chunks(&self) -> u32 {
         let (chunk_bytes, max_chunks) = (self.facts.chunk_bytes.max(1), self.facts.total_chunks);
         let min_top = self
@@ -3775,7 +3833,7 @@ impl VmPool {
             .map_or(0, |&(_, c)| c)
             .max(self.facts.act_span_chunks.unwrap_or(0));
         let min_floor = (self.reserved_chunks.len() as u32 + min_top + 1).min(max_chunks);
-        match self.base_device_bytes {
+        let stated = match self.base_device_bytes {
             Some(bytes) => u32::try_from(bytes / chunk_bytes)
                 .unwrap_or(max_chunks)
                 .clamp(min_floor, max_chunks),
@@ -3784,7 +3842,8 @@ impl VmPool {
                     u32::try_from(self.facts.held_bytes.div_ceil(chunk_bytes)).unwrap_or(0),
                 )
                 .clamp(min_floor, max_chunks),
-        }
+        };
+        stated.min(self.chunks_not_refused().max(min_floor))
     }
 
     fn compute_effective_budget_chunks(
@@ -4844,6 +4903,31 @@ impl VmPool {
         stretches
     }
 
+    /// The chunks a refused `need` lacks of those free: by count, and by the
+    /// runs of it the best arrangement of the pool leaves out, where chunks
+    /// may move and moves lead there. No more than are in use.
+    pub fn lacks(&self, need: &GuestNeed) -> u32 {
+        let limit = self.committed_phys_limit();
+        let free = self.free_below(limit);
+        let count = u32::try_from(free.len()).unwrap_or(u32::MAX);
+        let runs = need.lengths();
+        let left_out = if self.supports_pool && self.kv_pages_may_move() {
+            let (stretches, placed) = self.stretches(limit);
+            packing::left_out(&stretches, &placed, &runs)
+        } else {
+            0
+        };
+        let left_out = match left_out {
+            0 => packing::left_out(&self.stretches_of(&free), &[], &runs),
+            left_out => left_out,
+        };
+        let used = self.safe_state_chunks_capacity().saturating_sub(count);
+        need.chunks()
+            .saturating_sub(count)
+            .max(left_out)
+            .clamp(1, used.max(1))
+    }
+
     /// The bind the windows were kept for is over, however it ended.
     pub fn forget_windows(&mut self) {
         self.windows.clear();
@@ -4863,11 +4947,7 @@ impl VmPool {
         if need.runs.is_empty() || !self.supports_pool {
             return Ok(());
         }
-        let runs: Vec<u32> = need
-            .runs
-            .iter()
-            .flat_map(|(&run, &pieces)| std::iter::repeat_n(run, pieces as usize))
-            .collect();
+        let runs = need.lengths();
         // As the free chunks lie, the single ones in what the runs leave:
         // then nothing moves.
         loop {
@@ -5841,6 +5921,14 @@ impl GuestNeed {
         }
     }
 
+    /// The length of each of its runs.
+    fn lengths(&self) -> Vec<u32> {
+        self.runs
+            .iter()
+            .flat_map(|(&run, &pieces)| std::iter::repeat_n(run, pieces as usize))
+            .collect()
+    }
+
     /// A part of footprint `fp` in shape `meta`, a chunk for each chunk's
     /// worth of slots: adjacent chunks where its slots lie in one run.
     fn footprint(&mut self, meta: ShapeMeta, fp: Footprint) {
@@ -6688,6 +6776,51 @@ mod tests {
             pool.alloc_pages(&mut eng, PageKind::Kv, &[page], &mut events)
                 .unwrap_or_else(|why| panic!("page {page} of {target}: {why}"));
         }
+    }
+
+    /// Another program held the memory of the pool's last segments and lets
+    /// it go: asked again, the pool backs what the need takes and one
+    /// segment at least, states that and no more, and every page stated is
+    /// placed. A budget stated anew promises nothing past the refusal.
+    #[test]
+    fn a_refused_segment_is_backed_once_the_device_has_room() {
+        let (mut pool, mut eng) = streaming_pool();
+        pool.supports_pool = true;
+        pool.facts.segments.growth = Growth::Bottom;
+        (pool.committed_segments, eng.backs) = (2, 5);
+        let mut events = Vec::new();
+        let mut placed = 0;
+        let mut fill = |pool: &mut VmPool, eng: &mut MockPoolEngine| {
+            for page in placed + 1..=pool.target_kv_capacity_pages() {
+                pool.alloc_pages(eng, PageKind::Kv, &[page], &mut Vec::new())
+                    .unwrap_or_else(|why| panic!("page {page}: {why}"));
+                placed = page;
+            }
+        };
+        pool.back_more(&mut eng, 1, &mut events).unwrap();
+        assert_eq!(pool.committed_segments, 2, "none was refused");
+        while pool.try_commit_more_segments(&mut eng).unwrap() {}
+        assert_eq!(pool.refused_at, Some(5));
+        fill(&mut pool, &mut eng);
+        let refused = pool.target_kv_capacity_pages();
+
+        pool.update_budget(&mut eng, None, 0.0, &mut events)
+            .unwrap();
+        pool.back_more(&mut eng, 1, &mut events).unwrap();
+        assert_eq!(pool.target_kv_capacity_pages(), refused, "still held");
+
+        eng.backs = 9;
+        pool.back_more(&mut eng, 0, &mut events).unwrap();
+        assert_eq!(pool.refused_at, Some(6), "one at least");
+        pool.back_more(&mut eng, u32::MAX, &mut events).unwrap();
+        assert_eq!(pool.refused_at, Some(9), "refused again");
+        assert!(pool.target_kv_capacity_pages() > refused);
+        fill(&mut pool, &mut eng);
+
+        eng.backs = u32::MAX;
+        pool.back_more(&mut eng, u32::MAX, &mut events).unwrap();
+        fill(&mut pool, &mut eng);
+        assert!(pool.committed_segments > 9);
     }
 
     /// State fills the pool page by page and past several chunks at once:

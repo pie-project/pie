@@ -1173,57 +1173,78 @@ impl Shell {
             composition.patch_rows(),
             composition.patch_bucket(),
         ) as usize;
-        let (patch_payload, patch_segments, patch_routes, patch_positions, patch_grids) =
-            if composition.patch_rows() == 0 {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            } else {
-                let stride = row_bytes as usize;
-                let mut payload = vec![0u8; patch_rows * stride];
-                let mut routes = vec![
-                    if self.drops_patch_rows {
-                        PATCH_ROUTE_DROP
+        let (
+            patch_payload,
+            patch_segments,
+            patch_routes,
+            patch_positions,
+            patch_grids,
+            patch_places,
+            run_segments,
+        ) = if composition.patch_rows() == 0 {
+            Default::default()
+        } else {
+            let stride = row_bytes as usize;
+            let mut payload = vec![0u8; patch_rows * stride];
+            let mut routes = vec![
+                if self.drops_patch_rows {
+                    PATCH_ROUTE_DROP
+                } else {
+                    0
+                };
+                patch_rows
+            ];
+            let mut positions = vec![0i32; patch_rows * MROPE_COORDS];
+            let fold = (self.patch_fold as usize).max(1);
+            let mut grids = vec![0i32; composition.images() as usize * MROPE_COORDS];
+            let mut per_image = vec![0u32; composition.images() as usize];
+            let mut places = vec![-1i32; patch_rows * 4];
+            let mut runs = vec![None; composition.images() as usize];
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                let at = row.patch_offset as usize * stride;
+                payload[at..at + shot.patches.len()].copy_from_slice(shot.patches);
+                let landed = (row.patch_offset as usize) / fold;
+                let live = shot.rows.iter().map(|rows| *rows as usize).sum::<usize>() / fold;
+                for (j, &route) in shot.routes.iter().take(live).enumerate() {
+                    routes[landed + j] = if route < 0 {
+                        route
                     } else {
-                        0
+                        route + row.row_offset as i32
                     };
-                    patch_rows
-                ];
-                let mut positions = vec![0i32; patch_rows * MROPE_COORDS];
-                let fold = (self.patch_fold as usize).max(1);
-                let mut grids = vec![0i32; composition.images() as usize * MROPE_COORDS];
-                let mut per_image = vec![0u32; composition.images() as usize];
-                for row in composition.lanes() {
-                    let Some(shot) = media_of[row.source as usize] else {
-                        continue;
-                    };
-                    let at = row.patch_offset as usize * stride;
-                    payload[at..at + shot.patches.len()].copy_from_slice(shot.patches);
-                    let landed = (row.patch_offset as usize) / fold;
-                    let live = shot.rows.iter().map(|rows| *rows as usize).sum::<usize>() / fold;
-                    for (j, &route) in shot.routes.iter().take(live).enumerate() {
-                        routes[landed + j] = if route < 0 {
-                            route
-                        } else {
-                            route + row.row_offset as i32
-                        };
-                    }
-                    let triples = row.patch_offset as usize * MROPE_COORDS;
-                    positions[triples..triples + shot.positions.len()]
-                        .copy_from_slice(shot.positions);
-                    let at_grids = row.image_offset as usize * MROPE_COORDS;
-                    grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
-                    for (i, &rows) in shot.rows.iter().enumerate() {
-                        per_image[row.image_offset as usize + i] = rows;
-                    }
                 }
-                let mut segments = Vec::with_capacity(per_image.len() + 1);
-                let mut at = 0i32;
+                let triples = row.patch_offset as usize * MROPE_COORDS;
+                positions[triples..triples + shot.positions.len()].copy_from_slice(shot.positions);
+                let at_grids = row.image_offset as usize * MROPE_COORDS;
+                grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
+                for (i, &rows) in shot.rows.iter().enumerate() {
+                    per_image[row.image_offset as usize + i] = rows;
+                    runs[row.image_offset as usize + i] =
+                        shot.runs.get(i).map(|&run| (row.source, run));
+                }
+                let at_places = row.patch_offset as usize * 4;
+                places[at_places..at_places + shot.places.len()].copy_from_slice(shot.places);
+            }
+            let run_segments = engine::fire::run_segments(&per_image, &runs);
+            let mut segments = Vec::with_capacity(per_image.len() + 1);
+            let mut at = 0i32;
+            segments.push(at);
+            for rows in per_image {
+                at += rows as i32;
                 segments.push(at);
-                for rows in per_image {
-                    at += rows as i32;
-                    segments.push(at);
-                }
-                (payload, segments, routes, positions, grids)
-            };
+            }
+            (
+                payload,
+                segments,
+                routes,
+                positions,
+                grids,
+                places,
+                run_segments,
+            )
+        };
         let rows = composition.rows();
 
         let mut seats: Vec<Seat> = Vec::with_capacity(lanes.len());
@@ -1811,7 +1832,7 @@ impl Shell {
                     continue;
                 };
                 let at = row.row_offset as usize;
-                for (&route, &end) in shot.routes.iter().zip(shot.ends) {
+                for &[route, end] in shot.ends {
                     if route < 0 || end < 0 {
                         continue;
                     }
@@ -2905,6 +2926,8 @@ impl Shell {
             patch_routes,
             patch_positions,
             patch_grids,
+            patch_places,
+            run_segments,
             mrope_positions,
             image_marks,
             picture_ends,

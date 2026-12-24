@@ -2067,6 +2067,8 @@ impl Metal {
                 token_positions: &row.token_positions,
                 ends: &row.ends,
                 marks: &row.marks,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 

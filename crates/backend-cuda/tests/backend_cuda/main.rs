@@ -27,6 +27,8 @@ mod a_buffer_frees_after_another_context_closes;
 mod a_capture_survives_a_load_on_another_thread;
 mod a_cell_no_op_reads_is_taken_and_not_copied;
 mod a_channel_attention_answers_the_host_reference;
+#[cfg(feature = "cuda")]
+mod a_class_s_scaled_cut_leaves_the_next_class_s_first_row_alone;
 mod a_closed_contexts_kept_memory_serves_the_next;
 #[cfg(feature = "cuda")]
 mod a_column_cut_over_i32_moves_the_exact_values;
@@ -87,6 +89,8 @@ mod a_pixel_shuffle_past_two_to_the_31_elements_still_binds;
 mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_that_does_not_commit_folds_no_state;
+#[cfg(feature = "cuda")]
+mod a_ragged_attention_leaves_the_rows_of_no_group_alone;
 mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;

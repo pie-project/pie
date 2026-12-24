@@ -557,6 +557,13 @@ impl Drop for Module {
 /// region that asks for scratch at all: `late_memory`).
 #[cfg(all(feature = "device", not(feature = "rocm")))]
 pub(crate) fn function_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result<()> {
+    reserve_spill(entry, function_local(function)?)
+}
+
+/// What a thread of `function` asks of local memory (its spills and
+/// stack), as the driver reads its image.
+#[cfg(all(feature = "device", not(feature = "rocm")))]
+pub(crate) fn function_local(function: crate::device::dr::CUfunction) -> Result<u64> {
     use crate::device::dr;
 
     let mut need: core::ffi::c_int = 0;
@@ -575,7 +582,45 @@ pub(crate) fn function_spill(entry: &str, function: crate::device::dr::CUfunctio
             code: code as i32,
         });
     }
-    reserve_spill(entry, u64::try_from(need).unwrap_or(0))
+    Ok(u64::try_from(need).unwrap_or(0))
+}
+
+/// Of `needs` (who asks, the local memory a thread), the largest, where it
+/// is past `have`, the context's reservation: what a reservation grows to,
+/// or `None` where it holds them all already. A reservation is never
+/// lowered.
+#[must_use]
+#[cfg_attr(not(all(feature = "cuda", not(feature = "rocm"))), allow(dead_code))]
+pub(crate) fn most_local<'a>(
+    needs: impl IntoIterator<Item = (&'a str, u64)>,
+    have: u64,
+) -> Option<(&'a str, u64)> {
+    let mut most: Option<(&'a str, u64)> = None;
+    for (who, need) in needs {
+        // (the first of equal needs keeps its place)
+        if most.is_none_or(|(_, most)| need > most) {
+            most = Some((who, need));
+        }
+    }
+    most.filter(|&(_, need)| need > have)
+}
+
+/// The local memory a thread the context current here reserves (its stack
+/// limit).
+#[cfg(all(feature = "device", not(feature = "rocm")))]
+pub(crate) fn stack_reserved() -> Result<u64> {
+    use crate::device::dr;
+
+    let mut have: usize = 0;
+    // SAFETY: a live out-parameter, read of the context current here.
+    let code = unsafe { dr::cuCtxGetLimit(&raw mut have, dr::CUlimit::CU_LIMIT_STACK_SIZE) };
+    if code != dr::CUresult::CUDA_SUCCESS {
+        return Err(Fault::Device {
+            call: "cuCtxGetLimit",
+            code: code as i32,
+        });
+    }
+    Ok(have as u64)
 }
 
 /// The context current here reserves `need` bytes of local memory a thread
@@ -592,16 +637,7 @@ pub(crate) fn reserve_spill(entry: &str, need: u64) -> Result<()> {
     {
         use crate::device::dr;
 
-        let mut have: usize = 0;
-        // SAFETY: a live out-parameter, read of the context current here.
-        let code = unsafe { dr::cuCtxGetLimit(&raw mut have, dr::CUlimit::CU_LIMIT_STACK_SIZE) };
-        if code != dr::CUresult::CUDA_SUCCESS {
-            return Err(Fault::Device {
-                call: "cuCtxGetLimit",
-                code: code as i32,
-            });
-        }
-        let have = have as u64;
+        let have = stack_reserved()?;
         if need <= have {
             return Ok(());
         }
@@ -1571,6 +1607,27 @@ fn fnv1a64_with(bytes: &[u8], tails: &[&[u8]]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The local memory a load lays is the most any of its kernels asks,
+    /// the first of equal asks named; a reservation already past every ask
+    /// is kept, never lowered.
+    #[test]
+    fn the_local_memory_laid_is_the_most_of_a_set_never_lowered() {
+        let needs = [
+            ("mask_from_commit", 0),
+            ("row_skeleton", 128),
+            ("gdn_chunked_fla", 1488),
+            ("gdn_tail_corrected", 0),
+            ("gdn_chunked_fla_tail", 1488),
+        ];
+        assert_eq!(most_local(needs, 1024), Some(("gdn_chunked_fla", 1488)));
+        assert_eq!(most_local(needs, 1487), Some(("gdn_chunked_fla", 1488)));
+        // within the reservation, or past it: nothing grows, nothing lowers
+        assert_eq!(most_local(needs, 1488), None);
+        assert_eq!(most_local(needs, 4096), None);
+        assert_eq!(most_local([("only", 0)], 0), None);
+        assert_eq!(most_local(Vec::<(&str, u64)>::new(), 0), None);
+    }
 
     /// A reservation is laid on the context, a smaller ask after it keeps
     /// it, and a larger one grows it.

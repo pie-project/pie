@@ -18,19 +18,22 @@ pub fn build(
     encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
 ) -> Result<Prompt, String> {
     let vision = t.vision.as_ref();
-    build_with(req, t, bos, encode, |bytes| {
-        vision.ok_or("this model reads no pictures")?.stills(bytes)
+    build_with(req, t, bos, encode, |bytes, opening| {
+        vision
+            .ok_or("this model reads no pictures")?
+            .stills(bytes, opening)
     })
 }
 
 /// The prompt, each picture read by `see`: its stills' spans and handles,
-/// in the order they are written.
+/// in the order they are written, the conversation's opening handed to the
+/// first where nothing is written ahead of it.
 pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
     encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
-    see: impl Fn(&[u8]) -> Result<Vec<(Span, P)>, String>,
+    see: impl Fn(&[u8], &mut Option<&str>) -> Result<Vec<(Span, P)>, String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
     let opened = match (&req.prompt_tokens, &req.raw_prompt) {
@@ -44,8 +47,8 @@ pub fn build_with<P>(
         Some(opened) => opened,
         None => match &t.chat {
             Some(chat) => (
-                chat.write(req, |pieces, bytes| {
-                    for (span, image) in see(bytes)? {
+                chat.write(req, |pieces, bytes, opening| {
+                    for (span, image) in see(bytes, opening)? {
                         pieces.span(span);
                         images.push(image);
                     }

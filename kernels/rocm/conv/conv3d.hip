@@ -226,17 +226,15 @@ __device__ __forceinline__ void conv3d_direct_impl(const bf16* __restrict__ x,
         const int m = m0 + ty * 4 + i;
         if (m >= g.rows_out) continue;
         Lane box;
-        const bool live = lane_of(o_grid, g.lanes, m + g.o_base, box) >= 0;
+        // A row of no clip may be the next class's first: left as it is.
+        if (lane_of(o_grid, g.lanes, m + g.o_base, box) < 0) continue;
         bf16* orow = o + static_cast<long long>(m) * g.c_out;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int n = n0 + tx * 4 + j;
             if (n >= g.c_out) continue;
-            float v = 0.f;
-            if (live) {
-                v = acc[i][j];
-                if (bias != nullptr) v += bias[n];
-            }
+            float v = acc[i][j];
+            if (bias != nullptr) v += bias[n];
             orow[n] = from_f32<bf16>(v);
         }
     }
@@ -350,9 +348,9 @@ __device__ __forceinline__ void conv3d_mfma_impl(const bf16* __restrict__ x, con
                 const int tm = wave_m * 32 + i * 16 + rr;
                 const int m = m0 + tm;
                 const int n = n0 + wave_n * 32 + j * 16 + cc;
-                if (m >= g.rows_out || n >= g.c_out) return;
-                float out = 0.f;
-                if (row_live[tm]) out = v + (bias != nullptr ? bias[n] : 0.f);
+                // A row of no clip may be the next class's first: left as it is.
+                if (m >= g.rows_out || n >= g.c_out || !row_live[tm]) return;
+                const float out = v + (bias != nullptr ? bias[n] : 0.f);
                 o[static_cast<long long>(m) * g.c_out + n] = from_f32<bf16>(out);
             });
         }

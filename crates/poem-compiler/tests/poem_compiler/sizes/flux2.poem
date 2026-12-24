@@ -1,6 +1,7 @@
 # FLUX.2's miniature, the tests' own: narrow, two blocks of each kind, one tap
 # read as the context itself.
 SIZES["mini"] = struct(
+    sampling = {},
     largest = 256 * 256,
     largest_source = "the tests' miniature",
     layers = 4,

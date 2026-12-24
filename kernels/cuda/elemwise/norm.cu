@@ -952,14 +952,13 @@ __device__ __forceinline__ void group_norm_apply_impl(
     const int col = static_cast<int>(e - static_cast<long long>(row) * c);
     Lane box;
     const int l = lane_of(grid, lanes, row + base, box);
-    float v = 0.f;
-    if (l >= 0) {
-        const int group = col / (c / groups);
-        const float2 st = stats[l * groups + group];
-        v = fmaf((bf16_to_f32(ldg(x + e)) - st.x) * st.y, __ldg(weight + col), __ldg(bias + col));
-        if constexpr (SILU) {
-            v = v / (1.f + __expf(-v));
-        }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
+    const int group = col / (c / groups);
+    const float2 st = stats[l * groups + group];
+    float v = fmaf((bf16_to_f32(ldg(x + e)) - st.x) * st.y, __ldg(weight + col), __ldg(bias + col));
+    if constexpr (SILU) {
+        v = v / (1.f + __expf(-v));
     }
     y[e] = f32_to_bf16(v);
 }

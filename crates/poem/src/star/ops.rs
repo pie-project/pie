@@ -2588,6 +2588,24 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "patch_places",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.patch_places", || inputs.patch_places())?)
+        },
+    },
+    Op {
+        module: "inputs",
+        name: "run_segments",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.run_segments", || inputs.run_segments())?)
+        },
+    },
+    Op {
+        module: "inputs",
         name: "kv_indptr",
         params: &["inputs"],
         call: |a, heap| {

@@ -425,7 +425,13 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
 #[test]
 fn each_stated_size_is_one_the_program_reads() {
     let mut stating = Vec::new();
-    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED) {
+    for entry in SERVED
+        .iter()
+        .chain(&SOUNDED)
+        .chain(&FILMED)
+        .chain(&APART)
+        .chain(&["minimax_h3(size=image)"])
+    {
         let program = opened(entry);
         let meta = meta(&program);
         let Some(size) = meta.pointer("/sampling/size") else {
@@ -458,7 +464,15 @@ fn each_stated_size_is_one_the_program_reads() {
         }
         stating.push(*entry);
     }
-    assert_eq!(stating, ["sd15(size=base)"]);
+    assert_eq!(
+        stating,
+        [
+            "p_image(size=oss)",
+            "sd15(size=base)",
+            "ltx2(size=2p5)",
+            "minimax_h3(size=image)",
+        ]
+    );
 }
 
 /// A video denoiser the driver's samplers bind as they bind a picture's: one lane a stream.
@@ -713,4 +727,95 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
             "wan2(size=ti2v_5b)",
         ]
     );
+}
+
+/// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
+/// count of its release's to state, or no request of the driver's to answer.
+const NO_STEPS: [(&str, &str); 8] = [
+    ("hunyuan3_image.poem", "no driver serves it"),
+    ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
+    (
+        "hunyuan_video.poem",
+        "the driver binds not its `pooled` inputs",
+    ),
+    (
+        "hunyuan_video(size=13b)",
+        "the driver binds not its `pooled` inputs",
+    ),
+    (
+        "kandinsky_sr.poem",
+        "its `denoise` states no `stream`: a 501",
+    ),
+    (
+        "kandinsky_sr(size=2p0)",
+        "its `denoise` states no `stream`: a 501",
+    ),
+    ("minimax_h3.poem", "its release states no step count"),
+    ("minimax_h3(size=fl2va)", "its release states no step count"),
+];
+
+/// Every latent program answers a request of a prompt alone with a step count, as the driver
+/// reads one where the request names none (`drivers/latent` `picture_sampling`, and its
+/// clips' the same): its schedule's pinned sigmas, else its release's `sampling.steps`. A
+/// new program stating neither fails here, not at a user's request; those that cannot are
+/// named, each with why ([`NO_STEPS`]). Its `sampling.size`, where stated, is a size.
+#[test]
+fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
+    let dir = crate::programs::models();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .chain(
+            SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO)
+                .map(ToString::to_string),
+        )
+        .chain(["minimax_h3(size=image)".to_string()]);
+    let mut without = Vec::new();
+    for entry in entries {
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            continue;
+        };
+        let meta = meta(&program);
+        if meta["latent"]["channels"].is_null() {
+            continue;
+        }
+        let pinned = meta["schedule"]["pinned_sigmas"]
+            .as_array()
+            .is_some_and(|sigmas| !sigmas.is_empty());
+        let steps = meta["sampling"]["steps"].as_u64().filter(|&n| n > 0);
+        if let Some(size) = meta["sampling"].get("size") {
+            let side = |key: &str| size[key].as_u64().filter(|&v| v > 0);
+            assert!(
+                side("width").is_some() && side("height").is_some(),
+                "{entry}: `sampling.size` is a width and a height, not {size}"
+            );
+        }
+        if !pinned && steps.is_none() {
+            without.push(entry);
+        }
+    }
+    without.sort();
+    without.dedup();
+    let unnamed: Vec<&String> = (without.iter())
+        .filter(|entry| !NO_STEPS.iter().any(|(named, _)| named == entry))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "these answer a prompt alone with \"`steps` is required\": state their release's \
+         `sampling.steps`, or name them in `NO_STEPS` with why: {unnamed:?}"
+    );
+    // (one named that now states a count is named no longer)
+    let mut named: Vec<&str> = NO_STEPS.iter().map(|(entry, _)| *entry).collect();
+    named.sort_unstable();
+    assert_eq!(without, named);
 }

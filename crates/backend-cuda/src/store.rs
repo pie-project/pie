@@ -902,7 +902,9 @@ impl Pools {
 
     /// The ring pages of the record `key` names, in ring order, by the ids
     /// a kernel reads a window-buffer page by, and their addresses; the
-    /// record seated and backed.
+    /// record seated and backed. A piece its rows have not reached is named
+    /// as its first (`engine::chunk::ChunkFacts::ring_grows`): its pages are
+    /// [`crate::serve::ring::UNMAPPED`].
     pub fn ring_pages(&mut self, key: u32) -> Result<Vec<(i32, u64)>> {
         let slots = self.ensure_record(key)?;
         let (fixed, ring) = self.ring().ok_or_else(|| {
@@ -922,6 +924,10 @@ impl Pools {
             let slot = *slots.get(piece as usize).ok_or_else(|| {
                 Fault::program("store::ring", "a ring page past its record's pieces")
             })?;
+            if piece > 0 && slot == slots[0] {
+                out.push(crate::serve::ring::UNMAPPED);
+                continue;
+            }
             let offset = u64::try_from(self.chunks.page_id(Kind::Ring, slot)?).unwrap_or(0)
                 * fixed_grain
                 + ring_offset

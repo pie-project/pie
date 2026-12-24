@@ -21,7 +21,7 @@ fn cut_page(
     whole_px: u32,
     most: u32,
 ) -> (Vec<(u32, u32)>, Vec<Vec<u32>>, Vec<u32>, Vec<u32>, u32) {
-    use crate::pipeline::media::{Laid, Run, Strided};
+    use crate::pipeline::media::{Laid, Lay, Run, Strided};
     let still = |side: u32| {
         let image = media::front::Image {
             patch: 1,
@@ -41,7 +41,7 @@ fn cut_page(
     let run_rows = local + base * (base + 1) + 1;
     let laid = |span: &std::sync::Arc<media::front::EncodedSpan>, offset, stride| Laid {
         span: std::sync::Arc::clone(span),
-        at: Some(Strided { offset, stride }),
+        lay: Lay::At(Strided { offset, stride }),
     };
     let mut stills: Vec<Laid> = (0..rows_of_tiles * cols)
         .map(|t| laid(&tile, (t / cols) * side * wide + (t % cols) * side, wide))
@@ -418,12 +418,8 @@ fn a_cached_run_ends_before_a_picture_and_a_piece_holds_its_ends() {
     apply_piece_media(&mut piece, &matched, 100, 200);
     let m = &piece.media[0];
     m.validate(100).expect("the piece's media validates");
-    for (&route, &end) in m.routes.iter().zip(&m.ends) {
-        if route >= 0 {
-            assert_eq!(
-                end, 35,
-                "row {route} of the piece's picture ends at its last"
-            );
-        }
+    assert!(!m.ends.is_empty());
+    for &[row, end] in &m.ends {
+        assert_eq!(end, 35, "row {row} of the piece's picture ends at its last");
     }
 }

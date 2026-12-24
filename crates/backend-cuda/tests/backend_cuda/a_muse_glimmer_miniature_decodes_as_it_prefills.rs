@@ -86,6 +86,8 @@ fn fire_still(
         .word(&Request::new(tokens.len() as u32, false).with_media(true));
     let rows = [SIDE * SIDE];
     let grids = [1, SIDE as i32, SIDE as i32];
+    let run = AT as i32..(AT + SIDE * SIDE / 4) as i32;
+    let ends: Vec<[i32; 2]> = run.clone().map(|row| [row, run.end - 1]).collect();
     let media = [Media {
         lane: 0,
         rows: &rows,
@@ -95,7 +97,9 @@ fn fire_still(
         grids: &grids,
         token_positions: &[],
         marks: &[],
-        ends: &image.routes,
+        ends: &ends,
+        runs: &[],
+        places: &[],
     }];
     shell.open(slot).expect("the slot opens");
     let out = shell

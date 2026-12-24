@@ -111,9 +111,9 @@ pub mod model {
     };
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
-        channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows,
-        max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size, rs_state_size,
-        run_ahead_window, switches,
+        channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_clips,
+        max_pass_rows, max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size,
+        rs_state_size, run_ahead_window, switches,
     };
 
     impl RowCount {
@@ -270,7 +270,9 @@ pub mod grammar {
 pub mod media {
     pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
     pub use crate::pie::inferlet::frames::{Filter, Frames, MirrorEdge};
-    pub use crate::pie::inferlet::media::{Audio, Image, LaidStill, StillsRun, Strided};
+    pub use crate::pie::inferlet::media::{
+        Audio, Image, LaidStill, Lay, Place, StillsRun, Strided,
+    };
 
     /// What one run of a prompt's tokens holds: a still, or several stills
     /// laid in one run.
@@ -280,11 +282,10 @@ pub mod media {
     }
 
     /// A run several stills fill (`stills-run`), its stills held: each with
-    /// where its blocks land (`None`, at no row), and the run's rows each
-    /// mark is at.
+    /// where it goes, and the run's rows each mark is at.
     pub struct Stills {
         pub rows: u32,
-        pub stills: Vec<(Image, Option<Strided>)>,
+        pub stills: Vec<(Image, Lay)>,
         pub row_ends: Vec<u32>,
         pub ends: Vec<u32>,
     }

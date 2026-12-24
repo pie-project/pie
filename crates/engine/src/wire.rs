@@ -849,6 +849,13 @@ pub enum ShardMutation {
         device_bytes: Option<u64>,
         yield_ratio: f32,
     },
+    /// Asks the device again for the segments it refused, for a need of
+    /// `chunks` free ones: one segment at least, then more until so many are
+    /// free, it refuses again or the budget ends. Nothing where none was
+    /// refused; what it backs is told as [`ShardEvent::CapacityChanged`].
+    BackMore {
+        chunks: u32,
+    },
     /// The bytes of pool chunks the shard lends the engine's own weight
     /// caches (`WeightShape::lendable`), cut to at most `cap` where given
     /// (the loan split again within it): answers the bytes lent after, as
@@ -933,6 +940,8 @@ pub enum ShardEvent {
         guest_chunks: u32,
         /// [`crate::CapacityUpdate::guest_open`].
         guest_open: u32,
+        /// [`crate::CapacityUpdate::refused_at`].
+        refused_at: Option<u32>,
         pinned_pages: u32,
         max_fire_tokens: u32,
         pressure: f32,
@@ -966,6 +975,7 @@ pub enum WireError {
         runs: Vec<(u32, u32)>,
         singles: u32,
         free: u32,
+        lacks: u32,
     },
     Impossible(String),
     Placement {
@@ -1015,10 +1025,12 @@ impl From<&Error> for WireError {
                 runs,
                 singles,
                 free,
+                lacks,
             } => Self::GuestShort {
                 runs: runs.clone(),
                 singles: *singles,
                 free: *free,
+                lacks: *lacks,
             },
             Error::Impossible(s) => Self::Impossible(s.clone()),
             Error::Placement { chunks, reason } => Self::Placement {
@@ -1142,10 +1154,12 @@ impl WireError {
                 runs,
                 singles,
                 free,
+                lacks,
             } => Error::GuestShort {
                 runs,
                 singles,
                 free,
+                lacks,
             },
             Self::Impossible(s) => Error::Impossible(s),
             Self::Placement { chunks, reason } => Error::Placement { chunks, reason },

@@ -197,6 +197,73 @@ fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
     assert!(paged.windowed.as_ref().unwrap().ring_shape.is_some());
 }
 
+// The shard maps a growing ring's next piece once the rows of the pages a
+// piece's slot holds are full (`ChunkFacts::ring_grows`), and pads the pieces
+// not mapped with the first: cut any shorter, a page past the cut would be
+// written over the ring's first pages.
+#[test]
+fn a_ring_piece_holds_the_pages_the_shard_counts_it_by() {
+    // The families with a window whose rings take several pieces, at a server
+    // card's chunks and others about them.
+    let names = [
+        "csm(size=1b)",
+        "deepseek4(size=v4_base)",
+        "gemma3(size=4b)",
+        "gemma4_diffusion(size=26b_a4b)",
+        "infix(size=v1)",
+        "inkling(size=l66)",
+        "inkling2(size=mini)",
+        "llama4(size=scout)",
+        "qwen3_tts(size=0p6b)",
+    ];
+    let uneven = |name: &str| -> Vec<u32> {
+        let trace = trace(&format!("{name}-bf16-kv-bf16"));
+        let at = |mib: u64| {
+            let mut profile = ChunkProfile::SERVER_CUDA.paged(16, 32 * 1024);
+            profile.target_chunk_bytes = mib << 20;
+            let recipe = chunk::plan_windowed(
+                &trace,
+                &Budgets::of(Budget::default()),
+                &on(profile),
+                &Paged,
+            )
+            .expect("a windowed recipe");
+            let windowed = recipe.windowed.as_ref().expect("windowed");
+            let run = windowed.ring_run(&recipe).expect("the ring's run");
+            let (
+                Some(SlotLayout::Fixed { bytes: piece, .. }),
+                Some(SlotLayout::List { bytes, .. }),
+            ) = (windowed.ring_shape(&recipe), recipe.window_buffer())
+            else {
+                panic!(
+                    "{name}: a ring shape and a window buffer: {}",
+                    recipe.shapes()
+                );
+            };
+            if run.pieces == 1 {
+                return None;
+            }
+            assert_eq!(windowed.region.atom, *bytes, "a ring page is a buffer slot");
+            assert_eq!(run.atoms_per_piece, piece / bytes, "{name} at {mib} MiB");
+            let pages = windowed.region.bytes / windowed.region.atom;
+            assert_eq!(u64::from(run.pieces), pages.div_ceil(run.atoms_per_piece));
+            let even = pages.div_ceil(u64::from(run.pieces)) == run.atoms_per_piece;
+            (!even).then_some(run.pieces.min(3))
+        };
+        [2, 4, 8, 16, 32, 64].into_iter().filter_map(at).collect()
+    };
+    let uneven: std::collections::BTreeSet<u32> = std::thread::scope(|scope| {
+        let all: Vec<_> = names
+            .iter()
+            .map(|name| scope.spawn(|| uneven(name)))
+            .collect();
+        all.into_iter()
+            .flat_map(|of| of.join().expect("a ring counted as its pieces are cut"))
+            .collect()
+    });
+    assert!(uneven.is_superset(&[2, 3].into()), "{uneven:?}");
+}
+
 // Mistral 7B v0.1 holds windowed kv rows alone: no kv list, so every
 // backend pages its working sets by a kv list of no bytes beside the rings.
 #[test]

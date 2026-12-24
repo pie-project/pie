@@ -449,7 +449,7 @@ impl Format {
                     .as_ref()
                     .expect("a turns format of NAMES writes chat");
                 let mut pictures = spans.iter().flatten().cloned();
-                chat.write(req, |p, _| {
+                chat.write(req, |p, _, _| {
                     let span = pictures
                         .next()
                         .ok_or_else(|| "a picture past those seen".to_string())?;

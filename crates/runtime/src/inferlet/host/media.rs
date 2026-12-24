@@ -424,15 +424,22 @@ pub(crate) fn stated(
     run: &pie::inferlet::media::StillsRun,
 ) -> Result<std::result::Result<Arc<crate::pipeline::media::Run>, crate::pipeline::media::RunRefusal>>
 {
-    use crate::pipeline::media::{Laid, Run, Strided};
+    use crate::pipeline::media::{Laid, Lay, Run, Strided};
+    use pie::inferlet::media::Lay as Stated;
     let mut stills = Vec::with_capacity(run.stills.len());
     for laid in &run.stills {
         stills.push(Laid {
             span: still(ctx, &laid.still)?,
-            at: laid.laid.map(|at| Strided {
-                offset: at.offset,
-                stride: at.stride,
-            }),
+            lay: match laid.laid {
+                Stated::At(at) => Lay::At(Strided {
+                    offset: at.offset,
+                    stride: at.stride,
+                }),
+                Stated::Placed(place) => Lay::Placed {
+                    row: place.row,
+                    col: place.col,
+                },
+            },
         });
     }
     Ok(Run::stated(run.rows, stills, &run.row_ends, &run.ends))
@@ -447,13 +454,15 @@ impl pie::inferlet::media::Host for ProcessCtx {
             let span = still(self, &laid.still)?;
             h.update(&span_digest(&span));
             match laid.laid {
-                Some(at) => {
+                pie::inferlet::media::Lay::At(at) => {
                     h.update(&[1]);
                     h.update(&at.offset.to_le_bytes());
                     h.update(&at.stride.to_le_bytes());
                 }
-                None => {
-                    h.update(&[0]);
+                pie::inferlet::media::Lay::Placed(place) => {
+                    h.update(&[2]);
+                    h.update(&place.row.to_le_bytes());
+                    h.update(&place.col.to_le_bytes());
                 }
             }
         }

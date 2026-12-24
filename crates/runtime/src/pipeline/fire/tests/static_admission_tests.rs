@@ -119,6 +119,9 @@ fn two_passes_putting_one_ring_get_distinct_cells_in_dispatch_order() {
                 prelaunch_state_copy: None,
                 frame: None,
                 room_held: None,
+                behind_held: None,
+                held_since: None,
+                give_back: None,
             })
         };
         // The engine's ring cursor, moved by each put as it builds a step.

@@ -284,6 +284,7 @@ pub(crate) fn register_classes(classes: poem_ir::LaneClasses) {
             state_size: 0,
             buffer_page_size: 0,
             window_state: false,
+            ring_cut: None,
         },
         eta_caps: EtaCaps {
             has_attn_page_mask: false,
@@ -370,6 +371,9 @@ pub struct RsCaps {
     /// buffered row: its buffered K/V are read, not recomputed, so a fire
     /// carries no recurrent rows for them.
     pub window_state: bool,
+    /// How the rings are cut into the record's pieces, where that is a
+    /// choice ([`::engine::chunk::ChunkFacts::ring_cut`]).
+    pub ring_cut: Option<u32>,
 }
 
 impl RsCaps {

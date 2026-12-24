@@ -7,6 +7,7 @@ impl BatchScheduler {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn enqueue_item(
         pending: &mut PendingQueue,
+        held: &mut Vec<HeldForPlacement>,
         terminated_processes: &mut HashSet<ProcessId>,
         in_flight_control: &mut InFlightControls,
         instances: &HashMap<::engine::InstanceId, TrackedInstance>,
@@ -153,6 +154,10 @@ impl BatchScheduler {
 
             SchedulerItem::ProcessResume(pid) => {
                 frame_policy.on_process_resume(pid);
+                Self::retake_given_back(held, pid);
+            }
+            SchedulerItem::GiveBackHeld(pid, engine, reply) => {
+                let _ = reply.send(Self::give_back_held(held, in_flight_control, pid, engine));
             }
             SchedulerItem::GuestRuns(pid) => {
                 frame_policy.on_guest_runs(pid);

@@ -383,6 +383,36 @@ impl Input {
             .refined(self.over.clone())
     }
 
+    /// Each patch row, where its still is placed in its run's mosaic:
+    /// `(row, col, rows, cols)`, `-1` four times for a still laid at rows.
+    #[must_use]
+    pub fn patch_places(&self) -> Value {
+        self.rec
+            .input(
+                RuntimeInput::PatchPlaces,
+                Ty::Tensor {
+                    shape: vec![Dim::Patches, Dim::Const(4)],
+                    dtype: Dtype::I32,
+                },
+            )
+            .refined(self.over.clone())
+    }
+
+    /// The patch rows' runs, as `patch_segments` bounds their stills: one
+    /// segment a run, the rest empty.
+    #[must_use]
+    pub fn run_segments(&self) -> Value {
+        self.rec
+            .input(
+                RuntimeInput::RunSegments,
+                Ty::Tensor {
+                    shape: vec![Dim::ImagesPlus(1)],
+                    dtype: Dtype::I32,
+                },
+            )
+            .refined(self.over.clone())
+    }
+
     #[must_use]
     pub fn kv_indptr(&self) -> Value {
         self.read_geometry(GeomKind::Indptr)

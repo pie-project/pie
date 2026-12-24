@@ -43,6 +43,15 @@ pub(super) struct Proc {
     /// it is no victim while any is held: evicted, it would wait on the
     /// room its own eviction was to give.
     pub(super) room_held: u32,
+    /// Its fires queued behind a held one of their pipeline
+    /// ([`super::FireBehindHeld`]).
+    pub(super) behind_held: u32,
+    /// Its held fires last refused each in a batch of its own.
+    pub(super) refused_alone: Vec<super::in_flight::RefusedAlone>,
+    /// Its eviction takes its held fires back from the scheduler
+    /// ([`super::ResidencyPlanner::take_back_a_held_fire`]), where another's
+    /// is taken back itself for one.
+    pub(super) gives_held_back: bool,
     /// Restoring, its state back and committed, it waits for instances its
     /// rebinds cannot name yet (their pair parked with another process, or
     /// their room not given back): the instances it waits on, said by the
@@ -271,9 +280,10 @@ impl Proc {
 
     /// A fire of its own is on its way through the engine and has been
     /// begun or settled lately: it is making progress, whatever of it is
-    /// parked (see [`super::in_flight`]).
+    /// parked (see [`super::in_flight`]). One behind a held fire, or taken back
+    /// with it, is on no way.
     pub(super) fn firing(&self) -> bool {
-        self.fires > 0 && self.fired_at.elapsed() < super::in_flight::FIRE_PROGRESS
+        self.fires > self.behind_held && self.fired_at.elapsed() < super::in_flight::FIRE_PROGRESS
     }
 
     pub(super) fn rank(&self) -> Rank {
@@ -304,6 +314,9 @@ impl Proc {
             idle: false,
             bind_waiting: false,
             room_held: 0,
+            behind_held: 0,
+            refused_alone: Vec::new(),
+            gives_held_back: false,
             rebind_waiting: None,
             roles_short_why: None,
             parked: None,

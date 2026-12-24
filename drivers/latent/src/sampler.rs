@@ -395,7 +395,9 @@ enum Bound {
 /// lane: each input a stream is given, else what the loop makes of it
 /// ([`Bound`], from `chan`: a group, a stream, what it binds), else what its
 /// group's prompt makes. `constant` names a constant's index; `lands`,
-/// whether the step's landing timestep is bound. Returns the lanes placed.
+/// whether the step's landing timestep is bound. Returns the lanes placed
+/// and the voxel clips bound: one each voxel input a lane is given, as the
+/// engine counts a pass's clips (`model.max-pass-clips()`).
 fn bind_part(
     pass: &ForwardPass,
     reading: &str,
@@ -404,9 +406,9 @@ fn bind_part(
     constant: impl Fn(&str) -> Option<usize>,
     mut chan: impl FnMut(u32, usize, Bound) -> std::result::Result<Channel, Failed>,
     lands: bool,
-) -> std::result::Result<Vec<Placed>, Failed> {
+) -> std::result::Result<(Vec<Placed>, u32), Failed> {
     let (per, variants) = (d.streams.len() as u32, 1 + u32::from(d.cfg));
-    let mut placed = Vec::new();
+    let (mut placed, mut clips) = (Vec::new(), 0u32);
     for (pos, &g) in part.iter().enumerate() {
         let pos = pos as u32;
         let made = (d.made.get(g as usize))
@@ -440,6 +442,7 @@ fn bind_part(
                 rows,
             });
             for input in &stream.decl.inputs {
+                clips += u32::from(input.axis == InputAxis::Voxel);
                 if let Some(ch) = given(&input.name) {
                     pass.input(at, &input.name, ch)?;
                     continue;
@@ -467,40 +470,56 @@ fn bind_part(
             }
         }
     }
-    Ok(placed)
+    Ok((placed, clips))
 }
 
-/// Whether a fire of `(total, widest)` rows, as a pass counts them, fits
-/// this deployment: no more than one fire carries, and no lane past a
-/// sequence where a lane of `streams` reads a state (a kv cache, a recurrent
-/// state); a stateless one, no more than a fire and its inputs' stated
-/// most. A size past it is the request's to fix: a 400 naming both figures.
-fn fit(streams: &[Stream]) -> impl Fn((u32, u32)) -> std::result::Result<(), ApiError> {
+/// Whether a fire of `(total, widest)` rows, as a pass counts them, and of
+/// `clips` voxel clips fits this deployment: no more rows than one fire
+/// carries, and no lane past a sequence where a lane of `streams` reads a
+/// state (a kv cache, a recurrent state); a stateless one, no more than a
+/// fire and its inputs' stated most; no more clips than one fire binds
+/// (`model.max-pass-clips()`). A size past it is the request's to fix: a
+/// 400 naming both figures.
+fn fit(streams: &[Stream]) -> impl Fn((u32, u32), u32) -> std::result::Result<(), ApiError> {
     let seat = sequence_seat(
         streams.iter().any(|s| s.decl.state),
         model::max_sequence_tokens(),
     );
-    let max = model::max_pass_rows();
-    move |(total, widest)| images::rows_fit(total, widest, max, seat)
+    fits(model::max_pass_rows(), seat, model::max_pass_clips())
+}
+
+/// [`fit`] for a deployment carrying `max` rows a fire, `seat` a lane's
+/// sequence and `clips` voxel clips a fire (0: unbounded).
+fn fits(
+    max: u32,
+    seat: u32,
+    clips: u32,
+) -> impl Fn((u32, u32), u32) -> std::result::Result<(), ApiError> {
+    move |(total, widest), bound| {
+        images::rows_fit(total, widest, max, seat)?;
+        images::clips_fit(bound, clips)
+    }
 }
 
 /// A step's fires: every group in one where it fits (`pass_of(groups,
 /// None)`), else each group a fire of its own (`pass_of([g], Some(i))`),
 /// as the release runs each its own forward; the refusal `fits` answers
-/// where a fire of one group does not fit (the inner error).
+/// where a fire of one group does not fit (the inner error). A fire is
+/// weighed by the rows and the clips its pass binds as built (a guided
+/// pair's, where one fire of the deployment binds one clip: fired apart).
 fn split<P>(
     groups: &[u32],
-    fits: &impl Fn((u32, u32)) -> std::result::Result<(), ApiError>,
-    mut pass_of: impl FnMut(&[u32], Option<usize>) -> std::result::Result<(P, (u32, u32)), Failed>,
+    fits: &impl Fn((u32, u32), u32) -> std::result::Result<(), ApiError>,
+    mut pass_of: impl FnMut(&[u32], Option<usize>) -> std::result::Result<(P, (u32, u32), u32), Failed>,
 ) -> std::result::Result<std::result::Result<Vec<P>, ApiError>, Failed> {
-    let (whole, rows) = pass_of(groups, None)?;
-    if groups.len() < 2 || fits(rows).is_ok() {
-        return Ok(fits(rows).map(|()| vec![whole]));
+    let (whole, rows, clips) = pass_of(groups, None)?;
+    if groups.len() < 2 || fits(rows, clips).is_ok() {
+        return Ok(fits(rows, clips).map(|()| vec![whole]));
     }
     let mut parts = Vec::with_capacity(groups.len());
     for (i, &g) in groups.iter().enumerate() {
-        let (pass, rows) = pass_of(&[g], Some(i))?;
-        if let Err(refused) = fits(rows) {
+        let (pass, rows, clips) = pass_of(&[g], Some(i))?;
+        if let Err(refused) = fits(rows, clips) {
             return Ok(Err(refused));
         }
         parts.push(pass);
@@ -524,7 +543,7 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
     let built = split(&groups, &fits, |part, _| {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|c| *c == name);
-        bind_part(
+        let (_, clips) = bind_part(
             &pass,
             reading,
             part,
@@ -544,7 +563,7 @@ pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<Api
             lands,
         )?;
         let rows = pass.rows()?;
-        Ok(((), (rows.total, rows.widest_lane.unwrap_or(0))))
+        Ok(((), (rows.total, rows.widest_lane.unwrap_or(0)), clips))
     })?;
     Ok(built.err())
 }
@@ -832,10 +851,10 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                    first: bool,
                    part: &[u32],
                    last: bool|
-     -> std::result::Result<(ForwardPass, (u32, u32)), Failed> {
+     -> std::result::Result<(ForwardPass, (u32, u32), u32), Failed> {
         let pass = ForwardPass::new();
         let constant = |name: &str| constants.iter().position(|(c, _)| *c == name);
-        let mut placed = bind_part(
+        let (mut placed, clips) = bind_part(
             &pass,
             reading,
             part,
@@ -871,7 +890,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
             pass.prologue(prologue.clone());
         }
         pass.epilogue(epilogue_of(part.to_vec(), last));
-        Ok((pass, rows))
+        Ok((pass, rows, clips))
     };
     let fits = fit(d.streams);
     let parts_of = |reading: &str, first: bool| -> std::result::Result<Vec<ForwardPass>, Failed> {
@@ -930,6 +949,52 @@ mod tests {
         // past the fire, either is refused naming the fire
         let past = images::rows_fit(fire + 1, 9216, fire, sequence_seat(false, context));
         assert!(format!("{:?}", past.unwrap_err()).contains("17867"));
+    }
+
+    /// A guided pair (a prompt's group and its negative's, a clip each)
+    /// where one fire of the deployment binds one clip goes as two fires,
+    /// each its own group in order, the last its step's; where it binds two,
+    /// or states no bound, as one, as before. A fire is weighed by the clips
+    /// its pass binds as built: a group with a reference (flux3's `cond`
+    /// stream, a latent beside its own) binds two, its pair four, and a
+    /// group alone past the seat, guided or not, is refused naming both
+    /// before any fire.
+    #[test]
+    fn a_guided_pair_past_the_clips_a_fire_binds_is_fired_apart() {
+        // (`groups` the groups, `each` the clips a group's lanes bind)
+        let fires = |groups: &[u32], seat: u32, each: u32| {
+            let fits = fits(17867, 0, seat);
+            split(groups, &fits, |part, at| {
+                let n = part.len() as u32;
+                Ok(((part.to_vec(), at), (6240 * n, 6240), each * n))
+            })
+            .unwrap_or_else(|_| panic!("a part is built"))
+        };
+        let apart = vec![(vec![0], Some(0)), (vec![1], Some(1))];
+        let whole = vec![(vec![0, 1], None)];
+        assert_eq!(fires(&[0, 1], 1, 1).unwrap(), apart);
+        assert_eq!(fires(&[0, 1], 2, 1).unwrap(), whole);
+        assert_eq!(fires(&[0, 1], 0, 1).unwrap(), whole);
+        // (unguided, one clip: one fire at seat 1, as main serves it)
+        assert_eq!(fires(&[0], 1, 1).unwrap(), vec![(vec![0], None)]);
+        // (with a reference: two clips a group)
+        assert_eq!(fires(&[0, 1], 4, 2).unwrap(), whole);
+        assert_eq!(fires(&[0, 1], 2, 2).unwrap(), apart);
+        for groups in [&[0, 1][..], &[0]] {
+            let refused = format!("{:?}", fires(groups, 1, 2).unwrap_err());
+            assert!(
+                refused.contains("2 pictures or clips") && refused.contains("at most 1"),
+                "{refused}"
+            );
+        }
+        // (rows past a fire still split as they did: clips unbounded)
+        let fits = fits(6240, 0, 0);
+        let parts = split(&[0, 1], &fits, |part, at| {
+            Ok(((part.to_vec(), at), (6240 * part.len() as u32, 6240), 0))
+        })
+        .unwrap_or_else(|_| panic!("a part is built"))
+        .unwrap();
+        assert_eq!(parts, apart);
     }
 
     fn lane(lane: u32, group: u32, context: bool, rows: u32) -> Placed {

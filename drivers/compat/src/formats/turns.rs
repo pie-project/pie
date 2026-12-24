@@ -341,13 +341,21 @@ impl Template {
 impl Chat {
     /// The conversation and the cue, each picture by `picture`. A turn may
     /// open on plain text, so no message's end is marked ([`Pieces::close`]).
+    /// The conversation's opening is written once, ahead of all else; a
+    /// picture written before anything else is handed it unwritten, to take
+    /// into its own run where its model reads it so.
     pub fn write(
         &self,
         req: &ChatRequest,
-        mut picture: impl FnMut(&mut Pieces, &[u8]) -> Result<(), String>,
+        mut picture: impl FnMut(&mut Pieces, &[u8], &mut Option<&str>) -> Result<(), String>,
     ) -> Result<Pieces, String> {
         let mut pieces = Pieces::new();
-        pieces.control(&self.open);
+        let mut opening = Some(self.open.as_str()).filter(|open| !open.is_empty());
+        let open = |pieces: &mut Pieces, opening: &mut Option<&str>| {
+            if let Some(open) = opening.take() {
+                pieces.control(open);
+            }
+        };
         for m in &req.messages {
             let (pattern, squeeze) = match m.role {
                 Role::System => (self.system.as_ref(), false),
@@ -359,10 +367,15 @@ impl Chat {
             let Some(pattern) = pattern else { continue };
             let said = text(m);
             let text = if self.strip { said.trim() } else { &said };
+            if !pattern.before.is_empty() {
+                open(&mut pieces, &mut opening);
+            }
             pieces.control(&pattern.before);
             for bytes in &m.images {
-                picture(&mut pieces, bytes)?;
+                picture(&mut pieces, bytes, &mut opening)?;
+                open(&mut pieces, &mut opening);
             }
+            open(&mut pieces, &mut opening);
             let text = if squeeze {
                 std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
             } else {
@@ -376,6 +389,7 @@ impl Chat {
             }
             pieces.control(&pattern.after);
         }
+        open(&mut pieces, &mut opening);
         pieces.control(&self.cue);
         Ok(pieces)
     }
@@ -414,6 +428,31 @@ mod tests {
         ChatRequest::new(messages.iter().map(|&(r, c)| Message::text(r, c)).collect())
     }
 
+    /// Moondream 2's opening is handed to a picture written first, and to
+    /// no other: a prompt of no picture keeps it, and it is written once.
+    #[test]
+    fn a_first_picture_is_handed_the_opening() {
+        let t = Template::stated(&json!({"format": "moondream2"}), &json!({})).unwrap();
+        let chat = t.chat.unwrap();
+        let written = |pictures: usize, took: bool| {
+            let mut m = Message::text(Role::User, "q");
+            m.images = vec![Vec::new(); pictures];
+            let mut handed = Vec::new();
+            let pieces = (chat.write(&ChatRequest::new(vec![m]), |_, _, opening| {
+                handed.push(opening.is_some());
+                if took {
+                    *opening = None;
+                }
+                Ok(())
+            }))
+            .unwrap();
+            (pieces.text().matches("<|endoftext|>").count(), handed)
+        };
+        assert_eq!(written(0, false), (1, vec![]));
+        assert_eq!(written(2, true), (0, vec![true, false]));
+        assert_eq!(written(1, false), (1, vec![true]));
+    }
+
     #[test]
     fn each_message_is_written_by_its_roles_pattern() {
         let t = Template::stated(&plain(), &falcon()).unwrap();
@@ -425,7 +464,11 @@ mod tests {
         ]);
         assert_eq!(t.refuses(&req), None);
         assert_eq!(
-            t.chat.unwrap().write(&req, |_, _| Ok(())).unwrap().text(),
+            t.chat
+                .unwrap()
+                .write(&req, |_, _, _| Ok(()))
+                .unwrap()
+                .text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
     }
@@ -436,10 +479,9 @@ mod tests {
     fn a_release_s_task_prompt_is_its_tokens() {
         let t = Template::stated(&json!({"format": "granite_docling"}), &json!({})).unwrap();
         let pieces = (t.chat.unwrap())
-            .write(
-                &request(&[(Role::User, "<doclang> [<ocr>]")]),
-                |_, _| Ok(()),
-            )
+            .write(&request(&[(Role::User, "<doclang> [<ocr>]")]), |_, _, _| {
+                Ok(())
+            })
             .unwrap();
         let seen = std::cell::RefCell::new(Vec::new());
         let _ = pieces.encode(|run| {

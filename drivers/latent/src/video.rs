@@ -79,6 +79,8 @@ pub struct VideoRequest {
     pub frames: Option<u32>,
     pub width: u32,
     pub height: u32,
+    /// Whether the request names its size (`size`, `width` or `height`).
+    pub sized: bool,
     pub fps: Option<f32>,
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
@@ -125,6 +127,9 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     let prompt = text("prompt")?
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
+    let sized = ["size", "width", "height"]
+        .iter()
+        .any(|key| !matches!(body.get(*key), None | Some(Value::Null)));
     let (mut width, mut height) = match text("size")? {
         None => DEFAULT_SIZE,
         Some(size) => size
@@ -159,12 +164,36 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
         frames: uint(body, "frames")?,
         width,
         height,
+        sized,
         fps,
         steps: uint(body, "steps")?,
         guidance: number(body, "guidance")?,
         seed: uint(body, "seed")?.unwrap_or(0),
         reply,
     })
+}
+
+/// A clip's size: the request's where it names any of it, else its
+/// release's the meta states (`sampling.size`), else the API's default.
+fn clip_size(req: &VideoRequest, stated: crate::Sampling) -> (u32, u32) {
+    match (req.sized, stated.size) {
+        (false, Some(size)) => size,
+        _ => (req.width, req.height),
+    }
+}
+
+/// A clip's step count and guidance: the request's, else its release's
+/// the meta states (`sampling`); no steps either names is a 400, guidance
+/// neither names 1, unguided.
+fn clip_sampling(
+    req: &VideoRequest,
+    stated: crate::Sampling,
+) -> std::result::Result<(u32, f32), ApiError> {
+    let steps = req
+        .steps
+        .or(stated.steps)
+        .ok_or_else(images::steps_required)?;
+    Ok((steps, req.guidance.or(stated.guidance).unwrap_or(1.0)))
 }
 
 /// The latent cells of a clip of `lt` latent frames of `latents` (`size`
@@ -510,7 +539,13 @@ impl Clip {
                     .map(|i| Ok(self.frames.frame(i)?.encode(ImageFormat::Png)?.bytes()))
                     .collect::<Result<Vec<_>>>()?;
                 (
-                    images::body(created, &pngs, None).into_bytes(),
+                    images::body(
+                        created,
+                        &pngs,
+                        (self.frames.width(), self.frames.height()),
+                        None,
+                    )
+                    .into_bytes(),
                     "application/json",
                 )
             }
@@ -628,8 +663,12 @@ pub async fn generate(
     let (frames, lt) = grid.clip(req.frames)?;
     let model_fps = stated_fps()?;
     let fps = req.fps.or(model_fps).unwrap_or(DEFAULT_FPS);
-    let width = (req.width / sc).max(1) * sc;
-    let height = (req.height / sc).max(1) * sc;
+    // A clip naming no size is its release's (`sampling.size`), else the
+    // API's default; one naming any of it is as asked.
+    let stated = sampling()?;
+    let (width, height) = clip_size(req, stated);
+    let mut width = (width / sc).max(1) * sc;
+    let mut height = (height / sc).max(1) * sc;
     within_decode(
         lt,
         width,
@@ -637,19 +676,13 @@ pub async fn generate(
         stated_count("decode_frames")?,
         stated_count("decode_pixels")?,
     )?;
-    let (lh, lw) = (height / sc, width / sc);
-    let cells = clip_cells(lt, (lw, lh), (width, height))?;
+    let (mut lh, mut lw) = (height / sc, width / sc);
+    let mut cells = clip_cells(lt, (lw, lh), (width, height))?;
     // (a size the model's grid does not divide is refused with the sizes
     // beside it that are drawn, by the size check before the loop)
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
 
-    let stated = sampling()?;
-    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
-    let steps = req
-        .steps
-        .or(stated_steps)
-        .ok_or_else(images::steps_required)?;
-    let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
+    let (steps, guidance) = clip_sampling(req, stated)?;
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
         model::Guidance::Cfg => guidance != 1.0,
@@ -661,7 +694,7 @@ pub async fn generate(
     if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
         return Err(refused.into());
     }
-    let sched = SamplingSchedule::of_model(steps, cells).await?;
+    let mut sched = SamplingSchedule::of_model(steps, cells).await?;
 
     // The denoiser's streams that bind inputs, those it conditions on first;
     // a stream that reads a latent of its own is a sample ([`sample_of`]).
@@ -695,7 +728,7 @@ pub async fn generate(
         streams.sort_by_key(|s| s.sample.is_some());
         streams
     };
-    let streams = kept(streams);
+    let mut streams = kept(streams);
     // A clip longer than this deployment denoises at this size is the
     // request's to fix: a 400 naming the most frames it does, found by the
     // check the loop refuses by ([`sampler::refusal`]), its passes built
@@ -754,24 +787,43 @@ pub async fn generate(
         crate::decode_refusal(tiling, one_fire, widest, w * h)
     };
     let asked = grid.periods(lt);
+    let mut check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+        if let Some(refused) = unseated(grid.at(k), (w, h)) {
+            return Ok(Some(refused));
+        }
+        if (k, (w, h)) == (asked, (lw, lh)) {
+            return refused(&streams, cells);
+        }
+        let (f, l) = grid.at(k);
+        refused(&kept(lay(f, l, (w, h))?), l * h * w)
+    };
     let refusal = clip_refusal(
         &grid,
         (step, (width, height), (lw, lh)),
         asked,
         req.frames.is_none(),
-        |k, (w, h)| {
-            if let Some(refused) = unseated(grid.at(k), (w, h)) {
-                return Ok(Some(refused));
-            }
-            if (k, (w, h)) == (asked, (lw, lh)) {
-                return refused(&streams, cells);
-            }
-            let (f, l) = grid.at(k);
-            refused(&kept(lay(f, l, (w, h))?), l * h * w)
-        },
+        &mut check,
     )?;
-    if let Some(refusal) = refusal {
-        return Err(refusal.into());
+    // A clip naming no size this deployment denoises not at its default is
+    // drawn at the largest size in the default's shape it does at its
+    // length, the size the 400 of a named one names; its frames are never
+    // cut. Where none is, the refusal stays.
+    let smaller = match refusal {
+        Some(_) if !req.sized && lw % step.grid == 0 && lh % step.grid == 0 => {
+            step.largest_in_shape((lw, lh), |at| check(asked, at))?
+        }
+        _ => None,
+    };
+    match (refusal, smaller) {
+        (_, Some(at)) => {
+            (lw, lh) = at;
+            (width, height) = (lw * sc, lh * sc);
+            cells = clip_cells(lt, (lw, lh), (width, height))?;
+            sched = SamplingSchedule::of_model(steps, cells).await?;
+            streams = kept(lay(frames, lt, (lw, lh))?);
+        }
+        (Some(refusal), None) => return Err(refusal.into()),
+        (None, None) => {}
     }
     let denoised = sampler::denoise(
         &pipe,
@@ -1005,6 +1057,32 @@ mod tests {
             parse(&json!({"prompt": "an apple", "width": 640, "response_format": "png"})).unwrap();
         assert_eq!((req.width, req.height), (640, DEFAULT_SIZE.1));
         assert_eq!(req.reply, Reply::Png);
+        // (a clip naming none of its size is drawn at what is seated of its
+        // default; one naming any of it, as asked)
+        assert!(req.sized);
+        // (a request's own size, steps and guidance over its release's)
+        let stated = crate::Sampling {
+            steps: Some(8),
+            guidance: Some(3.0),
+            size: Some((960, 544)),
+        };
+        assert_eq!(clip_size(&req, stated), (640, DEFAULT_SIZE.1));
+        let named = parse(&json!({"prompt": "a", "steps": 4, "guidance": 1.5})).unwrap();
+        assert_eq!(clip_sampling(&named, stated).ok(), Some((4, 1.5)));
+        assert_eq!(clip_size(&named, stated), (960, 544));
+        assert_eq!(
+            clip_sampling(&named, crate::Sampling::default()).ok(),
+            Some((4, 1.5))
+        );
+        let bare = parse(&json!({"prompt": "a"})).unwrap();
+        assert_eq!(clip_sampling(&bare, stated).ok(), Some((8, 3.0)));
+        assert_eq!(clip_size(&bare, crate::Sampling::default()), DEFAULT_SIZE);
+        assert!(clip_sampling(&bare, crate::Sampling::default()).is_err());
+        let plain = parse(&json!({"prompt": "an apple", "frames": 81})).unwrap();
+        assert_eq!(
+            (plain.width, plain.height, plain.sized),
+            (DEFAULT_SIZE.0, DEFAULT_SIZE.1, false)
+        );
         for (body, param) in [
             (json!({}), "prompt"),
             (json!({"prompt": "a", "size": "big"}), "size"),

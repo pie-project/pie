@@ -495,7 +495,7 @@ pub(crate) fn rows_of_lanes(
                 .any(|&row| row >= from as i32 && row < to as i32);
             if has_in_piece {
                 crate::pipeline::media::clip_routes(&mut media.routes, from, to);
-                crate::pipeline::media::clip_ends(&mut media.ends, from);
+                crate::pipeline::media::clip_ends(&mut media.ends, from, to);
                 if !media.token_positions.is_empty()
                     && media.token_positions.len() >= 3 * to as usize
                 {
@@ -559,7 +559,7 @@ pub(super) fn apply_piece_media(
             media.marks = std::mem::take(&mut previous.marks);
         }
         crate::pipeline::media::clip_routes(&mut media.routes, from, to);
-        crate::pipeline::media::clip_ends(&mut media.ends, from);
+        crate::pipeline::media::clip_ends(&mut media.ends, from, to);
     }
     piece_req.media = media;
 }

@@ -2408,6 +2408,7 @@ const SERVES: &[poem_exec::Feature] = poem_exec::Feature::ALL;
 const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::SegmentPool,
     poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {
@@ -3499,6 +3500,7 @@ impl Shell {
         {
             let t_pre = std::time::Instant::now();
             crate::kernels_cuda::sizing::validate_footprint(fp)?;
+            crate::kernels_cuda::sizing::reserve_local(fp, false)?;
             tracing::info!(
                 kernels = fp.kernels.len(),
                 calls = fp.calls.len(),

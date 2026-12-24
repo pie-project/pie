@@ -120,6 +120,70 @@ pub fn validate_footprint(fp: &Footprint) -> Result<(), crate::kernels_cuda::Err
     }
 }
 
+/// Lays the context's local memory for the most a thread of any kernel `fp`
+/// resolved asks, before what is free is read for the pool and arming. A
+/// kernel's launch past the context's reservation makes the driver grow it
+/// for every thread the device runs at once, out of what is free and
+/// counted by nothing (`gdn_chunked_fla`'s 1488 B a thread against the
+/// 1024 B laid took 66 MiB at the first fire that scanned), so the most is
+/// laid as the walk ends. `late`: a walk after the load read the card's
+/// room, whose growth is taken unseen and said by name.
+#[cfg(not(feature = "rocm"))]
+pub fn reserve_local(fp: &Footprint, late: bool) -> crate::error::Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut needs = Vec::with_capacity(fp.kernels.len());
+        for kernel in &fp.kernels {
+            if let Some(Ok(resolved)) = kernel.try_resolved() {
+                needs.push((
+                    kernel.name,
+                    crate::program::compile::function_local(resolved.function)?,
+                ));
+            }
+        }
+        reserve_most(needs, late)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (fp, late);
+        Ok(())
+    }
+}
+
+/// Grows the context's local memory to the most of `needs` (who asks, the
+/// bytes a thread), where it is past what is laid; `late` says by name what
+/// that took of what is free.
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+pub(crate) fn reserve_most<'a>(
+    needs: impl IntoIterator<Item = (&'a str, u64)>,
+    late: bool,
+) -> crate::error::Result<()> {
+    let have = crate::program::compile::stack_reserved()?;
+    let Some((who, need)) = crate::program::compile::most_local(needs, have) else {
+        return Ok(());
+    };
+    let before = crate::device::free_bytes();
+    crate::program::compile::reserve_spill(who, need)?;
+    let taken = before
+        .zip(crate::device::free_bytes())
+        .map_or(0, |(before, after)| before.saturating_sub(after));
+    if late {
+        tracing::warn!(
+            "`{who}` asks {need} B of local memory a thread, past the {have} B this load laid \
+             before it sized its pool: the driver took {} MiB more of what is free, which \
+             neither the pool nor arming counted",
+            taken >> 20
+        );
+    } else {
+        tracing::info!(
+            "local memory laid for {need} B a thread (`{who}`, the most of the load's kernels; \
+             {have} B before): {} MiB of the card",
+            taken >> 20
+        );
+    }
+    Ok(())
+}
+
 /// A launch a walk passed over (a kernel, a library's product): counted,
 /// so a caller can read how many kernels a fire it walked launches.
 pub fn counted() {

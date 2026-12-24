@@ -1845,7 +1845,7 @@ async fn restore(
 /// registered for the engine, or one attached to its kv store's pool (the
 /// budget the stores hand out under). Its moves are the shard's own
 /// (`Unpin(Preserve)` out, `Pin` back), never the tiers'.
-fn vm_backed(engine: usize, stores: &crate::store::registry::Stores) -> bool {
+pub(super) fn vm_backed(engine: usize, stores: &crate::store::registry::Stores) -> bool {
     crate::store::vm::tracker(engine).is_some()
         || crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-backed", |kv| {
             kv.page_pool().vm_tracker().is_some()
