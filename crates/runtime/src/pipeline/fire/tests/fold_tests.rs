@@ -838,3 +838,36 @@ async fn a_set_of_a_failed_pipeline_fires_on_no_other() -> Anyhow<()> {
 // the scheduler dispatches none of them before the frame's last has
 // arrived. A fire behind one that folds by a count the device computes
 // is therefore staged before that count exists.
+
+/// A prompt read in passes each made while the ones before are on their way:
+/// none but the first can be hashed as it is made, starting inside a page
+/// no one has logged yet, and all of it seals once they land, keyed as in
+/// one pass.
+#[test]
+fn a_prompt_read_in_passes_ahead_of_each_other_seals_whole() {
+    use crate::policy::share::tenant_of;
+    use crate::store::kv::hash::Rows;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    let tokens: Vec<u32> = (0..70).map(|t| 3100 + t).collect();
+    let (ws, whole) = keyed_pass_as(&stores, &tokens, Some(tenant_of("a")));
+    written(&stores, ws, &tokens);
+    let mut kv = stores.kv.lock();
+    let passes = [0u64..20, 20..41, 41..70].map(|slots| {
+        let of = slots.start as usize..slots.end as usize;
+        let named = Rows::holding(&tokens[of], 0, &[]);
+        if slots.start > 0 {
+            assert!(kv.chain_root(ws, slots.start, 16).unwrap().is_none());
+        }
+        let Some(LogRows::Known { start, rows }) = known_rows(&named, slots.start, &slots) else {
+            panic!("the rows a pass keys are known");
+        };
+        (kv.log_begin(ws, slots.start).unwrap(), start, rows)
+    });
+    for (seq, start, rows) in &passes {
+        kv.log_end(ws, *seq, Some((*start, rows))).unwrap();
+    }
+    assert_eq!(kv.fold(ws, 70, false).unwrap(), 4, "every whole page");
+    let keys = crate::store::kv::KvStore::fresh_page_keys(&whole, 16);
+    assert_eq!(kv.cached_run(&keys).len(), 4, "keyed as one pass keys them");
+}
