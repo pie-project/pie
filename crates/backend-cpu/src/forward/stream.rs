@@ -1601,6 +1601,8 @@ impl Run<'_> {
                 k,
                 stride,
                 pad,
+                pad_back,
+                causal_t,
                 dilation,
                 depthwise,
                 pad_mode,
@@ -1612,6 +1614,14 @@ impl Run<'_> {
                 let (xs, ws) = (self.floats(x)?, self.floats(w)?);
                 let b = self.opt_floats(bias)?;
                 let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                for clip in &ig {
+                    let extent = [clip.t, clip.h, clip.w].map(|n| u32::try_from(n).unwrap_or(0));
+                    if let Some(why) =
+                        poem_ir::PadMode::refusal(pad_mode, pad, pad_back, causal_t, extent)
+                    {
+                        return Err(format!("conv.conv3d: {why}"));
+                    }
+                }
                 let (cin, cout) = (xs.width, ws.rows);
                 let taps = (k[0] * k[1] * k[2]) as usize;
                 if depthwise && (ws.width != taps || ws.rows != cin) {
@@ -1653,17 +1663,8 @@ impl Run<'_> {
                         let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
                             (o * s as usize + kk * d as usize) as i64 - i64::from(p)
                         };
-                        // Past an edge: the edge voxel where its axis
-                        // replicates, else nothing (a zero).
-                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| {
-                            if (0..n as i64).contains(&at) {
-                                Some(at as usize)
-                            } else if mode == poem_ir::PadMode::Replicate && n > 0 {
-                                Some(at.clamp(0, n as i64 - 1) as usize)
-                            } else {
-                                None
-                            }
-                        };
+                        // Past an edge: what its axis's mode reads there.
+                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| mode.read(at, n);
                         let (Some(it), Some(ih), Some(iw)) = (
                             inside(at(t, stride[0], kt, dilation[0], pad[0]), i.t, pad_mode[0]),
                             inside(at(h, stride[1], kh, dilation[1], pad[1]), i.h, pad_mode[1]),

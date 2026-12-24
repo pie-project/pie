@@ -541,7 +541,9 @@ pub(crate) fn runs_over(
 /// maps a clip of `extent`, within the share its planes are carved at, and
 /// every tiling pads the clip it reaches within its share: the clips a fire
 /// passes [`check_grid_rules`] with. Only the nodes `runs` keeps (by their
-/// index) are rules: a class's own, where a block is a class's.
+/// index) are rules: a class's own, where a block is a class's. A load
+/// asks [`ClipRules`] found once; its tests ask this, a walk a probe.
+#[cfg(test)]
 pub(crate) fn maps_clip(
     trace: &poem_ir::Trace,
     makers: &GridMakers,
@@ -565,22 +567,31 @@ impl Blocks {
     }
 }
 
-/// What a clip meets of a trace ([`maps_clip`]): each grid rule and tiling
-/// the nodes `runs` keeps hold, beside the chain of rules its grid is made
-/// by from the fire's. Found once, a search over extents asks each one
+/// What a clip meets of a trace, as a fire's clips pass
+/// [`check_grid_rules`]: each grid rule, tiling and reflecting conv the
+/// nodes `runs` keeps hold, beside the chain of rules its grid is made by
+/// from the fire's. Found once, a search over extents asks each one
 /// arithmetic alone.
 pub(crate) struct ClipRules {
     checks: Vec<(Vec<poem_ir::GridRule>, ClipCheck)>,
 }
 
 /// A grid rule's own check of the extent its grid reaches, or a tiling's;
-/// or group bounds read at a grid each extent divided by `down` makes
-/// (`GeomKind::GroupIndptrAt`), which a clip `down` divides alone reaches
-/// (a fire's are refused at `Feeds::check_clips`; a load's synthetic clips
-/// are laid so).
+/// a conv reflecting its pads, which mirrors only a box each reflected side
+/// is shorter than ([`poem_ir::PadMode::refusal`]); or group bounds read at
+/// a grid each extent divided by `down` makes (`GeomKind::GroupIndptrAt`),
+/// which a clip `down` divides alone reaches (a fire's are refused at
+/// `Feeds::check_clips`; a load's synthetic clips are laid so).
 enum ClipCheck {
     Rule(poem_ir::GridRule),
     Tiling(poem_ir::Tiling),
+    Mirrors {
+        at: usize,
+        modes: [poem_ir::PadMode; 3],
+        pad: [u32; 3],
+        pad_back: [u32; 3],
+        causal_t: bool,
+    },
     Divides([u32; 3]),
 }
 
@@ -594,7 +605,7 @@ impl ClipRules {
 
         let mut checks: Vec<(Vec<poem_ir::GridRule>, ClipCheck)> = (trace.nodes.iter().enumerate())
             .filter(|&(at, _)| runs(at))
-            .filter_map(|(_, node)| {
+            .filter_map(|(at, node)| {
                 let (grid, check) = match &node.op {
                     Operation::Conv(
                         Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
@@ -602,6 +613,23 @@ impl ClipRules {
                     Operation::Conv(Conv::Grid { grid, rule, .. }) => {
                         (*grid, ClipCheck::Rule(*rule))
                     }
+                    Operation::Conv(Conv::Conv3d {
+                        grid,
+                        pad,
+                        pad_back,
+                        causal_t,
+                        pad_mode,
+                        ..
+                    }) if pad_mode.contains(&poem_ir::PadMode::Reflect) => (
+                        *grid,
+                        ClipCheck::Mirrors {
+                            at,
+                            modes: *pad_mode,
+                            pad: *pad,
+                            pad_back: *pad_back,
+                            causal_t: *causal_t,
+                        },
+                    ),
                     _ => return None,
                 };
                 // A grid another op made: no rule of the fire's reaches it.
@@ -624,27 +652,105 @@ impl ClipRules {
         ClipRules { checks }
     }
 
-    /// Whether every rule maps a clip of `extent` and every tiling pads it
-    /// within its share.
+    /// Whether every rule maps a clip of `extent`, every tiling pads it
+    /// within its share and every conv reflecting its pads mirrors it.
     pub(crate) fn maps(&self, extent: [u32; 3]) -> bool {
-        let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
-        self.checks.iter().all(|(chain, check)| {
-            let mut table = vec![t, h, w, 0];
-            for rule in chain {
-                // A box an earlier rule (checked itself) refuses.
-                let Some(next) = rule.apply(&table) else {
-                    return true;
+        self.holds(extent, true)
+    }
+
+    /// Whether a conv these rules gather reflects its pads.
+    pub(crate) fn mirrors(&self) -> bool {
+        (self.checks.iter()).any(|(_, check)| matches!(check, ClipCheck::Mirrors { .. }))
+    }
+
+    /// [`ClipRules::maps`] of a block's plane: a reflecting conv's time is
+    /// the clips' to meet, laid along it ([`ClipRules::unmirrored`]).
+    pub(crate) fn maps_plane(&self, extent: [u32; 3]) -> bool {
+        self.holds(extent, false)
+    }
+
+    /// Why a clip of `extent` can't be read by a conv reflecting its pads
+    /// ([`poem_ir::PadMode::refusal`]): the conv, the words, and the least
+    /// box it reads that it mirrors. None where every one mirrors it.
+    pub(crate) fn unmirrored(&self, extent: [u32; 3]) -> Option<String> {
+        self.checks.iter().find_map(|(chain, check)| {
+            let ClipCheck::Mirrors {
+                at,
+                modes,
+                pad,
+                pad_back,
+                causal_t,
+            } = check
+            else {
+                return None;
+            };
+            let read = reached(chain, extent)?;
+            let why = poem_ir::PadMode::refusal(*modes, *pad, *pad_back, *causal_t, read)?;
+            let least: [u32; 3] = std::array::from_fn(|axis| {
+                let back = if *causal_t && axis == 0 {
+                    0
+                } else {
+                    pad_back[axis]
                 };
-                table = next;
-            }
-            let extent = [table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0));
+                if modes[axis] == poem_ir::PadMode::Reflect {
+                    pad[axis].max(back) + 1
+                } else {
+                    1
+                }
+            });
+            Some(format!(
+                "node {at}, a conv reflecting its pads, reads a {}x{}x{} box of a {}x{}x{} clip: \
+                 {why}; it mirrors a box of {}x{}x{} or more",
+                read[0],
+                read[1],
+                read[2],
+                extent[0],
+                extent[1],
+                extent[2],
+                least[0],
+                least[1],
+                least[2]
+            ))
+        })
+    }
+
+    fn holds(&self, extent: [u32; 3], time: bool) -> bool {
+        self.checks.iter().all(|(chain, check)| {
+            // A box an earlier rule (checked itself) refuses.
+            let Some(extent) = reached(chain, extent) else {
+                return true;
+            };
             match check {
                 ClipCheck::Tiling(tiling) => tiling.admits(extent),
                 ClipCheck::Rule(rule) => rule.out_extent(extent).is_some() && rule.admits(extent),
+                ClipCheck::Mirrors {
+                    modes,
+                    pad,
+                    pad_back,
+                    causal_t,
+                    ..
+                } => {
+                    let mut modes = *modes;
+                    if !time {
+                        modes[0] = poem_ir::PadMode::Zero;
+                    }
+                    poem_ir::PadMode::refusal(modes, *pad, *pad_back, *causal_t, extent).is_none()
+                }
                 ClipCheck::Divides(down) => (0..3).all(|a| extent[a] % down[a].max(1) == 0),
             }
         })
     }
+}
+
+/// The box a clip of `extent` is where `chain`'s rules, applied in turn,
+/// take it; none where one refuses it.
+fn reached(chain: &[poem_ir::GridRule], extent: [u32; 3]) -> Option<[u32; 3]> {
+    let [t, h, w] = extent.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+    let mut table = vec![t, h, w, 0];
+    for rule in chain {
+        table = rule.apply(&table)?;
+    }
+    Some([table[0], table[1], table[2]].map(|n| u32::try_from(n).unwrap_or(0)))
 }
 
 /// Refuses a fire whose clips some grid rule of the trace does not admit
@@ -699,6 +805,40 @@ pub(crate) fn check_grid_rules(
                             extent[2],
                             tiling.row_scale(),
                         ),
+                    });
+                }
+            }
+            continue;
+        }
+        // A side reflected as wide as its axis has no voxels to mirror
+        // ([`poem_ir::PadMode::refusal`]).
+        if let Operation::Conv(Conv::Conv3d {
+            grid,
+            pad,
+            pad_back,
+            causal_t,
+            pad_mode,
+            ..
+        }) = &node.op
+            && pad_mode.contains(&poem_ir::PadMode::Reflect)
+        {
+            let Some(table) = host_grid(trace, makers, fire_grid, *grid) else {
+                continue;
+            };
+            for (_, clip) in table
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| meets(*k))
+            {
+                let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
+                if let Some(why) =
+                    poem_ir::PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, extent)
+                {
+                    return Err(Fault::Program {
+                        at: "voxel grid",
+                        why: format!("a {}x{}x{} clip: {why}", extent[0], extent[1], extent[2]),
                     });
                 }
             }
