@@ -544,6 +544,12 @@ def p_image(c, kv = dtype.bf16):
             # its makers' word, and a deployment serves past it what it holds)
             "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
             "sampling": c.sampling,
+            # An edit's text reads its pictures by a vision tower this
+            # program has not, and its encoder pads by zeros where its
+            # release reflects: an edit is refused until it reads them.
+            "reference": {
+                "refused": "editing a picture isn't supported for this model yet: its text encoder doesn't read pictures here",
+            },
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,
