@@ -1,13 +1,14 @@
 # How a release of DeepSeek-V4 (V4-Flash, V4-Pro and V4.1-Flash) is read
 # onto the program `models/deepseek4.poem` makes:
 # DeepSeek's release (`embed.weight`, per-expert `w1`/`w2`/`w3`, MXFP4 codes
-# beside `.scale` exponents), MLX's stacked conversion, or an artifact a
+# beside `.scale` exponents) or a fine-tune's in the same names (its
+# projections and experts modelopt's MXFP8), MLX's stacked conversion, or an artifact a
 # draft head is overlaid onto (`pie model import --aux`, its planes under
 # `aux.`). A GGUF is refused by name. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
 load("../models/deepseek4.poem", "config")
-load("./lib/codec.poem", "cuts_experts", "mxfp4_widened", "read_cut", "read_expr", "read_ids", "read_tensor", landed = "land", "notes_leaf", "told")
+load("./lib/codec.poem", "cuts_experts", "mx_bank", "mx_proj", "mxfp4_widened", "read_cut", "read_expr", "read_ids", "read_weight", landed = "land", "notes_leaf", "told")
 load("./lib/rope.poem", "computes")
 
 # How a DeepSeek-V4 checkpoint is read. V4.1-Flash: its per-expert release
@@ -24,7 +25,8 @@ def mxfp4_bank(b, w, parts):
     whatever representation the file stores them: bf16 rows are stacked,
     MLX affine trios by the affine reader, and MXFP4 codes (`w.weight` nibble
     pairs beside `w.scale` e8m0 exponents) with their exponents, kept or,
-    where the bank holds another dtype, each code widened by its exponent."""
+    where the bank holds another dtype, each code widened by its exponent;
+    and MXFP8 codes with theirs, kept."""
     rows, cols = w.shape[1], w.shape[2]
     stem_of = lambda part: part[:-len(".weight")] if part.endswith(".weight") else part
     if w.dtype == dtype.mxfp4:
@@ -41,6 +43,8 @@ def mxfp4_bank(b, w, parts):
             tensor(w.name, concat(0, codes), encoding(dtype.mxfp4)),
             tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = scales_shape(w), scaling = w),
         ])
+    elif mx_proj(w):
+        mx_bank(b, w, [[part] for part in parts])
     elif w.dtype in AFFINE:
         b.read_stack(w, [[part] for part in parts])
     elif has(stem_of(parts[0]) + ".scale") and stored(parts[0]) in [raw(dtype.i8), raw(dtype.u8)]:
@@ -63,7 +67,7 @@ def reader(b, part = None, cut = False):
         return w == None and part != None
 
     def read(w, name):
-        read_tensor(b, w, name, part = part)
+        read_weight(b, w, name, quantized = "read", part = part)
 
     def widened(w, name):
         # `w` as `b.read` lands it, held at bf16 where the checkpoint is
@@ -316,11 +320,12 @@ def release(b, s, cut):
         head_reads(hd, mtp.hc_head, "mtp.0.")
         hd.read(mtp.norm.w, "mtp.0.norm.weight")
 
-def unsupported_gguf():
+def unsupported_gguf(states = {}):
     """llama.cpp's GGUF of V4 or V4.1: recognized, to be refused by name."""
     return checkpoint(
         "gguf",
         told = told,
+        states = states,
         recognizes = lambda ckpt: text_attribute("general.architecture") in ["deepseek4", "deepseek41"],
         extra = lambda b, s: fail("DeepSeek-V4's GGUF format is not supported; import it from the safetensors release"),
     )
@@ -339,7 +344,7 @@ def flash_checkpoints(b, s, cut, states):
             extra = own_with_aux,
         ),
         checkpoint("mlx", told = told, states = states, recognizes = lambda ckpt: has("model.hc_head.base"), extra = flash_mlx),
-        unsupported_gguf(),
+        unsupported_gguf({"generation_config.eos_token_id": states["generation_config.eos_token_id"]}),
     ]
 
 # V4.1-Flash.
@@ -472,4 +477,7 @@ def checkpoints(b, s, m):
     cut = cuts_experts(m)
     if c.variant == "v41":
         return v41_checkpoints(b, s, cut, states)
-    return flash_checkpoints(b, s, cut, states)
+    # INTELLECT-4 is V4-Flash trained further, whose turns end at a token of
+    # their own too.
+    ends = {"intellect4": [1, 128016], "v4": 1}.get(c.format)
+    return flash_checkpoints(b, s, cut, dict(states, **{"generation_config.eos_token_id": ends}))

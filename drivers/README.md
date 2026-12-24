@@ -163,6 +163,7 @@ template of its own.
 | `deepseek3(size=r1)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3)` | `driver = "deepseek.wasm"` | |
 | `deepseek3(size=v3p2)` | `driver = "deepseek.wasm"` | |
+| `deepseek4(size=intellect4)` | `driver = "intellect.wasm"` | |
 | `deepseek4(size=v4p1_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_pro)` | `driver = "deepseek.wasm"` | |
