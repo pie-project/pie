@@ -5,7 +5,8 @@
 //! is refused holds no prologue back, and the next instance's step runs
 //! its own. A pass whose retry the runtime drops holds back no later pass
 //! of its instance, nor does a step refused before it took the prologues
-//! run ahead for it.
+//! run ahead for it. A lane the engine refuses before the shell is asked
+//! of it holds the passes beside it all the same.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -363,5 +364,109 @@ fn a_pass_beside_a_refused_lane_runs_its_prologue_once() {
         taken(&mut shell, beside),
         before + 2,
         "the prologue run ahead and the next step's both run"
+    );
+}
+
+/// A decode lane of the engine's own frames: one token at `slot`'s pages,
+/// slot refs from chunk 1 on (chunk 0 is no slot ref's).
+fn engine_lane(
+    trace: &poem::Trace,
+    kv: &engine::chunk::SlotShape,
+    slot: u32,
+    token: u32,
+) -> engine::fire::Lane {
+    let per = 256 / PAGE;
+    engine::fire::Lane {
+        slot,
+        word: trace.facts.word(&Request::new(1, false)),
+        tokens: vec![token],
+        kv: engine::fire::KvDelta {
+            held: 0,
+            folded: 0,
+            write_end: 1,
+            readable: 0,
+            set: 0,
+        },
+        readout: engine::fire::Readout::Last,
+        tables: vec![(
+            kv.id,
+            (0..per)
+                .map(|page| (slot + 1) * kv.slots_per_chunk + page)
+                .collect(),
+        )],
+        ..engine::fire::Lane::default()
+    }
+}
+
+/// A step whose prologues ran ahead (`resolve_step_control`, as a group's
+/// program shard runs them) and whose lane past the vocabulary the engine
+/// refuses by name before the shell is asked of it: the rest, resolved and
+/// submitted again, runs the pass beside it once.
+#[test]
+fn a_pass_beside_a_lane_the_engine_refuses_runs_its_prologue_once() {
+    use engine::Engine;
+    if !crate::common::require_device() {
+        return;
+    }
+    let trace = poem::trace_hybrid("held-prologue-micro", &Micro, Platform::Cuda);
+    let weights = Weights::random(&trace, 4409);
+    let mut rig = crate::common_encoder::Rig::load_trace(
+        trace.clone(),
+        &weights,
+        64,
+        vec![],
+        backend_cuda::Graphs::Off,
+    );
+    let kv = (rig.loaded.caps.chunks.shapes.iter())
+        .find(|s| {
+            s.role == engine::chunk::SlotRole::State
+                && matches!(s.kind, engine::chunk::SlotKind::List { window: None, .. })
+        })
+        .expect("the kv shape")
+        .clone();
+    let mut guest = crate::guest::Guest::on(&mut rig.engine, &rig.loaded.caps.chunks);
+    let shell = rig.engine.shell_mut().expect("the shell");
+    let beside = bind(shell, &mut guest, 0x61);
+    let attached = engine::fire::Attachment {
+        lane: 0,
+        lanes: 1,
+        instance: beside,
+        adapter_only: false,
+        scratch: engine::ScratchPlace::None,
+    };
+    let before = taken(rig.engine.shell_mut().expect("the shell"), beside);
+    let step = |lanes: Vec<engine::fire::Lane>| engine::fire::Step {
+        lanes,
+        attachments: vec![attached.clone()],
+        ..engine::fire::Step::default()
+    };
+    let refused = step(vec![
+        engine_lane(&trace, &kv, 0, 5),
+        engine_lane(&trace, &kv, 1, VOCAB),
+    ]);
+    (rig.engine
+        .resolve_step_control(&refused, Default::default()))
+    .expect("the prologue runs ahead");
+    let fault = rig
+        .engine
+        .submit(&engine::fire::FrameSubmission::of(refused));
+    assert!(
+        matches!(&fault, Err(engine::Error::Lanes(lanes)) if lanes.iter().all(|l| l.lane == 1)),
+        "the lane past the vocabulary alone is refused: {:?}",
+        fault.map(|_| ())
+    );
+    let rest = step(vec![engine_lane(&trace, &kv, 0, 5)]);
+    (rig.engine.resolve_step_control(&rest, Default::default())).expect("the rest resolves");
+    let mut ticket = rig
+        .engine
+        .submit(&engine::fire::FrameSubmission::of(rest))
+        .expect("the rest fires");
+    rig.engine
+        .settle_frame(&mut ticket)
+        .expect("the rest settles");
+    assert_eq!(
+        taken(rig.engine.shell_mut().expect("the shell"), beside),
+        before + 1,
+        "the pass beside the lane the engine refused runs its prologue once"
     );
 }
