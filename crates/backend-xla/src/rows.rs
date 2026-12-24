@@ -76,47 +76,111 @@ pub fn readout_probe(trace: &Trace) -> Option<ValueId> {
         .map(|(at, _)| ValueId(at as u32))
 }
 
-/// Why a readout program cannot walk `slice` (its nodes, as
-/// [`readout_slice`] gives them): a cover the slice cuts, whose kernel the
-/// walk therefore does not offer, while a node of the slice inside it reads a
-/// value only that kernel holds (one the arena seats nowhere,
-/// `Placement::Elided`). `None`: every value the slice reads outside a cover
-/// it runs whole holds a slot.
-#[must_use]
-pub fn cut_cover(
+/// How many rows a readout program seats a value at ([`readout_seats`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeatRows {
+    /// The program's readout rows.
+    Readouts,
+    Fixed(u32),
+}
+
+/// A value a readout program seats itself: `(value, rows, width, dtype)`.
+pub type Seat = (ValueId, SeatRows, u32, poem_ir::Dtype);
+
+/// The values a readout program seats itself to walk `slice` (its nodes, as
+/// [`readout_slice`] gives them): each value the arena seats nowhere
+/// (`Placement::Elided`, inside a cover) that a node of the slice running
+/// alone reads or writes. A node runs alone where no cover around it is
+/// held whole by the slice: the walk does not offer a cover the slice cuts
+/// (its kernel would compute nodes past the slice), so its nodes in the
+/// slice run one by one, and the values passing between them inside the
+/// cover need rows of their own: the slice's own readout rows, or fixed
+/// rows (a weight cast inside the cover), each of a fixed width.
+///
+/// # Errors
+///
+/// Why the slice cannot so run: a value it reads alone that no node it runs
+/// alone makes (only a cover's kernel holds it), or one neither readout
+/// rows nor fixed rows of a fixed width.
+pub fn readout_seats(
     trace: &Trace,
     placements: &[poem_compiler::arena::Placement],
     slice: &[usize],
-) -> Option<String> {
-    let mut marked = vec![false; trace.nodes.len()];
+) -> Result<Vec<Seat>, String> {
+    let mut alone = vec![false; trace.nodes.len()];
     for &at in slice {
-        marked[at] = true;
+        alone[at] = true;
     }
-    let mut ins = Vec::new();
+    let marked = alone.clone();
     for cover in &trace.covers {
         let span = cover.span.start as usize..cover.span.end as usize;
-        let inside = span.clone().filter(|&j| marked[j]).count();
-        if inside == 0 || inside == span.len() {
-            continue;
-        }
-        for j in span.clone().filter(|&j| marked[j]) {
-            ins.clear();
-            trace.nodes[j].op.inputs(&mut ins);
-            if let Some(v) = ins.iter().find(|v| {
-                matches!(
-                    placements.get(v.0 as usize),
-                    Some(poem_compiler::arena::Placement::Elided)
-                )
-            }) {
-                return Some(format!(
-                    "its readout slice cuts the cover of nodes {span:?}, and node {j} of the \
-                     slice reads value {} inside it, which only the cover's kernel holds",
-                    v.0
-                ));
-            }
+        if span.clone().all(|j| marked[j]) {
+            alone[span].fill(false);
         }
     }
-    None
+    let elided = |v: ValueId| {
+        matches!(
+            placements.get(v.0 as usize),
+            Some(poem_compiler::arena::Placement::Elided)
+        )
+    };
+    let mut seats = Vec::new();
+    let (mut ins, mut outs) = (Vec::new(), Vec::new());
+    for &j in slice.iter().filter(|&&j| alone[j]) {
+        ins.clear();
+        trace.nodes[j].op.inputs(&mut ins);
+        if let Some(v) = ins.iter().find(|&&v| {
+            elided(v)
+                && !matches!(trace.values[v.0 as usize].def, Def::Op(made) if alone[made as usize])
+        }) {
+            return Err(format!(
+                "node {j} of its readout slice reads value {}, which the arena seats nowhere \
+                 and no node the slice runs alone makes: only the kernel of a cover it cuts \
+                 holds it",
+                v.0
+            ));
+        }
+        outs.clear();
+        trace.nodes[j].op.outputs(&mut outs);
+        for &v in outs.iter().filter(|&&v| elided(v)) {
+            let decl = &trace.values[v.0 as usize];
+            let width = |rest: &[Dim]| {
+                rest.iter()
+                    .try_fold(1u64, |w, d| match d {
+                        Dim::Const(n) => w.checked_mul(*n),
+                        _ => None,
+                    })
+                    .and_then(|w| u32::try_from(w).ok())
+            };
+            // As the compiler's arena lays it: a vector as one row of its
+            // width, else rows by its leading axis.
+            let seat = match &decl.ty {
+                Ty::Tensor { shape, dtype } => match shape.as_slice() {
+                    [Dim::Const(n)] => u32::try_from(*n)
+                        .ok()
+                        .map(|n| (v, SeatRows::Fixed(1), n, *dtype)),
+                    [Dim::Readouts, rest @ ..] => {
+                        width(rest).map(|w| (v, SeatRows::Readouts, w, *dtype))
+                    }
+                    [Dim::Const(r), rest @ ..] => u32::try_from(*r)
+                        .ok()
+                        .zip(width(rest))
+                        .map(|(r, w)| (v, SeatRows::Fixed(r), w, *dtype)),
+                    _ => None,
+                },
+                Ty::Struct(_) => None,
+            };
+            seats.push(seat.ok_or_else(|| {
+                format!(
+                    "node {j} of its readout slice writes value {}, which the arena seats \
+                     nowhere and which is neither readout rows nor fixed rows of a fixed width \
+                     ({:?}): the readout program cannot seat it",
+                    v.0, decl.ty
+                )
+            })?);
+        }
+    }
+    Ok(seats)
 }
 
 /// The values a readout program reads to land readout output `name` at any
@@ -149,10 +213,23 @@ pub fn readout_slice(trace: &Trace, name: &str) -> Result<(Vec<ValueId>, Vec<usi
         node.op.inputs(&mut ins);
         for v in ins {
             let def = &trace.values[v.0 as usize].def;
-            if rowed(v) {
+            // A value of fixed rows (a weight cast to f32, a table of
+            // weights) the forward made: the readout program makes it again,
+            // as it runs no forward to hold it.
+            let fixed = matches!(
+                &trace.values[v.0 as usize].ty,
+                Ty::Tensor { shape, .. } if matches!(shape.first(), None | Some(Dim::Const(_)))
+            );
+            if rowed(v) || (fixed && matches!(def, Def::Op(_))) {
                 if !wanted.contains(&v) {
                     wanted.push(v);
                 }
+            } else if fixed && matches!(def, Def::Merge(_)) {
+                return Err(format!(
+                    "output `{name}` reads value {}, of fixed rows, which the forward merges \
+                     from its arms and no node of a readout program makes",
+                    v.0
+                ));
             } else if matches!(def, Def::Op(_) | Def::Merge(_))
                 && matches!(lead(trace, v), Some(Dim::Tokens | Dim::TokensTimes(_)))
                 && !entries.contains(&v)
