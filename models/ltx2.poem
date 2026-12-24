@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
 def embedder(in_dim, dim):
@@ -254,7 +254,8 @@ def connector(dim, heads, layers, cross_dim, audio_cross_dim, side):
     def forward(s, arm, minus_half_pi, one):
         j, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 1)
         given = fact.switch("positions", "given")
-        stated = arm.on(given).input("text_positions", dtype.f32, "row", 1)
+        # Given positions are the video's three a row; a prompt row's is the first.
+        stated, _ = ops.gather.split_cols(arm.on(given).input("positions", dtype.f32, "row", 3), 1)
         t = ops.elemwise.scale(f32(half_pi * 2.0 / conn_rope_base), copy(j).on(~given))
         positions = merge([stated, add_bias(minus_half_pi, t)])
         g = struct(
@@ -330,7 +331,8 @@ def denoiser(c):
         v_pos = merge([v_stated, ops.gather.concat_cols([v_t, v_hw])])
 
         # Audio positions: latent frame midpoint in seconds scaled to [-pi/2, pi/2].
-        a_stated = aud.on(given).input("audio_positions", dtype.f32, "row", 1)
+        # (a sound row's given position the first of the three)
+        a_stated, _ = ops.gather.split_cols(aud.on(given).input("positions", dtype.f32, "row", 3), 1)
         a_rows = aud.on(~given)
         a_f, _ = ops.gather.split_cols(ops.conv.cells(a_rows.token_grid(patch), a_rows.positions(), 0), 1)
         a_span = causal_mid(a_f, audio_comp, s.audio_start, s.audio_end)
@@ -591,7 +593,7 @@ def ltx2(c, kv = None):
         s,
         forward,
         precisions = precisions,
-        meta = {
+        meta = published(c, {
             # Its release cuts the prompt at 1024 tokens and pads it on the
             # left (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:306,
             # :331-341), masks the pads in its encoder (:350), and its
@@ -645,7 +647,7 @@ def ltx2(c, kv = None):
                     "rescale": {"latents": 0.7, "audio": 0.7},
                 },
             },
-        },
+        }),
     )
 
 def latents_read(c):
@@ -701,7 +703,10 @@ def config(size = "2p5", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("LTX-2", SIZES, size, overrides = overrides)
+    # Its release reads a prompt as written, stripped, no chat template
+    # (pipeline_ltx2.py `_get_gemma_prompt_embeds`: `prompt = [p.strip() for p
+    # in prompt]`, then the tokenizer; a template only to enhance a prompt).
+    return sized("LTX-2", SIZES, size, overrides = overrides, format = "plain")
 
 def model(size = "2p5", kv_dtype = None, **overrides):
     """LTX-2 of the size `size` names (`SIZES`), its text encoders' kv rows
