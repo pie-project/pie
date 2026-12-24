@@ -52,6 +52,11 @@ def sr_block(c):
 
     return module(s, forward)
 
+def tile_latents(c):
+    """The latents of one tile, `c.tile` pixels a side at 8 pixels a latent:
+    each lane, its denoise, encode and decode, reads one tile."""
+    return (c.tile // 8) * (c.tile // 8)
+
 def denoiser(c):
     dim = c.dim
     hd = c.head_dim
@@ -87,7 +92,7 @@ def denoiser(c):
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
-        latents = arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        latents = arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(tile_latents(c)))
         x = s.vis_in(ops.conv.patchify(latents, grid, patch, tgrid))
         for b in s.blocks:
             x = b(x, step_id, lanes, positions, attention)
@@ -106,7 +111,7 @@ def kandinsky_sr(c):
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
         dit = denoiser(c),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, latents = tile_latents(c), pixels = c.tile * c.tile),
     )
 
     def forward(s, inputs):
@@ -155,7 +160,7 @@ def kandinsky_sr(c):
                 # (transformer/config.json's `baked_timesteps`,
                 # baked_transformer.py:173-180).
                 "restore": {
-                    "tile": 1024,
+                    "tile": c.tile,
                     "overlap": 0.25,
                     "factors": [1, 2, 4],
                     "timesteps": [0.05, 0.15, 0.244],
@@ -187,6 +192,14 @@ SIZES = {
         time_dim = 512,
         rope_dims = [32, 48, 48, 0],
         rope_theta = 10000.0,
+        # The side in pixels of the one tile its denoiser was baked at, every
+        # tile scaled up to it before its encode, overlapping its neighbours
+        # in the source alone; the release refuses any other
+        # (transformer/config.json's `baked_latent_size` 128;
+        # kandinskylab/kandinsky-image-sr@f8119222,
+        # src/kandinsky_image_sr/pipeline.py:334-336, `tile_size ==
+        # baked_latent_size * 8`).
+        tile = 1024,
         # The VAE's GroupNorms; the DiT's LayerNorms take `norm_eps`, its query
         # and key RMSNorms `qk_eps` (torch's unstated default, f32's epsilon).
         eps = 1e-6,
