@@ -24,9 +24,11 @@ const SCALAR_THREADS: u32 = 128;
 #[derive(Clone, Copy, Debug)]
 pub enum RaggedMask {
     Segments,
+    /// `table[head, kv - q]`, times `gate[q row, head]` where one is stated.
     RelativeBias {
         table: Tensor,
         max_len: u32,
+        gate: Option<Tensor>,
     },
     /// Segment `s`'s pair `(q, k)` is kept where bit `q * kv_len + k` of `bits` (u8) from
     /// byte `indptr[s]` (i32) is set.
@@ -44,7 +46,8 @@ impl RaggedMask {
     const fn point(&self) -> (&'static str, u32) {
         match self {
             Self::Segments => ("none", 0),
-            Self::RelativeBias { .. } => ("bias", 1),
+            Self::RelativeBias { gate: None, .. } => ("bias", 1),
+            Self::RelativeBias { gate: Some(_), .. } => ("gated", 4),
             Self::Custom { .. } => CUSTOM,
         }
     }
@@ -195,6 +198,7 @@ fn shape(
 fn mask_args(
     ctx: &Ctx<'_>,
     mask: &RaggedMask,
+    rows: u32,
     q_heads: u32,
     segments: u32,
 ) -> Result<[ArgValue; 4], Error> {
@@ -218,7 +222,11 @@ fn mask_args(
             }
             Ok([ctx.absent()?, 0i32.arg(), bits.arg(), indptr.arg()])
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
             let max_len = nonzero(OP, "the bias table's reach", *max_len)?;
             let span = 2 * max_len - 1;
             if table.dtype != Dtype::F32 {
@@ -243,7 +251,24 @@ fn mask_args(
             }
             let stated = i32::try_from(max_len)
                 .map_err(|_| refuse(OP, format!("a reach of {max_len} does not fit an int")))?;
-            Ok([table.arg(), stated.arg(), ctx.absent()?, ctx.absent()?])
+            // The gate rides where a custom mask's bits would.
+            let gate = match gate {
+                None => ctx.absent()?,
+                Some(gate) => {
+                    if gate.dtype != Dtype::F32 || gate.rows < rows || gate.width != q_heads {
+                        return Err(refuse(
+                            OP,
+                            format!(
+                                "the bias' gate is {} x {} {:?}, and this launch reads one f32 \
+                                 row of {q_heads} heads for each of {rows} query rows",
+                                gate.rows, gate.width, gate.dtype
+                            ),
+                        ));
+                    }
+                    gate.arg()
+                }
+            };
+            Ok([table.arg(), stated.arg(), gate, ctx.absent()?])
         }
     }
 }
@@ -336,7 +361,7 @@ pub fn fire(
 ) -> Result<(), Error> {
     let s = shape(q, k, v, q_indptr, kv_indptr, head_dim, kv_heads, o)?;
     let kernel = kernel(arm, head_dim, mask.point())?;
-    let m = mask_args(ctx, mask, s.q_heads, s.segments)?;
+    let m = mask_args(ctx, mask, s.rows, s.q_heads, s.segments)?;
     let segments = i32::try_from(s.segments)
         .map_err(|_| refuse(OP, format!("{} segments do not fit an int", s.segments)))?;
     let kv_heads = i32::try_from(s.kv_heads).expect("a checked head count");

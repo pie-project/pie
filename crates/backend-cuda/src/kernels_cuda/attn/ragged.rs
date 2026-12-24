@@ -38,9 +38,11 @@ pub enum RaggedMask {
         bits: Tensor,
         indptr: Tensor,
     },
+    /// `table[head, kv - q]`, times `gate[q row, head]` where one is stated.
     RelativeBias {
         table: Tensor,
         max_len: u32,
+        gate: Option<Tensor>,
     },
 }
 
@@ -352,7 +354,11 @@ pub fn ragged(
                 },
             )
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
             let span = max_len
                 .checked_mul(2)
                 .and_then(|n| n.checked_sub(1))
@@ -373,6 +379,18 @@ pub fn ragged(
                     ),
                 ));
             }
+            if let Some(gate) = gate
+                && (gate.dtype != Dtype::F32 || gate.rows < q.rows || gate.width != num_q_heads)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "the relative bias' gate is {} x {} {:?}; the arm reads one f32 row of \
+                         {num_q_heads} heads for each of {} query rows",
+                        gate.rows, gate.width, gate.dtype, q.rows
+                    ),
+                ));
+            }
             fa2::prefill_ragged(
                 ctx,
                 OP,
@@ -381,6 +399,7 @@ pub fn ragged(
                     base: params,
                     bias: table.ptr,
                     max_len,
+                    gate: gate.map_or(0, |gate| gate.ptr),
                 },
             )
         }
@@ -413,13 +432,14 @@ fn ragged_general(
         257..=512 => 512,
         _ => unreachable!("checked by caller"),
     };
-    let (mask_mode, mask_bits, mask_indptr, rel_bias, max_len) = match mask {
+    let (mask_mode, mask_bits, mask_indptr, rel_bias, max_len, gate) = match mask {
         RaggedMask::None => (
             0u32,
             ArgValue::ABSENT,
             ArgValue::ABSENT,
             ArgValue::ABSENT,
             0u32,
+            ArgValue::ABSENT,
         ),
         RaggedMask::Custom { bits, indptr } => {
             if bits.dtype != Dtype::U8 || indptr.dtype != Dtype::I64 || indptr.rows != q_indptr.rows
@@ -436,9 +456,20 @@ fn ragged_general(
                     ),
                 ));
             }
-            (1u32, bits.arg(), indptr.arg(), ArgValue::ABSENT, 0u32)
+            (
+                1u32,
+                bits.arg(),
+                indptr.arg(),
+                ArgValue::ABSENT,
+                0u32,
+                ArgValue::ABSENT,
+            )
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
             let span = max_len
                 .checked_mul(2)
                 .and_then(|n| n.checked_sub(1))
@@ -459,12 +490,25 @@ fn ragged_general(
                     ),
                 ));
             }
+            if let Some(gate) = gate
+                && (gate.dtype != Dtype::F32 || gate.rows < q.rows || gate.width != num_q_heads)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "the relative bias' gate is {} x {} {:?}; the arm reads one f32 row of \
+                         {num_q_heads} heads for each of {} query rows",
+                        gate.rows, gate.width, gate.dtype, q.rows
+                    ),
+                ));
+            }
             (
                 2u32,
                 ArgValue::ABSENT,
                 ArgValue::ABSENT,
                 table.arg(),
                 max_len,
+                gate.map_or(ArgValue::ABSENT, |gate| gate.arg()),
             )
         }
     };
@@ -490,6 +534,7 @@ fn ragged_general(
             mask_indptr,
             rel_bias,
             max_len.arg(),
+            gate,
         ],
     )
 }

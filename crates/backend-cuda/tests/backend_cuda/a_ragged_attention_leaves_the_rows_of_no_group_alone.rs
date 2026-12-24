@@ -1,8 +1,9 @@
 #![cfg(feature = "device")]
-//! An attention over groups at a head width the tiled kernel does not stamp
-//! (the general kernel's) answers its groups' rows and writes no other: the
-//! rows of no group are another lane's, whose memory the carve may give it.
-//! A group with no keys lands zero.
+//! An attention over groups, at a head width the tiled kernel does not stamp
+//! (the general kernel's) and at one it does, unbiased, under a relative bias
+//! and under one its rows gate, answers its groups' rows and writes no other:
+//! the rows of no group are another lane's, whose memory the carve may give
+//! it. A group with no keys lands zero.
 
 use backend_cuda::device::{Buffer, Context};
 use backend_cuda::kernels_cuda::Tensor;
@@ -16,6 +17,9 @@ const KEYS: usize = 5;
 const Q_INDPTR: [i32; 3] = [2, 6, 9];
 const KV_INDPTR: [i32; 3] = [0, 5, 5];
 const HEADS: usize = 2;
+/// Distances past 2 read the bias table's last column.
+const MAX_LEN: usize = 3;
+const SPAN: usize = 2 * MAX_LEN - 1;
 /// What the other class's rows hold before the op, byte for byte.
 const HELD: u8 = 0xa5;
 
@@ -41,7 +45,7 @@ fn bytes(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|b| b.to_le_bytes()).collect()
 }
 
-fn on_device(device: &Context, head_dim: usize) {
+fn on_device(device: &Context, head_dim: usize, biased: bool, gated: bool) {
     let (qw, kw) = (HEADS * head_dim, head_dim);
     let (q, k, v) = (
         values(ROWS * qw, 1),
@@ -60,20 +64,52 @@ fn on_device(device: &Context, head_dim: usize) {
     let t = |buf: &Buffer, rows: usize, width: usize, dtype| {
         Tensor::new(buf.ptr(), rows as u32, width as u32, dtype)
     };
+    let drawn = |n, seed| {
+        values(n, seed)
+            .into_iter()
+            .map(f32_of)
+            .collect::<Vec<f32>>()
+    };
+    let (table, gate) = (drawn(HEADS * SPAN, 4), drawn(ROWS * HEADS, 5));
+    let floats = |v: &[f32]| v.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+    let (d_table, d_gate) = (upload(&floats(&table)), upload(&floats(&gate)));
+    let mask = if biased {
+        RaggedMask::RelativeBias {
+            table: t(&d_table, HEADS, SPAN, Dtype::F32),
+            max_len: MAX_LEN as u32,
+            gate: gated.then(|| t(&d_gate, ROWS, HEADS, Dtype::F32)),
+        }
+    } else {
+        RaggedMask::None
+    };
+    let bias = |r: usize, h: usize, j: usize| {
+        let at = (j + MAX_LEN - 1).saturating_sub(r - 2).min(SPAN - 1);
+        let by = if gated { gate[r * HEADS + h] } else { 1.0 };
+        if biased {
+            table[h * SPAN + at] * by
+        } else {
+            0.0
+        }
+    };
     let sm_scale = 1.0 / (head_dim as f32).sqrt();
-    ragged(
-        device.ctx(),
-        t(&d_q, ROWS, qw, Dtype::Bf16),
-        t(&d_k, KEYS, kw, Dtype::Bf16),
-        t(&d_v, KEYS, kw, Dtype::Bf16),
-        t(&d_qi, Q_INDPTR.len(), 1, Dtype::I32),
-        t(&d_ki, KV_INDPTR.len(), 1, Dtype::I32),
-        head_dim as u32,
-        sm_scale,
-        RaggedMask::None,
-        &mut t(&d_o, ROWS, qw, Dtype::Bf16),
-    )
-    .unwrap_or_else(|why| panic!("head {head_dim}: it launches: {why}"));
+    let fire = || {
+        ragged(
+            device.ctx(),
+            t(&d_q, ROWS, qw, Dtype::Bf16),
+            t(&d_k, KEYS, kw, Dtype::Bf16),
+            t(&d_v, KEYS, kw, Dtype::Bf16),
+            t(&d_qi, Q_INDPTR.len(), 1, Dtype::I32),
+            t(&d_ki, KV_INDPTR.len(), 1, Dtype::I32),
+            head_dim as u32,
+            sm_scale,
+            mask,
+            &mut t(&d_o, ROWS, qw, Dtype::Bf16),
+        )
+        .unwrap_or_else(|why| panic!("head {head_dim}: it launches: {why}"));
+    };
+    // The tiled kernel's schedule is laid ahead by a size-only walk.
+    let _scratch = backend_cuda::sizing::laid(fire).expect("the scratch is laid");
+    fire();
     device.synchronize().expect("the stream drains");
     let mut raw = vec![0u8; ROWS * qw * 2];
     d_o.read(0, &mut raw).expect("it reads back");
@@ -103,7 +139,7 @@ fn on_device(device: &Context, head_dim: usize) {
                     let dot: f32 = (qr.iter().zip(kr))
                         .map(|(a, b)| f32_of(*a) * f32_of(*b))
                         .sum();
-                    dot * sm_scale
+                    dot * sm_scale + bias(r, h, j)
                 })
                 .collect();
             let top = scores.iter().copied().fold(f32::MIN, f32::max);
@@ -129,7 +165,9 @@ fn a_ragged_attention_leaves_the_rows_of_no_group_alone() {
         return;
     }
     let device = Context::bind(0, None).expect("the device binds");
-    for head_dim in [36, 48] {
-        on_device(&device, head_dim);
+    for head_dim in [36, 48, 64] {
+        for (biased, gated) in [(false, false), (true, false), (true, true)] {
+            on_device(&device, head_dim, biased, gated);
+        }
     }
 }

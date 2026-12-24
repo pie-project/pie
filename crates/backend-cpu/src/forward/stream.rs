@@ -1520,10 +1520,15 @@ impl Run<'_> {
             } => {
                 let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
                 // a relative bias: a key `d` rows past its query (in its group) reads the
-                // table's column `d + max_len - 1`
+                // table's column `d + max_len - 1`, times the query's gate for the head
                 let rel = match mask {
-                    RaggedMask::RelativeBias { table, max_len } => {
-                        Some((self.floats(table)?, max_len as i64))
+                    RaggedMask::RelativeBias {
+                        table,
+                        max_len,
+                        gate,
+                    } => {
+                        let gate = gate.map(|gate| self.floats(gate)).transpose()?;
+                        Some((self.floats(table)?, max_len as i64, gate))
                     }
                     _ => None,
                 };
@@ -1551,9 +1556,10 @@ impl Run<'_> {
                         let kh = h / group.max(1);
                         let scores: Vec<f32> = (k0..k1)
                             .map(|s| {
-                                let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
+                                let b = rel.as_ref().map_or(0.0, |(tb, ml, gate)| {
                                     let d = (s - k0) as i64 - (t - q0) as i64;
-                                    tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
+                                    let b = tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize];
+                                    gate.as_ref().map_or(b, |gate| b * gate.row(t)[h])
                                 });
                                 dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
                             })

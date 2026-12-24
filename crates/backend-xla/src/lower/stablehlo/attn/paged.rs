@@ -609,6 +609,8 @@ pub(crate) struct Rows {
     pub qi: Option<Val>,
     /// The segment's first key row, i32 (ragged bias).
     pub begin: Option<Val>,
+    /// `[R, qh]` f32: what a row's ragged bias is times, a head each.
+    pub gate: Option<Val>,
 }
 
 impl Rows {
@@ -625,6 +627,7 @@ impl Rows {
             bit: None,
             qi: None,
             begin: None,
+            gate: None,
         }
     }
 
@@ -642,6 +645,7 @@ impl Rows {
             bit: o(f, self.bit)?,
             qi: o(f, self.qi)?,
             begin: o(f, self.begin)?,
+            gate: o(f, self.gate)?,
         })
     }
 }
@@ -801,7 +805,12 @@ fn logits(
         let hh = with_i(f, hh, span, Func::mul)?;
         let at = f.add(hh, at)?;
         let b = take(f, table, at)?;
-        bias = Some(f.convert(b, Elem::F32));
+        let mut b = f.convert(b, Elem::F32);
+        if let Some(gate) = rows.gate {
+            let gate = f.broadcast(gate, &d3, &[0, 1])?;
+            b = f.mul(b, gate)?;
+        }
+        bias = Some(b);
     }
     Ok(Logits { valid, bias, mult })
 }

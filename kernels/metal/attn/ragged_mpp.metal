@@ -183,11 +183,14 @@ nax_attend(const device bfloat *q, const device bfloat *k, const device bfloat *
               if (MASK == kMaskCustom && keep)
                 keep = custom_keeps(bits, mask_indptr, span.segment, row[i] - span.q_begin,
                                     key - span.begin, span.end - span.begin);
-              if (MASK == kMaskBias && keep) {
+              if (biased(MASK) && keep) {
                 const int reach = 2 * max_len - 1;
                 const int at =
                     clamp(key - span.begin - (row[i] - span.q_begin) + max_len - 1, 0, reach - 1);
-                s[f][i * 4 + j] += bias[ulong(head) * reach + at] * M_LOG2E_F;
+                float b = bias[ulong(head) * reach + at];
+                if (MASK == kMaskGated)
+                  b *= gate_of(bits, row[i], heads, head);
+                s[f][i * 4 + j] += b * M_LOG2E_F;
               }
               if (!keep)
                 s[f][i * 4 + j] = NONE;

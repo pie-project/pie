@@ -274,6 +274,11 @@ impl Recorder {
         }
     }
 
+    /// The type of the value `id`.
+    pub(crate) fn type_of(&self, id: ValueId) -> Ty {
+        self.inner.borrow().values[id.0 as usize].ty.clone()
+    }
+
     pub fn push(&self, op: impl Primitive, ins: &[&Value]) {
         let op = op.into();
         let cond = if joins_arms(&op) {

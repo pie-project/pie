@@ -77,7 +77,7 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
 
   const int group = num_q_heads / num_kv_heads;
   const int kv_head = head / group;
-  const int span_len = MASK == kMaskBias ? 2 * max_len - 1 : 0;
+  const int span_len = biased(MASK) ? 2 * max_len - 1 : 0;
   const int qi = row - q_begin;
 
   thread float acc[VPT];
@@ -105,10 +105,11 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
     dot = simd_sum(dot);
 
     float score = dot * sm_scale;
-    if (MASK == kMaskBias) {
-
+    if (biased(MASK)) {
       const int at = clamp(j - begin - qi + max_len - 1, 0, span_len - 1);
-      score += bias[size_t(head) * size_t(span_len) + size_t(at)];
+      float b = bias[size_t(head) * size_t(span_len) + size_t(at)];
+      if (MASK == kMaskGated) b *= gate_of(bits, row, num_q_heads, head);
+      score += b;
     }
 
     const float widened = max(running_max, score);
@@ -171,6 +172,7 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
 #define instantiate_ragged_scalar_masks(name, itype, d)                    \
   instantiate_ragged_scalar(name, itype, d, kMaskNone, "none")             \
   instantiate_ragged_scalar(name, itype, d, kMaskBias, "bias")             \
+  instantiate_ragged_scalar(name, itype, d, kMaskGated, "gated")           \
   instantiate_ragged_scalar(name, itype, d, kMaskCustom, "custom")
 
 instantiate_ragged_scalar_masks(bfloat16, bfloat, 32)
@@ -250,7 +252,7 @@ template <typename T, int D, int KT, int MASK>
   }
 
   const int my_segment = live ? segment_of(q_indptr, segments, my_row + seg_base) : -1;
-  const int span_len = MASK == kMaskBias ? 2 * max_len - 1 : 0;
+  const int span_len = biased(MASK) ? 2 * max_len - 1 : 0;
 
   float Ov[DF * 2];
   for (int i = 0; i < DF * 2; i++) Ov[i] = 0.0f;
@@ -318,10 +320,12 @@ template <typename T, int D, int KT, int MASK>
           float s_val = 0.0f;
           if (keep) {
             s_val = (MASK == kDense) ? float(e[j]) * sm_scale : float(e[j]);
-            if (MASK == kMaskBias) {
+            if (biased(MASK)) {
               const int at =
                   clamp(base + kk - kv_begin - qi + max_len - 1, 0, span_len - 1);
-              s_val += bias[size_t(q_head) * size_t(span_len) + size_t(at)];
+              float b = bias[size_t(q_head) * size_t(span_len) + size_t(at)];
+              if (MASK == kMaskGated) b *= gate_of(bits, my_row, n_q_heads, q_head);
+              s_val += b;
             }
           }
           const float s = keep ? s_val : NEG_INF;
@@ -397,6 +401,7 @@ template <typename T, int D, int KT, int MASK>
 #define instantiate_ragged_mma_masks(name, itype, d, kt)                   \
   instantiate_ragged_mma(name, itype, d, kt, kMaskNone, "none")            \
   instantiate_ragged_mma(name, itype, d, kt, kMaskBias, "bias")            \
+  instantiate_ragged_mma(name, itype, d, kt, kMaskGated, "gated")          \
   instantiate_ragged_mma(name, itype, d, kt, kMaskCustom, "custom")
 
 instantiate_ragged_mma_masks(bfloat16, bfloat, 64, 16)

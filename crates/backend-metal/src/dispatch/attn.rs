@@ -1238,8 +1238,16 @@ impl Run<'_> {
                                 .to_string(),
                         });
                     }
-                    (RaggedMask::RelativeBias { table, max_len }, None) => {
+                    (
+                        RaggedMask::RelativeBias {
+                            table,
+                            max_len,
+                            gate,
+                        },
+                        None,
+                    ) => {
                         if manifest
+                            && gate.is_none()
                             && self.try_attn_primitive(
                                 "attn.ragged",
                                 vec![
@@ -1267,6 +1275,7 @@ impl Run<'_> {
                         attn::ragged::RaggedMask::RelativeBias {
                             table: self.tensor(*table)?,
                             max_len: *max_len,
+                            gate: gate.map(|gate| self.uncut(gate)).transpose()?,
                         }
                     }
                 };
