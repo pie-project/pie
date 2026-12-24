@@ -9,41 +9,9 @@ use inferlet::eta::prelude::*;
 use inferlet::lane::Lane;
 use inferlet::media::Audio;
 use inferlet::model;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
-/// One of the stem's convolutions over the frames: its kernel and stride,
-/// and the frames it pads before and after. A model states it `[kernel,
-/// stride, padding]` (the padding each side's) or `[kernel, stride, before,
-/// after]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Conv {
-    pub kernel: usize,
-    pub stride: usize,
-    pub before: usize,
-    pub after: usize,
-}
-
-impl<'de> Deserialize<'de> for Conv {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Conv, D::Error> {
-        match Vec::<usize>::deserialize(d)?[..] {
-            [kernel, stride, pad] => Ok(Conv {
-                kernel,
-                stride,
-                before: pad,
-                after: pad,
-            }),
-            [kernel, stride, before, after] => Ok(Conv {
-                kernel,
-                stride,
-                before,
-                after,
-            }),
-            ref other => Err(serde::de::Error::custom(format!(
-                "a convolution is `[kernel, stride, padding]` or `[kernel, stride, before, after]`, not {other:?}"
-            ))),
-        }
-    }
-}
+pub use compat::hear::{Conv, after_convs};
 
 /// The longest clip, in whole seconds, one pass of the stem (`audio.conv`)
 /// hears as this deployment seats it: its voxel input's most a lane
@@ -68,15 +36,6 @@ pub fn seated_seconds(clip: &Audio) -> Option<usize> {
 fn seconds_within(most: u32, width: u32, mels: u32, hop: u64, rate: u64) -> usize {
     let frames = u64::from(most) * u64::from(width) / u64::from(mels.max(1));
     (frames * hop / rate.max(1)) as usize
-}
-
-/// The rows left of `len` frames after `convs`.
-pub fn after_convs(convs: &[Conv], len: usize) -> usize {
-    convs.iter().fold(len, |l, c| {
-        (l + c.before + c.after)
-            .checked_sub(c.kernel)
-            .map_or(0, |span| span / c.stride.max(1) + 1)
-    })
 }
 
 /// How a clip reaches the encoder.

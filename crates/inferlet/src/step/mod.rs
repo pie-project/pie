@@ -140,15 +140,26 @@ pub struct Logprob {
 
 /// What a prompt is: its tokens, the pictures its spans hold (in the order
 /// they sit in `tokens`), the row of `tokens` each one's run starts at, and
-/// where its messages end (each a checkpoint), and what binds the inputs
-/// its lane reads ([`LaneInputs`]).
+/// where its messages end (each a checkpoint), the clips it is told
+/// ([`Heard`]), and what binds the inputs its lane reads ([`LaneInputs`]).
 #[derive(Clone)]
 pub struct Prompt<'a> {
     pub tokens: &'a [u32],
     pub images: &'a [media::Picture],
     pub at: &'a [u32],
     pub ends: &'a [u32],
+    /// The rows a clip is heard as, in the order they sit in `tokens`.
+    pub heard: &'a [Heard],
     pub inputs: Option<LaneInputs>,
+}
+
+/// A run of a prompt's rows the model reads off its `text` reading's stream
+/// `audio` in place of its tokens' embeddings: the encoder's rows of a clip,
+/// `[rows][width]`, the first at row `at`.
+#[derive(Clone, Debug)]
+pub struct Heard {
+    pub at: u32,
+    pub rows: Vec<f32>,
 }
 
 /// What binds a lane's own inputs (those its program reads besides tokens)
@@ -391,6 +402,64 @@ fn prompt_rows(
         .collect()
 }
 
+/// The rows of `prompt` up to its last clip's end, in fires of their own: a
+/// pass reads its tokens or a clip's rows, never both. The tokens ahead of
+/// the first clip are shared as any prompt's; past it nothing is, since its
+/// pads say nothing of what was heard. Answers how many rows there were.
+async fn lead_in(
+    ws: &WorkingSet,
+    pipe: &Pipeline,
+    prompt: &[i32],
+    heard: &[Heard],
+    ends: &[u32],
+) -> Result<u32> {
+    let Some(first) = heard.first() else {
+        return Ok(0);
+    };
+    let spoken = crate::lane::Lane::on("text", Some("audio"))?;
+    let input = spoken.input_on(model::InputAxis::Row)?;
+    let submit = |fwd: ForwardPass| {
+        // A fire with nothing to draw still runs a stage.
+        let done = Channel::new([1], dtype::u32);
+        fwd.epilogue(move || done.put(iota(1)));
+        fwd.submit(pipe).context("prefill submit")
+    };
+    let mut from = 0u32;
+    for clip in heard {
+        let rows = (clip.rows.len() / input.width as usize) as u32;
+        let to = clip.at + rows;
+        if clip.at < from || to as usize >= prompt.len() {
+            return Err(format!(
+                "a clip of {rows} rows at row {} does not lie within the prompt",
+                clip.at
+            ));
+        }
+        if from < clip.at {
+            let fwd = ForwardPass::new();
+            let toks = Channel::from(&prompt[from as usize..clip.at as usize]);
+            let indptr = Channel::from([0u32, clip.at - from]);
+            fwd.embed(&toks, &indptr)?;
+            fwd.state(&[ws], StateGeometry::folding())?;
+            if clip.at == first.at {
+                let ended: Vec<u32> = ends.iter().copied().filter(|&e| e <= clip.at).collect();
+                fwd.checkpoints(&ended)?;
+            }
+            submit(fwd)?;
+        }
+        for cut in crate::lane::prefill_cuts(rows, model::max_pass_rows()) {
+            let values =
+                cut.start as usize * input.width as usize..cut.end as usize * input.width as usize;
+            let x = Channel::from_shaped([cut.len() as u32, input.width], &clip.rows[values]);
+            let fwd = spoken.pass()?;
+            fwd.input(0, &input.name, &x)?;
+            fwd.state(&[ws], StateGeometry::folding())?;
+            submit(fwd)?;
+        }
+        from = to;
+    }
+    Ok(from)
+}
+
 /// The decode pass and what it reads from: built once the prompt's token
 /// is known (or carried on the device).
 struct Decode {
@@ -514,6 +583,7 @@ pub async fn prefill(
     mask: Option<&[u32]>,
 ) -> Result<Run> {
     let inputs = prompt.inputs.clone();
+    let heard = prompt.heard;
     let (images, at, ends, prompt) = (prompt.images, prompt.at, prompt.ends, prompt.tokens);
     if max_tokens == 0 {
         return Err("a generation samples at least one token".into());
@@ -522,8 +592,11 @@ pub async fn prefill(
         return Err("a prefill needs at least one token".into());
     }
     prompt_fits(prompt.len())?;
-    if sampling.prompt_logprobs.is_some() && !images.is_empty() {
-        return Err("prompt logprobs score a text prompt; this one carries pictures".into());
+    if sampling.prompt_logprobs.is_some() && !(images.is_empty() && heard.is_empty()) {
+        return Err("prompt logprobs score a text prompt; this one carries media".into());
+    }
+    if !images.is_empty() && !heard.is_empty() {
+        return Err("a prompt carries pictures or clips, not both".into());
     }
     if at.len() != images.len() {
         return Err(format!(
@@ -568,7 +641,10 @@ pub async fn prefill(
         }
         None => Vec::new(),
     };
-    let base = prompt_logprobs.len();
+    let base =
+        prompt_logprobs.len() + lead_in(&ws, &pipe, &prompt_i32, heard, ends).await? as usize;
+    // Past a clip no row is shared, so none is kept to resume from.
+    let ends = if heard.is_empty() { ends } else { &[] };
 
     // Unconstrained, the prompt's last fire samples its token straight into
     // the decode pass's channels. A grammar advances on the host before the

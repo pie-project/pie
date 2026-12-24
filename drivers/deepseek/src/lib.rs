@@ -116,6 +116,7 @@ impl Model {
                 images: Vec::new(),
                 at: Vec::new(),
                 ends: prompt.ends,
+                clips: Vec::new(),
                 prefix: prompt.prefix,
             },
             guide: matcher,

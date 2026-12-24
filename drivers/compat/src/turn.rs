@@ -91,7 +91,7 @@ pub async fn open<M>(
     Ok((call, model))
 }
 
-/// `call` served: its pictures given by URL fetched, each choice opened by
+/// `call` served: its pictures and clips given by URL fetched, each choice opened by
 /// `open` and generated until a token of `stops` (or the request's own
 /// ends), the reply out in the request's protocol, streamed where it asks.
 /// A picture that cannot be fetched, a choice `open` refuses, or one the
@@ -107,8 +107,16 @@ pub async fn serve<R: Read>(
         mut req,
         short_id,
     } = call;
-    if let Err(why) = crate::fetch::pictures(&mut req).await {
+    if let Err(why) = crate::fetch::media(&mut req).await {
         return protocol.invalid(why).into();
+    }
+    // A clip the model's meta gives no words for would go unsaid.
+    if req.messages.iter().any(|m| !m.clips.is_empty()) {
+        match crate::hear::Ear::of_model() {
+            Ok(Some(_)) => {}
+            Ok(None) => return protocol.invalid("this model hears no audio").into(),
+            Err(why) => return protocol.server(why).into(),
+        }
     }
     let mut host = Host {
         short_id,
@@ -426,7 +434,8 @@ async fn generate<R: Read>(
             && matcher.is_none()
             && s.logprobs.is_none()
             && s.prompt_logprobs.is_none()
-            && prompt.images.is_empty())
+            && prompt.images.is_empty()
+            && prompt.clips.is_empty())
         .then(|| step::drafter(&pipe))
         .transpose()?
         .flatten();
@@ -442,6 +451,11 @@ async fn generate<R: Read>(
                 }
             }
             None => {
+                let mut heard = Vec::with_capacity(prompt.clips.len());
+                for (at, clip) in &prompt.clips {
+                    let rows = clip.hear(&pipe).await?;
+                    heard.push(step::Heard { at: *at, rows });
+                }
                 let mask = matcher.as_ref().map(Guide::mask);
                 let run = step::prefill(
                     pipe,
@@ -450,6 +464,7 @@ async fn generate<R: Read>(
                         images: &prompt.images,
                         at: &prompt.at,
                         ends: &prompt.ends,
+                        heard: &heard,
                         inputs: None,
                     },
                     s,

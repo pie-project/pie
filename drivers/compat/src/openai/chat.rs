@@ -103,8 +103,31 @@ struct WireFunction {
     arguments: Option<Value>,
 }
 
-/// Appends `content` to `message`: its texts, and the pictures its
-/// `image_url` parts carry.
+/// The clip an `input_audio` part (OpenAI's: base64 beside its format) or an
+/// `audio_url` part (the open servers': a URL, as an `image_url`'s) carries.
+fn clip(part: &Value, kind: &str) -> Result<crate::image::Picture, String> {
+    let held = part.get(kind);
+    if kind == "audio_url" {
+        let url = held.and_then(|u| u.get("url").or(Some(u)));
+        return crate::image::clip_url(url.and_then(Value::as_str).unwrap_or(""));
+    }
+    let stated = |key: &str| held.and_then(|a| a.get(key)).and_then(Value::as_str);
+    match stated("format") {
+        None | Some("wav") => {}
+        Some(other) => {
+            return Err(format!(
+                "`input_audio` of format `{other}`: only `wav` is read"
+            ));
+        }
+    }
+    let data = stated("data").ok_or("`input_audio` has no `data`")?;
+    crate::image::base64(data)
+        .map(crate::image::Picture::Bytes)
+        .map_err(|_| "`input_audio.data` is not valid base64".into())
+}
+
+/// Appends `content` to `message`: its texts, the pictures its `image_url`
+/// parts carry, and the clips its `input_audio` and `audio_url` parts do.
 fn push_content(
     message: &mut Message,
     content: Option<Value>,
@@ -129,10 +152,13 @@ fn push_content(
                             crate::image::url(url).map_err(|e| invalid(e, Some(param)))?,
                         );
                     }
+                    Some(kind @ ("input_audio" | "audio_url")) => {
+                        message.push_clip(clip(&part, kind).map_err(|e| invalid(e, Some(param)))?);
+                    }
                     Some(other) => {
                         return Err(invalid(
                             format!(
-                                "content part type `{other}` is not supported; only `text` and `image_url` parts are"
+                                "content part type `{other}` is not supported; only `text`, `image_url`, `input_audio` and `audio_url` parts are"
                             ),
                             Some(param),
                         ));
@@ -191,6 +217,9 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
         push_content(&mut message, m.content, &param)?;
         if let (false, Some(why)) = (message.images.is_empty(), pictures.refuse(role)) {
             return Err(invalid(why, Some(&param)));
+        }
+        if role != Role::User && !message.clips.is_empty() {
+            return Err(invalid("only user messages may carry audio", Some(&param)));
         }
         if role == Role::Assistant {
             message.reasoning = m.reasoning_content.or(m.reasoning).unwrap_or_default();
@@ -303,9 +332,10 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     req.sampling.logprobs = logprobs;
     req.sampling.logprobs_mode = super::logprobs_mode(body.logprobs_mode)?;
     req.sampling.prompt_logprobs = super::prompt_logprobs(body.prompt_logprobs, body.stream)?;
-    if req.sampling.prompt_logprobs.is_some() && req.messages.iter().any(|m| !m.images.is_empty()) {
+    let text = |m: &Message| m.images.is_empty() && m.clips.is_empty();
+    if req.sampling.prompt_logprobs.is_some() && !req.messages.iter().all(text) {
         return Err(invalid(
-            "`prompt_logprobs` scores text prompts; this one carries images",
+            "`prompt_logprobs` scores text prompts; this one carries images or audio",
             Some("prompt_logprobs"),
         ));
     }

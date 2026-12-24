@@ -29,14 +29,16 @@ pub enum Part {
     Text(String),
     /// A picture: its index in [`Message::images`].
     Image(usize),
+    /// A clip: its index in [`Message::clips`].
+    Audio(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: Role,
-    /// The content as the client sent it: its texts and pictures, in order.
-    /// `content` and `images` say the same without the order between them;
-    /// [`Message::push_text`] and [`Message::push_image`] keep all three.
+    /// The content as the client sent it: its texts, pictures and clips, in
+    /// order. `content`, `images` and `clips` say the same without the order
+    /// between them; the `push_*` functions keep them all.
     pub parts: Vec<Part>,
     /// The texts of `parts`, joined.
     pub content: String,
@@ -46,8 +48,12 @@ pub struct Message {
     /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
     pub images: Vec<Vec<u8>>,
     /// The pictures given by URL, each an index in `images` (empty until
-    /// fetched) and its URL; [`crate::fetch::pictures`] fetches them.
+    /// fetched) and its URL; [`crate::fetch::media`] fetches them.
     pub remote: Vec<(usize, String)>,
+    /// The encoded clips (WAV) of a user turn's `parts`, and those given by
+    /// URL, as `remote`'s pictures are.
+    pub clips: Vec<Vec<u8>>,
+    pub remote_clips: Vec<(usize, String)>,
     /// Tool calls an assistant turn made (empty for every other role).
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
@@ -67,6 +73,8 @@ impl Message {
             reasoning: String::new(),
             images: Vec::new(),
             remote: Vec::new(),
+            clips: Vec::new(),
+            remote_clips: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
@@ -102,6 +110,19 @@ impl Message {
                 self.push_image(Vec::new());
             }
         }
+    }
+
+    /// Appends a clip: its bytes, or its URL to fetch them from.
+    pub fn push_clip(&mut self, clip: Picture) {
+        let at = self.clips.len();
+        self.parts.push(Part::Audio(at));
+        self.clips.push(match clip {
+            Picture::Bytes(bytes) => bytes,
+            Picture::Remote(url) => {
+                self.remote_clips.push((at, url));
+                Vec::new()
+            }
+        });
     }
 }
 
