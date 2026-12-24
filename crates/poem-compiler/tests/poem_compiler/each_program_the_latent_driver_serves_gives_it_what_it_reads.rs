@@ -191,6 +191,44 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
     }
 }
 
+/// Each program the driver serves names, by its meta, the tokenizer each reading reads a
+/// prompt by, as the driver resolves it: each encoding a condition states names one the
+/// program has, and the `text` reading (where it makes `context`) reads by the one
+/// `text.tokenizer` names, else the program's only one; a program of several states which.
+#[test]
+fn each_program_resolves_its_tokenizers_by_what_its_meta_states() {
+    for entry in SERVED.into_iter().chain(SOUNDED).chain(FILMED) {
+        let program = opened(entry);
+        let has: Vec<&String> = program.tokenizers().keys().collect();
+        let stated = conditions(&program);
+        for (input, blocks) in &stated {
+            for encoding in blocks.iter().flatten() {
+                assert!(
+                    has.contains(&&encoding.tokenizer),
+                    "{entry}: `{input}` is read by a tokenizer `{}` it has not: it has {has:?}",
+                    encoding.tokenizer
+                );
+            }
+        }
+        if stated.iter().any(|(input, _)| input == "context") {
+            continue;
+        }
+        match &meta(&program)["text"]["tokenizer"] {
+            serde_json::Value::String(name) => assert!(
+                has.contains(&name),
+                "{entry}: `text.tokenizer` is `{name}`, which it has not: it has {has:?}"
+            ),
+            serde_json::Value::Null => assert_eq!(
+                has.len(),
+                1,
+                "{entry}: it has the tokenizers {has:?} and states no `text.tokenizer`, the one \
+                 its `text` reading reads a prompt by"
+            ),
+            said => panic!("{entry}: `text.tokenizer` is a tokenizer's name, not {said}"),
+        }
+    }
+}
+
 /// `entry`'s conditions, each encoding a reading's output in a tokenizer the program states,
 /// for an input its denoiser reads.
 fn stated_as_it_has(entry: &str, program: &Program) {

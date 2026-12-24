@@ -666,6 +666,38 @@ impl TextPad {
     }
 }
 
+/// The name of the tokenizer the `text` reading reads a prompt by, of the
+/// model's `names`: the one `meta.text.tokenizer` states, else the model's
+/// only one. A model of several states which (no first one, nor one by its
+/// name, is taken for it), and a name it does not have is refused.
+pub fn text_tokenizer_of(meta: &Value, names: &[String]) -> Result<String, String> {
+    match at(meta, &["text", "tokenizer"]) {
+        Some(Value::String(name)) if names.contains(name) => Ok(name.clone()),
+        Some(Value::String(name)) => Err(format!(
+            "`text.tokenizer` is `{name}`, which the model has not: it has {names:?}"
+        )),
+        Some(said) => Err(format!(
+            "`text.tokenizer` is a tokenizer's name, not {said}"
+        )),
+        None => match names {
+            [one] => Ok(one.clone()),
+            [] => Err("the model has no tokenizer to read a prompt by".into()),
+            _ => Err(format!(
+                "the model has the tokenizers {names:?} and states no `text.tokenizer`, the \
+                 one its `text` reading reads a prompt by"
+            )),
+        },
+    }
+}
+
+/// The tokenizer the bound model's `text` reading reads a prompt by
+/// ([`text_tokenizer_of`]).
+pub fn text_tokenizer() -> Result<crate::tokenizer::Tokenizer, String> {
+    let name = text_tokenizer_of(&meta_value()?, &crate::tokenizer::list())?;
+    crate::tokenizer::get(&name)
+        .ok_or_else(|| format!("the model lists the tokenizer `{name}` and gives none"))
+}
+
 /// How the bound model's text encoder pads a prompt ([`TextPad`]).
 pub fn text_pad() -> Result<Option<TextPad>, String> {
     TextPad::of(&meta_value()?)
@@ -759,6 +791,24 @@ mod tests {
         let at_50 = sigma / (1.0 + sigma);
         assert!((Start::UnitVariance.scale(at_50) - 13.158_469 / (1.0 + sigma)).abs() < 1e-6);
         assert_eq!(Start::Sigma.scale(s), s);
+    }
+
+    #[test]
+    fn the_text_readings_tokenizer_is_the_one_stated_else_the_models_only_one() {
+        let names = |n: &[&str]| n.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let two = names(&["tokenizer", "tokenizer_2"]);
+        let read = |meta: Value, names: &[String]| super::text_tokenizer_of(&meta, names);
+        assert_eq!(read(json!({}), &names(&["t5"])), Ok("t5".into()));
+        let why = read(json!({}), &two).unwrap_err();
+        assert!(why.contains("states no `text.tokenizer`"), "{why}");
+        let stated = json!({"text": {"tokenizer": "tokenizer"}});
+        assert_eq!(read(stated, &two), Ok("tokenizer".into()));
+        let why = read(json!({"text": {"tokenizer": "clip"}}), &two).unwrap_err();
+        assert!(why.contains("which the model has not"), "{why}");
+        let why = read(json!({"text": {"tokenizer": 2}}), &two).unwrap_err();
+        assert!(why.contains("a tokenizer's name"), "{why}");
+        let why = read(json!({}), &[]).unwrap_err();
+        assert!(why.contains("no tokenizer"), "{why}");
     }
 
     #[test]

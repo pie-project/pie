@@ -421,7 +421,7 @@ def hunyuan_video(c, kv = dtype.bf16):
             # but masks the pads in its encoder (:247) and as keys in the
             # denoiser's attention (transformer_hunyuan_video.py:1054-1062):
             # read as unpadded.
-            "text": {"max_tokens": 351, "cut": "end", "pad": "none"},
+            "text": {"tokenizer": "tokenizer", "max_tokens": 351, "cut": "end", "pad": "none"},
             # The largest clip it serves, a frame's pixels and its frames,
             # and the documentation that states it.
             # (`enforced`: its release's code refuses a larger one; else it is
