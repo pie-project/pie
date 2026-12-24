@@ -1,5 +1,6 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
+use poem_ir::RouteGroups;
 
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
@@ -8,6 +9,7 @@ use crate::kernels_metal::tensor::{Bank, BankFormat, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
 
+const ROUTER_MAX_GROUPS: u32 = 64;
 const ROUTER_MAX_TOP_K: u32 = 32;
 
 const SELECT_GROUP: u32 = 128;
@@ -160,7 +162,10 @@ pub fn topk_softmax(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "router_topk_f32w_bfloat16" });
+    let entry = dtype_dispatch!(OP, logits.dtype, {
+        Bf16 => "router_topk_f32w_bfloat16",
+        F32 => "router_topk_f32w_float32",
+    });
     debug_assert_eq!(
         logits.width, experts,
         "the router's row is the expert count the statement states"
@@ -249,6 +254,8 @@ pub fn topk_sigmoid(
     )
 }
 
+/// Sigmoid top-k picked by the score plus `bias`, from the best groups of
+/// experts alone where `groups` limits it.
 #[allow(clippy::too_many_arguments)]
 pub fn topk_sigmoid_biased(
     ctx: &Ctx<'_>,
@@ -258,6 +265,7 @@ pub fn topk_sigmoid_biased(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
@@ -271,6 +279,24 @@ pub fn topk_sigmoid_biased(
         Dtype::F32,
         "`{OP}` reads an f32 correction bias"
     );
+    if let Some(g) = groups {
+        let size = experts.checked_div(g.count).unwrap_or(0);
+        if g.count > ROUTER_MAX_GROUPS
+            || size < 2
+            || size * g.count != experts
+            || g.kept.saturating_mul(size) < top_k
+        {
+            return Err(refuse(
+                OP,
+                format!(
+                    "{top_k} of {experts} experts from {} of {} groups: this router reads up to \
+                     {ROUTER_MAX_GROUPS} equal groups of two experts or more, those kept holding \
+                     the fan-out",
+                    g.kept, g.count
+                ),
+            ));
+        }
+    }
     let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
     ctx.fire(
         Fire::at("linear/moe/route.metal", entry).apply(grid),
@@ -283,6 +309,8 @@ pub fn topk_sigmoid_biased(
             top_k.arg(),
             u32::from(renormalize).arg(),
             scaling.arg(),
+            groups.map_or(0, |g| g.count).arg(),
+            groups.map_or(0, |g| g.kept).arg(),
         ],
     )
 }

@@ -33,6 +33,7 @@ mod a_channel_attention_answers_its_host_reference;
 mod a_convolution_answers_its_host_reference;
 mod a_fire_of_several_lanes_meets_only_built_kernels;
 mod a_grid_tap_answers_the_host_reference;
+mod a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host;
 mod a_picture_reads_on_to_its_ceiling;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;

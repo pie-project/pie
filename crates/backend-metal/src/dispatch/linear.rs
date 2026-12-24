@@ -1197,10 +1197,23 @@ impl Run<'_> {
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             // Inkling's: sink experts past the routed top-k, always taken.
-            // A pick limited to its best groups of experts no kernel here takes.
+            // A pick limited to its best groups of experts: by a sigmoid over
+            // corrected scores alone.
             // No kernel here: named at load too (`dispatch::unserved`).
             Linear::MoeRoute {
-                groups: Some(_), ..
+                bias: None,
+                groups: Some(_),
+                ..
+            }
+            | Linear::MoeRoute {
+                score:
+                    poem_ir::RouteScore::Softmax
+                    | poem_ir::RouteScore::SigmoidSink { .. }
+                    | poem_ir::RouteScore::SqrtSoftplus { .. }
+                    | poem_ir::RouteScore::Predict
+                    | poem_ir::RouteScore::Hash { .. },
+                groups: Some(_),
+                ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 ids: None,
@@ -1245,9 +1258,26 @@ impl Run<'_> {
                     self.tensor(*weights)?,
                 )
             }
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => linear::mix_heads::mix_heads(
+                self.ctx(),
+                self.tensor(*act)?,
+                self.tensor(*w)?,
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                self.tensor(*y)?,
+            ),
             // No kernel here: named at load too (`dispatch::unserved`).
             Linear::BatchedMatmul { .. }
-            | Linear::MixHeads { .. }
             | Linear::Matmul {
                 quant: Some(_),
                 logits: false,
@@ -1353,22 +1383,25 @@ impl Run<'_> {
                         scaling,
                         ..
                     },
+                groups,
                 ..
             } => {
-                if self.try_linear_primitive(
-                    "linear.moe_route",
-                    vec![Some(*logits), *bias, None, None, None],
-                    vec![Some(*routes), Some(*weights)],
-                    vec![
-                        poem_ir::BoundAttr::Str("sigmoid".to_owned()),
-                        poem_ir::BoundAttr::U32(*experts),
-                        poem_ir::BoundAttr::U32(*top_k),
-                        poem_ir::BoundAttr::Bool(*renormalize),
-                        poem_ir::BoundAttr::F32(*scaling),
-                        poem_ir::BoundAttr::U32(0),
-                        poem_ir::BoundAttr::U32(0),
-                    ],
-                )? {
+                if groups.is_none()
+                    && self.try_linear_primitive(
+                        "linear.moe_route",
+                        vec![Some(*logits), *bias, None, None, None],
+                        vec![Some(*routes), Some(*weights)],
+                        vec![
+                            poem_ir::BoundAttr::Str("sigmoid".to_owned()),
+                            poem_ir::BoundAttr::U32(*experts),
+                            poem_ir::BoundAttr::U32(*top_k),
+                            poem_ir::BoundAttr::Bool(*renormalize),
+                            poem_ir::BoundAttr::F32(*scaling),
+                            poem_ir::BoundAttr::U32(0),
+                            poem_ir::BoundAttr::U32(0),
+                        ],
+                    )?
+                {
                     return Ok(());
                 }
                 match bias {
@@ -1380,6 +1413,7 @@ impl Run<'_> {
                         *top_k,
                         *renormalize,
                         *scaling,
+                        *groups,
                         self.tensor(*routes)?,
                         self.tensor(*weights)?,
                     ),
