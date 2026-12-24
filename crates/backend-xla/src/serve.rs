@@ -3180,13 +3180,12 @@ impl Shell {
 
             // A kv-less lane's mask is over its attention group's rows, for the group-packed attention.
             let kv_mask = seated.mask.filter(|_| !seated.kv_less);
-            let runs_masked_arm = self.masked.contains(row.class as usize);
             if kv_mask.is_some() && self.masked.is_empty() {
                 return Err(Fault::Maskless { lane: row.source });
             }
             // The mask is per-lane data: a lane stating none reads every key
             // in a masked arm too. One stated where no arm applies it is refused.
-            if kv_mask.is_some() && !runs_masked_arm {
+            if kv_mask.is_some() && !self.applies_mask(lane.word) {
                 return Err(Fault::MaskUnread {
                     lane: row.source,
                     word: lane.word,
@@ -5173,6 +5172,61 @@ impl Shell {
         }
         let (text, sig) = tracer.finish(&extras);
         Ok((text, sig, probed_ids))
+    }
+
+    /// Whether a lane of `word` may state a mask over its keys: an arm its
+    /// class runs applies one. A fire refuses a mask stated elsewhere
+    /// (`Fault::MaskUnread`), so a lane the load makes up asks here first.
+    fn applies_mask(&self, word: u64) -> bool {
+        let classes = &self.compiled.classes;
+        classes
+            .class_of(word & classes.mask)
+            .is_some_and(|class| self.masked.contains(class))
+    }
+
+    /// A word of each class of `keep` that a lane of nothing but its
+    /// switches, and a mask where `masked`, takes: its plainest, of one row
+    /// or of more. A reading that is not the program's default is in it.
+    fn switched_words(
+        &self,
+        one_row: bool,
+        masked: bool,
+        keep: impl Fn(u64, usize) -> bool,
+    ) -> Vec<u64> {
+        let facts = &self.trace().facts;
+        let classes = &self.compiled.classes;
+        let mut seen = poem_ir::ClassSet::default();
+        let mut words = Vec::new();
+        for request in facts.requests() {
+            let states = usize::from(masked) + usize::from(!one_row) + request.switches().len();
+            if request.has_custom_mask() != masked
+                || (request.query_len() == 1) != one_row
+                || request.departures() != states
+            {
+                continue;
+            }
+            let word = facts.word(&request);
+            if let Some(class) = classes.class_of(word & classes.mask)
+                && !seen.contains(class)
+                && keep(word, class)
+            {
+                seen.insert(class);
+                words.push(word);
+            }
+        }
+        words
+    }
+
+    /// The words of the lanes that may state a mask, in every reading that
+    /// applies one ([`Shell::applies_mask`]).
+    fn masked_words(&self, one_row: bool) -> Vec<u64> {
+        self.switched_words(one_row, true, |word, _| self.applies_mask(word))
+    }
+
+    /// The words of the lanes that keep no cache (an encoder's, the memory a
+    /// decoder reads), which take a lane of a fire and no slot of the load.
+    fn kv_less_words(&self) -> Vec<u64> {
+        self.switched_words(true, false, |_, class| !self.kv_classes.contains(class))
     }
 
     /// Refuses media rows this load cannot seat, before anything is staged.
