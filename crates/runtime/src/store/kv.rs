@@ -314,6 +314,8 @@ pub struct KvStore {
     /// The last count of reclaimable cache pages, when it was taken and what
     /// the walk took: see [`Self::reclaimable_cache_pages`].
     reclaimable: std::cell::Cell<Option<(Instant, std::time::Duration, u32)>>,
+    /// Pages came idle or were set aside since that count.
+    idle_moved: std::cell::Cell<bool>,
     /// The same for idle cache below the device: see
     /// [`Self::below_device_cache_pages`].
     #[allow(clippy::type_complexity)]
@@ -625,6 +627,7 @@ impl KvStore {
             left: HashSet::new(),
             persisted: None,
             reclaimable: std::cell::Cell::new(None),
+            idle_moved: std::cell::Cell::new(false),
             below_cached: std::cell::Cell::new(None),
             droppable_below: std::cell::Cell::new(None),
             order: None,
@@ -1351,6 +1354,7 @@ impl KvStore {
             return 0;
         }
         let ids: Vec<PhysicalKvPageId> = pages.into_iter().map(|(_, id)| id).collect();
+        self.idle_moved.set(true);
         let mode = ::engine::wire::UnpinMode::Movable;
         let freed = self.pool.vm_suspend(&ids, mode).len();
         tracing::debug!(target: "pie::kv", pages = freed, "idle cache set aside");
@@ -3139,6 +3143,7 @@ impl KvStore {
         let epoch = self.current_epoch();
         self.recycle_backings(freed, epoch);
         self.retire_idle();
+        self.idle_moved.set(true);
         if pin.outside {
             self.readers -= 1;
             if let Some(signal) = &self.reader_signal {
@@ -3348,6 +3353,7 @@ impl KvStore {
         self.flat.remove(&ws);
         self.vm_suspended.remove(&ws);
         self.scopes.remove(&ws);
+        self.idle_moved.set(true);
         self.note_cached();
     }
 
@@ -4439,13 +4445,20 @@ impl KvStore {
 
     /// Counting walks every cache root and every live reader under the lock
     /// every guest's fire waits on, and the planner, the governor's tick and
-    /// the census each ask: a count stands a second, or fifty times what its
-    /// walk took when that is longer.
+    /// the census each ask: a count stands fifty times what its walk took,
+    /// and up to a second while no page came idle. Past that a full pool
+    /// whose work has ended would read as full, and what a gateway holds
+    /// back from a full pool is what would show it is not.
     pub fn reclaimable_cache_pages(&self) -> u32 {
-        if let Some((at, took, pages)) = self.reclaimable.get()
-            && at.elapsed() < std::time::Duration::from_secs(1).max(took * 50)
-        {
-            return pages;
+        if let Some((at, took, pages)) = self.reclaimable.get() {
+            let stands = if self.idle_moved.get() {
+                took * 50
+            } else {
+                std::time::Duration::from_secs(1).max(took * 50)
+            };
+            if at.elapsed() < stands {
+                return pages;
+            }
         }
         self.reclaimable_cache_pages_now()
     }
@@ -4456,6 +4469,7 @@ impl KvStore {
         let began = Instant::now();
         let pages = self.table.unused_cache_lease_pages();
         self.reclaimable.set(Some((began, began.elapsed(), pages)));
+        self.idle_moved.set(false);
         pages
     }
 

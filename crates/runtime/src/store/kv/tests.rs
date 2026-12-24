@@ -390,6 +390,23 @@ fn a_page_seals_under_a_key_that_names_its_prefix() {
     assert_eq!(seal(&mut store, opaque, 16, &tokens[16..32]), 0);
 }
 
+/// What a released set leaves idle is counted by the next to ask, though a
+/// count was taken a moment before: a pool said to be full past its work has
+/// new work held back from it.
+#[test]
+fn a_set_released_is_counted_reclaimable_at_once() {
+    let mut store = KvStore::new(8, [7u8; 32]);
+    store.set_keeps(true);
+    let asked = |store: &KvStore| {
+        // Past what the last count's own walk makes it stand.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.reclaimable_cache_pages()
+    };
+    assert_eq!(asked(&store), 0);
+    kept_and_gone(&mut store, 1, 3, ProcessId::new_v4());
+    assert_eq!(asked(&store), 3);
+}
+
 fn sealed_and_gone(store: &mut KvStore, tokens: &[u32], owner: ProcessId) {
     store.set_keeps(true);
     let ws = store.create_shared_working_set();
