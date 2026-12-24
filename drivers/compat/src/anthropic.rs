@@ -10,13 +10,14 @@
 //! `tool_use` and `tool_result` blocks and a user's `image` blocks (a
 //! `base64` source, or a `url` one, fetched), `tools` (custom tools with
 //! `input_schema`), `tool_choice` (`auto`/`any`/`tool`/`none`), `thinking`
-//! (`enabled`/`disabled`; off when absent, as the API says),
+//! (`enabled` or `adaptive` on, `disabled` off, another type refused; off
+//! when absent, as the API says),
 //! `stop_sequences`, `temperature`, `top_p`, `top_k`, `max_tokens`
 //! (required), `stream`.
 //!
 //! Refused with 400: an image `url` that is no http(s) URL, document
-//! blocks, built-in tool types, and more than one candidate. `anthropic-version` and
-//! `metadata` are ignored.
+//! blocks, built-in tool types. `anthropic-version` and `metadata` are
+//! ignored, and so is a key this route does not know, as on every route.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -308,14 +309,15 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     if req.tools.is_empty() && req.forces_tool_call() {
         return Err(invalid("tool_choice forces a call but `tools` is empty"));
     }
-    req.thinking = match body
-        .thinking
-        .as_ref()
-        .and_then(|t| t.get("type"))
-        .and_then(Value::as_str)
-    {
-        Some("enabled") => Thinking::Enabled,
-        _ => Thinking::Disabled,
+    req.thinking = match body.thinking.as_ref().and_then(|t| t.get("type")) {
+        None | Some(Value::Null) => Thinking::Disabled,
+        Some(Value::String(t)) if t == "enabled" || t == "adaptive" => Thinking::Enabled,
+        Some(Value::String(t)) if t == "disabled" => Thinking::Disabled,
+        Some(other) => {
+            return Err(invalid(format!(
+                "`thinking.type` is `enabled`, `adaptive` or `disabled`, not {other}"
+            )));
+        }
     };
     if let Some(t) = body.temperature {
         req.sampling.temperature = t;

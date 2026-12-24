@@ -3,8 +3,8 @@
 //! `stream_format`, and `language` (not OpenAI's: the language spoken,
 //! where the model is told one) and `seed` (not OpenAI's: the seed of its
 //! draws, as a response's `x-seed` answered it, to speak it again). A field
-//! OpenAI documents and this driver cannot honour is refused by name, never
-//! ignored.
+//! OpenAI documents and this driver cannot honour is refused by name; a key
+//! it does not know is passed over, as on every route.
 
 use compat::ApiError;
 use serde::Deserialize;
