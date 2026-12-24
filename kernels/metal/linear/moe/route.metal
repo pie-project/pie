@@ -124,7 +124,9 @@ template <typename T, typename W, bool SCALED>
       const device itype*,                                         \
       const constant uint&, const constant uint&,                  \
       const constant uint&, const constant uint&,                  \
-      uint3, uint, uint, uint3, uint3);                            \
+      uint3, uint, uint, uint3, uint3);
+
+#define instantiate_router_topk_scaled(name, itype, wtype)         \
   template [[host_name("router_topk_scaled_" #name)]]              \
   [[kernel]] void router_topk<itype, wtype, true>(                 \
       const device itype*, device int*, device wtype*,             \
@@ -135,6 +137,7 @@ template <typename T, typename W, bool SCALED>
 
 instantiate_router_topk(f32w_bfloat16, bfloat, float)
 instantiate_router_topk(f32w_float32, float, float)
+instantiate_router_topk_scaled(f32w_bfloat16, bfloat, float)
 
 inline float router_sigmoid(float x) {
   return 1.0f / (1.0f + metal::exp(-x));

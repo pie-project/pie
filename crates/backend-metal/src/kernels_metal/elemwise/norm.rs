@@ -449,7 +449,13 @@ pub fn rmsnorm_grouped(
             ),
         ));
     }
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "rms_grouped_row_bfloat16" });
+    let entry = planes(
+        OP,
+        x,
+        &[weight],
+        "rms_grouped_row_bfloat16",
+        "rms_grouped_row_bfloat16_f32",
+    )?;
     let grid = rms_grid(OP, x.width, axis, x.rows)?;
     ctx.fire(
         Fire::at("elemwise/norm.metal", entry).apply(grid),

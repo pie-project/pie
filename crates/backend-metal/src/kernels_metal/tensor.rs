@@ -295,8 +295,8 @@ impl Bank {
 
     /// The format of this bank's codes, by its planes: zero points make it
     /// affine, tensor scales NVFP4; e8m0 exponents a 32 make it MXFP4 at four
-    /// bits and MXFP8 at eight; f32 factors a 128 make it block FP8. `None` for a bank of no format the routed
-    /// kernels read.
+    /// bits and MXFP8 at eight; f32 factors a 128 make it block FP8. `None` for a
+    /// bank of no format the routed kernels read.
     #[must_use]
     pub fn format(&self) -> Option<BankFormat> {
         let exponents = matches!(self.scales.dtype, Dtype::E8m0 | Dtype::U8);
