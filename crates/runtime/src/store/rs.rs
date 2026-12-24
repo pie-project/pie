@@ -1979,9 +1979,9 @@ impl RsStore {
     }
 
     /// Gives back the device room of the checkpoints of `keys` their rows
-    /// let on the host, which no live set and no fire on its way reads, and keeps them: the shard
-    /// moves them down as it wants their place, or drops them and says so.
-    /// Answers the slots whose room went back.
+    /// let on the host, which no live set and no fire on its way reads, and
+    /// keeps them: the shard moves them down as it wants their place, or
+    /// drops them and says so. Answers the slots whose room went back.
     fn set_aside(&mut self, of: &[Hash256], live: &HashSet<RsSlotId>, keys: &impl Keys) -> usize {
         if !self.is_vm_attached() || !keys.cache_may_go_below() {
             return 0;

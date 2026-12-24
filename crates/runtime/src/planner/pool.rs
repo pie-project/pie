@@ -1287,11 +1287,11 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = chunks;
         None
     }
-    /// Idle cache a `retention/tiers` row keeps off the device, to move
-    /// down now.
     /// States which idle cache its rows let on the host, to an engine that
     /// moves it there itself; nothing where the stores move it.
     fn restate_movable(&self) {}
+    /// Idle cache a `retention/tiers` row keeps off the device, to move
+    /// down now.
     fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn>;
     /// Idle cache a `retention/tiers` row allows nowhere it is, dropped now.
     fn drop_disallowed(&self) -> usize;
