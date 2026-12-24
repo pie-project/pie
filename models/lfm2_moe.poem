@@ -17,6 +17,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
 load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/sizes.poem", "sized", "published")
+load("./lib/text_tokenizers.poem", "LLAMA3_SPLIT_REGEX")
 
 # LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
 # and its added tokens after them, the last at 125016.
@@ -35,10 +36,11 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # LFM2's: byte-level BPE over 64400 ids, its specials first, a text begun
-# with `<|startoftext|>` (LFM2.5's file adds nothing). Two of its added
-# tokens are words, which a request's text spells as any other.
+# with `<|startoftext|>` (LFM2.5's file adds nothing), split as Llama 3's. Two
+# of its added tokens are words, which a request's text spells as any other.
 LFM2_TOKENIZER = tokenizer.byte_bpe(
     vocab = 64400,
+    split = LLAMA3_SPLIT_REGEX,
     specials = {
         "<|pad|>": 0,
         "<|startoftext|>": 1,
@@ -144,7 +146,10 @@ def lfm2_moe(c, layers = None, experts = None):
     # head tied to it), which that export holds at 6 bits, is held at 8 under
     # a narrower target.
     def precisions(target):
-        return {"router": compute(target), "table": at_least_8_bits(target)}
+        held = {"table": at_least_8_bits(target)}
+        if c.dense_layers < layers:
+            held["router"] = compute(target)
+        return held
 
     return program(s, forward, precisions = precisions, meta = published(c))
 
@@ -165,6 +170,26 @@ SIZES = {
         experts = 32,
         top_k = 4,
         moe_inter = 1792,
+        scaling = 1.0,
+        theta = 1000000.0,
+        eps = 1e-5,
+        tokenizer = LFM2_TOKENIZER,
+    ),
+    # LiquidAI/LFM2-1.2B: the same graph with every layer dense.
+    "1p2b": struct(
+        layers = 16,
+        vocab = 65536,
+        hidden = 2048,
+        q_heads = 32,
+        kv_heads = 8,
+        head_dim = 64,
+        attn_layers = [2, 5, 8, 10, 12, 14],
+        conv_width = 3,
+        dense_layers = 16,
+        dense_inter = 8192,
+        experts = 0,
+        top_k = 0,
+        moe_inter = 0,
         scaling = 1.0,
         theta = 1000000.0,
         eps = 1e-5,
@@ -194,7 +219,7 @@ SIZES = {
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"24b_a2b": "lfm25", "8b_a1b": "lfm2"}
+FORMATS = {"1p2b": "lfm2", "24b_a2b": "lfm25", "8b_a1b": "lfm2"}
 
 def config(size = "8b_a1b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
