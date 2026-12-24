@@ -371,8 +371,8 @@ impl fmt::Display for Fault {
                 what,
             } => write!(
                 f,
-                "instance {instance}, attached over lanes {}..{}, states {what} in its \
-                 `embed_tokens` port",
+                "{what}, in the `embed_tokens` port of instance {instance}, attached over \
+                 lanes {}..{}",
                 lanes.start, lanes.end
             ),
             Self::Adapterless { lane } => write!(

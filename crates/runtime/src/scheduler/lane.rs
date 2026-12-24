@@ -2982,4 +2982,73 @@ mod refused_for_room_tests {
         first.2.reject_unsubmitted("cancelled");
         assert!(refused.behind(&[fire(set, 2)]).is_none());
     }
+
+    /// A step of three requests' lanes, the middle one refused by the
+    /// engine (a token past the vocabulary): its request fails alone, by
+    /// the lane's name and as its own to change (the code a route answers
+    /// 400 for leads the reason), and the other two go to the engine again,
+    /// as they were, nothing of them run.
+    #[test]
+    fn a_refused_lane_fails_its_own_request_alone() {
+        let lane = |token: u32| ::engine::Lane {
+            tokens: vec![token],
+            ..::engine::Lane::default()
+        };
+        let step = ::engine::Step {
+            lanes: vec![lane(5), lane(200_000), lane(7)],
+            ..::engine::Step::default()
+        };
+        let completions: Vec<_> = (1..=3)
+            .map(|id| crate::engine::WorkItemCompletion::new(id, 0))
+            .collect();
+        let mut steps = vec![crate::engine::StepFire {
+            submission: step.clone(),
+            terminal_cells: Vec::new(),
+            completions: completions.clone(),
+            member_lanes: vec![0, 1, 2, 3],
+            instances: (1..=3).map(::engine::InstanceId).collect(),
+            fire_stamps: Vec::new(),
+            pipelines: Vec::new(),
+            lane_sets: Vec::new(),
+            shapes: None,
+        }];
+        let what = ::engine::ports::out_of_range(&[200_000], 151_936).expect("past the table");
+        let reason = format!("{what}, of instance 2");
+        let refused = [::engine::LaneFault {
+            lane: 1,
+            instance: Some(::engine::InstanceId(2)),
+            reason: reason.clone(),
+        }];
+        let again = super::refuse_lanes(&mut steps, 0, vec![step], &refused).expect("refused");
+        assert_eq!(again.len(), 1);
+        let tokens: Vec<u32> = again[0]
+            .lanes
+            .iter()
+            .flat_map(|l| l.tokens.clone())
+            .collect();
+        assert_eq!(tokens, [5, 7], "the other two lanes go again");
+        assert_eq!(
+            steps[0].instances,
+            [::engine::InstanceId(1), ::engine::InstanceId(3)]
+        );
+        assert!(!completions[0].is_settled() && !completions[2].is_settled());
+        assert!(
+            completions[1].is_settled(),
+            "the refused request is answered"
+        );
+        let mut refused = std::pin::pin!(completions[1].clone());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(Err(why)) = std::future::Future::poll(refused.as_mut(), &mut cx)
+        else {
+            panic!("the refused request failed");
+        };
+        let why = format!("{why:#}");
+        assert!(
+            why.contains(&format!(
+                "engine: lane 1 refused: [{}] token 200000",
+                ::engine::REQUEST_REFUSED
+            )),
+            "{why}"
+        );
+    }
 }
