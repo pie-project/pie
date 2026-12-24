@@ -18,6 +18,7 @@
 //! chunks one convolution pass takes (at most the model's
 //! `meta.audio.chunks_a_pass` and what its stem seats, else 1).
 
+pub mod align;
 pub mod attended;
 pub mod cap;
 pub mod ctc;
@@ -114,6 +115,28 @@ async fn answer(
             )
         })?),
     };
+    if ask.words && !program.times_words() {
+        return Err(ApiError::openai(
+            "this model times no words: only segment",
+            Some("timestamp_granularities"),
+        ));
+    }
+    if let Some(mode) = &ask.mode
+        && !program.modes().contains(&mode.as_str())
+    {
+        let modes = match program.modes()[..] {
+            [] => "it writes a transcript one way".to_string(),
+            ref modes => format!("it is one of {}", modes.join(", ")),
+        };
+        return Err(ApiError::openai(
+            format!("`{mode}` is no transcript_mode of this model: {modes}"),
+            Some("transcript_mode"),
+        ));
+    }
+    let wanted = transcriber::Wanted {
+        mode: ask.mode.as_deref(),
+        words: ask.words,
+    };
     let duration = clip.seconds();
     let seed = seed();
     let context = ask.prompt.as_deref().unwrap_or_default();
@@ -130,7 +153,10 @@ async fn answer(
         duration,
         tokens: heard.tokens,
         temperature: ask.temperature,
+        segments: ask.segments,
+        words: ask.words.then_some(heard.words),
     };
+    let a_second = f64::from(clip.length()) / duration.max(f64::MIN_POSITIVE);
     // Each piece of the clip heard on its own, the whole where it is one.
     let hear = async |live: bool, on_text: &mut dyn FnMut(&str)| -> Result<Hearing, String> {
         let whole = 0..clip.length() as usize;
@@ -151,13 +177,20 @@ async fn answer(
             async |piece: Range<usize>, say: &mut dyn FnMut(&str)| {
                 if piece == whole {
                     return program
-                        .transcribe(&clip, language, context, sampling, say)
+                        .transcribe(&clip, language, context, wanted, sampling, say)
                         .await;
                 }
                 let audio = clip.piece(piece.start as u32, piece.len() as u32)?;
-                program
-                    .transcribe(&audio, language, context, sampling, say)
-                    .await
+                let mut heard = program
+                    .transcribe(&audio, language, context, wanted, sampling, say)
+                    .await?;
+                // Its words' times are of the whole clip.
+                let before = piece.start as f64 / a_second;
+                for word in &mut heard.words {
+                    word.start += before;
+                    word.end += before;
+                }
+                Ok(heard)
             },
             |piece, capped| match &span {
                 Some(span) => span.halves(piece, capped, read),
@@ -169,7 +202,6 @@ async fn answer(
     };
     // A piece kept short of its audio is said, on stderr (the worker's log,
     // under the request) and, where the headers are yet to go, in one.
-    let a_second = f64::from(clip.length()) / duration.max(f64::MIN_POSITIVE);
     let said_cut = |cuts: &[Cut]| -> Option<String> {
         let value = format::cut(cuts, a_second)?;
         eprintln!("{}: {value}", format::CUT);
@@ -294,19 +326,16 @@ async fn hear_all(
             all = Some(heard);
             continue;
         };
-        // A piece's transcript follows the last's past a space.
         if !said.is_empty() {
-            if !all.text.is_empty() {
-                on_text(" ");
-            }
+            on_text(between(&all.text, &said));
             on_text(&said);
         }
         if !heard.text.is_empty() {
-            if !all.text.is_empty() {
-                all.text.push(' ');
-            }
+            let space = between(&all.text, &heard.text);
+            all.text.push_str(space);
             all.text.push_str(&heard.text);
         }
+        all.words.extend(heard.words);
         all.language = all.language.take().or(heard.language);
         all.tokens.extend(heard.tokens);
         all.capped |= heard.capped;
@@ -316,6 +345,19 @@ async fn hear_all(
         cuts,
         live: false,
     })
+}
+
+/// What parts a piece's transcript from the one before it: a space, but
+/// where there is none or its script writes none.
+fn between(before: &str, after: &str) -> &'static str {
+    let unspaced = |c: Option<char>| {
+        c.is_some_and(|c| {
+            align::unspaced(c) || matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
+        })
+    };
+    let joined = before.is_empty()
+        || unspaced(before.chars().next_back()) && unspaced(after.trim_start().chars().next());
+    if joined { "" } else { " " }
 }
 
 /// A seed for a request's draws.
@@ -404,6 +446,7 @@ mod tests {
             language: None,
             text: text.to_string(),
             tokens: vec![0; text.split(' ').count()],
+            words: Vec::new(),
             capped,
         }
     }

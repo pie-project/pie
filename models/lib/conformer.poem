@@ -28,9 +28,12 @@ def subsampled(frames):
         frames = (frames + 3 - 3) // 2 + 1
     return frames
 
-def subsampler(c, names = CONVS, causal = False, seconds = None):
+def relu(x):
+    return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
+
+def subsampler(c, names = CONVS, causal = False, seconds = None, act = relu):
     """Three stride-2 3x3 convolutions (the last two depthwise, each followed
-    by a pointwise one), ReLUs between, then each time step's channels by
+    by a pointwise one), `act` between, then each time step's channels by
     band projected to the encoder's width. A clip's grid is its mel bands
     by its frames. `names` the fields of the five convolutions; `causal`
     pads both axes 2 before and 1 after, as NeMo's streaming models do
@@ -52,21 +55,18 @@ def subsampler(c, names = CONVS, causal = False, seconds = None):
     }
     s = struct(**fields)
 
-    def relu(x):
-        return x.cast(dtype.f32).max(fill_like(x, 0.0)).cast(dtype.bf16)
-
     def forward(s, arm):
         grid = arm.grid()
         most_mel = most(seconds * FRAMES_A_SECOND * c.mels) if seconds != None else None
         x = arm.input("mel", dtype.bf16, "voxel", 1, rows = most_mel)
         x, grid = getattr(s, first)(x, grid, s_strided)
-        x = relu(x)
+        x = act(x)
         x, grid = getattr(s, dw0)(x, grid, s_dw)
         x, grid = getattr(s, pw0)(x, grid, s_pw)
-        x = relu(x)
+        x = act(x)
         x, grid = getattr(s, dw1)(x, grid, s_dw)
         x, grid = getattr(s, pw1)(x, grid, s_pw)
-        x = relu(x)
+        x = act(x)
         x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.sub_bands, 1])
         y = s.out(x)
         output("features", y, grid = grid)
@@ -116,16 +116,17 @@ def conformer_ffn(dim, ffn, eps, biased):
 
     return module(s, forward)
 
-def conformer_conv(dim, kernel, eps, biased, norm, causal):
-    """Pointwise GLU, a depthwise `kernel` convolution (centred, or `causal`
-    with zeros before), a BatchNorm (`norm = "batch"`, its running variance
-    read as a reciprocal root) or a LayerNorm, SiLU and a pointwise one."""
+def conformer_conv(dim, kernel, eps, biased, norm, causal, before = layernorm):
+    """`before` (a norm of `dim` columns), a pointwise GLU, a depthwise
+    `kernel` convolution (centred, or `causal` with zeros before), a
+    BatchNorm (`norm = "batch"`, its running variance read as a reciprocal
+    root) or a LayerNorm, SiLU and a pointwise one."""
     if causal:
         shape_dw = conv([1, kernel], [1, 1], [0, kernel - 1], pad_back = [0, 0, 0], depthwise = True)
     else:
         shape_dw = conv([1, kernel], [1, 1], [0, kernel // 2], depthwise = True)
     fields = dict(
-        norm = layernorm(dim, eps = eps),
+        norm = before(dim, eps = eps),
         pw1 = linear(dim, 2 * dim, bias = biased or None, group = "proj"),
         dw = conv3d(1, dim, kernel, bias = dtype.f32 if biased else False),
     )

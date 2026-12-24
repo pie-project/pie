@@ -1,8 +1,10 @@
 //! OpenAI's transcription and translation requests, read from their
 //! `multipart/form-data` bodies: `file`, `model`, `language` (transcriptions
 //! only), `prompt`, `response_format`, `temperature`,
-//! `timestamp_granularities[]` and `stream`. A field OpenAI documents and
-//! this driver cannot honour is refused by name, never ignored.
+//! `timestamp_granularities[]` and `stream`; and `transcript_mode`, for a
+//! model that writes a transcript more than one way. A field OpenAI
+//! documents and this driver cannot honour is refused by name, never
+//! ignored.
 
 use compat::ApiError;
 use compat::multipart::{Form, Part, Source};
@@ -69,6 +71,11 @@ pub struct Transcription {
     pub format: Format,
     pub temperature: f32,
     pub stream: bool,
+    /// The way the transcript is written, by the model's name for it.
+    pub mode: Option<String>,
+    /// What `verbose_json` times: segments, unless only words are asked.
+    pub segments: bool,
+    pub words: bool,
 }
 
 /// The request of `task` in `body`, a form of `content_type`.
@@ -124,6 +131,7 @@ pub fn parse<S: Source + ?Sized>(
             Some("stream"),
         ));
     }
+    let (mut segments, mut words) = (false, false);
     for granularity in form
         .all("timestamp_granularities[]")
         .chain(form.all("timestamp_granularities"))
@@ -132,16 +140,11 @@ pub fn parse<S: Source + ?Sized>(
             .text_of(granularity)
             .map_err(|e| ApiError::openai(e.0, Some("timestamp_granularities")))?;
         match name.trim() {
-            "segment" if format == Format::VerboseJson => {}
-            "segment" | "word" if format != Format::VerboseJson => {
+            "segment" if format == Format::VerboseJson => segments = true,
+            "word" if format == Format::VerboseJson => words = true,
+            "segment" | "word" => {
                 return Err(ApiError::openai(
                     "timestamp_granularities asks for response_format verbose_json",
-                    Some("timestamp_granularities"),
-                ));
-            }
-            "word" => {
-                return Err(ApiError::openai(
-                    "word timestamps are not read here: only segment",
                     Some("timestamp_granularities"),
                 ));
             }
@@ -166,6 +169,9 @@ pub fn parse<S: Source + ?Sized>(
         format,
         temperature,
         stream,
+        mode: text("transcript_mode")?,
+        segments: segments || !words,
+        words,
     })
 }
 
@@ -213,6 +219,7 @@ mod tests {
         assert_eq!(req.format, Format::VerboseJson);
         assert_eq!(req.temperature, 0.2);
         assert!(!req.stream);
+        assert!(req.segments && !req.words);
     }
 
     #[test]
@@ -234,12 +241,6 @@ mod tests {
             refused(&[("file", "x"), ("timestamp_granularities[]", "segment")]).param(),
             Some("timestamp_granularities")
         );
-        let word = refused(&[
-            ("file", "x"),
-            ("response_format", "verbose_json"),
-            ("timestamp_granularities[]", "word"),
-        ]);
-        assert!(word.message().contains("word timestamps"));
         assert_eq!(
             refused(&[
                 ("file", "x"),

@@ -600,14 +600,13 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     } else {
         sequence_children(normalizer, "normalizers")?
     };
-    let first = normalizers.first().copied();
-    let before_marker = match first.filter(|n| node_type(n) == "Precompiled") {
-        Some(precompiled) => {
-            normalizers.remove(0);
-            crate::normalize::steps_of(Some(precompiled))?
-        }
-        None => Vec::new(),
-    };
+    // What comes before the marker's `[Prepend?, Replace]` is steps of its own.
+    let last = normalizers.len().saturating_sub(1);
+    let prepends = last > 0 && node_type(normalizers[last - 1]) == "Prepend";
+    let mut before_marker = Vec::new();
+    for step in normalizers.drain(..last - usize::from(prepends)) {
+        before_marker.extend(crate::normalize::steps_of(Some(step))?);
+    }
 
     let (dummy_prefix, replace_node) = if normalizers.len() == 2 {
         ensure!(
@@ -631,7 +630,7 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     } else if normalizers.len() == 1 && node_type(normalizers[0]) == "Replace" {
         (DummyPrefix::None, normalizers[0])
     } else {
-        bail!("sentencepiece normalizer must be [Precompiled?, Prepend?, Replace]");
+        bail!("sentencepiece normalizer must end in [Prepend?, Replace]");
     };
 
     let normalizer_from =

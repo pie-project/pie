@@ -161,6 +161,29 @@ fn gemma_byte_fallback_profile_is_exact() {
 
     let pie: Tokenizer = tokenizer.to_string().parse().unwrap();
     assert_eq!(pie.decode(&[0xE5 + 6, 0x8F + 6], Specials::Keep), "��");
+
+    // Steps of its own before the marker's: punctuation dropped, then what
+    // whitespace it leaves at the ends.
+    let mut cleaned = llama2_json();
+    let steps = cleaned["normalizer"]["normalizers"].as_array_mut().unwrap();
+    let dropped = json!({"type": "Replace", "pattern": {"Regex": "[\\p{P}&&[^.]]"}, "content": ""});
+    steps.insert(0, dropped);
+    steps.insert(
+        1,
+        json!({"type": "Strip", "strip_left": true, "strip_right": true}),
+    );
+    assert_exact(&cleaned, &["a, b", "- a b !", "?"]);
+
+    // An id no token names spells nothing, as read and as stored.
+    let vocab = cleaned["model"]["vocab"].as_object_mut().unwrap();
+    let last = vocab.len();
+    vocab.insert("zz".to_string(), json!(last + 1));
+    let holed: Tokenizer = cleaned.to_string().parse().unwrap();
+    let back = Tokenizer::from_canonical(&holed.to_canonical().unwrap()).unwrap();
+    for tokenizer in [&holed, &back] {
+        assert_eq!(tokenizer.vocab_size(), last + 2);
+        assert_eq!(tokenizer.decode(&[last as u32], Specials::Keep), "");
+    }
 }
 
 /// A SentencePiece BPE holding no byte pieces (NeMo's ASR vocabularies).

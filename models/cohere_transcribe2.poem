@@ -1,0 +1,363 @@
+# The Cohere Transcribe 2 family (`CohereLabs/cohere-transcribe-2.0` and
+# `-2.0-nano`): `def model(size, ...)` is the program its arguments name
+# (`-a size=2b`), `cohere_transcribe2(c)` the model of dimensions `c`, read
+# onto by `importers/cohere_transcribe2.poem`. A Conformer audio encoder (the
+# first generation's 8x subsampling with SiLUs, then Macaron SwiGLUs, rotary
+# self-attention with q and k normed per head and a GLU depthwise k=9
+# convolution with BatchNorm, each behind an RMSNorm) and a pre-RMSNorm
+# decoder: rotary grouped-query self-attention, cross-attention over the
+# encoder's rows (the stream `memory`) and a SwiGLU, its head its token
+# table. Four readings: `audio.conv` over a clip's log-mel, `audio.encode`,
+# `decode` and `align`.
+#
+# The encoder also writes what its transcripts are timed by: each row's
+# scores of the alignment vocabulary (`words`, a CTC head over one of its
+# layers), and each log-mel frame's row of another (`near`), which `align`
+# reads beside the log-mel to score a word's start and end at every frame.
+#
+# The projections are the group `proj`; the subsampler's and the encoder's
+# own projections, the token table and the alignment heads `dense`, which an
+# import to a quantized target keeps at the compute dtype.
+
+load("./cohere_transcribe.poem", "LANGUAGES", "NAMES", _FIRST_SPECIALS = "SPECIALS")
+load("./lib/attn.poem", "attend")
+load("./lib/conformer.poem", "FRAMES_A_SECOND", "conformer_conv", "nemo_hearing", "subsampled", "subsampler")
+load("./lib/elemwise.poem", "residual_add")
+load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/sizes.poem", "sized")
+load("./lib/vae.poem", "group_norm")
+
+# The first generation's tokenizer, and the specials this one adds: no
+# language stated, and the two ways a transcript is written.
+SPECIALS = dict(_FIRST_SPECIALS, **{
+    "<|unklang|>": 21,
+    "<|verbatim|>": 221,
+    "<|clean|>": 222,
+})
+
+# The log-mel frames an encoder's row spans.
+SPAN = 8
+
+def encoder_layer(c):
+    dim = c.enc_dim
+    hd = dim // c.enc_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm_ff1 = rmsnorm(dim, eps = c.eps),
+        ff1 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+        norm_attn = rmsnorm(dim, eps = c.eps),
+        q = linear(dim, dim, group = "proj"),
+        k = linear(dim, dim, group = "proj"),
+        v = linear(dim, dim, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        out = linear(dim, dim, bias = True, group = "proj"),
+        conv = conformer_conv(dim, c.conv_kernel, c.eps, True, "batch", False, before = rmsnorm),
+        norm_ff2 = rmsnorm(dim, eps = c.eps),
+        ff2 = swiglu(dim, c.enc_ffn, bias = True, group = "proj"),
+    )
+
+    def forward(s, y, clip):
+        y = residual_add(ops.elemwise.scale(0.5, s.ff1(s.norm_ff1(y))), y)
+        n = s.norm_attn(y)
+        q, k = ops.elemwise.rope(s.q_norm(s.q(n)), clip.positions, hd, c.theta, rotary.full(), k = s.k_norm(s.k(n)))
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(q, clip.perm),
+            ops.gather.pack_rows(k, clip.perm),
+            ops.gather.pack_rows(s.v(n), clip.perm),
+            clip.csr,
+            clip.csr,
+            hd,
+            sm_scale,
+            unmasked(),
+        )
+        y = residual_add(s.out(ops.gather.unpack_rows(o, clip.perm)), y)
+        # The convolution slides over the clip's grid, the attention over its rows.
+        h = s.conv(ops.conv.unpatchify(y, clip.tgrid, [1, 1, 1], clip.grid), clip.grid)
+        y = residual_add(ops.conv.patchify(h, clip.grid, [1, 1, 1], clip.tgrid), y)
+        return residual_add(ops.elemwise.scale(0.5, s.ff2(s.norm_ff2(y))), y)
+
+    return module(s, forward)
+
+def encoder(c):
+    s = struct(
+        layers = [encoder_layer(c) for _ in range(c.enc_layers)],
+        norm = rmsnorm(c.enc_dim, eps = c.eps),
+        proj = linear(c.enc_dim, c.dec_dim, group = "dense"),
+        words = linear(c.enc_dim, c.align_classes, bias = True, group = "dense"),
+        # A row's frames' rows side by side: one projection's, each frame's
+        # offset its bias.
+        near = linear(c.enc_dim, c.align_dim, bias = True, group = "dense"),
+        near_at = weight([SPAN * c.align_dim]),
+    )
+
+    def forward(s, arm):
+        x = arm.input("rows", dtype.bf16, "voxel", c.enc_dim, rows = most(subsampled(c.largest * FRAMES_A_SECOND)))
+        grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
+        clip = struct(
+            grid = grid,
+            tgrid = tgrid,
+            positions = arm.positions(),
+            perm = arm.row_permutation(),
+            csr = arm.lane_indptr(),
+        )
+        y = ops.conv.patchify(x, grid, [1, 1, 1], tgrid)
+        for l, layer in enumerate(s.layers):
+            y = layer(y, clip)
+            if l == c.words_layer:
+                output("words", s.words(y))
+            if l == c.near_layer:
+                near = s.near(y)
+                output("near", ops.gather.concat_cols([near] * SPAN).cast(dtype.f32) + s.near_at)
+        output("hidden", s.proj(s.norm(y)))
+
+    return module(s, forward)
+
+def edge_block(c, dilation):
+    dim, taps = c.align_dim, c.align_kernel
+    shape = conv([taps, 1, 1], [1, 1, 1], [dilation * (taps // 2), 0, 0], dilation = dilation)
+    s = struct(
+        norm = group_norm(dim, 1, 1e-5),
+        conv = conv3d(dim, dim, taps, bias = dtype.f32),
+        out = linear(dim, dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, x, grid):
+        h = s.conv(s.norm(x, grid), grid, shape)[0]
+        return residual_add(s.out(ops.elemwise.gelu(h, False)), x)
+
+    return module(s, forward)
+
+def edges(c):
+    """Each log-mel frame's scores of a word's start and its end (`edges`),
+    over the `sum` of the clip's log-mel, read alone first (`heard`), and the
+    encoder's rows of its frames."""
+    dim, taps = c.align_dim, c.align_mel_kernel
+    s = struct(
+        mel = conv3d(c.mels, dim, taps, bias = dtype.f32),
+        blocks = [edge_block(c, d) for d in c.align_dilations],
+        out = linear(dim, 2, bias = True, group = "dense"),
+    )
+
+    def forward(s, mel, arm):
+        frames = most(c.largest * FRAMES_A_SECOND)
+        heard = mel.input("mel", dtype.bf16, "voxel", c.mels, rows = frames)
+        heard, _ = s.mel(heard, mel.grid(), conv([taps, 1, 1], [1, 1, 1], [taps // 2, 0, 0]))
+        output("heard", heard, grid = mel.grid())
+        grid = arm.grid()
+        x = arm.input("sum", dtype.bf16, "voxel", dim, rows = frames)
+        for block in s.blocks:
+            x = block(x, grid)
+        output("edges", s.out(x), grid = grid)
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    dim, hd = c.dec_dim, c.head_dim
+    wide = c.dec_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        self_norm = rmsnorm(dim, eps = c.eps),
+        self_q = linear(dim, wide, group = "proj"),
+        self_k = linear(dim, c.kv_heads * hd, group = "proj"),
+        self_v = linear(dim, c.kv_heads * hd, group = "proj"),
+        self_o = linear(wide, dim, group = "proj"),
+        self_q_norm = rmsnorm_head(hd, eps = c.eps),
+        self_k_norm = rmsnorm_head(hd, eps = c.eps),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
+        cross_norm = rmsnorm(dim, eps = c.eps),
+        cross_q = linear(dim, wide, group = "proj"),
+        cross_k = linear(dim, wide, group = "proj"),
+        cross_v = linear(dim, wide, group = "proj"),
+        cross_o = linear(wide, dim, group = "proj"),
+        cross_q_norm = rmsnorm_head(hd, eps = c.eps),
+        cross_k_norm = rmsnorm_head(hd, eps = c.eps),
+        ffn_norm = rmsnorm(dim, eps = c.eps),
+        ffn = swiglu(dim, c.dec_ffn, group = "proj"),
+    )
+
+    def forward(s, y, dec_arm, positions, mem, dec_g, mem_g):
+        n = s.self_norm(y)
+        q, k = ops.elemwise.rope(s.self_q_norm(s.self_q(n)), positions, hd, c.theta, rotary.full(), k = s.self_k_norm(s.self_k(n)))
+        ops.attn.kv_append(k, s.self_v(n), s.kv)
+        o = attend(q, dec_arm, s.kv, c.dec_heads, c.kv_heads, hd, sm_scale, mask = True)
+        y = residual_add(s.self_o(o), y)
+
+        n = s.cross_norm(y)
+        o = ops.attn.ragged(
+            ops.gather.pack_rows(s.cross_q_norm(s.cross_q(n)), dec_g.perm),
+            ops.gather.pack_rows(s.cross_k_norm(s.cross_k(mem)), mem_g.perm),
+            ops.gather.pack_rows(s.cross_v(mem), mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(o, dec_g.perm)), y)
+        return residual_add(s.ffn(s.ffn_norm(y)), y)
+
+    return module(s, forward)
+
+def decoder(c):
+    s = struct(
+        tok_embed = embed(c.vocab, c.dec_dim, group = "dense"),
+        layers = [decoder_layer(c) for _ in range(c.dec_layers)],
+        norm = rmsnorm(c.dec_dim, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", c.dec_dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+        positions = dec_arm.positions()
+        y = s.tok_embed(dec_arm.tokens())
+        for layer in s.layers:
+            y = layer(y, dec_arm, positions, mem, dec_g, mem_g)
+        x = ops.gather.rows(s.norm(y), dec_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.tok_embed))
+
+    return module(s, forward)
+
+def cohere_transcribe2(c):
+    """The Cohere Transcribe 2 model of dimensions `c`."""
+    s = struct(
+        conv = subsampler(c, names = NAMES, seconds = c.largest, act = ops.elemwise.silu),
+        encoder = encoder(c),
+        decoder = decoder(c),
+        edges = edges(c),
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = c.vocab, prepend = "always", unk_id = 0, specials = SPECIALS),
+        # The alignment vocabulary's pieces, its ids the classes of `words`.
+        words_tokenizer = tokenizer.sentencepiece_bpe(vocab = c.align_classes, prepend = "always", unk_id = 0, specials = {"<unk>": 0}),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode", "align.mel", "align"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+        s.edges(reading("align.mel"), reading("align"))
+
+    def precisions(target):
+        return {"dense": compute(target)}
+
+    # The release's `chat_template.jinja`, past the decoder's start: the
+    # piece of a lone space, which no text encodes to, so its id.
+    prompt = [13764, "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "{mode}", "{language}"]
+
+    # Its `generation_config.json`: `"max_length": 512`, the prompt's
+    # tokens among them.
+    cap = 512 - len(prompt)
+
+    # The encoder's rows (the memory) and the decoder's tokens each fill a
+    # set of their own, and the context holds the larger.
+    meta = {
+        "context": max(subsampled(c.largest * FRAMES_A_SECOND), len(prompt) + cap + 1),
+        "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
+        "transcribe": {
+            "tokenizer": "tokenizer",
+            "prompt": prompt,
+            "stops": ["<|endoftext|>"],
+            "cap": {"most": cap},
+            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in LANGUAGES.items()},
+            # Said where a request states no language: the model hears it,
+            # and does not name it.
+            "any_language": "<|unklang|>",
+            "modes": {"verbatim": "<|verbatim|>", "clean": "<|clean|>"},
+            "default_mode": "verbatim",
+        },
+        # How a transcript's words are timed: the release's
+        # `processor_config.json` and `align_word_timestamps`.
+        "align": {
+            "mel": "align.mel",
+            "reading": "align",
+            "tokenizer": "words_tokenizer",
+            "span": SPAN,
+            "blank": c.align_classes - 1,
+            # The languages timed a token at a time, written without spaces.
+            "unspaced": ["ja", "zh"],
+            "window": 48,
+            "penalty": 0.05,
+            "shortest": 6,
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Cohere Transcribe 2 (`CohereLabs/cohere-transcribe-2.0`).
+    "2b": struct(
+        vocab = 16384,
+        mels = 128,
+        # The longest clip one pass hears, in seconds: its release's
+        # `processor_config.json` `"max_audio_clip_s": 35`.
+        largest = 35,
+        enc_dim = 1280,
+        enc_heads = 8,
+        enc_ffn = 3840,
+        enc_layers = 48,
+        conv_kernel = 9,
+        conv_ch = 256,
+        sub_bands = 16,
+        dec_dim = 1024,
+        dec_heads = 8,
+        kv_heads = 4,
+        head_dim = 128,
+        dec_ffn = 3072,
+        dec_layers = 8,
+        theta = 10000.0,
+        eps = 2.44140625e-10,
+        # The alignment vocabulary, its last the blank, and the layers its
+        # head and the word edges' read (`alignment_head_config`).
+        align_classes = 14965,
+        words_layer = 8,
+        near_layer = 24,
+        align_dim = 256,
+        align_kernel = 5,
+        align_mel_kernel = 5,
+        align_dilations = [1, 2, 4, 8],
+    ),
+    # Cohere Transcribe 2 Nano (`CohereLabs/cohere-transcribe-2.0-nano`).
+    "450m": struct(
+        vocab = 16384,
+        mels = 128,
+        largest = 35,
+        enc_dim = 768,
+        enc_heads = 8,
+        enc_ffn = 2304,
+        enc_layers = 24,
+        conv_kernel = 9,
+        conv_ch = 256,
+        sub_bands = 16,
+        dec_dim = 1024,
+        dec_heads = 8,
+        kv_heads = 4,
+        head_dim = 128,
+        dec_ffn = 3072,
+        dec_layers = 4,
+        theta = 10000.0,
+        eps = 2.44140625e-10,
+        align_classes = 14965,
+        words_layer = 8,
+        near_layer = 18,
+        align_dim = 256,
+        align_kernel = 5,
+        align_mel_kernel = 5,
+        align_dilations = [1, 2, 4, 8],
+    ),
+}
+
+def config(size = "2b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Cohere Transcribe 2", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2b", kv_dtype = None, **overrides):
+    """Cohere Transcribe 2 of the size `size` names (`SIZES`); its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return cohere_transcribe2(config(size = size, kv_dtype = kv_dtype, **overrides))

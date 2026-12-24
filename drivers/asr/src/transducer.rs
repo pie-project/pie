@@ -221,6 +221,7 @@ impl Transducer {
             language: None,
             text: text.trim().to_string(),
             tokens: written,
+            words: Vec::new(),
             capped: false,
         })
     }

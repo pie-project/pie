@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 /// The bound model's speech program.
 pub enum Transcriber {
     Spliced(Box<Spliced>),
-    Attended(crate::attended::Attended),
+    Attended(Box<crate::attended::Attended>),
     Ctc(crate::ctc::Ctc),
     Transducer(crate::transducer::Transducer),
 }
@@ -48,7 +48,8 @@ impl Transcriber {
             return crate::ctc::Ctc::bind(spelling.clone()).map(Transcriber::Ctc);
         }
         if model::lane_of(&[("reading", "decode"), ("stream", "memory")]).is_ok() {
-            return crate::attended::Attended::bind().map(Transcriber::Attended);
+            return crate::attended::Attended::bind()
+                .map(|bound| Transcriber::Attended(Box::new(bound)));
         }
         Spliced::bind(chunks_a_pass).map(|s| Transcriber::Spliced(Box::new(s)))
     }
@@ -111,6 +112,22 @@ impl Transcriber {
         }
     }
 
+    /// The ways the model writes a transcript, by name.
+    pub fn modes(&self) -> Vec<&str> {
+        match self {
+            Transcriber::Attended(a) => {
+                let modes = &a.meta.transcribe.modes;
+                modes.keys().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the model times its transcripts' words.
+    pub fn times_words(&self) -> bool {
+        matches!(self, Transcriber::Attended(a) if a.times_words())
+    }
+
     /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
     /// decoder over memory reads no `context`, and a CTC head or a
     /// transducer takes each step's best.
@@ -119,6 +136,7 @@ impl Transcriber {
         clip: &Audio,
         language: Option<&str>,
         context: &str,
+        wanted: Wanted<'_>,
         sampling: Sampling,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Heard> {
@@ -127,7 +145,10 @@ impl Transcriber {
                 s.transcribe(clip, language, context, sampling, on_text)
                     .await
             }
-            Transcriber::Attended(a) => a.transcribe(clip, language, sampling, on_text).await,
+            Transcriber::Attended(a) => {
+                a.transcribe(clip, language, wanted, sampling, on_text)
+                    .await
+            }
             Transcriber::Ctc(c) => c.transcribe(clip, on_text).await,
             Transcriber::Transducer(t) => t.transcribe(clip, on_text).await,
         }
@@ -352,6 +373,8 @@ pub struct Heard {
     pub language: Option<String>,
     pub text: String,
     pub tokens: Vec<u32>,
+    /// When each word is spoken, where it was asked ([`Wanted::words`]).
+    pub words: Vec<crate::align::Word>,
     /// Whether a pass stopped for want of room ([`capped`]), not at its
     /// end: its transcript may stop short of its audio.
     pub capped: bool,
@@ -572,9 +595,19 @@ impl Spliced {
             language,
             text,
             tokens,
+            words: Vec::new(),
             capped,
         })
     }
+}
+
+/// What a request asks of its transcript past its language.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wanted<'a> {
+    /// The way it is written, one of the model's.
+    pub mode: Option<&'a str>,
+    /// Whether its words are timed.
+    pub words: bool,
 }
 
 /// How the transcript's tokens are drawn.
