@@ -1292,6 +1292,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // Keyed under the set's domain: its scope's, resolved again now,
         // where it asked to share (`working-set.share`); else its own.
         let mut shares = false;
+        // Whether the set shares, though the rows before this pass are on
+        // their way and nothing names its own yet.
+        let mut asked_to_share = false;
         let mut key_domain = None;
         let mut pass_slots = (keyed > 0)
             .then(|| {
@@ -1300,9 +1303,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 let root = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
                     let (domain, shared) = kv.pass_domain(ws.id)?;
                     kv.chain_root(ws.id, start, page_size)
-                        .map(|root| root.map(|prev| (domain, shared, prev)))
+                        .map(|root| (domain, shared, root))
                 });
-                let (domain, shared, prev) = root.ok().flatten()?;
+                let (domain, shared, root) = root.ok()?;
+                asked_to_share = shared;
+                let prev = root?;
                 shares = shared;
                 key_domain = Some(domain);
                 Some(named.chain(&domain, prev, start, 0, keyed as usize))
@@ -1533,12 +1538,19 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // Only on a set that shares: a later pass resumes from one only
         // through its scope. Asking on one that never did is refused at the
         // ask; one whose scope moved past its rows keeps none.
+        let keyed_pages = match &pass_slots {
+            Some(_) => keys.len(),
+            None => {
+                (u64::from(held_before.saturating_add(keyed)) / u64::from(page_size.max(1)))
+                    as usize
+            }
+        };
         let checkpoints: Vec<u64> = match state {
-            Some(_) if shares => checkpoint_rows(
+            Some(_) if asked_to_share => checkpoint_rows(
                 &ctx.resources().get(&fwd)?.bindings.checkpoints,
                 held..reach,
                 page_size,
-                keys.len(),
+                keyed_pages,
                 |row| {
                     let base = u64::from(held_before);
                     let rows = row.saturating_sub(base);
@@ -1949,7 +1961,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     snapshot,
                     declined: false,
                     pages,
-                    key: keys[pages as usize - 1],
+                    page_size,
+                    key: keys.get(pages as usize - 1).copied(),
                 }
             };
             let mut checkpoints_here: Vec<TakeCheckpoint> = match state {
