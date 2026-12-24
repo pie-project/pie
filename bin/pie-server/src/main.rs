@@ -189,7 +189,7 @@ async fn run_async(
             listen: client_listen,
             worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             controller: ctrl_addr.clone(),
-            advertise: None,
+            ..gateway::Config::default()
         },
         control_link,
     )

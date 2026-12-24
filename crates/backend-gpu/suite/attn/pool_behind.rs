@@ -73,7 +73,11 @@ impl ForwardHybrid for Micro {
         let table = w("embed", VOCAB, WIDTH);
         let float = inputs.on(fact::switch_is("reading", "float"));
         let f = ops::gather::embed(&float.tokens(), &table, VOCAB);
-        poem::output("float", &ops::linear::matmul(&f, &w("f", WIDTH, WIDTH)), None);
+        poem::output(
+            "float",
+            &ops::linear::matmul(&f, &w("f", WIDTH, WIDTH)),
+            None,
+        );
         let text = inputs.on(fact::switch_is("reading", "text"));
         let x = ops::gather::embed(&text.tokens(), &table, VOCAB);
         let positions = text.positions();
@@ -144,7 +148,12 @@ fn write_checkpoint(path: &Path) {
             .flat_map(|x| bf16(x * 0.25).to_le_bytes())
             .collect();
         writer
-            .add(name, vec![u64::from(out), u64::from(inner)], ztensor::Leaf::BF16, &bytes)
+            .add(
+                name,
+                vec![u64::from(out), u64::from(inner)],
+                ztensor::Leaf::BF16,
+                &bytes,
+            )
             .expect(name);
     }
     writer.finish().expect("the container closes");
@@ -152,7 +161,10 @@ fn write_checkpoint(path: &Path) {
 
 fn worst(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "one row of logits each");
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0f32, f32::max)
 }
 
 fn serve(ratio: u32, trace: &Trace, container: &Path) {
@@ -233,7 +245,9 @@ fn serve(ratio: u32, trace: &Trace, container: &Path) {
         shell.open(slot).expect("a slot opens");
     }
     let prompt = |salt: u32| -> Vec<u32> {
-        (0..PROMPT).map(|t| (t * 7 + 11 + salt * 13) % VOCAB).collect()
+        (0..PROMPT)
+            .map(|t| (t * 7 + 11 + salt * 13) % VOCAB)
+            .collect()
     };
     // Decoding lanes in slots 0 and 1, their twins in 2 and 3.
     for (slot, salt) in [(0, 0), (2, 0), (1, 2), (3, 2)] {
@@ -274,7 +288,11 @@ fn a_pooled_lane_behind_another_class_reads_its_own_pool() {
         return;
     }
     for ratio in [2, 1] {
-        let trace = trace_hybrid("pool-behind-another-class", &Micro(ratio), backend::PLATFORM);
+        let trace = trace_hybrid(
+            "pool-behind-another-class",
+            &Micro(ratio),
+            backend::PLATFORM,
+        );
         let dir = scratch(ratio);
         let container = dir.join("micro.zt");
         write_checkpoint(&container);
