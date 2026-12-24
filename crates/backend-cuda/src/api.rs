@@ -1893,6 +1893,21 @@ impl Tiers for Cuda {
             .map_err(fault)
     }
 
+    fn read_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+    ) -> EngineResult<Vec<Vec<u8>>> {
+        self.loaded_mut()?.read_slots(slots).map_err(fault)
+    }
+
+    fn write_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> EngineResult<()> {
+        self.loaded_mut()?.write_slots(slots, bytes).map_err(fault)
+    }
+
     fn copy_kv(&mut self, copy: &KvCopy) -> EngineResult<()> {
         copy.validate()?;
         // The host and disk tiers move through `copy_slots`, whole slots

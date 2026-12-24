@@ -77,6 +77,12 @@ pub struct ShardCore<D: DeviceDriver> {
     snapshot_dir: Option<std::path::PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     _snapshot_lock: Option<std::fs::File>,
+    /// The snapshots being kept and written back, by job
+    /// ([`engine::wire::SnapshotSlots::job`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    saving: std::collections::HashMap<u64, crate::snapshot_store::Saving>,
+    #[cfg(not(target_arch = "wasm32"))]
+    loading: std::collections::HashMap<u64, crate::snapshot_store::Loading>,
     multi_shard: bool,
     stated_steps: engine::StatedSteps,
     shard_layout: Option<state::ShardLayout>,
@@ -89,6 +95,34 @@ pub struct ShardCore<D: DeviceDriver> {
     /// What the engine was last told of work in flight
     /// ([`engine::Engine::hold_warm`]).
     warm: bool,
+}
+
+/// The bytes a turn of a snapshot's save or load moves between the device and
+/// its shard: a few milliseconds of an engine whose fires wait for it.
+#[cfg(not(target_arch = "wasm32"))]
+const SNAPSHOT_TURN: u64 = 8 << 20;
+
+/// `len` units of `share` from its `from`-th on.
+#[cfg(not(target_arch = "wasm32"))]
+fn part_of(
+    share: &engine::wire::SnapshotSlots,
+    from: usize,
+    len: usize,
+) -> engine::wire::SnapshotSlots {
+    let (mut skip, mut left) = (from, len);
+    let mut slots = Vec::new();
+    for (kind, lids) in &share.slots {
+        let first = skip.min(lids.len());
+        let take = left.min(lids.len() - first);
+        (skip, left) = (skip - first, left - take);
+        if take > 0 {
+            slots.push((*kind, lids[first..first + take].to_vec()));
+        }
+    }
+    engine::wire::SnapshotSlots {
+        slots,
+        ..share.clone()
+    }
 }
 
 /// The budget a load takes: the coordinator's `stated` and this machine's
@@ -116,6 +150,10 @@ impl<D: DeviceDriver> ShardCore<D> {
             snapshot_dir: None,
             #[cfg(not(target_arch = "wasm32"))]
             _snapshot_lock: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            saving: std::collections::HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            loading: std::collections::HashMap::new(),
             multi_shard: false,
             warm: false,
             stated_steps: engine::StatedSteps::default(),
@@ -298,6 +336,92 @@ impl<D: DeviceDriver> ShardCore<D> {
     /// `None`), each its slots' bytes, or written from `write`, unit for
     /// unit; then unpinned where this pinned them.
     #[cfg(not(target_arch = "wasm32"))]
+    /// A turn of keeping `share`: the next of its units read off the device,
+    /// the rest its writer's.
+    fn save_turn(&mut self, share: &engine::wire::SnapshotSlots) -> Result<ApplyResult> {
+        use crate::snapshot_store::Saving;
+        let count = share.slots.iter().map(|(_, lids)| lids.len()).sum();
+        let mut saving = match self.saving.remove(&share.job) {
+            Some(saving) => saving,
+            None => Saving::begin(
+                &self.snapshot_space(&share.space)?,
+                &share.snapshot,
+                share.shard,
+                count,
+            )?,
+        };
+        let mut waits = true;
+        if saving.taken < count && !saving.failed() {
+            if !saving.behind() {
+                let units = self.turn_of(share, saving.taken)?;
+                saving.take(self.snapshot_units(&units, None)?);
+                waits = false;
+            }
+        } else if let Some((digest, bytes, fresh)) = saving.kept()? {
+            self.saving.insert(share.job, saving);
+            return Ok(ApplyResult::SlotsSaved {
+                digest,
+                bytes,
+                fresh,
+            });
+        }
+        self.saving.insert(share.job, saving);
+        Ok(ApplyResult::SlotsPending { waits })
+    }
+
+    /// A turn of writing a kept share back: what its reader has ready.
+    fn load_turn(
+        &mut self,
+        share: &engine::wire::SnapshotSlots,
+        digest: [u8; 32],
+    ) -> Result<ApplyResult> {
+        use crate::snapshot_store::Loading;
+        let count = share.slots.iter().map(|(_, lids)| lids.len()).sum();
+        let mut loading = match self.loading.remove(&share.job) {
+            Some(loading) => loading,
+            None => Loading::begin(
+                &self.snapshot_space(&share.space)?,
+                &share.snapshot,
+                share.shard,
+                digest,
+                count,
+            )?,
+        };
+        let from = loading.taken;
+        let units = loading.next(SNAPSHOT_TURN)?;
+        let waits = units.is_empty();
+        if !waits {
+            let slots = part_of(share, from, units.len());
+            self.snapshot_units(&slots, Some(units))?;
+        }
+        let done = loading.taken == count;
+        self.loading.insert(share.job, loading);
+        Ok(if done {
+            ApplyResult::Unit
+        } else {
+            ApplyResult::SlotsPending { waits }
+        })
+    }
+
+    /// The units of `share` from its `from`-th a turn reads: one, then as
+    /// many as stay within [`SNAPSHOT_TURN`].
+    fn turn_of(
+        &self,
+        share: &engine::wire::SnapshotSlots,
+        from: usize,
+    ) -> Result<engine::wire::SnapshotSlots> {
+        let kinds = (share.slots.iter()).flat_map(|(kind, lids)| lids.iter().map(move |_| *kind));
+        let (mut len, mut bytes) = (0, 0);
+        for kind in kinds.skip(from) {
+            bytes += self.vm_pool.unit_bytes(kind)?;
+            if len > 0 && bytes > SNAPSHOT_TURN {
+                break;
+            }
+            len += 1;
+        }
+        Ok(part_of(share, from, len))
+    }
+
     fn snapshot_units(
         &mut self,
         share: &engine::wire::SnapshotSlots,
@@ -511,15 +635,7 @@ impl<D: DeviceDriver> ShardCore<D> {
             ShardMutation::SaveSlots(share) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let units = self.snapshot_units(&share, None)?;
-                    let space = self.snapshot_space(&share.space)?;
-                    let (digest, bytes, fresh) =
-                        crate::snapshot_store::save(&space, &share.snapshot, share.shard, &units)?;
-                    Ok(ApplyResult::SlotsSaved {
-                        digest,
-                        bytes,
-                        fresh,
-                    })
+                    self.save_turn(&share)
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
@@ -530,23 +646,23 @@ impl<D: DeviceDriver> ShardCore<D> {
             ShardMutation::LoadSlots { slots, digest } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let count = slots.slots.iter().map(|(_, lids)| lids.len()).sum();
-                    let space = self.snapshot_space(&slots.space)?;
-                    let units = crate::snapshot_store::load(
-                        &space,
-                        &slots.snapshot,
-                        slots.shard,
-                        &digest,
-                        count,
-                    )?;
-                    self.snapshot_units(&slots, Some(units))?;
-                    Ok(ApplyResult::Unit)
+                    self.load_turn(&slots, digest)
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     let _ = (slots, digest);
                     Err(Error::unsupported(kind, "load_slots"))
                 }
+            }
+            ShardMutation::EndSlots { job } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.saving.remove(&job);
+                    self.loading.remove(&job);
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = job;
+                Ok(ApplyResult::Unit)
             }
             ShardMutation::DropSlots {
                 space,
@@ -1346,6 +1462,37 @@ mod tests {
         assert_eq!(lesser_budget(None, Some(40 * gib)), Some(40 * gib));
         assert_eq!(lesser_budget(Some(78 * gib), None), Some(78 * gib));
         assert_eq!(lesser_budget(None, None), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_share_s_parts_are_its_units_in_order_across_its_kinds() {
+        use engine::wire::PageKind;
+        let share = engine::wire::SnapshotSlots {
+            job: 7,
+            space: "t".into(),
+            snapshot: "s".into(),
+            shard: 0,
+            slots: vec![
+                (PageKind::Kv, vec![1, 2, 3]),
+                (PageKind::Record, vec![9]),
+                (PageKind::RsBuffer, Vec::new()),
+                (PageKind::WindowBuffer, vec![4, 5]),
+            ],
+        };
+        let units = |of: &engine::wire::SnapshotSlots| -> Vec<(PageKind, u32)> {
+            (of.slots.iter())
+                .flat_map(|(kind, lids)| lids.iter().map(move |&lid| (*kind, lid)))
+                .collect()
+        };
+        let whole = units(&share);
+        for len in 1..=whole.len() {
+            let parts: Vec<_> = (0..whole.len())
+                .step_by(len)
+                .flat_map(|from| units(&part_of(&share, from, len)))
+                .collect();
+            assert_eq!(parts, whole, "{len} at a time");
+        }
     }
 
     /// Boot leaves a pooled driver at its first rung, and a fire raises it

@@ -7,6 +7,10 @@ pub(crate) struct TestLane {
     /// The chunks each ask for refused segments named
     /// (`ShardMutation::BackMore`), until taken.
     pub(crate) asked: Vec<u32>,
+    /// What the next turns of a snapshot's save or load are answered, and the
+    /// jobs told as ended.
+    pub(crate) slot_turns: std::collections::VecDeque<Vec<u8>>,
+    pub(crate) ended: Vec<u64>,
     /// The processes whose held fires the last take was asked back, each to
     /// be answered with how many went ([`crate::scheduler::give_back_held`]):
     /// unanswered by the next take, none did.
@@ -75,6 +79,8 @@ impl TestLane {
             rx,
             device_busy: false,
             asked: Vec::new(),
+            slot_turns: Default::default(),
+            ended: Vec::new(),
             give_backs: Vec::new(),
         }
     }
@@ -139,8 +145,12 @@ impl TestLane {
                 SchedulerItem::GiveBackHeld(pid, _, answer) => {
                     self.give_backs.push((pid, answer));
                 }
+                SchedulerItem::HostKv {
+                    op: HostKvOp::EndSlots(job),
+                    ..
+                } => self.ended.push(job),
                 SchedulerItem::HostKv { response, .. } => {
-                    let _ = response.send(Ok(Vec::new()));
+                    let _ = response.send(Ok(self.slot_turns.pop_front().unwrap_or_default()));
                 }
                 _ => {}
             }

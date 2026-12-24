@@ -1565,6 +1565,17 @@ impl VmPool {
         .ok_or_else(|| Error::Invalid(format!("VmPool has no shape for PageKind::{kind:?}")))
     }
 
+    /// The bytes a unit of `kind` takes: a page's slot, or a record's pieces
+    /// at their most.
+    pub fn unit_bytes(&self, kind: PageKind) -> Result<u64> {
+        Ok(match kind {
+            PageKind::Record => (self.record_shapes.iter())
+                .map(|shape| u64::from(shape.pieces) * shape.slot_bytes)
+                .sum(),
+            kind => self.shape_for_kind(kind)?.slot_bytes,
+        })
+    }
+
     #[must_use]
     pub fn pinned_kv_pages(&self) -> u32 {
         self.pinned_kv_count

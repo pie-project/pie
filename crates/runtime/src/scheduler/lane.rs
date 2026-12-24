@@ -2484,20 +2484,26 @@ impl Lane {
                     // The ids a snapshot names reach the shards first: a
                     // load's fresh ones were only noted here.
                     HostKvOp::SaveSlots {
+                        job,
                         space,
                         snapshot,
                         slots,
                     } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
-                        .and_then(|_| engine.save_slots(&space, &snapshot, &slots))
+                        .and_then(|_| engine.save_slots(job, &space, &snapshot, &slots))
                         .map(|saved| serde_json::to_vec(&saved).unwrap_or_default())
                         .map_err(Into::into),
                     HostKvOp::LoadSlots {
+                        job,
                         space,
                         snapshot,
                         slots,
                         digests,
                     } => crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
-                        .and_then(|_| engine.load_slots(&space, &snapshot, &slots, &digests))
+                        .and_then(|_| engine.load_slots(job, &space, &snapshot, &slots, &digests))
+                        .map(|turn| serde_json::to_vec(&turn).unwrap_or_default())
+                        .map_err(Into::into),
+                    HostKvOp::EndSlots(job) => engine
+                        .end_slots(job)
                         .map(|()| Vec::new())
                         .map_err(Into::into),
                     HostKvOp::DropSlots { space, snapshot } => engine

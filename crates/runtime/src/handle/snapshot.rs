@@ -682,8 +682,12 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
         ));
     }
     let (pin, set) = held.pinned().await.map_err(HandleError::moving)?;
+    let _pinned = Pinned {
+        stores: stores.clone(),
+        pin: Some(pin),
+    };
     if let Some(lids) = vm_lids(&stores, &set) {
-        let wrote = save_on_shards(
+        return save_on_shards(
             held,
             &stores,
             set,
@@ -695,10 +699,8 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
             dir,
         )
         .await;
-        store_registry::with_kv_lock(&stores.kv, "snapshot-pin", |kv| kv.release_reader(pin));
-        return wrote;
     }
-    let wrote = async {
+    async {
         let rs_set = match rs {
             Some(rs) => {
                 // What is kept states the frozen length a fold the device
@@ -768,9 +770,24 @@ pub(super) async fn save(held: &Held, tenant: &str, name: &str) -> Result<Value,
         }
         result
     }
-    .await;
-    store_registry::with_kv_lock(&stores.kv, "snapshot-pin", |kv| kv.release_reader(pin));
-    wrote
+    .await
+}
+
+/// The pages a save reads, held until it is done with them or its caller is
+/// gone.
+struct Pinned {
+    stores: store_registry::Stores,
+    pin: Option<crate::store::kv::ReaderPin>,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin.take() {
+            store_registry::with_kv_lock(&self.stores.kv, "snapshot-pin", |kv| {
+                kv.release_reader(pin);
+            });
+        }
+    }
 }
 
 /// The shards' logical ids of `set`'s pages, where the shards keep their own
