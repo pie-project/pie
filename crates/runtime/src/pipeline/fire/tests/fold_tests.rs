@@ -864,11 +864,18 @@ fn a_prompt_read_in_passes_ahead_of_each_other_seals_whole() {
         };
         (kv.log_begin(ws, slots.start).unwrap(), start, rows)
     });
+    let keys = crate::store::kv::KvStore::fresh_page_keys(&whole, 16);
+    assert_eq!(
+        kv.key_at(ws, 3, 16).unwrap(),
+        None,
+        "no one has logged them"
+    );
     for (seq, start, rows) in &passes {
         kv.log_end(ws, *seq, Some((*start, rows))).unwrap();
     }
+    // A state kept at a page's end goes by the name a later pass asks for.
+    assert_eq!(kv.key_at(ws, 3, 16).unwrap(), Some(keys[2]));
     assert_eq!(kv.fold(ws, 70, false).unwrap(), 4, "every whole page");
-    let keys = crate::store::kv::KvStore::fresh_page_keys(&whole, 16);
     assert_eq!(kv.cached_run(&keys).len(), 4, "keyed as one pass keys them");
 }
 

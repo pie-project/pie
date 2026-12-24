@@ -1147,16 +1147,26 @@ pub(crate) fn take_checkpoint(
         release();
         return Ok(());
     }
-    let owner = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        kv.owner_of(checkpoint.kv)
+    let (owner, key) = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+        let key = checkpoint.key.or_else(|| {
+            kv.key_at(checkpoint.kv, checkpoint.pages, checkpoint.page_size)
+                .ok()
+                .flatten()
+        });
+        (kv.owner_of(checkpoint.kv), key)
     });
+    // No row names it: a later pass could not ask for it.
+    let Some(key) = key else {
+        release();
+        return Ok(());
+    };
     let taken = if checkpoint.snapshot {
         let mut rs = stores.rs.lock().unwrap();
         // A fork that followed a fold the device counted, which went
         // unreported, states no length its record stands at.
         match rs.device_fold_gate(checkpoint.rs) {
             Ok(()) => {
-                rs.keep(checkpoint.rs, checkpoint.key, owner);
+                rs.keep(checkpoint.rs, key, owner);
                 Ok(true)
             }
             Err(error) => {
@@ -1169,7 +1179,7 @@ pub(crate) fn take_checkpoint(
             .rs
             .lock()
             .unwrap()
-            .checkpoint(checkpoint.rs, checkpoint.key, owner)
+            .checkpoint(checkpoint.rs, key, owner)
     };
     match taken {
         Ok(true) => {
@@ -1226,7 +1236,10 @@ pub(crate) struct TakeCheckpoint {
     /// ([`crate::store::rs::RsStore::checkpoint_room`]).
     pub(crate) declined: bool,
     pub(crate) pages: u64,
-    pub(crate) key: crate::store::kv::hash::Hash256,
+    pub(crate) page_size: u32,
+    /// What the rows up to it hash to; none where those before the pass were
+    /// on their way as it was made: the set says once they are logged.
+    pub(crate) key: Option<crate::store::kv::hash::Hash256>,
 }
 
 pub struct PendingFire {

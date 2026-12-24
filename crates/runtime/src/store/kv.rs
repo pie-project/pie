@@ -865,6 +865,21 @@ impl KvStore {
         Ok(Some(keys))
     }
 
+    /// What the first `pages` pages of `ws` hash to, all their rows stored or
+    /// logged; `None` where one is neither.
+    pub fn key_at(
+        &self,
+        ws: WorkingSetId,
+        pages: u64,
+        page_size: u32,
+    ) -> Result<Option<Hash256>, KvStoreError> {
+        let rows = pages * u64::from(page_size.max(1));
+        let keys = self.page_keys(ws, rows, &[], page_size)?;
+        Ok(keys
+            .filter(|keys| keys.len() as u64 == pages)
+            .and_then(|keys| keys.last().copied()))
+    }
+
     pub fn cached_run(&self, keys: &[Hash256]) -> Vec<TriePageLocation> {
         self.table.sealed_run(keys, true)
     }
