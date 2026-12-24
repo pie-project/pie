@@ -91,6 +91,7 @@ async fn main(input: String) -> std::result::Result<String, String> {
         at: &[],
         ends: &[],
         heard: &[],
+        kept: None,
         inputs: Some(std::rc::Rc::new(zeros)),
     };
     let mut run = step::prefill(Pipeline::new(), prompt, sampling, input.max_tokens, None).await?;
