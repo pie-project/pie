@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
@@ -332,8 +332,8 @@ def denoiser(c):
         prompt_v, _ = s.prompt(sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
         prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
 
-        v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels)
-        a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels)
+        v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(latents_read(c)))
+        a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(audio_latents_read(c)))
         xv = s.video.patchify(ops.conv.patchify(v_lat, vid.grid(), patch, vid.token_grid(patch)))
         xa = s.audio.patchify(ops.conv.patchify(a_lat, aud.grid(), patch, aud.token_grid(patch)))
 
@@ -492,8 +492,8 @@ def vae_up_block(c_in, c_out, stride, n_resnets):
 
     return module(s, forward)
 
-def vae_decoder():
-    """LTX-2.5 causal 3D video VAE decoder."""
+def vae_decoder(c):
+    """LTX-2.5 causal 3D video VAE decoder, its lanes read as `c` sizes them."""
     z_ch = 128
     rgb = 3
     patch = 4
@@ -514,7 +514,7 @@ def vae_decoder():
 
     def forward(s, arm):
         g = arm.grid()
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch))
+        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = made_for(latents_read(c))))
         z = standardize(z, s.zero, s.latents_std)
         z = add_bias(s.latents_mean, z)
 
@@ -532,8 +532,6 @@ def vae_decoder():
 
     return module(s, forward)
 
-# The distilled model's eight sigmas.
-DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 
 def ltx2(c, kv = None):
     """The LTX-2 model of dimensions `c`."""
@@ -541,7 +539,7 @@ def ltx2(c, kv = None):
         tokenizer = GEMMA4_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = text_encoder(c, kv),
-        vae = vae_decoder(),
+        vae = vae_decoder(c),
     )
 
     def forward(s, inputs):
@@ -549,7 +547,13 @@ def ltx2(c, kv = None):
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
+        # The release's full model is sampled on `linspace(1, 1/n, n)` then 0
+        # (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:1354, `sigmas =
+        # np.linspace(1.0, 1 / num_inference_steps, num_inference_steps)`), its
+        # FlowMatchEulerDiscreteScheduler unshifted (Rin247/LTX-2.5-Diffusers
+        # scheduler/scheduler_config.json: `shift` 1.0, `use_dynamic_shifting`
+        # false, so the pipeline's `mu` is not read).
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 1.0, TRAIN_STEPS)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"))
@@ -579,6 +583,11 @@ def ltx2(c, kv = None):
             # no pad's row reaches the denoiser.
             "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
             "sampling": c.sampling,
+            # The largest clip it serves, a frame's pixels and its frames,
+            # and the documentation that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "frames": c.largest_frames, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": 32,
@@ -596,14 +605,38 @@ def ltx2(c, kv = None):
         },
     )
 
+def latents_read(c):
+    """The most video latents a lane reads: the largest clip's, 32 pixels a
+    side and 8 frames to a latent past its first."""
+    return ((c.largest_frames - 1) // 8 + 1) * (c.largest // (32 * 32))
+
+def audio_latents_read(c):
+    """The most audio latents a lane reads: the longest clip's seconds, at
+    its sample rate over its mel hop and the audio VAE's 4 mel frames to a
+    latent."""
+    return c.longest_seconds * c.audio_rate // (c.mel_hop * 4)
+
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # LTX-2.5: an audio-video DiT with its Gemma 4 12B text encoder and its causal
     # 3D VAE decoder.
     "2p5": struct(
         # What a request naming none of it is sampled at, as its release
-        # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 8, "size": {"width": 960, "height": 544}},
+        # samples one: 30 steps (diffusers@7564fb016d "Ltx 2.5 (#14447)",
+        # pipelines/ltx2/pipeline_ltx2.py `num_inference_steps: int = 30`).
+        sampling = {"steps": 30, "size": {"width": 960, "height": 544}},
+        # Its largest clip, under 720x1280 at 257 frames, its release's
+        # stated bound; its code enforces only sides of 32 (pipeline_ltx2.py
+        # `check_inputs`).
+        largest = 720 * 1280,
+        largest_frames = 257,
+        largest_source = "Rin247/LTX-2.5-Diffusers README.md:54 (its resolution, under 720x1280, <=257 frames)",
+        # Its longest clip's sound: the 20 seconds its pipeline's longest
+        # duration states (pipeline_ltx2.py `max_seconds: float = 20.0`),
+        # its audio VAE's 16 kHz at a mel hop of 160 (audio_vae/config.json).
+        longest_seconds = 20,
+        audio_rate = 16000,
+        mel_hop = 160,
         layers = 48,
         vocab = 0,
         heads = 32,

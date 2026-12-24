@@ -44,4 +44,5 @@ mod the_cpu_engine_s_fire_limits_fit_its_room;
 mod the_flux_2_schedule_is_diffusers;
 mod the_hunyuan_video_schedule_is_its_release_s;
 mod the_krea_2_schedule_is_diffusers;
+mod the_ltx2_schedule_is_its_release_s;
 mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;
