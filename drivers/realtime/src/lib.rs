@@ -1,7 +1,9 @@
 //! The realtime driver: a live spoken conversation over a WebSocket at
 //! `/v1/realtime`, in OpenAI's realtime events. The model's meta says how it
-//! converses; served today is one net that listens while it speaks
-//! (`meta.duplex`, [`duplex`]).
+//! converses: one net that listens while it speaks (`meta.duplex`,
+//! [`duplex`]), or one that hears whose turn it is (`meta.turns`,
+//! [`cascade`]), a chat model and a voice reached by their own routes to
+//! answer.
 //!
 //! Audio both ways is 16-bit mono at the model's rate, base64 in
 //! `input_audio_buffer.append` and `response.output_audio.delta`. The
@@ -22,10 +24,19 @@
 //!   one). With none, the model speaks as it will.
 //! - `instructions`: the card where a client sets none.
 //! - `quiet_frames` (8): silent frames in a row that close a response.
-//! - `max_lag_ms` (2000).
+//! - `max_lag_ms` (2000; for a model that hears turns, none: late, it is
+//!   only late).
 //! - `seed`: the draws', for a session that says the same again.
 //! - `model`: the name a session tells.
+//!
+//! And of a model that hears turns, which takes `instructions`,
+//! `default_voice`, `max_lag_ms` and `model` of those:
+//! - `chat`: the chat model's route, `{url, headers, body}`, `body` the
+//!   fields its requests carry (`model`, `temperature`).
+//! - `speech`: the voice's, `rate` (24000) what it answers at.
+//! - `rate` (24000): the client's audio, both ways.
 
+pub mod cascade;
 pub mod draw;
 pub mod duplex;
 pub mod meta;
@@ -33,6 +44,8 @@ pub mod reply;
 pub mod session;
 pub mod wire;
 
+use cascade::{legs::Leg, live, set};
+use compat::detect::Detector;
 use compat::{ApiError, voices};
 use draw::Detokenizer;
 use duplex::{Conversation, Frame, Opening};
@@ -53,6 +66,10 @@ use wire::{Ask, Event, Wire};
 /// is held back.
 const AHEAD: f64 = 10.0;
 
+/// How late a model that speaks as it listens may be, where the route does
+/// not say.
+const MOST_LAG_MS: u64 = 2000;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Args {
@@ -61,9 +78,12 @@ pub struct Args {
     pub default_voice: Option<String>,
     pub instructions: String,
     pub quiet_frames: usize,
-    pub max_lag_ms: u64,
+    pub max_lag_ms: Option<u64>,
     pub seed: Option<u64>,
     pub model: Option<String>,
+    pub chat: Option<Leg>,
+    pub speech: Option<Leg>,
+    pub rate: Option<u32>,
 }
 
 impl Default for Args {
@@ -74,9 +94,12 @@ impl Default for Args {
             default_voice: None,
             instructions: String::new(),
             quiet_frames: 8,
-            max_lag_ms: 2000,
+            max_lag_ms: None,
             seed: None,
             model: None,
+            chat: None,
+            speech: None,
+            rate: None,
         }
     }
 }
@@ -96,12 +119,44 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         return Err(refused(404, why));
     }
     let failed = |why: String| ApiError::openai_server(why);
-    let (d, rate) = inferlet::meta::meta_value()
-        .and_then(|meta| Duplex::of(&meta))
-        .map_err(|why| failed(format!("this model holds no live conversation: {why}")))?;
+    let none = |why| failed(format!("this model holds no live conversation: {why}"));
+    let meta = inferlet::meta::meta_value().map_err(none)?;
     if !req.websocket {
         return Err(refused(426, "a realtime session is a WebSocket".into()));
     }
+    let name = || (args.model.clone()).unwrap_or_else(inferlet::model::name);
+    if meta.get("turns").is_some() {
+        let (Some(chat), Some(speech)) = (&args.chat, &args.speech) else {
+            let why = "this model hears turns alone: its route's args name a `chat` and a \
+                       `speech` route to answer by";
+            return Err(failed(why.into()));
+        };
+        let detector = Detector::bind().map_err(none)?;
+        let legs = live::Legs {
+            chat,
+            speech,
+            rate: args.rate.unwrap_or(24_000),
+            model: name(),
+            set: set::Set {
+                instructions: args.instructions.clone(),
+                voice: args.default_voice.clone(),
+                tools: Vec::new(),
+            },
+            max_lag_ms: args.max_lag_ms,
+        };
+        let mut wire = opened(&req)?;
+        let ahead = (AHEAD * f64::from(legs.rate)) as usize / PART;
+        let (hearing, hears) = hearing(req, PART, ahead);
+        {
+            let talking = live::run(&mut wire, detector, &legs, hears);
+            futures::pin_mut!(hearing, talking);
+            if let Either::Left(((), talking)) = select(hearing, talking).await {
+                talking.await;
+            }
+        }
+        return Ok(wire.finish());
+    }
+    let (d, rate) = Duplex::of(&meta).map_err(none)?;
     let voice = match &args.default_voice {
         Some(name) => Some(voices::reference(name, &args.voices, None, &args.references)?.0),
         None if args.references.len() == 1 => args.references.keys().next().map(String::as_str),
@@ -111,46 +166,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         instructions: args.instructions.clone(),
         voice: voice.map(str::to_string),
     };
-    // A browser offers the protocol by name, and its key beside it.
-    let offered = req.header("sec-websocket-protocol").unwrap_or_default();
-    let named = offered.split(',').any(|p| p.trim() == "realtime");
-    let headers: Vec<(String, String)> = named
-        .then(|| ("sec-websocket-protocol".to_string(), "realtime".to_string()))
-        .into_iter()
-        .collect();
-    let out = Response::stream(101, &headers)
-        .map_err(|_| failed("the host opens no stream".to_string()))?;
-
+    let wire = opened(&req)?;
     let ahead = (AHEAD * f64::from(rate) / d.frame_samples as f64) as usize;
-    let (mut heard, hears) = mpsc::channel::<(Event, u64)>(ahead);
-    let fs = d.frame_samples;
-    let hearing = async move {
-        while let Some(message) = req.body.next().await {
-            let Event { id, ask } = Event::read(&message);
-            let now = inferlet::monotonic_now_ns();
-            match ask {
-                Ask::Audio(samples) => {
-                    for part in samples.chunks(fs) {
-                        let ask = Ask::Audio(part.to_vec());
-                        if heard.send((Event { id: None, ask }, now)).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-                ask => {
-                    if heard.send((Event { id, ask }, now)).await.is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    };
+    let (hearing, hears) = hearing(req, d.frame_samples, ahead);
     let mut live = Live {
-        wire: Wire::new(out),
-        model: match args.model.clone() {
-            Some(model) => model,
-            None => inferlet::model::name(),
-        },
+        wire,
+        model: name(),
         args: &args,
         d: &d,
         rate,
@@ -173,6 +194,55 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         }
     }
     Ok(live.wire.finish())
+}
+
+/// The samples a client's audio is read in at most, where no frame says.
+const PART: usize = 1920;
+
+/// The socket opened, its events to come.
+fn opened(req: &Request) -> Result<Wire, ApiError> {
+    // A browser offers the protocol by name, and its key beside it.
+    let offered = req.header("sec-websocket-protocol").unwrap_or_default();
+    let named = offered.split(',').any(|p| p.trim() == "realtime");
+    let headers: Vec<(String, String)> = named
+        .then(|| ("sec-websocket-protocol".to_string(), "realtime".to_string()))
+        .into_iter()
+        .collect();
+    let out = Response::stream(101, &headers)
+        .map_err(|_| ApiError::openai_server("the host opens no stream".to_string()))?;
+    Ok(Wire::new(out))
+}
+
+/// The client's events as they come, each with when: its audio in parts of
+/// `part` samples, `ahead` events waiting at most.
+fn hearing(
+    req: Request,
+    part: usize,
+    ahead: usize,
+) -> (impl Future<Output = ()>, mpsc::Receiver<(Event, u64)>) {
+    let (mut heard, hears) = mpsc::channel::<(Event, u64)>(ahead);
+    let hearing = async move {
+        while let Some(message) = req.body.next().await {
+            let Event { id, ask } = Event::read(&message);
+            let now = inferlet::monotonic_now_ns();
+            match ask {
+                Ask::Audio(samples) => {
+                    for part in samples.chunks(part) {
+                        let ask = Ask::Audio(part.to_vec());
+                        if heard.send((Event { id: None, ask }, now)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                ask => {
+                    if heard.send((Event { id, ask }, now)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    (hearing, hears)
 }
 
 /// How the text of a talk's tokens is read.
@@ -276,6 +346,18 @@ impl Live<'_> {
                     self.hear(&user, at).await?;
                 }
             }
+            Ask::Commit => {
+                let why = "this model takes no turns: it hears audio as it comes";
+                self.refuse(why, id).await;
+            }
+            Ask::Cancel | Ask::Truncate { .. } => {
+                let why = "this model hears itself speak, and stops when it is spoken over";
+                self.refuse(why, id).await;
+            }
+            Ask::Item(_) => {
+                let why = "this model holds a conversation by voice alone: it takes no items";
+                self.refuse(why, id).await;
+            }
             Ask::Refused(why) => self.refuse(&why, id).await,
         }
         Ok(())
@@ -337,13 +419,12 @@ impl Live<'_> {
         let lag = inferlet::monotonic_now_ns().saturating_sub(self.due);
         self.late = self.late.max(lag.saturating_sub(long));
         self.say(&frame).await;
-        let lag = lag / 1_000_000;
-        if lag > self.args.max_lag_ms {
+        let (lag, most) = (lag / 1_000_000, self.args.max_lag_ms.unwrap_or(MOST_LAG_MS));
+        if lag > most {
             return Err(End {
                 code: "behind",
                 why: format!(
-                    "the conversation is {lag} ms behind its audio, past the {} it may be",
-                    self.args.max_lag_ms
+                    "the conversation is {lag} ms behind its audio, past the {most} it may be"
                 ),
             });
         }

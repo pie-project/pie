@@ -58,7 +58,8 @@ async fn serve(
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a
   streamed one ends without a mark but in the worker's log)
 - `realtime`: `/v1/realtime`, a live spoken conversation over a WebSocket in
-  OpenAI's realtime events, for a model that listens while it speaks
+  OpenAI's realtime events, for a model that listens while it speaks, or one
+  that hears whose turn it is beside a chat model and a voice
 
 Each crate's docs list its `args`.
 
@@ -73,8 +74,11 @@ is ended.
 
 ## A live conversation
 
-`realtime` serves a model whose `meta.duplex` says how it converses. The
-client streams 16-bit mono at the model's rate and gets the same back:
+`realtime` serves a model whose meta says how it converses.
+
+### One model that listens while it speaks (`meta.duplex`)
+
+The client streams 16-bit mono at the model's rate and gets the same back:
 
 ```toml
 [routes."/v1/realtime"]
@@ -94,6 +98,38 @@ args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 
   closes after `quiet_frames` (8) silent ones, and the silence between two is
   not sent; a session more than `max_lag_ms` (2000) behind its audio ends with
   the error `behind`, and makes up less by leaving out silent frames of a reply.
+
+### A turn detector, a chat model and a voice (`meta.turns`)
+
+The driver runs on the worker of the detector, and asks the other two by
+their OpenAI routes, wherever they are served:
+
+```toml
+[routes."/v1/realtime"]
+driver = "realtime.wasm"
+
+[routes."/v1/realtime".args]
+instructions = "You answer the phone of a bakery."
+default_voice = "ann"
+chat = { url = "http://10.0.0.2:8000/v1/chat/completions", body = { model = "default", temperature = 0.6 } }
+speech = { url = "http://10.0.0.3:8000/v1/audio/speech", rate = 24000 }
+```
+
+- `chat` streams, and hears the user's turns as `input_audio` parts, WAV at
+  the client's rate; `speech` answers 16-bit mono at its `rate`. `body` is
+  what their requests carry besides, `headers` a key.
+- The client's audio is 16-bit mono at `rate` (24000) both ways, and has to
+  keep coming, silence included: it is the conversation's clock. One that
+  sends faster than it is heard is held back.
+- A user who seems to be done has a reply drafted; it is played at the turn's
+  end, or thrown away where they go on. One who takes the floor stops the
+  assistant, and the history keeps the words they heard: by the clock, or by
+  the client's `conversation.item.truncate`.
+- A reply's audio goes out as it falls due, each event with the audio it
+  belongs to. Tools work as OpenAI's do; once every result is in the turn goes
+  on, with or without a `response.create`.
+- Refused by name: turns the client ends itself, transcripts of the user,
+  answers in text alone, G.711.
 
 ## Routes by model
 
