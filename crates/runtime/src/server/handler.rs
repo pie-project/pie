@@ -1110,15 +1110,14 @@ enum Unended {
 /// What [`Unended`] the process's end (`ended`: its result, `None` where
 /// none came) makes of a response that a head went out of or not
 /// (`headed`). A refusal led by its code (`[code] `) is told by what
-/// follows the code, in OpenAI's error shape whatever API the route
-/// speaks (the handler knows none): the request's own (`never_fits`,
+/// follows the code, in one error shape whatever API the route speaks
+/// (the handler knows none): the request's own (`never_fits`,
 /// `context_length_exceeded`, `invalid_request`) a 400 naming its code, the
 /// planner's shortage (`admission_refused`, `tiers_full`, `starved`) a 503.
 /// Its counterpart on a driver's side, for the same codes, is
-/// `drivers/compat/src/error.rs` (`ApiError::openai_server`). What else the
-/// process ended by (a guest's trap, which can name the paths of its build)
-/// goes to the log alone, and the client is told the driver ended without
-/// a response.
+/// `drivers/compat/src/error.rs`. What else the process ended by (a guest's
+/// trap, which can name the paths of its build) goes to the log alone, and
+/// the client is told the driver ended without a response.
 fn unended(headed: bool, ended: Option<Result<String, String>>) -> Unended {
     use crate::planner::{ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, STARVED, TIERS_FULL};
     const BARE: &str = "the driver ended without a response";
@@ -1248,7 +1247,7 @@ mod tests {
 
     /// A process the planner ended because a fire of it can never fit,
     /// before its head went out, answers 400 with the planner's words in
-    /// OpenAI's error shape; after its head, the response is cut short with
+    /// the handler's error shape; after its head, the response is cut short with
     /// them. A shortage by code answers 503 with its words; what else it
     /// ended by, a 502 with the bare sentence.
     #[test]
