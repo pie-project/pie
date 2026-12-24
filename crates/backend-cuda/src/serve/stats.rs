@@ -672,6 +672,21 @@ impl Shell {
         self.airborne.count()
     }
 
+    /// The steps this shell has fired since load, arming's included.
+    #[cfg(feature = "test-pins")]
+    #[must_use]
+    pub fn steps_fired(&self) -> u64 {
+        self.airborne.entered()
+    }
+
+    /// The compositions arming stated eager by name, by key, in a stable
+    /// order.
+    #[cfg(feature = "test-pins")]
+    #[must_use]
+    pub fn stated_eager(&self) -> Vec<String> {
+        self.cache.stated_eager()
+    }
+
     #[must_use]
     pub fn weights_from_cache(&self) -> bool {
         self.weights.from_cache()

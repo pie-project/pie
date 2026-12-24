@@ -232,6 +232,10 @@ pub struct Shell {
     pad: bool,
     bodies: bool,
     bodies_mem: usize,
+    /// A test's pinned count of the bodies arming holds
+    /// ([`crate::Knobs::bodies_belt`]).
+    #[cfg(feature = "test-pins")]
+    bodies_belt: Option<usize>,
     /// Where this deployment's measured bodies are recorded
     /// ([`measured`]), once every rung arms; none without a cache dir.
     bodies_record: Option<std::path::PathBuf>,
@@ -1924,6 +1928,33 @@ impl Shell {
             voxels,
             shape: None,
         })
+    }
+
+    /// States the composition a fire of `lanes` would make eager by name,
+    /// firing nothing. Its body key is whole once the fire is prepared, on
+    /// the host: what the enqueue would walk past that (the weights it
+    /// streams, a synthetic fire's rows nothing reads) learns nothing more.
+    /// The prepared fire is dropped unenqueued, its staging slot back with
+    /// it; the host's account of the lanes is what the fire would have left.
+    pub(crate) fn state_view(
+        &mut self,
+        lanes: &[Seated<'_>],
+        media: &[Media<'_>],
+        voxels: &[Clips<'_>],
+    ) -> Result<()> {
+        let prepared = FrameShell::prepare(
+            self,
+            StepView {
+                lanes,
+                attachments: &[],
+                media,
+                voxels,
+                shape: None,
+            },
+            None,
+        )?;
+        self.cache.state_eager(&prepared.key);
+        Ok(())
     }
 
     /// One fire of `step`, its logits read back.
