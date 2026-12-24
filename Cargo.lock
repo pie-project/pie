@@ -504,6 +504,7 @@ dependencies = [
 name = "backend-xla"
 version = "0.6.0"
 dependencies = [
+ "backend-cpu",
  "blake3",
  "checkpoint",
  "comm",
