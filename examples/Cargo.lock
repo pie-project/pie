@@ -942,6 +942,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "turn-detection"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "media",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -48,6 +48,7 @@ members = [
     "token-healing",
     "top-a-sampling",
     "tova-attention",
+    "turn-detection",
     "xtc-sampling",
 ]
 

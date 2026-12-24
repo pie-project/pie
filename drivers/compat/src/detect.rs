@@ -1,8 +1,18 @@
-//! From the model's probabilities, chunk by chunk, to the decision a
-//! duplex agent acts on, by the thresholds its meta's `turns.decode`
-//! states: an event is said once two chunks together hold it, the turn's
-//! grammar is kept (an eager end is confirmed, resumed or timed out), and a
-//! long context is started over at a quiet moment.
+//! Streaming turn detection: whose turn it is in a talk, one decision a
+//! chunk of its audio, by a model whose meta states `turns`.
+//!
+//! [`Detector`] runs the model. A chunk's log-mel frames, with those before
+//! them that its window holds, go through `audio.conv` and `audio.encode`
+//! afresh; the chunk's own rows are spoken into the `text` reading, between
+//! its markers and beside whether the assistant is speaking, on one working
+//! set that lasts the context. The logits at the last row over the labels
+//! are the model's say.
+//!
+//! [`Chain`] turns their probabilities into the decision a duplex agent acts
+//! on, by the thresholds `turns.decode` states: an event is said once two
+//! chunks together hold it, the turn's grammar is kept (an eager end is
+//! confirmed, resumed or timed out), and a long context is started over at a
+//! quiet moment.
 
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, one};
@@ -250,6 +260,8 @@ impl Chain {
     }
 }
 
+/// The model's `meta.turns`: a chunk's frames, what is written around its
+/// rows, and what decides on them.
 #[derive(Deserialize)]
 pub struct Turns {
     frames: usize,
@@ -266,6 +278,7 @@ pub struct Turns {
     pub decode: Rules,
 }
 
+/// What the detector hears of `meta.audio`.
 #[derive(Deserialize)]
 pub struct Ear {
     pub rate: u32,
@@ -276,6 +289,7 @@ pub struct Ear {
     chunk: usize,
 }
 
+/// A detector bound to its model, and the context it hears in.
 pub struct Detector {
     pub turns: Turns,
     pub ear: Ear,
@@ -395,7 +409,7 @@ impl Detector {
         );
         let pass = self.encode.pass()?;
         pass.release_on_drop();
-        rows_of(&self.encode, &pass, rows)?;
+        self.encode.stand_in(&pass, rows)?;
         pass.input(0, &self.encode.input_on(InputAxis::Row)?.name, &stem)?;
         pass.state(&[&clip], StateGeometry::folding())?;
         pass.epilogue(move || {
@@ -408,7 +422,7 @@ impl Detector {
         self.tell(&[self.next, open], |_| Ok(()))?;
         let pass = self.spoken.pass()?;
         pass.release_on_drop();
-        rows_of(&self.spoken, &pass, rows - first)?;
+        self.spoken.stand_in(&pass, rows - first)?;
         pass.input(0, &self.spoken.input_on(InputAxis::Row)?.name, &heard)?;
         pass.state(&[&self.trunk], StateGeometry::folding())?;
         let done = Channel::new([1], dtype::u32);
@@ -427,6 +441,7 @@ impl Detector {
         })?;
         self.next = slot;
         let logits = said.take_host::<Vec<f32>>().await;
+        // Its channels are read: they go with it.
         drop(marks);
         logits
     }
@@ -449,19 +464,11 @@ impl Detector {
     }
 }
 
+/// The labels' probabilities, of their logits.
 pub fn softmax(logits: &[f32]) -> [f64; 8] {
     let top = logits.iter().copied().fold(f32::MIN, f32::max);
     let e: Vec<f64> = logits.iter().map(|v| f64::from(v - top).exp()).collect();
     let sum: f64 = e.iter().sum();
     // To five decimals, as the release's own thresholds read them.
     std::array::from_fn(|i| (e[i] / sum * 1e5).round() / 1e5)
-}
-
-/// Binds `lane`'s `rows` token rows, which its input stands in for.
-fn rows_of(lane: &Lane, pass: &ForwardPass, rows: u32) -> Result<()> {
-    if lane.decl.embeds {
-        let (pads, ends) = (vec![0i32; rows as usize], [0u32, rows]);
-        pass.embed(&Channel::from(pads), &Channel::from(ends))?;
-    }
-    Ok(())
 }
