@@ -1,7 +1,7 @@
 //! A fire reads each voxel input it is fed: a lane laying a clip's i32 ids
 //! and its f32 spans, two inputs at two elements, reads both exactly.
 
-use crate::backend::{self, Boot, Clips, Context, Lane, Seated, Shell};
+use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
 use poem::ops::{elemwise, gather};
 use poem::{Dtype, ForwardHybrid, Input, StateRows, trace_hybrid};
 use poem_compiler::{Budget, VoxelLadder};
@@ -28,7 +28,7 @@ impl ForwardHybrid for IdsAndSpans {
 #[test]
 fn a_fire_reads_two_voxel_inputs_of_two_elements() {
     let device = crate::gpu::device_boot();
-    if Context::bind(&device, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&device).is_none() {
         eprintln!("not asked: no device");
         return;
     }
