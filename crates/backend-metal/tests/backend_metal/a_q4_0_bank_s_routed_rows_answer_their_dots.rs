@@ -171,10 +171,11 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 let value = |b: &[u8; 2]| f64::from(f32::from_le_bytes([0, 0, b[0], b[1]]));
                 (bytes.as_chunks::<2>().0.iter().map(value)).collect::<Vec<_>>()
             };
-            // The per-route select sums a row's inputs four at a time in
-            // bf16, and a sorted one decodes each weight to it.
-            let near = |have: f64, (want, size): (f64, f64)| {
-                (have - want).abs() <= 0.005 * want.abs() + 1e-3 * size
+            // A sorted route's weights and a prompt's are decoded to bf16; the
+            // per-route select's sums are f32.
+            let rounded = if batched { 1e-3 } else { 1e-5 };
+            let near = |have: f64, (want, size): (f64, f64), rounded: f64| {
+                (have - want).abs() <= 0.005 * want.abs() + rounded * size
             };
             for (at, have) in (0..).zip(read(pairs)) {
                 let (pair, col) = (at / N, at % N);
@@ -184,7 +185,7 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                     want += f64::from(bias(expert * N + col));
                 }
                 assert!(
-                    near(have, (want, size)),
+                    near(have, (want, size), rounded),
                     "tile {tile}, biased {biased}, family {family}, route {pair} of expert \
                      {expert}, column {col}: {have}, not {want}"
                 );
@@ -221,7 +222,7 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 for (at, have) in (0..).zip(read(rows)) {
                     let want = dot(at / N, 0, at % N);
                     assert!(
-                        near(have, want),
+                        near(have, want, 1e-3),
                         "dense, family {family}, row {} of {rows}, column {}: {have}, not {want:?}",
                         at / N,
                         at % N
