@@ -513,6 +513,23 @@ impl From<poem_exec::Error> for Fault {
 }
 
 impl Fault {
+    /// The lanes of its step it refuses, the rest submitted again
+    /// (`engine::Error::Lanes`, `api::fault`); `None` where it fails the
+    /// step whole.
+    #[must_use]
+    pub(crate) fn refused_lanes(&self) -> Option<Vec<u32>> {
+        if let Some(lane) = self.lane() {
+            return Some(vec![lane]);
+        }
+        match self {
+            Fault::Overreach { lanes, .. } | Fault::Untabled { lanes, .. } => {
+                Some(lanes.clone().collect())
+            }
+            Fault::Fragmented { lanes, .. } if !lanes.is_empty() => Some(lanes.clone()),
+            _ => None,
+        }
+    }
+
     /// A [`Fault::Fragmented`] told the lanes of the fire's `rows` whose
     /// classes break its run; any other fault as it is.
     #[must_use]

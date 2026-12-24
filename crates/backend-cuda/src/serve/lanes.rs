@@ -121,6 +121,22 @@ impl Attached {
     pub fn span(&self) -> std::ops::Range<u32> {
         self.lane..self.lane + self.lanes.max(1)
     }
+
+    /// What its pass is, read from its lanes (the slot, tokens and
+    /// positions of each): the same pass submitted again without the lanes
+    /// beside it refused is the same, its lanes renumbered.
+    #[must_use]
+    pub(crate) fn pass<'l>(
+        &self,
+        lanes: impl Fn(u32) -> Option<(u32, &'l [u32], &'l [u32])>,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for lane in self.span() {
+            lanes(lane).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
 }
 
 pub(crate) const MROPE_COORDS: usize = 3;
