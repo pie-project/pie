@@ -403,9 +403,31 @@ impl Run<'_> {
                 let v = gather::concat_cols(l.f(), &vals, o_y.landing())?;
                 l.land(o_y, v)
             }),
-            Gather::SplitQkvPadded { .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-            }
+            Gather::SplitQkvPadded {
+                packed,
+                heads,
+                widths,
+                head_dim,
+                q,
+                k,
+                v,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let p = l.read(self.tensor(*packed))?;
+                let (o_q, o_k, o_v) = (self.tensor(*q), self.tensor(*k), self.tensor(*v));
+                let (qv, kv, vv) = gather::split_qkv_padded(
+                    l.f(),
+                    p,
+                    *heads,
+                    *widths,
+                    *head_dim,
+                    o_q.landing(),
+                    o_k.landing(),
+                    o_v.landing(),
+                )?;
+                l.land(o_q, qv)?;
+                l.land(o_k, kv)?;
+                l.land(o_v, vv)
+            }),
             Gather::SegmentPool { x, csr, pooling, y } => {
                 let Some(bounds) = self.lane_bounds(*csr) else {
                     return Err(crate::lower::stablehlo::error::refuse(

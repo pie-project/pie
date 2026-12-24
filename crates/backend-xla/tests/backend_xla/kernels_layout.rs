@@ -279,3 +279,56 @@ fn row_moves_gather_scatter_and_permute() {
     );
     assert_close(&b.read_f32(un), &scattered(&[2, 5, 0]), 0.0, 0.0);
 }
+
+/// `gather.split_qkv_padded` against the host's cut: a packed row of query,
+/// key and value heads of their own widths, each head landed in a wider
+/// head and zero past its width.
+#[test]
+fn a_padded_head_split_answers_the_host_s_cut() {
+    use backend_xla::lower::stablehlo::gather::split_qkv_padded;
+    let (rows, qh, kvh, wk, wv, d) = (2usize, 3usize, 1usize, 5usize, 4usize, 8usize);
+    let width = (qh + kvh) * wk + kvh * wv;
+    let packed: Vec<f32> = (0..rows * width).map(|i| (i as f32) / 4.0).collect();
+    let mut b = backend_xla::bench::Bench::new();
+    let p = b.f32(rows as u32, width as u32, &packed);
+    let q = b.zeros(dtype::Dtype::F32, rows as u32, (qh * d) as u32);
+    let k = b.zeros(dtype::Dtype::F32, rows as u32, (kvh * d) as u32);
+    let v = b.zeros(dtype::Dtype::F32, rows as u32, (kvh * d) as u32);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let p_v = l.read(p)?;
+                let (qv, kv, vv) = split_qkv_padded(
+                    l.f(),
+                    p_v,
+                    [qh as u32, kvh as u32],
+                    [wk as u32, wv as u32],
+                    d as u32,
+                    q.landing(),
+                    k.landing(),
+                    v.landing(),
+                )?;
+                l.land(q, qv)?;
+                l.land(k, kv)?;
+                l.land(v, vv)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let cut = |base: usize, n: usize, w: usize| {
+        let mut out = vec![0.0f32; rows * n * d];
+        for t in 0..rows {
+            for h in 0..n {
+                for c in 0..w {
+                    out[t * n * d + h * d + c] = packed[t * width + base + h * w + c];
+                }
+            }
+        }
+        out
+    };
+    backend_xla::bench::assert_close(&b.read_f32(q), &cut(0, qh, wk), 0.0, 0.0);
+    backend_xla::bench::assert_close(&b.read_f32(k), &cut(qh * wk, kvh, wk), 0.0, 0.0);
+    backend_xla::bench::assert_close(&b.read_f32(v), &cut((qh + kvh) * wk, kvh, wv), 0.0, 0.0);
+}
