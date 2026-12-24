@@ -40,21 +40,21 @@ impl Platform {
 
     /// The dtype this platform's kernels read a weight of `axes` axes stored
     /// at `dtype` as, its codes as they are; `None` where it lands widened. A
-    /// PTQ1_0 ternary bank only CUDA and Metal decode in the dot. Of codes
-    /// under f32 or f16 factors Metal reads block FP8, of a routed bank (three
-    /// axes), and i4g32 as the u4g32 of the same codes, its gains in bf16, as
-    /// i8g32 as the u8g32, of no routed bank; GGUF's K-quant blocks it reads
-    /// none of.
+    /// PTQ1_0 ternary bank only CUDA and Metal decode in the dot. Offset-binary
+    /// codes under f16 gains CUDA alone reads: i4g32 is the u4g32 of the same
+    /// codes elsewhere, its gains in bf16, and i8g32 on Metal the u8g32, of
+    /// no routed bank (three axes). Of codes under f32 factors Metal reads
+    /// block FP8, of a routed bank; GGUF's K-quant blocks it reads none of.
     #[must_use]
     pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
         let as_stored = match dtype {
-            Dtype::I4g32 if self == Platform::Metal => return Some(Dtype::U4g32),
+            Dtype::I4g32 if self != Platform::Cuda => return Some(Dtype::U4g32),
             Dtype::I8g32 if self == Platform::Metal && axes <= 2 => return Some(Dtype::U8g32),
+            Dtype::I8g32 => self == Platform::Cuda,
             Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
             Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
             Dtype::E4m3g128
             | Dtype::E4m3tensor
-            | Dtype::I8g32
             | Dtype::U2g16k
             | Dtype::I3g16k
             | Dtype::U4g32k
@@ -791,6 +791,21 @@ fn one() -> u32 {
 mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
     use super::Platform;
     use crate::value::Dtype;
+
+    /// Codes under f16 gains are read as they are on CUDA alone.
+    #[test]
+    fn codes_under_f16_gains_are_affine_ones_past_cuda() {
+        for (platform, four, eight) in [
+            (Platform::Cuda, Dtype::I4g32, Some(Dtype::I8g32)),
+            (Platform::Metal, Dtype::U4g32, Some(Dtype::U8g32)),
+            (Platform::Vulkan, Dtype::U4g32, None),
+            (Platform::Wgpu, Dtype::U4g32, None),
+            (Platform::Xla, Dtype::U4g32, None),
+        ] {
+            assert_eq!(platform.reads_stored(Dtype::I4g32, 2), Some(four));
+            assert_eq!(platform.reads_stored(Dtype::I8g32, 2), eight);
+        }
+    }
 
     /// A PTQ1_0 artifact lands as stored on CUDA and Metal, and widened
     /// (its weights at the model's own precision) on every other platform.
