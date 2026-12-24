@@ -138,6 +138,7 @@ pub fn kda(
 
 /// Each request's rows of the query CSR, in order over its slot: the
 /// planes and the slot table bound whole, the CSR's rows from row `row0`.
+#[allow(clippy::too_many_arguments)]
 pub fn kda_chunked(
     ctx: &Ctx<'_>,
     tier: Tier,
