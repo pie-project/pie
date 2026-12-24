@@ -12,6 +12,7 @@ members = [
     "depth",
     "entropy-adaptive-temperature",
     "eta-epsilon-sampling",
+    "features",
     "forecast",
     "greenlist-watermarking",
     "json-schema-constrained-decoding",
