@@ -557,6 +557,42 @@ pub(crate) fn decode_refusal(
     ))
 }
 
+/// The negative prompt a request names (`named`), as its sampler reads one:
+/// the text its unconditional lanes read where it guides beside them (`cfg`,
+/// under its model's `guidance` at `scale`), the empty one where it names
+/// none. Text where no negative runs is a 400 naming why; an empty one names
+/// none, and passes.
+pub(crate) fn negative(
+    named: Option<&str>,
+    guidance: model::Guidance,
+    scale: f32,
+    cfg: bool,
+) -> std::result::Result<&str, ApiError> {
+    let named = named.unwrap_or("");
+    let why = match guidance {
+        _ if named.is_empty() => return Ok(named),
+        model::Guidance::Embedded => {
+            "its guidance is embedded in its denoiser (`latent.guidance` `embedded`), which \
+             reads no negative"
+                .to_string()
+        }
+        model::Guidance::Unguided => {
+            "its release samples without guidance (`latent.guidance` `none`), which reads no \
+             negative"
+                .to_string()
+        }
+        model::Guidance::Cfg if !cfg => format!(
+            "at `guidance` {scale} no negative runs beside the prompt: a `guidance` past 1 \
+             guides away from it"
+        ),
+        model::Guidance::Cfg => return Ok(named),
+    };
+    Err(video::invalid(
+        format!("`negative_prompt` is not read by this model: {why}; send none, or an empty one"),
+        "negative_prompt",
+    ))
+}
+
 /// The 400 for a guidance asked of a model whose release samples without
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {
@@ -926,12 +962,22 @@ async fn generate(
 
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
-    // (each picture's prompt, and the empty prompt, its unconditional,
-    // beside it under guidance where the model reads it so; zeros where it
-    // reads those, in the shape of what the prompt makes)
-    let zeros = cfg && space.zero_negative;
+    // (each picture's prompt, and its negative (the empty prompt where it
+    // names none), its unconditional, beside it under guidance where the
+    // model reads it so; zeros where it reads those, in the shape of what the
+    // prompt makes)
+    let negative = negative(
+        req.negative_prompt.as_deref(),
+        space.guidance,
+        guidance,
+        cfg,
+    )?;
+    // (zeros stand for no negative: one named is its text's)
+    let zeros = cfg && space.zero_negative && negative.is_empty();
     let texts: Vec<&str> = (0..images)
-        .flat_map(|_| std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some("")))
+        .flat_map(|_| {
+            std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
+        })
         .collect();
     let mut made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
     let mut zeroed = Vec::new();
@@ -1250,6 +1296,39 @@ async fn decode_tiled(
 
 #[cfg(test)]
 mod tests {
+    /// A negative prompt is the unconditional's text where a pair guides by
+    /// text; where none runs, text is a 400 naming the field and why, and the
+    /// empty one passes as none does. Spaces are text.
+    #[test]
+    fn a_negative_prompt_is_read_where_a_negative_runs_and_refused_where_none_does() {
+        use inferlet::model::Guidance::{Cfg, Embedded, Unguided};
+        let negative = super::negative;
+        assert_eq!(negative(Some("red"), Cfg, 7.5, true), Ok("red"));
+        assert_eq!(negative(Some("  "), Cfg, 7.5, true), Ok("  "));
+        assert_eq!(negative(Some(""), Cfg, 7.5, true), Ok(""));
+        assert_eq!(negative(None, Cfg, 7.5, true), Ok(""));
+        for (guidance, scale, cfg, why) in [
+            (Embedded, 3.5, false, "embedded"),
+            (Unguided, 1.0, false, "without guidance"),
+            (Cfg, 1.0, false, "past 1"),
+        ] {
+            for named in [None, Some("")] {
+                assert_eq!(negative(named, guidance, scale, cfg), Ok(""));
+            }
+            for named in ["red", "  "] {
+                let refused =
+                    negative(Some(named), guidance, scale, cfg).expect_err("no negative runs");
+                assert_eq!(refused.status, 400);
+                assert!(
+                    refused.message().contains("`negative_prompt`")
+                        && refused.message().contains(why),
+                    "{}",
+                    refused.message()
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_program_stating_no_stream_is_refused_as_unservable() {
         assert_eq!(super::streamed(true), Ok(()));
