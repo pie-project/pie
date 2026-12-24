@@ -9,6 +9,7 @@ members = [
     "consensus-decoding",
     "constrained-speculative-decoding",
     "contrastive-decoding",
+    "depth",
     "entropy-adaptive-temperature",
     "eta-epsilon-sampling",
     "forecast",

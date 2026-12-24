@@ -128,6 +128,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "depth"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dflash-speculative-bench"
 version = "0.1.0"
 dependencies = [
