@@ -1,11 +1,17 @@
 //! The worker policy pie runs when `[runtime] worker_policy` names none. It
 //! writes only what differs from the columns' own defaults:
 //!
-//! - The cache a process leaves when it exits is kept on the device and
-//!   nowhere else: `retention/tiers {ws, all} = [device]`. When the device
-//!   wants its room it is dropped, not moved down, unless another policy
-//!   keys it there. Live processes and resting handles keep the column's
-//!   default (every tier), so a suspended or parked set still moves down.
+//! - The cache a process leaves when it exits keeps its prompt on the
+//!   device and the host: `retention/tiers {ws, prompt} = [device, host]`,
+//!   and its decoded tail on the device alone, `{ws, all} = [device]`. As
+//!   the device fills, the prompts used longest ago move to the host, where
+//!   it has room past what is suspended there. A conversation's next turn
+//!   then pays a copy where it paid a prefill of all that went before. No
+//!   request waits for a prompt to leave: where room is wanted sooner than
+//!   that, or the host has none, prompts are dropped, as tails always are.
+//!   Nothing moves while the device has room for the fires to come, nor to
+//!   the disk. Live processes and resting handles keep the column's default
+//!   (every tier), so a suspended or parked set still moves down.
 //! - Among that cache, its decoded tail goes before its prompt:
 //!   `retention/priority {ws, all} = -1` and `{ws, prompt} = 0`. Equal
 //!   priorities fall to the engine's own order, least recently used.
