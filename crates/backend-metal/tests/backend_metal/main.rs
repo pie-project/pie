@@ -54,6 +54,7 @@ mod a_tiled_rope_turns_each_channel_at_its_own_angle;
 mod an_airborne_pass_samples_its_own_row;
 mod an_arctangent_answers_the_host_s;
 mod an_attention_over_spans_answers_its_host_reference;
+mod an_f16_plane_runs_as_the_host_does;
 mod an_f32_table_gathers_its_rows;
 mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;
 mod an_operator_declared_adapter_is_refused;

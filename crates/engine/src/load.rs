@@ -343,7 +343,7 @@ pub fn refuse_f16_compute(kind: &str, trace: &poem_ir::Trace) -> crate::Result<(
     match trace.computes_f16() {
         Some(op) => Err(crate::Error::Load(format!(
             "the {kind} engine has no f16 compute and `{op}` lands f16 rows; a program \
-             computing in f16 runs on the cuda, rocm or cpu engine"
+             computing in f16 runs on the cuda, rocm, metal or cpu engine"
         ))),
         None => Ok(()),
     }

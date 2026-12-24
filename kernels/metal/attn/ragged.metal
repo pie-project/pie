@@ -177,6 +177,7 @@ instantiate_ragged_scalar_masks(bfloat16, bfloat, 32)
 instantiate_ragged_scalar_masks(bfloat16, bfloat, 64)
 instantiate_ragged_scalar_masks(bfloat16, bfloat, 128)
 instantiate_ragged_scalar_masks(bfloat16, bfloat, 256)
+instantiate_ragged_scalar_masks(float16, half, 64)
 
 template <typename T, int D, int KT, int MASK>
 [[kernel]] [[max_total_threads_per_threadgroup(128)]] void ragged_mma(
@@ -406,3 +407,4 @@ instantiate_ragged_mma(bfloat16, bfloat, 64, 16, kDense, "dense")
 instantiate_ragged_mma(bfloat16, bfloat, 72, 16, kDense, "dense")
 instantiate_ragged_mma(bfloat16, bfloat, 128, 16, kDense, "dense")
 instantiate_ragged_mma(bfloat16, bfloat, 256, 16, kDense, "dense")
+instantiate_ragged_mma(float16, half, 64, 16, kDense, "dense")

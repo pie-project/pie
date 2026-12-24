@@ -21,6 +21,10 @@ const NARROW_GROUP: [u32; 3] = [32, 1, 2];
 
 const VECTOR_ENTRY: &str = "dense_gemv_t_bfloat16";
 
+/// The row tiles over f16 planes, their sums f32 as the bf16 tiles' are.
+const TILE_F16_ENTRY: &str = "dense_gemm_t_float16_bm_32_bk_32_bn_32";
+const NARROW_F16_ENTRY: &str = "dense_gemm_t_float16_bm_8_bk_64_bn_32";
+
 const KSPLIT_ENTRY: &str = "dense_gemv_t_ksplit_bfloat16";
 
 const KSPLIT_F32_ENTRY: &str = "dense_gemv_t_ksplit_bfloat16_float32";
@@ -386,16 +390,21 @@ pub fn act_x_wt(
     w: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
+    let half = dtype_dispatch!(op, act.dtype, { Bf16 => false, F16 => true });
     let (rows, columns, contraction) = extent(op, act, y)?;
     if rows == 0 {
         return Ok(());
     }
-    let f32_out = y.dtype == dtype::Dtype::F32;
-    note_shape(rows, columns, contraction, f32_out);
-    let routed = route(tuning, rows, columns, contraction, f32_out);
+    let fire = if half {
+        fire_f16(op, w, y, rows, columns)?
+    } else {
+        let f32_out = y.dtype == dtype::Dtype::F32;
+        note_shape(rows, columns, contraction, f32_out);
+        let routed = route(tuning, rows, columns, contraction, f32_out);
+        routed.fire().apply(routed.grid(op, rows, columns)?)
+    };
     ctx.fire(
-        routed.fire().apply(routed.grid(op, rows, columns)?),
+        fire,
         &[
             act.arg(),
             w.arg(),
@@ -405,6 +414,26 @@ pub fn act_x_wt(
             stated(op, contraction)?.arg(),
         ],
     )
+}
+
+/// The fire of a product over f16 planes, whatever the profile picks for
+/// bf16's: a row tile, fewer rows than it holds padded.
+fn fire_f16(
+    op: &'static str,
+    w: Tensor,
+    y: Tensor,
+    rows: u32,
+    columns: u32,
+) -> Result<Fire, Error> {
+    if let Some(t) = [w, y].into_iter().find(|t| t.dtype != dtype::Dtype::F16) {
+        return Err(Error::DtypeUnsupported { op, dtype: t.dtype });
+    }
+    let (entry, tile, group) = if rows < TILE_M {
+        (NARROW_F16_ENTRY, NARROW_M, NARROW_GROUP)
+    } else {
+        (TILE_F16_ENTRY, TILE_M, TILE_GROUP)
+    };
+    Ok(Fire::at(FILE, entry).apply(tile_grid(op, rows, columns, tile, group)?))
 }
 
 /// The tensor-op tile's rows where the columns are not whole 128-wide tiles
@@ -686,8 +715,7 @@ pub fn matmul_split(
     right: Tensor,
 ) -> Result<bool, Error> {
     const OP: &str = "linear.matmul";
-    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
-    if [left.dtype, right.dtype, w.dtype] != [dtype::Dtype::Bf16; 3] {
+    if [act.dtype, left.dtype, right.dtype, w.dtype] != [dtype::Dtype::Bf16; 4] {
         return Ok(false);
     }
     let cut = left.width;
