@@ -4412,7 +4412,8 @@ fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<
 }
 
 /// Each segment of `w`'s cut as the checkpoint holds it whole, and how many
-/// ranks in a row read the same share of it.
+/// ranks in a row read the same share of it. A cut into one part is no cut:
+/// every rank holds the weight whole, and reads its plane as stored.
 fn banding(w: &Weight, tp: u32) -> Option<Bands> {
     match &w.shard {
         // A weight whose cut was left to the compiler and reaches the
@@ -4422,17 +4423,19 @@ fn banding(w: &Weight, tp: u32) -> Option<Bands> {
             axis,
             segments,
             heads,
-        } => Some((
-            *axis,
-            segments
+        } => {
+            let parts: Vec<u32> = (0..segments.len())
+                .map(|i| cut_parts(w, heads.get(i).copied(), tp))
+                .collect();
+            if parts.iter().all(|parts| *parts == 1) {
+                return None;
+            }
+            let legs = segments
                 .iter()
-                .enumerate()
-                .map(|(i, segment)| {
-                    let parts = cut_parts(w, heads.get(i).copied(), tp);
-                    (leg_extent(*segment, parts, &w.name), tp / parts)
-                })
-                .collect(),
-        )),
+                .zip(parts)
+                .map(|(segment, parts)| (leg_extent(*segment, parts, &w.name), tp / parts));
+            Some((*axis, legs.collect()))
+        }
     }
 }
 
@@ -5307,7 +5310,8 @@ mod tests {
 
     /// A bank of four experts cut along its experts over two tensor ranks:
     /// each rank's plane is its even block of whole experts, rank 0 experts
-    /// 0 and 1, rank 1 experts 2 and 3, bytes as stored.
+    /// 0 and 1, rank 1 experts 2 and 3, bytes as stored. One rank's cut is
+    /// none: its bank is the stored plane.
     fn a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts() {
         use checkpoint::executor::Execution;
         use checkpoint::executor::sink::MemorySink;
@@ -5325,12 +5329,12 @@ mod tests {
         let src = ztensor::Source::open(dir.path().join("model.zt")).expect("it reads back");
         // A rank's param, as the shard pass leaves it: its share of the
         // experts, cut along axis 0.
-        let param = crate::Param {
+        let param = |experts: u64| crate::Param {
             name: "bank".into(),
-            shape: vec![2, 2, 2],
+            shape: vec![experts, 2, 2],
             shard: crate::Split::Cut {
                 axis: 0,
-                segments: vec![2],
+                segments: vec![experts],
                 heads: Vec::new(),
             },
             dtype: Dtype::Bf16,
@@ -5339,8 +5343,13 @@ mod tests {
             experts: None,
             format: None,
         };
-        let contract =
-            own_contract(&src, &[param], 2, Platform::Metal).expect("the bank's contract");
+        let read = |experts: u64, ranks: u32| {
+            own_contract(&src, &[param(experts)], ranks, Platform::Metal)
+                .expect("the bank's contract")
+        };
+        let contract = read(2, 2);
+        assert_eq!(contract.stored_plane("bank"), None);
+        assert_eq!(read(4, 1).stored_plane("bank"), Some("bank"));
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
         for (rank, held) in [(0u32, [1u8, 2]), (1, [3, 4])] {
             let target = StorageTarget {
