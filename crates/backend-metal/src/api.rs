@@ -279,6 +279,7 @@ fn fault(fault: Fault) -> Error {
         | Fault::Recipe(_)
         | Fault::Shader { .. }
         | Fault::Unprepared { .. }
+        | Fault::Unserved(_)
         | Fault::Unbound { .. } => Error::Load(fault.to_string()),
         Fault::Ceiling { what, need, have } => Error::Impossible(format!(
             "this fire wants {need} {what} and the load reserved {have}"
