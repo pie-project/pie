@@ -2072,9 +2072,10 @@ fn groups_ordered(
     rows: Expr,
     order: &[i64],
 ) -> Result<Vec<TensorContract>, Error> {
-    const WORD: usize = 8;
     let pairing = scaling(w);
     let group = pairing.group_size as usize;
+    // The codes a u32 holds.
+    let word = 32 / w.dtype.bits() as usize;
     let whole = |run: &[i64]| {
         run.len() == group
             && run[0] % group as i64 == 0
@@ -2105,14 +2106,14 @@ fn groups_ordered(
     let shape = extents(w);
     let mut words = shape.clone();
     let mut groups = shape.clone();
-    *words.last_mut().expect("a contracted axis") /= WORD as i64;
+    *words.last_mut().expect("a contracted axis") /= word as i64;
     *groups.last_mut().expect("a contracted axis") /= group as i64;
     // A plane is read at another width only whole, so the words are one.
     let turned = format!("{}.words", stored.name);
     let u32s = Encoding::Raw(DType::U32);
     let read = Expr::out(stored.name.clone())
         .transmute(TensorType::new(words.clone(), u32s.clone()))
-        .gather(axis, every(WORD));
+        .gather(axis, every(word));
     out.push(TensorContract::new(turned.clone(), read, words, u32s).internal());
     let codes = Expr::out(turned).transmute(TensorType::new(shape, grouped(w)));
     out.push(TensorContract::inferred(w.name.clone(), codes, grouped(w)));
@@ -4934,6 +4935,7 @@ mod tests {
     /// group is refused.
     fn a_bank_s_columns_are_read_in_an_order_of_whole_groups() {
         ordered_by_groups(QuantScheme::GgufQ4K, Dtype::U4g32, 3);
+        ordered_by_groups(QuantScheme::GgufQ8_0, Dtype::I8g32, 2);
     }
 
     /// The same of `scheme`'s blocks landing at `dtype`, in `planes` planes.
