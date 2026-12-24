@@ -28,7 +28,7 @@ inline float nax_mxfp4_scale(uchar code) {
 
 // The format of a bank's codes: `FMT`.
 constant constexpr int NAX_AFFINE = 0, NAX_MXFP4 = 1, NAX_NVFP4 = 2, NAX_MXFP8 = 3,
-                       NAX_TILE_FP8 = 4, NAX_AFFINE_G32 = 5;
+                       NAX_TILE_FP8 = 4, NAX_AFFINE_G32 = 5, NAX_AFFINE_U8 = 6;
 
 // A tile's rows, its slice's columns (`kernels_metal::linear::moe::NAX_COLUMNS`) and a step's
 // depth: a 64-wide affine group, or two 32-code runs of the block formats and of 32-wide groups.
@@ -52,9 +52,9 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
     return;
   const uint row = row_tile * BM;
   const ulong column = ulong(column_tile) * RN_BN;
-  constexpr bool BYTES = FMT == NAX_MXFP8 || FMT == NAX_TILE_FP8;
+  constexpr bool BYTES = FMT == NAX_MXFP8 || FMT == NAX_TILE_FP8 || FMT == NAX_AFFINE_U8;
   const ulong code_row = BYTES ? ulong(width) : ulong(width / 2);
-  constexpr bool AFFINE = FMT == NAX_AFFINE || FMT == NAX_AFFINE_G32;
+  constexpr bool AFFINE = FMT == NAX_AFFINE || FMT == NAX_AFFINE_G32 || FMT == NAX_AFFINE_U8;
   constexpr int GROUP = FMT == NAX_AFFINE_G32 ? 32 : 64;
   // A scale an affine group (bfloat), a 32-wide block (one E8M0 byte), a 16-wide one (one
   // E4M3 byte) or a 128-wide tile (an f32).
@@ -135,7 +135,10 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
   {                                                                                                \
     threadgroup bfloat4 *to =                                                                      \
         reinterpret_cast<threadgroup bfloat4 *>((stage) + bi * RN_LD + bj);                        \
-    if constexpr (BYTES) {                                                                         \
+    if constexpr (FMT == NAX_AFFINE_U8) {                                                          \
+      _Pragma("clang loop unroll(full)") for (int w = 0; w < 8; ++w) to[w] =                       \
+          bfloat4(float4(as_type<uchar4>(words[w / 4][w % 4])) * scale + zero);                    \
+    } else if constexpr (BYTES) {                                                                  \
       /* Four E4M3 codes a word, each times its block's scale. */                                  \
       _Pragma("clang loop unroll(full)") for (int w = 0; w < 8; ++w) to[w] =                       \
           bfloat4(fp_e4m3x4(words[w / 4][w % 4]) * scale);                                         \
