@@ -3977,6 +3977,7 @@ impl KvStore {
             domain: self.domain,
             page_size: self.page_size,
             slots: self.disk_pool.capacity(),
+            build: env!("CARGO_PKG_VERSION"),
         };
         let (mut journal, held) = journal::Journal::open(path, header, kept)?;
         let mut pages: HashMap<Hash256, HeldPage> = HashMap::new();

@@ -2,8 +2,8 @@
 //! hold which sealed pages, so that the next run finds them again.
 //!
 //! A header names what the slots were written for (the cache domain, the
-//! page size and the slot count); a journal whose header does not match is
-//! started afresh. Then records, each summed: a page put in a slot, or slots
+//! page size and the slot count) and the build that wrote them; a journal
+//! whose header does not match is started afresh. Then records, each summed: a page put in a slot, or slots
 //! given up. A record that does not sum is where the journal ends: a run that
 //! died mid-append loses at most what it was appending. Opening compacts the
 //! journal to the pages still held.
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use super::hash::Hash256;
 
-const MAGIC: &[u8; 8] = b"piekvj02";
+const MAGIC: &[u8; 8] = b"piekvj03";
 const PUT: u8 = 1;
 const GIVEN_UP: u8 = 2;
 
@@ -28,6 +28,9 @@ pub struct Header {
     pub domain: Hash256,
     pub page_size: u32,
     pub slots: u32,
+    /// The version that computed the pages: another may compute, or lay
+    /// out, a page of the same tokens otherwise, so it reads none of them.
+    pub build: &'static str,
 }
 
 /// A sealed page a slot holds: its key, the key of the page before it (none
@@ -153,6 +156,8 @@ fn encode_header(header: Header) -> Vec<u8> {
     bytes.extend(header.domain);
     bytes.extend(header.page_size.to_le_bytes());
     bytes.extend(header.slots.to_le_bytes());
+    bytes.extend((header.build.len() as u32).to_le_bytes());
+    bytes.extend(header.build.as_bytes());
     let summed = sum(&bytes);
     bytes.extend(summed);
     bytes
@@ -281,6 +286,7 @@ mod tests {
             domain: [3; 32],
             page_size: 16,
             slots: 8,
+            build: "1.0.0",
         }
     }
 
@@ -313,6 +319,22 @@ mod tests {
         // Opened again, compacted: the same.
         let (_, held) = Journal::open(&path, header(), true).unwrap();
         assert_eq!(held.len(), 2);
+    }
+
+    #[test]
+    fn another_build_reads_none_of_a_journal_s_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g0.journal");
+        {
+            let (mut journal, _) = Journal::open(&path, header(), true).unwrap();
+            journal.put(1, &record(1, None)).unwrap();
+        }
+        let later = Header {
+            build: "1.0.1",
+            ..header()
+        };
+        let (_, held) = Journal::open(&path, later, true).unwrap();
+        assert!(held.is_empty());
     }
 
     #[test]
