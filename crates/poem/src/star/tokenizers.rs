@@ -341,6 +341,9 @@ pub(crate) fn record(
 pub(crate) struct Importing {
     pub(crate) fields: Vec<(String, FrozenValue)>,
     pub(crate) read: BTreeMap<String, Vec<String>>,
+    /// The checkpoint's files the import reads (`b.read_files([...])`),
+    /// where it names them.
+    pub(crate) files: Option<Vec<String>>,
 }
 
 thread_local! {

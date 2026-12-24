@@ -13,7 +13,7 @@ interface forward {
     use channel.{channel};
     use working-set.{working-set};
     use pipeline.{pipeline};
-    use media.{image, audio};
+    use media.{image, audio, stills-run};
 
     /// The rows one fire of a pass binds, as `program` and the engine count
     /// them: `total` against `model.max-pass-rows()`, `widest-lane` (the
@@ -30,6 +30,10 @@ interface forward {
     variant media-span {
         image(borrow<image>),
         audio(borrow<audio>),
+        /// One run several stills fill (`stills-run`). An `image` is the
+        /// run of that one still at offset 0, laid its own row of tokens
+        /// wide, with the marks its model cuts it with.
+        stills(stills-run),
     }
 
     /// A media span and where its run stands: `token-offset` is the row,

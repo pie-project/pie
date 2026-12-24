@@ -145,7 +145,13 @@ fn main() -> ExitCode {
         }
         server::region_compiler::register();
     }
-    match run_sync() {
+    // `--help` and `--version` print and exit here, unwatched.
+    let args = Cli::parse();
+    // A worker that dies says why: its watch logs how, and what it ran last.
+    if let Some(end) = daemon::watch::watch("worker", cli::watched_memory) {
+        return ExitCode::from(end.code());
+    }
+    match run_sync(args) {
         Ok(code) => code,
         Err(error) => {
             ui::report_error(&error);
@@ -171,8 +177,7 @@ fn build_worker_config(
     Ok(cfg)
 }
 
-fn run_sync() -> Result<ExitCode> {
-    let args = Cli::parse();
+fn run_sync(args: Cli) -> Result<ExitCode> {
     if args.no_kernels {
         cli::enable_no_kernels();
     }

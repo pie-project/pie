@@ -15,7 +15,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_resnet")
 
@@ -457,14 +457,25 @@ def p_image(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
+            # Its release reads the prompt's ids whole, uncut and unpadded,
+            # its mask all ones (diffusers@64e6f041 modular_pipelines/
+            # p_image_oss/encoders.py:161, :104).
+            "text": {"max_tokens": "none", "pad": "none"},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": c.spatial_compression,
+                # (a picture's side in pixels is a multiple of this: `spatial_compression` pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": c.spatial_compression * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -472,6 +483,9 @@ SIZES = {
     # P-Image-OSS: an 8-step 33.1B image generation and editing model, the
     # MiniMax-H3 DiT over a Qwen3-VL 4B text encoder, with its ViT-decoder VAE.
     "oss": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 8, "size": {"width": 2912, "height": 2912}},
         layers = 36,
         vocab = 151936,
         hidden = 5376,
@@ -534,11 +548,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"oss": "plain"}
+
 def config(size = "oss", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("P-Image", SIZES, size, overrides = overrides)
+    return sized("P-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "oss", kv_dtype = None, **overrides):
     """P-Image of the size `size` names (`SIZES`), its text encoders' kv rows

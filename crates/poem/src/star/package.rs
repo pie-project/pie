@@ -37,14 +37,15 @@ pub(crate) fn globals() -> &'static Globals {
     &ALL
 }
 
-/// What every stage may use: Starlark's own library with structs, the
-/// dtypes and float rounding.
+/// What every stage may use: Starlark's own library with structs and JSON,
+/// the dtypes and float rounding.
 pub(crate) fn base() -> GlobalsBuilder {
     GlobalsBuilder::extended_by(&[
         LibraryExtension::StructType,
         LibraryExtension::Map,
         LibraryExtension::Filter,
         LibraryExtension::Print,
+        LibraryExtension::Json,
     ])
     .with(crate::star::layout::numbers)
     .with(crate::star::layout::dtypes)

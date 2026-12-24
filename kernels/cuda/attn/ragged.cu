@@ -150,8 +150,10 @@ __global__ void ragged_general(
     const int k_end = span[3];
     const int kv_len = k_end - k_begin;
 
+    // A row of no group is another lane's, whose memory this may be.
+    if (group_idx < 0) return;
     bf16* out = o + (static_cast<long long>(row) * num_q_heads + head) * head_dim;
-    if (group_idx < 0 || kv_len <= 0) {
+    if (kv_len <= 0) {
         for (int d = static_cast<int>(threadIdx.x); d < head_dim; d += threads) {
             out[d] = f32_to_bf16(0.f);
         }

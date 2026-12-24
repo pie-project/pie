@@ -8,9 +8,26 @@ pub struct LaneFacts {
     pub group: Option<u32>,
 }
 
+/// What a fire's packing tables are staged for: a selection, and where its
+/// group bounds are read at a grid of the voxel rows, the division of each
+/// extent that grid is (`None`: on the fire's own rows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PackingKey {
+    pub select: Selection,
+    pub down: Option<[u32; 3]>,
+}
+
+impl PackingKey {
+    /// `select`'s tables on the fire's own rows.
+    #[must_use]
+    pub const fn of(select: Selection) -> PackingKey {
+        PackingKey { select, down: None }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packed {
-    pub select: Selection,
+    pub key: PackingKey,
     pub origin: u32,
     pub rows: u32,
     pub lanes: u32,
@@ -56,7 +73,90 @@ pub fn groups_of(group_of_lane: &[i32]) -> u32 {
         .unwrap_or(0)
 }
 
+/// The packing tables `key` reads over the fire's `lanes`; where its group
+/// bounds are read at a grid, each lane's clips (`boxes`, by the lane's
+/// source) laid there in voxel order, each extent divided by its `down`.
+///
+/// # Errors
+///
+/// The selection's lanes in more than one run of the fire's rows, or of
+/// its voxel rows in group order.
 pub fn pack(
+    key: PackingKey,
+    lanes: &[LaneRow],
+    group_of_lane: &[i32],
+    fire_rows: u32,
+    boxes: &dyn Fn(u32) -> Vec<[u32; 3]>,
+) -> Result<Packed, Fault> {
+    let mut packed = pack_rows(key.select, lanes, group_of_lane, fire_rows)?;
+    packed.key = key;
+    if let Some(down) = key.down {
+        packed.group_indptr = bounds_at(key.select, down, lanes, group_of_lane, boxes)?;
+    }
+    Ok(packed)
+}
+
+/// The group bounds of `select` over the voxel rows of the grid each extent
+/// divided by `down` makes: every voxel lane's clips laid there in voxel
+/// order, each group's lanes following its group's before.
+fn bounds_at(
+    select: Selection,
+    down: [u32; 3],
+    lanes: &[LaneRow],
+    group_of_lane: &[i32],
+    boxes: &dyn Fn(u32) -> Vec<[u32; 3]>,
+) -> Result<Vec<i32>, Fault> {
+    // (a clip `down` leaves a remainder of is refused before any node reads
+    // these, `Feeds::check_clips`: a lane no reader runs over packs them
+    // unread)
+    let rows_at = |row: &LaneRow| -> u32 {
+        (boxes(row.source).iter())
+            .map(|extent| (0..3).map(|a| extent[a] / down[a].max(1)).product::<u32>())
+            .sum()
+    };
+    let mut voxel: Vec<usize> = (0..lanes.len())
+        .filter(|&at| lanes[at].voxels > 0)
+        .collect();
+    voxel.sort_unstable_by_key(|&at| lanes[at].voxel_offset);
+    let mut first: Vec<Option<(u32, u32)>> = vec![None; lanes.len()];
+    let mut row = 0u32;
+    for at in voxel {
+        let rows = rows_at(&lanes[at]);
+        first[at] = Some((row, rows));
+        row += rows;
+    }
+    // (a lane with no rows at the grid, one a size-only walk seats without
+    // clips, takes none and stands anywhere)
+    let laid = |at: usize| first[at].filter(|&(_, rows)| rows > 0);
+    let chosen = chosen(select, lanes, group_of_lane);
+    let groups = groups_of(group_of_lane) as usize;
+    let mut end = (chosen.iter())
+        .find_map(|&(_, at)| laid(at))
+        .map_or(0, |(row, _)| row);
+    let mut bounds = vec![0i32; groups + 1];
+    let mut run = 0usize;
+    for (g, start) in bounds.iter_mut().take(groups).enumerate() {
+        *start = end as i32;
+        while run < chosen.len() && chosen[run].0 as usize == g {
+            let at = chosen[run].1;
+            if let Some((row, rows)) = laid(at) {
+                if row != end {
+                    return Err(Fault::UnlaidSelection {
+                        mask: select.mask,
+                        value: select.value,
+                        lane: lanes[at].source,
+                    });
+                }
+                end += rows;
+            }
+            run += 1;
+        }
+    }
+    bounds[groups] = end as i32;
+    Ok(bounds)
+}
+
+fn pack_rows(
     select: Selection,
     lanes: &[LaneRow],
     group_of_lane: &[i32],
@@ -114,7 +214,7 @@ pub fn pack(
     debug_assert_eq!(bound, (origin + rows) as i32);
 
     Ok(Packed {
-        select,
+        key: PackingKey::of(select),
         origin,
         rows,
         lanes: chosen.len() as u32,
@@ -236,8 +336,8 @@ pub fn group_mask(
 ) -> Result<Option<GroupMask>, Fault> {
     let source = |at: usize| lanes[at].source as usize;
     let stated = |at: usize| masks.get(source(at)).copied().flatten();
-    let q_chosen = chosen(q.select, lanes, group_of_lane);
-    let kv_chosen = chosen(kv.select, lanes, group_of_lane);
+    let q_chosen = chosen(q.key.select, lanes, group_of_lane);
+    let kv_chosen = chosen(kv.key.select, lanes, group_of_lane);
     if !q_chosen.iter().any(|&(_, at)| stated(at).is_some()) {
         return Ok(None);
     }
@@ -347,6 +447,116 @@ mod tests {
     fn packing_every_case() {
         a_class_selection_packs_at_its_own_window();
         a_group_mask_runs_over_its_group_in_lane_order();
+        group_bounds_at_a_grid_are_each_group_s_clips_rows_there();
+        a_clip_a_grid_does_not_divide_packs_unread();
+        a_clip_its_readers_grid_does_not_divide_is_refused_by_name();
+    }
+
+    fn a_clip_its_readers_grid_does_not_divide_is_refused_by_name() {
+        // (bit 1 the latents' stream: the node reading the bounds runs over
+        // it; a lane of another word packs them unread)
+        let feeds = crate::feeds::Feeds {
+            bounds_at: vec![([1, 2, 2], poem_ir::Guard::Fact(1))],
+            ..crate::feeds::Feeds::default()
+        };
+        let lane = |word, side: u32| {
+            let mut lane = row(1, word, 0, side * side);
+            lane.voxels = side * side;
+            lane.clips = 1;
+            (lane, move |_: u32| vec![[1, side, side]])
+        };
+        let (odd, boxes) = lane(IMAGE, 63);
+        let refused = feeds.check_clips(&[odd], &boxes).unwrap_err();
+        assert_eq!(
+            refused,
+            Fault::IndivisibleClip {
+                lane: 1,
+                extent: [1, 63, 63],
+                down: [1, 2, 2],
+            }
+        );
+        assert!(
+            refused.to_string().contains("1x63x63 clip does not divide"),
+            "{refused}"
+        );
+        // (the lane's own: it alone is refused, the request's to resize)
+        assert_eq!(refused.lane(), Some(1));
+        let (even, boxes) = lane(IMAGE, 64);
+        assert_eq!(feeds.check_clips(&[even], &boxes), Ok(()));
+        let (unread, boxes) = lane(TEXT, 63);
+        assert_eq!(feeds.check_clips(&[unread], &boxes), Ok(()));
+    }
+
+    // Guidance's two pictures: a context lane and a latents lane a group,
+    // the latents' 8x8 clips laid one after the other on the voxel rows.
+    fn guided(side: u32) -> ([LaneRow; 4], Vec<i32>, impl Fn(u32) -> Vec<[u32; 3]>) {
+        let cells = side * side;
+        let voxels = |mut lane: LaneRow, offset: u32| {
+            lane.voxel_offset = offset;
+            lane.voxels = cells;
+            lane.clips = 1;
+            lane
+        };
+        let lanes = [
+            row(0, TEXT, 0, 5),
+            row(2, TEXT, 5, 5),
+            voxels(row(1, IMAGE, 10, cells), 0),
+            voxels(row(3, IMAGE, 10 + cells, cells), cells),
+        ];
+        let facts = [
+            LaneFacts { group: Some(0) },
+            LaneFacts { group: Some(0) },
+            LaneFacts { group: Some(1) },
+            LaneFacts { group: Some(1) },
+        ];
+        let groups = group_of_lane(&lanes, &facts);
+        let boxes = move |source: u32| {
+            if source % 2 == 1 {
+                vec![[1, side, side]]
+            } else {
+                Vec::new()
+            }
+        };
+        (lanes, groups, boxes)
+    }
+
+    fn group_bounds_at_a_grid_are_each_group_s_clips_rows_there() {
+        let (lanes, groups, boxes) = guided(8);
+        let image = Selection { mask: 2, value: 2 };
+        for (down, want) in [
+            ([1, 1, 1], vec![0, 64, 128]),
+            ([1, 2, 2], vec![0, 16, 32]),
+            ([1, 8, 8], vec![0, 1, 2]),
+        ] {
+            let key = PackingKey {
+                select: image,
+                down: Some(down),
+            };
+            let packed = pack(key, &lanes, &groups, 138, &boxes).unwrap();
+            assert_eq!(packed.group_indptr, want, "{down:?}");
+            assert_eq!(packed.key, key);
+        }
+        // (a size-only walk seats the lanes without their clips)
+        let key = PackingKey {
+            select: image,
+            down: Some([1, 2, 2]),
+        };
+        let walked = pack(key, &lanes, &groups, 138, &|_| Vec::new()).unwrap();
+        assert_eq!(walked.group_indptr, vec![0, 0, 0]);
+    }
+
+    fn a_clip_a_grid_does_not_divide_packs_unread() {
+        // (another reading's lanes, which the attention reading the bounds
+        // does not run over, and the backend's clip rules refuse where it does)
+        let (lanes, groups, boxes) = guided(6);
+        let key = PackingKey {
+            select: Selection { mask: 2, value: 2 },
+            down: Some([1, 4, 4]),
+        };
+        assert_eq!(
+            pack(key, &lanes, &groups, 82, &boxes).map(|packed| packed.group_indptr),
+            Ok(vec![0, 1, 2])
+        );
     }
 
     fn keeps(mask: &GroupMask, group: usize, keys: u64, q: u64, k: u64) -> bool {
@@ -368,7 +578,10 @@ mod tests {
             LaneFacts { group: Some(1) },
         ];
         let groups = group_of_lane(&lanes, &facts);
-        let packed = pack(Selection::ALL, &lanes, &groups, 6).unwrap();
+        let packed = pack(PackingKey::of(Selection::ALL), &lanes, &groups, 6, &|_| {
+            Vec::new()
+        })
+        .unwrap();
         let guests: Vec<GuestRows> = lanes
             .iter()
             .map(|lane| guest_rows(lane, None, None).unwrap())
@@ -404,7 +617,7 @@ mod tests {
         let groups = group_of_lane(&lanes, &facts);
         assert_eq!(groups, vec![0, 1, 0]);
         let image = Selection { mask: 2, value: 2 };
-        let packed = pack(image, &lanes, &groups, 9).unwrap();
+        let packed = pack(PackingKey::of(image), &lanes, &groups, 9, &|_| Vec::new()).unwrap();
         assert_eq!(packed.origin, 5);
         assert_eq!(packed.rows, 4);
         assert_eq!(packed.group_indptr, vec![5, 9, 9]);

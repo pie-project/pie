@@ -17,7 +17,7 @@ using namespace metal;
 //   [2] chunk_stride  elements from one chunk of a segment to the next
 //   [3] seg_chunks    chunks one segment holds
 //   [4] piece_atoms   atoms one piece of a record holds (a head of GDN, KDA
-//                     or Mamba-2, a channel of a conv, a frame of a frame
+//                     or Mamba-2, a channel of a conv, a voxel of a frame
 //                     cache); a piece never cuts an atom
 //   [5] pieces        pieces one record is cut into
 //   [6] [7] [8]       chunk_slots, seg_chunks and piece_atoms as divisor

@@ -41,7 +41,6 @@ elemwise.norm_emit = true
 sdpa.compressed_decode_until = 64
 gemm.rows_m = 8
 mla.expanded_from = 256
-attn_res.fused_norm = true
 moe.mxfp4_mma_from = 17
 moe.mxfp4_mma_until = 16777216
 moe.mxfp4_mma_per_from = 0

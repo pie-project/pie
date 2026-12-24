@@ -134,8 +134,8 @@ pub struct Census {
     pub rs: BTreeMap<RowId, RsRow>,
 }
 
-/// Reads every row `trace` remembers; with `state_f32`, a state row takes
-/// four bytes an element but an integer one (the backend widens it). With
+/// Reads every row `trace` remembers; with `state_f32`, a state row as the
+/// backend widens it ([`crate::budget::f32_states`]). With
 /// `rs_mamba2`, a Mamba-2 layer buffers its rows as a gated-delta one does
 /// ([`super::ChunkProfile::rs_mamba2`]). With `rs_corrected`, a gated-delta
 /// layer's rows keep its corrected values and keys besides
@@ -148,6 +148,7 @@ pub fn census(
     rs_scalars: bool,
 ) -> Result<Census, ChunkError> {
     let readers = readers(trace);
+    let widened = state_f32.then(|| crate::budget::f32_states(trace));
     let mut out = Census::default();
     for (at, row) in trace.caches.iter().enumerate() {
         let id = RowId::Cache(u32::try_from(at).unwrap_or(u32::MAX));
@@ -182,11 +183,7 @@ pub fn census(
                 dtype,
                 shard,
             } => {
-                let element = if state_f32 && *dtype != Dtype::I32 {
-                    4
-                } else {
-                    element(name, *dtype)?
-                };
+                let element = element(name, widened.as_ref().map_or(*dtype, |held| held[at]))?;
                 let bytes = slab.iter().product::<u64>() * element;
                 let atom = atom(slab, bytes, read, shard);
                 out.fixed.push(FixedRow {

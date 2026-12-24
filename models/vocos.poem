@@ -1,0 +1,46 @@
+# Vocos (`charactr/vocos-mel-24khz`) as a program: `model(size)` is the mel
+# vocoder of the size `size` names (`SIZES`), one reading, `vocoder`, of a
+# clip of log-mel frames (the release's `MelSpectrogramFeatures`) to each
+# frame's STFT bins (`models/lib/vocos.poem`). A family speaking mel
+# composes the same module as its own `vocoder` reading.
+
+load("./lib/sizes.poem", "sized")
+load("./lib/vocos.poem", "vocos")
+
+def vocos_program(c):
+    """Vocos of dimensions `c`, alone."""
+    s = struct(vocoder = vocos(c))
+
+    def forward(s, inputs):
+        switch("reading", ["vocoder"])
+        s.vocoder(inputs.on(fact.switch("reading", "vocoder")))
+
+    # The rate it speaks at, and the STFT its bins invert by.
+    meta = {"rate": c.rate, "istft": {"n_fft": c.n_fft, "hop": c.hop}}
+    return program(s, forward, meta = meta)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Vocos over 100-bin log-mel at 24 kHz (`charactr/vocos-mel-24khz`): 8
+    # ConvNeXt blocks of 512, the STFT of 1024 every 256 samples.
+    "mel_24khz": struct(
+        mels = 100,
+        dim = 512,
+        ffn = 1536,
+        layers = 8,
+        n_fft = 1024,
+        hop = 256,
+        rate = 24000,
+        eps = 1e-6,
+    ),
+}
+
+def config(size = "mel_24khz", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`dim = 256`)."""
+    return sized("Vocos", SIZES, size, overrides = overrides)
+
+def model(size = "mel_24khz", **overrides):
+    """Vocos of the size `size` names (`SIZES`)."""
+    return vocos_program(config(size = size, **overrides))

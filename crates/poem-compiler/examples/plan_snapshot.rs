@@ -86,6 +86,7 @@ fn budgets_of(trace: &Trace) -> Budgets {
         ],
         max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };
     let mut budgets = Budgets::of(budget.clone());
     if states(trace, RowAxis::Patches) {

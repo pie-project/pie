@@ -144,6 +144,7 @@ fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<O
 /// Where a checkpoint holds a tokenizer: the first candidate it has.
 enum Place<'a> {
     File(PathBuf),
+    Shifted(PathBuf),
     VocabMerges {
         vocab: PathBuf,
         merges: PathBuf,
@@ -177,6 +178,10 @@ fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>
             Candidate::File(relative) => {
                 let path = dir.join(relative);
                 path.is_file().then_some(Place::File(path))
+            }
+            Candidate::Shifted(relative) => {
+                let path = dir.join(relative);
+                path.is_file().then_some(Place::Shifted(path))
             }
             Candidate::VocabMerges { vocab, merges } => {
                 let (vocab, merges) = (dir.join(vocab), dir.join(merges));
@@ -217,6 +222,7 @@ impl Place<'_> {
     fn read(&self, spec: &TokenizerSpec) -> Result<Tokenizer> {
         match self {
             Place::File(path) => Tokenizer::from_spec_file(spec, path),
+            Place::Shifted(path) => Tokenizer::from_spec_file(&spec.at_the_models_ids()?, path),
             Place::VocabMerges { vocab, merges } => Tokenizer::from_spec_pair(spec, vocab, merges),
             Place::CharMap { file, key } => Tokenizer::from_spec_char_map(spec, file, key),
             Place::GgufJson { gguf, key, json } => {

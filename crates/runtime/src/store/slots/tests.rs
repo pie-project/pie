@@ -39,6 +39,7 @@ fn facts_with(
         chunk_bytes: 1 << 20,
         total_chunks: total,
         segment_chunks: segment,
+        run_chunks: 0,
         committed_segments: committed,
         reserved_chunks: 1,
         shapes: shapes
@@ -364,4 +365,18 @@ fn the_pools_moves_leave_the_table_the_engines_apply_does() {
         }
     }
     assert!(applied > 100, "moves applied: {applied}");
+}
+
+/// Where the engine binds two segments together, a run longer than one lies
+/// across them, free or still to commit, and never across two such pairs.
+#[test]
+fn a_run_lies_across_segments_bound_together() {
+    let mut pool = SlotPool::new(SlotPoolFacts {
+        run_chunks: 8,
+        ..facts_with(16, 4, 2, &[(ShapeKind::List, 1)], &[])
+    });
+    assert_eq!(pool.longest_run_most(), 8);
+    assert_eq!((pool.free_chunk_runs(6), pool.committable_runs(6)), (1, 1));
+    assert_eq!(pool.acquire_chunk_runs(cache(1), 0, 6, 1).unwrap().len(), 6);
+    assert!(pool.acquire_chunk_runs(cache(1), 0, 9, 1).is_err());
 }

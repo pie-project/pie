@@ -358,6 +358,7 @@ mod tests {
     const MEMINFO: Available = Available {
         host: AVAILABLE,
         cgroup: None,
+        binding: None,
     };
 
     /// An SM8850's, abridged: only Normal manages pages; its reserve is

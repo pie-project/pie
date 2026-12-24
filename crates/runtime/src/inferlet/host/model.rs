@@ -43,9 +43,39 @@ pub(crate) fn input_decl(input: &poem_ir::InputDecl) -> pie::inferlet::model::In
             poem_ir::Dtype::I32 => pie::inferlet::types::Dtype::I32,
             _ => pie::inferlet::types::Dtype::F32,
         },
-        rows: input.rows.map(|rows| match rows {
-            poem_ir::RowCount::Exact(n) => RowCount::Exact(n),
-            poem_ir::RowCount::Multiple(n) => RowCount::Multiple(n),
+        // (an unbounded input is seated by its backend, which states the
+        // seat as its most: until then a guest reads no bound)
+        rows: input.rows.and_then(|rows| match rows {
+            poem_ir::RowCount::Exact(n) => Some(RowCount::Exact(n)),
+            poem_ir::RowCount::Multiple(n) => Some(RowCount::Multiple(n)),
+            // (a padded input bounded: the guest reads both, its clips held
+            // to its most by the input's name; one sized at its makers'
+            // largest is bounded only where its deployment seats it)
+            poem_ir::RowCount::MultipleUpTo {
+                multiple,
+                sized: true,
+                ..
+            } => Some(RowCount::Multiple(multiple)),
+            poem_ir::RowCount::MultipleUpTo {
+                multiple,
+                most,
+                sized: false,
+            } => Some(RowCount::MultipleUpTo(pie::inferlet::model::MultipleUpTo {
+                multiple,
+                most,
+            })),
+            // A tiled input's driver reads what one fire of it seats; its
+            // tiles are the model's meta's.
+            poem_ir::RowCount::Most(n) | poem_ir::RowCount::Tiled { most: n, .. } => {
+                Some(RowCount::Most(n))
+            }
+            poem_ir::RowCount::PatchesPlus { rows, patches } => Some(RowCount::PatchesPlus(
+                pie::inferlet::model::RowsPastPatches { rows, patches },
+            )),
+            // (its makers' largest refuses nothing: a deployment that seats
+            // it states its seat as its `Most`; one that does not serves
+            // what its rows hold, the guest reading no bound)
+            poem_ir::RowCount::Unbounded | poem_ir::RowCount::Sized(_) => None,
         }),
     }
 }
@@ -102,6 +132,12 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(u32::try_from(limits.max_forward_tokens).unwrap_or(u32::MAX))
     }
 
+    async fn max_pass_clips(&mut self) -> Result<u32> {
+        // (the bound a pass's clips are refused past: `pass_media_fits`)
+        let limits = crate::engine::get_spec(0)?.limits;
+        Ok(u32::try_from(limits.max_clips).unwrap_or(u32::MAX))
+    }
+
     async fn max_picture_blocks(&mut self) -> Result<u32> {
         // Where no picture fits, one block: the cut refuses it by name.
         Ok(super::media::picture_blocks().unwrap_or(1))
@@ -118,8 +154,8 @@ impl pie::inferlet::model::Host for ProcessCtx {
     async fn max_sequence_tokens(&mut self) -> Result<u32> {
         let tokens = crate::store::registry::all_for_model(0)
             .iter()
-            .filter(|s| s.context_pages != 0)
-            .map(|s| s.context_pages.saturating_mul(u64::from(s.kv_page_size)))
+            .map(|s| s.context)
+            .filter(|&context| context != 0)
             .min()
             .unwrap_or(0);
         Ok(u32::try_from(tokens).unwrap_or(u32::MAX))
@@ -146,13 +182,19 @@ impl pie::inferlet::model::Host for ProcessCtx {
     }
 }
 
-/// The most rows one pass reads out of `output`: its layers for a lane's,
-/// the readout ceiling for readout rows, else the fire's tokens.
+/// The most rows one pass reads out of `output`: its layers for a lane's;
+/// for readout rows, the plane the program carves at its readouts ceiling
+/// (`max_plane_readouts`, under the engine's `max_readouts`), where it
+/// carves one; else the fire's tokens.
 fn output_rows(output: &poem_ir::OutputDecl, limits: crate::engine::SchedulerLimits) -> usize {
     match output.axis {
         poem_ir::InputAxis::Lane => output.layers.max(1) as usize,
-        _ if output.readout && limits.max_readouts > 0 => {
-            limits.max_readouts.min(limits.max_forward_tokens)
+        _ if output.readout && limits.max_plane_readouts > 0 => {
+            let read = match limits.max_readouts {
+                0 => limits.max_plane_readouts,
+                cap => cap.min(limits.max_plane_readouts),
+            };
+            read.min(limits.max_forward_tokens)
         }
         _ => limits.max_forward_tokens,
     }
@@ -178,16 +220,67 @@ pub(crate) fn prefill_share(budget: usize, live: usize, page: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// A padded input its program bounds (`most(n, multiple = m)`) reaches
+    /// the guest as both, not as its multiple alone.
+    #[test]
+    fn a_padded_input_bounded_reaches_the_guest_with_its_most() {
+        use super::pie::inferlet::model::{MultipleUpTo, RowCount};
+        let input = |rows| poem_ir::InputDecl {
+            name: "latents".into(),
+            axis: poem_ir::InputAxis::Voxel,
+            width: 64,
+            dtype: poem_ir::Dtype::F32,
+            rows: Some(rows),
+            grid: None,
+            mask: 0,
+            readers: Vec::new(),
+        };
+        let seen = super::input_decl(&input(poem_ir::RowCount::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+            sized: false,
+        }));
+        assert!(
+            matches!(
+                seen.rows,
+                Some(RowCount::MultipleUpTo(MultipleUpTo {
+                    multiple: 32,
+                    most: 16384
+                }))
+            ),
+            "{:?}",
+            seen.rows
+        );
+        // (one sized at its makers' largest, which nothing refuses past,
+        // its multiple alone: a deployment seating it states its seat)
+        let seen = super::input_decl(&input(poem_ir::RowCount::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+            sized: true,
+        }));
+        assert!(
+            matches!(seen.rows, Some(RowCount::Multiple(32))),
+            "{:?}",
+            seen.rows
+        );
+        let seen = super::input_decl(&input(poem_ir::RowCount::Multiple(32)));
+        assert!(
+            matches!(seen.rows, Some(RowCount::Multiple(32))),
+            "{:?}",
+            seen.rows
+        );
+    }
+
     #[test]
     fn a_prefill_chunk_stops_at_the_rows_the_engine_prefers() {
         let limits = |max_forward_tokens, prefill_rows| crate::engine::SchedulerLimits {
             max_readouts: 0,
             readout_store: 0,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
             max_forward_requests: 8,
@@ -200,6 +293,42 @@ mod tests {
         assert_eq!(super::prefill_budget(limits(10240, 0)), 10240);
         assert_eq!(super::prefill_budget(limits(10240, 2048)), 2048);
         assert_eq!(super::prefill_budget(limits(1024, 2048)), 1024);
+    }
+
+    /// A readout output reads out at most the plane its program carves at
+    /// the readouts ceiling, where it carves one; where it carves none (a
+    /// DiT's velocity, a flow speaker's features), every row of the fire.
+    #[test]
+    fn a_readout_output_reads_out_its_plane_or_the_fire() {
+        let limits = |max_plane_readouts| crate::engine::SchedulerLimits {
+            max_readouts: 2048,
+            readout_store: 0,
+            max_plane_readouts,
+            max_replayed_rows: 0,
+            max_images: 0,
+            max_patch_rows: 0,
+            max_clips: 0,
+            max_mask_bits: 0,
+            shapes: None,
+            max_forward_requests: 256,
+            max_forward_tokens: 65_536,
+            max_page_refs: 64,
+            max_context: 0,
+            prefill_rows: 0,
+            prefill_lanes: 0,
+        };
+        let output = poem_ir::OutputDecl {
+            name: "velocity".to_string(),
+            axis: poem_ir::InputAxis::Row,
+            width: 128,
+            dtype: poem_ir::Dtype::Bf16,
+            layers: 0,
+            readout: true,
+            tail: 0,
+            planes: Vec::new(),
+        };
+        assert_eq!(super::output_rows(&output, limits(0)), 65_536);
+        assert_eq!(super::output_rows(&output, limits(2048)), 2048);
     }
 
     #[test]

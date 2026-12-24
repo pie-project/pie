@@ -2,7 +2,9 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
+load("../models/haru.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/vocoder.poem", "read_conv_transpose")
 
 # How a Haru checkpoint is laid out (Hugging Face `lm.*`, `head.*`,
 # `codec.*`): the audio part's weights, the projectors' included, read as
@@ -56,7 +58,7 @@ def read_lm(b, s):
         read_tensor(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_tensor(b, w.mlp.down, n("mlp.down_proj.weight"))
 
-def read_audio(b, s):
+def read_audio(b, s, c):
     part = "audio"
     h = getattr(s, "head", None)
     if h == None:
@@ -85,8 +87,10 @@ def read_audio(b, s):
     for si, st in enumerate(cd.dec_stages):
         for bi, blk in enumerate(st):
             read_cn(b, blk, "codec.decoder.stages.{}.{}".format(si, bi), part)
+    a = c.audio
     for ui, up in enumerate(cd.dec_ups):
-        read_conv(b, up, "codec.decoder.up.{}".format(ui), part)
+        st = a.strides[ui]
+        read_conv_transpose(b, up, "codec.decoder.up.{}".format(ui), a.codec_dims[ui], a.codec_dims[ui + 1], 2 * st, st, 0, causal = True, part = part)
     read_conv(b, cd.dec_head, "codec.decoder.head", part)
     read_conv(b, cd.enc_stem, "codec.encoder.stem", part)
     for si, st in enumerate(cd.enc_stages):
@@ -104,6 +108,6 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has("lm.embed_tokens.weight") and has("head.latent_proj.weight"),
-            extra = lambda b, s: (read_lm(b, s), read_audio(b, s)),
+            extra = lambda b, s: (read_lm(b, s), read_audio(b, s, config(**m.args))),
         ),
     ]

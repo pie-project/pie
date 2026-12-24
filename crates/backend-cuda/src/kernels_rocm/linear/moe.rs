@@ -28,6 +28,25 @@ pub use lt::lt_grouped_fires;
 use lt::*;
 pub use mlp::*;
 pub use mx::*;
+
+/// The slabs a block-FP8 product lays past its codes' own on CUDA's W8A8
+/// path: none on ROCm, which runs no such path.
+#[must_use]
+pub(crate) fn dense_w8a8_slabs(m: u32, n: u32, k: u32) -> Vec<(&'static str, u64)> {
+    let _ = (m, n, k);
+    Vec::new()
+}
+
+/// The slabs a select on a block-FP8 bank lays quantizing its rows on
+/// CUDA's W8A8 path: none on ROCm.
+#[must_use]
+pub(crate) fn select_w8a8_slabs(
+    rows: u32,
+    k: u32,
+) -> Vec<(&'static str, u64, crate::dispatch::Laid)> {
+    let _ = (rows, k);
+    Vec::new()
+}
 pub use route::*;
 pub use select::*;
 

@@ -270,20 +270,20 @@ fn hash_prepared(hasher: &mut Xxh3, obj: &PreparedObject) {
     hasher.update(&obj.digest.to_le_bytes());
 }
 
-fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>) {
+fn handle_client(stream: &mut TcpStream, zt_path: &Path, auth_token: Option<&str>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
     let mut magic = [0u8; 4];
     if stream.read_exact(&mut magic).is_err() || &magic != MAGIC {
-        send_err(&mut stream, "invalid stream magic");
+        send_err(stream, "invalid stream magic");
         return;
     }
-    let Ok(req_len) = read_u32(&mut stream) else {
+    let Ok(req_len) = read_u32(stream) else {
         return;
     };
     if req_len as usize > MAX_REQ_BYTES {
-        send_err(&mut stream, "request exceeds maximum size");
+        send_err(stream, "request exceeds maximum size");
         return;
     }
     let mut req_buf = vec![0u8; req_len as usize];
@@ -293,14 +293,14 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     let req: RankSliceRequest = match serde_json::from_slice(&req_buf) {
         Ok(r) => r,
         Err(e) => {
-            send_err(&mut stream, &format!("decode request: {e}"));
+            send_err(stream, &format!("decode request: {e}"));
             return;
         }
     };
     if let Some(expected) = auth_token {
         let got = req.auth_token.as_deref().unwrap_or("");
         if !ct_eq(expected.as_bytes(), got.as_bytes()) {
-            send_err(&mut stream, "unauthorized weight stream token");
+            send_err(stream, "unauthorized weight stream token");
             return;
         }
     }
@@ -311,7 +311,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     {
         Ok(s) => s,
         Err(e) => {
-            send_err(&mut stream, &format!("open canonical .zt: {e}"));
+            send_err(stream, &format!("open canonical .zt: {e}"));
             return;
         }
     };
@@ -339,21 +339,21 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         let tensor = match src.tensor(&name) {
             Ok(t) => t,
             Err(e) => {
-                send_err(&mut stream, &format!("read metadata `{name}`: {e}"));
+                send_err(stream, &format!("read metadata `{name}`: {e}"));
                 return;
             }
         };
         let bytes = match tensor.bytes() {
             Ok(b) => b.into_owned(),
             Err(e) => {
-                send_err(&mut stream, &format!("read metadata bytes `{name}`: {e}"));
+                send_err(stream, &format!("read metadata bytes `{name}`: {e}"));
                 return;
             }
         };
         let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
             Ok(a) => a,
             Err(e) => {
-                send_err(&mut stream, &format!("encode metadata attrs `{name}`: {e}"));
+                send_err(stream, &format!("encode metadata attrs `{name}`: {e}"));
                 return;
             }
         };
@@ -379,7 +379,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     let mut resolved: Vec<(String, &ParamSliceRequest)> = Vec::with_capacity(req.params.len());
     for param in &req.params {
         let Some(obj_name) = resolve_source_object_name(&src, &param.name) else {
-            send_err(&mut stream, &format!("missing tensor `{}`", param.name));
+            send_err(stream, &format!("missing tensor `{}`", param.name));
             return;
         };
         resolved.push((obj_name, param));
@@ -391,7 +391,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         let tensor = match src.tensor(&obj_name) {
             Ok(t) => t,
             Err(e) => {
-                send_err(&mut stream, &format!("missing tensor `{obj_name}`: {e}"));
+                send_err(stream, &format!("missing tensor `{obj_name}`: {e}"));
                 return;
             }
         };
@@ -399,14 +399,14 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         let obj = if needs_slice {
             let Some(leaf) = tensor.term().and_then(|t| t.leaf()) else {
                 send_err(
-                    &mut stream,
+                    stream,
                     &format!("tensor `{obj_name}` has non-leaf encoding"),
                 );
                 return;
             };
             let Some(elem_bytes) = leaf.width() else {
                 send_err(
-                    &mut stream,
+                    stream,
                     &format!("tensor `{obj_name}` has sub-byte leaf unsupported for streaming"),
                 );
                 return;
@@ -414,7 +414,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             let raw = match tensor.bytes() {
                 Ok(b) => b,
                 Err(e) => {
-                    send_err(&mut stream, &format!("read tensor `{obj_name}`: {e}"));
+                    send_err(stream, &format!("read tensor `{obj_name}`: {e}"));
                     return;
                 }
             };
@@ -434,7 +434,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             ) {
                 Ok(r) => r,
                 Err(e) => {
-                    send_err(&mut stream, &format!("slice recipe `{obj_name}`: {e}"));
+                    send_err(stream, &format!("slice recipe `{obj_name}`: {e}"));
                     return;
                 }
             };
@@ -446,13 +446,13 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             ) {
                 Ok(s) => s,
                 Err(e) => {
-                    send_err(&mut stream, &format!("local shape `{obj_name}`: {e}"));
+                    send_err(stream, &format!("local shape `{obj_name}`: {e}"));
                     return;
                 }
             };
             let mut sliced = vec![0u8; recipe.slice.total_bytes() as usize];
             if let Err(e) = recipe.read_into(&raw, &mut sliced) {
-                send_err(&mut stream, &format!("materialize `{obj_name}`: {e}"));
+                send_err(stream, &format!("materialize `{obj_name}`: {e}"));
                 return;
             }
             let digest = xxh3_64(&sliced);
@@ -471,7 +471,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             let bytes = match tensor.bytes() {
                 Ok(b) => b.into_owned(),
                 Err(e) => {
-                    send_err(&mut stream, &format!("read tensor `{obj_name}`: {e}"));
+                    send_err(stream, &format!("read tensor `{obj_name}`: {e}"));
                     return;
                 }
             };
@@ -479,10 +479,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             let attrs_cbor = match encode_opt_cbor(tensor.attributes()) {
                 Ok(a) => a,
                 Err(e) => {
-                    send_err(
-                        &mut stream,
-                        &format!("encode tensor attrs `{obj_name}`: {e}"),
-                    );
+                    send_err(stream, &format!("encode tensor attrs `{obj_name}`: {e}"));
                     return;
                 }
             };
@@ -511,7 +508,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         Some(attrs) => match ztensor::format::cbor::encode(attrs) {
             Ok(encoded) => encoded,
             Err(e) => {
-                send_err(&mut stream, &format!("encode manifest attributes: {e}"));
+                send_err(stream, &format!("encode manifest attributes: {e}"));
                 return;
             }
         },
@@ -528,11 +525,11 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
     }
 
     if stream.write_all(&[STATUS_STREAM]).is_err()
-        || write_u32(&mut stream, manifest_key.len() as u32).is_err()
+        || write_u32(stream, manifest_key.len() as u32).is_err()
         || stream.write_all(manifest_key.as_bytes()).is_err()
-        || write_u32(&mut stream, file_attrs_cbor.len() as u32).is_err()
+        || write_u32(stream, file_attrs_cbor.len() as u32).is_err()
         || (!file_attrs_cbor.is_empty() && stream.write_all(&file_attrs_cbor).is_err())
-        || write_u32(&mut stream, prepared.len() as u32).is_err()
+        || write_u32(stream, prepared.len() as u32).is_err()
     {
         return;
     }
@@ -541,11 +538,11 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             Ok(h) => h,
             Err(_) => return,
         };
-        if write_u32(&mut stream, header.len() as u32).is_err()
+        if write_u32(stream, header.len() as u32).is_err()
             || stream.write_all(&header).is_err()
-            || write_u64(&mut stream, obj.bytes.len() as u64).is_err()
+            || write_u64(stream, obj.bytes.len() as u64).is_err()
             || stream.write_all(&obj.bytes).is_err()
-            || write_u64(&mut stream, obj.digest).is_err()
+            || write_u64(stream, obj.digest).is_err()
         {
             return;
         }
@@ -607,8 +604,13 @@ impl SliceStreamServer {
                                     self.0.fetch_sub(1, Ordering::AcqRel);
                                 }
                             }
-                            let _g = Guard(active_c);
-                            handle_client(stream, &path, tok.as_deref());
+                            let slot = Guard(active_c);
+                            handle_client(&mut stream, &path, tok.as_deref());
+                            // The slot is free before the client sees the
+                            // connection close: one that has read to its end
+                            // may count on it.
+                            drop(slot);
+                            drop(stream);
                         })
                         .is_err()
                     {

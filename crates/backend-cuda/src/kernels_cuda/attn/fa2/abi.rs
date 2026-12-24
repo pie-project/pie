@@ -131,6 +131,8 @@ pub struct PrefillPagedParams {
     /// (bits 0-30) and whether its rows read both ways (bit 31); null: every
     /// boundary 0 and every row wide (`variants.cuh`).
     pub maybe_mask_origin: DevicePtr,
+    /// Each query row's last key, a `Ceiled` variant's alone; null elsewhere.
+    pub maybe_ceiling: DevicePtr,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

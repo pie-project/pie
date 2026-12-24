@@ -30,6 +30,11 @@ backend-wgpu = { path = "../backend-wgpu", optional = true }
 backend-xla = { path = "../backend-xla", optional = true }
 backend-cerebras = { path = "../backend-cerebras", optional = true }
 
+[dev-dependencies]
+poem = { package = "pie-poem", path = "../poem" }
+poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+tempfile = "3"
+
 [features]
 default = []
 cuda = ["backend-cuda", "backend-cuda/cuda"]

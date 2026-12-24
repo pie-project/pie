@@ -276,17 +276,18 @@ impl Channel {
     }
 
     /// Seeds the channel, host-side, with `count` runs of `len` frames of
-    /// `clip`'s log-mel from frame `start`, each `[mels][len]`: the features
-    /// never enter linear memory.
+    /// `clip`'s log-mel from frame `start`, each `[mels][len]` (or,
+    /// `by_frame`, `[len][mels]`): the features never enter linear memory.
     pub fn set_audio(
         &self,
         clip: &crate::pie::inferlet::media::Audio,
         start: u32,
         len: u32,
         count: u32,
+        by_frame: bool,
     ) -> Result<(), String> {
         let wit = self.wit()?;
-        clip.to_channel(&wit, start, len, count)
+        clip.to_channel(&wit, start, len, count, by_frame)
             .map_err(|why| format!("{}: {why}", self.host_label("set-audio")))
     }
 

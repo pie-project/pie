@@ -36,12 +36,15 @@ unsafe impl Send for SharedRing {}
 unsafe impl Sync for SharedRing {}
 
 impl SharedRing {
-    /// A ring of `shape` in `slots`, the `Channel` slot refs the runtime
-    /// took for it.
-    pub fn open(shape: ChannelShape, pools: &Pools, slots: &[u32]) -> Result<SharedRing> {
+    /// A ring of `shape` where the runtime placed it.
+    pub fn open(
+        shape: ChannelShape,
+        pools: &Pools,
+        ring: &engine::RingSlots,
+    ) -> Result<SharedRing> {
         Ok(SharedRing {
             shape,
-            cells: RwLock::new(shape.cells(pools, slots)?),
+            cells: RwLock::new(shape.cells(pools, ring)?),
             counters: Counters::default(),
         })
     }
@@ -66,12 +69,12 @@ impl SharedRing {
             .write(index, bytes)
     }
 
-    /// Moves a pooled ring to `slots`.
-    pub fn retarget(&self, pools: &Pools, slots: &[u32]) -> Result<()> {
+    /// Moves a pooled ring to where `ring` places it.
+    pub fn retarget(&self, pools: &Pools, ring: &engine::RingSlots) -> Result<()> {
         self.cells
             .write()
             .map_err(|_| Fault::program("program::shared", "a ring's lock was poisoned"))?
-            .retarget(pools, slots)
+            .retarget(pools, ring)
     }
 
     /// Points a pooled ring at the chunks its slots sit in now.

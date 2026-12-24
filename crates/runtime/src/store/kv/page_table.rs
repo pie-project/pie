@@ -242,6 +242,10 @@ impl Segment {
     }
 }
 
+/// Pages sealed apart under one key are copies, and one may be off the
+/// device: the latest few are listed.
+const PAGE_COPIES: usize = 4;
+
 #[derive(Default)]
 pub struct KvPageTable {
     working_sets: GenMap<WsMarker, WorkingSetEntry>,
@@ -249,7 +253,9 @@ pub struct KvPageTable {
     cache_roots: HashMap<NodeId, u32>,
     pins: HashMap<NodeId, u32>,
     swap_locations: HashSet<TriePageLocation>,
-    node_starts: HashMap<Hash256, SmallVec<[NodeId; 2]>>,
+    /// The nodes that hold a sealed page under each key, latest last. A key
+    /// names its page's whole prefix, so any of them serves a lookup of it.
+    sealed_nodes: HashMap<Hash256, SmallVec<[NodeId; 1]>>,
     /// Bumped by every change to the table's nodes, backings, leases, pins
     /// or moves (a working set's log and fold counts move it not): what was
     /// read of those under one revision stands until the next.
@@ -262,9 +268,6 @@ pub struct KvPageTable {
     handed: u64,
     retired: u64,
 }
-
-/// Pages sealed apart are copies, and one may be off the device.
-const NODE_COPIES: usize = 4;
 
 impl KvPageTable {
     pub fn new() -> Self {
@@ -593,7 +596,10 @@ impl KvPageTable {
                 ..
             } => {
                 node_tokens[owner_local as usize] = token_hashes;
-                node_pages[owner_local as usize] = page_hash;
+                let before = std::mem::replace(&mut node_pages[owner_local as usize], page_hash);
+                if before != page_hash {
+                    self.unindex(before, owner);
+                }
             }
             Pages::ParentSelection { .. } => unreachable!("resolved to owner"),
         }
@@ -648,62 +654,54 @@ impl KvPageTable {
         Ok(())
     }
 
-    /// The furthest one trie path holds `keys` from token 0: a copy of a node
-    /// start whose path agrees with every key before it, as far as it runs.
-    /// Copies of a prefix sealed apart each carry their own children, so a run
-    /// stitched from one copy's start and another's child is no path to map.
+    /// The furthest one trie path holds `keys` from token 0. A key names its
+    /// whole prefix, so the last of them any node holds is as far as any path
+    /// agrees; it is looked for from the end, where a prefix that comes back
+    /// ends. What of that path is off the device ends the run there
+    /// (`resident`: or not on it), and another path may then hold more.
     pub fn sealed_run(&self, keys: &[Hash256], resident: bool) -> Vec<TriePageLocation> {
-        let mut starts: Vec<(usize, NodeId, usize)> = keys
-            .iter()
-            .enumerate()
-            .filter_map(|(at, key)| Some((at, self.node_starts.get(key)?)))
-            .flat_map(|(at, copies)| copies.iter().map(move |&node| (at, node)))
-            .map(|(at, node)| (at, node, self.node_run(node, &keys[at..], resident)))
-            .filter(|&(.., matched)| matched > 0)
-            .collect();
-        starts.sort_by_key(|&(at, _, matched)| std::cmp::Reverse(at + matched));
-        starts
-            .into_iter()
-            .find_map(|(at, node, matched)| {
-                let path = self.path_locations(node, matched as u64 - 1);
-                (path.len() == at + matched
-                    && path[..at].iter().zip(keys).all(|(location, key)| {
-                        self.page_key_at(location) == Some(*key)
-                            && !self.swap_locations.contains(location)
-                            && (!resident
-                                || matches!(
-                                    self.backing_at(location),
-                                    Ok(KvPageBacking::Resident(_))
-                                ))
-                    }))
-                .then_some(path)
-            })
-            .unwrap_or_default()
+        let mut best = Vec::new();
+        let mut read: SmallVec<[NodeId; 4]> = SmallVec::new();
+        for upto in (1..=keys.len()).rev() {
+            if upto <= best.len() {
+                break;
+            }
+            for &node in self.sealed_nodes.get(&keys[upto - 1]).into_iter().flatten() {
+                // A node read for a later key held its path as far as it goes.
+                if read.contains(&node) {
+                    continue;
+                }
+                read.push(node);
+                let run = self.run_through(node, &keys[..upto], resident);
+                if run.len() > best.len() {
+                    best = run;
+                }
+            }
+        }
+        best
     }
 
-    fn node_run(&self, node: NodeId, keys: &[Hash256], resident: bool) -> usize {
-        let Some(Pages::Owned {
-            page_hashes,
-            backings,
-            ..
-        }) = self.nodes.get(node).map(|n| &n.pages)
-        else {
-            return 0;
+    /// The path from token 0 to the page `node` holds under the last of
+    /// `keys`, as far as its pages stand under them on the device.
+    fn run_through(&self, node: NodeId, keys: &[Hash256], resident: bool) -> Vec<TriePageLocation> {
+        let before = self.path_prefix_len(node, 0) - 1;
+        let Some(local) = (keys.len() as u64 - 1).checked_sub(before) else {
+            return Vec::new();
         };
-        page_hashes
-            .iter()
-            .zip(backings)
-            .zip(keys)
-            .enumerate()
-            .take_while(|&(local, ((hash, backing), key))| {
-                *hash == Some(*key)
-                    && (!resident || matches!(backing, KvPageBacking::Resident(_)))
-                    && !self.swap_locations.contains(&TriePageLocation {
-                        node,
-                        local: local as u64,
-                    })
+        if self.page_key_at(&TriePageLocation { node, local }) != keys.last().copied() {
+            return Vec::new();
+        }
+        let mut path = self.path_locations(node, local);
+        let stands = (path.iter().zip(keys))
+            .take_while(|&(location, key)| {
+                self.page_key_at(location) == Some(*key)
+                    && !self.swap_locations.contains(location)
+                    && (!resident
+                        || matches!(self.backing_at(location), Ok(KvPageBacking::Resident(_))))
             })
-            .count()
+            .count();
+        path.truncate(stands);
+        path
     }
 
     #[cfg(test)]
@@ -768,32 +766,43 @@ impl KvPageTable {
                     ..
                 } => {
                     token_hashes[local as usize] = tokens;
-                    page_hashes[local as usize] = page;
+                    let before = std::mem::replace(&mut page_hashes[local as usize], page);
+                    if before != page {
+                        self.unindex(before, owner);
+                    }
                 }
                 Pages::ParentSelection { .. } => unreachable!("resolved to owner"),
             }
-            if let Some(key) = page.filter(|_| local == 0) {
-                self.index_node_start(key, owner);
-            }
+            self.index(page, owner);
         }
         Ok(())
     }
 
-    /// The latest few copies that still start with it.
-    fn index_node_start(&mut self, key: Hash256, node: NodeId) {
-        let mut copies = self.node_starts.remove(&key).unwrap_or_default();
-        copies.retain(|copy| {
-            *copy != node
-                && matches!(
-                    self.nodes.get(*copy).map(|n| &n.pages),
-                    Some(Pages::Owned { page_hashes, .. }) if page_hashes.first() == Some(&Some(key))
-                )
-        });
-        copies.push(node);
-        if copies.len() > NODE_COPIES {
-            copies.remove(0);
+    /// Lists `node` as holding a page sealed under `key`.
+    fn index(&mut self, key: Option<Hash256>, node: NodeId) {
+        let Some(key) = key else {
+            return;
+        };
+        let nodes = self.sealed_nodes.entry(key).or_default();
+        if nodes.contains(&node) {
+            return;
         }
-        self.node_starts.insert(key, copies);
+        if nodes.len() == PAGE_COPIES {
+            nodes.remove(0);
+        }
+        nodes.push(node);
+    }
+
+    /// `node` no longer holds a page under `key`.
+    fn unindex(&mut self, key: Option<Hash256>, node: NodeId) {
+        if let Some(key) = key
+            && let Some(nodes) = self.sealed_nodes.get_mut(&key)
+        {
+            nodes.retain(|listed| *listed != node);
+            if nodes.is_empty() {
+                self.sealed_nodes.remove(&key);
+            }
+        }
     }
 
     pub fn privately_writable(&self, ws: WorkingSetId, index: u64) -> Result<bool, KvTableError> {
@@ -1141,7 +1150,7 @@ impl KvPageTable {
                 self.make_prefix_selection(at.node, at.local + 1)
             }
         });
-        let first = page_hashes.first().copied();
+        let keys = page_hashes.clone();
         let node = self.nodes.insert(KvTrieNode {
             parent,
             children: SmallVec::new(),
@@ -1161,8 +1170,8 @@ impl KvPageTable {
                 .children
                 .push(node);
         }
-        if let Some(key) = first {
-            self.index_node_start(key, node);
+        for key in keys {
+            self.index(Some(key), node);
         }
         node
     }
@@ -1455,18 +1464,17 @@ impl KvPageTable {
         {
             parent.children.retain(|child| *child != node);
         }
-        if let Pages::Owned { page_hashes, .. } = &self.nodes.get(node).expect("live").pages
-            && let Some(&Some(first)) = page_hashes.first()
-            && let Some(copies) = self.node_starts.get_mut(&first)
-        {
-            copies.retain(|copy| *copy != node);
-            if copies.is_empty() {
-                self.node_starts.remove(&first);
-            }
-        }
         let removed = self.nodes.remove(node).expect("unreferenced node is live");
-        if let Pages::Owned { backings, .. } = removed.pages {
+        if let Pages::Owned {
+            backings,
+            page_hashes,
+            ..
+        } = removed.pages
+        {
             freed.extend(backings);
+            for key in page_hashes {
+                self.unindex(key, node);
+            }
         }
         freed
     }
@@ -2368,7 +2376,7 @@ impl KvPageTable {
     /// with every page at `backings`.
     #[cfg(not(target_arch = "wasm32"))]
     /// A set taken back in on `backings`, a node of its own; `indexed`, its
-    /// first page's key finds it as a lookup finds a prefix kept here.
+    /// pages' keys find it as a lookup finds a prefix kept here.
     pub fn imported(
         &mut self,
         set: ExportedSet,
@@ -2382,7 +2390,11 @@ impl KvPageTable {
             .into_iter()
             .map(|page| (page.token_hashes, page.key))
             .unzip();
-        let first = page_hashes.first().copied().flatten();
+        let keys = if indexed {
+            page_hashes.clone()
+        } else {
+            Vec::new()
+        };
         let node = self.nodes.insert(KvTrieNode {
             parent: None,
             children: SmallVec::new(),
@@ -2395,8 +2407,8 @@ impl KvPageTable {
             exact_anchors: 0,
             path_anchors: 0,
         });
-        if indexed && let Some(key) = first {
-            self.index_node_start(key, node);
+        for key in keys {
+            self.index(key, node);
         }
         let ws = self.create_working_set();
         self.move_terminal(ws, Some(node))?;
@@ -2737,14 +2749,19 @@ impl KvPageTable {
             new_tokens.push(std::mem::take(&mut token_hashes[index as usize]));
             new_pages.push(page_hashes[index as usize]);
         }
+        let mut gone = Vec::new();
         for (index, backing) in backings.iter().enumerate() {
             if !keep_set.contains(&(index as u32)) {
                 freed.push(*backing);
+                gone.push(page_hashes[index]);
             }
         }
         *backings = new_backings;
         *token_hashes = new_tokens;
         *page_hashes = new_pages;
+        for key in gone {
+            self.unindex(key, owner);
+        }
 
         // A kept page's new index is its rank among the kept, so a run of
         // consecutive pages stays one.

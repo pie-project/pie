@@ -271,13 +271,6 @@ pub struct GemmFp8MmaGemvUntil(pub u32);
 #[decision(id = "kernel.gemm.fp8_mma_k_until", constant(range(0..=1_048_576)), default = 0, tune = search)]
 pub struct GemmFp8MmaKUntil(pub u32);
 
-/// Whether AttnRes's blend and the RMS norm of its row run as one pass
-/// (`res_blend_norm`, 512 threads a row, the row in registers). Off but
-/// where a chip's profile turns it on (B200's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
-#[decision(id = "kernel.attn_res.fused_norm", flag, default = false, tune = search)]
-pub struct AttnResFusedNorm;
-
 /// The fewest routes a routed mxfp4 select runs on the register-dequant MMA
 /// kernel with (up to `kernel.moe.mxfp4_mma_until`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
@@ -1046,7 +1039,6 @@ pub fn register(registry: &mut Registry) {
         .add::<GemmFp8Mx>()
         .add::<GemmFp8MmaGemvUntil>()
         .add::<GemmFp8MmaKUntil>()
-        .add::<AttnResFusedNorm>()
         .add::<SsmKdaChunked>()
         .add::<MoeW4a4FusedLayout>()
         .add::<MoeEvenWavesFrom>()
@@ -1357,7 +1349,6 @@ tuning! {
     gemm_fp8_mx: bool = false, on GemmFp8Mx;
     gemm_fp8_mma_gemv_until: u32 = 0, get GemmFp8MmaGemvUntil;
     gemm_fp8_mma_k_until: u32 = 0, get GemmFp8MmaKUntil;
-    attn_res_fused_norm: bool = false, on AttnResFusedNorm;
     ssm_kda_chunked: bool = false, on SsmKdaChunked;
     moe_w4a4_fused_layout: bool = false, on MoeW4a4FusedLayout;
     moe_even_waves_from: u32 = 0, get MoeEvenWavesFrom;

@@ -1,7 +1,7 @@
 use super::blob::Blob;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
-use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, Filter, ImageFormat};
+use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, Filter, ImageFormat, MirrorEdge};
 use anyhow::Result;
 use media::{gif, mp4, still, wav, y4m};
 use std::sync::Arc;
@@ -195,6 +195,30 @@ impl Frames {
                 (height, width),
                 fill,
             )
+        })
+    }
+
+    /// Every frame set at `(left, top)` of a `width` x `height` canvas,
+    /// mirrored past its edges by `edge`.
+    pub fn mirror(
+        &self,
+        (left, top): (u32, u32),
+        (width, height): (u32, u32),
+        edge: still::Mirror,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "frames.mirror: to {width}x{height}, which is no picture"
+            ));
+        }
+        self.each((width, height), |rgb| {
+            let data = still::mirror(&rgb.data, rgb.w, rgb.h, left, top, width, height, edge)
+                .expect("an Rgb8 always holds h · w · 3 bytes");
+            media::front::Rgb8 {
+                h: height,
+                w: width,
+                data,
+            }
         })
     }
 
@@ -595,6 +619,30 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
             .table
             .get(&this)?
             .crop((left, top), (width, height), fill)
+        {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn mirror(
+        &mut self,
+        this: Resource<Frames>,
+        left: u32,
+        top: u32,
+        width: u32,
+        height: u32,
+        edge: MirrorEdge,
+    ) -> Result<Result<Resource<Frames>, String>> {
+        let edge = match edge {
+            MirrorEdge::Reflect => still::Mirror::Reflect,
+            MirrorEdge::Symmetric => still::Mirror::Symmetric,
+        };
+        match self
+            .ctx()
+            .table
+            .get(&this)?
+            .mirror((left, top), (width, height), edge)
         {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
             Err(why) => Ok(Err(why)),

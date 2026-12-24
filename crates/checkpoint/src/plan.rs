@@ -32,6 +32,7 @@ pub const TILE_MAP_BIAS: u32 = 1 << 8;
 pub const TILE_MAP_UNARY: u32 = 1 << 9;
 pub const TILE_MAP_GATHER: u32 = 1 << 10;
 pub const TILE_MAP_SUM: u32 = 1 << 11;
+pub const TILE_MAP_SPLIT: u32 = 1 << 12;
 
 pub fn compile(
     metadata: &crate::file::Metadata,
@@ -216,6 +217,9 @@ pub enum TileMapKind {
     Gather,
     /// The input summed over some of its axes (`TransformSpec::sum`), in f32.
     Sum,
+    /// The input's blocks (`TransformSpec::from`) landed as the codes of
+    /// `TransformSpec::to` and, in the second output, their gains.
+    Split,
 }
 
 impl TileMapKind {
@@ -232,6 +236,7 @@ impl TileMapKind {
             Self::Unary => TILE_MAP_UNARY,
             Self::Gather => TILE_MAP_GATHER,
             Self::Sum => TILE_MAP_SUM,
+            Self::Split => TILE_MAP_SPLIT,
         }
     }
 }

@@ -1,0 +1,180 @@
+//! A GGUF Q4_0 or Q8_0 block cast to i4g32 or i8g32 lands as its codes and
+//! its f16 gain, split on the host: every weight `g·(c − 2^(bits−1))` is the
+//! one GGUF's own `d·q` reads, bit for bit.
+
+use checkpoint::contract::{Expr, ModelContract, TensorContract};
+use checkpoint::file::read::parse_metadata;
+use checkpoint::plan::{CONVERT_TILE_MAP_MASK, StorageInstr, StorageTarget, TileMapKind, compile};
+use checkpoint::types::{DType, Encoding, QuantScheme, QuantSpec};
+
+const ROWS: usize = 2;
+const COLS: usize = 64;
+const BLOCKS: usize = ROWS * COLS / 32;
+
+fn gguf(tensors: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+    const ALIGN: usize = 32;
+    let mut head = Vec::new();
+    head.extend_from_slice(b"GGUF");
+    head.extend_from_slice(&3u32.to_le_bytes());
+    head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    head.extend_from_slice(&0u64.to_le_bytes());
+    let mut data = Vec::new();
+    for (name, type_id, payload) in tensors {
+        head.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(&2u32.to_le_bytes());
+        for dim in [COLS as u64, ROWS as u64] {
+            head.extend_from_slice(&dim.to_le_bytes());
+        }
+        head.extend_from_slice(&type_id.to_le_bytes());
+        head.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        data.extend_from_slice(payload);
+        while !data.len().is_multiple_of(ALIGN) {
+            data.push(0);
+        }
+    }
+    while !head.len().is_multiple_of(ALIGN) {
+        head.push(0);
+    }
+    head.extend_from_slice(&data);
+    head
+}
+
+/// `BLOCKS` blocks of `bytes` code bytes, each behind a gain of its own.
+fn blocks(bytes: usize, seed: u8) -> Vec<u8> {
+    (0..BLOCKS)
+        .flat_map(|b| {
+            let gain = half::f16::from_f32(0.25 + b as f32 * 0.5).to_bits();
+            let codes = (0..bytes).map(move |i| {
+                (i as u8)
+                    .wrapping_mul(73)
+                    .wrapping_add(seed)
+                    .wrapping_add(b as u8 * 29)
+            });
+            gain.to_le_bytes().into_iter().chain(codes)
+        })
+        .collect()
+}
+
+/// GGUF's own reading of a block: Q4_0 `d·(q − 8)`, element `j < 16` the
+/// low nibble of byte `j`; Q8_0 `d·q`, `q` signed.
+fn gguf_weights(block: &[u8], q4: bool) -> Vec<f32> {
+    let d = half::f16::from_bits(u16::from_le_bytes([block[0], block[1]])).to_f32();
+    (0..32)
+        .map(|j| {
+            let q = if q4 {
+                let byte = block[2 + j % 16];
+                i32::from(if j < 16 { byte & 0xF } else { byte >> 4 }) - 8
+            } else {
+                i32::from(block[2 + j] as i8)
+            };
+            d * q as f32
+        })
+        .collect()
+}
+
+fn landed_weights(codes: &[u8], gains: &[u8], bits: u32) -> Vec<f32> {
+    let per_byte = (8 / bits) as usize;
+    let mask = ((1u16 << bits) - 1) as u8;
+    (0..ROWS * COLS)
+        .map(|i| {
+            let code = (codes[i / per_byte] >> ((i % per_byte) as u32 * bits)) & mask;
+            let at = i / 32 * 2;
+            let gain = half::f16::from_bits(u16::from_le_bytes([gains[at], gains[at + 1]]));
+            gain.to_f32() * (f32::from(code) - (1 << (bits - 1)) as f32)
+        })
+        .collect()
+}
+
+fn spec(scheme: QuantScheme, bits: u8) -> Encoding {
+    Encoding::Quant(QuantSpec {
+        scheme,
+        logical_dtype: DType::Bf16,
+        bits_per_element: bits,
+        group_size: 32,
+        channel_axis: None,
+    })
+}
+
+#[test]
+fn a_gguf_q4_0_or_q8_0_block_lands_split_and_bit_exact() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let (q4, q8) = (blocks(16, 0x3c), blocks(32, 0xa5));
+    std::fs::write(
+        dir.path().join("model.gguf"),
+        gguf(&[("q4", 2, q4.clone()), ("q8", 8, q8.clone())]),
+    )
+    .expect("the checkpoint is written");
+
+    let shape = vec![ROWS as i64, COLS as i64];
+    let (i4, i8) = (spec(QuantScheme::Int4B8, 4), spec(QuantScheme::Int8B128, 8));
+    let contract = ModelContract {
+        alignment: 256,
+        tensors: vec![
+            TensorContract::new("w4", Expr::src("q4").cast(i4.clone()), shape.clone(), i4),
+            TensorContract::new("w8", Expr::src("q8").cast(i8.clone()), shape, i8),
+        ],
+        groups: Vec::new(),
+        factors: Default::default(),
+    };
+    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
+    // The split runs where an import lands its artifact.
+    let target = StorageTarget {
+        tile_map_mask: CONVERT_TILE_MAP_MASK,
+        ..StorageTarget::default()
+    };
+    let plan = compile(&metadata, &contract, target).expect("the contract compiles");
+    let splits = plan
+        .instrs
+        .iter()
+        .filter(|instr| {
+            matches!(
+                instr,
+                StorageInstr::TileMap {
+                    kind: TileMapKind::Split,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(splits, 2, "each block lands by one split");
+    let storage = checkpoint::executor::Execution::new(&plan, dir.path())
+        .run()
+        .expect("the plan executes");
+
+    for (name, source, bits) in [("w4", &q4, 4u32), ("w8", &q8, 8)] {
+        let id = plan.tensors.iter().find(|d| d.name == name).unwrap().id;
+        let attachment = plan
+            .attachments
+            .iter()
+            .find(|a| a.tensor == id)
+            .expect("the codes are paired with their gains");
+        let gains_name = &plan
+            .tensors
+            .iter()
+            .find(|d| d.id == attachment.scale_tensor)
+            .unwrap()
+            .name;
+        let (codes, gains) = (&storage.tensors[name], &storage.tensors[gains_name]);
+        assert_eq!(codes.len(), ROWS * COLS * bits as usize / 8);
+        let stored: Vec<u8> = source
+            .chunks_exact(source.len() / BLOCKS)
+            .flat_map(|b| [b[0], b[1]])
+            .collect();
+        assert_eq!(*gains, stored, "{name}'s gains are the blocks' own");
+        let want: Vec<f32> = source
+            .chunks_exact(source.len() / BLOCKS)
+            .flat_map(|b| gguf_weights(b, bits == 4))
+            .collect();
+        let got = landed_weights(codes, gains, bits);
+        let differ = want
+            .iter()
+            .zip(&got)
+            .filter(|(w, g)| w.to_bits() != g.to_bits())
+            .count();
+        assert_eq!(
+            differ, 0,
+            "{name}: {differ} weights read otherwise than GGUF's"
+        );
+    }
+}

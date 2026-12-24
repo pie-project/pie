@@ -30,7 +30,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, theta, rotary.partial(rotary_dim, span = span), k = k
             )
-            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
             p.export("q", q)
             return
         eps = p.f32("eps")
@@ -53,7 +53,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, p.f32("theta"), rotary.partial(rotary_dim, span = span), k = k
             )
-        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
         p.export("q", q)
     return trace
 
@@ -110,7 +110,7 @@ def _pat_pool_attention(selected, rotated, floored):
         if selected:
             po, plse = ops.attn.pool_lse(
                 q, positions, requests, entries, ratio, heads, d, sm_scale,
-                p.rows("selection", W), p.u32("top_k"),
+                p.rows("selection", W, dtype.i32), p.u32("top_k"),
             )
         else:
             po, plse = ops.attn.pool_lse(
@@ -758,12 +758,19 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     causal = 1 if causal_bool else 0
     # The keys a row reads past its own, where not causal and bounded there.
     ahead = call.attr("ahead", -1)
+    # Each row's last key, where a causal row reads on past its own to it.
+    ceiled = call.has("ceiling")
+    ceiling_arg = IN("ceiling", offset = False) if ceiled else NULL_PTR
     sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
     max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
     is_decode = call.attr("is_decode", call.bucket_rows == 1)
     hnd_layout = call.attr("hnd_layout", call.attr("kv_layout_hnd", False))
     has_mask = call.attr("has_mask", False)
+    # (a ceiling lifts a causal row's bound alone; a stated mask's bits
+    # still say which of the keys up to it a row reads)
+    if ceiled and not causal_bool:
+        return None
     kv_fp8 = call.attr("kv_fp8", False)
     kv_bf16 = call.attr("kv_bf16", not kv_fp8)
     kv_bytes = 1 if kv_fp8 else 2
@@ -775,6 +782,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
 
     has_sinks = (sink_slot != "") and call.has(sink_slot)
     sink_is_f32 = has_sinks and (call.dtype(sink_slot) == dtype.f32)
+    if has_sinks and not sink_is_f32 and call.dtype(sink_slot) != dtype.bf16:
+        return None
     has_lse = (lse_slot != "") and call.has(lse_slot)
     out_arg = OUT(out_slot, offset = False)
     lse_arg = OUT(lse_slot, offset = False) if has_lse else NULL_PTR
@@ -991,7 +1000,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # Matches `w=1` `pie_decode_gqa_paged` MMA orientation, cluster fold & tile
     # geometry so speculative verify (`w=2..8`) reproduces greedy `w=1` attention.
     # -----------------------------------------------------------------------
-    if (not is_decode) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
+    if (not is_decode) and (not ceiled) and fa2_hd_ok and causal_bool and (not hnd_layout) and (softcap == 0.0) and (not kv_fp8) and (call.bucket_rows <= 8):
         gqa_on = call.tuning("decode_gqa", False)
         gqa_min_group = max(call.tuning("decode_gqa_min_group", 1), 1)
         gqa_from_64 = call.tuning("decode_gqa_from_64", 0)
@@ -1109,7 +1118,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # -----------------------------------------------------------------------
     if fa2_hd_ok:
         # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
-        if not is_decode and ahead < 0:
+        if not is_decode and ahead < 0 and not ceiled:
             tc5_pass = _try_prefill_sm100(
                 call, dev, kv_slot, out_slot, sink_slot, lse_slot,
                 hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
@@ -1180,7 +1189,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             need_f32_sink_merge = has_sinks and sink_is_f32
             allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
             force_split = 1 if need_f32_sink_merge else 0
-            if ahead >= 0:
+            if ahead >= 0 or ceiled:
                 # A tile's chunks are counted over the keys behind it alone.
                 if need_f32_sink_merge:
                     return None
@@ -1206,6 +1215,9 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                 arm_var = "TwoSided<::pie::attn::fa2::{}, {}>".format(arm_var, ahead)
             elif window_left >= 0 and not causal_bool:
                 arm_var = "OpenAhead<::pie::attn::fa2::{}>".format(arm_var)
+            if ceiled:
+                # (a causal tile's bounds, lifted row by row to its ceilings)
+                arm_var = "Ceiled<::pie::attn::fa2::{}>".format(arm_var)
             params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
             pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
 
@@ -1266,6 +1278,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                     i32_val(window_left),
                     sm_scale,
                     softcap,
+                    ceiling_arg,
                 ],
             )
             if allow_split == 0:
@@ -1307,13 +1320,13 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
-        key = "paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
+        key = "paged_attn_plan_w{}_c{}_a{}_r{}".format(window_len, causal, ahead, 1 if ceiled else 0),
         source = "paged.cu",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR, ceiling_arg],
     )
     work = launch(
         source = "paged.cu",
@@ -1387,6 +1400,8 @@ def _mla_latents_bf16(call, dev):
     if rank <= 0 or rank >= total:
         return None
     eps = call.attr("eps", 1e-6)
+    if call.has("weight") and call.dtype("weight") not in (dtype.f32, dtype.bf16):
+        return None
     w_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
     block_x = 128 if rank <= 256 else 256
     return launch(
@@ -1730,12 +1745,18 @@ kernel(
 
 # 3. attn.voxel (voxel / clip segmented dense attention)
 def _voxel_attn(call, dev):
-    if call.dtype("k") != dtype.bf16 or call.dtype("v") != dtype.bf16 or call.dtype("o") != dtype.bf16:
+    # bf16 rows, or f16 (torch's half attention): q, k, v and o all one
+    dt = call.dtype("q")
+    if call.dtype("k") != dt or call.dtype("v") != dt or call.dtype("o") != dt:
         return None
+    elem = "::pie::f16" if dt == dtype.f16 else "::pie::bf16"
+
     if not call.attr("aligned16", False):
         return None
+    # A row a warp, each lane its `width / 32` columns in registers: a VAE
+    # mid block's single head is as wide as its channels (Qwen-Image's 1152).
     width = call.cols("q")
-    if width <= 0 or width > 1024 or width % 32 != 0:
+    if width <= 0 or width > 1536 or width % 32 != 0:
         return None
     if width <= 64:
         qpw = 8
@@ -1747,8 +1768,9 @@ def _voxel_attn(call, dev):
         qpw = 1
     q_rows = call.attr("q_rows", 0)
     lanes = call.attr("lanes", 0)
-    seg_frames = call.attr("seg_frames", -1)
-    if q_rows <= 0 or lanes <= 0 or seg_frames < 0:
+    # 0 the clip, n > 0 blocks of n frames, -1 frame-causal.
+    seg_frames = call.attr("seg_frames", 0)
+    if q_rows <= 0 or lanes <= 0:
         return None
     if call.cols("k") != width or call.cols("v") != width or call.cols("o") != width:
         return None
@@ -1759,7 +1781,7 @@ def _voxel_attn(call, dev):
     blocks = _cdiv(q_rows, 4 * qpw)
     return launch(
         source = "cuda/attn/dense.cu",
-        entry = "::pie::attn::voxel::attention<{}, {}>".format(width, qpw),
+        entry = "::pie::attn::voxel::attention<{}, {}, {}>".format(elem, width, qpw),
         grid = [blocks, 1, 1],
         block = [128, 1, 1],
         args = [
@@ -1785,6 +1807,7 @@ kernel(
     attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _voxel_attn),
+        variant(when = {"q.dtype": dtype.f16}, configure = _voxel_attn),
     ],
 )
 
@@ -1811,10 +1834,15 @@ def _rel_pos_attn(call, dev):
             return None
     if call.cols("rel_k") != width or call.rows("rel_k") != width:
         return None
-    span = 2 * q_rows - 1
+    # The farthest a key lies from its query: a clip's rows, at most the
+    # fire's; by chunks, the query's chunk and the `left` chunks before it.
+    chunk = call.attr("chunk", 0)
+    left = call.attr("left", 0)
+    reach = q_rows
+    if chunk > 0 and chunk * (left + 1) < reach:
+        reach = chunk * (left + 1)
+    span = 2 * reach - 1
     table_bytes = _align16(span * width * 4)
-    if 2 * table_bytes > 2147483647:
-        return None
     base = call.attr("base", 10000.0)
     if base <= 1.0:
         return None
@@ -1829,7 +1857,7 @@ def _rel_pos_attn(call, dev):
     p_proj = launch(
         source = "cuda/attn/rel_pos.cu",
         entry = "::pie::attn::rel_pos::project",
-        grid = [_cdiv(width, 64), _cdiv(span, 64), 1],
+        grid = [_cdiv(span, 64), _cdiv(width, 64), 1],
         block = [256, 1, 1],
         args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
     )
@@ -1849,9 +1877,10 @@ def _rel_pos_attn(call, dev):
             OUT("o", offset = False),
             i32_val(lanes),
             i32_val(q_rows),
+            i32_val(reach),
             i32_val(heads),
-            i32_val(call.attr("chunk", 0)),
-            i32_val(call.attr("left", 0)),
+            i32_val(chunk),
+            i32_val(left),
             GRID_BASE(0),
             f32_val(scale_log2),
         ],
@@ -3083,7 +3112,7 @@ kernel(
     ],
 )
 
-# 16. fused.index_rope (`index/index.cu` — in-place Q rotation)
+# 16. fused.index_rope (`index/index.cu` — Q rotation, in place or apart)
 def _fused_index_rope(call, dev):
     if call.dtype("positions") != dtype.i32:
         return None
@@ -3107,6 +3136,7 @@ def _fused_index_rope(call, dev):
         block = [block, 1, 1],
         args = [
             OUT("q_out", offset = False),
+            IN("q", offset = False),
             IN("positions", offset = False),
             i32_val(heads),
             i32_val(head_dim),
@@ -3128,7 +3158,7 @@ kernel(
     ],
 )
 
-# 17. fused.index_layernorm_rope (`index/index.cu` — in-place K layernorm + rotation)
+# 17. fused.index_layernorm_rope (`index/index.cu` — K layernorm + rotation, in place or apart)
 def _fused_index_layernorm_rope(call, dev):
     if call.dtype("positions") != dtype.i32 or call.dtype("weight") != dtype.bf16 or call.dtype("bias") != dtype.bf16:
         return None
@@ -3152,6 +3182,7 @@ def _fused_index_layernorm_rope(call, dev):
         block = [block, 1, 1],
         args = [
             OUT("k_out", offset = False),
+            IN("k", offset = False),
             IN("weight", offset = False),
             IN("bias", offset = False),
             IN("positions", offset = False),
@@ -3612,6 +3643,10 @@ def _qkv_fused_write(call, dev):
 
     hnd_layout = call.attr("kv_layout_hnd", False)
     pages_s = ", __nv_fp8_e4m3" if kv_fp8 else ""
+    # (the norms' gains are read as bf16)
+    for gain in ("q_norm", "k_norm"):
+        if call.has(gain) and call.dtype(gain) != dtype.bf16:
+            return None
     q_w_arg = IN("q_norm", offset = False) if call.has("q_norm") else NULL_PTR
     k_w_arg = IN("k_norm", offset = False) if call.has("k_norm") else NULL_PTR
     pos_arg = IN("positions", offset = False) if call.has("positions") else NULL_PTR
@@ -4396,7 +4431,7 @@ def _cuda_score_scatter(call, dev):
         block = [256, 1, 1],
         args = [
             IN("staged", offset = False),
-            OUT("keys_at", offset = False),
+            IN("keys_at", offset = False),
             lane_offset,
             context,
         ],

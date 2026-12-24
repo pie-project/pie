@@ -135,16 +135,26 @@ pub(crate) fn prefill_ragged_symbol(
     op: &'static str,
     g: &PrefillGeometry,
     arm: RaggedArm,
+    half: bool,
 ) -> Result<String, Error> {
     instantiated(op, g.head_dim)?;
-    let (mask, variant, params) = match arm {
-        RaggedArm::Full => ("kNone", "VariantFull", "RaggedParams"),
-        RaggedArm::Custom => ("kCustom", "VariantCustom", "RaggedParams"),
-        RaggedArm::RelativeBias => ("kNone", "RelativeBias", "RaggedBiasParams"),
+    let (mask, variant, params) = match (arm, half) {
+        (RaggedArm::Full, false) => ("kNone", "VariantFull", "RaggedParams"),
+        (RaggedArm::Custom, false) => ("kCustom", "VariantCustom", "RaggedParams"),
+        (RaggedArm::RelativeBias, false) => ("kNone", "RelativeBias", "RaggedBiasParams"),
+        (RaggedArm::Full, true) => ("kNone", "VariantFull", "RaggedHalfParams"),
+        (RaggedArm::Custom, true) => ("kCustom", "VariantCustom", "RaggedHalfParams"),
+        (RaggedArm::RelativeBias, true) => {
+            return Err(refuse(
+                op,
+                "a relative bias is stamped over bf16 rows alone; these are f16",
+            ));
+        }
     };
+    let traits = if half { "HalfTraits" } else { "PagedTraits" };
     Ok(format!(
         "::pie::attn::fa2::BatchPrefillWithRaggedKVCacheKernel<\
-         ::pie::attn::fa2::PagedTraits<::pie::attn::fa2::MaskMode::{mask}, \
+         ::pie::attn::fa2::{traits}<::pie::attn::fa2::MaskMode::{mask}, \
          {q}, {mmaq}, {kv}, {dqk}, {dvo}, {wq}, {wkv}, \
          ::pie::attn::fa2::{variant}>, ::pie::attn::fa2::{params}>",
         q = g.cta_tile_q,
@@ -233,6 +243,8 @@ pub struct RaggedPoint {
     pub padded_batch_size: u32,
     pub num_kv_heads: u32,
     pub device: Device,
+    /// Its rows are f16 (torch's half attention), else bf16.
+    pub half: bool,
 }
 
 pub(crate) fn prefill_ragged<P>(
@@ -251,7 +263,11 @@ pub(crate) fn prefill_ragged<P>(
     )?;
     ctx.fire(
         op,
-        Fire::at(kernel(FILE, &prefill_ragged_symbol(op, &geometry, at.arm)?)).apply(
+        Fire::at(kernel(
+            FILE,
+            &prefill_ragged_symbol(op, &geometry, at.arm, at.half)?,
+        ))
+        .apply(
             Launch::grid(
                 PrefillGeometry::grid(at.padded_batch_size, at.num_kv_heads),
                 geometry.block(),

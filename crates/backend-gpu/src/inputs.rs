@@ -11,6 +11,8 @@ use crate::store::kv::{Geometry, Paging};
 const ALIGN: u64 = 256;
 
 const AXES: u64 = 3;
+/// A patch row's place: `(row, col, rows, cols)`.
+const PLACE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSeat {
@@ -27,23 +29,31 @@ pub struct PatchSeat {
 pub struct VoxelSeat {
     pub rows: u64,
     pub clips: u64,
-    pub channels: u64,
-    pub dtype: Dtype,
+    /// The widest voxel input row, in bytes: each input is staged at its
+    /// own width and element.
+    pub row_bytes: u64,
+    /// The voxel inputs the plan reads: each its own rectangle of `rows`
+    /// rows, in the order of their ids.
+    pub inputs: u64,
     pub token_patch: Option<[u32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct VoxelAt {
+    /// The first input's rectangle; the next lie a `stride` apart.
     payload: u64,
+    stride: u64,
     grid: u64,
     token_grid: u64,
     slots: u64,
     seat: VoxelSeat,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VoxelHandles {
-    pub payload: Tensor,
+    /// Each voxel input's rows, by id: its bytes, read at its own width and
+    /// element.
+    pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
     pub slots: Tensor,
@@ -54,7 +64,10 @@ pub struct VoxelFire<'a> {
     pub grid: &'a [i32],
     pub token_grid: &'a [i32],
     pub slots: &'a [i32],
-    pub payload: &'a [u8],
+    /// Each voxel input's id, in the seat's order, and the rows the host
+    /// lays in it (none where a channel feeds it or no lane does).
+    pub inputs: &'a [u32],
+    pub payloads: &'a [Vec<u8>],
 }
 
 pub use poem_exec::feeds::Seat;
@@ -93,6 +106,8 @@ struct PatchAt {
     routes: u64,
     positions: u64,
     grids: u64,
+    places: u64,
+    runs: u64,
     seat: PatchSeat,
 }
 
@@ -178,6 +193,10 @@ pub struct PatchHandles {
     pub positions: Tensor,
 
     pub grids: Tensor,
+
+    pub places: Tensor,
+
+    pub runs: Tensor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,6 +273,10 @@ pub struct PatchFire<'a> {
     pub positions: &'a [i32],
 
     pub grids: &'a [i32],
+
+    pub places: &'a [i32],
+
+    pub runs: &'a [i32],
 }
 
 /// Where a fire's inputs lie in an arm's store, and the store's bytes: a
@@ -455,6 +478,8 @@ impl Laid {
             routes: take(seat.rows * 4),
             positions: take(seat.rows * AXES * 4),
             grids: take(seat.images * AXES * 4),
+            places: take(seat.rows * PLACE * 4),
+            runs: take((seat.images + 1) * 4),
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
@@ -494,19 +519,24 @@ impl Laid {
                 }
             })
             .collect();
-        let voxels = voxel.map(|seat| {
-            let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
-            VoxelAt {
-                payload: take(seat.rows * seat.channels * element),
-                grid: take(seat.clips * 4 * 4),
-                token_grid: if seat.token_patch.is_some() {
-                    take(seat.clips * 4 * 4)
-                } else {
-                    0
-                },
-                slots: take(seat.clips * 4),
-                seat,
-            }
+        let voxels = voxel.map(|seat| VoxelAt {
+            payload: {
+                let region = seat.rows * seat.row_bytes;
+                let first = take(region);
+                for _ in 1..seat.inputs {
+                    take(region);
+                }
+                first
+            },
+            stride: (seat.rows * seat.row_bytes).next_multiple_of(ALIGN),
+            grid: take(seat.clips * 4 * 4),
+            token_grid: if seat.token_patch.is_some() {
+                take(seat.clips * 4 * 4)
+            } else {
+                0
+            },
+            slots: take(seat.clips * 4),
+            seat,
         });
         let capture = capture.then(|| {
             let ints = lanes * u64::from(crate::kernels_slang::attn::score::TABLE_INTS);
@@ -743,9 +773,12 @@ impl<B: GpuApi> Inputs<B> {
             .collect()
     }
 
+    /// Where the voxel input at `index` of the seat's order lies.
     #[must_use]
-    pub fn voxel_payload(&self) -> Option<(&B::Buffer, u64)> {
-        self.laid.voxels.map(|at| (&self.store, at.payload))
+    pub fn voxel_payload(&self, index: usize) -> Option<(&B::Buffer, u64)> {
+        (self.laid.voxels)
+            .filter(|at| (index as u64) < at.seat.inputs)
+            .map(|at| (&self.store, at.payload + index as u64 * at.stride))
     }
 
     pub fn write_input(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
@@ -1075,6 +1108,12 @@ impl<B: GpuApi> Inputs<B> {
                         seat.rows * AXES,
                     ),
                     ("image grids", staged.grids.len() as u64, seat.images * AXES),
+                    (
+                        "patch places",
+                        staged.places.len() as u64,
+                        seat.rows * PLACE,
+                    ),
+                    ("run segments", staged.runs.len() as u64, seat.images + 1),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1089,6 +1128,8 @@ impl<B: GpuApi> Inputs<B> {
                 self.store.write(at.routes, bytes_of(staged.routes))?;
                 self.store.write(at.positions, bytes_of(staged.positions))?;
                 self.store.write(at.grids, bytes_of(staged.grids))?;
+                self.store.write(at.places, bytes_of(staged.places))?;
+                self.store.write(at.runs, bytes_of(staged.runs))?;
                 let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
                 let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(1);
                 let width = u32::try_from(seat.row_bytes.checked_div(element).unwrap_or(0))
@@ -1127,6 +1168,19 @@ impl<B: GpuApi> Inputs<B> {
                         AXES as u32,
                         Dtype::I32,
                     ),
+                    places: Tensor::new(
+                        handles.bind(&self.store, at.places, self.laid.room(at.places)?)?,
+                        staged.places.len() as u32 / PLACE as u32,
+                        PLACE as u32,
+                        Dtype::I32,
+                    ),
+                    runs: i32s(
+                        handles,
+                        &self.store,
+                        at.runs,
+                        staged.runs.len() as u32,
+                        self.laid.room(at.runs)?,
+                    )?,
                 })
             }
         };
@@ -1261,14 +1315,21 @@ impl<B: GpuApi> Inputs<B> {
             }
             (Some(staged), Some(at)) => {
                 let seat = at.seat;
-                let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
                 let clips = (staged.grid.len() / 4) as u64;
                 for (what, have, ceiling) in [
                     ("voxel clips", clips, seat.clips),
                     (
                         "voxel payload bytes",
-                        staged.payload.len() as u64,
-                        seat.rows * seat.channels * element,
+                        (staged.payloads.iter())
+                            .map(|payload| payload.len() as u64)
+                            .max()
+                            .unwrap_or(0),
+                        seat.rows * seat.row_bytes,
+                    ),
+                    (
+                        "voxel inputs",
+                        staged.inputs.len().max(staged.payloads.len()) as u64,
+                        seat.inputs,
                     ),
                     (
                         "voxel token grid",
@@ -1295,17 +1356,27 @@ impl<B: GpuApi> Inputs<B> {
                     self.store
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
                 }
-                if !staged.payload.is_empty() {
-                    self.store.write(at.payload, staged.payload)?;
+                let mut payloads = Vec::with_capacity(staged.inputs.len());
+                for (k, &id) in staged.inputs.iter().enumerate() {
+                    let first = at.payload + k as u64 * at.stride;
+                    if let Some(payload) = staged.payloads.get(k).filter(|p| !p.is_empty()) {
+                        self.store.write(first, payload)?;
+                    }
+                    payloads.push((
+                        id,
+                        Tensor::new(
+                            handles.bind(&self.store, first, self.laid.room(first)?)?,
+                            u32::try_from(seat.rows).unwrap_or(u32::MAX),
+                            // Its bytes: the input reads them at its own
+                            // width and element.
+                            u32::try_from(seat.row_bytes).unwrap_or(u32::MAX),
+                            Dtype::U8,
+                        ),
+                    ));
                 }
                 let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
                 Some(VoxelHandles {
-                    payload: Tensor::new(
-                        handles.bind(&self.store, at.payload, self.laid.room(at.payload)?)?,
-                        u32::try_from(seat.rows).unwrap_or(u32::MAX),
-                        u32::try_from(seat.channels).unwrap_or(u32::MAX),
-                        seat.dtype,
-                    ),
+                    payloads,
                     grid: Tensor::new(
                         handles.bind(&self.store, at.grid, self.laid.room(at.grid)?)?,
                         clips32,

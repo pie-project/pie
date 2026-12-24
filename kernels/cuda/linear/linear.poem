@@ -122,7 +122,7 @@ def _pat_moe_mega(w4a8, first, clamped, gated):
         summed = ops.linear.weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", 1))
             p.export("y", y)
         else:
             p.export("y", summed)
@@ -159,7 +159,7 @@ def _pat_moe_experts(sel_kind, down_kind, glu_kind, gated, normed):
         summed = ops.linear.weighted_sum(routed, weights)
         if gated:
             p.name("summed", summed)
-            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", W))
+            y = moe_sigmoid_gate_add(summed, p.rows("shared", W), p.rows("gate", 1))
             p.export("y", y)
         else:
             p.export("y", summed)
@@ -337,6 +337,8 @@ def _matmul_bias_bf16(call, dev):
     m = call.bucket_rows
     k = call.cols("act")
     n = call.cols("y_out")
+    if call.has("bias") and call.dtype("bias") not in (dtype.f32, dtype.bf16):
+        return None
     bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
     return plan(passes = [
         blas_gemm("act", "w", "y_out", m, n, k),
@@ -1582,6 +1584,14 @@ def _linear_moe_route(call, dev):
         return None
     logits_dt = call.dtype("logits")
     pdl = call.tuning("pdl", False)
+    # A pick limited to its best groups: only the ranked sigmoid and
+    # sqrt-softplus picks take one, a group of at least two of 32 at most.
+    groups = call.attr("groups", 0)
+    kept = call.attr("kept", 0)
+    if groups > 0 and sk != "sigmoid" and sk != "sqrt_softplus":
+        return None
+    if groups > 0 and (groups > 32 or experts % groups != 0 or experts // groups < 2 or kept <= 0 or kept > groups):
+        return None
 
     if sk == "softmax" or sk == "softmax_scaled":
         t = _f32_bf16_f16(logits_dt)
@@ -1669,6 +1679,8 @@ def _linear_moe_route(call, dev):
                 i32_val(top_k),
                 i32_val(renorm),
                 f32_val(scaling),
+                i32_val(groups),
+                i32_val(kept),
                 WINDOW,
             ],
         )
@@ -1754,7 +1766,7 @@ kernel(
     stage = "pre",
     ins = ["logits", "bias", "scale", "ids", "table"],
     outs = ["routes", "weights"],
-    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab"],
+    attrs = ["score_kind", "experts", "top_k", "renormalize", "scaling", "sink", "vocab", "groups", "kept"],
     variants = [
         variant(when = {"logits.dtype": dtype.bf16}, configure = _linear_moe_route),
         variant(when = {"logits.dtype": dtype.f16}, configure = _linear_moe_route),
@@ -3095,7 +3107,7 @@ def _linear_moe_select_quant(call, dev):
             return None
         return launch(
             source = "cuda/linear/moe/select.cu",
-            entry = "::pie::linear::moe_matmul_select_mlxu4<{}, ::pie::i32({}), ::pie::i32({}), ::pie::i32(4)>".format(
+            entry = "::pie::linear::moe_matmul_select_mlxu4<{}, ::pie::i32({}), ::pie::i32({}), ::pie::i32(4), ::pie::linear::kOffPost, ::pie::bf16>".format(
                 t,
                 bits,
                 group,

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use poem::Value;
 use poem::ops::elemwise;
 use poem::pattern::{Pattern, template};
-use poem_ir::{Operands, Trace};
+use poem_ir::{Dim, Dtype, Operands, Trace};
 
 /// The hyper-connection kernels CUDA forms.
 const HC: [&str; 6] = [
@@ -56,13 +56,14 @@ fn ops(trace: &Trace) -> Vec<String> {
 }
 
 /// A sublayer's output folded into `streams` by the previous sublayer's
-/// post and combine mixes.
+/// post and combine mixes (f32, as its gates write them).
 fn fold(p: &Pattern, streams: &Value) -> Value {
+    let mix = |name, width| p.tensor(name, vec![Dim::Tokens, Dim::Const(width)], Dtype::F32);
     elemwise::hc_fold(
         &p.rows("o", 64),
         streams,
-        &p.rows("post_in", 4),
-        &p.rows("comb_in", 16),
+        &mix("post_in", 4),
+        &mix("comb_in", 16),
     )
 }
 

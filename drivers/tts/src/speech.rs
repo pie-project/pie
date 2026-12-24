@@ -3,19 +3,21 @@
 //! codebook from projected text and codec rows, the predictor fills in the
 //! others, and the frame's codes, embedded and summed, are the talker's next
 //! row. The codec's readings then turn the frames into audio, handed on a
-//! piece at a time as the frames come, each piece as long as the device's
-//! pace allows. The books' geometry is read off the model's lanes; its
+//! piece at a time as the frames come, each piece cut at frames its count
+//! alone fixes ([`Pacing`]), so a clip's audio never depends on when its
+//! frames came. The books' geometry is read off the model's lanes; its
 //! control codes, speakers, languages, turn and pacing are its meta's
 //! ([`Meta`]).
 
+use crate::kv::{Kv, embed};
+use crate::sample::Rng;
 use inferlet::eta::prelude::*;
-use inferlet::model;
+use inferlet::lane::{Lane, one, prefill_cuts};
 use inferlet::pieces::{Mark, Pieces, encode_marked};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 /// The codec's control codes (the release's `talker_config.codec_*_id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -29,15 +31,28 @@ pub struct Codec {
     pub think_eos: u32,
 }
 
-/// How a stream is paced, in frames: the frames already decoded a decode
-/// reads ahead of its new ones (the decoder's causal reach), and a stream's
-/// first piece and its shortest after that (shorter pieces spend more on the
-/// frames they decode again than the audio they add).
+/// How a stream is cut into pieces, in frames: the frames already decoded a
+/// decode reads ahead of its new ones (the decoder's causal reach), a
+/// stream's first piece, and every piece after it (shorter pieces spend more
+/// on the frames they decode again than the audio they add). The last piece
+/// is what is left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub struct Pacing {
     pub context: usize,
     pub first: usize,
-    pub least: usize,
+    pub every: usize,
+}
+
+impl Pacing {
+    /// The frame the next piece ends at, `taken` frames already decoded,
+    /// once `said` frames are in: the first piece's `first` frames, then
+    /// `every` more each. A piece is cut by the frames' count alone, never
+    /// by when they came, so each decode reads the same frames however fast
+    /// the talker spoke them.
+    pub(crate) fn cut(self, said: usize, taken: usize) -> Option<usize> {
+        let end = taken + if taken == 0 { self.first } else { self.every };
+        (said >= end).then_some(end)
+    }
 }
 
 /// A speaker: its codec id, and the dialect it speaks its language in.
@@ -81,14 +96,20 @@ pub struct Sampling {
     pub temperature: f32,
     /// The likeliest codes a draw is among.
     pub top_k: u32,
-    /// The talker's penalty on a first code said before (1: none).
+    /// The likeliest codes holding this share of the mass a draw is among:
+    /// 1, since a draw here is among the `top_k` alone.
+    pub top_p: f32,
+    /// The penalty on a code said before in the frames so far (1: none).
     pub repetition_penalty: f32,
 }
 
 /// What the model states of its speech ([`model::meta`]): its codec's
 /// control codes, the audio's `rate` and a frame's samples, the pacing, its
 /// speakers and languages by meta key, the speaker an unnamed voice speaks
-/// in, its turn, and its own sampling.
+/// in, its turn, the most frames a clip speaks (the release's
+/// `max_new_tokens`), how the talker draws a frame's first code
+/// (`sampling`) and how the code predictor draws its later books
+/// (`book_sampling`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Meta {
     pub codec: Codec,
@@ -99,10 +120,13 @@ pub struct Meta {
     pub default_speaker: String,
     pub languages: BTreeMap<String, Language>,
     pub prompt: Prompt,
+    pub max_frames: usize,
     pub sampling: Sampling,
+    pub book_sampling: Sampling,
 }
 
-fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
+/// The key `key` of `meta`, refused by name where it is missing or unreadable.
+pub(crate) fn stated<T: DeserializeOwned>(meta: &Value, key: &str) -> Result<T> {
     let v = meta
         .get(key)
         .ok_or_else(|| format!("this model's meta states no `{key}`"))?;
@@ -114,9 +138,11 @@ impl Meta {
     ///
     /// # Errors
     ///
-    /// A key `meta` does not state, or states unreadably.
+    /// A key `meta` does not state, or states unreadably; a sampling this
+    /// program does not draw by (a top-p below 1, a penalty on the later
+    /// books).
     pub fn of(meta: &Value) -> Result<Meta> {
-        Ok(Meta {
+        let meta = Meta {
             codec: stated(meta, "codec")?,
             rate: stated(meta, "rate")?,
             frame_samples: stated(meta, "frame_samples")?,
@@ -125,8 +151,33 @@ impl Meta {
             default_speaker: stated(meta, "default_speaker")?,
             languages: stated(meta, "languages")?,
             prompt: stated(meta, "prompt")?,
+            max_frames: stated(meta, "max_frames")?,
             sampling: stated(meta, "sampling")?,
-        })
+            book_sampling: stated(meta, "book_sampling")?,
+        };
+        for (key, by) in [
+            ("sampling", meta.sampling),
+            ("book_sampling", meta.book_sampling),
+        ] {
+            if by.top_p != 1.0 {
+                return Err(format!(
+                    "this model's meta `{key}` draws by top-p {}: a code is drawn among its \
+                     top_k alone",
+                    by.top_p
+                ));
+            }
+        }
+        if meta.book_sampling.repetition_penalty != 1.0 {
+            return Err(format!(
+                "this model's meta `book_sampling` penalizes by {}: the later books are drawn \
+                 unpenalized",
+                meta.book_sampling.repetition_penalty
+            ));
+        }
+        if meta.max_frames == 0 {
+            return Err("this model's meta `max_frames` is 0".into());
+        }
+        Ok(meta)
     }
 
     /// The bound model's.
@@ -135,7 +186,7 @@ impl Meta {
     ///
     /// As [`Meta::of`].
     pub fn bound() -> Result<Meta> {
-        Meta::of(&inferlet::meta::meta_value())
+        Meta::of(&inferlet::meta::meta_value()?)
     }
 
     /// The speaker `name`, if the model has one by that name.
@@ -146,16 +197,13 @@ impl Meta {
             .map(|(_, s)| s)
     }
 
-    /// The meta key of language `name` (a key or an English name);
-    /// `Some(None)` for `auto`, none for a language the model is not told.
-    pub fn language(&self, name: &str) -> Option<Option<&str>> {
-        if name.eq_ignore_ascii_case("auto") {
-            return Some(None);
-        }
+    /// The meta key of language `name` (a key or an English name), none
+    /// for a language the model is not told.
+    pub fn language(&self, name: &str) -> Option<&str> {
         self.languages
             .iter()
             .find(|(key, l)| key.eq_ignore_ascii_case(name) || l.name.eq_ignore_ascii_case(name))
-            .map(|(key, _)| Some(key.as_str()))
+            .map(|(key, _)| key.as_str())
     }
 
     /// The language id `speaker` speaks `language` (a meta key, none for
@@ -185,60 +233,6 @@ impl Books {
     /// The codec table's zero row, a seed row's token.
     fn zero(self) -> u32 {
         self.codes + (self.books as u32 - 1) * self.book
-    }
-}
-
-/// When a stream's next piece is due: the first once `pacing.first` frames
-/// are in, each later one only when what was sent is about to run out, so
-/// every piece is as long as the device's pace allows.
-struct Pace {
-    pacing: Pacing,
-    rate: u32,
-    runs_out: Option<Instant>,
-    /// A frame's decode and a frame's generation, as last seen.
-    decode: Duration,
-    frame: Duration,
-    last: Instant,
-}
-
-impl Pace {
-    fn new(pacing: Pacing, rate: u32, ahead: f32) -> Pace {
-        let now = Instant::now();
-        Pace {
-            pacing,
-            rate,
-            runs_out: (ahead > 0.0).then(|| now + Duration::from_secs_f32(ahead)),
-            // Until a piece is timed, a frame's decode at a phone's pace.
-            decode: Duration::from_millis(20),
-            frame: Duration::ZERO,
-            last: now,
-        }
-    }
-
-    fn due(&mut self, pending: usize, first: bool) -> bool {
-        let now = Instant::now();
-        self.frame = now - self.last;
-        self.last = now;
-        let least = if first {
-            self.pacing.first
-        } else {
-            self.pacing.least
-        };
-        pending >= least
-            && self.runs_out.is_none_or(|end| {
-                let need = self.decode * (pending + self.pacing.context) as u32
-                    + self.frame
-                    + Duration::from_millis(150);
-                end.saturating_duration_since(now) < need
-            })
-    }
-
-    fn sent(&mut self, decoded: usize, took: Duration, samples: usize) {
-        self.decode = took / decoded.max(1) as u32;
-        let now = Instant::now();
-        let heard = Duration::from_secs_f64(samples as f64 / f64::from(self.rate));
-        self.runs_out = Some(self.runs_out.map_or(now, |end| end.max(now)) + heard);
-        self.last = now;
     }
 }
 
@@ -374,163 +368,9 @@ impl Voice {
     }
 }
 
-/// A lane of reading `reading`.
-#[derive(Clone)]
-struct Lane {
-    reading: &'static str,
-    decl: model::LaneDecl,
-}
-
-impl Lane {
-    fn of(reading: &'static str) -> Result<Lane> {
-        let decl = model::lane_of(&[("reading", reading)])
-            .map_err(|why| format!("this model has no `{reading}` lane: {why}"))?;
-        Ok(Lane { reading, decl })
-    }
-
-    fn input(&self, name: &str) -> Result<&model::InputDecl> {
-        self.decl
-            .inputs
-            .iter()
-            .find(|i| i.name == name)
-            .ok_or_else(|| format!("the `{}` lane takes no input `{name}`", self.reading))
-    }
-
-    /// The width of its output `name`.
-    fn width(&self, name: &str) -> Result<u32> {
-        self.decl
-            .outputs
-            .iter()
-            .find(|o| o.name == name)
-            .map(|o| o.width)
-            .ok_or_else(|| format!("the `{}` lane writes no `{name}`", self.reading))
-    }
-
-    fn pass(&self) -> Result<ForwardPass> {
-        let pass = ForwardPass::new();
-        pass.switch(0, "reading", self.reading)?;
-        Ok(pass)
-    }
-}
-
-fn one(text: &str) -> Result<u32> {
-    match model::encode(text).as_slice() {
-        [id] => Ok(*id),
-        ids => Err(format!("`{text}` encodes to {ids:?}, not one marker")),
-    }
-}
-
-/// A reading's KV, its slots reserved as its rows need them.
-struct Kv {
-    lane: Lane,
-    ws: WorkingSet,
-    reserved: u32,
-}
-
-impl Kv {
-    fn new(lane: Lane, rows: u32) -> Result<Kv> {
-        let mut kv = Kv {
-            lane,
-            ws: WorkingSet::new(),
-            reserved: 0,
-        };
-        kv.grow(rows)?;
-        Ok(kv)
-    }
-
-    /// Slots for `rows` rows in all.
-    fn grow(&mut self, rows: u32) -> Result<()> {
-        if rows > self.reserved {
-            self.ws.reserve(rows).context("reserve KV slots")?;
-            self.reserved = rows;
-        }
-        Ok(())
-    }
-
-    /// A pass over `tokens` at rows `from..`, every row read out, its
-    /// `inputs` bound, for the caller to give its epilogue.
-    fn pass(
-        &self,
-        tokens: &Channel,
-        count: u32,
-        from: u32,
-        inputs: &[(&str, &Channel)],
-    ) -> Result<ForwardPass> {
-        let to = from + count;
-        let indptr = Channel::from([0u32, count]);
-        let kv_len = Channel::from([to]);
-        let slots = Channel::from_iter(from..to);
-        let pass = self.lane.pass()?;
-        pass.embed(tokens, &indptr)?;
-        for (name, ch) in inputs {
-            pass.input(0, name, ch)?;
-        }
-        pass.state(
-            &[&self.ws],
-            StateGeometry {
-                positions: Some(&slots),
-                slots: Some(&slots),
-                kv_len: Some(&kv_len),
-                fold: Fold::All,
-                ..StateGeometry::default()
-            },
-        )?;
-        pass.readout(&Channel::from_iter(0..count))?;
-        Ok(pass)
-    }
-
-    /// One fire over `tokens` at rows `from..`, its `inputs` bound,
-    /// answering every row's readout.
-    fn fire(
-        &self,
-        tokens: &[u32],
-        from: u32,
-        inputs: &[(&str, &Channel)],
-        pipe: &Pipeline,
-    ) -> Result<Fired> {
-        let count = tokens.len() as u32;
-        let toks = Channel::from_iter(tokens.iter().map(|&t| t as i32));
-        let pass = self.pass(&toks, count, from, inputs)?;
-        let width = self.lane.width("hidden")?;
-        let out = Channel::new([count, width], dtype::f32);
-        pass.epilogue(move || out.put(reshape(intrinsics::output(0, "hidden"), [count, width])));
-        pass.submit(pipe)
-            .with_context(|| format!("the `{}` fire", self.lane.reading))?;
-        Ok(Fired { out })
-    }
-}
-
-/// A fire's readout, every row of it.
-struct Fired {
-    out: Channel,
-}
-
-impl Fired {
-    async fn all(self) -> Result<Vec<f32>> {
-        self.out.take_host::<Vec<f32>>().await
-    }
-}
-
-/// The rows `lane` reads out for `codes`, one a code.
-async fn embed(lane: &Lane, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> {
-    let width = lane.width("hidden")?;
-    let n = codes.len() as u32;
-    let pass = lane.pass()?;
-    pass.embed(
-        &Channel::from_iter(codes.iter().map(|&t| t as i32)),
-        &Channel::from([0u32, n]),
-    )?;
-    pass.readout(&Channel::from_iter(0..n))?;
-    let out = Channel::new([n, width], dtype::f32);
-    pass.epilogue(move || out.put(reshape(intrinsics::output(0, "hidden"), [n, width])));
-    pass.submit(pipe)
-        .with_context(|| format!("the `{}` fire", lane.reading))?;
-    out.take_host::<Vec<f32>>().await
-}
-
 /// A code off `logits`: their argmax at temperature 0, else a draw from the
 /// `top_k` likeliest at the temperature, on the device.
-fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
+pub(crate) fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
     if by.temperature == 0.0 {
         return reduce_argmax(logits);
     }
@@ -752,20 +592,6 @@ fn draw_books(
     Ok((first, pass))
 }
 
-/// The seeds of the device's draws.
-struct Sampler {
-    state: u64,
-}
-
-impl Sampler {
-    fn next(&mut self) -> f64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        (self.state >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// What to say, and how.
 pub struct Speech<'a> {
     /// The text's turn, as [`Talker::turn`] encodes it.
@@ -776,7 +602,10 @@ pub struct Speech<'a> {
     pub language: Option<u32>,
     pub max_frames: usize,
     pub seed: u64,
+    /// How the talker draws a frame's first code.
     pub sampling: Sampling,
+    /// How the code predictor draws a frame's later books.
+    pub book_sampling: Sampling,
 }
 
 /// A turn's tokens: the role's that open it, and the text's.
@@ -914,11 +743,12 @@ impl Talker {
 
     /// `speech` spoken, its audio handed to `sink` a piece at a time as it
     /// is decoded, each a run of mono samples at [`Talker::rate`] in
-    /// [-1, 1]. Answers
-    /// the frames spoken.
+    /// [-1, 1]. Answers the frames spoken, and hands them to `stopped` once
+    /// speech stops, before the last piece.
     pub async fn speak(
         &self,
         speech: &Speech<'_>,
+        stopped: &mut dyn FnMut(usize),
         sink: &mut dyn FnMut(&[f32]) -> Result<()>,
     ) -> Result<usize> {
         let pipe = Pipeline::new();
@@ -961,10 +791,8 @@ impl Talker {
         let n = tokens.len() as u32;
         let mut talk = Kv::new(self.talker.clone(), n)?;
         let mut voice = Voice::new(g, self.pacing.context, self.frame_samples)?;
-        let mut pace = Pace::new(self.pacing, self.rate, 0.0);
-        let mut sampler = Sampler {
-            state: speech.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
-        };
+        // The seeds of the device's draws.
+        let mut sampler = Rng::new(speech.seed);
         // Each frame's codes, one after another.
         let mut frames: Vec<u32> = Vec::new();
 
@@ -982,26 +810,48 @@ impl Talker {
         };
         let books = n_books as u32;
         let mut links = Links::new(talk_out.hidden, books);
-        let prefill = talk.pass(
-            &Channel::from_iter(tokens.iter().map(|&t| t as i32)),
-            n,
-            0,
-            &[
-                ("codes", &Channel::from_shaped([n, books], codes.as_slice())),
-                (
-                    "code_weights",
-                    &Channel::from_shaped([n, books], weights.as_slice()),
-                ),
-            ],
-        )?;
+        // The prefill a fire at a time, each but the last its last row read
+        // out and dropped: the last's last row draws the first frame.
+        let cuts = prefill_cuts(n, inferlet::model::max_pass_rows());
+        let (last, before) = cuts.split_last().ok_or("nothing to prefill")?;
+        let piece = |cut: &core::ops::Range<u32>, readout: &Channel| {
+            let (from, to) = (cut.start as usize, cut.end as usize);
+            let count = cut.len() as u32;
+            let (codes, weights) = (
+                &codes[from * n_books..to * n_books],
+                &weights[from * n_books..to * n_books],
+            );
+            talk.pass_of(
+                &talk.lane,
+                &Channel::from_iter(tokens[from..to].iter().map(|&t| t as i32)),
+                count,
+                cut.start,
+                &[
+                    ("codes", &Channel::from_shaped([count, books], codes)),
+                    (
+                        "code_weights",
+                        &Channel::from_shaped([count, books], weights),
+                    ),
+                ],
+                readout,
+            )
+        };
+        for cut in before {
+            let pass = piece(cut, &Channel::from([cut.len() as u32 - 1]))?;
+            let done = Channel::new([1], dtype::u32);
+            pass.epilogue(move || done.put(iota(1)));
+            pass.submit(&pipe).context("the talker's prefill")?;
+        }
+        let rows = last.len() as u32;
+        let prefill = piece(last, &Channel::from_iter(0..rows))?;
         // A frame's row sums all its codes.
         let summed = Channel::from_shaped([1, books], vec![1f32; n_books].as_slice());
         talk_out.draw(
             &prefill,
-            n,
+            rows,
             0,
             &links,
-            Some(sampler.next().to_bits() as u32),
+            Some(sampler.unit().to_bits() as u32),
         );
         prefill.submit(&pipe).context("the talker's prefill")?;
         let mut inflight: std::collections::VecDeque<Links> = std::collections::VecDeque::new();
@@ -1012,8 +862,8 @@ impl Talker {
                 &predict,
                 &links,
                 g,
-                speech.sampling,
-                sampler.next().to_bits() as u32,
+                speech.book_sampling,
+                sampler.unit().to_bits() as u32,
             )?;
             let next = Links::new(talk_out.hidden, books);
             talk.grow(at + 1)?;
@@ -1044,20 +894,20 @@ impl Talker {
                     break;
                 };
                 frames.extend(frame);
-                let (said, taken) = (frames.len() / n_books, voice.frames());
-                if pace.due(said - taken, taken == 0) {
-                    let clock = Instant::now();
-                    let decoded = said - taken + voice.heard.min(self.pacing.context);
-                    voice.take(&frames[taken * n_books..], &pipe).await?;
-                    let piece = voice.hear(&pipe).await?;
-                    pace.sent(decoded, clock.elapsed(), piece.len());
-                    sink(&piece)?;
+                let said = frames.len() / n_books;
+                while let Some(end) = self.pacing.cut(said, voice.frames()) {
+                    let taken = voice.frames();
+                    voice
+                        .take(&frames[taken * n_books..end * n_books], &pipe)
+                        .await?;
+                    sink(&voice.hear(&pipe).await?)?;
                 }
             }
             if ended {
                 break;
             }
         }
+        stopped(frames.len() / n_books);
         voice
             .take(&frames[voice.frames() * n_books..], &pipe)
             .await?;
@@ -1080,7 +930,7 @@ pub(crate) mod tests {
             "think_bos": 2156, "think_eos": 2157},
         "rate": 24000,
         "frame_samples": 1920,
-        "pacing": {"context": 10, "first": 18, "least": 20},
+        "pacing": {"context": 10, "first": 18, "every": 20},
         "speakers": {
             "serena": {"id": 3066}, "vivian": {"id": 3065}, "uncle_fu": {"id": 3010},
             "ryan": {"id": 3061}, "aiden": {"id": 2861}, "ono_anna": {"id": 2873},
@@ -1096,11 +946,50 @@ pub(crate) mod tests {
             "fr": {"name": "french", "id": 2061}, "ru": {"name": "russian", "id": 2069}},
         "prompt": {"open": "<|im_start|>assistant\n", "close": "<|im_end|>\n<|im_start|>assistant\n",
             "pad": "<tts_pad>", "text_bos": "<tts_text_bos>", "text_eos": "<tts_text_eod>"},
-        "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05}
+        "max_frames": 8192,
+        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0, "repetition_penalty": 1.05},
+        "book_sampling": {"temperature": 0.9, "top_k": 50, "top_p": 1.0,
+            "repetition_penalty": 1.0}
     }"#;
 
     pub(crate) fn qwen3_tts() -> Meta {
         Meta::of(&serde_json::from_str(QWEN3_TTS).unwrap()).unwrap()
+    }
+
+    /// The frames each piece ends at, the frames coming in `arrivals` (how
+    /// many land at each collect, as a clock's pace delivers them), then the
+    /// rest at the clip's end: what the speaking loop cuts.
+    fn cuts(pacing: Pacing, arrivals: &[usize]) -> Vec<usize> {
+        let (mut said, mut taken, mut ends) = (0, 0, Vec::new());
+        for &n in arrivals {
+            said += n;
+            while let Some(end) = pacing.cut(said, taken) {
+                ends.push(end);
+                taken = end;
+            }
+        }
+        if said > taken {
+            ends.push(said);
+        }
+        ends
+    }
+
+    /// The same clip under two clocks, one landing a frame at a time, the
+    /// other in bursts, is cut into the same pieces: each decode reads the
+    /// same frames, so the audio is the same sample for sample.
+    #[test]
+    fn a_clip_is_cut_the_same_however_fast_its_frames_come() {
+        let pacing = Pacing {
+            context: 10,
+            first: 18,
+            every: 20,
+        };
+        let steady = cuts(pacing, &[1; 72]);
+        let bursty = cuts(pacing, &[3, 17, 1, 25, 2, 9, 15]);
+        assert_eq!(steady, vec![18, 38, 58, 72]);
+        assert_eq!(bursty, steady);
+        // A clip shorter than the first piece is one piece.
+        assert_eq!(cuts(pacing, &[5, 6]), vec![11]);
     }
 
     #[test]
@@ -1116,13 +1005,44 @@ pub(crate) mod tests {
         assert!(why.contains("`codec`") && why.contains("bos"), "{why}");
     }
 
+    /// The release's generation config, as the meta states it: the talker
+    /// draws at 0.9 among its 50 likeliest, penalizing a first code said
+    /// before by 1.05; the code predictor the same, unpenalized; a sampling
+    /// this program does not draw by is refused, not drawn otherwise.
+    #[test]
+    fn a_meta_states_the_releases_sampling_or_is_refused() {
+        let meta = qwen3_tts();
+        let talker = Sampling {
+            temperature: 0.9,
+            top_k: 50,
+            top_p: 1.0,
+            repetition_penalty: 1.05,
+        };
+        assert_eq!(meta.sampling, talker);
+        assert_eq!(
+            meta.book_sampling,
+            Sampling {
+                repetition_penalty: 1.0,
+                ..talker
+            }
+        );
+        let refused = |key: &str, field: &str, value: f64| {
+            let mut stated: Value = serde_json::from_str(QWEN3_TTS).unwrap();
+            stated[key][field] = serde_json::json!(value);
+            Meta::of(&stated).unwrap_err()
+        };
+        assert!(refused("sampling", "top_p", 0.9).contains("top-p"));
+        assert!(refused("book_sampling", "top_p", 0.9).contains("`book_sampling`"));
+        assert!(refused("book_sampling", "repetition_penalty", 1.05).contains("penalizes"));
+    }
+
     #[test]
     fn a_speaker_speaks_its_dialect_in_its_language_or_when_left_to_the_model() {
         let meta = qwen3_tts();
         let eric = meta.speaker("Eric").unwrap();
         let ryan = meta.speaker("ryan").unwrap();
-        assert_eq!(meta.language("Chinese"), Some(Some("zh")));
-        assert_eq!(meta.language("auto"), Some(None));
+        assert_eq!(meta.language("Chinese"), Some("zh"));
+        assert_eq!(meta.language("auto"), None);
         assert_eq!(meta.language("xx"), None);
         assert_eq!(meta.spoken(eric, None), Some(2062));
         assert_eq!(meta.spoken(eric, Some("zh")), Some(2062));

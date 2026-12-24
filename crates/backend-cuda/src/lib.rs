@@ -89,6 +89,15 @@ pub const KERNEL_TARGET: &str = "cuda";
 #[cfg(feature = "rocm")]
 pub const KERNEL_TARGET: &str = "rocm";
 
+/// The stored formats this build's kernels read only widened, though CUDA's
+/// platform, which it lowers for, reads them as stored: ROCm has no PTQ1_0
+/// ternary products. A deployment for this engine holds such a weight at
+/// the model's own precision.
+#[cfg(not(feature = "rocm"))]
+pub const UNREAD_STORED: &[poem_ir::Dtype] = &[];
+#[cfg(feature = "rocm")]
+pub const UNREAD_STORED: &[poem_ir::Dtype] = &[poem_ir::Dtype::Ptq1_0];
+
 /// Built-in [`poem_ir::KernelSpec`]s compiled from `kernels/{cuda,rocm}/optim.star`.
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {
@@ -100,6 +109,27 @@ pub fn specs() -> &'static [poem_ir::KernelSpec] {
 #[must_use]
 pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
     poem_compiler::kernels::load_catalog(KERNEL_TARGET)
+}
+
+/// The rules a load under `chip` plans with: this backend's whose `fuse.*`
+/// flags are on, an attention residual's from as many blocks as its one
+/// kernel leads generated regions at (`compiler.res_blend_from`).
+#[must_use]
+pub fn rules(chip: &profile::Profile) -> poem_compiler::fuse::select::CompiledCatalog {
+    let on = poem_compiler::fuse::flags::on(chip, &catalog());
+    #[cfg(feature = "rocm")]
+    return on;
+    #[cfg(not(feature = "rocm"))]
+    {
+        let from = chip.get::<crate::chip::ResBlendFrom>().0;
+        on.with_alts(|spec, alt| {
+            spec.symbol != "fused.res_blend"
+                || alt.consts.iter().any(|(name, held)| {
+                    name == "blocks"
+                        && matches!(held, poem_ir::BoundAttr::U32(k) if from > 0 && *k >= from)
+                })
+        })
+    }
 }
 
 /// The hand rules CUDA does not hold: every site one forms folds into a
@@ -469,6 +499,153 @@ mod tests {
         );
     }
 
+    /// Every pack reads each float operand at the dtype it is bound at: the
+    /// same call with an operand at another float dtype is declined or
+    /// launched otherwise, never as it was (a kernel launched alike for a
+    /// bf16 and an f32 plane misreads one of them).
+    #[cfg(feature = "device")]
+    #[test]
+    fn every_pack_launches_by_each_float_operand_s_dtype() {
+        let catalog = poem_compiler::kernels::builtin_catalog(super::KERNEL_TARGET);
+        let empty = std::collections::BTreeMap::new();
+        let dev = poem::star::pattern::DevSnapshot {
+            target: super::KERNEL_TARGET.to_owned(),
+            sm_major: 9,
+            sm_minor: 0,
+            sm_count: 132,
+            max_smem: 232_448,
+            max_smem_optin: 232_448,
+            rows_vec: true,
+            max_cluster: 1,
+            ..Default::default()
+        };
+        let rows =
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS));
+        let mut blind: Vec<String> =
+            poem_compiler::testing::sweep_over(rows, poem_ir::Platform::Cuda, |_, trace| {
+                #[cfg(feature = "rocm")]
+                let trace = crate::split_arm::split_into_arms(trace);
+                let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
+                let mut blind = Vec::new();
+                for cand in covered.covers.iter().flat_map(|cover| &cover.candidates) {
+                    let (poem_ir::Binding::Pack(id), Some(call)) =
+                        (cand.binding, cand.call.as_ref())
+                    else {
+                        continue;
+                    };
+                    let (Some(poem_ir::KernelImpl::PoemConfigure(cfg)), Some(pat)) = (
+                        catalog.specs.get(id.0 as usize).map(|spec| &spec.impl_),
+                        catalog.patterns.iter().find(|p| p.symbol == call.symbol),
+                    ) else {
+                        continue;
+                    };
+                    let Some(alt) = pat.alts.get(usize::from(call.alt)) else {
+                        continue;
+                    };
+                    let slots = crate::plugins::SlotNames {
+                        ins: pat.ins.clone(),
+                        outs: pat.outs.clone(),
+                        attrs: pat.attrs.clone(),
+                    };
+                    let snap = crate::plugins::build_call_snapshot_from_trace(
+                        &covered,
+                        call,
+                        Some(&slots),
+                        16,
+                    );
+                    blind.extend(
+                        blind_operands(cfg, &snap, &dev, alt)
+                            .into_iter()
+                            .map(|blind| format!("{}#{} {blind}", call.symbol, call.alt)),
+                    );
+                }
+                blind
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        blind.sort();
+        blind.dedup();
+        assert!(
+            blind.is_empty(),
+            "launched alike at another operand dtype: {blind:#?}"
+        );
+    }
+
+    /// The operands of `snap` its configure launches alike at another float
+    /// dtype. The template's holes stated at one float dtype bind one float
+    /// dtype together, and the values it writes stated at it follow them
+    /// (the matcher's renaming), while each weight binds its own: each such
+    /// class is read at each other float dtype.
+    #[cfg(feature = "device")]
+    fn blind_operands(
+        cfg: &poem_ir::PoemConfigureSpec,
+        snap: &poem::star::pattern::CallSnapshot,
+        dev: &poem::star::pattern::DevSnapshot,
+        alt: &poem_ir::PatternAlt,
+    ) -> Vec<String> {
+        use poem::star::pattern::eval_configure_variants;
+        use poem_ir::Dtype;
+        let floats = [Dtype::Bf16, Dtype::F32, Dtype::F16];
+        let Ok(Some(plan)) = eval_configure_variants(cfg, snap, dev) else {
+            return Vec::new();
+        };
+        // each slot's stated dtype, whether it is a weight, and whether it is
+        // a hole (read) or a value the match writes
+        let stated = |slot: &str| {
+            let &(_, v) = alt.names.iter().find(|(name, _)| name == slot)?;
+            let decl = alt.trace.values.get(v.0 as usize)?;
+            let poem_ir::Ty::Tensor { dtype, .. } = &decl.ty else {
+                return None;
+            };
+            let weight = matches!(decl.def, poem_ir::Def::Weight(_));
+            Some((*dtype, weight, !alt.exports.contains(&v)))
+        };
+        let mut named: Vec<&String> = snap.dtypes.keys().collect();
+        named.sort();
+        let mut classes: Vec<Vec<&String>> = (named.iter())
+            .filter(|slot| stated(slot).is_some_and(|(_, weight, _)| weight))
+            .map(|slot| vec![*slot])
+            .collect();
+        for class in floats {
+            let slots: Vec<&String> = (named.iter().copied())
+                .filter(|slot| {
+                    stated(slot).is_some_and(|(dtype, weight, _)| dtype == class && !weight)
+                })
+                .collect();
+            // (a class of written values alone binds its stated dtype)
+            if slots
+                .iter()
+                .any(|slot| stated(slot).is_some_and(|(.., read)| read))
+            {
+                classes.push(slots);
+            }
+        }
+        let mut blind = Vec::new();
+        for slots in classes {
+            let have = snap.dtypes[slots[0]];
+            if !floats.contains(&have) {
+                continue;
+            }
+            if slots.iter().any(|slot| snap.dtypes[*slot] != have) {
+                blind.push(format!("{slots:?} bound at more than one dtype"));
+                continue;
+            }
+            for other in floats.into_iter().filter(|other| *other != have) {
+                let mut flipped = snap.clone();
+                for slot in &slots {
+                    flipped.dtypes.insert((*slot).clone(), other);
+                }
+                if eval_configure_variants(cfg, &flipped, dev)
+                    .is_ok_and(|p| p == Some(plan.clone()))
+                {
+                    blind.push(format!("{slots:?} {have:?} read as {other:?}"));
+                }
+            }
+        }
+        blind
+    }
+
     /// Every cover symbol this backend's rules form on a catalog deployment is
     /// one its dispatch fires.
     #[cfg(feature = "device")]
@@ -508,7 +685,7 @@ mod tests {
     /// Every RMSNorm site across every catalog deployment is claimed by a CUDA
     /// `fused.*` cover (`fused.rmsnorm` or a larger fused cover such as
     /// `fused.residual_add_rmsnorm`, `fused.norm_rope_pair`, `fused.hc_pre`,
-    /// `fused.res_blend_rmsnorm`, etc.) — zero uncovered rmsnorm sites slip
+    /// `fused.hc_mix`, etc.) — zero uncovered rmsnorm sites slip
     /// through to primitive ops.
     #[cfg(all(feature = "cuda", not(feature = "rocm")))]
     #[test]

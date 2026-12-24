@@ -17,7 +17,7 @@ load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/pool.poem", "pooled", "pooled_embedding")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX", "QWEN3_SPECIALS", "QWEN3_TOKENIZER")
 
 NATIVE = 32768
@@ -115,6 +115,7 @@ def qwen3_embed(c, yarn = None):
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3g128a8],
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -214,11 +215,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"embedding_0p6b": "qwen3", "embedding_4b": "qwen3", "embedding_8b": "qwen3"}
+
 def config(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
     """Qwen 3 Embedding of the size `size` names (`SIZES`), `layers` deep where it

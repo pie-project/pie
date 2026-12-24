@@ -3,7 +3,7 @@
 //! A model served out of the chunk pool lands the same logits, bit for bit,
 //! wherever its slots sit: its kv pages and its recurrent record in the
 //! seats' own runs, or scattered over chunks the runtime names by slot refs
-//! (pages strided across three chunks, the record in a chunk of its own),
+//! (pages strided across several chunks, the record in a chunk of its own),
 //! with those chunks evacuated mid-decode out of the pool's top segment,
 //! which is then given back, the decode running on through the moved
 //! chunks. Two miniatures: a dense one and a gated-delta hybrid.
@@ -387,13 +387,15 @@ enum Placement {
     /// Seat-addressed: each lane's seat runs.
     Seats,
     /// Slot refs the runtime would name: pages strided over chunks
-    /// `first .. first + 3` from the top down, the lanes' pages interleaved
+    /// `first .. first + paged` from the top down, the lanes' pages interleaved
     /// in each and scattered over its slots (no two share one), piece `p`
-    /// of lane `l`'s record in chunk `first + 3 + l * pieces + p`, and on a
+    /// of lane `l`'s record in chunk `first + paged + l * pieces + p`, and on a
     /// ring load lane `l`'s ring piece `p` in chunk
-    /// `first + 3 + 2 * pieces + l * ring_pieces + p`.
+    /// `first + paged + 2 * pieces + l * ring_pieces + p`.
     Refs {
         first: u32,
+        /// The chunks the pages lie over ([`paged`]).
+        paged: u32,
         /// The kv list's slots a chunk; `None` where the load states no kv
         /// list (every layer windowed), so no fire reads a page table.
         per_list: Option<u32>,
@@ -405,12 +407,19 @@ enum Placement {
     },
 }
 
-/// Page `page` of lane `lane` among the three chunks `base .. base + 3` of
+/// The chunks both lanes' pages scatter over at `per` slots a chunk: three,
+/// or as many as hold them.
+fn paged(per: Option<u32>) -> u32 {
+    let a_lane = (per.unwrap_or(u32::MAX) / 2).max(1);
+    (CONTEXT / PAGE).div_ceil(a_lane).max(3)
+}
+
+/// Page `page` of lane `lane` among the chunks `base .. base + chunks` of
 /// `per` slots each: chunks from the top down, the lanes in turn in each,
 /// at an odd stride coprime to `per`.
-fn scatter(base: u32, per: u32, lane: u32, page: u32) -> u32 {
-    let chunk = base + 2 - (page % 3);
-    let nth = (page / 3) * 2 + lane;
+fn scatter(base: u32, chunks: u32, per: u32, lane: u32, page: u32) -> u32 {
+    let chunk = base + chunks - 1 - (page % chunks);
+    let nth = (page / chunks) * 2 + lane;
     let stride = (7..)
         .step_by(2)
         .find(|&s| gcd(s, per) == 1)
@@ -424,9 +433,10 @@ impl Placement {
         match *self {
             Placement::Refs {
                 first,
+                paged,
                 per_list: Some(per),
                 ..
-            } => scatter(first, per, lane, page),
+            } => scatter(first, paged, per, lane, page),
             _ => unreachable!("a page table of a placement with a kv list"),
         }
     }
@@ -437,12 +447,13 @@ impl Placement {
         match *self {
             Placement::Refs {
                 first,
+                paged,
                 pieces,
                 ring: Some((ring, _)),
                 ..
             } => Some(
                 (0..ring)
-                    .map(|p| first + 3 + 2 * pieces + lane * ring + p)
+                    .map(|p| first + paged + 2 * pieces + lane * ring + p)
                     .map(|chunk| [chunk, chunk])
                     .collect(),
             ),
@@ -486,11 +497,14 @@ impl Placement {
             Placement::Seats => Vec::new(),
             Placement::Refs {
                 first,
+                paged,
                 per_fixed,
                 pieces,
                 ..
             } => (0..pieces)
-                .map(|p| (first + 3 + lane * pieces + p) * per_fixed + (lane * 3 + 1) % per_fixed)
+                .map(|p| {
+                    (first + paged + lane * pieces + p) * per_fixed + (lane * 3 + 1) % per_fixed
+                })
                 .collect(),
         }
     }
@@ -507,14 +521,17 @@ impl Placement {
         unique(&pages) && unique(&windows)
     }
 
-    /// The chunks this placement holds: three of pages, the records, and
+    /// The chunks this placement holds: its pages', the records, and
     /// both lanes' rings where the load lays them.
     fn held(&self) -> u32 {
         match *self {
             Placement::Seats => 0,
-            Placement::Refs { pieces, ring, .. } => {
-                3 + 2 * pieces + 2 * ring.map_or(0, |(ring, _)| ring)
-            }
+            Placement::Refs {
+                paged,
+                pieces,
+                ring,
+                ..
+            } => paged + 2 * pieces + 2 * ring.map_or(0, |(ring, _)| ring),
         }
     }
 }
@@ -690,7 +707,7 @@ fn check(model: &str, hybrid: bool) {
 /// both load in `profiles`, so they fire the same kernels (a caller that
 /// compares the result with another `check_near` passes the same one).
 fn check_near(model: &str, hybrid: bool, chunk: Option<u64>, profiles: &Profiles) -> Vec<Vec<f32>> {
-    check_placed(model, hybrid, chunk, profiles, None)
+    check_placed(model, &fixture(model), hybrid, chunk, profiles, None)
 }
 
 /// A pool of `kv_budget` bytes laid over `buffers` buffers of a quarter (a
@@ -707,12 +724,12 @@ struct Spread {
 /// mid-decode.
 fn check_placed(
     model: &str,
+    fixture: &Fixture,
     hybrid: bool,
     chunk: Option<u64>,
     profiles: &Profiles,
     spread: Option<Spread>,
 ) -> Vec<Vec<f32>> {
-    let fixture = fixture(model);
     const STEPS: usize = 12;
     let kv_budget = spread.as_ref().map(|spread| spread.kv_budget);
     let load = |fixture: &Fixture| {
@@ -734,12 +751,12 @@ fn check_placed(
     // the pool's in one: the second starts at segment `above`.
     let (_over, above) = match &spread {
         Some(spread) => {
-            let facts = load(&fixture).pool_chunk_facts();
+            let facts = load(fixture).pool_chunk_facts();
             let per = facts.segments.max.div_ceil(spread.buffers);
             let over = OverBuffers::segments(
                 u64::from(per) * u64::from(facts.segment_chunks) * facts.chunk_bytes,
             );
-            let facts = load(&fixture).pool_chunk_facts();
+            let facts = load(fixture).pool_chunk_facts();
             let buffers = facts.total_chunks.div_ceil(per * facts.segment_chunks);
             assert!(
                 (2..=spread.buffers).contains(&buffers),
@@ -750,7 +767,7 @@ fn check_placed(
         None => (None, 0),
     };
 
-    let mut shell = load(&fixture);
+    let mut shell = load(fixture);
     let facts = shell.pool_chunk_facts();
     facts.validate().expect("the facts hang together");
     assert!(facts.shapes.iter().all(|s| s.pinned.is_none()));
@@ -767,7 +784,7 @@ fn check_placed(
 
     // Scattered over a segment of their own above the seats' runs, then
     // evacuated below it and that segment given back, mid-decode.
-    let mut shell = load(&fixture);
+    let mut shell = load(fixture);
     let facts = shell.pool_chunk_facts();
     let layout = shell.pool_layout();
     let segment = facts.segment_chunks;
@@ -787,6 +804,7 @@ fn check_placed(
     });
     let place = Placement::Refs {
         first: 0,
+        paged: paged(per_list),
         per_list,
         per_fixed: per(FIXED),
         pieces: layout.pieces,
@@ -802,6 +820,7 @@ fn check_placed(
     );
     let place = Placement::Refs {
         first,
+        paged: paged(per_list),
         per_list,
         per_fixed: per(FIXED),
         pieces: layout.pieces,
@@ -869,9 +888,11 @@ fn a_refused_evacuation_moves_nothing() {
         let segment = facts.segment_chunks;
         let low = layout.free_chunk();
         let per = |id| facts.shape(id).map_or(1, |s| s.slots_per_chunk);
+        let per_list = facts.shape(LIST).map(|s| s.slots_per_chunk);
         let place = |first| Placement::Refs {
             first,
-            per_list: facts.shape(LIST).map(|s| s.slots_per_chunk),
+            paged: paged(per_list),
+            per_list,
             per_fixed: per(FIXED),
             pieces: layout.pieces,
             ring: None,
@@ -930,16 +951,109 @@ fn a_scattered_hybrid_pool_serves_the_same_logits() {
     check("qwen35(layers=4,size=d0p8b)", true);
 }
 
-/// Caps each buffer of a pool loaded while it lives at one segment, so a
-/// small model's range spans several buffers; lifted when dropped.
+/// A gated-delta model's prompts, served under the device's own profile,
+/// take the scan its load measured faster at their rows: the chunked one
+/// where the load's own timings say so of either prompt, whichever way they
+/// fell. The fixture is Qwen3.5-0.8B's head shape (16 key and 16 value
+/// heads, 128 wide), on an Apple10 GPU, whose profile picks the prompt scan
+/// by measurement. The load's walk and timings fire before the recording
+/// starts: what it keeps is what the served prompts and decodes fired.
+#[test]
+fn a_served_prompt_takes_the_scan_its_load_measured_faster() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let family = backend_metal::device::Context::bind()
+        .expect("the device binds")
+        .family();
+    if !backend_metal::kernels_metal::tuning::apple10(family) {
+        eprintln!("skipping: the measured prompt scan is Apple10's");
+        return;
+    }
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)");
+    let mut shell = Load::default()
+        .boot(&fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    let _ = backend_metal::encode::record_fired(true);
+    serve(
+        &mut shell,
+        &fixture.trace,
+        &Placement::Seats,
+        2,
+        usize::MAX,
+        &mut |_| {},
+    );
+    let fired = backend_metal::encode::record_fired(false);
+    let chunked = prompts().iter().any(|prompt| {
+        let rows = prompt.len() as u32;
+        let chunk = backend_metal::kernels_metal::ssm::GDN_CHUNK_ROWS;
+        shell.tuning().gdn_chunked((16, 16, 128, 128), rows, chunk)
+    });
+    assert_eq!(
+        fired.contains(&"ssm/gdn_chunk.metal"),
+        chunked,
+        "the served prompts fired {fired:?}"
+    );
+    assert!(shell.tuning().gdn_costs((16, 16, 128, 128)).is_some());
+}
+
+/// A gated-delta layer's grouped in-projection lands its two halves where
+/// its split would copy them, when its prompt's product runs on the
+/// tensor-op tile and the split falls on its column tiles: the packed
+/// fixture's (Qwen3.5-0.8B's head shape, a 6144-column convolved half and a
+/// 2048-column gate) prompts of 150 and 90 rows fire no copy of a split.
+/// Prefills only, recorded after the load: a decode's product of one row
+/// runs on the vector forms, whose split copies.
+#[test]
+fn a_prompt_lands_its_projections_split_without_a_copy() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let family = backend_metal::device::Context::bind()
+        .expect("the device binds")
+        .family();
+    if !backend_metal::kernels_metal::tuning::apple10(family) {
+        eprintln!("skipping: the tensor-op tile is Apple10's");
+        return;
+    }
+    // Packed as an import lays a served artifact: the in-projection's qkv
+    // and z one product split back after it, beta and alpha one product.
+    let model = "qwen35(layers=4,size=d0p8b)";
+    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
+    let trace = poem_compiler::catalog::traced(model, &deploy, model, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{model}` traces: {}", why.0));
+    let shape = poem_compiler::pack::shape(&trace);
+    let fixture = fixture_from(poem_compiler::pack::pack_as(trace, &shape), "packed-qwen35");
+    let mut shell = Load::default()
+        .boot(&fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"));
+    let _ = backend_metal::encode::record_fired(true);
+    serve(
+        &mut shell,
+        &fixture.trace,
+        &Placement::Seats,
+        0,
+        usize::MAX,
+        &mut |_| {},
+    );
+    let fired = backend_metal::encode::record_fired(false);
+    assert!(
+        !fired.contains(&"gather/deinterleave.metal"),
+        "the prompts copied a split: {fired:?}"
+    );
+}
+
+/// Caps each buffer of a pool loaded while it lives, so a small model's range
+/// spans several buffers; lifted when dropped.
 struct OverBuffers;
 
 impl OverBuffers {
-    fn cap() -> OverBuffers {
-        backend_metal::store::pool::cap_parts(1);
-        OverBuffers
-    }
-
     /// Each buffer at most `bytes`, whole segments.
     fn segments(bytes: u64) -> OverBuffers {
         backend_metal::store::pool::cap_parts(bytes);
@@ -953,7 +1067,8 @@ impl Drop for OverBuffers {
     }
 }
 
-/// The range over several buffers, a segment each: kv pages, records and
+/// The range over many buffers, two segments each (one fire's activation,
+/// which lies in one buffer, is past a segment): kv pages, records and
 /// the activation span in buffers past the first, read through each
 /// buffer's place from the first, give the seats' logits.
 #[test]
@@ -962,7 +1077,7 @@ fn a_pool_over_buffers_serves_the_same_logits() {
     if !backend_metal::device::present() {
         return;
     }
-    let _over = OverBuffers::cap();
+    let _over = OverBuffers::segments(128 << 20);
     check("qwen3(layers=2,size=0p6b)", false);
     check("qwen35(layers=4,size=d0p8b)", true);
 }
@@ -985,12 +1100,15 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         ("lfm2_moe(layers=5,size=24b_a2b)", true),
         ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
+        let profiles = Profiles::new(&format!("few-buffers-{model}"));
+        let fixture = fixture(model);
         for buffers in [2, 4] {
             check_placed(
                 model,
+                &fixture,
                 hybrid,
                 None,
-                &Profiles::new(&format!("few-buffers-{model}-{buffers}")),
+                &profiles,
                 Some(Spread {
                     kv_budget: 1 << 30,
                     buffers,
@@ -1001,7 +1119,7 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
 }
 
 /// A gated-delta hybrid's record cut into pieces on device: its chunk aimed
-/// at 256 KiB, the 1.6 MiB record lies in pieces of their own, each piece of
+/// at 512 KiB, a layer's 1 MiB of heads lies in pieces of their own, each piece of
 /// each lane in a chunk of its own once scattered by slot ref (and evacuated
 /// mid-decode); the logits are the same bits as the seats' runs, and as the
 /// whole record's under the profile's own chunk.
@@ -1013,7 +1131,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         return;
     }
     let model = "qwen35(layers=4,size=d0p8b)";
-    const CHUNK: u64 = 256 << 10;
+    const CHUNK: u64 = 512 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()
         .pieces;

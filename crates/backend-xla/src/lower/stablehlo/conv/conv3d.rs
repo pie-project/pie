@@ -1,13 +1,14 @@
 //! 3-D convolution over the voxels of each clip's lane.
 
 use crate::lower::stablehlo::conv::{
-    Conv3d, TimePad, add_k, all, boxes, cmp_k, exclusive, k, lane_pair, mul_k, nonzero, place,
-    ravel, spread, take1, unit_where_invalid, within, zero_invalid,
+    Conv3d, add_k, all, boxes, cmp_k, exclusive, k, lane_pair, mul_k, nonzero, place, ravel,
+    spread, take1, unit_where_invalid, within, zero_invalid,
 };
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Ty, Val};
 use crate::lower::stablehlo::tensor::{Landing, Operand, Stored};
 use dtype::Dtype;
+use poem_ir::PadMode;
 
 fn conv_checks(
     op: &'static str,
@@ -109,10 +110,9 @@ fn conv_land(
 const TAP_BUDGET: i64 = 256 << 20;
 
 /// A 3-d convolution over each clip of `grid`, landing clip `l` of `y_grid`
-/// (kernels-cuda `conv::conv3d`). Padding: height and
-/// width pad with zeros; time pads front by `pad[0]` and back by
-/// `pad_back[0]` (none when `causal_t`) with zeros, or with the edge frame
-/// under `TimePad::Replicate` (never past the end when causal); under
+/// (kernels-cuda `conv::conv3d`). Padding: each axis pads front by `pad`
+/// and back by `pad_back` (time none when `causal_t`) with zeros, or with
+/// the edge voxel where its `pad_mode` replicates; under
 /// `causal_t` a `cache` of `pad[0]` frames per clip (clip `l`'s at row
 /// `pad[0] * Σ_{j<l} h_j*w_j`) stands in front of frame 0. f32 accumulation,
 /// f32 bias, one bf16 rounding; a row no output lane holds lands zero.
@@ -168,7 +168,7 @@ pub fn conv3d(
     let [_, kh, kw] = conv.k.map(i64::from);
     let [st, sh, sw] = conv.stride.map(i64::from);
     let [pt, ph, pw] = conv.pad.map(i64::from);
-    let replicate = conv.time_pad == TimePad::Replicate;
+    let replicate = conv.pad_mode[0] == PadMode::Replicate;
     let mut index = Vec::with_capacity(taps);
     for tap in 0..taps as i64 {
         let (it, rest) = (tap / (kh * kw), tap % (kh * kw));
@@ -177,13 +177,27 @@ pub fn conv3d(
         let hi = add_k(f, hi, ih - ph)?;
         let wi = mul_k(f, o.v.w, sw)?;
         let wi = add_k(f, wi, iw - pw)?;
-        let h_ok = within(f, hi, inb.h)?;
-        let w_ok = within(f, wi, inb.w)?;
+        // Past a spatial edge: the edge voxel where the axis replicates,
+        // else a zero.
+        let mut oks = vec![o.valid];
+        let mut edge = |f: &mut Func, at: Val, n: Val, mode: PadMode| -> Result<Val, Error> {
+            if mode == PadMode::Replicate {
+                let last = add_k(f, n, -1)?;
+                let z = k(f, at, 0);
+                let at = f.max(at, z)?;
+                Ok(f.min(at, last)?)
+            } else {
+                oks.push(within(f, at, n)?);
+                Ok(at)
+            }
+        };
+        let hi = edge(f, hi, inb.h, conv.pad_mode[1])?;
+        let wi = edge(f, wi, inb.w, conv.pad_mode[2])?;
         let ti = mul_k(f, o.v.t, st)?;
         let ti = add_k(f, ti, it - pt)?;
         let before = cmp_k(f, Cmp::Lt, ti, 0)?;
         let after = f.compare(Cmp::Ge, ti, inb.t)?;
-        let mut ok = all(f, &[o.valid, h_ok, w_ok])?;
+        let mut ok = all(f, &oks)?;
         // Frames before the clip.
         let mut from_cache = None;
         let ti = if conv.causal_t && cache.is_some() {
@@ -334,7 +348,7 @@ pub fn conv3d_boxed(
                 None => f.const_i(Elem::Bf16, 0, &[1, n, h, wd, c_in]),
             })
         };
-        let replicate = conv.time_pad == TimePad::Replicate;
+        let replicate = conv.pad_mode[0] == PadMode::Replicate;
         let pt = i64::from(conv.pad[0]);
         let mut vol5 = Vec::new();
         if pt > 0 {
@@ -360,12 +374,43 @@ pub fn conv3d_boxed(
                 fill(f, None, back)?
             });
         }
-        let vol5 = f.concat(&vol5, 1)?;
+        let mut vol5 = f.concat(&vol5, 1)?;
+        // A replicating spatial axis padded here with its edge voxels, the
+        // convolution then padding it with nothing.
+        let mut dims = [1, pt + t + back, h, wd, c_in];
+        let mut zero_pad = [
+            [conv.pad[1], conv.pad_back[1]],
+            [conv.pad[2], conv.pad_back[2]],
+        ];
+        for axis in [2usize, 3] {
+            let [front, back] = zero_pad[axis - 2].map(i64::from);
+            if conv.pad_mode[axis - 1] != PadMode::Replicate || front + back == 0 {
+                continue;
+            }
+            let n = dims[axis];
+            let edge = |f: &mut Func, from: i64, count: i64| -> Result<Val, Error> {
+                let at = f.slice_axis(vol5, axis, from, from + 1)?;
+                let mut shape = dims;
+                shape[axis] = count;
+                Ok(f.broadcast(at, &shape, &[0, 1, 2, 3, 4])?)
+            };
+            let mut whole = Vec::with_capacity(3);
+            if front > 0 {
+                whole.push(edge(f, 0, front)?);
+            }
+            whole.push(vol5);
+            if back > 0 {
+                whole.push(edge(f, n - 1, back)?);
+            }
+            vol5 = f.concat(&whole, axis as i64)?;
+            dims[axis] = n + front + back;
+            zero_pad[axis - 2] = [0, 0];
+        }
         let [_, sh, sw] = conv.stride.map(i64::from);
         let st = i64::from(conv.stride[0]);
         let attrs = format!(
             "window_strides = array<i64: {st}, {sh}, {sw}>, padding = dense<[[0, 0], [{}, {}], [{}, {}]]> : tensor<3x2xi64>, lhs_dilation = array<i64: 1, 1, 1>, rhs_dilation = array<i64: 1, 1, 1>, dimension_numbers = #stablehlo.conv<[b, 0, 1, 2, f]x[o, 0, 1, 2, i]->[b, 0, 1, 2, f]>, feature_group_count = 1 : i64, batch_group_count = 1 : i64",
-            conv.pad[1], conv.pad_back[1], conv.pad[2], conv.pad_back[2]
+            zero_pad[0][0], zero_pad[0][1], zero_pad[1][0], zero_pad[1][1]
         );
         let (ot, oh, ow) = (i64::from(ot), i64::from(oh), i64::from(ow));
         let y5 = f.op_n(

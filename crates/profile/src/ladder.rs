@@ -160,14 +160,14 @@ impl<T: Decision> Ladder<T> {
                     .enumerate()
                     .map(|(i, s)| at.coord(i).map_or_else(|| s.clone(), Set::point))
                     .collect();
-                (Region::full(&cell), space)
+                Region::full(&cell)
             });
         self.rungs
             .iter()
             .filter(move |(region, value)| {
                 let holds = match &point {
                     Ok(coords) => region.contains(coords),
-                    Err((cell, space)) => cell.is_subset(region, space),
+                    Err(cell) => cell.is_subset(region),
                 };
                 holds && value.fits(at)
             })
@@ -194,7 +194,6 @@ impl<T: Decision> Ladder<T> {
     /// range of shapes picks, and none it never picks.
     pub fn reached(&self, cell: &[Set]) -> Vec<&T> {
         self.mark();
-        let space = space(T::spec().vars);
         let mut left = Region::full(cell);
         let mut reached = Vec::new();
         for ((region, value), partial) in self.rungs.iter().zip(&self.partial) {
@@ -206,7 +205,7 @@ impl<T: Decision> Ladder<T> {
             }
             reached.push(value);
             if !partial {
-                left = left.minus(region, &space);
+                left = left.minus(region);
             }
         }
         reached

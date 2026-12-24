@@ -258,6 +258,24 @@ fn forks_by(compiled: &CompiledModel, bucket: u32, island: impl Fn(usize) -> boo
     !(0..n).any(|at| island(at) && (open[at] || open.get(at + 1) == Some(&true)))
 }
 
+/// The schedules a size-only walk of a `bucket`-row composition walks, in
+/// order (`true`: across the side streams). A fire forks by [`forks`], on
+/// its islands as well as its bucket, and a fire of the bucket may hold
+/// other islands than the walk's composition: one lane where the walk lays
+/// several forks where the walk ran in order, and one with an island in a
+/// fork group runs in order where the walk forked. Where some fire of the
+/// bucket forks onto a side stream, the walk walks both schedules, so each
+/// stream's slabs are asked for at the rows a fire takes them at.
+#[must_use]
+pub fn walked_schedules(compiled: &CompiledModel, bucket: u32) -> &'static [bool] {
+    let sided = compiled.template().iter().any(|region| region.stream != 0);
+    if sided && forks_by(compiled, bucket, |_| false) {
+        &[false, true]
+    } else {
+        &[false]
+    }
+}
+
 /// [`forks_by`] for a fire whose islands are [`BodyKey::islands`] bits.
 #[must_use]
 pub fn forks(compiled: &CompiledModel, bucket: u32, islands: &[u8]) -> bool {

@@ -3,6 +3,11 @@
 # release's bf16, or modelopt's mixed-precision export), or mlx_lm's
 # conversion (the experts stacked under `switch_mlp`). Each weight is read
 # under its canonical name, the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   nano     nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317
+#   nano_4b  nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16@dfaf35de
+#   super    nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16@2dc98e2a
+#   ultra    nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16@77df655d
 
 load("../models/nemotron_h.poem", "config")
 load("./lib/codec.poem", "read_bank", "read_expr", "read_tensor", "read_weight", "notes_leaf", "told")

@@ -1,4 +1,6 @@
-use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, RowAxis, compile, compile_axes};
+use poem_compiler::{
+    Budget, Budgets, DeviceProfile, PatchLadder, Phase, RowAxis, compile, compile_axes,
+};
 use poem_ir::{
     CacheRow, Def, Dim, Dtype, Guard, Node, Operation, Param, Trace, Ty, ValueDecl, ValueId,
 };
@@ -18,8 +20,13 @@ fn a_plan_that_states_patch_rows_bakes_two_units_and_stands_the_fold_down() {
     assert!(compiled.fold_refused);
     assert!(compiled.patches.is_some());
     assert!(compiled.order_for(RowAxis::Patches).is_some());
-    assert!(compiled.unit_script(0).is_some());
-    assert!(compiled.unit_script(1).is_some());
+    for unit in 0..2 {
+        assert!(
+            (compiled.regions.iter().enumerate())
+                .any(|(r, region)| region.phase == Phase::Capture && compiled.unit_of(r) == unit),
+            "unit {unit} captures"
+        );
+    }
     assert!(compiled.arena.clashes(&compiled.concurrency).is_empty());
 
     let refusal = compile(&trace, &Budget::new(4, 16), &DeviceProfile::default())
@@ -87,6 +94,8 @@ fn tower_and_trunk() -> Trace {
         cover_hints: Vec::new(),
         banks: Vec::new(),
         drafting: Default::default(),
+        whole_tokens: Vec::new(),
+        patches: None,
         ragged_axes: Vec::new(),
     }
 }

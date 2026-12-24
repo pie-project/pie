@@ -1,0 +1,17 @@
+# Depth Anything V2's miniature, the tests' own: narrow, one layer deep, its
+# table of positions a 4 x 4 grid of 2-pixel patches.
+SIZES["mini"] = struct(
+    layers = 1,
+    hidden = 64,
+    heads = 1,
+    head_dim = 64,
+    inter = 128,
+    patch = 2,
+    image_size = 8,
+    grid_side = 4,
+    out_indices = [1, 1, 1, 1],
+    neck_hidden = [8, 8, 8, 8],
+    fusion_hidden = 8,
+    head_hidden = 8,
+    eps = 1e-6,
+)

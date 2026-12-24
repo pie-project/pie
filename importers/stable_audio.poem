@@ -1,118 +1,298 @@
 # How a release of Stable Audio Open is read onto the program
-# `models/stable_audio.poem` makes: the release's DiT under `model.model.`
-# and its Oobleck VAE under `pretransform.model.`, weight-normed or not. Each
-# weight is read under its canonical name, the path of its field in the
-# model's state.
+# `models/stable_audio.poem` makes: the diffusers pipeline (`dit.` its DiT,
+# `projection_model.` its seconds conditioners, `te.` its T5 text encoder,
+# `vae.` its Oobleck VAE), or stable-audio-tools' single file (the DiT under
+# `model.model.`, the conditioners under `conditioner.conditioners.`, the VAE
+# under `pretransform.model.`) beside T5-base's encoder, which that file
+# does not hold (its conditioner loads `t5-base`). A weight-normed
+# convolution's kernel is composed as torch's `weight_norm` computes it.
+# Each weight is read under its canonical name, the path of its field in
+# the model's state.
 
 load("../models/stable_audio.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
+load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "read_wb", "told")
 
-def held_of(names):
-    """The first of `names` the checkpoint holds: a weight-normed release
-    spells its weight otherwise."""
-    for name in names:
-        if has(name):
-            return name
-    return names[-1]
+F32 = raw(dtype.f32)
+
+# A weight-normed kernel's legs, as a release may spell them: its whole
+# kernel, or its direction and magnitude (`weight_v`/`weight_g`, or torch's
+# parametrization `original1`/`original0`).
+def kernel_legs(stem):
+    """The legs `stem`'s kernel is held in: `(kernel, None)` stored whole, or
+    `(direction, magnitude)`."""
+    pairs = [
+        (stem + ".weight", None),
+        (stem + ".weight_v", stem + ".weight_g"),
+        (stem + ".parametrizations.weight.original1", stem + ".parametrizations.weight.original0"),
+    ]
+    for pair in pairs:
+        if has(pair[0]):
+            return pair
+    return pairs[-1]
+
+def read_kernel(b, w, stem, laid = None):
+    """The weight `w` from `stem`'s kernel: stored whole, or `g * v / ‖v‖`,
+    the norm over all but the kernel's leading axis (torch's
+    `weight_norm(dim = 0)`), computed in f32. `laid`, where given, lays the
+    stored kernel out before it lands as `w`: `(expr, enc)`, the stored
+    expression and its encoding, to the expression laid out, its shape, and
+    where in that shape the leading axis went (as the shape of one factor
+    per leading index)."""
+    v, g = kernel_legs(stem)
+    if not b.reads_weights:
+        notes_leaf(b, w, [n for n in [v, g] if n != None])
+        return
+    held = shape(v)
+    if laid == None:
+        laid = lambda e, enc: (e, held, [held[0]] + [1 for _ in held[1:]])
+    if g == None:
+        e, _, _ = laid(src(v), stored(v))
+        b.read_expr(w, e.transmute(w.shape, stored(v)))
+        return
+    ones = [held[0]] + [1 for _ in held[1:]]
+    f32_of = lambda e, enc: e if enc == F32 else e.cast(F32)
+    k = w.name + ".normed"
+    # The factor `g / ‖v‖` of each leading index, laid where it goes.
+    b.push(tensor(k + ".v", f32_of(src(v), stored(v)), F32, shape = held, internal = True))
+    mag = f32_of(src(g), stored(g))
+    b.push(tensor(k + ".g", mag if shape(g) == ones else mag.transmute(ones, F32), F32, shape = ones, internal = True))
+    b.push(tensor(k + ".sq", out(k + ".v").unary("square"), F32, shape = held, internal = True))
+    b.push(tensor(k + ".ss", out(k + ".sq").sum([i for i in range(1, len(held))]), F32, shape = ones, internal = True))
+    b.push(tensor(k + ".rnorm", out(k + ".ss").unary("rsqrt"), F32, shape = ones, internal = True))
+    e, at, factor = laid(src(v), stored(v))
+    b.push(tensor(k + ".laid", f32_of(e, stored(v)), F32, shape = at, internal = True))
+
+    def laid_out(name):
+        if factor == ones:
+            return out(name)
+        b.push(tensor(name + ".laid", out(name).transmute(factor, F32), F32, shape = factor, internal = True))
+        return out(name + ".laid")
+
+    want = encoding(w.dtype)
+    b.push(tensor(k + ".unit", out(k + ".laid").scale_by(laid_out(k + ".rnorm")), F32, shape = at, internal = True))
+    b.push(tensor(k, out(k + ".unit").scale_by(laid_out(k + ".g")), F32, shape = at, internal = True))
+    if want != F32:
+        b.push(tensor(k + ".cast", out(k).cast(want), want, shape = at, internal = True))
+        k = k + ".cast"
+    b.push(tensor(w.name, out(k) if at == w.shape else out(k).transmute(w.shape, want), want, shape = w.shape))
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json", "tokenizer.json"])
 
-    def read_gb(reads, ln, stem):
-        read_tensor(reads, ln.w, stem + ".gamma")
-        read_tensor(reads, ln.bias, stem + ".beta")
+    def read_ln(reads, ln, stem, w, bias):
+        read_tensor(reads, ln.w, stem + "." + w)
+        read_tensor(reads, ln.bias, stem + "." + bias)
 
     def read_snake(reads, sn, stem):
-        read_tensor(reads, sn.alpha, stem + ".alpha")
-        read_tensor(reads, sn.beta, stem + ".beta")
+        # Stored `[ch]`, or `[1, ch, 1]` (diffusers').
+        for leg, name in [(sn.alpha, stem + ".alpha"), (sn.beta, stem + ".beta")]:
+            read_expr(reads, leg, name, lambda: src(name).transmute(leg.shape, stored(name)))
 
-    def read_wn_conv(reads, cv, stem, biased = True):
-        names = [stem + ".weight", stem + ".weight_v", stem + ".parametrizations.weight.original1"]
-        read_expr(reads, cv.w, names, lambda: (lambda name: src(name).transmute(cv.w.shape, stored(name)))(held_of(names)))
+    def read_conv(reads, cv, stem, biased = True):
+        read_kernel(reads, cv.w, stem)
         if biased:
             read_tensor(reads, cv.bias, stem + ".bias")
 
-    def read_res_unit(reads, u, stem):
-        read_snake(reads, u.snake1, stem + ".layers.0")
-        read_wn_conv(reads, u.conv1, stem + ".layers.1")
-        read_snake(reads, u.snake2, stem + ".layers.2")
-        read_wn_conv(reads, u.conv2, stem + ".layers.3")
+    def read_up(reads, up, stem, c_in, c_out, r):
+        # A transposed convolution of stride `r`, kernel `2r` and padding
+        # `p = ceil(r / 2)`, read as a 3-tap convolution to `r * c_out`
+        # channels that a pixel shuffle spreads: output phase `j` of frame
+        # `q` is kernel tap `j + p - d * r` of frame `q + d`, `d` in -1..1,
+        # zero past the kernel's ends: the taps from `p - r` to `p + 2r`,
+        # zero-padded, laid as [offset, phase].
+        p = (r + 1) // 2
+        taps = up.w.name + ".taps"
 
-    def read(reads, m):
+        def laid(e, enc):
+            # Taps leading (one whole gather), padded along them (a few
+            # stretches), then laid out (one whole gather), each its own step.
+            reads.push(tensor(taps + ".k", e.permute([c_in, c_out, 2 * r], [2, 1, 0], enc), enc, shape = [2 * r, c_out, c_in], internal = True))
+            pad = lambda n: [fill(0.0, [n, c_out, c_in], enc)] if n > 0 else []
+            reads.push(tensor(taps, concat(0, pad(r - p) + [out(taps + ".k")] + pad(p)), enc, shape = [3 * r, c_out, c_in], internal = True))
+            reads.push(tensor(taps + ".laid", out(taps).permute([3, r, c_out, c_in], [2, 1, 3, 0], enc, flip = [3]), enc, shape = [c_out, r, c_in, 3], internal = True))
+            return (out(taps + ".laid"), [c_out, r, c_in, 3], [1, 1, c_in, 1])
+
+        read_kernel(reads, up.w, stem, laid)
+        bias = stem + ".bias"
+        read_expr(reads, up.bias, bias, lambda: src(bias).gather(0, [o // r for o in range(r * c_out)]))
+
+    def read_t5(reads, te, p):
+        read_tensor(reads, te.embed, p + "shared.weight")
+        read_tensor(reads, te.rel_bias, p + "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
+        for l, w in enumerate(te.layers):
+            attn = "{}encoder.block.{}.layer.0.".format(p, l)
+            ffn = "{}encoder.block.{}.layer.1.".format(p, l)
+            read_tensor(reads, w.attn_norm.w, attn + "layer_norm.weight")
+            read_tensor(reads, w.q, attn + "SelfAttention.q.weight")
+            read_tensor(reads, w.k, attn + "SelfAttention.k.weight")
+            read_tensor(reads, w.v, attn + "SelfAttention.v.weight")
+            read_tensor(reads, w.o, attn + "SelfAttention.o.weight")
+            read_tensor(reads, w.ffn_norm.w, ffn + "layer_norm.weight")
+            read_tensor(reads, w.wi, ffn + "DenseReluDense.wi.weight")
+            read_tensor(reads, w.wo, ffn + "DenseReluDense.wo.weight")
+        read_tensor(reads, te.final_norm.w, p + "encoder.final_layer_norm.weight")
+
+    def read_number(reads, ne, stem):
+        read_tensor(reads, ne.freqs, stem + ".0.weights")
+        read_wb(reads, ne.proj, stem + ".1")
+
+    def read_squeezed(reads, w, name, want):
+        read_expr(reads, w, name, lambda: src(name).transmute(want, stored(name)))
+
+    def joined(reads, w, names):
+        if not reads.reads_weights:
+            notes_leaf(reads, w, names)
+            return
+        reads.read_concat(w, names)
+
+    # stable-audio-tools' single file.
+    def read_tools(reads, m):
         d = m.dit
         cp = "conditioner.conditioners."
-        read_tensor(reads, d.sec_start.freqs, cp + "seconds_start.embedder.embedding.0.weights")
-        read_wb(reads, d.sec_start.proj, cp + "seconds_start.embedder.embedding.1")
-        read_tensor(reads, d.sec_total.freqs, cp + "seconds_total.embedder.embedding.0.weights")
-        read_wb(reads, d.sec_total.proj, cp + "seconds_total.embedder.embedding.1")
+        read_number(reads, d.sec_start, cp + "seconds_start.embedder.embedding")
+        read_number(reads, d.sec_total, cp + "seconds_total.embedder.embedding")
 
         mp = "model.model."
-        tf = mp + "timestep_features.weight"
-        read_expr(reads, d.t_freqs, tf, lambda: src(tf).transmute([c.fourier_dim], stored(tf)))
+        read_squeezed(reads, d.t_freqs, mp + "timestep_features.weight", [c.fourier_dim])
         read_wb(reads, d.t_fc1, mp + "to_timestep_embed.0")
         read_wb(reads, d.t_fc2, mp + "to_timestep_embed.2")
         read_tensor(reads, d.cond_fc1, mp + "to_cond_embed.0.weight")
         read_tensor(reads, d.cond_fc2, mp + "to_cond_embed.2.weight")
         read_tensor(reads, d.global_fc1, mp + "to_global_embed.0.weight")
         read_tensor(reads, d.global_fc2, mp + "to_global_embed.2.weight")
-
-        pre_w = mp + "preprocess_conv.weight"
-        post_w = mp + "postprocess_conv.weight"
-        read_expr(reads, d.pre_conv, pre_w, lambda: src(pre_w).transmute([c.latent_dim, c.latent_dim], stored(pre_w)))
-        read_expr(reads, d.post_conv, post_w, lambda: src(post_w).transmute([c.latent_dim, c.latent_dim], stored(post_w)))
+        read_squeezed(reads, d.pre_conv, mp + "preprocess_conv.weight", [c.latent_dim, c.latent_dim])
+        read_squeezed(reads, d.post_conv, mp + "postprocess_conv.weight", [c.latent_dim, c.latent_dim])
         read_tensor(reads, d.project_in, mp + "transformer.project_in.weight")
         read_tensor(reads, d.project_out, mp + "transformer.project_out.weight")
 
         for i, layer in enumerate(d.layers):
             lp = "{}transformer.layers.{}.".format(mp, i)
-            read_gb(reads, layer.pre_norm, lp + "pre_norm")
+            read_ln(reads, layer.pre_norm, lp + "pre_norm", "gamma", "beta")
             read_tensor(reads, layer.self_qkv, lp + "self_attn.to_qkv.weight")
             read_tensor(reads, layer.self_out, lp + "self_attn.to_out.weight")
-            read_gb(reads, layer.cross_norm, lp + "cross_attend_norm")
+            read_ln(reads, layer.cross_norm, lp + "cross_attend_norm", "gamma", "beta")
             read_tensor(reads, layer.cross_q, lp + "cross_attn.to_q.weight")
             read_tensor(reads, layer.cross_kv, lp + "cross_attn.to_kv.weight")
             read_tensor(reads, layer.cross_out, lp + "cross_attn.to_out.weight")
-            read_gb(reads, layer.ff_norm, lp + "ff_norm")
+            read_ln(reads, layer.ff_norm, lp + "ff_norm", "gamma", "beta")
             read_wb(reads, layer.ff1, lp + "ff.ff.0.proj")
             read_wb(reads, layer.ff2, lp + "ff.ff.2")
 
         ep = "pretransform.model.encoder.layers."
-        read_wn_conv(reads, m.vae_enc.first, ep + "0")
-        for i, blk in enumerate(m.vae_enc.blocks):
-            bp = "{}{}.".format(ep, i + 1)
+        enc = m.vae_enc
+        read_conv(reads, enc.first, ep + "0")
+        for i, blk in enumerate(enc.blocks):
+            bp = "{}{}.layers.".format(ep, i + 1)
             for j, u in enumerate(blk.units):
-                read_res_unit(reads, u, bp + "layers.{}".format(j))
-            read_snake(reads, blk.snake, bp + "layers.{}".format(len(blk.units)))
-            read_wn_conv(reads, blk.down, bp + "layers.{}".format(len(blk.units) + 1))
-        read_snake(reads, m.vae_enc.snake, ep + "{}".format(len(m.vae_enc.blocks) + 1))
-        read_wn_conv(reads, m.vae_enc.last, ep + "{}".format(len(m.vae_enc.blocks) + 2))
+                up = "{}{}.layers.".format(bp, j)
+                read_snake(reads, u.snake1, up + "0")
+                read_conv(reads, u.conv1, up + "1")
+                read_snake(reads, u.snake2, up + "2")
+                read_conv(reads, u.conv2, up + "3")
+            read_snake(reads, blk.snake, bp + "{}".format(len(blk.units)))
+            read_conv(reads, blk.down, bp + "{}".format(len(blk.units) + 1))
+        read_snake(reads, enc.snake, ep + "{}".format(len(enc.blocks) + 1))
+        read_conv(reads, enc.last, ep + "{}".format(len(enc.blocks) + 2))
 
         dp = "pretransform.model.decoder.layers."
+        dec = m.vae_dec
         chs = list(reversed(c.vae_channels))
         strides = list(reversed(c.vae_strides))
-        read_wn_conv(reads, m.vae_dec.first, dp + "0")
-        for i, blk in enumerate(m.vae_dec.blocks):
-            bp = "{}{}.".format(dp, i + 1)
-            c_in, c_out, r = chs[i], chs[i + 1], strides[i]
-            read_snake(reads, blk.snake, bp + "layers.0")
-            up_stem = bp + "layers.1"
-            up_ws = [up_stem + ".weight", up_stem + ".weight_v", up_stem + ".parametrizations.weight.original1"]
-            read_expr(reads, blk.up.w, up_ws, lambda: (lambda up_w: src(up_w).permute([c_in, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * c_in], stored(up_w)))(held_of(up_ws)))
-            read_expr(reads, blk.up.bias, up_stem + ".bias", lambda: src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
+        read_conv(reads, dec.first, dp + "0")
+        for i, blk in enumerate(dec.blocks):
+            bp = "{}{}.layers.".format(dp, i + 1)
+            read_snake(reads, blk.snake, bp + "0")
+            read_up(reads, blk.up, bp + "1", chs[i], chs[i + 1], strides[i])
             for j, u in enumerate(blk.units):
-                read_res_unit(reads, u, bp + "layers.{}".format(j + 2))
-        read_snake(reads, m.vae_dec.snake, dp + "{}".format(len(m.vae_dec.blocks) + 1))
-        read_wn_conv(reads, m.vae_dec.last, dp + "{}".format(len(m.vae_dec.blocks) + 2), biased = False)
+                up = "{}{}.layers.".format(bp, j + 2)
+                read_snake(reads, u.snake1, up + "0")
+                read_conv(reads, u.conv1, up + "1")
+                read_snake(reads, u.snake2, up + "2")
+                read_conv(reads, u.conv2, up + "3")
+        read_snake(reads, dec.snake, dp + "{}".format(len(dec.blocks) + 1))
+        read_conv(reads, dec.last, dp + "{}".format(len(dec.blocks) + 2), biased = False)
+        read_t5(reads, m.te, "te." if has("te.shared.weight") else "")
+
+    # The diffusers pipeline.
+    def read_diffusers(reads, m):
+        d = m.dit
+        pp = "projection_model."
+        read_number(reads, d.sec_start, pp + "start_number_conditioner.time_positional_embedding")
+        read_number(reads, d.sec_total, pp + "end_number_conditioner.time_positional_embedding")
+
+        tp = "dit."
+        read_tensor(reads, d.t_freqs, tp + "time_proj.weight")
+        read_wb(reads, d.t_fc1, tp + "timestep_proj.0")
+        read_wb(reads, d.t_fc2, tp + "timestep_proj.2")
+        read_tensor(reads, d.cond_fc1, tp + "cross_attention_proj.0.weight")
+        read_tensor(reads, d.cond_fc2, tp + "cross_attention_proj.2.weight")
+        read_tensor(reads, d.global_fc1, tp + "global_proj.0.weight")
+        read_tensor(reads, d.global_fc2, tp + "global_proj.2.weight")
+        read_squeezed(reads, d.pre_conv, tp + "preprocess_conv.weight", [c.latent_dim, c.latent_dim])
+        read_squeezed(reads, d.post_conv, tp + "postprocess_conv.weight", [c.latent_dim, c.latent_dim])
+        read_tensor(reads, d.project_in, tp + "proj_in.weight")
+        read_tensor(reads, d.project_out, tp + "proj_out.weight")
+
+        for i, layer in enumerate(d.layers):
+            lp = "{}transformer_blocks.{}.".format(tp, i)
+            read_ln(reads, layer.pre_norm, lp + "norm1", "weight", "bias")
+            joined(reads, layer.self_qkv, [lp + "attn1.to_q.weight", lp + "attn1.to_k.weight", lp + "attn1.to_v.weight"])
+            read_tensor(reads, layer.self_out, lp + "attn1.to_out.0.weight")
+            read_ln(reads, layer.cross_norm, lp + "norm2", "weight", "bias")
+            read_tensor(reads, layer.cross_q, lp + "attn2.to_q.weight")
+            joined(reads, layer.cross_kv, [lp + "attn2.to_k.weight", lp + "attn2.to_v.weight"])
+            read_tensor(reads, layer.cross_out, lp + "attn2.to_out.0.weight")
+            read_ln(reads, layer.ff_norm, lp + "norm3", "weight", "bias")
+            read_wb(reads, layer.ff1, lp + "ff.net.0.proj")
+            read_wb(reads, layer.ff2, lp + "ff.net.2")
+
+        def read_unit(reads, u, up):
+            read_snake(reads, u.snake1, up + "snake1")
+            read_conv(reads, u.conv1, up + "conv1")
+            read_snake(reads, u.snake2, up + "snake2")
+            read_conv(reads, u.conv2, up + "conv2")
+
+        ep = "vae.encoder."
+        enc = m.vae_enc
+        read_conv(reads, enc.first, ep + "conv1")
+        for i, blk in enumerate(enc.blocks):
+            bp = "{}block.{}.".format(ep, i)
+            for j, u in enumerate(blk.units):
+                read_unit(reads, u, "{}res_unit{}.".format(bp, j + 1))
+            read_snake(reads, blk.snake, bp + "snake1")
+            read_conv(reads, blk.down, bp + "conv1")
+        read_snake(reads, enc.snake, ep + "snake1")
+        read_conv(reads, enc.last, ep + "conv2")
+
+        dp = "vae.decoder."
+        dec = m.vae_dec
+        chs = list(reversed(c.vae_channels))
+        strides = list(reversed(c.vae_strides))
+        read_conv(reads, dec.first, dp + "conv1")
+        for i, blk in enumerate(dec.blocks):
+            bp = "{}block.{}.".format(dp, i)
+            read_snake(reads, blk.snake, bp + "snake1")
+            read_up(reads, blk.up, bp + "conv_t1", chs[i], chs[i + 1], strides[i])
+            for j, u in enumerate(blk.units):
+                read_unit(reads, u, "{}res_unit{}.".format(bp, j + 1))
+        read_snake(reads, dec.snake, dp + "snake1")
+        read_conv(reads, dec.last, dp + "conv2", biased = False)
+        read_t5(reads, m.te, "te.")
 
     return [
         checkpoint(
             "hf",
             told = told,
-            recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and (
-                has("pretransform.model.decoder.layers.0.weight_v") or has("pretransform.model.decoder.layers.0.weight")
-            ),
-            extra = lambda b, s: read(b, s),
+            recognizes = lambda chk: has("dit.transformer_blocks.0.attn1.to_q.weight") and has("projection_model.start_number_conditioner.time_positional_embedding.0.weights"),
+            extra = lambda b, s: read_diffusers(b, s),
+        ),
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and has_prefix("pretransform.model.decoder."),
+            extra = lambda b, s: read_tools(b, s),
         ),
     ]

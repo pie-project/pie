@@ -130,3 +130,13 @@ def l2_normalize(x, eps = 1e-12):
     xf = x.cast(dtype.f32)
     inv = ((xf * xf).sum_row() + eps).rsqrt()
     return (xf * inv).cast(x.dtype)
+
+def pixels_normalized(x, mean, std):
+    """The pixel rows `x`, in [-1, 1] as a picture is handed to a model,
+    each channel normalized by its `mean` and `std` as a processor
+    normalizes it in [0, 1]."""
+    planes = ops.gather.split_cols(x, [1] * len(mean))
+    return ops.gather.concat_cols([
+        p * (0.5 / s) + (0.5 - m) / s
+        for p, m, s in zip(planes, mean, std)
+    ])

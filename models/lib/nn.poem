@@ -105,6 +105,8 @@ def moe(
         packed = False,
         act = None,
         limit = None,
+        weighs_input = False,
+        groups = None,
         shared = None,
         shared_gate = None,
         group = None,
@@ -122,6 +124,11 @@ def moe(
     `packed`: pack gate and up banks into a single `s.gate_up` bank of width `2 * inter`.
     `act`: GLU activation (default: `gating.swiglu()`).
     `limit`: optional clamp passed through to `glu(..., limit = limit)`.
+    `weighs_input`: the route's weight scales the expert's input, rounded to
+        its dtype, rather than its output (one expert a token).
+    `groups`: optional `(count, kept)`: the experts split in `count` equal
+        groups, the pick drawn only from the `kept` groups whose two best
+        biased scores sum highest.
     `shared`: optional dense shared-expert module (`s.shared`, called as `s.shared(x)`).
     `shared_gate`: optional dtype (or `True` to reuse `router_dt`) for a scalar
         sigmoid gate `s.shared_gate = linear(hidden, 1, ...)` blended via
@@ -132,6 +139,8 @@ def moe(
         declared in.
     """
     rule = routing.softmax() if score == None else score
+    if weighs_input and top_k != 1:
+        fail("a route weighing its expert's input picks one expert, not {}".format(top_k))
     gating_act = gating.swiglu() if act == None else act
     fields = dict(
         router = linear(hidden, experts, router_dt, group = router_group),
@@ -159,12 +168,17 @@ def moe(
             rule,
             bias = s.bias,
             hint = hint,
+            groups = groups,
         )
+        routed_x = x
+        if weighs_input:
+            routed_x = ops.elemwise.mul(x, weights.cast(x.dtype))
+            weights = ops.elemwise.fill(weights, 1.0)
         if packed:
-            act_h = glu(ops.linear.indexed_matmul(x, s.gate_up, routes, top_k), gating_act, inter, limit = limit)
+            act_h = glu(ops.linear.indexed_matmul(routed_x, s.gate_up, routes, top_k), gating_act, inter, limit = limit)
         else:
-            gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
-            up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
+            gate = ops.linear.indexed_matmul(routed_x, s.gate, routes, top_k)
+            up = ops.linear.indexed_matmul(routed_x, s.up, routes, top_k)
             act_h = glu(gate, gating_act, up = up, limit = limit)
         routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act_h, s.down, routes, top_k), weights)
         if shared == None:

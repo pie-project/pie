@@ -271,6 +271,19 @@ impl Fault {
         }
     }
 
+    /// Whether the fault is a number its lane's request states: a mask of
+    /// rows its pass does not hold, or a fire fault the request's own
+    /// ([`poem_exec::Error::requests_own`]). Every other lane fault is this
+    /// load's.
+    #[must_use]
+    pub fn requests_own(&self) -> bool {
+        match self {
+            Self::MaskRows { .. } => true,
+            Self::Fire(error) => error.requests_own(),
+            _ => false,
+        }
+    }
+
     /// A mask staging's fault, its lane counted in `rows`' order, named by
     /// the step's lane that row is of.
     #[must_use]

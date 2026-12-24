@@ -14,6 +14,7 @@ load(
     "message_mix",
     "modulate",
     "ple_gate",
+    "res_blend",
     "residual_add",
     "snake",
 )
@@ -46,6 +47,15 @@ load(
 
 W = 64
 
+def _f32_flag(call, slot):
+    """1 for an F32 `slot`, 0 for a bf16 or absent one, None for any other
+    dtype: a kernel that reads `slot` as F32 or bf16 by this flag declines
+    the rest, and the ops run unfused."""
+    if not call.has(slot):
+        return 0
+    dt = call.dtype(slot)
+    return 1 if dt == dtype.f32 else (0 if dt == dtype.bf16 else None)
+
 def _norm(p, x, wname, plus_one):
     w = p.weight(wname, [W])
     eps = p.any_f32()
@@ -60,11 +70,11 @@ def _pat_rmsnorm(kind):
         if kind == "plus_one_row":
             y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
         elif kind == "plus_one_head":
-            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [1]), p.u32("d"), eps)
         elif kind == "scaled_row":
             y = rmsnorm(x, p.weight("weight", [W]), eps)
         elif kind == "scaled_head":
-            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head(x, p.weight("weight", [1]), p.u32("d"), eps)
         else:
             y = rmsnorm_no_scale(x, p.u32("d"), eps)
         p.export("y", y)
@@ -81,9 +91,9 @@ def _pat_rmsnorm_gated(weighted, act):
     def trace(p):
         p.free("value")
         p.free("axis")
-        x = p.rows("x", W)
+        x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
-        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        w = p.weight("weight", [1], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
         p.export("y", y)
     return trace
@@ -127,7 +137,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
@@ -214,7 +224,7 @@ def _pat_modulate(form, slices, by_lane):
             m = p.tensor("m", ["lanes", m_width], dtype.f32)
             lanes = p.indices("lane_of_row")
         else:
-            m = p.rows("m", m_width)
+            m = p.rows("m", m_width, dtype.f32)
             lanes = None
         y = modulate(x, m, lanes, form)
         p.export("y", y)
@@ -251,8 +261,8 @@ def _pat_hc_fold_pre(p):
     streams = hc_fold(
         p.rows("x", W),
         p.rows("residual", 4 * W),
-        p.rows("post_in", 4),
-        p.rows("comb_in", 16),
+        p.rows("post_in", 4, dtype.f32),
+        p.rows("comb_in", 16, dtype.f32),
     )
     p.export("folded", streams)
     normed = hc_rmsnorm_f32(streams, p.f32("mix_eps"))
@@ -355,8 +365,8 @@ def _pat_hc_fold(p):
     y = hc_fold(
         p.rows("x", W),
         p.rows("streams", 4 * W),
-        p.rows("post_mix", 4),
-        p.rows("comb_mix", 16),
+        p.rows("post_mix", 4, dtype.f32),
+        p.rows("comb_mix", 16, dtype.f32),
     )
     p.export("y", y)
 
@@ -471,7 +481,7 @@ def _pat_norm_rope_pair(p):
     kn = rmsnorm(kv, p.weight("weight", [W]), 1e-5)
     k = ops.elemwise.rope(kn, positions, d, theta, rotary.last(rotary_dim))
     p.name("kv_y", k)
-    ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+    ops.attn.kv_append(k, None, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
 
 def _pat_norm_rope_last_append(u8_cache):
     def trace(p):
@@ -490,7 +500,7 @@ def _pat_norm_rope_last_append(u8_cache):
         cache = p.cache("cache")
         if u8_cache:
             p.require("cache", req(cache_dtype = dtype.u8))
-        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, None, cache, p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
     return trace
 
 def _pat_merge_lse(p):
@@ -823,16 +833,23 @@ def _block_for(width):
 
 # 1. fused.rmsnorm (Phase K1)
 def _rmsnorm_bf16(call, dev):
-    width = call.cols("x")
     hd_attr = call.attr("head_dim")
-    head_dim = width if hd_attr == None else hd_attr
-    if head_dim <= 0 or width % head_dim != 0:
+    head_dim = call.cols("x") if hd_attr == None else hd_attr
+    if head_dim <= 0 or call.cols("x") % head_dim != 0:
         return None
-    heads = width // head_dim
-    plus_one = 1 if call.attr("plus_one", False) else 0
     has_weight = 1 if call.has("weight") else 0
     weight_width = call.cols("weight") if has_weight else head_dim
-    weight_is_f32 = 1 if (has_weight and call.dtype("weight") == dtype.f32) else 0
+    # A token's `fan` rows (`[TokensTimes(fan), W]`, an expert's output a
+    # route) are normed as one row of `fan * W`: the window counts tokens.
+    fan = call.fan
+    if fan > 1 and has_weight and weight_width != head_dim:
+        return None
+    width = call.cols("x") * fan
+    heads = width // head_dim
+    plus_one = 1 if call.attr("plus_one", False) else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
 
     # Where the device profile asks for row-vectorized norms
@@ -928,6 +945,41 @@ def _rmsnorm_bf16(call, dev):
         ],
     )
 
+def _rmsnorm_f32(call, dev):
+    if call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("x")
+    hd_attr = call.attr("head_dim")
+    head_dim = width if hd_attr == None else hd_attr
+    if head_dim <= 0 or width % head_dim != 0:
+        return None
+    has_weight = 1 if call.has("weight") else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
+    lanes = (head_dim + 31) // 32
+    block_x = 32 if lanes <= 1 else (64 if lanes <= 2 else (128 if lanes <= 4 else 256))
+    return launch(
+        source = "norm_k1.cu",
+        entry = "pie_rmsnorm_f32",
+        grid = [call.bucket_rows, width // head_dim, 1],
+        block = [block_x, 1, 1],
+        args = [
+            IN("x"),
+            IN("weight", offset = False) if has_weight else NULL_PTR,
+            OUT("y"),
+            WINDOW,
+            LIVE_ROWS,
+            width,
+            head_dim,
+            call.cols("weight") if has_weight else head_dim,
+            call.attr("eps", 1e-5),
+            1 if call.attr("plus_one", False) else 0,
+            has_weight,
+            weight_is_f32,
+        ],
+    )
+
 kernel(
     "fused.rmsnorm",
     target = "cuda",
@@ -935,6 +987,7 @@ kernel(
     unconditional = True,
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _rmsnorm_bf16),
+        variant(when = {"x.dtype": dtype.f32}, configure = _rmsnorm_f32),
     ],
 )
 
@@ -945,7 +998,9 @@ def _residual_add_bf16(call, dev):
         return None
     if call.attr("gated", False):
         has_lanes = call.has("lane_of_row")
-        g_is_f32 = 1 if (call.has("g") and call.dtype("g") == dtype.f32) else 0
+        g_is_f32 = _f32_flag(call, "g")
+        if g_is_f32 == None:
+            return None
         return launch(
             source = "elemwise_k2.cu",
             entry = "pie_gated_residual_add_bf16",
@@ -992,8 +1047,8 @@ kernel(
     unconditional = True,
     inplace = {"y_out": "y"},
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _residual_add_bf16),
-        variant(when = {"x.dtype": dtype.f32}, configure = _residual_add_f32),
+        variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16, "y_out.dtype": dtype.bf16}, configure = _residual_add_bf16),
+        variant(when = {"x.dtype": dtype.f32, "y.dtype": dtype.f32, "y_out.dtype": dtype.f32}, configure = _residual_add_f32),
     ],
 )
 
@@ -1036,7 +1091,9 @@ def _residual_add_rmsnorm_bf16(call, dev):
         return None
     plus_one = 1 if call.attr("plus_one", False) else 0
     eps = call.attr("eps", 1e-5)
-    weight_is_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
+    weight_is_f32 = _f32_flag(call, "weight")
+    if weight_is_f32 == None:
+        return None
     runs = (w + 2047) // 2048
     if dev.rows_vec and call.has("weight") and not weight_is_f32 and w > 256 and w % 8 == 0 and runs <= 4:
         # The crate path's row-vectorized residual norm (see `_rmsnorm_bf16`).
@@ -1171,7 +1228,9 @@ def _clamp_bf16(call, dev):
             args = [IN("x"), OUT("y"), WINDOW, LIVE_ROWS, w, lo_attr, hi_attr],
         )
     if call.has("lo") and call.has("hi"):
-        is_f32 = 1 if call.dtype("lo") == dtype.f32 else 0
+        is_f32 = _f32_flag(call, "lo")
+        if is_f32 == None or call.dtype("hi") != call.dtype("lo"):
+            return None
         return launch(
             source = "elemwise_k2.cu",
             entry = "pie_clamp_learned_bf16",
@@ -1194,7 +1253,9 @@ kernel(
 # 7. fused.add_bias
 def _add_bias_bf16(call, dev):
     w = call.cols("out")
-    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_is_f32 = _f32_flag(call, "bias")
+    if bias_is_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_add_bias_bf16",
@@ -1205,7 +1266,9 @@ def _add_bias_bf16(call, dev):
 
 def _add_bias_f32(call, dev):
     w = call.cols("out")
-    bias_is_f32 = 1 if (call.has("bias") and call.dtype("bias") == dtype.f32) else 0
+    bias_is_f32 = _f32_flag(call, "bias")
+    if bias_is_f32 == None:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_add_bias_f32",
@@ -1230,8 +1293,12 @@ def _layernorm_bf16(call, dev):
     w = call.cols("x")
     has_w = 1 if call.has("weight") else 0
     has_b = 1 if call.has("bias") else 0
-    w_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
-    b_f32 = 1 if (has_b and call.dtype("bias") == dtype.f32) else 0
+    w_f32 = _f32_flag(call, "weight")
+    if w_f32 == None:
+        return None
+    b_f32 = _f32_flag(call, "bias")
+    if b_f32 == None:
+        return None
     eps = call.attr("eps", 1e-5)
     if w % 8 == 0 and w <= 576:
         rows_per_cta = 8
@@ -1299,9 +1366,13 @@ def _rmsnorm_gated_bf16(call, dev):
     eps = call.attr("eps", 1e-5)
     act = call.attr("act", "silu")
     sigmoid_gate = 1 if act == "sigmoid" else 0
-    x_is_f32 = 1 if call.dtype("x") == dtype.f32 else 0
+    x_is_f32 = _f32_flag(call, "x")
+    if x_is_f32 == None:
+        return None
     has_w = 1 if call.has("weight") else 0
-    w_is_f32 = 1 if (has_w and call.dtype("weight") == dtype.f32) else 0
+    w_is_f32 = _f32_flag(call, "weight")
+    if w_is_f32 == None:
+        return None
     w_width = call.cols("weight") if has_w else hd
     pdl = call.tuning("pdl", False)
     if hd <= 256 and hd % 4 == 0:
@@ -1393,10 +1464,71 @@ kernel(
     ],
 )
 
+# An attention residual's softmax blend, its candidate blocks each read
+# where it lies: as many as the kernel's parameters name.
+_BLEND_BLOCKS = ["b{}".format(i) for i in range(32)]
+
+def _pat_res_blend(k):
+    def trace(p):
+        p.free("value")
+        p.const_u32("blocks", k)
+        prefix = p.rows("prefix", W)
+        blocks = [p.rows(name, W) for name in _BLEND_BLOCKS[:k]]
+        p.export("y", res_blend(prefix, blocks, p.weight("norm", [W]), 1e-5, p.weight("proj", [W])))
+    return trace
+
+# A count's alternatives below `compiler.res_blend_from` are left to
+# generated regions.
+pattern_def(
+    symbol = "fused.res_blend",
+    patterns = [_pat_res_blend(k) for k in range(1, len(_BLEND_BLOCKS) + 1)],
+    ins = ["prefix", "norm", "proj"] + _BLEND_BLOCKS,
+    attrs = ["eps", "blocks"],
+    outs = ["y"],
+    priority = 30,
+)
+
+def _res_blend_bf16(call, dev):
+    k = call.attr("blocks", 0)
+    held = ["norm", "proj", "y"] + _BLEND_BLOCKS[:k]
+    if k <= 0 or [slot for slot in held if call.dtype(slot) != dtype.bf16]:
+        return None
+    blocks = [IN(name if i < k else _BLEND_BLOCKS[0], offset = False) for i, name in enumerate(_BLEND_BLOCKS)]
+    return launch(
+        source = "cuda/elemwise/modulate.cu",
+        entry = "::pie::elemwise::res_blend<::pie::bf16>",
+        grid = [call.bucket_rows, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("prefix", offset = False),
+            IN("norm", offset = False),
+            IN("proj", offset = False),
+            OUT("y", offset = False),
+            i32_val(k),
+            i32_val(call.cols("prefix")),
+            f32_val(call.attr("eps", 1e-6)),
+            WINDOW,
+        ] + blocks,
+    )
+
+kernel(
+    "fused.res_blend",
+    target = "cuda",
+    stage = "pre",
+    unconditional = True,
+    variants = [
+        variant(when = {"prefix.dtype": dtype.bf16}, configure = _res_blend_bf16),
+    ],
+)
+
 # 11. fused.standardize
 def _standardize_bf16(call, dev):
     w = call.cols("x")
-    p_f32 = 1 if call.dtype("bias") == dtype.f32 else 0
+    p_f32 = _f32_flag(call, "bias")
+    if p_f32 == None:
+        return None
+    if call.dtype("scale") != call.dtype("bias"):
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_standardize_bf16",
@@ -1432,7 +1564,7 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _snake_bf16),
+        variant(when = {"x.dtype": dtype.bf16, "alpha.dtype": dtype.f32, "beta.dtype": dtype.f32}, configure = _snake_bf16),
     ],
 )
 
@@ -1464,6 +1596,8 @@ def _merge_lse_bf16(call, dev):
     hd = call.attr("head_dim", 64)
     if heads <= 0 or hd <= 0:
         return None
+    if call.has("lse") and call.dtype("lse") != dtype.f32:
+        return None
     return launch(
         source = "elemwise_k2.cu",
         entry = "pie_merge_lse_bf16",
@@ -1489,7 +1623,7 @@ kernel(
     stage = "pre",
     unconditional = False,
     variants = [
-        variant(when = {"o1.dtype": dtype.bf16}, configure = _merge_lse_bf16),
+        variant(when = {"o1.dtype": dtype.bf16, "lse1.dtype": dtype.f32, "lse2.dtype": dtype.f32}, configure = _merge_lse_bf16),
     ],
 )
 
@@ -1652,7 +1786,9 @@ def _modulate_bf16(call, dev):
     form_str = call.attr("form", "scale_shift")
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     has_lanes = call.has("lane_of_row")
-    m_is_f32 = 1 if (call.has("m") and call.dtype("m") == dtype.f32) else 0
+    m_is_f32 = _f32_flag(call, "m")
+    if m_is_f32 == None:
+        return None
     return launch(
         source = "hc_k3.cu",
         entry = "pie_modulate_bf16",
@@ -1707,7 +1843,13 @@ def _elem_bytes(dt):
 
 # 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _elemwise_rope(call, dev):
-    if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
+    if call.dtype("positions") != dtype.i32:
+        return None
+    # f16 heads (torch's half model) turn in the full mode alone
+    if call.dtype("q") == dtype.f16:
+        if call.attr("mode", "") != "full":
+            return None
+    elif call.dtype("q") != dtype.bf16:
         return None
     mode = call.attr("mode", "")
     rows = call.rows("q")
@@ -1721,7 +1863,7 @@ def _elemwise_rope(call, dev):
     has_k = call.has("k")
 
     if mode == "full":
-        if not has_k or call.dtype("k") != dtype.bf16:
+        if not has_k or call.dtype("k") != call.dtype("q"):
             return None
         k_width = call.cols("k")
         if k_width % head_dim != 0 or head_dim % 2 != 0:
@@ -1738,7 +1880,7 @@ def _elemwise_rope(call, dev):
         interleaved = 1 if call.attr("interleaved", False) else 0
         return launch(
             source = "cuda/elemwise/rope.cu",
-            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false>",
+            entry = "::pie::elemwise::rope_full<::pie::false_type::value, false, {}>".format(_bf16_f16_f32(call.dtype("q"))),
             grid = [rows, (total_heads + per_block - 1) // per_block, 1],
             block = [256, 1, 1],
             smem = pairs * 8,
@@ -2010,6 +2152,7 @@ kernel(
     ],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _elemwise_rope),
+        variant(when = {"q.dtype": dtype.f16}, configure = _elemwise_rope),
     ],
 )
 
@@ -2030,7 +2173,7 @@ def _elemwise_rope_axes(call, dev):
         return None
     if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
         return None
-    if width % head_dim != 0 or form < 0 or form > 3:
+    if width % head_dim != 0 or form < 0 or form > 4:
         return None
     heads = width // head_dim
     axes = call.cols("positions")
@@ -2573,8 +2716,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base"],
     outs = ["x", "post", "comb"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates),
     ],
 )
 
@@ -2636,8 +2779,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base", "weight"],
     outs = ["post", "comb", "y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_gates_norm),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_gates_norm),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates_norm),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_gates_norm),
     ],
 )
 
@@ -2749,8 +2892,8 @@ kernel(
     ins = ["mixes", "streams", "scale", "base"],
     outs = ["y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_collapse),
-        variant(when = {"streams.dtype": dtype.f16}, configure = _fused_hc_collapse),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_collapse),
+        variant(when = {"streams.dtype": dtype.f16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_collapse),
     ],
 )
 
@@ -3002,7 +3145,7 @@ kernel(
     ins = ["streams", "plane", "scale", "base", "weight"],
     outs = ["post", "comb", "y"],
     variants = [
-        variant(when = {"streams.dtype": dtype.bf16}, configure = _fused_hc_pre),
+        variant(when = {"streams.dtype": dtype.bf16, "scale.dtype": dtype.f32, "base.dtype": dtype.f32}, configure = _fused_hc_pre),
     ],
 )
 
@@ -3137,6 +3280,11 @@ def _fused_norm_gate(call, dev):
         return None
     has_scale = call.has("scale")
     has_next = call.has("next_weight") and call.has("z")
+    # (its weights are read at x's dtype)
+    if has_scale and call.dtype("scale") != dt:
+        return None
+    if has_next and call.dtype("next_weight") != dt:
+        return None
     eps = _a(call, "eps", "0", 1e-6)
     temperature = _a(call, "temperature", "1", 1.0)
     next_eps_v = _a(call, "next_eps", "2", 0.0)

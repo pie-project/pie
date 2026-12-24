@@ -525,6 +525,7 @@ template <typename T, typename TB>
       device itype*, const device btype*, const constant int&, uint2);
 
 instantiate_add_bias(bfloat16, bfloat, bfloat)
+instantiate_add_bias(bfloat16_f32, bfloat, float)
 instantiate_add_bias(float32, float, float)
 instantiate_add_bias(float32_bf16, float, bfloat)
 

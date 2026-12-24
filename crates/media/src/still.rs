@@ -1,4 +1,4 @@
-use image::{ExtendedColorType, ImageEncoder};
+use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
 
 const JPEG_QUALITY: u8 = 92;
 
@@ -18,9 +18,22 @@ pub fn jpeg(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The picture `bytes` hold, as RGB, turned upright as its EXIF orientation
+/// says (JPEG, PNG `eXIf`, WebP): what `ImageOps.exif_transpose` makes of it.
 pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("still decode failed on {} bytes: {e}", bytes.len()))?;
+    let failed =
+        |e: image::ImageError| format!("still decode failed on {} bytes: {e}", bytes.len());
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| failed(e.into()))?
+        .into_decoder()
+        .map_err(failed)?;
+    // Broken EXIF over sound pixels reads as Pillow reads it: as it lies.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
+    img.apply_orientation(orientation);
     let rgb = img.to_rgb8();
     let (width, height) = (rgb.width(), rgb.height());
     if width == 0 || height == 0 {
@@ -306,6 +319,68 @@ pub fn crop(
     Ok(out)
 }
 
+/// How [`mirror`] reads a picture past its edge: `Reflect` mirrors about
+/// the edge pixel (`d c b | a b c d | c b a`), `Symmetric` about the edge
+/// (`c b a | a b c d | d c b`), as numpy's `pad` modes of those names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mirror {
+    Reflect,
+    Symmetric,
+}
+
+/// The source index along a side of `n` pixels that index `i` (any
+/// integer) reads, the side mirrored past its ends by `mirror`, again and
+/// again (numpy's pad does the same for a pad past one side's length).
+fn mirrored(i: i64, n: i64, mirror: Mirror) -> i64 {
+    match mirror {
+        Mirror::Reflect if n == 1 => 0,
+        Mirror::Reflect => {
+            let period = 2 * (n - 1);
+            let at = i.rem_euclid(period);
+            if at < n { at } else { period - at }
+        }
+        Mirror::Symmetric => {
+            let at = i.rem_euclid(2 * n);
+            if at < n { at } else { 2 * n - 1 - at }
+        }
+    }
+}
+
+/// `rgb`, `width` × `height`, set at `(left, top)` of a `target_width` ×
+/// `target_height` canvas, the canvas past it the picture mirrored about
+/// its edges by `mirror`.
+#[allow(clippy::too_many_arguments)]
+pub fn mirror(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    left: u32,
+    top: u32,
+    target_width: u32,
+    target_height: u32,
+    mirror: Mirror,
+) -> Result<Vec<u8>, String> {
+    let owed = width as usize * height as usize * 3;
+    if rgb.len() != owed || owed == 0 {
+        return Err(format!(
+            "a {height} x {width} RGB picture is {owed} bytes and {} arrived",
+            rgb.len()
+        ));
+    }
+    let cols: Vec<usize> = (0..i64::from(target_width))
+        .map(|x| mirrored(x - i64::from(left), i64::from(width), mirror) as usize)
+        .collect();
+    let mut out = Vec::with_capacity(target_width as usize * target_height as usize * 3);
+    for y in 0..i64::from(target_height) {
+        let row = mirrored(y - i64::from(top), i64::from(height), mirror) as usize;
+        let row = &rgb[row * width as usize * 3..(row + 1) * width as usize * 3];
+        for &x in &cols {
+            out.extend_from_slice(&row[x * 3..x * 3 + 3]);
+        }
+    }
+    Ok(out)
+}
+
 /// For each of `to` pixels along a side, the two of `from` about its center
 /// and how far it lies from the first to the second.
 fn nearest(from: u32, to: u32) -> Vec<(usize, usize, f32)> {
@@ -339,7 +414,10 @@ mod tests {
         a_png_decodes_back_to_the_pixels_it_encoded();
         a_covering_resize_is_pillow_s_to_the_byte();
         a_crop_cuts_within_and_pads_past_the_picture();
+        a_mirrored_canvas_reads_the_picture_as_numpy_pads_it();
         jpeg_and_webp_carry_the_same_picture();
+        a_jpeg_decodes_to_the_bytes_pillow_reads();
+        a_picture_turns_upright_as_its_exif_says();
     }
 
     fn a_png_decodes_back_to_the_pixels_it_encoded() {
@@ -402,6 +480,31 @@ mod tests {
         assert!(crop(&rgb[1..], w, h, 0, 0, 1, 1, [0; 3]).is_err());
     }
 
+    /// A picture set on a larger canvas reads itself mirrored past its
+    /// edges: about the edge pixel (reflect) or the edge (symmetric).
+    fn a_mirrored_canvas_reads_the_picture_as_numpy_pads_it() {
+        // One row `a b c` (the red channel 1, 2, 3), padded 4 left, 2 right.
+        let rgb: Vec<u8> = [1u8, 2, 3].iter().flat_map(|&v| [v, 0, 0]).collect();
+        let red = |out: Vec<u8>| out.chunks(3).map(|p| p[0]).collect::<Vec<_>>();
+        let reflect = mirror(&rgb, 3, 1, 4, 0, 9, 1, Mirror::Reflect).expect("reflects");
+        // numpy.pad([1, 2, 3], (4, 2), "reflect")
+        assert_eq!(red(reflect), [1, 2, 3, 2, 1, 2, 3, 2, 1]);
+        let symmetric = mirror(&rgb, 3, 1, 4, 0, 9, 1, Mirror::Symmetric).expect("mirrors");
+        // numpy.pad([1, 2, 3], (4, 2), "symmetric")
+        assert_eq!(red(symmetric), [3, 3, 2, 1, 1, 2, 3, 3, 2]);
+        // Down a column as across a row; the picture itself is where it is set.
+        let (w, h) = (4u32, 3u32);
+        let grid = gradient(w, h);
+        let px = |x: usize, y: usize| grid[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3].to_vec();
+        let set = mirror(&grid, w, h, 1, 2, 6, 6, Mirror::Reflect).expect("reflects");
+        let at = |x: usize, y: usize| set[(y * 6 + x) * 3..(y * 6 + x) * 3 + 3].to_vec();
+        assert_eq!(at(1, 2), px(0, 0));
+        assert_eq!(at(4, 4), px(3, 2));
+        assert_eq!(at(0, 0), px(1, 2));
+        assert_eq!(at(5, 5), px(2, 1));
+        assert!(mirror(&grid[1..], w, h, 0, 0, 1, 1, Mirror::Reflect).is_err());
+    }
+
     fn gradient(w: u32, h: u32) -> Vec<u8> {
         let mut v = Vec::with_capacity((w * h * 3) as usize);
         for y in 0..h {
@@ -412,6 +515,105 @@ mod tests {
             }
         }
         v
+    }
+
+    /// A 16 x 8 4:2:0 JPEG Pillow wrote, and the bytes Pillow (libjpeg-turbo)
+    /// reads back from it: what every release's processor is given.
+    fn a_jpeg_decodes_to_the_bytes_pillow_reads() {
+        const JPEG: [u8; 350] = [
+            255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0,
+            67, 0, 13, 9, 10, 11, 10, 8, 13, 11, 10, 11, 14, 14, 13, 15, 19, 32, 21, 19, 18, 18,
+            19, 39, 28, 30, 23, 32, 46, 41, 49, 48, 46, 41, 45, 44, 51, 58, 74, 62, 51, 54, 70, 55,
+            44, 45, 64, 87, 65, 70, 76, 78, 82, 83, 82, 50, 62, 90, 97, 90, 80, 96, 74, 81, 82, 79,
+            255, 219, 0, 67, 1, 14, 14, 14, 19, 17, 19, 38, 21, 21, 38, 79, 53, 45, 53, 79, 79, 79,
+            79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79,
+            79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79,
+            79, 79, 79, 255, 192, 0, 17, 8, 0, 8, 0, 16, 3, 1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 196,
+            0, 22, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 255, 196, 0, 31, 16,
+            0, 2, 1, 4, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 0, 4, 5, 17, 18, 33, 35, 81,
+            129, 255, 196, 0, 20, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 255, 196,
+            0, 28, 17, 0, 2, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 3, 4, 33, 5, 17,
+            113, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 150, 219, 6, 34, 94, 76, 2, 170,
+            141, 146, 122, 0, 123, 53, 169, 109, 30, 54, 4, 87, 146, 250, 18, 9, 215, 141, 185,
+            232, 252, 221, 41, 73, 126, 77, 215, 218, 193, 156, 232, 245, 175, 33, 112, 46, 247,
+            144, 24, 207, 255, 217,
+        ];
+        const PILLOW: [u8; 384] = [
+            0, 8, 235, 0, 7, 241, 17, 12, 255, 44, 27, 255, 66, 39, 238, 80, 43, 218, 91, 45, 213,
+            101, 50, 205, 124, 67, 208, 128, 68, 192, 145, 77, 186, 165, 87, 199, 178, 79, 222,
+            185, 73, 217, 203, 85, 207, 225, 103, 212, 0, 33, 239, 22, 47, 255, 41, 53, 255, 46,
+            43, 255, 52, 40, 210, 71, 49, 194, 96, 64, 201, 113, 73, 198, 113, 70, 178, 120, 71,
+            163, 136, 78, 152, 159, 88, 166, 180, 92, 196, 199, 96, 203, 216, 107, 190, 230, 116,
+            186, 0, 59, 224, 21, 78, 247, 40, 81, 255, 43, 71, 232, 55, 72, 186, 82, 88, 174, 107,
+            100, 178, 117, 102, 167, 140, 118, 165, 149, 120, 148, 156, 120, 124, 167, 116, 121,
+            185, 115, 143, 205, 120, 149, 217, 122, 128, 216, 117, 112, 3, 100, 215, 8, 99, 216,
+            22, 98, 220, 44, 106, 207, 72, 122, 175, 93, 129, 155, 102, 124, 145, 107, 117, 127,
+            115, 116, 111, 136, 129, 103, 158, 137, 90, 175, 139, 91, 201, 143, 119, 234, 159, 136,
+            254, 170, 126, 255, 168, 115, 14, 151, 206, 6, 137, 193, 19, 134, 191, 50, 150, 182,
+            71, 158, 142, 78, 148, 111, 92, 143, 110, 115, 150, 117, 129, 152, 108, 160, 168, 108,
+            187, 182, 100, 204, 179, 97, 220, 169, 116, 241, 171, 122, 255, 179, 115, 255, 186,
+            114, 3, 174, 184, 10, 173, 182, 30, 178, 182, 52, 184, 163, 63, 178, 111, 73, 170, 89,
+            105, 180, 115, 147, 200, 144, 141, 176, 120, 171, 187, 124, 208, 206, 123, 236, 210,
+            133, 248, 194, 148, 255, 180, 146, 255, 186, 142, 255, 202, 152, 0, 190, 169, 19, 205,
+            181, 39, 210, 176, 48, 201, 144, 69, 205, 105, 99, 215, 108, 117, 203, 128, 122, 182,
+            130, 186, 222, 184, 192, 206, 170, 211, 201, 150, 226, 188, 151, 211, 141, 141, 178,
+            84, 102, 174, 59, 74, 190, 66, 77, 15, 221, 183, 40, 239, 196, 47, 229, 178, 44, 211,
+            133, 83, 230, 113, 127, 251, 131, 103, 196, 116, 45, 109, 59, 29, 68, 39, 40, 52, 28,
+            80, 67, 33, 137, 94, 75, 162, 84, 108, 155, 50, 93, 167, 42, 86, 195, 60, 103,
+        ];
+        let (rgb, w, h) = decode(&JPEG).expect("a JPEG decodes");
+        assert_eq!((w, h), (16, 8));
+        assert_eq!(rgb, PILLOW);
+    }
+
+    /// A 3 x 2 PNG of six shades carrying each EXIF orientation in an `eXIf`
+    /// chunk, and the shades Pillow's `ImageOps.exif_transpose` lays out.
+    fn a_picture_turns_upright_as_its_exif_says() {
+        let upright: [&[&[u8]]; 8] = [
+            &[&[0, 1, 2], &[3, 4, 5]],
+            &[&[2, 1, 0], &[5, 4, 3]],
+            &[&[5, 4, 3], &[2, 1, 0]],
+            &[&[3, 4, 5], &[0, 1, 2]],
+            &[&[0, 3], &[1, 4], &[2, 5]],
+            &[&[3, 0], &[4, 1], &[5, 2]],
+            &[&[5, 2], &[4, 1], &[3, 0]],
+            &[&[2, 5], &[1, 4], &[0, 3]],
+        ];
+        let shades: Vec<u8> = (0..6u8).flat_map(|i| [i * 40; 3]).collect();
+        let plain = png(&shades, 3, 2).expect("six shades encode");
+        for (k, want) in (1u8..).zip(upright) {
+            // A big-endian TIFF of one entry: orientation, a short, `k`.
+            let mut exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+            exif.extend([k, 0, 0, 0, 0, 0, 0]);
+            let mut chunk = b"eXIf".to_vec();
+            chunk.extend(&exif);
+            // After the signature and the header, ahead of the pixels.
+            let mut bytes = plain[..33].to_vec();
+            bytes.extend(u32::try_from(exif.len()).unwrap().to_be_bytes());
+            bytes.extend(&chunk);
+            bytes.extend(crc32(&chunk).to_be_bytes());
+            bytes.extend(&plain[33..]);
+            let (rgb, w, h) = decode(&bytes).expect("an oriented png decodes");
+            let got: Vec<Vec<u8>> = rgb
+                .chunks(3 * w as usize)
+                .map(|row| row.iter().step_by(3).map(|v| v / 40).collect())
+                .collect();
+            assert_eq!(
+                (got.len(), w),
+                (want.len(), want[0].len() as u32),
+                "orientation {k}"
+            );
+            assert_eq!(got, want, "orientation {k}");
+            assert_eq!(h as usize, want.len());
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |c, &b| {
+            (0..8).fold(c ^ u32::from(b), |c, _| {
+                (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1))
+            })
+        })
     }
 
     fn jpeg_and_webp_carry_the_same_picture() {

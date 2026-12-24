@@ -11,6 +11,13 @@ def _resample_elem(call):
         return "::pie::f16"
     return None
 
+def _patch_elem(call):
+    """A patch's element: what a resample's is, or f32, moved and not
+    computed (a time beside a clip's frames rides onto its rows exactly)."""
+    if call.dtype("x") == dtype.f32:
+        return "float"
+    return _resample_elem(call)
+
 def _valid_grid_pair(call):
     if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
         return 0
@@ -80,7 +87,7 @@ kernel(
 
 # 2. conv.pixel_shuffle & conv.unpatchify
 def _pixel_shuffle(call, dev):
-    t = _resample_elem(call)
+    t = _patch_elem(call)
     if t == None:
         return None
     lanes = _valid_grid_pair(call)
@@ -136,6 +143,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_shuffle),
     ],
 )
 
@@ -149,12 +157,13 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_shuffle),
     ],
 )
 
 # 3. conv.pixel_unshuffle & conv.patchify
 def _pixel_unshuffle(call, dev):
-    t = _resample_elem(call)
+    t = _patch_elem(call)
     if t == None:
         return None
     lanes = _valid_grid_pair(call)
@@ -208,6 +217,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_unshuffle),
     ],
 )
 
@@ -221,6 +231,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_unshuffle),
     ],
 )
 
@@ -359,7 +370,8 @@ def _conv3d(call, dev):
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)
     causal = 1 if call.attr("causal", False) else 0
-    replicate = 1 if call.attr("replicate", False) else 0
+    # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
+    replicate = call.attr("replicate", 0)
     depthwise = call.attr("depthwise", False)
     aligned16 = call.attr("aligned16", False)
     if depthwise or dt != 1 or dh != 1 or dw != 1:

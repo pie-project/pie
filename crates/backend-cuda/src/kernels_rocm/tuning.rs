@@ -446,6 +446,14 @@ macro_rules! tuning {
             pub const fn compressed_replay(&self) -> bool {
                 self.compressed_replay
             }
+
+            /// The MiB of hipBLASLt workspace a product's stream lays: the
+            /// fixed one its launches take ([`crate::kernels_cuda::hip::lt::WORKSPACE`]),
+            /// no profile's decision.
+            #[must_use]
+            pub const fn gemm_workspace_mb(&self) -> u32 {
+                (crate::kernels_cuda::hip::lt::WORKSPACE >> 20) as u32
+            }
         }
     };
     (@peek $p:ident, on $d:ident) => { $p.peek::<$d>().is_some() };

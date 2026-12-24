@@ -549,6 +549,11 @@ impl Run<'_> {
                     RopeForm::Neox => 1,
                     RopeForm::Split => 2,
                     RopeForm::SplitLadder => 3,
+                    RopeForm::InterleavedTiled => {
+                        return Err(crate::kernels_metal::Error::Unsupported {
+                            op: "elemwise.rope_axes",
+                        });
+                    }
                 };
                 if self.try_elemwise_primitive(
                     "elemwise.rope_axes",
@@ -581,6 +586,7 @@ impl Run<'_> {
                         RopeForm::Neox => elemwise::rope_axes::RopeForm::Neox,
                         RopeForm::Split => elemwise::rope_axes::RopeForm::Split,
                         RopeForm::SplitLadder => elemwise::rope_axes::RopeForm::SplitLadder,
+                        RopeForm::InterleavedTiled => unreachable!("refused above"),
                     },
                     *rotary_dim,
                     *head_dim,

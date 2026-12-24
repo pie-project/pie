@@ -86,11 +86,14 @@ def ple_gate(key, query, value, streams):
     return (v_rep.cast(dtype.f32) * g).cast(value.dtype)
 
 def modulate(x, m, lane_of_row, form):
-    """AdaLN modulation (`"scale_shift"`, `"scale"`, or `"tanh_gate"`)."""
+    """AdaLN modulation (`"scale_shift"`, `"shift_scale"`, `"scale"`, or
+    `"tanh_gate"`): the two halved forms name the order `m` holds its halves in."""
     m_rows = ops.gather.rows(m, lane_of_row) if lane_of_row != None else m
     xf = x.cast(dtype.f32)
-    if form == "scale_shift":
+    if form == "scale_shift" or form == "shift_scale":
         sc, sh = ops.gather.split_cols(m_rows, x.width)
+        if form == "shift_scale":
+            sc, sh = sh, sc
         scf, shf = sc.cast(dtype.f32), sh.cast(dtype.f32)
         out = xf * (scf + fill_like(xf, 1.0)) + shf
     elif form == "scale":
@@ -135,8 +138,10 @@ def hadamard_signed(x, block, signs):
     """Randomized Hadamard `H · (S · x)` with ±1 sign diagonal weight `signs`."""
     return hadamard(x, block, signs)
 
-def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
-    """Sinusoidal timestep embedding `[rows, dim]` f32 (`cos`/`sin` halves)."""
+def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0, span = None):
+    """Sinusoidal timestep embedding `[rows, dim]` f32 (`cos`/`sin` halves):
+    frequency `i` of the `dim // 2` is `max_period ** (-i / span)`, `span`
+    the half's width unless stated (openpi's is one less)."""
     if t.width != 1:
         fail("sinusoid: expected scalar timestep per row, got width {}".format(t.width))
     if t.dtype != dtype.f32:
@@ -147,7 +152,7 @@ def sinusoid(t, dim, max_period, flip_sin_cos, scale = 1.0):
     cols = iota_like(t, dim)
     idx = cols % half
     upper = cols.ge(half)
-    neg_log_period = fill_like(t, max_period).log() * (-1.0 / half)
+    neg_log_period = fill_like(t, max_period).log() * (-1.0 / (span or half))
     freq = (idx * neg_log_period).exp()
     angle = (freq * t) * scale
     s = angle.sin()

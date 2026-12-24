@@ -157,6 +157,7 @@ fn bind_envelope(shell: &mut Shell, vocab: u32, slot: u32) -> engine::InstanceId
             PortMask::DECODE_ENVELOPE,
             &[engine::ChannelId(90), engine::ChannelId(91)],
             &slots,
+            None,
             &rings,
             &scratch,
             &pair,
@@ -275,7 +276,10 @@ fn argmaxes(fixture: &Fixture, airborne: bool) -> Vec<Vec<u8>> {
     let layout = shell.pool_layout();
     let per_chunk = layout.channel.expect("a channel shape").per_chunk;
     let first = (layout.free_chunk() + 6) * per_chunk;
-    let run: Vec<u32> = (first..first + footprint).collect();
+    let run = engine::RingSlots {
+        slots: (first..first + footprint).collect(),
+        ..engine::RingSlots::default()
+    };
     shell
         .register_shared_channel(engine::ChannelId(90), shape, &run)
         .expect("the shared reader ring registers");

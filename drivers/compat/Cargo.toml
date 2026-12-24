@@ -20,6 +20,8 @@ marked = { path = "../marked" }
 inferlet = { path = "../../crates/inferlet", features = ["testing"] }
 grammar = { path = "../../crates/grammar" }
 tokenizer = { path = "../../crates/tokenizer" }
+# A test opens the programs `README.md` routes, to read the format each states.
+poem = { package = "pie-poem", path = "../../crates/poem" }
 
 [features]
 # The answer readers' test vocabularies, for a driver's own tests.

@@ -76,6 +76,9 @@ measure = false
         Duration::from_secs(600),
     );
 
+    cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{e}\n{}", serve.logs_raw()));
     let t0 = Instant::now();
     let answer = post_chat_raw(
         cluster.gateway_http_addr,

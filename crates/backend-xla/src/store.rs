@@ -448,6 +448,10 @@ fn layout_rows<'a>(
             compressor,
             rs,
             rings: true,
+            beside_rings: poem_compiler::chunk::windowed_throughout(trace).then(|| {
+                u32::try_from(u64::from(paging.slots) * u64::from(paging.pages_per_slot))
+                    .unwrap_or(u32::MAX)
+            }),
         },
         heads,
     ))
@@ -544,7 +548,7 @@ impl Pools {
         staging: &Staging,
     ) -> Result<Pools> {
         let (rows, heads) = layout_rows(trace, paging, facts, rs)?;
-        let layout = match &streamed {
+        let mut layout = match &streamed {
             Some(s) if !s.is_empty() => Layout::of_with(&rows, target, s.unit, s.least)?,
             _ => Layout::of(&rows, target)?,
         };
@@ -624,6 +628,12 @@ impl Pools {
             Some(stage::Ring::lay(device, BULK_SLOTS, narrow(chunk_rows))?)
         };
         layout.check_reach(chunks)?;
+        // A kv list of no bytes beside the rings: every lane's pages a
+        // chunk, as many as slot refs of every chunk still count in a u32.
+        if layout.list_pages > 0 {
+            layout.list_pages =
+                poem_compiler::chunk::beside_ring_pages(u64::from(layout.list_pages), chunks);
+        }
         let pool_rows = u64::from(chunks) * layout.chunk_bytes / ROW_BYTES;
         let pool_rows = u32::try_from(pool_rows).map_err(|_| Fault::Ceiling {
             what: "rows of the pool buffer",
@@ -1082,6 +1092,7 @@ impl Pools {
             // The sink lies past the stated range: the runtime never names it.
             total_chunks: self.sink_chunk(),
             segment_chunks: self.sink_chunk(),
+            run_chunks: 0,
             segments: SegmentFacts {
                 committed: 1,
                 max: 1,
@@ -1106,6 +1117,7 @@ impl Pools {
             ring_grows: false,
             eager_rungs: Vec::new(),
             held_bytes: 0,
+            fire_chunks: 0,
             outside_bytes: 0,
             host_chunks: 0,
             disk_chunks: 0,
@@ -1393,11 +1405,12 @@ impl Pools {
     /// The page tables a fire stages, by whether each pages the window
     /// list: the kv list's first (the All axis's), then the window list's.
     /// A model keeping only windowed rows reads its All axis off the window
-    /// list's table, then the only one.
+    /// list's table, then the only one: its kv list, where it lays one
+    /// beside the rings, holds no bytes and no table reads it.
     #[must_use]
     pub fn tables(&self) -> Vec<bool> {
         [
-            self.layout.kv().is_some().then_some(false),
+            self.paged_kv().then_some(false),
             self.layout.window().is_some().then_some(true),
         ]
         .into_iter()
@@ -1411,7 +1424,13 @@ impl Pools {
     /// from the kv list's table.
     #[must_use]
     pub fn table_of(&self, windowed: bool) -> usize {
-        usize::from(windowed && self.layout.kv().is_some() && self.layout.window().is_some())
+        usize::from(windowed && self.paged_kv() && self.layout.window().is_some())
+    }
+
+    /// Whether the kv list holds rows a page table reads (not a list of no
+    /// bytes beside the rings).
+    fn paged_kv(&self) -> bool {
+        self.layout.kv().is_some_and(|kv| kv.slot_bytes > 0)
     }
 
     #[must_use]
@@ -1834,6 +1853,10 @@ impl Pools {
                 continue;
             }
             let rows = self.slot_rows(id)?;
+            // A slot of no bytes (a kv list beside the rings) moves nothing.
+            if rows == 0 {
+                continue;
+            }
             let from = self.slot_row(id, src)?;
             let to = self.slot_row(id, dst)?;
             spans.push((rows, from, to));
@@ -1873,6 +1896,7 @@ impl Pools {
             .shapes
             .iter()
             .map(|shape| shape.slot_bytes / ROW_BYTES)
+            .filter(|&rows| rows > 0)
             .collect();
         sizes.insert(crate::guest::CHANNEL_SLOT / ROW_BYTES);
         if self.adapter_slot > 0 {
@@ -1981,7 +2005,7 @@ impl Pools {
     /// Applies kv `moves` (slot refs of the kv list): a whole page by its
     /// slot, part of one plane by plane, cell by cell.
     pub fn copy_kv(&mut self, device: &Device, handles: &Handles, moves: &[KvRun]) -> Result<()> {
-        let Some(id) = self.kv_shape() else {
+        let Some(id) = self.kv_shape().filter(|_| self.paged_kv()) else {
             return Ok(());
         };
         let page = self.paging.page_size;

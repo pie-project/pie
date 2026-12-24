@@ -11,9 +11,10 @@ template <typename T>
     const constant float& limit        [[buffer(4)]],
     uint gid                           [[thread_position_in_grid]]) {
   if (gid >= n) return;
-  const float v = float(x[gid]);
+  // By its bits: fast math may assume no value is a nan and drop `v != v`.
+  const uint magnitude = as_type<uint>(float(x[gid])) & 0x7fffffffu;
 
-  if (v != v || fabs(v) > limit) {
+  if (magnitude > as_type<uint>(limit)) {
     atomic_fetch_max_explicit(&flags[slot], gid + 1u, memory_order_relaxed);
   }
 }

@@ -100,10 +100,76 @@ impl Run<'_> {
                     self.requests()?,
                 )
             }
-            // No Metal kernel runs relative-position attention yet: refused by name, never
-            // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                let held = self.tensor(*q)?;
+                let rows = attn::rel_pos::table_rows(held.rows, *chunks);
+                let tables = self.distances(rows, held.width)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!(
+                            "this load reserved no distance tables of {rows}x{}",
+                            held.width
+                        ),
+                    }
+                })?;
+                attn::rel_pos::attention(
+                    self.ctx(),
+                    attn::rel_pos::Planes {
+                        q: held,
+                        k: self.tensor(*k)?,
+                        v: self.tensor(*v)?,
+                        grid: self.tensor(*grid)?,
+                        rel_k: self.tensor(*rel_k)?,
+                        bias_u: self.tensor(*bias_u)?,
+                        bias_v: self.tensor(*bias_v)?,
+                        tables,
+                        o: self.tensor(*o)?,
+                    },
+                    *heads,
+                    *sm_scale,
+                    *base,
+                    *chunks,
+                    self.grid_base(*grid, *q)?,
+                )
+            }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (held, clips) = (self.tensor(*q)?, self.tensor(*grid)?);
+                let rows = clips.rows * held.width;
+                let weights = self.channel_weights(rows, *head_dim)?.ok_or_else(|| {
+                    crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: format!("this load reserved no weights of {rows}x{head_dim}"),
+                    }
+                })?;
+                attn::channel::attention(
+                    self.ctx(),
+                    [held, self.tensor(*k)?, self.tensor(*v)?],
+                    clips,
+                    *head_dim,
+                    weights,
+                    self.tensor(*o)?,
+                    self.grid_base(*grid, *q)?,
+                )
             }
             Attn::Voxel {
                 q,
@@ -115,12 +181,10 @@ impl Run<'_> {
                 o,
             } => {
                 let base = self.grid_base(*grid, *q)?;
-                let seg_frames = match segment {
-                    poem_ir::VoxelSegment::Clip => Some(0i32),
-                    poem_ir::VoxelSegment::Frames(0) => None,
-                    poem_ir::VoxelSegment::Frames(n) => Some(i32::try_from(*n).unwrap_or(i32::MAX)),
-                };
-                if let Some(seg_frames) = seg_frames
+                // The tensor-op form is the host's: a manifest knows no GPU's.
+                let width = self.tensor(*q)?.width;
+                if attn::ragged::nax_split(self.tuning(), width).is_none()
+                    && let Some(seg_frames) = segment.code()
                     && self.try_attn_primitive(
                         "attn.voxel",
                         vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
@@ -142,14 +206,12 @@ impl Run<'_> {
                 }
                 attn::voxel::attention(
                     self.ctx(),
+                    self.tuning(),
                     self.tensor(*q)?,
                     self.tensor(*k)?,
                     self.tensor(*v)?,
                     self.tensor(*grid)?,
-                    match segment {
-                        poem_ir::VoxelSegment::Clip => attn::voxel::Segment::Clip,
-                        poem_ir::VoxelSegment::Frames(n) => attn::voxel::Segment::Frames(*n),
-                    },
+                    *segment,
                     *sm_scale,
                     self.tensor(*o)?,
                     base,
@@ -206,7 +268,51 @@ impl Run<'_> {
                 }
                 Ok(())
             }
+            // A picture's rows read on to its last. The fire's masks ride
+            // the plan, as below.
             Attn::Paged {
+                ceiling: Some(ceiling),
+                ahead: None,
+                mask: _,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads: _,
+                causal: true,
+                floor: None,
+                sm_scale,
+                o,
+                selection: None,
+                bias: None,
+                selected: None,
+                rel: None,
+                lse: None,
+            } if !self.reads_out(*q) => {
+                let plan = if self.is_decode_plan(*plan) {
+                    *self.decode_plan(*plan)?
+                } else {
+                    let plan = self.prefill_plan(*plan)?;
+                    attn::arbiter::as_decode(plan, plan.mask)
+                };
+                attn::ceiled(
+                    self.ctx(),
+                    self.tensor(*q)?,
+                    &plan,
+                    self.tensor(*ceiling)?,
+                    self.pool(*cache)?,
+                    *window,
+                    *head_dim,
+                    *sm_scale,
+                    self.tensor(*o)?,
+                )
+            }
+            Attn::Paged {
+                ceiling: Some(_), ..
+            } => Err(crate::kernels_metal::Error::Unsupported { op: "attn.paged" }),
+            Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
@@ -272,6 +378,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -338,6 +445,7 @@ impl Run<'_> {
             // landed where the row's sinks read it (Inkling 2's), else not
             // (Inkling 1's).
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -373,6 +481,7 @@ impl Run<'_> {
                 lse.map(|lse| self.tensor(lse)).transpose()?,
             ),
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -452,6 +561,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 // A selection's arm reads no per-lane mask: a lane stating
                 // one on a class reading it in no other arm is refused
@@ -486,6 +596,7 @@ impl Run<'_> {
                 self.tensor(*o)?,
             ),
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -555,6 +666,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
                 ahead,
                 kv_heads: _,
                 causal,
@@ -590,6 +702,7 @@ impl Run<'_> {
                 &|rows, width| self.partials_for(rows, width),
             ),
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 // The fire's masks, as its decode plan binds them
                 // (`attn.plan`): each row's word, a lane stating none reading
@@ -644,6 +757,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
                 ahead,
                 kv_heads: _,
                 causal,
@@ -679,6 +793,7 @@ impl Run<'_> {
                 self.tuning(),
             ),
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -931,6 +1046,7 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
+            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,
@@ -1057,6 +1173,8 @@ impl Run<'_> {
                 if self.run_index() > 0 {
                     return Ok(());
                 }
+                // The tensor-op form is the host's: a manifest knows no GPU's.
+                let manifest = attn::ragged::nax_split(self.tuning(), *head_dim).is_none();
                 let mask = match (mask, self.group_mask(*q_indptr, *kv_indptr)) {
                     (RaggedMask::Stated, Some(stated)) => attn::ragged::RaggedMask::Custom {
                         bits: stated.bits,
@@ -1075,26 +1193,29 @@ impl Run<'_> {
                         RaggedMask::None | RaggedMask::GroupBlockDiagonal | RaggedMask::Stated,
                         None,
                     ) => {
-                        if self.try_attn_primitive(
-                            "attn.ragged",
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*q_indptr),
-                                Some(*kv_indptr),
-                                None,
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*head_dim),
-                                poem_ir::BoundAttr::U32(*kv_heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::Str("none".to_owned()),
-                                poem_ir::BoundAttr::U32(0),
-                            ],
-                            crate::plugins::PrimitiveMeta::default(),
-                        )? {
+                        if manifest
+                            && self.try_attn_primitive(
+                                "attn.ragged",
+                                vec![
+                                    Some(*q),
+                                    Some(*k),
+                                    Some(*v),
+                                    Some(*q_indptr),
+                                    Some(*kv_indptr),
+                                    None,
+                                ],
+                                vec![Some(*o)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::U32(*kv_heads),
+                                    poem_ir::BoundAttr::F32(*sm_scale),
+                                    poem_ir::BoundAttr::Str("none".to_owned()),
+                                    poem_ir::BoundAttr::U32(0),
+                                    poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
+                                ],
+                                crate::plugins::PrimitiveMeta::default(),
+                            )?
+                        {
                             return Ok(());
                         }
                         attn::ragged::RaggedMask::Segments
@@ -1109,26 +1230,29 @@ impl Run<'_> {
                         });
                     }
                     (RaggedMask::RelativeBias { table, max_len }, None) => {
-                        if self.try_attn_primitive(
-                            "attn.ragged",
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*q_indptr),
-                                Some(*kv_indptr),
-                                Some(*table),
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*head_dim),
-                                poem_ir::BoundAttr::U32(*kv_heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::Str("bias".to_owned()),
-                                poem_ir::BoundAttr::U32(*max_len),
-                            ],
-                            crate::plugins::PrimitiveMeta::default(),
-                        )? {
+                        if manifest
+                            && self.try_attn_primitive(
+                                "attn.ragged",
+                                vec![
+                                    Some(*q),
+                                    Some(*k),
+                                    Some(*v),
+                                    Some(*q_indptr),
+                                    Some(*kv_indptr),
+                                    Some(*table),
+                                ],
+                                vec![Some(*o)],
+                                vec![
+                                    poem_ir::BoundAttr::U32(*head_dim),
+                                    poem_ir::BoundAttr::U32(*kv_heads),
+                                    poem_ir::BoundAttr::F32(*sm_scale),
+                                    poem_ir::BoundAttr::Str("bias".to_owned()),
+                                    poem_ir::BoundAttr::U32(*max_len),
+                                    poem_ir::BoundAttr::U32(self.uncut(*q)?.rows),
+                                ],
+                                crate::plugins::PrimitiveMeta::default(),
+                            )?
+                        {
                             return Ok(());
                         }
                         attn::ragged::RaggedMask::RelativeBias {
@@ -1139,6 +1263,7 @@ impl Run<'_> {
                 };
                 attn::ragged::forward(
                     self.ctx(),
+                    self.tuning(),
                     self.uncut(*q)?,
                     self.uncut(*k)?,
                     self.uncut(*v)?,

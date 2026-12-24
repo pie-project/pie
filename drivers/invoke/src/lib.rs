@@ -53,11 +53,19 @@ struct Model {
 
 impl Model {
     fn of(args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(args, inferlet::tokenizer::token_id)
+        Self::find(
+            &inferlet::meta::meta_value()?,
+            args,
+            inferlet::tokenizer::token_id,
+        )
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+    fn find(
+        meta: &serde_json::Value,
+        args: &serde_json::Value,
+        id: impl Fn(&str) -> Option<u32>,
+    ) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -66,7 +74,7 @@ impl Model {
                 )
             })
         };
-        let format = Format::of_args(args)?;
+        let format = Format::stated(meta, args)?;
         let (open, close) = format.think();
         Ok(Self {
             stops: format

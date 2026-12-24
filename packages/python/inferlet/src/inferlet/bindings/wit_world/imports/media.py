@@ -40,8 +40,8 @@ import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
 from ..imports import blob
-from ..imports import frames
 from ..imports import channel
+from ..imports import frames
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
@@ -110,6 +110,69 @@ class Image:
         raise NotImplementedError
 
 
+@dataclass
+class Strided:
+    """
+    A still laid in a run: block `(r, c)` of its grid lands at run row
+    `offset + r * stride + c`.
+    """
+    offset: int
+    stride: int
+
+@dataclass
+class Place:
+    """
+    Where a still the model's program alone reads sits in the program's
+    own mosaic of the run: row `row`, column `col`. Its blocks land at no
+    row of the run.
+    """
+    row: int
+    col: int
+
+
+@dataclass
+class Lay_At:
+    value: Strided
+
+
+@dataclass
+class Lay_Placed:
+    value: Place
+
+
+Lay = Union[Lay_At, Lay_Placed]
+"""
+Where a still of a run goes: its blocks laid at rows of the run, or
+placed in the program's mosaic.
+"""
+
+
+@dataclass
+class LaidStill:
+    """
+    A still of a run and where it goes.
+    """
+    still: Image
+    laid: Lay
+
+@dataclass
+class StillsRun:
+    """
+    One run of `rows` tokens several stills fill. `row-ends` and `ends`
+    are the run's rows whose embedding the program itself makes, by mark
+    (`inputs.image_marks()`: 1 for `row-ends`, 2 for `ends`); the program
+    gives them their meaning. Every row of the run is one laid still's
+    block or one mark. Refused by name at `forward-pass.media`: no stills,
+    a still of more than one row laid at a stride under its width, two
+    stills or marks on one row, blocks and marks that are not `rows`
+    rows, a row past the run, two stills on one place, or any run on a
+    model placing its tokens by M-RoPE.
+    """
+    rows: int
+    stills: List[LaidStill]
+    row_ends: List[int]
+    ends: List[int]
+
 class Audio:
     """
     A host-side handle to a clip as its model hears it: its log-mel,
@@ -124,7 +187,10 @@ class Audio:
         """
         Encoded audio (WAV / RIFF: integer PCM or float, any channels and
         rate) held in `b`, decoded where it is: the host mixes it to mono,
-        resamples it to the model's rate and computes its log-mel. Errors
+        resamples it to the model's rate, pads it where the model's
+        `meta.audio` says (`pad_to`) and computes its log-mel, or keeps the
+        samples themselves (`"features": "samples"`: one band, a frame a
+        sample). Errors
         if the model states no `meta.audio`, the bytes are no WAV (the
         container they are is named), or the clip is shorter than a frame.
         
@@ -152,10 +218,33 @@ class Audio:
         Its length, in seconds of the samples decoded.
         """
         raise NotImplementedError
-    def to_channel(self, ch: channel.Channel, start: int, len: int, count: int) -> None:
+    def length(self) -> int:
+        """
+        Its samples, at the model's rate, as decoded (before any padding).
+        """
+        raise NotImplementedError
+    def samples(self, start: int, len: int) -> List[float]:
+        """
+        `len` of its samples from `start`, as decoded. A span past the
+        clip is refused by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def piece(self, start: int, len: int) -> Self:
+        """
+        The samples `start..start + len` heard as a clip of their own, as
+        `decode` hears one (its log-mel, and any normalization, over them
+        alone). A span past the clip is refused by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def to_channel(self, ch: channel.Channel, start: int, len: int, count: int, by_frame: bool) -> None:
         """
         Put `count` runs of `len` frames from frame `start` into `ch`'s
-        cell, each `[mels][len]` row-major and one after the next, as f32:
+        cell, each `[mels][len]` row-major (or, `by-frame`, `[len][mels]`:
+        each frame's bands together) and one after the next, as f32:
         `channel.put`'s seed, for a pass that binds `ch` as an input. A
         run past the clip, or a channel that is not this many f32, is
         refused by name.
@@ -175,3 +264,10 @@ class Audio:
 
 
 
+def stills_digest(run: StillsRun) -> bytes:
+    """
+    A stable content hash of a run, as `image.digest` is of a still's:
+    every still's digest, where each is laid or placed, the run's rows
+    and its marks. 32 bytes. See the cache statute above.
+    """
+    raise NotImplementedError

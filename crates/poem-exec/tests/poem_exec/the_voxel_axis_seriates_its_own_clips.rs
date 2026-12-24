@@ -49,6 +49,8 @@ impl Build {
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
+                whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
             },
         }
@@ -76,6 +78,8 @@ fn trunk_and_decoder() -> Trace {
     b.trace.inputs.push(GuestInput {
         name: "latent".to_string(),
         rows: None,
+        lanes: None,
+        grid: None,
     });
     let latent = b.value(
         Def::Input(RuntimeInput::Guest {
@@ -114,6 +118,7 @@ fn budgets() -> Budgets {
         max_voxels: 512,
         buckets: vec![128, 256, 512],
         max_clips: 4,
+        class_rows: Vec::new(),
     })
 }
 
@@ -121,6 +126,43 @@ fn budgets() -> Budgets {
 fn the_voxel_axis_seriates_its_own_clips_every_case() {
     a_class_with_rows_and_no_clips_has_a_token_window_and_no_voxel_window();
     a_fire_past_the_voxel_ceilings_is_refused_by_name();
+    each_voxel_input_is_staged_at_its_own_element();
+}
+
+/// Pixels f32 and codes i32 beside a bf16 latent, the pixels' rows as many
+/// bytes as the latent's: each payload staged at the element of the input
+/// it names.
+fn each_voxel_input_is_staged_at_its_own_element() {
+    let mut trace = trunk_and_decoder();
+    for (id, width, dtype) in [(1, 4, Dtype::F32), (2, 1, Dtype::I32)] {
+        trace.values.push(ValueDecl {
+            def: Def::Input(RuntimeInput::Guest {
+                id,
+                axis: InputAxis::Voxel,
+                width,
+                dtype,
+            }),
+            ty: Ty::Tensor {
+                shape: vec![Dim::Voxels, Dim::Const(u64::from(width))],
+                dtype,
+            },
+        });
+    }
+    let inputs = poem_exec::feeds::voxel_inputs(&trace);
+    let named: Vec<_> = inputs.iter().map(|s| (s.id, s.width, s.dtype)).collect();
+    assert_eq!(
+        named,
+        [(0, 8, Dtype::Bf16), (1, 4, Dtype::F32), (2, 1, Dtype::I32)]
+    );
+    let values: Vec<f32> = (0..8).map(|v| v as f32).collect();
+    let (latent, bytes) = poem_exec::feeds::voxel_payload(&inputs, 0, &values, 1).expect("bf16");
+    assert_eq!((latent.dtype, bytes.len()), (Dtype::Bf16, 16));
+    let (pixels, bytes) = poem_exec::feeds::voxel_payload(&inputs, 1, &values, 2).expect("f32");
+    assert_eq!((pixels.dtype, bytes.len()), (Dtype::F32, 32));
+    assert_eq!(&bytes[4..8], &1f32.to_le_bytes());
+    let (_, codes) = poem_exec::feeds::voxel_payload(&inputs, 2, &[3.0, 1.0], 2).expect("i32");
+    assert_eq!(codes, [3i32.to_le_bytes(), 1i32.to_le_bytes()].concat());
+    assert!(poem_exec::feeds::voxel_payload(&inputs, 1, &values, 1).is_err());
 }
 
 fn a_class_with_rows_and_no_clips_has_a_token_window_and_no_voxel_window() {
@@ -226,6 +268,7 @@ fn a_fire_past_the_voxel_ceilings_is_refused_by_name() {
         max_voxels: 512,
         buckets: vec![64],
         max_clips: 4,
+        class_rows: Vec::new(),
     });
     let compiled = compile_axes(&trace, &short, &DeviceProfile::default()).expect("bakes");
     let rung = compose_axes(&compiled, &short, &[Lane::with_clips(1, 1, 1, 128)])

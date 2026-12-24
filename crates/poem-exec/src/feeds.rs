@@ -41,12 +41,19 @@ pub struct MergedInput {
 #[derive(Debug, Clone, Default)]
 pub struct Feeds {
     pub inputs: Vec<(Seat, ClassSet)>,
-    pub selections: Vec<Selection>,
+    /// Each selection a value reads packing tables of, and where its group
+    /// bounds are read at a grid, at that grid too.
+    pub selections: Vec<crate::fire::PackingKey>,
     /// The (query, key) packings a stated attention mask is staged for.
     pub ragged: Vec<(Selection, Selection)>,
     pub merged: Vec<MergedInput>,
     /// Merges over a runtime input no fire can land.
     pub unlanded: Vec<ValueId>,
+    /// Each division of the voxel grid's extents a node reads group bounds
+    /// at (`GeomKind::GroupIndptrAt`), beside the guard of a node reading
+    /// them: the lanes that node runs over carry clips it divides alone
+    /// ([`Feeds::check_clips`]).
+    pub bounds_at: Vec<([u32; 3], poem_ir::Guard)>,
 }
 
 impl Feeds {
@@ -77,7 +84,23 @@ impl Feeds {
                 | RuntimeInput::Geometry {
                     kind: GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select },
                     ..
-                } if !feeds.selections.contains(&select) => feeds.selections.push(select),
+                } if !feeds
+                    .selections
+                    .contains(&crate::fire::PackingKey::of(select)) =>
+                {
+                    feeds.selections.push(crate::fire::PackingKey::of(select));
+                }
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                } => {
+                    let key = crate::fire::PackingKey {
+                        select,
+                        down: Some(down),
+                    };
+                    if !feeds.selections.contains(&key) {
+                        feeds.selections.push(key);
+                    }
+                }
                 _ => {}
             }
         }
@@ -132,8 +155,55 @@ impl Feeds {
             {
                 feeds.ragged.push((q, kv));
             }
+            let mut read = Vec::new();
+            node.op.inputs(&mut read);
+            for value in read {
+                if let Some(Def::Input(RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { down, .. },
+                })) = trace.values.get(value.0 as usize).map(|decl| &decl.def)
+                {
+                    let read = (*down, node.guard.clone());
+                    if !feeds.bounds_at.contains(&read) {
+                        feeds.bounds_at.push(read);
+                    }
+                }
+            }
         }
         feeds
+    }
+
+    /// Refuses a fire a clip of which a grid its lane's nodes read group
+    /// bounds at does not divide (each extent divided by its `down`): their
+    /// rows there are exact only on a clip `down` divides. A lane no such
+    /// node runs over (another reading's under the same selection) packs
+    /// them unread. `boxes` gives each lane's clips by its source.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::fire::Fault::IndivisibleClip`], naming the lane, its clip
+    /// and the division.
+    pub fn check_clips(
+        &self,
+        lanes: &[crate::fire::LaneRow],
+        boxes: &dyn Fn(u32) -> Vec<[u32; 3]>,
+    ) -> Result<(), crate::fire::Fault> {
+        for row in lanes.iter().filter(|row| row.voxels > 0) {
+            for (down, guard) in &self.bounds_at {
+                if !guard.holds(row.word) {
+                    continue;
+                }
+                for extent in boxes(row.source) {
+                    if (0..3).any(|a| extent[a] % down[a].max(1) != 0) {
+                        return Err(crate::fire::Fault::IndivisibleClip {
+                            lane: row.source,
+                            extent,
+                            down: *down,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -181,6 +251,7 @@ impl Feeds {
                     width: seat.width,
                     dtype: seat.dtype,
                     rows: named.rows,
+                    grid: named.grid,
                     mask: table.mask,
                     readers: readers
                         .iter()
@@ -522,6 +593,48 @@ pub fn lane_classes(
             (p, readers)
         })
         .collect();
+    // Each position table and the classes reading it: what bounds a pass
+    // its class reads whole (plbert's 512 rows).
+    let positions: Vec<(u32, ClassSet)> = (trace.nodes.iter())
+        .filter_map(|node| match &node.op {
+            poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
+                if matches!(
+                    trace.values.get(ids.0 as usize).map(|value| &value.def),
+                    Some(Def::Input(RuntimeInput::Positions))
+                ) =>
+            {
+                Some(*vocab)
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<u32>>()
+        .into_iter()
+        .map(|rows| {
+            let readers = classes_running(trace, compiled, |op| {
+                matches!(op, poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
+                if *vocab == rows && matches!(
+                    trace.values.get(ids.0 as usize).map(|value| &value.def),
+                    Some(Def::Input(RuntimeInput::Positions))
+                ))
+            });
+            (rows, readers)
+        })
+        .collect();
+    // Each voxel class's own rows at the rung it was carved at: a class
+    // reading a voxel input, or token patches of its clips.
+    let voxels = classes_reading(trace, compiled, |def| {
+        matches!(
+            def,
+            Def::Input(
+                RuntimeInput::Guest {
+                    axis: poem_ir::InputAxis::Voxel,
+                    ..
+                } | RuntimeInput::TokenGrid { .. }
+            )
+        )
+    });
+    let voxel_rows =
+        poem_compiler::arena::voxel_ceilings(&compiled.voxel_growth, &voxels, compiled.max_voxels);
     let table = &compiled.classes;
     LaneClasses {
         mask: table.mask,
@@ -546,6 +659,27 @@ pub fn lane_classes(
                     .iter()
                     .find(|(_, readers)| readers.contains(class))
                     .map(|(p, _)| *p),
+                voxel_rows: voxel_rows.get(class).copied().flatten(),
+                whole: {
+                    let stated = (trace.whole_tokens.iter())
+                        .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)));
+                    let lanes = stated.clone().map(|whole| whole.lanes).max();
+                    // (a position table bounds a lane's rows; else the
+                    // length the program states, where it states one)
+                    let table = (positions.iter())
+                        .filter(|(_, readers)| readers.contains(class))
+                        .map(|(rows, _)| *rows)
+                        .max();
+                    // (the longest stated, none where one states no length:
+                    // it reads all a lane's rows)
+                    let most = stated
+                        .map(|whole| whole.most)
+                        .try_fold(0, |longest, most| most.map(|most| longest.max(most)));
+                    lanes.map(|lanes| poem_ir::WholePass {
+                        lanes,
+                        positions: table.or(most),
+                    })
+                },
             })
             .collect(),
     }
@@ -638,4 +772,396 @@ pub fn writer_classes(trace: &Trace, compiled: &CompiledModel, value: ValueId) -
         }
     }
     classes
+}
+
+/// The voxel inputs `trace` reads, by id, each staged at its own width and
+/// element.
+#[must_use]
+pub fn voxel_inputs(trace: &Trace) -> Vec<Seat> {
+    let mut inputs: Vec<Seat> = Vec::new();
+    for decl in &trace.values {
+        if let Def::Input(RuntimeInput::Guest {
+            id,
+            axis: InputAxis::Voxel,
+            width,
+            dtype,
+        }) = decl.def
+            && !inputs.iter().any(|seat| seat.id == id)
+        {
+            inputs.push(Seat {
+                id,
+                axis: InputAxis::Voxel,
+                width,
+                dtype,
+            });
+        }
+    }
+    inputs.sort_unstable_by_key(|seat| seat.id);
+    inputs
+}
+
+/// A host payload of `voxels` voxels for the voxel input `id`, laid at that
+/// input's element, with the input.
+///
+/// # Errors
+///
+/// `id` names no voxel input of `inputs`, or the payload is not one row of
+/// it per voxel.
+pub fn voxel_payload(
+    inputs: &[Seat],
+    id: u32,
+    payload: &[f32],
+    voxels: u64,
+) -> Result<(Seat, Vec<u8>), String> {
+    let seat = (inputs.iter())
+        .find(|seat| seat.id == id)
+        .copied()
+        .ok_or_else(|| format!("a voxel payload for guest input {id}, which no voxel input is"))?;
+    if payload.len() as u64 != voxels * u64::from(seat.width) {
+        return Err(format!(
+            "{} values for {voxels} voxels of guest input {id}, {} wide: not one row a voxel",
+            payload.len(),
+            seat.width
+        ));
+    }
+    Ok((
+        seat,
+        voxel_bytes(payload, seat.dtype).map_err(str::to_string)?,
+    ))
+}
+
+/// A voxel payload's values laid at their input's element.
+pub fn voxel_bytes(payload: &[f32], element: Dtype) -> Result<Vec<u8>, &'static str> {
+    match element {
+        Dtype::Bf16 => Ok(payload
+            .iter()
+            .flat_map(|&v| {
+                let bits = v.to_bits();
+                (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
+            })
+            .collect()),
+        Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
+        Dtype::I32 => Ok(payload
+            .iter()
+            .flat_map(|&v| (v.round() as i32).to_le_bytes())
+            .collect()),
+        _ => Err("a voxel payload whose input's element is none of `bf16`, `f32` and `i32`"),
+    }
+}
+
+/// What a lane of a voxel class carries in a fire at most, as its program
+/// states it: the voxels it reads, in its own input's voxels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoxelNeed {
+    /// `n / d` voxels in for each of the fire's tokens: its tokens are
+    /// patches of its voxels (`n / d` voxels a patch), or it reads, or
+    /// makes, what such a class reads.
+    PerToken(u32, u32),
+    /// At most this many voxels in a lane: its voxel input states them
+    /// (`rows = n`, `rows = most(n)`; that many times over where a pass
+    /// that is never cut carries `lanes` lanes of it), or it reads, or
+    /// makes, what such a class reads.
+    PerLane(u64),
+    /// At most `most` voxels in a lane, read in fires of at least `tile`
+    /// where a deployment seats less than the whole (its voxel input states
+    /// `rows = most(n, tile = t)`), or it reads, or makes, what such a class
+    /// reads.
+    Tiled { most: u64, tile: u64 },
+}
+
+/// A voxel class's need ([`VoxelNeed`]), `None` where nothing its program
+/// states gives one; `input` the voxel input it reads (or the patches it
+/// attends), by name, for a refusal to name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassNeed {
+    pub class: usize,
+    pub input: String,
+    /// The voxel inputs it reads, by id (an input as stated: another
+    /// reading's of the same name stated otherwise is another).
+    pub read: Vec<u32>,
+    pub need: Option<VoxelNeed>,
+}
+
+fn reduced(n: u64, d: u64) -> (u32, u32) {
+    let (mut a, mut b) = (n, d);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let g = a.max(1);
+    (
+        u32::try_from(n / g).unwrap_or(u32::MAX),
+        u32::try_from(d / g).unwrap_or(u32::MAX),
+    )
+}
+
+impl VoxelNeed {
+    /// This need over a scale of `n / d` (a value of a class at `n / d` of
+    /// its input's voxels is another's input): what the class reads for
+    /// the other to read this.
+    #[must_use]
+    pub fn under(self, (n, d): (u32, u32)) -> VoxelNeed {
+        match self {
+            VoxelNeed::PerToken(a, b) => {
+                let (a, b) = reduced(
+                    u64::from(a) * u64::from(d.max(1)),
+                    u64::from(b) * u64::from(n.max(1)),
+                );
+                VoxelNeed::PerToken(a, b)
+            }
+            VoxelNeed::PerLane(rows) => {
+                VoxelNeed::PerLane((rows * u64::from(d.max(1))).div_ceil(u64::from(n.max(1))))
+            }
+            VoxelNeed::Tiled { most, tile } => {
+                let at = |v: u64| (v * u64::from(d.max(1))).div_ceil(u64::from(n.max(1)));
+                VoxelNeed::Tiled {
+                    most: at(most),
+                    tile: at(tile),
+                }
+            }
+        }
+    }
+
+    /// The voxels in a fire of `tokens` tokens and `clips` lanes needs.
+    #[must_use]
+    pub fn voxels(self, tokens: u32, clips: u32) -> u64 {
+        match self {
+            VoxelNeed::PerToken(n, d) => {
+                (u64::from(tokens) * u64::from(n)).div_ceil(u64::from(d.max(1)))
+            }
+            VoxelNeed::PerLane(rows) | VoxelNeed::Tiled { most: rows, .. } => {
+                rows * u64::from(clips.max(1))
+            }
+        }
+    }
+}
+
+/// Each voxel class's need, as its program states it: a class attending
+/// patches of its voxels needs the fire's tokens' patches; a class whose
+/// voxel input states its rows (`rows = n`, `rows = most(n)`) those. A class
+/// of neither reads what another reads (the same input) or makes it (an
+/// output of the name and width of the other's input, at its own scale), and
+/// takes that one's need. In class order.
+#[must_use]
+pub fn voxel_needs(trace: &Trace, compiled: &CompiledModel) -> Vec<ClassNeed> {
+    let classes = compiled.classes.classes.len();
+    // Each voxel input: its name, width, stated rows, lanes, id (the input
+    // as stated: a reading stating it otherwise reads another of the same
+    // name) and readers.
+    let mut inputs: Vec<VoxelInput> = Vec::new();
+    let mut patched: Vec<(u32, ClassSet)> = Vec::new();
+    for (at, decl) in trace.values.iter().enumerate() {
+        match decl.def {
+            Def::Input(RuntimeInput::Guest {
+                id,
+                axis: InputAxis::Voxel,
+                width,
+                ..
+            }) => {
+                let Some(named) = trace.inputs.get(id as usize) else {
+                    continue;
+                };
+                let readers = reader_classes(trace, compiled, ValueId(at as u32));
+                inputs.push((
+                    named.name.clone(),
+                    width,
+                    named.rows,
+                    named.lanes.unwrap_or(1),
+                    id,
+                    readers,
+                ));
+            }
+            Def::Input(RuntimeInput::TokenGrid { p }) => {
+                let readers = reader_classes(trace, compiled, ValueId(at as u32));
+                patched.push((p.iter().product(), readers));
+            }
+            _ => {}
+        }
+    }
+    // Each voxel output: its name, width, scale over its class's input,
+    // and the classes making it.
+    let made: Vec<VoxelMade> = trace
+        .outputs
+        .iter()
+        .filter_map(|output| {
+            let decl = trace.values.get(output.value.0 as usize)?;
+            let Ty::Tensor { shape, .. } = &decl.ty else {
+                return None;
+            };
+            let scale = shape.first()?.voxel_scale()?;
+            let width = decl.ty.row_shape().map(|(_, width)| width)?;
+            Some((
+                output.name.clone(),
+                u32::try_from(width).ok()?,
+                scale,
+                computing_classes(trace, compiled, output.value),
+            ))
+        })
+        .collect();
+    // The lanes of an input one pass never cut carries, where it states them.
+    let uncut = |id: u32| trace.inputs.get(id as usize).and_then(|input| input.lanes);
+    let mut needs: Vec<Option<ClassNeed>> = vec![None; classes];
+    for (class, slot) in needs.iter_mut().enumerate() {
+        let reading: Vec<_> = (inputs.iter())
+            .filter(|(.., readers)| readers.contains(class))
+            .collect();
+        let patches = patched.iter().find(|(_, readers)| readers.contains(class));
+        if reading.is_empty() && patches.is_none() {
+            continue;
+        }
+        let input = reading
+            .first()
+            .map_or_else(|| "patches".to_string(), |(name, ..)| name.clone());
+        let read_ids: Vec<u32> = reading.iter().map(|(_, _, _, _, id, _)| *id).collect();
+        // An exact count is the rows the clip's tokens are: its patches,
+        // each its grid's volume of voxels, where it reads a token grid.
+        let volume = patches.map_or(1, |(volume, _)| u64::from(*volume));
+        // Each input's voxels a lane, and the least of them a fire reads
+        // (a tile's, else all of them). (a pass that is never cut carries
+        // `lanes` lanes of it together: a fire of it reads them all)
+        let stated_of = |(_, _, rows, lanes, id, _): &&VoxelInput| {
+            let lanes = u64::from(*lanes);
+            match rows {
+                Some(poem_ir::RowCount::Exact(n)) => {
+                    let n = u64::from(*n) * volume * lanes;
+                    Some((n, n, false))
+                }
+                // (a class attending its patches, of a pass a fire may cut,
+                // is read a token at a time, whatever most its input states:
+                // that bounds a lane's tokens; a pass never cut is read whole)
+                Some(
+                    poem_ir::RowCount::Most(_)
+                    | poem_ir::RowCount::Sized(_)
+                    | poem_ir::RowCount::MultipleUpTo { .. },
+                ) if patches.is_some() && uncut(*id).is_none() => None,
+                Some(
+                    poem_ir::RowCount::Most(n)
+                    | poem_ir::RowCount::Sized(n)
+                    | poem_ir::RowCount::MultipleUpTo { most: n, .. },
+                ) => {
+                    let n = u64::from(*n) * lanes;
+                    Some((n, n, false))
+                }
+                Some(poem_ir::RowCount::Tiled { most, tile }) => {
+                    Some((u64::from(*most) * lanes, u64::from(*tile) * lanes, true))
+                }
+                _ => None,
+            }
+        };
+        // A lane holds a clip of every input its class reads at once (a
+        // picture and its references): the class needs them all together,
+        // a fire of it each one's whole beside a tile of a tiled one; one
+        // stating none leaves the class none stated.
+        let stated = (reading.iter().map(stated_of))
+            .try_fold(None, |held: Option<(u64, u64, bool)>, one| {
+                let (most, least, tiled) = one?;
+                Some(Some(held.map_or((most, least, tiled), |(m, l, t)| {
+                    (m + most, l + least, t || tiled)
+                })))
+            })
+            .flatten()
+            .map(|(most, least, tiled)| {
+                if tiled {
+                    VoxelNeed::Tiled { most, tile: least }
+                } else {
+                    VoxelNeed::PerLane(most)
+                }
+            });
+        let need = stated.or_else(|| patches.map(|(volume, _)| VoxelNeed::PerToken(*volume, 1)));
+        *slot = Some(ClassNeed {
+            class,
+            input,
+            read: read_ids,
+            need,
+        });
+    }
+    // A class of no need of its own takes the need of a class reading what
+    // it reads, or what it makes.
+    derive(
+        &mut needs,
+        &inputs,
+        &made,
+        |n| n.need,
+        VoxelNeed::under,
+        |n| n.need.is_none(),
+        |n, need| n.need = Some(need),
+    );
+    needs.into_iter().flatten().collect()
+}
+
+/// A voxel input of a program: its name, width, stated rows, the lanes a
+/// pass carries of it, its id (the input as stated: a reading stating it
+/// otherwise reads another of the same name) and the classes reading it.
+type VoxelInput = (String, u32, Option<poem_ir::RowCount>, u32, u32, ClassSet);
+
+/// A voxel output: its name, width, scale over its class's input and the
+/// classes making it.
+type VoxelMade = (String, u32, (u32, u32), ClassSet);
+
+/// Each class `open` holds of nothing its own gives (`get`) takes it of a
+/// class reading what it reads, of one reading what it makes (over the
+/// output's scale, `under`), or of one making what it reads; until none
+/// changes.
+fn derive<T: Copy>(
+    needs: &mut [Option<ClassNeed>],
+    inputs: &[VoxelInput],
+    made: &[VoxelMade],
+    get: impl Fn(&ClassNeed) -> Option<T>,
+    under: impl Fn(T, (u32, u32)) -> T,
+    open: impl Fn(&ClassNeed) -> bool,
+    set: impl Fn(&mut ClassNeed, T),
+) {
+    loop {
+        let mut changed = false;
+        for class in 0..needs.len() {
+            if !needs[class].as_ref().is_some_and(&open) {
+                continue;
+            }
+            // (the need of a class reading the input stated so: by its id,
+            // not its name, which another reading may state otherwise)
+            let need_of = |read: &dyn Fn(&str, u32, u32) -> bool| {
+                inputs
+                    .iter()
+                    .filter(|(n, w, _, _, id, _)| read(n, *w, *id))
+                    .flat_map(|(.., readers)| readers.iter())
+                    .find_map(|other| needs[other].as_ref().and_then(&get))
+            };
+            let shared = inputs
+                .iter()
+                .filter(|(.., readers)| readers.contains(class))
+                .find_map(|(_, _, _, _, id, _)| need_of(&|_, _, other| other == *id));
+            let fed = || {
+                made.iter()
+                    .filter(|(.., makers)| makers.contains(class))
+                    .find_map(|(name, width, scale, _)| {
+                        need_of(&|n, w, _| n == name && w == *width).map(|need| under(need, *scale))
+                    })
+            };
+            // (it reads what another makes, at that one's scale over its own
+            // input: the other's need over it)
+            let reads_made = || {
+                inputs
+                    .iter()
+                    .filter(|(.., readers)| readers.contains(class))
+                    .find_map(|(name, width, ..)| {
+                        made.iter()
+                            .filter(|(n, w, ..)| n == name && w == width)
+                            .find_map(|(_, _, (n, d), makers)| {
+                                makers.iter().find_map(|other| {
+                                    let need = get(needs[other].as_ref()?)?;
+                                    Some(under(need, (*d, *n)))
+                                })
+                            })
+                    })
+            };
+            if let Some(need) = shared.or_else(fed).or_else(reads_made) {
+                if let Some(slot) = needs[class].as_mut() {
+                    set(slot, need);
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }

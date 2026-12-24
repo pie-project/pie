@@ -20,7 +20,7 @@ pub use load::Staged;
 pub(crate) mod pages;
 mod prepare;
 mod reload;
-mod ring;
+pub(crate) mod ring;
 #[doc(hidden)]
 pub mod ring_table;
 mod segments;
@@ -127,10 +127,18 @@ pub struct Shell {
     mrope_seat: bool,
     /// Whether the trace reads each token row's image mark.
     marks_seat: bool,
+    /// Whether the trace reads each token row's last key.
+    ends_seat: bool,
     drops_patch_rows: bool,
     towered: bool,
     patch_fold: u32,
     voxels: Option<crate::voxels::Store>,
+    /// Each class's synthetic clip block, found once a trace
+    /// ([`crate::voxels::Blocks`]).
+    voxel_blocks: crate::voxels::Blocks,
+    /// The trace's grid makers, found once a trace
+    /// ([`crate::voxels::GridMakers`]): every fire's chains read them.
+    grid_makers: crate::voxels::GridMakers,
     budgets: Budgets,
     weights: Weights,
     arena: Arena,
@@ -199,6 +207,9 @@ pub struct Shell {
     readout_rows: crate::device::Buffer,
     /// Token-declared values on a purely readout-rowed path (e.g. MoE inside MTP).
     readout_rowed: (Vec<bool>, Option<poem_ir::ValueId>),
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     /// Where a fire's capturing lanes write their readers' rows: `None`
     /// where the trace captures none (`crate::scores`).
     capture: Option<crate::scores::CaptureLayout>,
@@ -946,6 +957,13 @@ impl Shell {
     /// its snapshots itself (`serve::ring`); one of recurrent state too, as
     /// its state lands them. Both the caps and the arm walk's step facts
     /// read it here.
+    /// Whether the load holds kv page tables: none where its program states
+    /// no kv layers.
+    #[must_use]
+    pub fn pages_kv(&self) -> bool {
+        self.page_tables > 0
+    }
+
     #[must_use]
     pub fn rs_snapshots(&self) -> u32 {
         let state_rows = self
@@ -2076,6 +2094,8 @@ pub(crate) struct VoxelFeedPlan {
     pub(crate) first: u32,
     pub(crate) rows: u32,
     pub(crate) width: u32,
+    /// The voxel input it feeds.
+    pub(crate) input: u32,
     pub(crate) cast: bool,
     pub(crate) bytes: u64,
     pub(crate) channel: engine::ChannelId,
@@ -2109,8 +2129,11 @@ pub struct Prepared<'a> {
     patch_routes: Vec<i32>,
     patch_positions: Vec<i32>,
     patch_grids: Vec<i32>,
+    patch_places: Vec<i32>,
+    run_segments: Vec<i32>,
     mrope_positions: Vec<i32>,
     image_marks: Vec<i32>,
+    picture_ends: Vec<i32>,
     packings: Vec<poem_exec::fire::Packed>,
     group_masks: Vec<(
         poem_ir::Selection,

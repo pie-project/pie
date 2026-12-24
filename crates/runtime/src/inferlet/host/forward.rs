@@ -9,7 +9,7 @@ use crate::pipeline::channel::{BoundCells, ChannelCell, ChannelError};
 pub use crate::pipeline::instance::ForwardPass;
 use crate::pipeline::instance::Instance;
 use crate::pipeline::instance::{
-    BoundForwardPass, EmbedBinding, FloatLane, FloatPass, InputBinding, LaneFacts, StateBinding,
+    BoundForwardPass, CountedLane, CountedPass, EmbedBinding, InputBinding, LaneFacts, StateBinding,
 };
 
 use super::working_set::WorkingSet;
@@ -80,20 +80,68 @@ pub(crate) fn validate_input_channel(
         (poem_ir::InputAxis::Lane, _) => Err(format!(
             "input `{name}` is one `[{width}]` row a lane; this channel is {shape:?}"
         )),
+        (poem_ir::InputAxis::Row, [rows, _]) if matches!(input.rows, Some(poem_ir::RowCount::Exact(n)) if n != *rows) => {
+            Err(format!(
+                "input `{name}` takes exactly {:?} rows a lane; this channel is {shape:?}",
+                input.rows
+            ))
+        }
+        (poem_ir::InputAxis::Row, [rows, _])
+            if input
+                .rows
+                .and_then(poem_ir::RowCount::most)
+                .is_some_and(|n| *rows > n) =>
+        {
+            Err(format!(
+                "[{}] input `{name}` takes at most {:?} rows a lane; this channel is {shape:?}",
+                ::engine::REQUEST_REFUSED,
+                input.rows
+            ))
+        }
         (poem_ir::InputAxis::Row, [rows, w]) if *w == width && *rows > 0 => Ok((Some(*rows), None)),
         (poem_ir::InputAxis::Row, _) => Err(format!(
             "input `{name}` reads `[rows, {width}]`; this channel is {shape:?}"
         )),
         (poem_ir::InputAxis::Voxel, [h, w, c]) if *c == width && *h > 0 && *w > 0 => {
-            Ok((None, Some([1, *h, *w])))
+            within_most(input, [1, *h, *w])
         }
         (poem_ir::InputAxis::Voxel, [t, h, w, c]) if *c == width && *t > 0 && *h > 0 && *w > 0 => {
-            Ok((None, Some([*t, *h, *w])))
+            within_most(input, [*t, *h, *w])
         }
         (poem_ir::InputAxis::Voxel, _) => Err(format!(
             "input `{name}` reads one clip `[h, w, {width}]` (or `[t, h, w, {width}]`) on the \
              voxel axis; this channel is {shape:?}"
         )),
+    }
+}
+
+/// A clip `[t, h, w]` of a voxel input, refused by the input's name where
+/// its pictures are not the `[h, w]` the input states every one is (`grid`),
+/// or it holds more voxels than the input states it serves (`most(n)`: not
+/// its makers' largest, `made_for(n)`, which refuses nothing).
+fn within_most(
+    input: &poem_ir::InputDecl,
+    clip: [u32; 3],
+) -> Result<(Option<u32>, Option<[u32; 3]>), String> {
+    if let Some(grid) = input.grid
+        && grid != [clip[1], clip[2]]
+    {
+        return Err(format!(
+            "[{}] input `{}` reads a picture of {grid:?} (`[h, w]`) alone; this one is {:?}",
+            ::engine::REQUEST_REFUSED,
+            input.name,
+            [clip[1], clip[2]]
+        ));
+    }
+    let voxels: u64 = clip.iter().map(|&n| u64::from(n)).product();
+    match input.rows.and_then(poem_ir::RowCount::refused_past) {
+        Some(n) if voxels > u64::from(n) => Err(format!(
+            "[{}] input `{}` serves a clip of at most {n} voxels a lane; this one, {clip:?}, \
+             holds {voxels}",
+            ::engine::REQUEST_REFUSED,
+            input.name
+        )),
+        _ => Ok((None, Some(clip))),
     }
 }
 
@@ -143,6 +191,29 @@ fn pass_kind(lanes: &[(bool, bool)]) -> Result<(bool, bool), String> {
     Ok((reads_kv, embeds))
 }
 
+/// Whether the host counts a pass's rows, from what its lanes read and
+/// whether it binds the geometry its rows land by (its `embed`, or its
+/// state's positions, slots, lengths, fold or beams). One fact decides a
+/// lane's fire: one that carries state across fires (a kv cache or a
+/// recurrent state) is a sequence lane, fired by its stated sets; the
+/// float fire is a stateless lane's, its rows counted by the host. A
+/// sequence pass that binds no geometry has its rows counted the same way,
+/// from its inputs, and each of its fires folds one slot of its state: a
+/// fire is one element of the state's sequence. One reading a kv cache
+/// states where its rows land, so is refused binding none.
+fn rows_counted(reads_kv: bool, reads_state: bool, binds_geometry: bool) -> Result<bool, String> {
+    if reads_kv && !binds_geometry {
+        return Err(
+            "this pass's lanes read a kv cache and it binds no geometry; a lane reading \
+             a kv cache states where its rows land: bind `embed`, or its state's \
+             positions or slots"
+                .to_string(),
+        );
+    }
+    let sequence = reads_kv || reads_state;
+    Ok(!(sequence && binds_geometry))
+}
+
 fn lane_count(
     stated: Option<usize>,
     bounds: Option<usize>,
@@ -178,10 +249,34 @@ fn lane_count(
     Ok(count)
 }
 
-/// One float lane's rows and clips, as `program` counts them against
-/// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
-/// clip padded to its voxel input's stated `rows`.
-fn float_lane_rows(
+/// The rows a lane of `patches` patches carries under its voxel input's
+/// `stated` count, or what the input reads that the patches break.
+fn clip_rows(stated: Option<poem_ir::RowCount>, patches: u32) -> Result<u32, String> {
+    use poem_ir::RowCount::{
+        Exact, Most, Multiple, MultipleUpTo, PatchesPlus, Sized, Tiled, Unbounded,
+    };
+    match stated {
+        // (the clip's voxels were held to it as it was bound)
+        None | Some(Most(_) | Sized(_) | Tiled { .. } | Unbounded) => Ok(patches),
+        Some(Exact(n)) if patches == n => Ok(n),
+        Some(Exact(n)) => Err(format!("reads exactly {n} patches")),
+        Some(Multiple(n) | MultipleUpTo { multiple: n, .. }) => patches
+            .checked_next_multiple_of(n)
+            .ok_or_else(|| format!("reads a multiple of {n} rows, past any count")),
+        Some(PatchesPlus {
+            patches: Some(n), ..
+        }) if patches != n => Err(format!("reads a clip of exactly {n} patches")),
+        Some(PatchesPlus { rows, .. }) => patches
+            .checked_add(rows)
+            .ok_or_else(|| format!("reads {rows} rows past them, past any count")),
+    }
+}
+
+/// One lane's rows and clips where the host counts them, as `program`
+/// counts them against `model.max-pass-rows()`: its row inputs' rows, else
+/// one a patch of each clip as its voxel input states its `rows`
+/// ([`clip_rows`]).
+fn counted_lane_rows(
     model: &crate::model::Model,
     at: usize,
     lane: &crate::pipeline::instance::LaneBinding,
@@ -192,32 +287,32 @@ fn float_lane_rows(
         .iter()
         .filter_map(|binding| binding.clip)
         .collect();
-    // One row per patch of each clip, padded to its input's `rows`.
+    // One row per patch of each clip.
     let tokens = |[pt, ph, pw]: [u32; 3]| {
         clips
             .iter()
             .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
             .fold(0u32, u32::saturating_add)
     };
-    let stated = lane
+    let (stated, name) = lane
         .inputs
         .iter()
         .filter(|binding| binding.clip.is_some())
-        .find_map(|binding| model.inputs()[binding.id as usize].rows);
-    let padded = |tokens: u32| match stated {
-        None => Some(tokens),
-        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
-        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
-    };
+        .find_map(|binding| {
+            let decl = &model.inputs()[binding.id as usize];
+            decl.rows.map(|rows| (Some(rows), decl.name.as_str()))
+        })
+        .unwrap_or((None, ""));
+    let padded = |patches: u32| clip_rows(stated, patches);
     let rows = match input_rows(&lane.inputs) {
         Ok(Some(rows)) => rows,
         Ok(None) if !clips.is_empty() => match decl.patch.map(tokens).map(padded) {
             None => 1,
-            Some(Some(rows)) => rows,
-            Some(None) => {
+            Some(Ok(rows)) => rows,
+            Some(Err(why)) => {
                 return Err(format!(
-                    "lane {at}'s clips hold more patches than its voxel \
-                         input's {stated:?} rows"
+                    "lane {at}'s clips hold {} patches; its voxel input `{name}` {why}",
+                    decl.patch.map_or(0, tokens)
                 ));
             }
         },
@@ -406,6 +501,7 @@ async fn materialize_channel(
     this: Resource<Channel>,
     mode: ChannelReadMode,
 ) -> Anyhow<Result<Vec<u8>, String>> {
+    let waits = accessor.with(|mut access| access.get().guest_waits());
     let mut settle_ready_take = true;
     loop {
         let state = accessor
@@ -421,7 +517,7 @@ async fn materialize_channel(
                 })?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires));
+                        crate::pipeline::fire::tell_front_awaited(Some(&fires), &waits, false);
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -447,7 +543,7 @@ async fn materialize_channel(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref());
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &waits, false);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {
@@ -475,7 +571,11 @@ pub(crate) async fn materialize_channel_blocking(
                 let state = poll_channel(ctx, &this, mode, true, settle_ready_take)?;
                 match state {
                     ChannelPoll::AwaitCompletion(fires) => {
-                        crate::pipeline::fire::tell_front_awaited(Some(&fires));
+                        crate::pipeline::fire::tell_front_awaited(
+                            Some(&fires),
+                            &ctx.guest_waits(),
+                            true,
+                        );
                         fires.await_front_completion().await;
                         continue;
                     }
@@ -499,7 +599,7 @@ pub(crate) async fn materialize_channel_blocking(
             ChannelPoll::AwaitCompletion(_) => unreachable!("completion wait holds finalizer gate"),
             ChannelPoll::Pending { cell, fires, .. } => {
                 settle_ready_take = true;
-                crate::pipeline::fire::tell_front_awaited(fires.as_ref());
+                crate::pipeline::fire::tell_front_awaited(fires.as_ref(), &ctx.guest_waits(), true);
                 if let Err(error) =
                     crate::pipeline::fire::await_channel_progress(&cell, fires.as_ref()).await
                 {
@@ -994,19 +1094,22 @@ impl ProcessCtx {
         lane: u32,
         spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
+        use crate::pipeline::media::Run;
         use pie::inferlet::forward::MediaSpan;
         let lane = match lane_index(lane) {
             Ok(lane) => lane,
             Err(error) => return Ok(Err(error)),
         };
         let mut attached = Vec::with_capacity(spans.len());
-        for at in &spans {
-            let encoded = match &at.span {
+        for (index, at) in spans.iter().enumerate() {
+            let run = match &at.span {
                 MediaSpan::Image(image) => {
-                    let handle: Resource<crate::inferlet::host::media::Image> =
-                        Resource::new_borrow(image.rep());
-                    std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
+                    Run::one(crate::inferlet::host::media::still(self, image)?)
                 }
+                MediaSpan::Stills(run) => match crate::inferlet::host::media::stated(self, run)? {
+                    Ok(run) => run,
+                    Err(refusal) => return Ok(Err(format!("span {index}: {refusal}"))),
+                },
                 MediaSpan::Audio(_) => {
                     return Ok(Err("an audio clip is no span: its model's own readings \
                          take its log-mel, by `audio.to-channel`"
@@ -1015,7 +1118,7 @@ impl ProcessCtx {
             };
             attached.push(crate::pipeline::media::Bound {
                 at: at.token_offset,
-                span: encoded,
+                run,
             });
         }
         let pass = self.ctx().table.get_mut(&this)?;
@@ -1064,7 +1167,7 @@ impl ProcessCtx {
                     widest_lane: None,
                 }));
             }
-            match float_lane_rows(&model, at, lane, &decl) {
+            match counted_lane_rows(&model, at, lane, &decl) {
                 Ok((rows, _)) => {
                     total += u64::from(rows);
                     widest = widest.max(rows);
@@ -1084,7 +1187,7 @@ impl ProcessCtx {
         container_bytes: Vec<u8>,
         channels: Vec<Resource<Channel>>,
     ) -> Anyhow<Result<(), String>> {
-        let (embed, state, readout, mask, facts, input_bindings, float, readouts) = {
+        let (embed, state, readout, mask, facts, input_bindings, counted, readouts) = {
             // The elements of `embed`'s two channels: the ids, and the bounds
             // that split them into lanes.
             let bound = self.ctx().table.get(&this)?.bindings.embed;
@@ -1142,7 +1245,7 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            // A float lane reading a recurrent state binds `state` and states no geometry.
+            // A lane reading a recurrent state and no kv cache binds `state` too.
             let reads_state = !reads_kv && decls[0].reads_state;
             if let Some(at) = decls
                 .iter()
@@ -1175,24 +1278,6 @@ impl ProcessCtx {
                 }
                 (None, false) => None,
             };
-            if reads_state
-                && let Some(state) = &state
-                && [
-                    state.positions,
-                    state.slots,
-                    state.kv_len,
-                    state.fold,
-                    state.parents,
-                ]
-                .iter()
-                .any(Option::is_some)
-            {
-                return Ok(Err(
-                    "this pass's lanes read no kv cache: each fire folds one slot of their \
-                     recurrent state, so their `state` binds no geometry"
-                        .to_string(),
-                ));
-            }
             for (at, (lane, decl)) in lanes.iter().zip(&decls).enumerate() {
                 let reads = &decl.inputs;
                 if let Some(&missing) = reads
@@ -1213,7 +1298,13 @@ impl ProcessCtx {
                 }
             }
             let max_rows = crate::engine::get_spec(0)?.limits.max_forward_tokens;
-            let float = if reads_kv {
+            let binds_geometry =
+                embed.is_some() || state.as_ref().is_some_and(StateBinding::states_geometry);
+            let counted = match rows_counted(reads_kv, reads_state, binds_geometry) {
+                Ok(counted) => counted,
+                Err(error) => return Ok(Err(error)),
+            };
+            let counted = if !counted {
                 None
             } else if embeds {
                 let Some(ids) = embed_ids else {
@@ -1227,42 +1318,43 @@ impl ProcessCtx {
                          {ids} of them; one fire carries 1..={max_rows}"
                     )));
                 }
-                // A lane that embeds nothing counts its rows from its inputs.
-                let mut floats = Vec::with_capacity(count);
+                // A lane that embeds nothing counts its rows from its inputs;
+                // one that embeds counts its tokens, and carries its clips.
+                let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
                     if decls[at].embeds {
-                        floats.push(FloatLane {
+                        counted_lanes.push(CountedLane {
                             rows: 0,
-                            clips: Vec::new(),
+                            clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
                         });
                         continue;
                     }
-                    match float_lane_rows(&model, at, lane, &decls[at]) {
-                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                    match counted_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => counted_lanes.push(CountedLane { rows, clips }),
                         Err(error) => return Ok(Err(error)),
                     }
                 }
-                Some(FloatPass {
-                    lanes: floats,
+                Some(CountedPass {
+                    lanes: counted_lanes,
                     embed: true,
                 })
             } else {
-                let mut floats = Vec::with_capacity(count);
+                let mut counted_lanes = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
-                    match float_lane_rows(&model, at, lane, &decls[at]) {
-                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                    match counted_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => counted_lanes.push(CountedLane { rows, clips }),
                         Err(error) => return Ok(Err(error)),
                     }
                 }
-                let total: u64 = floats.iter().map(|lane| u64::from(lane.rows)).sum();
+                let total: u64 = counted_lanes.iter().map(|lane| u64::from(lane.rows)).sum();
                 if total > max_rows as u64 {
                     return Ok(Err(format!(
                         "this pass's lanes bind {total} rows; one fire carries at most \
                          {max_rows} (`model.max-pass-rows()`)"
                     )));
                 }
-                Some(FloatPass {
-                    lanes: floats,
+                Some(CountedPass {
+                    lanes: counted_lanes,
                     embed: false,
                 })
             };
@@ -1273,6 +1365,8 @@ impl ProcessCtx {
                     switches: decl.switches.clone(),
                     group: lane.group,
                     inputs: lane.inputs.iter().map(InputBinding::feed).collect(),
+                    clips: lane.inputs.iter().filter_map(|bound| bound.clip).collect(),
+                    patch: decl.patch,
                 })
                 .collect();
             let readouts: Vec<Vec<eta_ir::registry::OutputDecl>> = decls
@@ -1288,7 +1382,7 @@ impl ProcessCtx {
                 pass.bindings.mask,
                 facts,
                 input_bindings,
-                float,
+                counted,
                 readouts,
             )
         };
@@ -1296,9 +1390,9 @@ impl ProcessCtx {
             let t0 = crate::rt::Instant::now();
             // A pass over the kv registers one program for every prompt
             // length: its per-row channels are declared at the rows one fire
-            // binds (`model.max-pass-rows()`). A float pass counts its rows
-            // from its channels' lengths, so keeps them.
-            let rows = match float {
+            // binds (`model.max-pass-rows()`). A pass whose rows the host
+            // counts counts them from its channels' lengths, so keeps them.
+            let rows = match counted {
                 Some(_) => None,
                 None => Some(
                     u32::try_from(crate::engine::get_spec(0)?.limits.max_forward_tokens)
@@ -1363,6 +1457,24 @@ impl ProcessCtx {
                     "pipeline: {} channel handles supplied for {} declared channels",
                     channels.len(),
                     decls.len()
+                )));
+            }
+            // A ring past the engines' is the guest's to shorten: no
+            // channel a request takes is past it (`scheduler::channel_capacity`).
+            if let Some(cells) = crate::scheduler::ring_cells()
+                && let Some((dense, decl)) = decls
+                    .iter()
+                    .enumerate()
+                    .find(|(_, decl)| u64::from(decl.capacity) + 1 > u64::from(cells))
+            {
+                return Ok(Err(format!(
+                    "pipeline: channel {dense} declares a capacity of {}, a ring of {} cells, \
+                     and this engine's channel rings hold {cells}: declare at most {} \
+                     (`model::channel_capacity` is {})",
+                    decl.capacity,
+                    u64::from(decl.capacity) + 1,
+                    cells - 1,
+                    crate::scheduler::channel_capacity()
                 )));
             }
             let channel_reps = channels.iter().map(Resource::rep).collect::<Vec<_>>();
@@ -1452,7 +1564,7 @@ impl ProcessCtx {
                 .map(|state| state.lanes.clone())
                 .unwrap_or_default();
             let (kv_lanes, rs_reps) = self.lane_parts(&lanes)?;
-            // A seatless float pass binds on its process's engine.
+            // A seatless pass binds on its process's engine.
             let engine = match kv_lanes.first() {
                 Some(&rep) => super::working_set::kv_of(self, rep)?.engine,
                 None => crate::planner::engine_of(self.id()),
@@ -1461,7 +1573,7 @@ impl ProcessCtx {
             // host-evaluated says why, by name, and its fires are counted; one
             // whose device class the engine cannot read is refused by name
             // (`pipeline::fire::host_geometry`).
-            let (devgeo, decode_envelope, geometry_class, host_geometry) = if float.is_none() {
+            let (devgeo, decode_envelope, geometry_class, host_geometry) = if counted.is_none() {
                 use crate::pipeline::fire::{geometry as fire_geometry, host_geometry};
                 let spec = crate::engine::get_spec(engine)?;
                 let taint = prog.geometry_taint();
@@ -1592,7 +1704,7 @@ impl ProcessCtx {
                     Ok(bytes) => bytes,
                     Err(e) => return Ok(Err(format!("pipeline: channel {dense} seed: {e}"))),
                 };
-                if float.is_some() || prog.shadow_plan().needs_channel(dense as u32) {
+                if counted.is_some() || prog.shadow_plan().needs_channel(dense as u32) {
                     instance_seeds.push(crate::pipeline::instance::ChannelSeed {
                         channel: dense as u32,
                         data: bytes.clone(),
@@ -1652,9 +1764,9 @@ impl ProcessCtx {
                     // The ports the program computes on the device: the
                     // engine's to resolve, and no others.
                     decode_envelope.unwrap_or(PortMask::NONE),
-                    // A float pass reads out every row it embeds, through the
-                    // engine's readout landing: no store bounds its bind.
-                    float.is_some(),
+                    // A pass whose rows the host counts reads out every row it
+                    // embeds, through the engine's readout landing: no store bounds its bind.
+                    counted.is_some(),
                 ),
             )
             .await
@@ -1737,7 +1849,7 @@ impl ProcessCtx {
                 host_geometry,
                 host_shadow,
                 facts,
-                float,
+                counted,
                 closed: false,
             };
             if let Err(error) = self.ctx().table.get_mut(&this)?.attach_bound(bound) {
@@ -2061,7 +2173,7 @@ pub(crate) fn eta_output(output: &poem_ir::OutputDecl) -> eta_ir::registry::Outp
 
 #[cfg(test)]
 mod tests {
-    use super::validate_input_channel;
+    use super::{clip_rows, validate_input_channel};
     use eta_ir::types::Dtype;
 
     fn input(
@@ -2076,9 +2188,31 @@ mod tests {
             width,
             dtype,
             rows: None,
+            grid: None,
             mask: 0,
             readers: Vec::new(),
         }
+    }
+
+    /// A wan2 VAE lane (a recurrent frame cache, its clips' rows, no
+    /// geometry) is counted by the host, one slot a fire, as before a state
+    /// made a lane a sequence lane; mimi's transformer lane (kv, its frames
+    /// a row input, positions and slots bound) and a one-GDN LM (a state,
+    /// its tokens embedded) place their rows by what they bind.
+    #[test]
+    fn a_lane_binding_no_geometry_has_its_rows_counted_by_the_host() {
+        use super::rows_counted;
+        // A stateless pass: the float fire.
+        assert_eq!(rows_counted(false, false, false), Ok(true));
+        assert_eq!(rows_counted(false, false, true), Ok(true));
+        // wan2's VAE lane.
+        assert_eq!(rows_counted(false, true, false), Ok(true));
+        // mimi's transformer lane.
+        assert_eq!(rows_counted(true, false, true), Ok(false));
+        // The one-GDN LM.
+        assert_eq!(rows_counted(false, true, true), Ok(false));
+        let why = rows_counted(true, false, false).unwrap_err();
+        assert!(why.contains("binds no geometry"), "{why}");
     }
 
     #[test]
@@ -2110,6 +2244,21 @@ mod tests {
         assert!(validate_input_channel(&timestep, &[1, 1], Dtype::F32).is_err());
         assert!(validate_input_channel(&timestep, &[2], Dtype::F32).is_err());
 
+        // A row input stating its count takes exactly that many rows.
+        let patches = poem_ir::InputDecl {
+            rows: Some(poem_ir::RowCount::Exact(5)),
+            ..input("patches", Row, 8, poem_ir::Dtype::Bf16)
+        };
+        assert_eq!(
+            validate_input_channel(&patches, &[5, 8], Dtype::F32),
+            Ok((Some(5), None))
+        );
+        assert!(
+            validate_input_channel(&patches, &[4, 8], Dtype::F32)
+                .unwrap_err()
+                .contains("`patches` takes exactly")
+        );
+
         let ids = input("self_cond_ids", Row, 4, poem_ir::Dtype::I32);
         assert_eq!(
             validate_input_channel(&ids, &[16, 4], Dtype::I32),
@@ -2126,6 +2275,101 @@ mod tests {
             validate_input_channel(&latent, &[2, 3, 4, 16], Dtype::F32),
             Ok((None, Some([2, 3, 4])))
         );
+    }
+
+    /// A voxel input stating its grid takes a picture of that size alone: one
+    /// of as many voxels in another shape is refused by the input's name.
+    #[test]
+    fn a_picture_off_its_inputs_grid_is_refused_by_name() {
+        let mut pixels = input("pixels", poem_ir::InputAxis::Voxel, 3, poem_ir::Dtype::Bf16);
+        pixels.grid = Some([8, 8]);
+        assert_eq!(
+            validate_input_channel(&pixels, &[8, 8, 3], Dtype::F32),
+            Ok((None, Some([1, 8, 8])))
+        );
+        for shape in [[16, 4, 3], [4, 16, 3], [8, 4, 3]] {
+            let refused = validate_input_channel(&pixels, &shape, Dtype::F32)
+                .expect_err("a picture off the input's grid");
+            assert!(
+                refused.contains("`pixels`") && refused.contains("[8, 8]"),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A voxel input stating `most(n)` takes a clip of up to `n` voxels and
+    /// refuses a larger one by the input's name.
+    #[test]
+    fn a_clip_past_its_inputs_most_is_refused_by_name() {
+        use poem_ir::InputAxis::Voxel;
+        let mut latents = input("latents", Voxel, 16, poem_ir::Dtype::Bf16);
+        latents.rows = Some(poem_ir::RowCount::Most(24));
+        assert_eq!(
+            validate_input_channel(&latents, &[2, 3, 4, 16], Dtype::F32),
+            Ok((None, Some([2, 3, 4])))
+        );
+        let refused = validate_input_channel(&latents, &[5, 5, 16], Dtype::F32)
+            .expect_err("25 voxels is past the most the input serves");
+        assert!(refused.contains("`latents`"), "{refused}");
+
+        // A row input's `most(n)`: up to `n` rows a lane.
+        let mut rows = input("rows", poem_ir::InputAxis::Row, 16, poem_ir::Dtype::Bf16);
+        rows.rows = Some(poem_ir::RowCount::Most(24));
+        assert_eq!(
+            validate_input_channel(&rows, &[24, 16], Dtype::F32),
+            Ok((Some(24), None))
+        );
+        let refused = validate_input_channel(&rows, &[25, 16], Dtype::F32)
+            .expect_err("25 rows is past the most the input serves");
+        assert!(refused.contains("`rows`"), "{refused}");
+    }
+
+    /// A voxel input stating its makers' largest, `made_for(n)`, refuses no
+    /// clip past `n`: sdxl's 1280x1280 picture, 160x160 latents (25600), is
+    /// bound past its 1024x1024's 16384, as `most(16384)` refuses it.
+    #[test]
+    fn a_clip_past_its_makers_largest_is_bound_where_most_refuses_it() {
+        use poem_ir::InputAxis::Voxel;
+        let mut latents = input("latents", Voxel, 4, poem_ir::Dtype::Bf16);
+        latents.rows = Some(poem_ir::RowCount::Sized(16384));
+        assert_eq!(
+            validate_input_channel(&latents, &[160, 160, 4], Dtype::F32),
+            Ok((None, Some([1, 160, 160])))
+        );
+        latents.rows = Some(poem_ir::RowCount::MultipleUpTo {
+            multiple: 32,
+            most: 16384,
+            sized: true,
+        });
+        assert_eq!(
+            validate_input_channel(&latents, &[160, 160, 4], Dtype::F32),
+            Ok((None, Some([1, 160, 160])))
+        );
+        latents.rows = Some(poem_ir::RowCount::Most(16384));
+        let refused = validate_input_channel(&latents, &[160, 160, 4], Dtype::F32)
+            .expect_err("25600 voxels is past the most the release's code reads");
+        assert!(refused.contains("`latents`"), "{refused}");
+    }
+
+    /// A voxel lane carries its clips' patches, padded or extended as its
+    /// input states: `patches_plus(k)` the patches and `k` rows after them,
+    /// and a clip of other patches than it states exactly is refused.
+    #[test]
+    fn a_clip_lane_carries_its_patches_and_the_rows_its_input_states() {
+        use poem_ir::RowCount::{Exact, Multiple, PatchesPlus};
+        assert_eq!(clip_rows(None, 256), Ok(256));
+        assert_eq!(clip_rows(Some(Exact(256)), 256), Ok(256));
+        assert!(clip_rows(Some(Exact(256)), 384).is_err());
+        assert_eq!(clip_rows(Some(Multiple(32)), 260), Ok(288));
+        let past = |rows, patches| Some(PatchesPlus { rows, patches });
+        assert_eq!(clip_rows(past(5, None), 384), Ok(389));
+        assert_eq!(clip_rows(past(1, Some(3600)), 3600), Ok(3601));
+        // A clip of other patches than a fixed table's is refused, by count.
+        assert_eq!(
+            clip_rows(past(1, Some(3600)), 900),
+            Err("reads a clip of exactly 3600 patches".to_string())
+        );
+        assert!(clip_rows(past(1, None), u32::MAX).is_err());
     }
 
     /// An asked checkpoint on a set that shares nothing is refused by name,
@@ -2391,7 +2635,7 @@ mod tests {
                 0,
                 vec![crate::pipeline::media::Bound {
                     at: 4,
-                    span: Arc::clone(&huge)
+                    run: crate::pipeline::media::Run::one(Arc::clone(&huge))
                 }]
             ),
             Ok(()),
@@ -2408,11 +2652,11 @@ mod tests {
             prefill_lanes: 4,
             max_readouts: 8,
             readout_store: 8,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 16,
             max_patch_rows: 4096,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         };
@@ -2426,17 +2670,51 @@ mod tests {
             lane: 0,
             anchor: 4,
             rows: 1024,
-            span: huge,
+            run: crate::pipeline::media::Run::one(Arc::clone(&huge)),
         }];
         let err =
             crate::pipeline::fire::admit_pass_media(&req, &matched, &limits, false).unwrap_err();
         assert!(
-            err.contains("indivisible media span")
+            err.starts_with("[never_fits] ")
+                && err.contains("indivisible media span")
                 && err.contains("1024")
                 && err.contains("512")
                 && err.contains("can never fit"),
             "{err}"
         );
+
+        // Cut by still, each still need only fit a fire; with a still laid
+        // at no row the run is no cut's, and its stills count together.
+        let run = |placed: bool| {
+            use crate::pipeline::media::{Laid, Lay, Run, Strided};
+            let lay = |i: u32| match (placed && i == 1, i) {
+                (true, _) => Lay::Placed { row: 0, col: 0 },
+                (false, i) => Lay::At(Strided {
+                    offset: 512 * i,
+                    stride: 32,
+                }),
+            };
+            vec![crate::pipeline::media::BoundRun {
+                lane: 0,
+                anchor: 4,
+                rows: 1024,
+                run: Arc::new(Run {
+                    rows: 1024,
+                    stills: (0..2)
+                        .map(|i| Laid {
+                            span: Arc::clone(&huge),
+                            lay: lay(i),
+                        })
+                        .collect(),
+                    marks: Vec::new(),
+                }),
+            }]
+        };
+        crate::pipeline::fire::admit_pass_media(&req, &run(false), &limits, true)
+            .expect("each still fits a fire");
+        let err =
+            crate::pipeline::fire::admit_pass_media(&req, &run(true), &limits, true).unwrap_err();
+        assert!(err.contains("8192") && err.contains("4096"), "{err}");
     }
 
     /// A decoder's memory lane (no kv, no tokens) rides a pass whose other

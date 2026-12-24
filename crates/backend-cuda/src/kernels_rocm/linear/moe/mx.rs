@@ -339,6 +339,16 @@ pub fn matmul_select_quant(
     table: ExpertTable,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
+    if matches!(codes.dtype, Dtype::I4g32 | Dtype::I8g32) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {:?} expert bank (offset-binary codes under f16 gains) has no routed \
+                 select on rocm; its dense projections serve",
+                codes.dtype
+            ),
+        ));
+    }
     // A byte a code beside four a 128x128 block: an fp8 bank (`e4m3tile128`).
     if biases.is_none() && fp8_tiles(x, codes, scales, y) {
         return Err(refuse(

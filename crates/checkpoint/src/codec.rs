@@ -1,6 +1,7 @@
 pub mod cast;
 pub mod e8m0;
 pub mod fp8;
+pub mod gguf_split;
 #[cfg(feature = "import")]
 pub mod mlx;
 pub mod mxfp4;

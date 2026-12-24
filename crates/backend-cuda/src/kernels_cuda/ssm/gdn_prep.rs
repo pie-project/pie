@@ -100,6 +100,17 @@ impl Delta {
         })
     }
 
+    /// Its widths, as the walk a fire takes reads them
+    /// ([`crate::kernels_cuda::ssm_walk::GdnDevice::walk`]).
+    pub(super) const fn walk_shape(self) -> crate::kernels_cuda::ssm_walk::GdnShape {
+        crate::kernels_cuda::ssm_walk::GdnShape {
+            k_heads: self.k_heads,
+            v_heads: self.v_heads,
+            k_dim: self.k_dim,
+            v_dim: self.v_dim,
+        }
+    }
+
     pub(super) const fn elems(self, heads: u32, width: u32) -> u64 {
         self.n as u64 * heads as u64 * width as u64
     }

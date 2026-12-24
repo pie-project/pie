@@ -6,7 +6,8 @@
 #
 # Its weights state no dtype but the stem's and the LayerScales': the
 # deployment's precisions hold them, the encoder's projections the group
-# `proj`. It is given pixels; it states no media.
+# `proj`. A lane carries a still as its clip and reads one row a patch of
+# it, then the CLS and register rows it makes; it states no media.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
@@ -19,12 +20,8 @@ def patch_stem(c):
         proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y, grid = s.proj(x, grid, shape_p)
-        output("patches", y, grid = grid)
-        return y
+    def forward(s, x, grid):
+        return s.proj(x, grid, shape_p)
 
     return module(s, forward)
 
@@ -92,6 +89,7 @@ def dinov3_block(c):
 
 def dinov3_encoder(c, n_layers):
     s = struct(
+        stem = patch_stem(c),
         cls_token = weight([c.hidden]),
         reg_token = weight([c.num_register_tokens, c.hidden]),
         blocks = [dinov3_block(c) for _ in range(n_layers)],
@@ -100,26 +98,42 @@ def dinov3_encoder(c, n_layers):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("patches", dtype.bf16, "row", c.hidden)
-        pos = arm.positions()
-        posf = pos.cast(dtype.f32)
+
+        # A lane's clip is its still; its rows the still's patches, in
+        # order, then the CLS row and the register rows.
         r = c.num_register_tokens
-        is_cls = ops.gather.reshape(posf.eq(0.0), [1])
-        is_reg = ops.gather.reshape(posf.ge(1.0) * posf.le(float(r)), [1])
+        tgrid = arm.token_grid([1, c.patch, c.patch])
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1 + r))
+        v, vgrid = s.stem(x, arm.grid())
+        y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
+
+        # Each row's patch `(row, col)` and its still's patch rows and
+        # columns; past the patches zeros, but the row's index at `at`. The
+        # CLS row's index is the lane's patches (`lane_hw`).
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        at, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        is_patch = gh.ge(1.0)
+        lane_hw = ops.gather.rows(
+            ops.gather.segment_pool(gh * gw, arm.lane_indptr(), "first"),
+            arm.request_of_token(),
+        )
+        prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
+        is_cls = prefix.eq(0.0)
+        is_reg = prefix.ge(1.0)
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        reg_idx = (posf - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
+        reg_idx = (prefix - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
         reg_row = ops.gather.embed(reg_idx, s.reg_token, r)
         y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
         y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
 
-        # Axial 2D coordinates `(row, col)` for spatial patches; `(0, 0)` for CLS & registers.
-        prefix = float(1 + r)
-        is_patch = ops.gather.reshape(posf.ge(prefix), [1])
-        p_idx = ops.gather.reshape((posf - prefix).max(0.0), [1])
-        gs = float(c.grid_side)
-        row_c = (p_idx * (1.0 / gs)).floor() * is_patch
-        col_c = (p_idx % gs) * is_patch
-        hw = ops.gather.concat_cols([row_c, col_c])
+        # Axial 2D coordinates `(row, col)` for spatial patches, each cell's
+        # centre mapped to [-1, 1] over its still's patch rows and columns
+        # and turned by 2π (the release's periods are the rope's
+        # wavelengths); `(0, 0)` for CLS & registers, which the release
+        # leaves unrotated.
+        turn = 2.0 * 3.141592653589793
+        centred = lambda cell, side: ((cell + 0.5) * 2.0 / side.max(1.0) - 1.0) * turn
+        hw = ops.gather.concat_cols([centred(row, gh) * is_patch, centred(col, gw) * is_patch])
 
         for blk in s.blocks:
             y = blk(y, g, hw)
@@ -134,16 +148,10 @@ def dino3(c, layers = None):
     """The DINOv3 of dimensions `c`, `layers` deep (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
         fail("DINOv3: heads * head_dim must equal hidden")
-    s = struct(
-        stem = patch_stem(c),
-        encoder = dinov3_encoder(c, layers or c.layers),
-    )
+    s = struct(encoder = dinov3_encoder(c, layers or c.layers))
 
     def forward(s, inputs):
-        switch("reading", ["patch", "encode"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.stem(reading("patch"))
-        s.encoder(reading("encode"))
+        s.encoder(inputs)
 
     return program(
         s,
@@ -161,7 +169,6 @@ SIZES = {
         inter = 1536,
         patch = 16,
         image_size = 256,
-        grid_side = 16,
         num_register_tokens = 4,
         use_swiglu = False,
         rope_theta = 100.0,
@@ -176,7 +183,6 @@ SIZES = {
         inter = 3072,
         patch = 16,
         image_size = 256,
-        grid_side = 16,
         num_register_tokens = 4,
         use_swiglu = False,
         rope_theta = 100.0,
@@ -191,7 +197,6 @@ SIZES = {
         inter = 4096,
         patch = 16,
         image_size = 256,
-        grid_side = 16,
         num_register_tokens = 4,
         use_swiglu = False,
         rope_theta = 100.0,
@@ -206,7 +211,6 @@ SIZES = {
         inter = 8192,
         patch = 16,
         image_size = 256,
-        grid_side = 16,
         num_register_tokens = 4,
         use_swiglu = True,
         rope_theta = 100.0,

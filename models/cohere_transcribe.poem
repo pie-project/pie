@@ -9,6 +9,13 @@
 # `memory`). Three readings: `audio.conv` over a clip's log-mel,
 # `audio.encode` and `decode`.
 #
+# Its `meta` states how a clip is heard with it: NeMo's
+# log-mel (`FilterbankFeatures`, the release's `preprocessor`), a picture of
+# bands by frames (`grid`) through the subsampler's convolutions (`convs`,
+# kernel, stride and padding over the frames), and the decoder's prompt, as
+# the release's `build_prompt` writes it with punctuation and no inverse
+# normalization.
+#
 # The encoder's and decoder's projections are the group `proj`; the
 # subsampler's and the encoder's own projections, the token table and the
 # head `dense`, which an import to a quantized target keeps at the compute
@@ -18,6 +25,9 @@ load("./lib/attn.poem", "attend")
 load(
     "./lib/conformer.poem",
     "conformer_encoder",
+    "FRAMES_A_SECOND",
+    "nemo_hearing",
+    "subsampled",
     "subsampler",
 )
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -45,7 +55,38 @@ SPECIALS = {
     "<|diarize|>": 12,
     "<|nodiarize|>": 13,
     "<|emo:undefined|>": 16,
+    "<|ar|>": 28,
+    "<|zh|>": 50,
+    "<|nl|>": 60,
     "<|en|>": 62,
+    "<|fr|>": 69,
+    "<|de|>": 76,
+    "<|el|>": 77,
+    "<|it|>": 97,
+    "<|ja|>": 98,
+    "<|ko|>": 110,
+    "<|pl|>": 148,
+    "<|pt|>": 149,
+    "<|es|>": 169,
+    "<|vi|>": 194,
+}
+
+# The languages it transcribes, by code and English name; the token `<|code|>` names each.
+LANGUAGES = {
+    "ar": "Arabic",
+    "zh": "Chinese",
+    "nl": "Dutch",
+    "en": "English",
+    "fr": "French",
+    "de": "German",
+    "el": "Greek",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "es": "Spanish",
+    "vi": "Vietnamese",
 }
 
 def decoder_layer(c):
@@ -130,8 +171,8 @@ def cohere_transcribe(c):
     `c.tokenizer_vocab` states the release's id count."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        conv = subsampler(c, names = NAMES),
-        encoder = conformer_encoder(c, c.dec_dim, biased = True),
+        conv = subsampler(c, names = NAMES, seconds = c.largest),
+        encoder = conformer_encoder(c, c.dec_dim, biased = True, seconds = c.largest),
         decoder = decoder(c),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
@@ -147,13 +188,53 @@ def cohere_transcribe(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    prompt = [
+        "<|startofcontext|>",
+        "<|startoftranscript|>",
+        "<|emo:undefined|>",
+        "{language}",
+        "{language}",
+        "<|pnc|>",
+        "<|noitn|>",
+        "<|notimestamp|>",
+        "<|nodiarize|>",
+    ]
+
+    # Its release's `modeling_cohere_asr.py` `transcribe`:
+    # `max_new_tokens=256` a segment.
+    cap = 256
+
+    # The context it serves: the encoder's rows (the memory, one every
+    # 80 ms of its longest clip) and the decoder's tokens (its prompt, the
+    # transcript its release caps, and the stop) each fill a set of their
+    # own, and the context holds the larger. Its config's `max_seq_len`
+    # (1024) bounds the tokens its decoder's positions index alone.
+    meta = {
+        "context": max(subsampled(c.largest * FRAMES_A_SECOND), len(prompt) + cap + 1),
+        "audio": nemo_hearing(c.mels, normalized = True, seconds = c.largest),
+        "transcribe": {
+            "prompt": prompt,
+            "stops": ["<|endoftext|>"],
+            "cap": {"most": cap},
+            # The tokens its decoder's learned position table indexes, the
+            # prompt's among them: no transcript writes past it.
+            "positions": c.max_pos,
+            "languages": {code: {"token": "<|%s|>" % code, "name": name} for code, name in LANGUAGES.items()},
+            "default_language": "en",
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
     "2b": struct(
         vocab = 16384,
+        mels = 128,
+        # The longest clip one pass hears, in seconds: its release's
+        # `config.json` `"max_audio_clip_s": 35`, past which its
+        # `modeling_cohere_asr.py` splits a clip at a quiet point.
+        largest = 35,
         enc_dim = 1280,
         enc_heads = 8,
         enc_ffn = 5120,

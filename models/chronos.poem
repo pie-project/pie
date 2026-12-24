@@ -9,8 +9,8 @@
 # Its weights state no dtype: the deployment's precisions hold them. The
 # layers' projections are the group `proj`; the residual blocks (`dense`)
 # and the decoder's token table (`table`) are held at the compute dtype
-# whatever the import's target. It is given patches of the series;
-# it states no media.
+# whatever the import's target. It is given patches of the series and,
+# after them, the REG token's row; it states no media.
 
 load("./lib/elemwise.poem", "relu", "residual_add")
 load("./lib/nn.poem", "rmsnorm")
@@ -68,10 +68,15 @@ def chronos_encoder(c, n_layers):
         final_norm = rmsnorm(c.d_model, eps = c.eps),
     )
 
-    def forward(s, arm):
+    def forward(s, arm, shared):
         rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_enc, c.rel_buckets, c.rel_max_dist, True)
-        y = s.input_patch(arm.input("patches", dtype.bf16, "row", patch_in))
+        patches = s.input_patch(arm.input("patches", dtype.bf16, "row", patch_in))
+        # A row of token `c.reg_token` is the REG row the release appends
+        # after the patches, the token table's row; the rest are patches.
+        ids = arm.tokens(lanes = 1, most = c.max_enc)
+        is_reg = ops.gather.reshape(ids.cast(dtype.f32).eq(float(c.reg_token)), [1])
+        y = is_reg.select(shared(ids).cast(dtype.f32), patches.cast(dtype.f32)).cast(patches.dtype)
         for layer in s.layers:
             y = layer(y, rows, table)
         out = s.final_norm(y)
@@ -146,7 +151,9 @@ def chronos_decoder(c, n_layers):
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         dec_table = ops.elemwise.relative_bucket_bias(dec_arm, s.rel_bias, c.max_dec, c.rel_buckets, c.rel_max_dist, False)
 
-        y = shared(dec_arm.tokens())
+        # no kv cache: each step reads its decoded tokens whole, beside the
+        # memory lane its cross attention reads in the same pass
+        y = shared(dec_arm.tokens(lanes = 2, most = c.max_dec))
         for layer in s.layers:
             y = layer(y, mem, self_rows, dec_g, mem_g, dec_table)
         x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
@@ -166,7 +173,7 @@ def chronos(c, layers = None):
     def forward(s, inputs):
         switch("reading", ["encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        s.encoder(inputs.on(fact.switch("reading", "encode")))
+        s.encoder(inputs.on(fact.switch("reading", "encode")), s.shared)
         s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
 
     def precisions(target):
@@ -186,6 +193,7 @@ SIZES = {
         enc_layers = 4,
         dec_layers = 4,
         vocab = 2,
+        reg_token = 1,
         d_model = 256,
         d_ff = 1024,
         heads = 4,
@@ -205,6 +213,7 @@ SIZES = {
         enc_layers = 4,
         dec_layers = 4,
         vocab = 2,
+        reg_token = 1,
         d_model = 384,
         d_ff = 1536,
         heads = 6,
@@ -224,6 +233,7 @@ SIZES = {
         enc_layers = 6,
         dec_layers = 6,
         vocab = 2,
+        reg_token = 1,
         d_model = 512,
         d_ff = 2048,
         heads = 8,
@@ -243,6 +253,7 @@ SIZES = {
         enc_layers = 12,
         dec_layers = 12,
         vocab = 2,
+        reg_token = 1,
         d_model = 768,
         d_ff = 3072,
         heads = 12,

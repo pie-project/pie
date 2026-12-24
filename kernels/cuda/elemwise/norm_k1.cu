@@ -98,6 +98,59 @@ extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_fast_bf16(
     }
 }
 
+// F32 rows (a VAE's norms, held in f32 as its reference holds them): one
+// block a row's head, f32 or bf16 weight, scalar loads.
+extern "C" __global__ void __launch_bounds__(256) pie_rmsnorm_f32(
+    const float* __restrict__ x,
+    const void* __restrict__ weight,
+    float* __restrict__ y,
+    const pie::PieWindow* __restrict__ win,
+    uint32_t live_rows_fallback,
+    uint32_t width,
+    uint32_t head_dim,
+    uint32_t weight_width,
+    float eps,
+    uint32_t plus_one,
+    uint32_t has_weight,
+    uint32_t weight_is_f32
+) {
+    const uint32_t live_rows = (win != nullptr) ? win->live_rows : live_rows_fallback;
+    const uint32_t row_offset = (win != nullptr) ? win->row_offset : 0u;
+    const uint32_t heads = width / head_dim;
+    const uint32_t row = blockIdx.x;
+    const uint32_t head = blockIdx.y;
+    if (row >= live_rows || head >= heads) return;
+
+    const size_t base = static_cast<size_t>(row + row_offset) * width + static_cast<size_t>(head) * head_dim;
+    const float* xr = x + base;
+    float* yr = y + base;
+
+    float sum_sq = 0.0f;
+    for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
+        sum_sq = fmaf(xr[c], xr[c], sum_sq);
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
+    }
+    __shared__ float warp_sums[8];
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t num_warps = (blockDim.x + 31u) >> 5;
+    if (lane == 0u) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    float total = 0.0f;
+    for (uint32_t w = 0u; w < num_warps; ++w) total += warp_sums[w];
+    const float inv_rms = rsqrtf(total / static_cast<float>(head_dim) + eps);
+
+    const size_t w_base = (weight_width == head_dim) ? 0u : (static_cast<size_t>(head) * head_dim);
+    for (uint32_t c = threadIdx.x; c < head_dim; c += blockDim.x) {
+        const float w = (has_weight && weight != nullptr)
+            ? load_weight_f32(weight, w_base + c, weight_is_f32, plus_one)
+            : 1.0f;
+        yr[c] = xr[c] * inv_rms * w;
+    }
+}
+
 extern "C" __global__ void pie_rmsnorm_bf16(
     const pie::bf16* __restrict__ x,
     const void* __restrict__ weight,

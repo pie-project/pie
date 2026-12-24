@@ -2,6 +2,7 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("../models/kandinsky_sr.poem", "config")
 load("./lib/codec.poem", "told")
 load("./lib/staged.poem", "reads")
 
@@ -58,9 +59,15 @@ def read_vae(r, v):
     read_gn(r, v.enc_norm, at("encoder.conv_norm_out"))
     read_conv(r, v.enc_out, at("encoder.conv_out"))
 
-def read_dit(r, d, p):
+def read_dit(r, d, p, c):
     r.read(d.time_table, p + "time_embed_table")
-    read_b(r, d.vis_in, p + "visual_embeddings.in_layer")
+    # The release orders a patch's features `(pt, ph, pw, c)`; `conv.patchify`
+    # packs `(c, pt, ph, pw)`.
+    cells = c.patch * c.patch
+    order = [cell * c.latent_ch + ch for ch in range(c.latent_ch) for cell in range(cells)]
+    stem = p + "visual_embeddings.in_layer"
+    r.read_expr(d.vis_in.w, src(stem + ".weight").gather(1, order))
+    r.read(d.vis_in.bias, stem + ".bias")
     for i, blk in enumerate(d.blocks):
         bp = p + "visual_transformer_blocks.{}.".format(i)
         r.read(blk.mod_table, bp + "visual_modulation_table")
@@ -76,10 +83,10 @@ def read_dit(r, d, p):
     read_b(r, d.out_mod, p + "out_layer.modulation.out_layer")
     read_b(r, d.out_proj, p + "out_layer.out_layer")
 
-def read_sr(b, s):
+def read_sr(b, s, c):
     r = reads(b)
     p = "dit." if has("dit.time_embed_table") else ""
-    read_dit(r, s.dit, p)
+    read_dit(r, s.dit, p, c)
     if has_prefix("vae."):
         read_vae(r, s.vae)
 
@@ -90,6 +97,6 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda chk: has("dit.time_embed_table") or has("time_embed_table"),
-            extra = read_sr,
+            extra = lambda b, s: read_sr(b, s, config(**m.args)),
         ),
     ]

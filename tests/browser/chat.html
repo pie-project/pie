@@ -13,8 +13,8 @@
   const params = new URLSearchParams(location.search);
   const model = params.get("model") ?? "models/tiny.zt";
   const driver = params.get("driver") ?? "chatml.wasm";
-  // The release whose template it writes, as drivers/README.md gives each model's.
-  const args = JSON.parse(params.get("route_args") ?? '{"format":"qwen35"}');
+  // Route overrides; the model states its own chat format in its meta.
+  const args = JSON.parse(params.get("route_args") ?? '{}');
   const config = (named) => {
     const config = { budget_device: "2GiB", measure: params.get("measure") !== "false", routes: { "/": { driver: named, args } } };
     // `arch` and `args` (JSON): the architecture the artifact was imported

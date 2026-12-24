@@ -179,6 +179,8 @@ pub struct SlotPoolFacts {
     pub chunk_bytes: u64,
     pub total_chunks: u32,
     pub segment_chunks: u32,
+    /// The chunks a run may lie across; 0: a segment's.
+    pub run_chunks: u32,
     /// The lowest segments committed at load.
     pub committed_segments: u32,
     /// The lowest chunks, never handed out: the null chunk, a sink, chunks
@@ -726,22 +728,32 @@ pub struct SlotPool {
 }
 
 /// The device budget the shard states for state, read where it is kept
-/// ([`crate::store::vm::VmTracker::target_capacity_pages`], in kv pages)
-/// and counted in chunks of `per_chunk` pages: the one figure every take of
-/// the pool and every read of its room ([`SlotPool::headroom`]) is bound
-/// by, so what the planner reads as room is what the stores hand out.
+/// ([`crate::store::vm::VmTracker::stated`], in kv pages) and counted in
+/// chunks of `per_chunk` pages: the one figure every take of the pool and
+/// every read of its room ([`SlotPool::headroom`]) is bound by, so what the
+/// planner reads as room is what the stores hand out.
+///
+/// The shard states it net of the guest state (`guest`, the shapes of
+/// instances' tables, channels' rings and adapters) it held then: those
+/// chunks are counted against it no more ([`Self::chunks`]).
 #[derive(Clone, Debug)]
 pub struct StateBudget {
     pub tracker: std::sync::Arc<crate::store::vm::VmTracker>,
     pub per_chunk: u32,
+    pub guest: Vec<ShapeId>,
 }
 
 impl StateBudget {
-    /// The chunks the budget covers now; `None` while none is stated.
+    /// The chunks the budget covers now for a pool whose guest shapes hold
+    /// `guest_held` chunks; `None` while none is stated. The guest the
+    /// target is net of is added back, up to what the guest holds: a guest
+    /// chunk opened since the statement counts against the target until
+    /// the next one nets it out, and one closed since frees nothing for
+    /// state until the next one states it.
     #[must_use]
-    pub fn chunks(&self) -> Option<u32> {
-        let pages = self.tracker.target_capacity_pages();
-        (pages > 0).then(|| pages / self.per_chunk.max(1))
+    pub fn chunks(&self, guest_held: u32) -> Option<u32> {
+        let (pages, netted) = self.tracker.stated();
+        (pages > 0).then(|| (pages / self.per_chunk.max(1)).saturating_add(netted.min(guest_held)))
     }
 }
 
@@ -834,7 +846,8 @@ impl SlotPool {
             facts.reserved_chunks + act_max <= total,
             "the reserved chunks and the largest rung's activation outgrow the pool"
         );
-        let mut segments = Segments::new(total, facts.segment_chunks, facts.committed_segments);
+        let mut segments = Segments::new(total, facts.segment_chunks, facts.committed_segments)
+            .with_runs(facts.run_chunks);
         // The largest rung's activation is backed from the load, unless the
         // span is backed on demand.
         // The span starts where the engine pins it: the segment its widest

@@ -25,6 +25,39 @@ struct Config {
     pattern: String,
     default_vocab_size: u32,
     default_num_special_tokens: u32,
+    version: Option<String>,
+}
+
+/// The specials of a file that states none, by id: one of version 7 or
+/// older, as mistral-common reads it (`DEPRECATED_SPECIAL_TOKENS`).
+const UNSTATED: [&str; 20] = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[IMG]",
+    "<pad>",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[PREFIX]",
+    "[MIDDLE]",
+    "[SUFFIX]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[TOOL_CONTENT]",
+];
+
+/// Whether a file of `version` (`v7`) may leave its specials unstated.
+fn may_state_none(version: Option<&str>) -> bool {
+    version
+        .and_then(|version| version.strip_prefix('v')?.parse::<u32>().ok())
+        .is_some_and(|version| version <= 7)
 }
 
 #[derive(Deserialize)]
@@ -50,7 +83,8 @@ pub fn from_file(path: &Path) -> Result<Tokenizer> {
 
 /// The tokenizer a Tekken file states: its split, whole tokens matched
 /// before merging, and every special a control token, skipped in decoding
-/// unless kept. Specials the file leaves unnamed are `<SPECIAL_n>`.
+/// unless kept. Specials the file leaves unnamed are `<SPECIAL_n>`; a file
+/// of version 7 or older that states none has [`UNSTATED`].
 pub fn from_slice(json: &[u8]) -> Result<Tokenizer> {
     let file: File = serde_json::from_slice(json).context("parsing a tekken.json")?;
     let config = &file.config;
@@ -94,9 +128,17 @@ pub fn from_slice(json: &[u8]) -> Result<Tokenizer> {
         "a tekken.json's ranks repeat token bytes"
     );
 
-    let stated = file
-        .special_tokens
-        .context("a tekken.json states no special_tokens")?;
+    let stated = match file.special_tokens {
+        Some(stated) => stated,
+        None if may_state_none(config.version.as_deref()) => (0..)
+            .zip(UNSTATED)
+            .map(|(rank, token)| Special {
+                rank,
+                token_str: token.into(),
+            })
+            .collect(),
+        None => bail!("a tekken.json past version 7 states no special_tokens"),
+    };
     ensure!(
         stated.len() <= specials as usize,
         "a tekken.json states {} special tokens and reserves {specials}",
@@ -215,5 +257,37 @@ mod tests {
             panic!("a 265-token spec reads a 264-token tekken.json");
         };
         assert!(format!("{why:#}").contains("264"), "{why:#}");
+    }
+
+    /// Devstral Small's file states a version, `v7`, and no specials.
+    #[test]
+    fn a_file_of_version_7_that_states_no_specials_has_mistral_common_s() {
+        let read = |version: &str| {
+            let vocab: Vec<_> = (0u16..256)
+                .map(|byte| {
+                    let bytes = BASE64_STANDARD.encode([byte as u8]);
+                    serde_json::json!({"rank": byte, "token_bytes": bytes})
+                })
+                .collect();
+            let file = serde_json::json!({
+                "config": {
+                    "pattern": PATTERN,
+                    "default_vocab_size": 278,
+                    "default_num_special_tokens": 22,
+                    "version": version,
+                },
+                "vocab": vocab,
+            });
+            from_slice(&serde_json::to_vec(&file).unwrap())
+        };
+        let tokenizer = read("v7").unwrap();
+        assert_eq!(
+            tokenizer.encode("<s>[SYSTEM_PROMPT]a[/SYSTEM_PROMPT][INST]b[/INST]"),
+            vec![1, 17, 22 + 97, 18, 3, 22 + 98, 4]
+        );
+        assert_eq!(tokenizer.token_to_id("[TOOL_CONTENT]"), Some(19));
+        assert_eq!(tokenizer.token_to_id("<SPECIAL_20>"), Some(20));
+        let why = read("v11").err().expect("a v11 file states its specials");
+        assert!(format!("{why:#}").contains("special_tokens"), "{why:#}");
     }
 }

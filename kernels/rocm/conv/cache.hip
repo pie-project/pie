@@ -50,8 +50,10 @@ __global__ __launch_bounds__(256) void cache_gather(StateRows rows, const int* _
     int base;
     Lane g;
     const int l = cache_lane_of(grid, lanes, frames, row, base, g);
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const long long local = static_cast<long long>(row - base) * c + col;
-    if (l < 0 || local >= row_elems) {
+    if (local >= row_elems) {
         cache[e] = from_f32<T>(0.f);
         return;
     }

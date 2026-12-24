@@ -510,6 +510,21 @@ impl Stream {
         }
     }
 
+    /// The stream failed once open: an `error` event, its code the
+    /// error's type, numbered in the stream's sequence.
+    pub(crate) fn error(&mut self, error: &crate::error::ApiError) -> Vec<SseEvent> {
+        let code = error
+            .body
+            .pointer("/error/type")
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.event(
+            "error",
+            json!({"code": code, "message": error.message(), "param": error.param()}),
+        );
+        self.take()
+    }
+
     pub(crate) fn start(&mut self) -> Vec<SseEvent> {
         let created = self.shell.response("in_progress", Vec::new(), None, None);
         self.event("response.created", json!({"response": created.clone()}));

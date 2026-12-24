@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use backend_cuda::Graphs;
@@ -151,6 +151,11 @@ pub fn bf(x: f32) -> f32 {
     from_bf16(to_bf16(x))
 }
 
+/// `x` rounded to f16 (nearest, ties to even) and back.
+pub fn to_f16(x: f32) -> f32 {
+    half::f16::from_f32(x).to_f32()
+}
+
 pub struct Lcg(u64);
 
 impl Lcg {
@@ -170,21 +175,29 @@ impl Lcg {
 
 pub struct Weights {
     pub planes: BTreeMap<String, (Vec<u64>, Vec<f32>)>,
+    /// The planes the trace states f16, held at f16; the rest are bf16.
+    pub f16: BTreeSet<String>,
 }
 
 impl Weights {
     pub fn random(trace: &Trace, seed: u64) -> Weights {
         let mut rng = Lcg::seeded(seed);
         let mut planes = BTreeMap::new();
+        let mut f16 = BTreeSet::new();
         for param in &trace.params {
             let shape: Vec<u64> = param.shape.clone();
             let count: u64 = shape.iter().product();
             let fan_in = shape.last().copied().unwrap_or(1) as f32;
             let scale = 1.0 / fan_in.sqrt();
-            let values: Vec<f32> = (0..count).map(|_| bf(rng.unit() * scale)).collect();
+            let half = param.dtype == Dtype::F16;
+            let held = |v: f32| if half { to_f16(v) } else { bf(v) };
+            let values: Vec<f32> = (0..count).map(|_| held(rng.unit() * scale)).collect();
+            if half {
+                f16.insert(param.name.clone());
+            }
             planes.insert(param.name.clone(), (shape, values));
         }
-        Weights { planes }
+        Weights { planes, f16 }
     }
 
     pub fn get(&self, name: &str) -> &[f32] {
@@ -197,23 +210,35 @@ impl Weights {
 
     pub fn write(&self, dir: &Path) -> PathBuf {
         let path = dir.join(format!("cuda-{NAME}.zt"));
-        let bytes: Vec<(String, Vec<u64>, Vec<u8>)> = self
+        let bytes: Vec<(String, Vec<u64>, Vec<u8>, ztensor::Leaf)> = self
             .planes
             .iter()
             .map(|(name, (shape, values))| {
+                let half = self.f16.contains(name);
                 (
                     name.clone(),
                     shape.clone(),
                     values
                         .iter()
-                        .flat_map(|v| to_bf16(*v).to_le_bytes())
+                        .flat_map(|v| {
+                            if half {
+                                half::f16::from_f32(*v).to_bits().to_le_bytes()
+                            } else {
+                                to_bf16(*v).to_le_bytes()
+                            }
+                        })
                         .collect(),
+                    if half {
+                        ztensor::Leaf::F16
+                    } else {
+                        ztensor::Leaf::BF16
+                    },
                 )
             })
             .collect();
         let objects: Vec<Object<'_>> = bytes
             .iter()
-            .map(|(name, shape, raw)| Object::leaf(name, shape.clone(), ztensor::Leaf::BF16, raw))
+            .map(|(name, shape, raw, leaf)| Object::leaf(name, shape.clone(), *leaf, raw))
             .collect();
         emit::write(
             &path,

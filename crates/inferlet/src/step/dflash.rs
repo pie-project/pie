@@ -19,7 +19,7 @@
 //!
 //! ```ignore
 //! let pipe = Pipeline::new();
-//! let draft = step::drafter(&pipe).expect("the model drafts");
+//! let draft = step::drafter(&pipe)?.expect("the model drafts");
 //! let (mut m, mut anchor) = step::dflash_prefill(pipe, &prompt, &ends, draft, sampled).await?;
 //! loop {
 //!     let tokens = match step::dflash_width(&mut m) {
@@ -293,12 +293,16 @@ fn rungs(widest: u32) -> Vec<u32> {
 /// drafter of 2 to 16 rows whose proposals start at row 0 or 1, and no
 /// other pipeline beside this one (beside other requests the run-ahead
 /// decode batches with theirs, and drafting would cost all of them).
-#[must_use]
-pub fn drafter(pipe: &Pipeline) -> Option<BlockDrafter> {
+///
+/// # Errors
+///
+/// The model's meta does not read.
+pub fn drafter(pipe: &Pipeline) -> Result<Option<BlockDrafter>> {
     if !pipe.speculation_advised() {
-        return None;
+        return Ok(None);
     }
-    model::draft_block().filter(|d| d.proposals_from <= 1 && (2..=16).contains(&d.rows))
+    let drafter = model::draft_block()?;
+    Ok(drafter.filter(|d| d.proposals_from <= 1 && (2..=16).contains(&d.rows)))
 }
 
 /// A drafted generation in progress: the working set, the drafter's
@@ -318,6 +322,8 @@ pub struct Dflash {
     /// The acceptance draws, a stream apart from the device's noise.
     uniform: SplitMix64,
     held: u32,
+    /// The rows one sequence holds, 0 where no engine bounds it.
+    most: u32,
     survivors: u32,
     prices: Prices,
     yields: Yield,
@@ -373,6 +379,7 @@ pub async fn dflash_prefill(
         _released: released,
         uniform,
         held: prompt.len() as u32,
+        most: model::max_sequence_tokens(),
         survivors: 0,
         prices: Prices {
             draft: Vec::new(),
@@ -411,6 +418,8 @@ pub fn dflash_width(m: &mut Dflash) -> Option<u32> {
         .max_by(|a, b| a.1.total_cmp(&b.1));
     let width = match (Prices::median(&m.prices.verify[1]), best) {
         (None, _) => None,
+        // The sequence's last rows hold no whole round.
+        _ if m.most != 0 && m.held + m.widest > m.most => None,
         // Beside other requests a plain fire batches with theirs for
         // nearly nothing, and a round would cost all of them.
         _ if !m.pipe.speculation_advised() => None,

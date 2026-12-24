@@ -11,6 +11,14 @@ impl Shell {
     /// time under each kernel (`Shell::routes_by_body`), saved in the
     /// device's user profile, and the lattice left armed under the choices.
     /// A load whose profile holds every shape measures nothing.
+    ///
+    /// Only candidates that sum in the stated kernel's own order compete on
+    /// time, so a time can never change a product's numbers: a kernel whose
+    /// order is opaque (a cuBLASLt algorithm) never displaces the stated
+    /// kernel and serves only where it is the stated one, and a saved
+    /// profile (`pie tune`'s, or a past load's) picks within the same
+    /// group. A shape whose stated kernel has no rival of its order is not
+    /// timed.
     pub(super) fn routes_measured(&mut self, profiles: Option<&std::path::Path>) -> Result<()> {
         let Some(routes) = self.device.ctx().routes().cloned() else {
             return Ok(());
@@ -18,8 +26,8 @@ impl Shell {
         let wanted = routes.wanted();
         if wanted.is_empty() {
             tracing::info!(
-                "decode products' kernels from the profile: every shape the bodies \
-                 hold reused, 0 measured"
+                "decode products' kernels: every shape the bodies hold is the \
+                 profile's or has no rival of its stated kernel's order, 0 measured"
             );
             return Ok(());
         }
@@ -90,13 +98,13 @@ impl Shell {
                 };
                 let pick = chosen
                     .as_ref()
-                    .map_or(noted.candidates.first().copied().unwrap_or(0), |c| {
+                    .map_or(noted.candidates.first().map_or(0, |c| c.code), |c| {
                         c.peek(*s, &noted.candidates)
                     });
                 let times: Vec<String> = noted
                     .candidates
                     .iter()
-                    .map(|&kernel| format!("{kernel:08x} {:.1} us", us(kernel)))
+                    .map(|c| format!("{:08x} {:.1} us", c.code, us(c.code)))
                     .collect();
                 format!(
                     "{:?} {}x{} m{}: step {} -> {pick:08x}",

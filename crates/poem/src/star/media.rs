@@ -31,7 +31,9 @@ pub enum Media {
 /// row by row, `row_end` more after each row of blocks and `end` more after
 /// the last (the rows' and the still's learned ends, which a model's forward
 /// writes). Where `split_rows`, the trunk may take a still's rows across
-/// several fires, each carrying the still's whole tower input.
+/// several fires, each carrying the still's whole tower input. `most`
+/// states the blocks of the largest still it reads, in `most_rows` rows
+/// (as many as its blocks where unstated); zero where it states none.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub patch: u32,
@@ -42,6 +44,8 @@ pub struct Image {
     pub row_end: u32,
     pub end: u32,
     pub split_rows: bool,
+    pub most: u32,
+    pub most_rows: u32,
 }
 
 impl Image {
@@ -60,6 +64,19 @@ impl Image {
     pub fn tokens(&self, h: u32, w: u32) -> anyhow::Result<u64> {
         let (rows, cols) = self.blocks(h, w)?;
         Ok(u64::from(rows) * (u64::from(cols) + u64::from(self.row_end)) + u64::from(self.end))
+    }
+
+    /// The token rows of the largest still it reads whole: its blocks, a
+    /// row's ends and the still's; `None` where it states no largest still
+    /// or may take a still's rows across fires.
+    #[must_use]
+    pub fn largest_span(&self) -> Option<u32> {
+        let rows = if self.most_rows == 0 {
+            self.most
+        } else {
+            self.most_rows
+        };
+        (self.most > 0 && !self.split_rows).then(|| self.most + rows * self.row_end + self.end)
     }
 }
 
@@ -86,7 +103,8 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
     /// blocks, each channel normalized by `mean` and `std`; `mrope`, their
     /// tokens placed by M-RoPE. A still's tokens are a block's each,
     /// `row_end` more after each row of blocks and `end` more after the
-    /// last; `split_rows`, its rows may span several fires.
+    /// last; `split_rows`, its rows may span several fires; `most`, the
+    /// blocks of the largest still it reads, in `most_rows` rows.
     fn image(
         #[starlark(require = named)] patch: u32,
         #[starlark(require = named)] block: u32,
@@ -96,6 +114,8 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = 0)] row_end: u32,
         #[starlark(require = named, default = 0)] end: u32,
         #[starlark(require = named, default = false)] split_rows: bool,
+        #[starlark(require = named, default = 0)] most: u32,
+        #[starlark(require = named, default = 0)] most_rows: u32,
     ) -> anyhow::Result<MediaValue> {
         if patch == 0 || block == 0 {
             anyhow::bail!("`media.image`: `patch` and `block` are counts above zero");
@@ -112,6 +132,8 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
             row_end,
             end,
             split_rows,
+            most,
+            most_rows,
         })))
     }
 }
@@ -135,6 +157,8 @@ mod tests {
             row_end,
             end,
             split_rows: false,
+            most: 0,
+            most_rows: 0,
         };
         // 512 x 512: 16 x 16 blocks of 32 pixels.
         assert_eq!(image(0, 0).blocks(512, 512).unwrap(), (16, 16));

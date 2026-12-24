@@ -465,11 +465,12 @@ impl ReqGeometry {
     }
 
     /// Rows land at their slots or after the last slot written, and read every
-    /// slot before their last.
+    /// slot before their last; the pages they read, `page` rows each, are
+    /// none where rows take no pages.
     pub fn lanes(
         &self,
         places: &[Place],
-        page: u32,
+        page: Option<u32>,
     ) -> Result<(Vec<crate::engine::FireLane>, Vec<Landing>), String> {
         let cut_by = |values: &[u32], indptr: &[u32], lane: usize| -> Vec<u32> {
             let (Some(&start), Some(&end)) = (indptr.get(lane), indptr.get(lane + 1)) else {
@@ -488,7 +489,6 @@ impl ReqGeometry {
                 places.len()
             ));
         }
-        let page = page.max(1);
         let mut lanes = Vec::with_capacity(count);
         let mut landings = Vec::with_capacity(count);
         for (lane, place) in places.iter().enumerate() {
@@ -567,7 +567,8 @@ impl ReqGeometry {
             };
             let readout = cut_by(&self.sampling_indices, &self.sampling_indptr, lane);
             lanes.push(crate::engine::FireLane {
-                pages: (0..kv_len.div_ceil(page)).collect(),
+                pages: page
+                    .map_or_else(Vec::new, |page| (0..kv_len.div_ceil(page.max(1))).collect()),
                 ..crate::engine::FireLane::from(::engine::Lane {
                     tokens,
                     positions,
@@ -1053,12 +1054,15 @@ mod tests {
         // rows start past what its set wrote would read the slots between.
         let mut g = geometry(&[2]);
         g.slots = Some(vec![20, 21]);
-        let refused = g.lanes(&[place(8)], 16).unwrap_err();
+        let refused = g.lanes(&[place(8)], Some(16)).unwrap_err();
         assert!(refused.contains("slots 20..22") && refused.contains("0..8 written"));
         g.slots = Some(vec![8, 9]);
-        assert!(g.lanes(&[place(8)], 16).is_ok(), "an append");
+        assert!(g.lanes(&[place(8)], Some(16)).is_ok(), "an append");
         g.slots = Some(vec![3, 4]);
-        assert!(g.lanes(&[place(8)], 16).is_ok(), "a rewrite inside it");
+        assert!(
+            g.lanes(&[place(8)], Some(16)).is_ok(),
+            "a rewrite inside it"
+        );
         // Lanes of one set write together: one fills what the other reads.
         let shared = Place {
             shared: true,
@@ -1066,9 +1070,12 @@ mod tests {
         };
         let mut g = geometry(&[2, 2]);
         g.slots = Some(vec![10, 11, 8, 9]);
-        assert!(g.lanes(&[shared.clone(), shared.clone()], 16).is_ok());
+        assert!(g.lanes(&[shared.clone(), shared.clone()], Some(16)).is_ok());
         g.slots = Some(vec![10, 11, 12, 13]);
-        assert!(g.lanes(&[shared.clone(), shared.clone()], 16).is_err());
+        assert!(
+            g.lanes(&[shared.clone(), shared.clone()], Some(16))
+                .is_err()
+        );
         // A device-placed fire still to settle: its engine holds the lane.
         let unknown = Place {
             readable_known: false,
@@ -1076,7 +1083,7 @@ mod tests {
         };
         let mut g = geometry(&[1]);
         g.slots = Some(vec![20]);
-        assert!(g.lanes(&[unknown], 16).is_ok());
+        assert!(g.lanes(&[unknown], Some(16)).is_ok());
     }
 
     fn a_write_inside_the_frozen_prefix_is_refused() {
@@ -1087,7 +1094,7 @@ mod tests {
             ..place(8)
         };
         assert!(
-            g.lanes(std::slice::from_ref(&frozen), 16)
+            g.lanes(std::slice::from_ref(&frozen), Some(16))
                 .unwrap_err()
                 .contains("frozen prefix")
         );
@@ -1096,7 +1103,7 @@ mod tests {
             ..frozen
         };
         assert!(
-            g.lanes(&[unsure], 16).is_ok(),
+            g.lanes(&[unsure], Some(16)).is_ok(),
             "past a fold on the device the host cannot tell"
         );
     }

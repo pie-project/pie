@@ -10,7 +10,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from pie_client import PieClient, inferlet, program_file
+from pie_client import Event, PieClient, inferlet, program_file
 from pie_client.client import Process
 from pie_client_cli import engine
 
@@ -194,6 +194,39 @@ class ServedClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(p["small"].result(), 10), "ok")
         with self.assertRaisesRegex(RuntimeError, "could not process a `file` message"):
             await asyncio.wait_for(p["bad"].result(), 10)
+
+    async def test_a_process_that_failed_says_so_once_then_refuses_to_wait(self):
+        p = await self.serve([process_event("bad", "error", "it broke")])
+        self.assertEqual(await asyncio.wait_for(p["bad"].recv(), 10), (Event.Error, "it broke"))
+        with self.assertRaisesRegex(RuntimeError, "has ended"):
+            await asyncio.wait_for(p["bad"].recv(), 10)
+
+    async def test_what_a_process_sends_before_the_client_listens_still_arrives(self):
+        from websockets.asyncio.server import serve
+
+        data = b"frame"
+        file = msgpack.packb(
+            {"type": "file", "process_id": "p", "file_hash": blake3.blake3(data).hexdigest(),
+             "chunk_index": 0, "total_chunks": 1, "chunk_data": data},
+            use_bin_type=True,
+        )
+
+        async def handler(ws):
+            launch = msgpack.unpackb(await ws.recv())
+            await ws.send(file)
+            await ws.send(process_event("p", "error", "it broke"))
+            await ws.send(msgpack.packb({"type": "response", "corr_id": launch["corr_id"], "ok": True, "result": "p"}))
+            await ws.wait_closed()
+
+        server = await serve(handler, "127.0.0.1", 0)
+        self.addAsyncCleanup(server.wait_closed)
+        self.addCleanup(server.close)
+        client = PieClient(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        await client.connect()
+        self.addAsyncCleanup(client.close)
+        process = await asyncio.wait_for(client.launch_process("x"), 10)
+        self.assertEqual(await asyncio.wait_for(process.recv(), 10), (Event.File, data))
+        self.assertEqual(await asyncio.wait_for(process.recv(), 10), (Event.Error, "it broke"))
 
 if __name__ == "__main__":
     unittest.main()

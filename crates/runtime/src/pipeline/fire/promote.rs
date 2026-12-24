@@ -146,6 +146,116 @@ pub(super) struct Supplied {
     pub(super) keys: Vec<crate::store::kv::hash::Hash256>,
 }
 
+/// The cached pages a pass maps in, held until it has.
+pub(super) struct HeldRun {
+    stores: crate::store::registry::Stores,
+    run: Vec<crate::store::kv::page_table::TriePageLocation>,
+    pin: Option<crate::store::kv::ReaderPin>,
+}
+
+impl HeldRun {
+    pub(super) fn run(&self) -> &[crate::store::kv::page_table::TriePageLocation] {
+        &self.run
+    }
+}
+
+impl Drop for HeldRun {
+    fn drop(&mut self) {
+        if let Some(pin) = self.pin.take() {
+            crate::store::registry::with_kv_lock(&self.stores.kv, "host-other", |kv| {
+                kv.put_down(pin);
+            });
+        }
+    }
+}
+
+/// The cached pages a keyed pass may map in on an engine whose shards drop
+/// idle cache on their own, pinned there before any is mapped: found and
+/// mapped alone, one could be dropped before the fire that reads it, which
+/// was then refused. Where one is gone the lookup is made again without it,
+/// and the pass maps what is held here and no other: nothing, where none is.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hold_cached<F, Fut>(
+    stores: &crate::store::registry::Stores,
+    ws: crate::store::kv::page_table::WorkingSetId,
+    full: &crate::engine::FireRequest,
+    slots: &[crate::store::kv::hash::Hash256],
+    attach: Attach,
+    folds: u64,
+    page_size: u32,
+    pin_fn: F,
+) -> HeldRun
+where
+    F: Fn(Vec<::engine::wire::ShardMutation>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut held = HeldRun {
+        stores: stores.clone(),
+        run: Vec::new(),
+        pin: None,
+    };
+    let rows = u64::from(full.lanes[0].kv.held);
+    if slots.is_empty() || (rows != 0 && matches!(attach, Attach::Checkpoint(_))) {
+        return held;
+    }
+    let page = u64::from(page_size.max(1));
+    let limit = (rows + slots.len() as u64 - 1) / page;
+    let keys = if rows == 0 {
+        crate::store::kv::KvStore::fresh_page_keys(slots, page_size)
+    } else {
+        let keys = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            kv.page_keys(ws, rows, slots, page_size)
+        });
+        let Ok(Some(keys)) = keys else {
+            return held;
+        };
+        keys
+    };
+    let mut refused = Vec::new();
+    loop {
+        let mut run = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            kv.cached_run(&keys)
+        });
+        run.truncate(limit as usize);
+        // A hybrid resumes from a checkpoint alone, and maps no page past it.
+        if matches!(attach, Attach::Checkpoint(_)) {
+            let store = stores.rs.lock().unwrap();
+            let reach = run.len().min((folds / page) as usize);
+            let at = (1..=reach)
+                .rev()
+                .find(|&pages| store.has_checkpoint(&keys[pages - 1]));
+            run.truncate(at.unwrap_or(0));
+        }
+        // Refused again, it would be refused for good.
+        if run == refused {
+            return held;
+        }
+        let taken =
+            crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| kv.hold_run(&run));
+        let Some((pin, pins)) = taken else {
+            return held;
+        };
+        held.pin = Some(pin);
+        if pins.is_empty() {
+            held.run = run;
+            return held;
+        }
+        let Err(error) = pin_fn(pins).await else {
+            held.run = run;
+            return held;
+        };
+        tracing::debug!(%error, "kv supply: cached pages the shard could not pin");
+        let pin = held.pin.take().expect("held just above");
+        crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            kv.put_down(pin);
+            if let Some(gone) = not_resident(&error) {
+                kv.on_vm_evicted_pages(&[gone]);
+            }
+        });
+        refused = run;
+    }
+}
+
 /// Maps in the sealed pages holding a keyed pass's first rows, short of its
 /// last row's page, which is read out so always computed. Mapping freezes
 /// nothing: what the set has folded is what its passes state. A recurrent
@@ -165,6 +275,7 @@ pub(super) async fn supply_async(
     attach: Attach,
     folds: u64,
     page_size: u32,
+    held: Option<&[crate::store::kv::page_table::TriePageLocation]>,
 ) -> Supplied {
     supply_async_with_pin(
         stores,
@@ -174,6 +285,7 @@ pub(super) async fn supply_async(
         attach,
         folds,
         page_size,
+        held,
         |pin_ops| async move { crate::scheduler::pin_vm(engine, pin_ops).await },
     )
     .await
@@ -188,6 +300,7 @@ async fn supply_async_with_pin<F, Fut>(
     attach: Attach,
     folds: u64,
     page_size: u32,
+    cached: Option<&[crate::store::kv::page_table::TriePageLocation]>,
     pin_fn: F,
 ) -> Supplied
 where
@@ -195,7 +308,7 @@ where
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     if !matches!(attach, Attach::Checkpoint(_)) {
-        return supply(stores, ws, full, slots, attach, folds, page_size);
+        return supply(stores, ws, full, slots, attach, folds, page_size, cached);
     }
     let Attach::Checkpoint(rs) = attach else {
         unreachable!()
@@ -220,7 +333,7 @@ where
                 keys
             }
         };
-        let run = kv.cached_run(&keys);
+        let run = cached.map_or_else(|| kv.cached_run(&keys), <[_]>::to_vec);
         let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
         Ok::<_, crate::store::kv::KvStoreError>(Some((run, keys, clean)))
     });
@@ -235,7 +348,8 @@ where
     let mut mapped = 0u64;
     if clean && held == 0 {
         let reach = run.len().min((limit.min(folds / page)) as usize);
-        mapped = resume_async_with_pin(stores, ws, rs, &keys, reach, page_size, pin_fn).await;
+        mapped =
+            resume_async_with_pin(stores, ws, rs, &keys, &run[..reach], page_size, pin_fn).await;
         if mapped > 0 {
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
                 kv.log_rows(ws, 0, tokens_of(mapped))
@@ -270,13 +384,14 @@ where
     }
 }
 
-fn is_vm_not_resident(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<::engine::Error>(),
-            Some(::engine::Error::NotResident { .. })
-        )
-    })
+/// The page a shard no longer has, where that is why it refused.
+fn not_resident(error: &anyhow::Error) -> Option<u32> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<::engine::Error>() {
+            Some(&::engine::Error::NotResident { id, .. }) => Some(id),
+            _ => None,
+        })
 }
 
 async fn resume_async_with_pin<F, Fut>(
@@ -284,7 +399,7 @@ async fn resume_async_with_pin<F, Fut>(
     ws: crate::store::kv::page_table::WorkingSetId,
     rs: crate::store::rs::RsWorkingSetId,
     keys: &[crate::store::kv::hash::Hash256],
-    reach: usize,
+    run: &[crate::store::kv::page_table::TriePageLocation],
     page_size: u32,
     pin_fn: F,
 ) -> u64
@@ -295,7 +410,7 @@ where
     let adopted = {
         let mut store = stores.rs.lock().unwrap();
         let mut found = None;
-        for pages in (1..=reach).rev() {
+        for pages in (1..=run.len()).rev() {
             let key = &keys[pages - 1];
             if store.has_checkpoint(key)
                 && let Ok((true, pin_ops)) = store.adopt_checkpoint_checked(rs, key)
@@ -312,7 +427,7 @@ where
     if !pin_ops.is_empty()
         && let Err(error) = pin_fn(pin_ops.clone()).await
     {
-        let evicted = is_vm_not_resident(&error);
+        let evicted = not_resident(&error).is_some();
         tracing::debug!(
             %error,
             evicted,
@@ -335,11 +450,7 @@ where
     }
     let pages = pages as u64;
     let mapped = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        let run = kv.cached_run(&keys[..pages as usize]);
-        if run.len() as u64 != pages {
-            return Ok(0);
-        }
-        let mapped = kv.attach_run(ws, &run, pages)?;
+        let mapped = kv.attach_run(ws, run, pages)?;
         if mapped == pages {
             kv.freeze(ws, pages * u64::from(page_size.max(1)))?;
         }
@@ -359,6 +470,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn supply(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
@@ -367,6 +479,7 @@ pub(super) fn supply(
     attach: Attach,
     folds: u64,
     page_size: u32,
+    cached: Option<&[crate::store::kv::page_table::TriePageLocation]>,
 ) -> Supplied {
     use std::sync::atomic::Ordering::Relaxed;
     let held = u64::from(full.lanes[0].kv.held);
@@ -388,7 +501,7 @@ pub(super) fn supply(
         // A pass that may map nothing in looks nothing up.
         let run = match attach {
             Attach::No => Vec::new(),
-            _ => kv.cached_run(&keys),
+            _ => cached.map_or_else(|| kv.cached_run(&keys), <[_]>::to_vec),
         };
         let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
         let mapped = match attach {

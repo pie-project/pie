@@ -44,10 +44,11 @@ fp8.narrow_until = 128
 # trail it by ~4% at full count).
 gemm.live_from = 129
 
-# A dense bf16 projection of 3-16 rows over K up to 2048 may take the turned
-# kernel (over the skinny kernel where the device's measured product times,
-# `[rates] product_ns`, say it is faster): whole 512-byte weight row runs turned
-# through LDS into the matrix core's order (Qwen3.6 at 8 rows, cold weights:
+# A dense bf16 projection of 3-16 rows over K up to 2048 takes the turned
+# kernel, over the skinny kernel too (the two sum K in different orders, so
+# this window states which serves; no load's timing does): whole 512-byte
+# weight row runs turned through LDS into the matrix core's order (Qwen3.6 at
+# 8 rows, cold weights:
 # 12288 x 2048 18.5 us vs hipBLASLt's 23.6, 9216 x 2048 14.6 vs 16.2,
 # 2048 x 512 3.1 vs 4.2; 4 rows 16.7 vs the skinny kernel's 20.5). An lm head
 # keeps it to 32 rows (248320 x 2048: 24-32 rows 260-265 us vs hipBLASLt's

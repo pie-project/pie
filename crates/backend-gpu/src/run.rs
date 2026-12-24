@@ -206,6 +206,10 @@ pub struct FireBindings {
 
     pub patch_grids: Option<Tensor>,
 
+    pub patch_places: Option<Tensor>,
+
+    pub run_segments: Option<Tensor>,
+
     pub mrope_positions: Option<Tensor>,
 
     pub geometry: Vec<CacheGeometry>,
@@ -237,7 +241,7 @@ pub struct FireBindings {
     pub tokens_host: Option<std::sync::Arc<[i32]>>,
 
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, crate::inputs::PackingHandles)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
     pub group_masks: Vec<crate::inputs::GroupMaskHandles>,
     pub inputs: Vec<(u32, Tensor)>,
     pub voxels: Option<crate::inputs::VoxelHandles>,
@@ -262,6 +266,10 @@ pub struct Run<'c, B: GpuApi> {
     handles: &'c Handles<B>,
 
     values: &'c [ValueDecl],
+
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: &'c [bool],
 
     nodes: &'c [Node],
 
@@ -367,6 +375,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             ctx,
             handles,
             values,
+            packing_rowed: &[],
             nodes,
             weights,
             rows,
@@ -703,14 +712,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
         if self.window().gathered.is_some() {
             return self.compacted(id, handle);
         }
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if self.packing_rowed.get(at).copied().unwrap_or(false) {
             return handle;
         }
         match self.span_of(id) {
@@ -901,7 +907,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            // (a text row's last key is its own; the runtime refuses this
+            // backend the pictures that read further)
+            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.rotations,
 
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
 
@@ -946,6 +954,12 @@ impl<'c, B: GpuApi> Run<'c, B> {
             Def::Input(RuntimeInput::ImageGrids) => self.fire.patch_grids.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's image grids, which no lane of it submitted")
             }),
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's patch places, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's run segments, which no lane of it submitted")
+            }),
             Def::Input(RuntimeInput::MropePositions) => {
                 self.fire.mrope_positions.unwrap_or_else(|| {
                     panic!(
@@ -955,7 +969,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 })
             }
             Def::Input(RuntimeInput::RowPermutation { select }) => {
-                self.packing(at, *select).permutation
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .permutation
             }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupOfLane,
@@ -966,26 +981,52 @@ impl<'c, B: GpuApi> Run<'c, B> {
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupIndptr { select },
                 ..
-            }) => self.packing(at, *select).group_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .group_indptr
+            }
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { select, down },
+                ..
+            }) => {
+                let key = poem_exec::fire::PackingKey {
+                    select: *select,
+                    down: Some(*down),
+                };
+                self.packing(at, key).group_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::LaneIndptr { select },
                 ..
-            }) => self.packing(at, *select).lane_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .lane_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::RequestOfToken,
                 ..
             }) if self.fire.geometry.is_empty() => self.fire.tables.request_of_token,
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at).grid,
-            // The seat is as wide as the widest voxel input; each is fed at
-            // its own width.
+            // Each voxel input its own rectangle, as wide as the widest
+            // voxel input row; each read at its own width and element.
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
-                ..
-            }) => Tensor {
-                width: *width,
-                ..self.voxel_seat(at).payload
-            },
+                dtype,
+            }) => {
+                let rows = (self.voxel_seat(at).payloads.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| {
+                        panic!("value {at} reads voxel input {id}, which this fire seats none of")
+                    });
+                Tensor {
+                    width: *width,
+                    dtype: *dtype,
+                    ..rows
+                }
+            }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id),
             Def::Input(RuntimeInput::TokenGrid { .. }) => {
                 self.voxel_seat(at).token_grid.unwrap_or_else(|| {
@@ -1013,6 +1054,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
                     GeomKind::WriteOffset { .. } => seat.write_offset,
                     GeomKind::GroupOfLane
                     | GeomKind::GroupIndptr { .. }
+                    | GeomKind::GroupIndptrAt { .. }
                     | GeomKind::LaneIndptr { .. } => None,
                 };
                 bound.unwrap_or_else(|| {
@@ -1069,8 +1111,8 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
-    fn voxel_seat(&self, at: usize) -> crate::inputs::VoxelHandles {
-        self.fire.voxels.unwrap_or_else(|| {
+    fn voxel_seat(&self, at: usize) -> &crate::inputs::VoxelHandles {
+        self.fire.voxels.as_ref().unwrap_or_else(|| {
             panic!("value {at} reads the voxel axis, and no lane of this fire submitted a clip")
         })
     }
@@ -1086,14 +1128,18 @@ impl<'c, B: GpuApi> Run<'c, B> {
             })
     }
 
-    fn packing(&self, at: usize, select: poem_ir::Selection) -> crate::inputs::PackingHandles {
+    fn packing(
+        &self,
+        at: usize,
+        key: poem_exec::fire::PackingKey,
+    ) -> crate::inputs::PackingHandles {
         self.fire
             .packings
             .iter()
-            .find(|(held, _)| *held == select)
+            .find(|(held, _)| *held == key)
             .map(|(_, packing)| *packing)
             .unwrap_or_else(|| {
-                panic!("value {at} reads a packing of {select:?}, which this fire staged none of")
+                panic!("value {at} reads a packing of {key:?}, which this fire staged none of")
             })
     }
 
@@ -1176,6 +1222,14 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 panic!("value {at} is not a weight, and split-plane banks live in the weight table")
             }
         }
+    }
+
+    /// The packing tables of the trace, and what is made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.packing_rowed = rowed;
+        self
     }
 
     /// This run with the weight cache's row tables and routed experts:
@@ -1290,8 +1344,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             &self.window().gathered,
             &self.values[ids_value.0 as usize].ty,
         ) {
+            // A window counts tokens; routed ids hold `k` routes a token.
             (None, Ty::Tensor { shape, .. }) if shape.first() == Some(&Dim::Tokens) => {
-                self.window().span.row_offset
+                self.window().span.row_offset * ids.width.max(1)
             }
             _ => 0,
         };

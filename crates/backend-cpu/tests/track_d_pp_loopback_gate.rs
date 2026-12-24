@@ -136,6 +136,16 @@ fn track_d_pp3_tp2_loopback_multi_wave_and_p1_bitwise_identity() {
     }
 }
 
+/// The bytes shard `id` states a kv page at, which a budget counts its
+/// pages by (the 2 MiB chunk where its load lays no kv rows).
+fn page_bytes(group: &ShardGroup, id: u32) -> u64 {
+    let bytes = group
+        .facts(id)
+        .and_then(|facts| facts.shard_layout.as_ref())
+        .map_or(0, |layout| layout.page_bytes());
+    if bytes > 0 { bytes } else { 2 << 20 }
+}
+
 #[test]
 fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
     let whole = three_stage_trace("track-d-3stage", false);
@@ -151,7 +161,7 @@ fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
         .unpin_pages(PageKind::Kv, &[12, 13], UnpinMode::Droppable)
         .unwrap();
     group
-        .update_shard_budget(2, Some(2 * 4096), 0.75)
+        .update_shard_budget(2, Some(2 * page_bytes(&group, 2)), 0.75)
         .expect("shrink shard 2 budget");
 
     assert_eq!(group.capacity().effective_capacity_pages(), 2);
@@ -169,7 +179,7 @@ fn track_d_evicted_droppable_recovery_and_transactional_pin_rollback() {
     );
 
     group
-        .update_shard_budget(2, Some(64 * 4096), 0.5)
+        .update_shard_budget(2, Some(64 * page_bytes(&group, 2)), 0.5)
         .expect("restore shard 2 budget");
     group.alloc_pages(PageKind::Kv, &[12]).unwrap();
     group.pin_pages(PageKind::Kv, &[10, 11, 12]).unwrap();

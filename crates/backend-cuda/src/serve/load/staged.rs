@@ -112,9 +112,11 @@ impl Staged {
             // fire has backed yet (`Shell::settle_fit` lifts it). The
             // state's chunks then end where the activation starts, so what
             // a rung lends and what lies under it are one span.
-            shell
-                .pools
-                .fit_to_state_whole(shell.bodies_hold(), shell.held_for_fires, &resident)?
+            shell.pools.fit_to_state_whole(
+                shell.late_bodies_hold(),
+                shell.held_for_fires,
+                &resident,
+            )?
         } else {
             // Everything the load puts on the device is there, its bodies
             // among it: the pool is what the card has left, and the range

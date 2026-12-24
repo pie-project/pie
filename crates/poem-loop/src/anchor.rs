@@ -52,7 +52,7 @@ use dtype::Dtype;
 
 use crate::interp::{self, Arg, InterpError};
 use crate::region::{Op, Region, RegionError, Shape, ValueId};
-use crate::skeleton::{round_bf16, round_e4m3};
+use crate::skeleton::{round_bf16, round_e4m3, round_f16};
 
 /// The widest group of a product tile's columns an epilogue combines
 /// within: a head, which a skeleton holds whole (a contraction skeleton's
@@ -936,6 +936,7 @@ pub fn eval(
     let round = |x: f32| match c.acc {
         None => Ok(x),
         Some(Dtype::Bf16) => Ok(round_bf16(x)),
+        Some(Dtype::F16) => Ok(round_f16(x)),
         Some(other) => Err(EvalError::Rounding(other)),
     };
     // Each part's products, `m x n`, summed over `k` in f64.

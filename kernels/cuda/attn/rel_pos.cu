@@ -3,7 +3,8 @@
 
 // `attn.rel_pos`: Transformer-XL relative-position attention within each clip
 // of a voxel grid, all heads in one (NeMo's RelPositionMultiHeadAttention).
-// Three passes over a scratch of two `[2·rows − 1, C]` f32 tables:
+// Three passes over a scratch of two `[2·reach − 1, C]` f32 tables, `reach` the
+// farthest a key lies from its query (a clip's rows, or a chunked window's):
 //   1. `sinusoids`: P(r), r = rows − 1 − t, interleaved [sin(r·f_m), cos(r·f_m)];
 //   2. `project`:   R(r) = rel_k · P(r) (rel_k bf16 `[C, C]`, out by in);
 //   3. `attention`: one warp a (row, head), scoring key j as
@@ -31,8 +32,8 @@ __global__ void sinusoids(float* __restrict__ pe, int span, int c, float base)
     }
 }
 
-// out[t, o] = Σ_i w[o, i] · pe[t, i]: a 64 × 64 tile a block, 16 × 16 threads
-// each holding 4 × 4.
+// out[t, o] = Σ_i w[o, i] · pe[t, i]: a 64 × 64 tile a block (t along x, whose
+// grid holds a long table's tiles), 16 × 16 threads each holding 4 × 4.
 constexpr int TILE = 64;
 constexpr int KT = 16;
 
@@ -47,8 +48,8 @@ __global__ __launch_bounds__(256) void project(
     __shared__ float b_s[KT][TILE + 4];
     const int tx = threadIdx.x & 15;
     const int ty = threadIdx.x >> 4;
-    const int t0 = blockIdx.y * TILE;
-    const int o0 = blockIdx.x * TILE;
+    const int t0 = blockIdx.x * TILE;
+    const int o0 = blockIdx.y * TILE;
     float acc[4][4] = {};
     for (int k0 = 0; k0 < c; k0 += KT) {
         for (int e = threadIdx.x; e < KT * TILE; e += 256) {
@@ -89,7 +90,7 @@ __global__ __launch_bounds__(256) void project(
 }
 
 // One warp a (row, head): lane l holds the head's columns l, l + 32, ….
-// `rel` is `project`'s table, its zero distance at row `rows − 1`.
+// `rel` is `project`'s table, its zero distance at row `reach − 1`.
 template <int DPL>
 __global__ __launch_bounds__(128) void attention(
     const bf16* __restrict__ q,
@@ -102,6 +103,7 @@ __global__ __launch_bounds__(128) void attention(
     bf16* __restrict__ y,
     int lanes,
     int rows,
+    int reach,
     int heads,
     int chunk,
     int left,
@@ -148,7 +150,7 @@ __global__ __launch_bounds__(128) void attention(
     float l = 0.f;
     for (int j = begin; j < end; ++j) {
         const bf16* kr = k + static_cast<size_t>(j) * c + col;
-        const float* pr = rel + static_cast<size_t>(rows - 1 - (r - j)) * c + col;
+        const float* pr = rel + static_cast<size_t>(reach - 1 - (r - j)) * c + col;
         float s = 0.f;
 #pragma unroll
         for (int e = 0; e < DPL; ++e) {

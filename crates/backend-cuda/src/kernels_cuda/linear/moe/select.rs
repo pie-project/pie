@@ -709,10 +709,11 @@ pub fn matmul_select_quant(
     experts: ExpertTable,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
-    match biases {
-        None => matmul_select_mxfp4(ctx, OP, x, codes, scales, None, routes, y, seat, experts),
-        Some(biases) => {
-            matmul_select_mlxu4(ctx, OP, x, codes, scales, biases, routes, y, seat, experts)
-        }
+    if codes.dtype == Dtype::U8 && biases.is_none() {
+        return matmul_select_mxfp4(ctx, OP, x, codes, scales, None, routes, y, seat, experts);
     }
+    let (offset, factor) = crate::kernels_cuda::linear::affine::form_of(OP, codes)?;
+    matmul_select_mlxu4(
+        ctx, OP, x, codes, scales, offset, biases, factor, routes, y, seat, experts,
+    )
 }

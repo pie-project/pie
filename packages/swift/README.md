@@ -25,7 +25,7 @@ struct Prompt: Encodable { let prompt: String }
 var configuration = PieServer.Configuration()
 configuration.arch = "qwen35.poem"
 configuration.args = ["size": "d0p8b"]
-configuration.routes = ["/": .init(driver: "chatml.wasm", args: ["format": "qwen35"])]
+configuration.routes = ["/": .init(driver: "chatml.wasm")]
 
 let model = Bundle.main.url(forResource: "qwen35-0.8b", withExtension: "zt")!
 let server = try await PieServer.start(model: model, configuration: configuration, languages: [.python])

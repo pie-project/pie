@@ -2,42 +2,29 @@
 
 use super::*;
 use crate::kernels_cuda::jit::kernel;
+use crate::kernels_cuda::ssm_walk::{GdnDevice, GdnShape, GdnWalk, SCAN_BV, scan_smem_at};
 
 const GDN_CHUNK: &str = "ssm/gdn_chunk.cu";
 
 const GDN_CHUNK_SM80: &str = "ssm/gdn_chunk_sm80.cu";
 
-/// The value columns one block of the chunked scan carries: half a head,
-/// so a lone long request still spreads over twice its heads' blocks. A
-/// captured fire states its bucket's lanes, not the live ones, so the width
-/// cannot follow the batch.
-const SCAN_BV: u32 = 64;
-
-/// A quarter head a block, where a block cannot hold half a head's scan
-/// (99 KiB: an RTX 30/40/50, an A40, an L4, a DGX Spark).
-const SCAN_BV_NARROW: u32 = 32;
-
-/// The shared memory one block of the chunked scan holds at key width
-/// `k_dim` and `bv` value columns: its prep is smaller.
-const fn scan_smem_at(k_dim: u32, bv: u32) -> u32 {
-    const CH: u32 = 64;
-    const LD: u32 = 136;
-    const LDC: u32 = 72;
-    let ldv = bv + 8;
-    (3 * CH * LD + CH * ldv + CH * LDC + k_dim * ldv + 2 * CH * ldv) * 2 + 2 * CH * FLOAT
-}
-
-/// The value columns a 128-wide prefill's two-launch scan takes a block,
-/// where the profile turns the scan on and this device's blocks can opt
-/// into its shared memory at half a head, else a quarter.
-fn fused_scan(ctx: &Ctx, k_dim: u32) -> Option<u32> {
-    if !ctx.tuning().ssm_gdn_fused_scan() {
-        return None;
+/// What of this device decides the walk a chunked gated-delta fire takes
+/// ([`GdnDevice::walk`]): whether it runs the tcgen05 walk, whether its
+/// tuning takes the two-launch scan and the shared memory a block opts
+/// into, and the most rows a fire scans in order.
+#[must_use]
+pub fn gdn_device(ctx: &Ctx) -> GdnDevice {
+    let tuning = ctx.tuning();
+    #[cfg(feature = "cuda")]
+    let tc5 = crate::kernels_cuda::linear::gemm_sm100::supported() && tuning.ssm_gdn_tc5();
+    #[cfg(not(feature = "cuda"))]
+    let tc5 = false;
+    GdnDevice {
+        tc5,
+        fused: tuning.ssm_gdn_fused_scan(),
+        smem_optin: ctx.smem_per_block_optin(),
+        scan_until: tuning.ssm_gdn_scan_until(),
     }
-    let cap = ctx.smem_per_block_optin()?;
-    [SCAN_BV, SCAN_BV_NARROW]
-        .into_iter()
-        .find(|&bv| cap >= scan_smem_at(k_dim, bv))
 }
 
 /// Whether a prefill of the gated delta rule at key width `k_dim` lands its
@@ -45,7 +32,7 @@ fn fused_scan(ctx: &Ctx, k_dim: u32) -> Option<u32> {
 /// seat them, the wmma launches and the tcgen05 walk do not.
 #[must_use]
 pub fn gdn_lands_snapshots(ctx: &Ctx, k_dim: u32) -> bool {
-    k_dim == 128 && fused_scan(ctx, k_dim).is_some()
+    k_dim == 128 && gdn_device(ctx).fused_scan(k_dim).is_some()
 }
 
 /// `pie::ssm::sm100::Params`, field for field.
@@ -81,22 +68,14 @@ fn gated_delta_chunked_tc5(
     state: &RecurrentPool,
     y: &mut Tensor,
 ) -> Result<bool, Error> {
-    use crate::kernels_cuda::linear::gemm_sm100::{Map, encode, supported};
+    use crate::kernels_cuda::linear::gemm_sm100::{Map, encode};
     use cudarc::driver::sys as dr;
     const GDN_CHUNK_SM100: &str = "ssm/gdn_chunk_sm100.cu";
     /// `pie::ssm::sm100::smem_bytes()`.
     const SMEM: u32 = 213_504 + 1024;
-    if !(supported()
-        && ctx.tuning().ssm_gdn_tc5()
-        && shape.k_dim == 128
-        && shape.v_dim == 128
-        && shape.v_heads.is_multiple_of(shape.k_heads.max(1))
-        && (shape.conv_dim * 2).is_multiple_of(16)
-        && aligned16(qkv.data.ptr)
-        && aligned16(y.ptr)
-        && state.slot_stride_elems > 0
-        && state.snapshots.count == 0)
-    {
+    // (asked only where [`GdnDevice::walk`] takes it: the device, the
+    // widths and the snapshots decided; what is left is the fire's own)
+    if !(aligned16(qkv.data.ptr) && aligned16(y.ptr) && state.slot_stride_elems > 0) {
         return Ok(false);
     }
     let lanes = requests(op, qkv)?;
@@ -187,8 +166,7 @@ fn gated_delta_chunked_fla(
     seated(op, state, "ssm_gdn_chunk", true, true, true)?;
     let rows = state.rows(op, state.slab, state.slot_stride_elems, shape.v_heads)?;
     let (k_dim, v_dim, v_heads, k_heads) = (shape.k_dim, shape.v_dim, shape.v_heads, shape.k_heads);
-    // A snapshot cuts a lane's chunk where it lands: one more chunk slot each.
-    let slots = shape.n.div_ceil(CH) + lanes + state.snapshots.count;
+    let slots = crate::kernels_cuda::ssm_slots::chunk_slots(shape.n, lanes, state.snapshots.count);
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
     let padded = Delta {
         n: shape.n + CH,
@@ -574,17 +552,29 @@ fn gated_delta_chunked_inner(
     dtype_dispatch!(OP, qkv.data.dtype, { Bf16 => () });
     debug_assert_eq!(gates.dtype, Dtype::F32, "`{OP}` reads an f32 decay row");
     // A short fire (a verify, a fold) scans its rows in order instead.
-    let scan = eval_tail || y.rows <= ctx.tuning().ssm_gdn_scan_until();
+    let device = gdn_device(ctx);
+    let scanned = eval_tail || SERIAL_SCAN.with(core::cell::Cell::get);
+    let (fire_rows, snapshots) = (y.rows, state.snapshots.count > 0);
+    let walk_of = |device: GdnDevice| {
+        device.walk(
+            fire_rows,
+            GdnShape {
+                k_heads,
+                v_heads,
+                k_dim,
+                v_dim,
+            },
+            scanned,
+            snapshots,
+        )
+    };
     if y.dtype == Dtype::Bf16 {
         // Narrowed for its gated norm: the tcgen05 walk lands bf16 itself;
         // any other walk lands f32 in a plane, cast after.
         let wide_y = Tensor::new(y.ptr, y.rows, y.width, Dtype::F32);
         let shape = Delta::of(OP, qkv.data, gates, &wide_y, k_heads, v_heads, k_dim, v_dim)?;
         #[cfg(feature = "cuda")]
-        if k_dim == 128
-            && v_dim == 128
-            && !SERIAL_SCAN.with(core::cell::Cell::get)
-            && !scan
+        if walk_of(device) == GdnWalk::Tc5
             && gated_delta_chunked_tc5(ctx, OP, &shape, qkv, gates, state, y)?
         {
             return Ok(());
@@ -612,17 +602,19 @@ fn gated_delta_chunked_inner(
     let shape = Delta::of(OP, qkv.data, gates, y, k_heads, v_heads, k_dim, v_dim)?;
     let lanes = requests(OP, qkv)?;
     let rows = state.rows(OP, state.slab, state.slot_stride_elems, v_heads)?;
-    let wide =
-        k_dim == BK_MAX_FLA && v_dim == BV_FLA && !SERIAL_SCAN.with(core::cell::Cell::get) && !scan;
-    #[cfg(feature = "cuda")]
-    if wide && gated_delta_chunked_tc5(ctx, OP, &shape, qkv, gates, state, y)? {
-        return Ok(());
-    }
-    let scan_bv = if wide { fused_scan(ctx, k_dim) } else { None };
-    let fused = scan_bv.is_some();
-    if let Some(bv) = scan_bv
-        && shape.conv_dim.is_multiple_of(8)
-        && (k_heads * k_dim).is_multiple_of(8)
+    let walk = match walk_of(device) {
+        #[cfg(feature = "cuda")]
+        GdnWalk::Tc5 if gated_delta_chunked_tc5(ctx, OP, &shape, qkv, gates, state, y)? => {
+            return Ok(());
+        }
+        // (a fire the tcgen05 walk declines walks as a device without it)
+        GdnWalk::Tc5 => walk_of(GdnDevice {
+            tc5: false,
+            ..device
+        }),
+        walk => walk,
+    };
+    if let GdnWalk::Fused(bv) = walk
         && rows.keeps(8)
         && [qkv.data.ptr, y.ptr, state.slab.ptr]
             .iter()
@@ -632,7 +624,7 @@ fn gated_delta_chunked_inner(
     }
     let staged = shape.stage(ctx, OP, qkv.data, gates, StagePlanes::Chunk)?;
     let [snap, snap_rows, snap_slots] = state.snapshots.args();
-    if wide && !fused {
+    if walk == GdnWalk::Split {
         return gated_delta_chunked_split(ctx, OP, &shape, &staged, qkv, state, y);
     }
     if k_dim <= BK_MAX_FLA && v_dim.is_multiple_of(32) && state.fused_decay {
@@ -804,17 +796,211 @@ fn gated_delta_chunked_inner(
     )
 }
 
-#[cfg(test)]
+/// The scratch planes a gated-delta recurrence over at most `n` rows of
+/// `lanes` lanes lays on `device`, by name, each at the most any fire of
+/// it asks: the walk a fire of `n` rows takes ([`GdnDevice::walk`]), and
+/// the staged scan of a fire short enough to scan in order (at most the
+/// device's [`GdnDevice::scan_until`] rows) where that is another; a
+/// step's staged planes (a fire of a row a lane, `lanes` rows at most)
+/// where its widths do not walk it fused; the wide f32 landing of a walk
+/// whose output is held bf16 (`narrowed`) where it lands f32. What its
+/// dispatch states, so what a voxel fit counts beside the slabs a fire's
+/// walk lays. A fire lands at most `snapshots` snapshot rows.
+#[must_use]
+pub(crate) fn stated_scratch(
+    n: u32,
+    lanes: u32,
+    snapshots: u32,
+    shape: GdnShape,
+    device: GdnDevice,
+    narrowed: bool,
+) -> Vec<(&'static str, u64)> {
+    const CH: u64 = 64;
+    const F32: u64 = FLOAT as u64;
+    let GdnShape {
+        k_heads,
+        v_heads,
+        k_dim,
+        v_dim,
+    } = shape;
+    let (kh, vh, kd, vd) = (
+        u64::from(k_heads),
+        u64::from(v_heads),
+        u64::from(k_dim),
+        u64::from(v_dim),
+    );
+    let staged = |planes: StagePlanes, n: u64| {
+        let (qk, v, gates) = planes.names();
+        [
+            (qk, 2 * n * kh * kd * F32),
+            (v, n * vh * vd * F32),
+            (gates, 2 * n * vh * F32),
+        ]
+    };
+    // A walk's planes at `rows` rows: what it lays of its own, and the wide
+    // landing of an output held bf16, where it lands f32.
+    let walked = |walk: GdnWalk, rows: u32| -> Vec<(&'static str, u64)> {
+        let slots = |snapshots| {
+            u64::from(crate::kernels_cuda::ssm_slots::chunk_slots(
+                rows, lanes, snapshots,
+            ))
+        };
+        let n = u64::from(rows);
+        let padded = n + CH;
+        let mut planes: Vec<(&'static str, u64)> = match walk {
+            GdnWalk::Tc5 => Vec::new(),
+            GdnWalk::Fused(_) => vec![
+                ("attn.ssm_gdn_chunk_gcum", padded * vh * F32),
+                ("attn.ssm_gdn_chunk_qn", padded * kh * kd * 2),
+                ("attn.ssm_gdn_chunk_kn", padded * kh * kd * 2),
+                ("attn.ssm_gdn_chunk_w", padded * vh * kd * 2),
+                ("attn.ssm_gdn_chunk_u", padded * vh * vd * 2),
+                ("attn.ssm_gdn_chunk_p", slots(snapshots) * vh * CH * CH * 2),
+            ],
+            // (it refuses a fire landing snapshots: its slots are the rows')
+            GdnWalk::Split => (staged(StagePlanes::Chunk, n).into_iter())
+                .chain([
+                    ("attn.ssm_gdn_chunk_gcum", n * vh * F32),
+                    ("attn.ssm_gdn_chunk_qb", padded * kh * kd * 2),
+                    ("attn.ssm_gdn_chunk_kb", padded * kh * kd * 2),
+                    ("attn.ssm_gdn_chunk_kt", slots(0) * kh * kd * CH * 2),
+                    ("attn.ssm_gdn_chunk_w", padded * vh * kd * 2),
+                    ("attn.ssm_gdn_chunk_u", padded * vh * vd * 2),
+                    ("attn.ssm_gdn_chunk_vnt", slots(0) * vh * vd * CH * 2),
+                    ("attn.ssm_gdn_chunk_hct", slots(0) * vh * vd * kd * 2),
+                ])
+                .collect(),
+            GdnWalk::Staged => (staged(StagePlanes::Chunk, n).into_iter())
+                .chain(
+                    shape
+                        .repeats_keys()
+                        .then_some(("attn.ssm_gdn_chunk_repeat", 2 * n * vh * kd * F32)),
+                )
+                .collect(),
+        };
+        if narrowed && walk != GdnWalk::Tc5 {
+            planes.push(("attn.ssm_gdn_wide_out", 2 * n * vh * vd * F32));
+        }
+        planes
+    };
+    let short = n.min(device.scan_until);
+    let mut planes = walked(device.walk(n, shape, false, snapshots > 0), n);
+    if short > 0 {
+        planes.extend(walked(GdnWalk::Staged, short));
+    }
+    if !shape.steps_fused() {
+        planes.extend(staged(StagePlanes::Step, u64::from(n.min(lanes))));
+    }
+    // each name at the most any fire asks of it
+    let mut most: Vec<(&'static str, u64)> = Vec::new();
+    for (name, bytes) in planes {
+        match most.iter_mut().find(|(at, _)| *at == name) {
+            Some((_, at)) => *at = (*at).max(bytes),
+            None => most.push((name, bytes)),
+        }
+    }
+    most
+}
+
+#[cfg(all(test, feature = "cuda", feature = "device"))]
 mod tests {
     use super::*;
 
-    /// A B200 or H100 block opts into 227 KiB, an A100 into 163 KiB; an
-    /// RTX 30/40/50 or a DGX Spark into 99 KiB, short of the scan.
+    /// A chunked gated-delta fire on this card lays, by name, what the
+    /// ledger counts of it ([`stated_scratch`] on [`gdn_device`]): a size-
+    /// only walk of a fire of `n` rows and of a fire short enough to scan in
+    /// order (its lanes no more than its rows), each slab at the most either
+    /// asks. A speech trunk's widths (16 key heads, 32 value heads, 128
+    /// wide), and an extended run of 77936 rows of 512 lanes among them; its output f32, and
+    /// bf16 as a load narrowing it holds it.
     #[test]
-    fn the_scan_fits_a_datacenter_block_and_not_a_99_kib_one() {
-        assert!(scan_smem_at(128, SCAN_BV) <= 232_448);
-        assert!(scan_smem_at(128, SCAN_BV) <= 166_912);
-        assert!(scan_smem_at(128, SCAN_BV) > 101_376);
-        assert!(scan_smem_at(128, SCAN_BV_NARROW) <= 101_376);
+    #[ignore = "it walks a fire on a CUDA card: run it with `--ignored` where one is"]
+    fn a_scan_lays_what_its_ledger_counts_on_this_card() {
+        let mut device = crate::device::Context::bind(0, None).expect("a device context");
+        let (major, minor) = device.capability();
+        let measured = crate::chip::facts(
+            u32::try_from(major).unwrap_or(0),
+            u32::try_from(minor).unwrap_or(0),
+            device.device().num_sm,
+        );
+        let keys = crate::stored::Keys::of(0, device.name());
+        let (chip, _) = crate::chip::resolve_keyed(device.name(), &measured, None, &keys);
+        device.set_tuning(crate::kernels_cuda::tuning::Tuning::of(&chip));
+        let ctx = device.ctx();
+        let shape = GdnShape {
+            k_heads: 16,
+            v_heads: 32,
+            k_dim: 128,
+            v_dim: 128,
+        };
+        let conv = 2 * shape.k_heads * shape.k_dim + shape.v_heads * shape.v_dim;
+        let gdn = gdn_device(ctx);
+        // A size-only walk of a fire of `rows` rows over `lanes` lanes: what
+        // it lays, by name.
+        let walk = |rows: u32, lanes: u32, out: Dtype| {
+            let pool = RecurrentPool {
+                slab: Tensor::new(
+                    0,
+                    lanes,
+                    shape.v_heads * shape.k_dim * shape.v_dim,
+                    Dtype::Bf16,
+                ),
+                slot_ids: Tensor::new(0, lanes, 1, Dtype::I32),
+                slot_stride_elems: i64::from(shape.v_heads * shape.k_dim * shape.v_dim),
+                conv_slab: Tensor::ABSENT,
+                conv_stride: 0,
+                write_state: true,
+                write_state_mask: Tensor::ABSENT,
+                commit_len: Tensor::ABSENT,
+                begin_at: Tensor::ABSENT,
+                fused_decay: false,
+                segments: crate::kernels_cuda::Segments::ONE,
+                snapshots: crate::kernels_cuda::Snapshots::NONE,
+            };
+            crate::sizing::begin();
+            gated_delta_chunked(
+                ctx,
+                RaggedTensor {
+                    data: Tensor::new(0, rows, conv, Dtype::Bf16),
+                    indptr: Tensor::new(0, lanes + 1, 1, Dtype::I32),
+                },
+                Tensor::ABSENT,
+                Tensor::new(0, rows, 2 * shape.v_heads, Dtype::F32),
+                &pool,
+                shape.k_heads,
+                shape.v_heads,
+                shape.k_dim,
+                shape.v_dim,
+                &mut Tensor::new(0, rows, shape.v_heads * shape.v_dim, out),
+            )
+            .expect("a size-only walk lays its planes");
+            crate::sizing::end().slabs
+        };
+        for (rows, lanes, out) in [
+            (77_936, 512, Dtype::F32),
+            (77_936, 512, Dtype::Bf16),
+            (4096, 4, Dtype::F32),
+            (24, 4, Dtype::F32),
+        ] {
+            // (a fire short enough to scan in order: a row a lane at most)
+            let short = rows.min(gdn.scan_until).max(1);
+            let mut laid = std::collections::BTreeMap::<&str, u64>::new();
+            for (name, bytes) in
+                walk(rows, lanes, out)
+                    .into_iter()
+                    .chain(walk(short, short.min(lanes), out))
+            {
+                let most = laid.entry(name).or_insert(0);
+                *most = (*most).max(u64::try_from(bytes).unwrap_or(u64::MAX));
+            }
+            let counted: std::collections::BTreeMap<&str, u64> =
+                stated_scratch(rows, lanes, 0, shape, gdn, out == Dtype::Bf16)
+                    .into_iter()
+                    .collect();
+            assert_eq!(
+                laid, counted,
+                "{rows} rows of {lanes} lanes, {out:?} out, on {gdn:?}"
+            );
+        }
     }
 }

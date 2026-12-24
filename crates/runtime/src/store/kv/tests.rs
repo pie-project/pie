@@ -201,6 +201,36 @@ fn kept_and_gone(store: &mut KvStore, seed: u32, pages: u64, owner: ProcessId) -
     tokens
 }
 
+/// Conversations that open with one template page and each sealed their own
+/// copy of it, as a model resumed from checkpoints of its state alone does:
+/// every one still kept is found whole, however many came after it, and
+/// one dropped is found no more.
+#[test]
+fn every_kept_prefix_is_found_past_a_page_all_share() {
+    let mut store = KvStore::new(64, h(43));
+    let conversation = |seed: u32| [prompt(1, 1), prompt(100 + seed, 2)].concat();
+    for seed in 0..10 {
+        sealed_and_gone(
+            &mut store,
+            &conversation(seed),
+            ProcessId::from_u128(u128::from(seed) + 1),
+        );
+    }
+    for seed in 0..10 {
+        assert_eq!(on_device(&mut store, &conversation(seed)), 3, "{seed}");
+    }
+    // One that leaves a kept run partway is found as far as it agrees.
+    let branched = [&conversation(4)[..32], &prompt(200, 1)].concat();
+    assert_eq!(on_device(&mut store, &branched), 2);
+
+    let kept = store.cached_working_sets().len();
+    assert!(store.reclaim_cache(3, floor) >= 3);
+    assert!(store.cached_working_sets().len() < kept);
+    let found = |store: &mut KvStore, seed| on_device(store, &conversation(seed));
+    assert!(found(&mut store, 0) < 3, "the oldest was dropped");
+    assert_eq!(found(&mut store, 9), 3);
+}
+
 fn on_device(store: &mut KvStore, tokens: &[u32]) -> usize {
     let probe = store.create_shared_working_set();
     let keys = keys_ahead(store, probe, 0, tokens);

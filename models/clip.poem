@@ -10,13 +10,19 @@
 # hold them. The encoders' projections are the group `proj`; the token
 # table (`table`) and both output projections (`head`) are held at the
 # compute dtype whatever the import's target. Its kv rows are kept at the
-# deployment's kv dtype. It is given pixels; it states no media.
+# deployment's kv dtype.
+#
+# `vision` takes a picture as its lane's clip, handed in [-1, 1] and
+# normalized as the release's processor normalizes it: its rows are the
+# picture's patches, then the class token's row it makes (`patches_plus`),
+# whose output is the lane's. Its `meta` states how a picture is sized, as
+# the release's processor sizes it, and the rows a picture takes.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "conv3d", "layernorm")
-load("./lib/norm.poem", "l2_normalize")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/norm.poem", "l2_normalize", "pixels_normalized")
+load("./lib/sizes.poem", "amended", "published", "sized")
 
 # CLIP's tokenizer: byte-level BPE over a lowercased, NFC-normalized text,
 # its whitespace runs collapsed, each word's last piece marked `</w>`; split
@@ -34,6 +40,10 @@ TOKENIZER = tokenizer.byte_bpe(
     # Its post-processor wraps a text as `<|startoftext|> … <|endoftext|>`.
     roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
+
+# The release's normalization of a picture's channels, each in [0, 1].
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
 
 def clip_text_layer(c):
     dim = c.t_hidden
@@ -90,12 +100,8 @@ def vision_patch_stem(c):
         proj = conv3d(3, c.v_hidden, c.patch * c.patch, dtype.bf16, bias = False),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y, grid = s.proj(x, grid, shape_p)
-        output("patches", y, grid = grid)
-        return y
+    def forward(s, x, grid):
+        return s.proj(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_p)
 
     return module(s, forward)
 
@@ -132,8 +138,10 @@ def clip_vision_layer(c):
     return module(s, forward)
 
 def clip_vision_encoder(c, n_layers):
-    max_pos = 1 + c.grid_side * c.grid_side
+    patches = c.grid_side * c.grid_side
+    max_pos = 1 + patches
     s = struct(
+        stem = vision_patch_stem(c),
         class_embed = weight([c.v_hidden]),
         pos_embed = weight([max_pos, c.v_hidden]),
         pre_ln = layernorm(c.v_hidden, eps = c.eps),
@@ -144,16 +152,29 @@ def clip_vision_encoder(c, n_layers):
 
     def forward(s, arm):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = arm.input("patches", dtype.bf16, "row", c.v_hidden)
-        pos = arm.positions()
-        is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
+
+        # A lane's clip is its picture, of its position table's grid alone
+        # (one of another size is refused, though it cut into as many
+        # patches); its rows the picture's patches, in order, then the class
+        # token's row, at the table's first position (each patch at its own
+        # past it).
+        tgrid = arm.token_grid([1, c.patch, c.patch])
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1, patches = patches), grid = [side, side])
+        v, vgrid = s.stem(x, arm.grid())
+        y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        is_patch = gh.ge(1.0)
         cls_row = (fill_like(y, 0.0) + s.class_embed).cast(y.dtype)
-        y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
+        y = is_patch.select(y.cast(dtype.f32), cls_row.cast(dtype.f32)).cast(y.dtype)
+        pos = is_patch.select(row * gw + col + 1.0, fill_like(row, 0.0)).cast(dtype.i32)
         y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y)
         y = s.pre_ln(y)
         for layer in s.layers:
             y = layer(y, g)
-        x = ops.gather.rows(s.post_ln(y), arm.readout_rows())
+        rows = ops.gather.pack_rows(s.post_ln(y), g.perm)
+        x = ops.gather.segment_pool(rows, g.csr, "last").cast(y.dtype)
         out = l2_normalize(s.visual_proj(x))
         output("embeddings", out)
         return out
@@ -170,24 +191,39 @@ def clip(c, layers = None):
     s = struct(
         text = clip_text_encoder(c, layers or c.t_layers),
         vision = clip_vision_encoder(c, layers or c.v_layers),
-        vision_stem = vision_patch_stem(c),
         tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "vision", "vision.patch"])
+        switch("reading", ["text", "vision"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         s.text(reading("text"))
         s.vision(reading("vision"))
-        s.vision_stem(reading("vision.patch"))
 
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
+
+    # The context it serves: the rows of the text encoder's position table,
+    # past which the release refuses a text.
+    # How a picture is sized: scaled, aspect kept, to the release's side,
+    # then that square cut from its center (bicubic, as the processor
+    # resamples); `vision` makes the class token's row past its patches.
+    meta = {
+        "context": c.max_pos,
+        "image": {
+            "resize": {"shortest_edge": c.image_size},
+            "crop": {"height": c.image_size, "width": c.image_size},
+            "filter": "bicubic",
+            "patch": c.patch,
+            "plus": 1,
+        },
+    }
 
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = published(c, meta),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -243,7 +279,15 @@ def config(size = "vit_base_patch32", layers = None, kv_dtype = None, **override
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("CLIP", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized(
+        "CLIP",
+        SIZES,
+        size,
+        layers = layers,
+        kv_dtype = kv_dtype,
+        overrides = overrides,
+        format = "clip",
+    )
 
 def model(size = "vit_base_patch32", layers = None, kv_dtype = None, **overrides):
     """CLIP of the size `size` names (`SIZES`), `layers` deep where it

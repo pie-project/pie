@@ -93,7 +93,8 @@ pub(super) fn synthetic_verify_readout(
 #[derive(Clone)]
 struct SyntheticVoxels {
     clips: Vec<[u32; 3]>,
-    payload: Vec<u8>,
+    /// Each voxel input the lane's class reads, and its rows.
+    payloads: Vec<(u32, Vec<u8>)>,
 }
 
 #[derive(Clone)]
@@ -173,10 +174,8 @@ pub(super) struct Arming {
     /// The compositions given back for the allowance: stated eager after
     /// arming, by name.
     given_back: Vec<(u32, BodySynth, Treatment)>,
-    /// The bytes of the captures given back: room the pool's spare does not
-    /// show again (the driver keeps what it backed), which the next capture
-    /// takes.
-    freed: u64,
+    /// The most a body captured so far weighs.
+    largest: u64,
     peer_stopped: bool,
     unit_margin: u64,
     /// The bodies' allowance is a record's measurement
@@ -445,13 +444,37 @@ impl Shell {
     }
 
     fn size_arming_walk(&mut self, both: bool) -> Result<Option<crate::sizing::Footprint>> {
-        let targets = self
-            .lattice_targets()
-            .map_or_else(Vec::new, |lattice| lattice.targets);
+        let lattice = self.lattice_targets();
+        if self.voxels.is_some()
+            && let Some(lattice) = &lattice
+        {
+            // A voxel load's slabs are laid at the rows of the fires walked
+            // here: what a fire past the widest asks, no walk sized.
+            tracing::info!(
+                "size-only walk: {} fire(s), the widest {} rows, of a lattice whose top is {:?}; \
+                 {} key(s) no synthetic fire reaches{}",
+                lattice.targets.len(),
+                lattice
+                    .targets
+                    .iter()
+                    .map(|&(bucket, ..)| bucket)
+                    .max()
+                    .unwrap_or(0),
+                lattice.top,
+                lattice.unfireable.len(),
+                lattice
+                    .unfireable
+                    .first()
+                    .map_or_else(String::new, |first| format!(", e.g. {first}")),
+            );
+        }
+        let targets = lattice.map_or_else(Vec::new, |lattice| lattice.targets);
         if targets.is_empty() && self.voxels.is_none() {
             return Ok(None);
         }
         crate::sizing::begin();
+        #[cfg(not(feature = "rocm"))]
+        crate::sizing::fire_rows(targets.iter().map(|&(bucket, ..)| bucket));
         let mut walked = Ok(());
         for streamed in [false, true] {
             if streamed && !both {
@@ -545,6 +568,7 @@ impl Shell {
         #[cfg(not(feature = "rocm"))]
         if !fp.kernels.is_empty() || !fp.calls.is_empty() {
             crate::kernels_cuda::sizing::validate_footprint(&fp)?;
+            crate::kernels_cuda::sizing::reserve_local(&fp, true)?;
         }
         #[cfg(feature = "rocm")]
         let _ = fp;
@@ -863,24 +887,32 @@ impl Shell {
             if self.landing[class].is_empty() {
                 continue;
             }
-            // Each class feeds the voxel input it reads, at that input's width.
-            let Some(row_bytes) = self.voxel_row_bytes(class) else {
+            // Each class feeds every voxel input it reads, each at its own
+            // width and element.
+            let inputs = self.voxel_inputs_of(class);
+            if inputs.is_empty() {
                 continue;
-            };
+            }
             let Some((boxes, rows)) = self
                 .seat_patches(class)
                 .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
             else {
                 continue;
             };
-            let payload = vec![0u8; (u64::from(rows) * row_bytes) as usize];
+            let payloads: Vec<Vec<u8>> = (inputs.iter())
+                .map(|input| vec![0u8; (u64::from(rows) * input.row_bytes()) as usize])
+                .collect();
             let owned = self.synthetic_lanes_with(&[(class, 1)], &[]);
             let seated = Self::seated(&owned);
-            let shot = [crate::voxels::Clips {
-                lane: 0,
-                clips: &boxes,
-                payload: &payload,
-            }];
+            let shot: Vec<crate::voxels::Clips<'_>> = (inputs.iter())
+                .zip(&payloads)
+                .map(|(input, payload)| crate::voxels::Clips {
+                    lane: 0,
+                    clips: &boxes,
+                    payload,
+                    input: input.id,
+                })
+                .collect();
             self.arming = true;
             let fired = self
                 .fire_voxels(&seated, &shot)
@@ -975,7 +1007,7 @@ impl Shell {
             starved: None,
             held: Vec::new(),
             given_back: Vec::new(),
-            freed: 0,
+            largest: 0,
             peer_stopped: false,
             unit_margin: self.pools.arming_margin_bytes(),
             from_record: self.bodies_from_record || self.rearming,
@@ -1163,6 +1195,22 @@ impl Shell {
         )
     }
 
+    /// Whether the card has room to capture another body: at the price of the
+    /// most one took so far, and no less than twice what they take on
+    /// average. A body lies outside the pool, in what the device shows free,
+    /// past the driver's floor (what it allocates after arming, a guest
+    /// program's modules, comes out of it) and what the widest fire's rows
+    /// still take beside weights held whole. An allowance from a record is a
+    /// measurement, and is not priced.
+    fn seats_capture(&self, st: &Arming) -> Result<bool> {
+        let spent = self.cache.body_stats().census;
+        let average = (spent.bytes / spent.bodies.max(1)) as u64;
+        let kept = crate::device::elastic::safety_floor_bytes()
+            .saturating_add(self.pools.fire_unbacked_bytes()?);
+        let shown = crate::device::free_bytes().unwrap_or(u64::MAX);
+        Ok(st.from_record || seats_body(shown, kept, st.largest.max(2 * average)))
+    }
+
     fn arm_target(
         &mut self,
         st: &mut Arming,
@@ -1178,8 +1226,7 @@ impl Shell {
         // Past its kind's widest bucket a target captures cold: the top
         // bucket's fires made what its warm fire would.
         self.arm_cold = st.narrower(bucket, &target) && !st.verify;
-        // A single rank that is short of room (its allowance spent, or the
-        // pool's headroom under a unit's margin) gives back the held capture
+        // A single rank whose allowance is spent gives back the held capture
         // the user's rule ranks worst while that ranks below this one; where
         // none does, this composition is the one left eager (stated after
         // the loop) and arming goes on: a composition later in capture order
@@ -1194,20 +1241,16 @@ impl Shell {
                 // by it every better-ranked capture gave back every worse one
                 // and still found none, and even a one-lane decode walked
                 // eager at a tight budget.
-                // A body lies outside the pool, in the device's free memory:
-                // its room is what the device holds free, and a body given
-                // back frees its bytes for the next capture though the device
-                // does not show them free again (the driver keeps what it
-                // backed), so they count beside it. Short where that has no
-                // room for a body at the price the held ones set, or where
-                // the allowance net of what is held is spent.
                 let spent = self.cache.body_stats();
-                let free = crate::device::free_bytes()
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(st.freed);
-                let price = (2 * spent.census.bytes / spent.census.bodies.max(1)) as u64;
-                let short = (!st.from_record && free < price)
-                    || (st.capped && allowance_spent(spent.census.bytes, self.bodies_mem));
+                // Where the card has no room for a body this one is left
+                // eager and none is given back for it: the driver reuses
+                // little of what a body frees, so the next capture would
+                // come out of the floor all the same.
+                if !self.seats_capture(st)? {
+                    st.given_back.push((bucket, target, treatment));
+                    return Ok(());
+                }
+                let short = st.capped && allowance_spent(spent.census.bytes, self.bodies_mem);
                 if !short || spent.census.bodies >= record::MAX_BODIES {
                     break;
                 }
@@ -1224,7 +1267,6 @@ impl Shell {
                 };
                 let given = st.held.remove(worst);
                 self.cache.forget_body(&given.key);
-                st.freed = st.freed.saturating_add(given.weight);
                 st.took = st.took.map(|took| took.saturating_sub(given.weight));
                 st.armed -= 1;
                 st.tally[given.at].0 -= 1;
@@ -1310,9 +1352,17 @@ impl Shell {
         // and does not depend on which load of the process ran first.
         let (mut used_before, mut backed_before) = (None, 0);
         let idle = matches!(target, BodySynth::Idle);
-        for _ in 0..record::WARM_FIRES {
+        for fire in 0..record::WARM_FIRES {
             if idle {
                 self.at_bucket(bucket);
+            }
+            // The walk before it loaded what the composition uses, out of
+            // the room this one was found: the capture asks again.
+            if fire > 0 && !stop && !st.verify && st.alone && !self.seats_capture(st)? {
+                st.wanted -= 1;
+                st.tally[at].1 -= 1;
+                st.given_back.push((bucket, target, treatment));
+                return Ok(());
             }
             // The card's bytes in use less what its other processes hold: a
             // peer rank sharing the card arms its own captures meanwhile.
@@ -1373,6 +1423,7 @@ impl Shell {
             // stated eager (pushed back for the stop to state), so the
             // bodies end within what the fit measured for them.
             let weight = now.bytes.saturating_sub(weighed_before.bytes) as u64;
+            st.largest = st.largest.max(weight);
             st.armed += 1;
             st.tally[at].0 += 1;
             if let Some(key) = key.as_ref() {
@@ -1386,8 +1437,6 @@ impl Shell {
                     at,
                 });
             }
-            // A capture takes the room given-back ones freed first.
-            st.freed = st.freed.saturating_sub(weight);
             // Past the allowance (a capped single-rank arming): the capture
             // the user's rule ranks last among those held (this one or an
             // earlier) is given back, its weight off what the bodies took,
@@ -1529,7 +1578,9 @@ impl Shell {
                     })
                     .collect();
                 eprintln!(
-                    "[arm-trace] armed {key} nodes={} edges={} islands={} ms={:.0} (warm+capture {warmed_ms:.0}, golden {:.0}, real {:.0}){}",
+                    "[arm-trace] armed {key} took {} KiB, free {} MiB, nodes={} edges={} islands={} ms={:.0} (warm+capture {warmed_ms:.0}, golden {:.0}, real {:.0}){}",
+                    now.bytes.saturating_sub(weighed_before.bytes) >> 10,
+                    crate::device::free_bytes().unwrap_or(0) >> 20,
                     last.nodes,
                     last.edges,
                     last.islands,
@@ -1876,6 +1927,12 @@ impl core::fmt::Display for Armed {
     }
 }
 
+/// Whether a card showing `shown` bytes free captures another body of
+/// `price` and still keeps `kept`.
+const fn seats_body(shown: u64, kept: u64, price: u64) -> bool {
+    shown >= kept.saturating_add(price)
+}
+
 /// Whether bodies weighing `bytes` have spent an allowance of `allowance`:
 /// past it, not at it. A re-arm is allowed exactly what the arming before it
 /// took (`Shell::measured_refit`), and its compositions past the last new
@@ -2172,7 +2229,7 @@ mod resolve_coverage_tests {
         #[cfg(feature = "rocm")]
         {
             use crate::kernels_cuda::linear::dense::select_instantiation_key;
-            use crate::kernels_cuda::linear::routes::{Kernel, Kind, Routes};
+            use crate::kernels_cuda::linear::routes::Kind;
 
             let mut tuning = crate::kernels_cuda::tuning::Tuning::DEFAULT;
             // Exercise MI300X-like turned + wide-turned + dense-batch windows.
@@ -2197,61 +2254,38 @@ mod resolve_coverage_tests {
             );
 
             let cus = 304u32;
-            let route_tables = [
-                Routes::all(Kernel::Skinny as u32),
-                Routes::all(Kernel::Turned as u32),
-            ];
-            for routes in &route_tables {
-                for &kind in &Kind::ALL {
-                    for &(n, k) in shapes {
-                        let resolved_keys: BTreeSet<String> = resolved_m
-                            .iter()
-                            .map(|&m| {
-                                select_instantiation_key(&tuning, Some(routes), cus, kind, m, n, k)
-                            })
-                            .collect();
+            for &kind in &Kind::ALL {
+                for &(n, k) in shapes {
+                    let resolved_keys: BTreeSet<String> = resolved_m
+                        .iter()
+                        .map(|&m| select_instantiation_key(&tuning, cus, kind, m, n, k))
+                        .collect();
 
-                        for &m_seen in arbitrary_prefill_m {
-                            let key = select_instantiation_key(
-                                &tuning,
-                                Some(routes),
-                                cus,
-                                kind,
-                                m_seen,
-                                n,
-                                k,
-                            );
-                            assert!(
-                                resolved_keys.contains(&key),
-                                "ROCm resolve missed key `{key}` for arbitrary prefill \
+                    for &m_seen in arbitrary_prefill_m {
+                        let key = select_instantiation_key(&tuning, cus, kind, m_seen, n, k);
+                        assert!(
+                            resolved_keys.contains(&key),
+                            "ROCm resolve missed key `{key}` for arbitrary prefill \
                                  m={m_seen} kind={kind:?} n={n} k={k}"
-                            );
-                        }
+                        );
+                    }
 
-                        for fresh in 1..=max_lanes {
-                            for continuing in 1..=(max_lanes - fresh) {
-                                let readout_m = fresh + continuing;
-                                for &prefill_bucket in &buckets {
-                                    if prefill_bucket < readout_m {
-                                        continue;
-                                    }
-                                    for m_seen in [continuing, readout_m, prefill_bucket] {
-                                        let key = select_instantiation_key(
-                                            &tuning,
-                                            Some(routes),
-                                            cus,
-                                            kind,
-                                            m_seen,
-                                            n,
-                                            k,
-                                        );
-                                        assert!(
-                                            resolved_keys.contains(&key),
-                                            "ROCm resolve missed key `{key}` for fresh={fresh} \
+                    for fresh in 1..=max_lanes {
+                        for continuing in 1..=(max_lanes - fresh) {
+                            let readout_m = fresh + continuing;
+                            for &prefill_bucket in &buckets {
+                                if prefill_bucket < readout_m {
+                                    continue;
+                                }
+                                for m_seen in [continuing, readout_m, prefill_bucket] {
+                                    let key =
+                                        select_instantiation_key(&tuning, cus, kind, m_seen, n, k);
+                                    assert!(
+                                        resolved_keys.contains(&key),
+                                        "ROCm resolve missed key `{key}` for fresh={fresh} \
                                              continuing={continuing} bucket={prefill_bucket} \
                                              m={m_seen} kind={kind:?} n={n} k={k}"
-                                        );
-                                    }
+                                    );
                                 }
                             }
                         }
@@ -2275,28 +2309,10 @@ mod resolve_coverage_tests {
             let np2_resolved_m = resolved_row_counts(&np2_plan, &sparse_buckets);
             let np2_keys: BTreeSet<String> = np2_resolved_m
                 .iter()
-                .map(|&m| {
-                    select_instantiation_key(
-                        &tuning,
-                        Some(&route_tables[0]),
-                        cus,
-                        Kind::Plain,
-                        m,
-                        32,
-                        1024,
-                    )
-                })
+                .map(|&m| select_instantiation_key(&tuning, cus, Kind::Plain, m, 32, 1024))
                 .collect();
             for m_seen in 1..=np2_max_rows {
-                let key = select_instantiation_key(
-                    &tuning,
-                    Some(&route_tables[0]),
-                    cus,
-                    Kind::Plain,
-                    m_seen,
-                    32,
-                    1024,
-                );
+                let key = select_instantiation_key(&tuning, cus, Kind::Plain, m_seen, 32, 1024);
                 assert!(
                     np2_keys.contains(&key),
                     "ROCm non-pow2 max_rows={np2_max_rows} missed `{key}` for m={m_seen}"
@@ -2374,5 +2390,22 @@ mod resolve_coverage_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seats_body_tests {
+    use super::seats_body;
+
+    /// A 37B mixture held whole on a 48 GB card: 111 bodies of 1424 MiB
+    /// armed with what was given back counted as room, down to 8 MiB of the
+    /// card, and the first guest module loaded after found none.
+    #[test]
+    fn a_capture_leaves_the_driver_its_floor() {
+        const MIB: u64 = 1 << 20;
+        let (floor, price) = (engine::SAFETY_FLOOR_BYTES, 2 * 1424 * MIB / 111);
+        assert!(seats_body(floor + price, floor, price));
+        assert!(!seats_body(floor + price - 1, floor, price));
+        assert!(!seats_body(8 * MIB, floor, 0), "the first body as well");
     }
 }

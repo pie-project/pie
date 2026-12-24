@@ -117,6 +117,9 @@ pub enum UnaryOp {
     Recip,
     /// `max(x, floor)`, the floor an f32's bits.
     AtLeast(u32),
+    /// `x mod m`, non-negative: ids folded into the first `m` (a cut's
+    /// experts). Integers land exactly.
+    Rem(u32),
 }
 
 impl UnaryOp {
@@ -130,6 +133,7 @@ impl UnaryOp {
             Self::Square => x * x,
             Self::Recip => x.recip(),
             Self::AtLeast(floor) => x.max(f64::from(f32::from_bits(floor))),
+            Self::Rem(m) => x.rem_euclid(f64::from(m)),
         }
     }
 
@@ -140,7 +144,7 @@ impl UnaryOp {
             Self::Sqrt => x >= 0.0,
             Self::Rsqrt => x > 0.0,
             Self::Recip => x != 0.0 && !x.is_nan(),
-            Self::Sigmoid | Self::Square | Self::AtLeast(_) => !x.is_nan(),
+            Self::Sigmoid | Self::Square | Self::AtLeast(_) | Self::Rem(_) => !x.is_nan(),
         }
     }
 
@@ -151,7 +155,7 @@ impl UnaryOp {
             Self::Sqrt => "non-negative",
             Self::Rsqrt => "strictly positive",
             Self::Recip => "a non-zero number",
-            Self::Sigmoid | Self::Square | Self::AtLeast(_) => "a number",
+            Self::Sigmoid | Self::Square | Self::AtLeast(_) | Self::Rem(_) => "a number",
         }
     }
 }

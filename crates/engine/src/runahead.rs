@@ -86,6 +86,20 @@ impl Runahead {
     pub const fn channel_capacity(&self, cover: usize, frame_size: usize) -> usize {
         self.submit_depth(cover) * frame_size + 1
     }
+
+    /// The most cover whose channel ([`Runahead::channel_capacity`], a ring
+    /// of one cell past it) fits a ring of `ring_cells`: `None` where the
+    /// frames in flight alone, at no cover, do not; any cover where the
+    /// engine states no bound.
+    #[must_use]
+    pub fn most_cover(&self, frame_size: usize, ring_cells: Option<u32>) -> Option<usize> {
+        let Some(cells) = ring_cells else {
+            return Some(usize::MAX);
+        };
+        // (frames + cover) * frame + 1 + 1 <= cells
+        let frames_of = (cells as usize).checked_sub(2)? / frame_size.max(1);
+        frames_of.checked_sub(self.frames())
+    }
 }
 
 impl Default for Runahead {
@@ -97,6 +111,20 @@ impl Default for Runahead {
 #[cfg(test)]
 mod tests {
     use super::Runahead;
+
+    /// The cover a ring of 64 cells holds at two frames in flight of two
+    /// rows each: 29, whose channel of 63 takes all 64; 35's 75 does not.
+    #[test]
+    fn a_cover_is_held_to_the_ring() {
+        let two = Runahead::of(2);
+        assert_eq!(two.most_cover(2, Some(64)), Some(29));
+        assert_eq!(two.channel_capacity(29, 2) + 1, 64);
+        assert!(two.channel_capacity(35, 2) + 1 > 64);
+        assert_eq!(two.most_cover(2, None), Some(usize::MAX));
+        // frames of 32 rows: two frames alone take 65 cells
+        assert_eq!(two.most_cover(32, Some(64)), None);
+        assert_eq!(two.most_cover(31, Some(64)), Some(0));
+    }
 
     #[test]
     fn every_admissible_depth_fits_one_free_word() {

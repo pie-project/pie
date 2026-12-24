@@ -90,6 +90,7 @@ pub mod date;
 pub mod demux;
 pub mod guide;
 pub mod holdback;
+pub mod lane;
 pub mod mask;
 pub mod pieces;
 pub mod speculative;
@@ -99,18 +100,36 @@ pub mod tokenizer;
 pub mod trigger;
 
 pub mod latent;
+pub mod vocoder;
 
 pub mod model {
     pub use crate::meta::{
-        BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
-        conditions, draft_block, draft_depth, latent, meta_value, schedule,
+        AudioSpace, BlockDrafter, Condition, CutSpan, Encoding, Guidance, LatentSpace,
+        ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
+        conditions, draft_block, draft_depth, latent, meta_value, schedule, solver, start,
+        text_cut, text_pad,
     };
     pub use crate::pie::inferlet::model::{
-        InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,
-        frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows, max_picture_blocks,
-        max_sequence_tokens, meta, name, output_vocab_size, rs_state_size, run_ahead_window,
-        switches,
+        InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
+        channel_capacity, frame_size, frames_in_flight, kv_page_size, lane, max_pass_clips,
+        max_pass_rows, max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size,
+        rs_state_size, run_ahead_window, switches,
     };
+
+    impl RowCount {
+        /// The most rows (a voxel input's voxels) a lane of the input
+        /// binds, where its program states a bound: `most(n)`, or a padded
+        /// input's `multiple-up-to`.
+        #[must_use]
+        pub fn most(self) -> Option<u32> {
+            match self {
+                RowCount::Most(most) | RowCount::MultipleUpTo(MultipleUpTo { most, .. }) => {
+                    Some(most)
+                }
+                RowCount::Exact(_) | RowCount::Multiple(_) | RowCount::PatchesPlus(_) => None,
+            }
+        }
+    }
 
     /// What a lane under these `(name, value)` switches binds.
     pub fn lane_of(switches: &[(&str, &str)]) -> Result<LaneDecl, String> {
@@ -250,6 +269,77 @@ pub mod grammar {
 
 pub mod media {
     pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
-    pub use crate::pie::inferlet::frames::{Filter, Frames};
-    pub use crate::pie::inferlet::media::{Audio, Image};
+    pub use crate::pie::inferlet::frames::{Filter, Frames, MirrorEdge};
+    pub use crate::pie::inferlet::media::{
+        Audio, Image, LaidStill, Lay, Place, StillsRun, Strided,
+    };
+
+    /// What one run of a prompt's tokens holds: a still, or several stills
+    /// laid in one run.
+    pub enum Picture {
+        Still(Image),
+        Stills(Stills),
+    }
+
+    /// A run several stills fill (`stills-run`), its stills held: each with
+    /// where it goes, and the run's rows each mark is at.
+    pub struct Stills {
+        pub rows: u32,
+        pub stills: Vec<(Image, Lay)>,
+        pub row_ends: Vec<u32>,
+        pub ends: Vec<u32>,
+    }
+
+    impl Stills {
+        /// The run as a pass binds it.
+        #[must_use]
+        pub fn run(&self) -> StillsRun<'_> {
+            StillsRun {
+                rows: self.rows,
+                stills: (self.stills.iter())
+                    .map(|(still, laid)| LaidStill { still, laid: *laid })
+                    .collect(),
+                row_ends: self.row_ends.clone(),
+                ends: self.ends.clone(),
+            }
+        }
+    }
+
+    impl From<Image> for Picture {
+        fn from(image: Image) -> Picture {
+            Picture::Still(image)
+        }
+    }
+
+    impl Picture {
+        /// The token rows of its run.
+        #[must_use]
+        pub fn rows(&self) -> u32 {
+            match self {
+                Picture::Still(image) => image.token_count(),
+                Picture::Stills(stills) => stills.rows,
+            }
+        }
+
+        /// Its content hash: the still's, or the run's (every still, where
+        /// each lands, the marks). A key over its rows folds it in.
+        #[must_use]
+        pub fn digest(&self) -> Vec<u8> {
+            match self {
+                Picture::Still(image) => image.digest(),
+                Picture::Stills(stills) => {
+                    crate::pie::inferlet::media::stills_digest(&stills.run())
+                }
+            }
+        }
+
+        /// The span a pass binds for it.
+        #[must_use]
+        pub fn span(&self) -> Span<'_> {
+            match self {
+                Picture::Still(image) => Span::Image(image),
+                Picture::Stills(stills) => Span::Stills(stills.run()),
+            }
+        }
+    }
 }

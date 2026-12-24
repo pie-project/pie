@@ -80,9 +80,18 @@ pub struct QueueMasks {
     pub global_cu_mask: Option<String>,
 }
 
+/// The guest code every load of a trace at a kv page size builds, as a
+/// codegen emits it.
+pub type GuestCodeFor =
+    fn(&Trace, u32, &str) -> Result<Vec<eta_ir::artifact::EmittedKernel>, String>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Knobs {
     pub diagnostics: Diagnostics,
+    /// What makes the guest code a load builds before it sizes what it
+    /// holds, so what the code takes of the card is in it: the runtime's
+    /// (its standard samplers'). `None` builds none ahead.
+    pub guest_code: Option<GuestCodeFor>,
     /// Whether the weights this load states as weight shapes are held for
     /// its life (`engine::load::Residency::weights_held`): no host copy of
     /// them is kept, and the lattice is armed at the first weight residency.

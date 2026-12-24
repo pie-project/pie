@@ -17,22 +17,19 @@ pub(super) fn prepare_host_kv_reserved(
     stores: &crate::store::registry::Stores,
     ws: &KvWorkingSet,
     written: std::ops::Range<u64>,
+    end: u64,
     grant: &mut crate::planner::AllocationGrant,
 ) -> Result<kv::CopiedBeforeWrite, ReservedError> {
-    if stores.context_pages != 0 && written.end > stores.context_pages {
-        let page = u64::from(stores.kv_page_size);
+    if stores.rows_take_pages && stores.context != 0 && end > stores.context {
         // Led by its code: the client reads by machine that the request
         // is its own to shorten, however the text is wrapped on the way.
         return Err(ReservedError::Fatal(crate::planner::lead_code(
             crate::planner::CONTEXT_EXCEEDED,
             format!(
-                "pipeline: this fire would grow its sequence to {} KV page(s) (up to {} tokens), \
-                 past the {} tokens ({} page(s)) one sequence holds on this engine; raise \
-                 `[engine] max_context` or send fewer tokens",
-                written.end,
-                written.end.saturating_mul(page),
-                stores.context_pages.saturating_mul(page),
-                stores.context_pages,
+                "pipeline: this fire would grow its sequence to {end} tokens, past the {} tokens \
+                 one sequence holds on this engine; raise `[engine] max_context` or send fewer \
+                 tokens",
+                stores.context,
             ),
         )));
     }
@@ -255,7 +252,9 @@ pub(super) fn prepare_reserved(
     let mut kvtxns = Vec::with_capacity(sets.len());
     for (set, written) in sets {
         let ((src, dst), txn) = match written {
-            Written::Span(span) => prepare_host_kv_reserved(stores, set, span.clone(), grant),
+            Written::Span(span, end) => {
+                prepare_host_kv_reserved(stores, set, span.clone(), *end, grant)
+            }
             Written::Pages(pages) => prepare_explicit_kv_reserved(stores, set, pages, grant),
         }?;
         copies.0.extend(src);

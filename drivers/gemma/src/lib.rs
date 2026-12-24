@@ -54,7 +54,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(args)?;
+        let variant = Variant::stated(&inferlet::meta::meta_value()?, args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         let (channel, stand_ins) = if variant.has_channels() {
             let special = Variant::stood_in()

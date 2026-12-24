@@ -9,7 +9,7 @@ use crate::template::Variant;
 pub struct Prompt {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<media::Image>,
+    pub images: Vec<media::Picture>,
     /// Where each picture's run starts in `tokens`.
     pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.

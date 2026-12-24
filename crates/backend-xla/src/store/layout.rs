@@ -167,6 +167,9 @@ impl Shape {
 pub struct Layout {
     pub chunk_bytes: u64,
     pub shapes: Vec<Shape>,
+    /// The pages a chunk of a kv list of no bytes holds, where the load
+    /// lays one beside the rings ([`Rows::beside_rings`]).
+    pub list_pages: u32,
 }
 
 /// One kv-like row a list lays out.
@@ -224,6 +227,11 @@ pub struct Rows<'a> {
     /// window list is the window buffer and the record holds the rings
     /// ([`Kind::Ring`]).
     pub rings: bool,
+    /// Where every kv row is windowed
+    /// ([`poem_compiler::chunk::windowed_throughout`]), the pages a kv list
+    /// of no bytes beside the rings holds a chunk: every lane's at the
+    /// context.
+    pub beside_rings: Option<u32>,
 }
 
 impl Layout {
@@ -268,6 +276,15 @@ impl Layout {
             let at = ShapeId(next);
             next += 1;
             at
+        };
+        // A load windowed in every kv row pages its lanes by a kv list of no
+        // bytes beside the rings: its slots hold no row.
+        let list_pages = match rows.beside_rings {
+            Some(pages) if kv_rows.is_empty() => {
+                shapes.push(lay(id(), Kind::Kv, page, Vec::new(), Vec::new()));
+                pages
+            }
+            _ => 0,
         };
         if !kv_rows.is_empty() {
             shapes.push(list(id(), Kind::Kv, page, &kv_rows, rows.trace)?);
@@ -435,6 +452,7 @@ impl Layout {
         let layout = Layout {
             chunk_bytes,
             shapes,
+            list_pages,
         };
         layout.check()?;
         Ok(layout)
@@ -448,6 +466,10 @@ impl Layout {
         }
         for shape in &self.shapes {
             let s = shape.slot_bytes;
+            // A kv list of no bytes beside the rings holds no plane.
+            if s == 0 && shape.kind == Kind::Kv && shape.planes.is_empty() {
+                continue;
+            }
             if s == 0 || s > c || !s.is_multiple_of(ROW_BYTES) {
                 return Err(bad(format!(
                     "shape {} slot of {s} bytes in a {c}-byte chunk",
@@ -522,6 +544,9 @@ impl Layout {
     /// The slots of `shape` one chunk holds.
     #[must_use]
     pub fn slots_per_chunk(&self, shape: &Shape) -> u32 {
+        if shape.slot_bytes == 0 {
+            return self.list_pages;
+        }
         narrow(self.chunk_bytes / shape.slot_bytes.max(1))
     }
 

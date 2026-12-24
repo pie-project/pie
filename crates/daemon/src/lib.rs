@@ -7,6 +7,7 @@ pub mod paths;
 #[cfg(feature = "process")]
 pub mod stop;
 pub mod ui;
+pub mod watch;
 
 pub use args::{GlobalArgs, ModelArgs, config_path, read_config};
 

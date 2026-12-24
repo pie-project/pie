@@ -13,19 +13,22 @@ __global__ void embed(
     bf16* __restrict__ y,
     int hidden, int vocab, int num_tokens, int per_row,
     const u32* __restrict__ win,
-    const u64* __restrict__ rows_table, int block_rows, u32* __restrict__ hits)
+    const u64* __restrict__ rows_table, int block_rows, u32* __restrict__ hits,
+    int fan)
 {
     // `rows_table` (a row table, `linear/moe/table.cuh`) names where each
     // block of `block_rows` rows lies, null for the contiguous table; `hits`
-    // counts the rows read a block, null where nobody asks.
+    // counts the rows read a block, null where nobody asks. A token's `fan`
+    // ids (`[tokens, fan]`) land `fan` rows, so the window's token rows
+    // stand `fan` rows each.
     const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= num_tokens * per_row) return;
     const int n = idx / per_row;
     const int h = idx % per_row;
 
-    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    if (win != nullptr && n >= static_cast<int>(win[0]) * fan) return;
 
-    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) * fan : n;
 
     const i32 tid_raw = token_ids[plane_row];
     const int tid = (tid_raw >= 0 && tid_raw < vocab) ? tid_raw : 0;
@@ -39,6 +42,45 @@ __global__ void embed(
     } else {
         out[h] = row[h];
     }
+}
+
+// A PTQ1_0 table's rows (`g128_t3_f16_n`: 28-byte blocks of 128 ternary
+// weights, their fp16 scale inline), each weight decoded as it lands: a
+// block of the grid's `y` dimension a 128-wide block of the row.
+__global__ void embed_ptq1_0(
+    const i32* __restrict__ token_ids,
+    const u8* __restrict__ weight,
+    bf16* __restrict__ y,
+    int hidden, int vocab,
+    const u32* __restrict__ win)
+{
+    const int n = blockIdx.x;
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int e = threadIdx.x;
+    const int g = blockIdx.y;
+
+    const i32 tid_raw = token_ids[plane_row];
+    const int tid = (tid_raw >= 0 && tid_raw < vocab) ? tid_raw : 0;
+    const u8* blk = weight + static_cast<long long>(tid) * (hidden / 128) * 28
+                    + static_cast<long long>(g) * 28;
+    int byte_at, slot;
+    if (e < 80) {
+        byte_at = e % 16;
+        slot = e / 16;
+    } else if (e < 120) {
+        byte_at = 16 + (e - 80) % 8;
+        slot = (e - 80) / 8;
+    } else {
+        byte_at = 24 + (e - 120) % 2;
+        slot = (e - 120) / 2;
+    }
+    const u32 pow3[5] = {1u, 3u, 9u, 27u, 81u};
+    const u32 q = (static_cast<u32>(blk[byte_at]) * pow3[slot]) & 0xFFu;
+    const float trit = static_cast<float>(static_cast<int>((q * 3u) >> 8) - 1);
+    const u32 bits = static_cast<u32>(blk[26]) | (static_cast<u32>(blk[27]) << 8);
+    const float d = f16_to_f32(f16{static_cast<u16>(bits)});
+    y[static_cast<long long>(plane_row) * hidden + g * 128 + e] = Elem<bf16>::from_f32(trit * d);
 }
 
 template <class T>

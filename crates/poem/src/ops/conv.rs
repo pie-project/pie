@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, Tiling, TimePad};
+use poem_ir::{Conv, GridRule, PadMode, ParamLayout, RowAxis, Tiling};
 
 fn grid_ty() -> Ty {
     Ty::Tensor {
@@ -53,7 +53,7 @@ pub struct ConvShape {
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [PadMode; 3],
     pub dilation: [u32; 3],
     pub depthwise: bool,
 }
@@ -67,7 +67,7 @@ impl ConvShape {
             pad: [0, pad[0], pad[1]],
             pad_back: [0, pad[0], pad[1]],
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [PadMode::Zero; 3],
             dilation: [1, 1, 1],
             depthwise: false,
         }
@@ -81,7 +81,7 @@ impl ConvShape {
             pad,
             pad_back: pad,
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [PadMode::Zero; 3],
             dilation: [1, 1, 1],
             depthwise: false,
         }
@@ -126,11 +126,19 @@ impl ConvShape {
     }
 
     #[must_use]
-    pub const fn causal(mut self, time_pad: TimePad) -> ConvShape {
+    pub const fn causal(mut self, time_pad: PadMode) -> ConvShape {
         self.causal_t = true;
         self.pad[0] = (self.k[0] - 1) * self.dilation[0];
         self.pad_back[0] = 0;
-        self.time_pad = time_pad;
+        self.pad_mode[0] = time_pad;
+        self
+    }
+
+    /// Height and width read `mode` past their edges.
+    #[must_use]
+    pub const fn space_pad(mut self, mode: PadMode) -> ConvShape {
+        self.pad_mode[1] = mode;
+        self.pad_mode[2] = mode;
         self
     }
 
@@ -138,11 +146,11 @@ impl ConvShape {
     /// strided SEANet/Mimi downsampling convs), keeping `causal_t = true` so
     /// cross-fire frame caches remain active.
     #[must_use]
-    pub const fn causal_pad(mut self, front: u32, time_pad: TimePad) -> ConvShape {
+    pub const fn causal_pad(mut self, front: u32, time_pad: PadMode) -> ConvShape {
         self.causal_t = true;
         self.pad[0] = front;
         self.pad_back[0] = 0;
-        self.time_pad = time_pad;
+        self.pad_mode[0] = time_pad;
         self
     }
 
@@ -190,7 +198,11 @@ pub fn conv3d(
 ) -> (Value, Value) {
     expect_voxels("`conv::conv3d`'s input", x);
     expect_grid("`conv::conv3d`'s grid", grid);
-    assert_eq!(x.dtype(), Dtype::Bf16, "`conv::conv3d` reads bf16 rows");
+    assert!(
+        matches!(x.dtype(), Dtype::Bf16 | Dtype::F16),
+        "`conv::conv3d` reads bf16 or f16 rows, not {:?}",
+        x.dtype()
+    );
     let taps = conv.taps();
     // A convolution reads its weight taps major, `c_in` channels minor (one
     // channel a row for a depthwise one): the order its kernels walk, which a
@@ -223,15 +235,21 @@ pub fn conv3d(
         c_in,
         c_in
     );
+    // An f32 bias adds into the sums before they land; one held at the
+    // rows' own width adds after the convolution lands, as torch adds a half
+    // model's (the product rounded, then the bias added and rounded again).
+    let after = bias.filter(|b| b.dtype != Dtype::F32);
     if let Some(b) = bias {
         assert!(
-            b.shape == vec![w.dim(0)] && b.dtype == Dtype::F32,
-            "`{}` is {:?} {:?}; a conv bias is `[C_out]` f32",
+            b.shape == vec![w.dim(0)] && (b.dtype == Dtype::F32 || b.dtype == x.dtype()),
+            "`{}` is {:?} {:?}; a conv bias is `[C_out]` f32 or the rows' {:?}",
             b.name,
             b.shape,
-            b.dtype
+            b.dtype,
+            x.dtype()
         );
     }
+    let bias = bias.filter(|b| b.dtype == Dtype::F32);
     assert!(
         cache.is_none() || (conv.causal_t && conv.pad[0] > 0),
         "a frame cache is read only under `causal_t` with a front pad"
@@ -254,7 +272,7 @@ pub fn conv3d(
             pad: conv.pad,
             pad_back: conv.pad_back,
             causal_t: conv.causal_t,
-            time_pad: conv.time_pad,
+            pad_mode: conv.pad_mode,
             dilation: conv.dilation,
             depthwise: conv.depthwise,
             cache,
@@ -263,7 +281,10 @@ pub fn conv3d(
         },
         &[x, grid, &y_grid],
     );
-    (y, y_grid)
+    match after {
+        Some(b) => (crate::ops::elemwise::add_bias(b, &y), y_grid),
+        None => (y, y_grid),
+    }
 }
 
 #[must_use]
@@ -347,6 +368,77 @@ pub fn upsample_nearest(
         &[x, grid, &y_grid],
     );
     (y, y_grid)
+}
+
+/// The grid [`upsample_nearest`] makes of `grid` by `factor`, alone: a
+/// target for an op that resamples onto a grid it is given.
+#[must_use]
+pub fn upsample_grid(grid: &Value, factor: [u32; 3], keep_first_frame: bool) -> Value {
+    expect_grid("`conv::upsample_grid`'s grid", grid);
+    assert!(
+        volume(factor) > 0,
+        "an upsample factor of {factor:?} is empty"
+    );
+    self::grid(
+        grid,
+        GridRule::Upsample {
+            factor,
+            keep_first_frame,
+        },
+    )
+}
+
+/// `x`'s rows on `grid` resampled bilinearly, each frame's plane, onto
+/// `to_grid`'s planes, the frames kept: torch's
+/// `interpolate(mode="bilinear", size=...)`, a corner pixel's centre on the
+/// other's where `align_corners`. Both grids are the input grid or derived
+/// from it by rules that keep each clip's frames: the share of rows the
+/// target boxes is known, and a clip's frames are alike on both.
+#[must_use]
+pub fn resize_bilinear(x: &Value, grid: &Value, to_grid: &Value, align_corners: bool) -> Value {
+    expect_voxels("`conv::resize_bilinear`'s input", x);
+    expect_grid("`conv::resize_bilinear`'s grid", grid);
+    expect_grid("`conv::resize_bilinear`'s target grid", to_grid);
+    let r = x.rec();
+    let traced = |what: &str, g: &Value| {
+        let (share, frames) = r.grid_share(g.id()).unwrap_or_else(|| {
+            panic!("`conv::resize_bilinear`'s {what} is not the input grid nor one derived from it")
+        });
+        assert!(
+            frames,
+            "`conv::resize_bilinear` resamples planes, not frames: its {what} is derived by a rule \
+             that changes a clip's frames"
+        );
+        share
+    };
+    traced("grid", grid);
+    let (num, den) = traced("target grid", to_grid);
+    let share = |v: u64| {
+        u32::try_from(v).unwrap_or_else(|_| panic!("a voxel share of {num}/{den} outgrows a u32"))
+    };
+    let g = {
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let y = r.fresh(tensor(
+        Dim::voxels_scaled(share(num / g), share(den / g)),
+        x.width(),
+        x.dtype(),
+    ));
+    r.push(
+        Conv::ResizeBilinear {
+            x: x.id(),
+            grid: grid.id(),
+            align_corners,
+            y_grid: to_grid.id(),
+            y: y.id(),
+        },
+        &[x, grid, to_grid],
+    );
+    y
 }
 
 #[must_use]

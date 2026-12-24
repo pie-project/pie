@@ -280,6 +280,10 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
             status[0], 0,
             "expected STATUS_ERR for adversarial PIEZ frame"
         );
+        // Its slot is free once the server closes it: the holders below
+        // take every one.
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
     }
 
     // Slowloris saturation (> MAX_ACTIVE_CLIENTS = 32): excess client gets immediate STATUS_ERR.
@@ -289,7 +293,8 @@ fn transport_tcp_and_slice_stream_reject_adversarial_and_oversized_frames() {
         let _ = s.write_all(b"PI"); // partial magic -> holds slot
         holders.push(s);
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // The server accepts in order: the holders hold every slot before it
+    // takes the next.
     let mut extra = StdTcpStream::connect(saddr).unwrap();
     extra
         .set_read_timeout(Some(Duration::from_secs(2)))

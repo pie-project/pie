@@ -596,6 +596,10 @@ impl Pools {
                     format!("a slot copy of a {} in a load that lays none", kind.name()),
                 )
             })?;
+        // A slot of no bytes (a kv list beside the rings) moves nothing.
+        if bytes == 0 {
+            return Ok(());
+        }
         let len = usize::try_from(bytes).unwrap_or(usize::MAX);
         let device: Vec<u64> = pairs
             .iter()

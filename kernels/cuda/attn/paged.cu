@@ -73,10 +73,12 @@ extern "C" __global__ void pie_paged_step_prepare(
     uint32_t causal,
     int32_t ahead,  // a row that is not causal: the keys past its own it reads (-1: every one)
     uint32_t max_splits_cap,
-    uint32_t* __restrict__ prepare_counter
+    uint32_t* __restrict__ prepare_counter,
+    const int32_t* __restrict__ ceiling  // each q row's last key, read on to past its own (null: none)
 ) {
     // The most keys a row reads (0: every one its lane holds).
-    const uint32_t reach = causal != 0u ? window_len
+    const uint32_t reach = ceiling != nullptr ? 0u
+        : causal != 0u ? window_len
         : (window_len > 0u && ahead >= 0 ? window_len + static_cast<uint32_t>(ahead) : 0u);
     __shared__ uint32_t s_max_kv;
     __shared__ uint32_t s_chosen_chunk;
@@ -262,6 +264,10 @@ extern "C" __global__ void pie_paged_step_prepare(
                 const uint32_t q_abs = (kv_len >= q_len) ? (kv_len - q_len + qi) : qi;
                 uint32_t k_hi_all = eff_causal ? (q_abs + 1u) : kv_len;
                 if (causal == 0u && ahead >= 0) k_hi_all = q_abs + 1u + static_cast<uint32_t>(ahead);
+                if (ceiling != nullptr && ceiling[q_row] >= 0 &&
+                    static_cast<uint32_t>(ceiling[q_row]) >= k_hi_all) {
+                    k_hi_all = static_cast<uint32_t>(ceiling[q_row]) + 1u;
+                }
                 if (k_hi_all > kv_len) k_hi_all = kv_len;
                 const uint32_t win_ref = q_abs + 1u;
                 const uint32_t k_lo_all =

@@ -17,7 +17,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # LFM's byte-level BPE, preferring whole tokens: 124893 merges' tokens and
 # its added tokens after them, the last at 125032.
@@ -141,7 +141,7 @@ def lfm3(c, layers = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return program(s, forward)
+    return program(s, forward, meta = published(c))
 
 # The sizes of the release, each its dimensions.
 SIZES = {
@@ -167,7 +167,7 @@ def config(size = "1p7b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("LFM3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("LFM3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "lfm3")
 
 def model(size = "1p7b", layers = None, kv_dtype = None, **overrides):
     """LFM3 of the size `size` names (`SIZES`), `layers` deep where given (a

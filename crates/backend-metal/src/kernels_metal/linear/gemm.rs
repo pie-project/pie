@@ -326,6 +326,10 @@ pub enum Out {
     Bf16,
     F32,
     Glu(u32),
+    /// A bf16 product whose only reader splits its rows at this column:
+    /// landed in the two halves where [`split_lands`], else the product
+    /// as it is and the split's copy after it.
+    Split(u32),
 }
 
 /// Starts (`true`) or stops (`false`) keeping every shape [`act_x_wt`]
@@ -624,7 +628,100 @@ pub fn route_of(
         Out::Glu(form) => {
             route(tuning, rows, columns.saturating_mul(2), contraction, false).glu_fire(form)
         }
+        Out::Split(cut) => Some(match split_lands(tuning, rows, columns, contraction, cut) {
+            Some((bm, bn)) => mpp_split_fire(bm, bn, MPP_SIMDGROUPS),
+            None => route(tuning, rows, columns, contraction, false).fire(),
+        }),
     }
+}
+
+/// The tensor-op tile, `(row tile, column tile)`, that lands a bf16 product
+/// of `rows` rows into `columns` columns over `contraction` split at column
+/// `cut` straight into the split's two halves: where the product routes to
+/// the tile ([`Route::Mpp`]) and every boundary of the two segments (its
+/// start, `cut` and its end) is a whole column tile, so each threadgroup's
+/// tile lands in one half whole. `None` elsewhere: the product lands as it
+/// is and the split copies its halves.
+#[must_use]
+pub fn split_lands(
+    tuning: &Tuning,
+    rows: u32,
+    columns: u32,
+    contraction: u32,
+    cut: u32,
+) -> Option<(u32, u32)> {
+    match route(tuning, rows, columns, contraction, false) {
+        Route::Mpp { bm, bn }
+            if cut > 0 && cut < columns && cut.is_multiple_of(bn) && columns.is_multiple_of(bn) =>
+        {
+            Some((bm, bn))
+        }
+        _ => None,
+    }
+}
+
+/// The split-landing form of the tensor-op tile ([`split_lands`]).
+fn mpp_split_fire(bm: u32, bn: u32, simdgroups: u32) -> Fire {
+    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}_split"
+    ));
+    let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "PIE_DENSE_MPP_SPLIT_POINT(\"{entry}\",{bm},{bn},{simdgroups})"
+    ));
+    Fire::at(MPP_FILE, entry).stamp(stamp)
+}
+
+/// `act . w^T` for bf16 activations and weights, landed as a split of its
+/// rows at `left`'s width would copy it: its first columns in `left`, the
+/// rest in `right`, each its own rows. True where it landed so
+/// ([`split_lands`]); false, landing nothing, where the caller lands the
+/// product and its split as they are. The shape is recorded either way
+/// ([`Out::Split`]), so a load builds what every row count takes.
+pub fn matmul_split(
+    ctx: &Ctx<'_>,
+    tuning: &Tuning,
+    act: Tensor,
+    w: Tensor,
+    left: Tensor,
+    right: Tensor,
+) -> Result<bool, Error> {
+    const OP: &str = "linear.matmul";
+    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
+    if [left.dtype, right.dtype, w.dtype] != [dtype::Dtype::Bf16; 3] {
+        return Ok(false);
+    }
+    let cut = left.width;
+    let columns = cut
+        .checked_add(right.width)
+        .ok_or_else(|| refuse(OP, "the split's halves will not count"))?;
+    let (rows, contraction) = (act.rows, act.width);
+    if rows == 0
+        || left.rows != rows
+        || right.rows != rows
+        || w.rows != columns
+        || w.width != contraction
+    {
+        return Ok(false);
+    }
+    note(rows, columns, contraction, Out::Split(cut));
+    let Some((bm, bn)) = split_lands(tuning, rows, columns, contraction, cut) else {
+        return Ok(false);
+    };
+    let grid = Route::Mpp { bm, bn }.grid(OP, rows, columns)?;
+    ctx.fire(
+        mpp_split_fire(bm, bn, MPP_SIMDGROUPS).apply(grid),
+        &[
+            act.arg(),
+            w.arg(),
+            left.arg_mut(),
+            stated(OP, rows)?.arg(),
+            stated(OP, columns)?.arg(),
+            stated(OP, contraction)?.arg(),
+            right.arg_mut(),
+            stated(OP, cut)?.arg(),
+        ],
+    )?;
+    Ok(true)
 }
 
 /// The gated unit of `act . w^T`, `w` a dense bf16 `[gate | up]` weight of
@@ -764,7 +861,9 @@ fn vector_grid(op: &'static str, rows: u32, columns: u32) -> Result<Grid, Error>
 
 #[cfg(test)]
 mod walk_tests {
-    use super::{Out, Route, route, route_of, row_bands};
+    use super::{
+        MPP_SIMDGROUPS, Out, Route, mpp_split_fire, route, route_of, row_bands, split_lands,
+    };
     use crate::kernels_metal::Tuning;
 
     /// Today's default and a measured-looking `kernel.dense` whose picks
@@ -832,6 +931,68 @@ mod walk_tests {
                 }
             }
         }
+    }
+
+    /// A product split at a column lands in the split's halves only on the
+    /// tensor-op tile, and only where every boundary of the two segments
+    /// (start, cut, end) is a whole column tile of the route at those rows,
+    /// so each threadgroup's tile lies in one half; elsewhere its fire is
+    /// the plain product's, and the split copies. Each case is reached:
+    /// landed, on the tile but cut off it, and off the tile.
+    #[test]
+    fn a_split_lands_only_where_every_segment_boundary_is_a_column_tile() {
+        let k = 1024;
+        // (columns, cut): Qwen3.5-0.8B's in-projection (qkv 6144 | z 2048);
+        // a cut half a 64-wide tile past it; a cut on 64 columns but not on
+        // 128; columns of whole 64s but not 128s.
+        let cases = [
+            (8192u32, 6144u32),
+            (8192, 6144 + 32),
+            (8192, 64),
+            (6208, 6144),
+        ];
+        let (mut landed, mut off_cut, mut off_tile) = (0, 0, 0);
+        for tuning in tunings() {
+            for &(columns, cut) in &cases {
+                for rows in [1u32, 2, 8, 12, 24, 32, 64, 65, 90, 150, 600, 4096] {
+                    let routed = route(&tuning, rows, columns, k, false);
+                    let fire = route_of(&tuning, rows, columns, k, Out::Split(cut))
+                        .expect("a split product has a fire");
+                    match (routed, split_lands(&tuning, rows, columns, k, cut)) {
+                        (Route::Mpp { bm, bn }, Some(tile)) => {
+                            assert_eq!(tile, (bm, bn));
+                            for first in (0..columns).step_by(bn as usize) {
+                                assert!(
+                                    first + bn <= cut || first >= cut,
+                                    "{rows} x {columns} cut at {cut}: a {bn}-column tile at {first} straddles it"
+                                );
+                            }
+                            assert_eq!(
+                                fire.entrypoint,
+                                mpp_split_fire(bm, bn, MPP_SIMDGROUPS).entrypoint
+                            );
+                            landed += 1;
+                        }
+                        (Route::Mpp { bn, .. }, None) => {
+                            assert!(!cut.is_multiple_of(bn) || !columns.is_multiple_of(bn));
+                            assert_eq!(fire.entrypoint, routed.fire().entrypoint);
+                            off_cut += 1;
+                        }
+                        (other, Some(_)) => {
+                            panic!("{rows} x {columns}: lands off the tile, on {other:?}")
+                        }
+                        (_, None) => {
+                            assert_eq!(fire.entrypoint, routed.fire().entrypoint);
+                            off_tile += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            landed > 0 && off_cut > 0 && off_tile > 0,
+            "{landed} {off_cut} {off_tile}"
+        );
     }
 
     /// Every route's fire builds the entry it names.

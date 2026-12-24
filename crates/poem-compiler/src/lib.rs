@@ -53,11 +53,12 @@ pub fn remap_op(
 }
 
 pub use arena::{
-    ArenaMap, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
+    ArenaMap, Carves, Concurrency, CoverScratchSlot, Extent, FireRows, Placement, RowExpr, Span,
 };
 pub use budget::{
     Budget, Budgets, DeviceProfile, FamilyCosts, Ladder, PATCH_LATTICE_FLOOR, PatchLadder,
-    VoxelLadder, fit_frame_slots, state_slots, voxels_within,
+    SCALE_PROBES, VoxelLadder, fit_frame_slots, scale_within, split_tokens_and_voxels, state_slots,
+    voxels_within,
 };
 pub use compiled::{
     AxisPlan, ClassOrder, CompileReport, CompiledModel, EventId, Fallback, FallbackRow,
@@ -102,10 +103,33 @@ pub fn compile_axes_with_order(
     profile: &DeviceProfile,
     frozen_order: Option<&ClassOrder>,
 ) -> Result<CompiledModel, Error> {
+    planned(trace, budgets, profile, frozen_order, None)
+}
+
+/// [`compile_axes`] of one trace on one profile again and again (a load's
+/// fit at each top and rows it weighs), its side streams' arena carved once
+/// at each budgets and concurrency it is carved at ([`arena::Carves`],
+/// one to a trace and profile): the plan [`compile_axes`] gives.
+pub fn compile_axes_remembering(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    carves: &arena::Carves,
+) -> Result<CompiledModel, Error> {
+    planned(trace, budgets, profile, None, Some(carves))
+}
+
+fn planned(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    frozen_order: Option<&ClassOrder>,
+    carves: Option<&arena::Carves>,
+) -> Result<CompiledModel, Error> {
     accept(trace, budgets, profile)?;
     let analysis = analysis::analyze(trace)?;
     zero_cliff::enforce_cover_safety_gates(trace, &analysis.classes)?;
-    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order)
+    temporal::plan_with_order(trace, analysis, budgets, profile, frozen_order, carves)
 }
 
 fn accept(trace: &Trace, budgets: &Budgets, profile: &DeviceProfile) -> Result<(), Error> {
@@ -240,11 +264,23 @@ pub fn collectives_are_never_elided(compiled: &CompiledModel) -> bool {
 /// `budgets` with a voxel ceiling left to the load (`max_voxels` 0) fitted
 /// to `room`: the most rows of the widest voxel value whose arena it holds.
 #[must_use]
-pub fn fit_voxels(
+pub fn fit_voxels(trace: &Trace, budgets: Budgets, profile: &DeviceProfile, room: u64) -> Budgets {
+    fit_voxels_by(trace, budgets, profile, room, |compiled, _| {
+        compiled.arena.bytes
+    })
+}
+
+/// [`fit_voxels`], a fire's working set at a probed ceiling priced by
+/// `bytes` of its compiled plan and budgets: an engine that holds its
+/// values otherwise than the arena carves them prices them as it holds
+/// them.
+#[must_use]
+pub fn fit_voxels_by(
     trace: &Trace,
     mut budgets: Budgets,
     profile: &DeviceProfile,
     room: u64,
+    bytes: impl Fn(&CompiledModel, &Budgets) -> u64,
 ) -> Budgets {
     let Some(ladder) = budgets
         .voxels
@@ -259,7 +295,7 @@ pub fn fit_voxels(
             voxels: Some(ladder.clone().at(rows)),
             ..budgets.clone()
         };
-        compile_axes(trace, &at, profile).map_or(u64::MAX, |compiled| compiled.arena.bytes)
+        compile_axes(trace, &at, profile).map_or(u64::MAX, |compiled| bytes(&compiled, &at))
     });
     budgets.voxels = Some(ladder.at(fitted));
     budgets
@@ -324,6 +360,35 @@ pub fn arena_rung(
     narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(tokens);
     narrow.tokens.buckets.retain(|&rows| rows <= tokens);
     arena::carve(trace, &narrow, &compiled.classes, concurrency)
+}
+
+/// The carve of `compiled`'s arena for fires whose widest voxel value is of
+/// at most `rows` rows ([`FireRows::voxels`]), every other ceiling as
+/// `budgets` states it. A fire counts its voxels as the whole arena does, so
+/// each value takes its rows by the same rule here as there.
+pub fn arena_clips(
+    trace: &Trace,
+    budgets: &Budgets,
+    compiled: &CompiledModel,
+    rows: u32,
+) -> Result<ArenaMap, Error> {
+    let mut narrow = budgets.clone();
+    if let Some(ladder) = &mut narrow.voxels {
+        let most = u64::from(ladder.max_voxels.max(1));
+        let share = |own: u32| (u64::from(own) * u64::from(rows)).div_ceil(most) as u32;
+        let own = ladder.class_rows.iter().map(|&own| share(own)).collect();
+        *ladder = ladder.clone().at(rows);
+        ladder.class_rows = own;
+    }
+    let mut map = arena_rung(trace, &narrow, compiled, u32::MAX)?;
+    for (narrow, whole) in map.placements.iter_mut().zip(&compiled.arena.placements) {
+        if let (Placement::Arena { rows, .. }, Placement::Arena { rows: stated, .. }) =
+            (narrow, whole)
+        {
+            *rows = *stated;
+        }
+    }
+    Ok(map)
 }
 
 /// Returns the set of decode-only classes (`tokens <= 1`, via either `Builtin::SingleToken`

@@ -186,6 +186,39 @@ pub(super) fn group_launch(items: u32, routes: u32, n: u32) -> Launch {
 /// The slices of one expert a work item can name: 16 bits of it.
 pub(super) const ORDER_SLICES: u32 = 65_535;
 
+/// The slab a routed product's route order lays (`route_order`), one a
+/// stream, over `route_count` routes of a bank of `experts` (0 where the
+/// trace does not spell them: the most an order takes, `ORDER_EXPERT_CAP`):
+/// its work items at a slice of one route, the most any slice spells.
+#[must_use]
+pub(crate) fn stated_route_order(
+    route_count: u32,
+    experts: u32,
+) -> Vec<(&'static str, u64, crate::dispatch::Laid)> {
+    let experts = match experts {
+        0 => ORDER_EXPERT_CAP,
+        experts => experts.min(ORDER_EXPERT_CAP),
+    } as usize;
+    let routes = route_count as usize;
+    let offsets_at = routes.next_multiple_of(64);
+    let work_cap = routes + experts.min(routes);
+    let work_at = (offsets_at + experts + 2).next_multiple_of(64);
+    let spans = route_count.div_ceil(ORDER_SPAN);
+    let spans = if spans >= ORDER_SPANS_FROM {
+        spans as usize
+    } else {
+        0
+    };
+    let hist_at = (work_at + work_cap).next_multiple_of(64);
+    vec![(
+        ROUTE_ORDER,
+        ((hist_at + spans * (experts + 1)) * core::mem::size_of::<i32>()) as u64,
+        crate::dispatch::Laid::Stream,
+    )]
+}
+
+const ROUTE_ORDER: &str = "moe_route_order";
+
 pub(super) fn route_order(
     ctx: &Ctx,
     op: &'static str,
@@ -194,7 +227,6 @@ pub(super) fn route_order(
     experts: u32,
     group: u32,
 ) -> Result<RouteOrder, Error> {
-    const ROUTE_ORDER: &str = "moe_route_order";
     const ORDER_BLOCK: u32 = 1024;
     // A work item packs its expert's slice in 16 bits (`e * 65536 + s`,
     // `linear/quant.hip`): one expert may take every route.

@@ -1,20 +1,106 @@
-//! Whisper's log-mel (`WhisperFeatureExtractor`), which Whisper and the
-//! models built on its encoder hear: a periodic Hann window of `n_fft`
-//! samples every `hop`, a Slaney-normalized bank of `mels` over 0 to half
-//! the rate, `log10`, floored 8 below the clip's peak and mapped by
-//! `(x + 4) / 4`. The figures are the model's, as its program states them.
+//! A clip's log-mel, as the model that hears it states it: Whisper's
+//! (`WhisperFeatureExtractor`: a periodic Hann window of `n_fft` samples
+//! every `hop`, reflected at the edges, `log10` floored 8 below the clip's
+//! peak and mapped by `(x + 4) / 4`) or NeMo's (`FilterbankFeatures`: a
+//! pre-emphasis, a symmetric Hann window shorter than `n_fft`, zeros past
+//! the edges, `ln(x + 2^-24)` and, where the model normalizes it, each
+//! band to zero mean and unit deviation, as its release does
+//! ([`Normalization`])). Either sums a Slaney-normalized
+//! bank of `mels` over 0 to half the rate. The figures are the model's, as
+//! its program states them.
+//!
+//! A model that hears the samples themselves may take them normalized over
+//! the clip, as its release does ([`normalize_bands`]).
 
 /// A model's log-mel, as it states it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
     /// The rate it hears, in Hz.
     pub rate: u32,
     /// Its bands.
     pub mels: usize,
-    /// The window, in samples.
+    /// The transform's length, in samples.
     pub n_fft: usize,
     /// The stride between frames, in samples.
     pub hop: usize,
+    /// The Hann window's length, centred in `n_fft`.
+    pub window: usize,
+    /// A symmetric window (`periodic=False`), not a periodic one.
+    pub symmetric: bool,
+    /// `x[t] - k * x[t - 1]` before the transform, where stated.
+    pub preemphasis: Option<f32>,
+    /// What a frame reads past the clip's edges.
+    pub edge: Edge,
+    /// How the bands' power becomes the log-mel.
+    pub scale: Scale,
+}
+
+/// What a frame reads past a clip's edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The clip reflected, as `torch.stft(pad_mode="reflect")`.
+    Reflect,
+    /// Silence.
+    Zeros,
+}
+
+/// How a band's power becomes its log-mel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scale {
+    /// `log10`, floored 8 below the clip's peak, mapped by `(x + 4) / 4`.
+    Peak,
+    /// `ln(x + 2^-24)`.
+    Ln,
+    /// `ln(x + 2^-24)`, then each band normalized over the clip's frames.
+    Normalized(Normalization),
+}
+
+/// How a band is brought to zero mean and unit deviation over its frames:
+/// `(x - mean) / sqrt(var + eps)` or `(x - mean) / (sqrt(var) + eps)`, the
+/// variance over the frames or (`unbiased`) one fewer. A release's own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Normalization {
+    pub eps: f64,
+    /// What `eps` is added to.
+    pub eps_on: EpsOn,
+    pub unbiased: bool,
+}
+
+/// What a normalization's `eps` is added to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpsOn {
+    /// The variance, inside the root (`Wav2Vec2FeatureExtractor`'s).
+    Variance,
+    /// The deviation, past the root (NeMo's `normalize_batch`).
+    Deviation,
+}
+
+/// Each band of `values` (`[bands][frames]` row-major) to zero mean and
+/// unit deviation over its frames, as `norm` states: a log-mel's
+/// [`Scale::Normalized`], and how a model normalizing the samples
+/// themselves (one band) hears them.
+pub fn normalize_bands(values: &mut [f32], frames: usize, norm: Normalization) {
+    let count = if norm.unbiased {
+        frames as f64 - 1.0
+    } else {
+        frames as f64
+    };
+    for band in values.chunks_exact_mut(frames.max(1)) {
+        let mean = band.iter().map(|&v| f64::from(v)).sum::<f64>() / frames as f64;
+        let var = band
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / count;
+        let var = if var.is_finite() { var } else { 0.0 };
+        let std = match norm.eps_on {
+            EpsOn::Variance => (var + norm.eps).sqrt(),
+            EpsOn::Deviation => var.sqrt() + norm.eps,
+        };
+        for v in band {
+            *v = ((f64::from(*v) - mean) / std) as f32;
+        }
+    }
 }
 
 fn hz_to_mel(f: f64) -> f64 {
@@ -55,8 +141,101 @@ fn mel_bank(rate: u32, mels: usize, bins: usize) -> Vec<Vec<f64>> {
         .collect()
 }
 
+/// The powers of the first `n / 2 + 1` bins of real frames of `n` samples,
+/// two frames a transform: a mixed-radix FFT over `n`'s prime factors.
+struct Powers {
+    n: usize,
+    factors: Vec<usize>,
+    /// `e^(-2πi k / n)`.
+    turn: Vec<[f64; 2]>,
+    packed: Vec<[f64; 2]>,
+    bins: Vec<[f64; 2]>,
+}
+
+impl Powers {
+    fn of(n: usize) -> Self {
+        let (mut factors, mut rest, mut p) = (Vec::new(), n, 2);
+        while rest > 1 {
+            if rest.is_multiple_of(p) {
+                factors.push(p);
+                rest /= p;
+            } else {
+                p += 1;
+            }
+        }
+        let turn = (0..n)
+            .map(|k| {
+                let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                [a.cos(), -a.sin()]
+            })
+            .collect();
+        Self {
+            n,
+            factors,
+            turn,
+            packed: vec![[0.0; 2]; n],
+            bins: vec![[0.0; 2]; n],
+        }
+    }
+
+    /// The powers of the packed frames, the real parts' and the imaginary
+    /// parts', each `n / 2 + 1` long.
+    fn of_packed(&mut self, first: &mut [f64], second: &mut [f64]) {
+        transform(
+            &self.packed,
+            1,
+            &mut self.bins,
+            &self.factors,
+            &self.turn,
+            &mut Vec::new(),
+        );
+        for (k, (a, b)) in first.iter_mut().zip(second).enumerate() {
+            let [zr, zi] = self.bins[k];
+            let [cr, ci] = self.bins[(self.n - k) % self.n];
+            *a = ((zr + cr).powi(2) + (zi - ci).powi(2)) / 4.0;
+            *b = ((zi + ci).powi(2) + (cr - zr).powi(2)) / 4.0;
+        }
+    }
+}
+
+/// The transform of every `stride`-th of `x` into `out`, whose length is
+/// the product of `factors`; `turn` is the whole transform's.
+fn transform(
+    x: &[[f64; 2]],
+    stride: usize,
+    out: &mut [[f64; 2]],
+    factors: &[usize],
+    turn: &[[f64; 2]],
+    terms: &mut Vec<[f64; 2]>,
+) {
+    let Some((&p, factors)) = factors.split_first() else {
+        out[0] = x[0];
+        return;
+    };
+    let m = out.len() / p;
+    for (q, part) in out.chunks_exact_mut(m).enumerate() {
+        transform(&x[q * stride..], stride * p, part, factors, turn, terms);
+    }
+    for k in 0..m {
+        terms.clear();
+        terms.extend((0..p).map(|q| {
+            let ([a, b], [c, d]) = (out[q * m + k], turn[q * k * stride]);
+            [a * c - b * d, a * d + b * c]
+        }));
+        for r in 0..p {
+            let mut sum = terms[0];
+            for (q, &[a, b]) in terms.iter().enumerate().skip(1) {
+                let [c, d] = turn[(q * r % p) * m * stride];
+                sum[0] += a * c - b * d;
+                sum[1] += a * d + b * c;
+            }
+            out[r * m + k] = sum;
+        }
+    }
+}
+
 /// The log-mel of `samples`, at `spec.rate`, `[mels][frames]` row-major,
-/// and the frame count.
+/// and the frame count: one a `hop`.
 #[must_use]
 pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
     let Spec {
@@ -64,22 +243,40 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
         mels,
         n_fft,
         hop,
+        ..
     } = spec;
     let n = samples.len();
     let frames = n / hop;
     if frames == 0 {
         return (Vec::new(), 0);
     }
+    let emphasized: Vec<f32>;
+    let samples = match spec.preemphasis {
+        Some(k) => {
+            emphasized = (0..n)
+                .map(|t| {
+                    if t == 0 {
+                        samples[0]
+                    } else {
+                        samples[t] - k * samples[t - 1]
+                    }
+                })
+                .collect();
+            &emphasized
+        }
+        None => samples,
+    };
     let bins = n_fft / 2 + 1;
+    // The window, centred in the transform's `n_fft` (as `torch.stft` pads it).
+    let length = spec.window.clamp(1, n_fft);
+    let offset = (n_fft - length) / 2;
+    let period = if spec.symmetric { length - 1 } else { length }.max(1);
     let window: Vec<f64> = (0..n_fft)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n_fft as f64).cos())
-        .collect();
-    let (cos, sin): (Vec<f64>, Vec<f64>) = (0..n_fft)
-        .map(|i| {
-            let a = 2.0 * std::f64::consts::PI * i as f64 / n_fft as f64;
-            (a.cos(), a.sin())
+        .map(|i| match i.checked_sub(offset).filter(|&j| j < length) {
+            Some(j) => 0.5 - 0.5 * (2.0 * std::f64::consts::PI * j as f64 / period as f64).cos(),
+            None => 0.0,
         })
-        .unzip();
+        .collect();
     let bank = mel_bank(rate, mels, bins);
     // Each filter's nonzero span, so a frame only sums where it weighs.
     let spans: Vec<(usize, usize)> = bank
@@ -91,51 +288,57 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
         })
         .collect();
     let half = (n_fft / 2) as isize;
-    // Reflect padding, as `torch.stft(center=True)`.
+    // Centred frames (`torch.stft(center=True)`): past the edges, the clip
+    // reflected or silence.
     let last = n as isize - 1;
     let at = |i: isize| -> f64 {
-        let j = if i < 0 {
-            -i
-        } else if i > last {
-            2 * last - i
-        } else {
-            i
+        let j = match spec.edge {
+            _ if (0..=last).contains(&i) => i,
+            Edge::Zeros => return 0.0,
+            Edge::Reflect if i < 0 => -i,
+            Edge::Reflect => 2 * last - i,
         };
         f64::from(samples[j.clamp(0, last.max(0)) as usize])
     };
     let mut out = vec![0f32; mels * frames];
-    let mut frame = vec![0f64; n_fft];
-    let mut power = vec![0f64; bins];
+    let mut powers = Powers::of(n_fft);
+    let mut pair = [vec![0f64; bins], vec![0f64; bins]];
     for t in 0..frames {
-        let start = (t * hop) as isize - half;
-        for (i, x) in frame.iter_mut().enumerate() {
-            *x = at(start + i as isize) * window[i];
-        }
-        for (k, p) in power.iter_mut().enumerate() {
-            let (mut re, mut im) = (0f64, 0f64);
-            let mut w = 0;
-            for x in &frame {
-                re += x * cos[w];
-                im -= x * sin[w];
-                w += k;
-                if w >= n_fft {
-                    w -= n_fft;
-                }
+        if t % 2 == 0 {
+            let start = (t * hop) as isize - half;
+            let next = if t + 1 < frames { 1.0 } else { 0.0 };
+            for (i, x) in powers.packed.iter_mut().enumerate() {
+                let i_at = start + i as isize;
+                *x = [
+                    at(i_at) * window[i],
+                    next * at(i_at + hop as isize) * window[i],
+                ];
             }
-            *p = re * re + im * im;
+            let [first, second] = &mut pair;
+            powers.of_packed(first, second);
         }
+        let power = &pair[t % 2];
         for (m, (filter, &(lo, hi))) in bank.iter().zip(&spans).enumerate() {
             let e: f64 = filter[lo..hi]
                 .iter()
                 .zip(&power[lo..hi])
                 .map(|(f, p)| f * p)
                 .sum();
-            out[m * frames + t] = e.max(1e-10).log10() as f32;
+            out[m * frames + t] = match spec.scale {
+                Scale::Peak => e.max(1e-10).log10() as f32,
+                Scale::Ln | Scale::Normalized(_) => (e + 2f64.powi(-24)).ln() as f32,
+            };
         }
     }
-    let peak = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    for v in &mut out {
-        *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+    match spec.scale {
+        Scale::Ln => {}
+        Scale::Peak => {
+            let peak = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for v in &mut out {
+                *v = (v.max(peak - 8.0) + 4.0) / 4.0;
+            }
+        }
+        Scale::Normalized(norm) => normalize_bands(&mut out, frames, norm),
     }
     (out, frames)
 }
@@ -144,18 +347,145 @@ pub fn log_mel(samples: &[f32], spec: Spec) -> (Vec<f32>, usize) {
 mod tests {
     use super::*;
 
+    /// Whisper's, for an 80-band model.
     const WHISPER: Spec = Spec {
         rate: 16_000,
         mels: 80,
         n_fft: 400,
         hop: 160,
+        window: 400,
+        symmetric: false,
+        preemphasis: None,
+        edge: Edge::Reflect,
+        scale: Scale::Peak,
     };
 
     #[test]
     fn mel_every_case() {
+        the_powers_are_the_transforms();
         a_tone_is_loudest_in_the_band_holding_its_pitch();
+        a_normalized_band_has_zero_mean_and_unit_deviation();
+        a_nemo_log_mel_is_the_parakeet_extractors();
+        a_clip_of_samples_is_normalized_as_wav2vec2s_extractor();
     }
 
+    /// Two frames' powers, by the sum that defines them, over a power of
+    /// two, a mixed size and an odd one.
+    fn the_powers_are_the_transforms() {
+        for n in [512usize, 400, 45] {
+            let frame = |f: f64| (0..n).map(move |i| (i as f64 * f).sin() + 0.3 * f);
+            let mut powers = Powers::of(n);
+            for (at, pair) in powers.packed.iter_mut().zip(frame(0.7).zip(frame(2.1))) {
+                *at = [pair.0, pair.1];
+            }
+            let mut got = [vec![0.0; n / 2 + 1], vec![0.0; n / 2 + 1]];
+            let [first, second] = &mut got;
+            powers.of_packed(first, second);
+            for (f, got) in [0.7, 2.1].into_iter().zip(&got) {
+                for (k, &got) in got.iter().enumerate() {
+                    let (mut re, mut im) = (0.0, 0.0);
+                    for (i, x) in frame(f).enumerate() {
+                        let a = 2.0 * std::f64::consts::PI * (i * k % n) as f64 / n as f64;
+                        re += x * a.cos();
+                        im -= x * a.sin();
+                    }
+                    let want: f64 = re * re + im * im;
+                    assert!((got - want).abs() < 1e-8, "{n} {f} {k}: {got} {want}");
+                }
+            }
+        }
+    }
+
+    /// `ParakeetFeatureExtractor`'s figures (torch's STFT, 8 bands) of a
+    /// tenth of a second, two tones: by `ln`, and normalized.
+    #[test]
+    fn a_nemo_log_mel_is_the_parakeet_extractors() {
+        let clip: Vec<f32> = (0..1600)
+            .map(|i| (i as f32 * 0.3).sin() * 0.5 + 0.1 * (i as f32 * 0.013).sin())
+            .collect();
+        for (scale, want) in [
+            (Scale::Ln, [-5.2207, -15.5517, -14.482, -7.2314]),
+            (Scale::Normalized(NEMO), [2.7563, -0.5744, 0.2768, 2.3914]),
+        ] {
+            let spec = Spec {
+                mels: 8,
+                n_fft: 512,
+                window: 400,
+                symmetric: true,
+                preemphasis: Some(0.97),
+                edge: Edge::Zeros,
+                scale,
+                ..WHISPER
+            };
+            let (mel, frames) = log_mel(&clip, spec);
+            assert_eq!(frames, 10);
+            let got = [mel[0], mel[3 * 10 + 5], mel[7 * 10 + 9], mel[5 * 10]];
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 2e-3, "{scale:?}: {got:?} is not {want:?}");
+            }
+        }
+    }
+
+    /// NeMo's per-band normalization (`normalize_batch`).
+    const NEMO: Normalization = Normalization {
+        eps: 1e-5,
+        eps_on: EpsOn::Deviation,
+        unbiased: true,
+    };
+
+    /// `Wav2Vec2FeatureExtractor.zero_mean_unit_var_norm`'s figures,
+    /// `(x - mean) / sqrt(var + 1e-7)`: of a loud clip, and of one so quiet
+    /// that the 1e-7 holds it down.
+    // -0.707107 is the extractor's figure, not 1/√2 spelled short.
+    #[test]
+    #[allow(clippy::approx_constant)]
+    fn a_clip_of_samples_is_normalized_as_wav2vec2s_extractor() {
+        let wav2vec2 = Normalization {
+            eps: 1e-7,
+            eps_on: EpsOn::Variance,
+            unbiased: false,
+        };
+        for (clip, want) in [
+            (
+                &[0.1, -0.4, 0.25, 0.0, -0.05][..],
+                &[0.555889, -1.760314, 1.250749, 0.092648, -0.138972][..],
+            ),
+            (&[1e-4, -2e-4, 3e-4], &[0.088388, -0.707107, 0.618719]),
+        ] {
+            let mut x = clip.to_vec();
+            normalize_bands(&mut x, clip.len(), wav2vec2);
+            for (g, w) in x.iter().zip(want) {
+                assert!((g - w).abs() < 1e-5, "{x:?} is not {want:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_normalized_band_has_zero_mean_and_unit_deviation() {
+        let spec = Spec {
+            n_fft: 512,
+            window: 400,
+            symmetric: true,
+            preemphasis: Some(0.97),
+            edge: Edge::Zeros,
+            scale: Scale::Normalized(NEMO),
+            mels: 128,
+            ..WHISPER
+        };
+        let tone: Vec<f32> = (0..spec.rate as usize / 4)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / spec.rate as f32).sin())
+            .collect();
+        let (mel, frames) = log_mel(&tone, spec);
+        assert_eq!(frames, tone.len() / spec.hop);
+        for band in mel.chunks_exact(frames) {
+            let mean = band.iter().sum::<f32>() / frames as f32;
+            let var = band.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / (frames - 1) as f32;
+            assert!(mean.abs() < 1e-3, "mean {mean}");
+            assert!(var < 1.0 + 1e-3, "variance {var}");
+        }
+    }
+
+    #[test]
     fn a_tone_is_loudest_in_the_band_holding_its_pitch() {
         let tone: Vec<f32> = (0..WHISPER.rate as usize / 4)
             .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / WHISPER.rate as f32).sin())

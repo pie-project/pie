@@ -78,7 +78,7 @@ impl SlotPool {
         below: u32,
     ) -> Option<Vec<ChunkMove>> {
         let run = run.max(1);
-        if run > self.segments.segment_chunks() || self.compacting() {
+        if run > self.segments.run_chunks() || self.compacting() {
             return None;
         }
         let below = below.min(self.state_limit());
@@ -115,6 +115,7 @@ impl SlotPool {
         let still = |chunk: u32| self.moving_out.contains_key(&chunk) || self.fenced.get(chunk);
         let movable = |chunk: u32| {
             chunk >= self.reserved
+                && self.segments.state(self.segments.of(chunk)) == SegmentState::Committed
                 && !self.free.get(chunk)
                 && !still(chunk)
                 && self.chunks[self.physical_to_logical[chunk as usize] as usize].shape != NO_SHAPE
@@ -124,11 +125,7 @@ impl SlotPool {
         };
         let limit = below.min(self.ceiling);
         let mut windows: Vec<(u32, u32)> = Vec::new();
-        for segment in 0..self.segments.count() {
-            if self.segments.state(segment) != SegmentState::Committed {
-                continue;
-            }
-            let range = self.segments.range(segment);
+        for range in self.segments.run_ranges() {
             let end = range.end.min(limit);
             let mut start = range.start;
             while start + run <= end {

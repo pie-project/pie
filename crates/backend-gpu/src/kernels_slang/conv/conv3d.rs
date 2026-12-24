@@ -29,19 +29,13 @@ const TILED_THREADS: u32 = 256;
 const STEP: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimePad {
-    Zero,
-    Replicate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv3d {
     pub k: [u32; 3],
     pub stride: [u32; 3],
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [poem_ir::PadMode; 3],
     pub dilation: [u32; 3],
     pub depthwise: bool,
 }
@@ -68,7 +62,11 @@ impl Conv3d {
             }
         }
         v.push(i32::from(self.causal_t).arg());
-        v.push(i32::from(self.time_pad == TimePad::Replicate).arg());
+        v.push(
+            poem_ir::PadMode::replicating(self.pad_mode)
+                .cast_signed()
+                .arg(),
+        );
         v.push(stated(OP, clips)?.arg());
         v.push(stated(OP, rows)?.arg());
         Ok(v)

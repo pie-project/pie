@@ -58,8 +58,8 @@ fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Res
 
 impl Model {
     fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
-        // The deployment's template: its config, never the model.
-        let template = Template::of_args(args)?;
+        // The template the model's meta states, under its route's `args`: never the request's.
+        let template = Template::stated(&inferlet::meta::meta_value()?, args)?;
         Ok(Self {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,
@@ -163,7 +163,7 @@ mod tests {
     fn answer(args: &Value, path: &str, body: Value) -> Option<(u64, String)> {
         let envelope = Incoming::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
         let (protocol, req) = parse_chat(&envelope).unwrap();
-        let template = Template::of_args(args).unwrap();
+        let template = Template::stated(&json!({}), args).unwrap();
         let error = admit(&template, &protocol, &req).err()?;
         Some((u64::from(error.status), error.message().into()))
     }

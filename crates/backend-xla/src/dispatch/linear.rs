@@ -363,6 +363,10 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
+            // A pick limited to its best groups of experts no kernel here takes.
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 bias,

@@ -55,10 +55,8 @@ __global__ __launch_bounds__(256) void cache_gather(
     int base;
     Lane g;
     const int l = cache_lane_of(grid, lanes, frames, row, base, g);
-    if (l < 0) {
-        cache[e] = T{static_cast<unsigned short>(0)};
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const long long local = static_cast<long long>(row - base) * c + col;
     if (local >= row_elems) {
         cache[e] = T{static_cast<unsigned short>(0)};

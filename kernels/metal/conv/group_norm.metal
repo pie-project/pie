@@ -138,13 +138,11 @@ template <typename T>
   const size_t e = size_t(row) * size_t(channels) + size_t(col);
   SpatialClip box;
   const int l = clip_of(grid, int(clips), int(row + base), box);
-  float v = 0.0f;
-  if (l >= 0) {
-    const uint group = col / (channels / groups);
-    const float2 st = stats[size_t(l) * size_t(groups) + size_t(group)];
-    v = fma((float(x[e]) - st.x) * st.y, weight[col], bias[col]);
-    if (silu != 0) v = v / (1.0f + precise::exp(-v));
-  }
+  if (l < 0) return;
+  const uint group = col / (channels / groups);
+  const float2 st = stats[size_t(l) * size_t(groups) + size_t(group)];
+  float v = fma((float(x[e]) - st.x) * st.y, weight[col], bias[col]);
+  if (silu != 0) v = v / (1.0f + precise::exp(-v));
   y[e] = static_cast<T>(v);
 }
 

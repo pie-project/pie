@@ -720,6 +720,51 @@ fn share(span: u64, live: u64) -> f64 {
     span as f64 / live as f64
 }
 
+/// The fire top a load holds: `top` rows, or where the model reads a still
+/// of `span` token rows in one fire (`Facts::picture_rows`) past it, the
+/// narrowest feasible rung that holds the still. Refused, naming the
+/// still's rows, where no rung does.
+pub fn holding(rungs: &[RungFacts], top: u32, span: Option<u32>) -> Result<u32, String> {
+    let Some(span) = span.filter(|&span| span > top) else {
+        return Ok(top);
+    };
+    rungs
+        .iter()
+        .filter(|r| r.infeasible.is_none() && r.tokens >= span)
+        .map(|r| r.tokens)
+        .min()
+        .ok_or_else(|| {
+            format!(
+                "no rung of this load holds the model's largest still, {span} token rows in one \
+                 fire: the widest feasible is {}",
+                rungs
+                    .iter()
+                    .filter(|r| r.infeasible.is_none())
+                    .map(|r| r.tokens)
+                    .max()
+                    .unwrap_or(0)
+            )
+        })
+}
+
+/// [`holding`] of a chosen rung: `pick`, or the rung that holds the still.
+pub fn holding_top(
+    rungs: &[RungFacts],
+    pick: TopRung,
+    span: Option<u32>,
+) -> Result<TopRung, String> {
+    let tokens = holding(rungs, pick.tokens, span)?;
+    Ok(rungs
+        .iter()
+        .find(|r| r.tokens == tokens && tokens != pick.tokens)
+        .map_or(pick, |r| TopRung {
+            tokens,
+            lanes: r.lanes,
+            span_bytes: r.span_bytes,
+            why: pick.why,
+        }))
+}
+
 /// The key a model is named by on a device's checks: its deployment (the
 /// architecture as configured, with its weight and kv dtypes:
 /// `qwen3(size=8b)-bf16-kv-bf16`), less any tensor-parallel width suffix, as one
@@ -822,5 +867,16 @@ mod tests {
                 (2048, 6000 * MIB, "past one binding")
             ]
         );
+    }
+
+    #[test]
+    fn a_top_holds_the_model_s_largest_still() {
+        let mut rungs = vec![rung(256, 1), rung(512, 2), rung(1024, 4)];
+        assert_eq!(holding(&rungs, 256, None), Ok(256));
+        assert_eq!(holding(&rungs, 256, Some(273)), Ok(512));
+        assert_eq!(holding(&rungs, 1024, Some(273)), Ok(1024));
+        rungs[1].infeasible = Some("no room");
+        rungs[2].infeasible = Some("no room");
+        assert!(holding(&rungs, 256, Some(273)).is_err_and(|why| why.contains("273")));
     }
 }

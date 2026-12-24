@@ -203,7 +203,8 @@ __global__ __launch_bounds__(256) void cells(
     o[width - 1] = static_cast<float>(g.w);
 }
 
-// Zeros where the group packs none.
+// Zeros where the group packs none. `csr` counts fire rows, so `x` is read
+// fire-wide, whatever window `y`'s rows are run in.
 __global__ __launch_bounds__(256) void group_first(
     const float* __restrict__ x,
     const int* __restrict__ csr,
@@ -211,7 +212,6 @@ __global__ __launch_bounds__(256) void group_first(
     const int* __restrict__ lanes,
     float* __restrict__ y,
     int width,
-    int x_rows,
     int lane_count,
     int group_count,
     int rows)
@@ -223,7 +223,7 @@ __global__ __launch_bounds__(256) void group_first(
     const int at = (g >= 0 && g < group_count && csr[g + 1] > csr[g]) ? csr[g] : -1;
     float* o = y + static_cast<long long>(width) * row;
     for (int c = 0; c < width; ++c) {
-        o[c] = (at >= 0 && at < x_rows) ? x[static_cast<long long>(width) * at + c] : 0.0f;
+        o[c] = at >= 0 ? x[static_cast<long long>(width) * at + c] : 0.0f;
     }
 }
 

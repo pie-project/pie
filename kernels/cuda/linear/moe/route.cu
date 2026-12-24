@@ -805,6 +805,12 @@ __device__ __forceinline__ float sqrt_softplus(float x) {
 // weight 0 (sigmoid) or -1 (sqrt-softplus).
 constexpr int kRankedRows = 4;
 
+__device__ __forceinline__ float ranked_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
 template <class T, bool kSoftplus, int kPer>
 __global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
     const T* __restrict__ logits,
@@ -816,6 +822,8 @@ __global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
     int K,
     bool renormalize,
     float routed_scaling_factor,
+    int groups,
+    int kept,
     const u32* __restrict__ win)
 {
     // A programmatic dependent (`kernel.pdl`) touches nothing until its
@@ -854,6 +862,46 @@ __global__ void __launch_bounds__(32 * kRankedRows) moe_topk_ranked(
                 const unsigned u = __float_as_uint(v);
                 key[m] = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
             }
+        }
+    }
+    // A pick limited to `kept` of `groups` equal groups: a group scores the
+    // sum of its two best keyed values, lane `g` holds group `g`'s, and the
+    // experts of a group `kept` others outrank never win.
+    if (groups > 1) {
+        const int size = E / groups;
+        const float none = __int_as_float(static_cast<int>(0xff800000u));
+        float mine = none;
+        for (int g = 0; g < groups; ++g) {
+            float a = none, b = none;
+#pragma unroll
+            for (int m = 0; m < kPer; ++m) {
+                const int e = tid + 32 * m;
+                if (e < E && e / size == g && key[m] != 0u) {
+                    const float v = correction_bias != nullptr ? orig[m] + bias[m] : orig[m];
+                    if (v > a) {
+                        b = a;
+                        a = v;
+                    } else if (v > b) {
+                        b = v;
+                    }
+                }
+            }
+            const float top = ranked_warp_max(a);
+            const unsigned holder = __ballot_sync(0xffffffffu, a == top);
+            const int first = __ffs(holder) - 1;
+            const float second = ranked_warp_max(tid == first ? b : a);
+            if (tid == g) mine = top + second;
+        }
+        int ahead = 0;
+        for (int g = 0; g < groups; ++g) {
+            const float other = __shfl_sync(0xffffffffu, mine, g);
+            ahead += (other > mine || (other == mine && g < tid)) ? 1 : 0;
+        }
+        const unsigned keep = __ballot_sync(0xffffffffu, tid < groups && ahead < kept);
+#pragma unroll
+        for (int m = 0; m < kPer; ++m) {
+            const int e = tid + 32 * m;
+            if (e < E && !((keep >> (e / size)) & 1u)) key[m] = 0u;
         }
     }
     i32* idx = topk_idx + static_cast<long long>(plane_row) * K;

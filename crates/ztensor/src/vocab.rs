@@ -25,6 +25,45 @@ pub const TOKENIZER: &str = "pie.tokenizer/1";
 /// A model's configuration as its release states it: JSON bytes.
 pub const CONFIG: &str = "pie.config/1";
 
+/// The attribute a foreign tensor saved permuted states its storage's order
+/// by (a transposed view a torch file keeps as it lies): its dims, outermost
+/// first, as its storage lays them. Its bytes lie in that order under its
+/// own (logical) shape; a reader of them lays them back.
+pub const LAID: &str = "laid";
+
+/// The storage order of a `rank`-dim tensor's dims its `attributes` state
+/// ([`LAID`]), where they state one.
+///
+/// # Errors
+///
+/// A stated order that is no order of the tensor's `rank` dims (a dim twice
+/// or missing, one past them, no list of dims): read as it lies, the tensor
+/// would land permuted with nothing to tell.
+pub fn laid_in(
+    attributes: Option<&Value>,
+    rank: usize,
+) -> std::result::Result<Option<Vec<usize>>, String> {
+    let Some(stated) = attributes.and_then(|a| a.get(LAID)) else {
+        return Ok(None);
+    };
+    let order: Option<Vec<usize>> = stated.as_array().and_then(|dims| {
+        dims.iter()
+            .map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()))
+            .collect()
+    });
+    let mut held = order.clone().unwrap_or_default();
+    held.sort_unstable();
+    match order {
+        Some(order) if held.iter().copied().eq(0..rank) => Ok(Some(order)),
+        Some(order) => Err(format!(
+            "its storage order `{LAID}` is stated as {order:?}, which is no order of its {rank} dims"
+        )),
+        None => Err(format!(
+            "its storage order `{LAID}` is stated as {stated:?}, which is no list of dims"
+        )),
+    }
+}
+
 /// The profile `obj` names, where it names one.
 pub fn profile_of(obj: &Object) -> Option<&str> {
     profile_in(obj.attributes.as_ref())

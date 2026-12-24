@@ -32,7 +32,6 @@ ssm.kda_chunked = true
 ssm.kda_step_fused = true
 ssm.conv_vec4 = true
 ssm.gdn_out_bf16 = true
-attn_res.fused_norm = true
 gemm.fp8_shadow = true
 # kernels launch as programmatic dependents, as on the RTX 5090: Qwen3-0.6B single-request decode
 # 1.58 -> 1.50 ms a token, greedy tokens unchanged

@@ -95,7 +95,7 @@ pub fn row_starts(tuning: &Tuning) -> Vec<u32> {
     [&[tile, split.start, split.end][..], &mpp].concat()
 }
 
-fn as_decode(plan: &PrefillPlan, mask: Tensor) -> DecodePlan {
+pub fn as_decode(plan: &PrefillPlan, mask: Tensor) -> DecodePlan {
     DecodePlan {
         positions: plan.positions,
         request_of_token: plan.request_of_token,

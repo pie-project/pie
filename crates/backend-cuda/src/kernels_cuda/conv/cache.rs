@@ -69,6 +69,16 @@ fn check(
     Ok((lanes, frames, c, row_elems, total, blocks, rows))
 }
 
+/// The slab a causal convolution gathers its frame cache into.
+pub const FRAME_CACHE: &str = "conv.conv3d.frame_cache";
+
+/// The frame cache of `bytes` a causal convolution gathers, reads and stores
+/// back within its launch: one tile a stream serves every causal
+/// convolution in turn, whatever region asks it.
+pub fn frame_cache(ctx: &Ctx, bytes: usize) -> Result<*mut core::ffi::c_void, Error> {
+    ctx.scratch_stream("conv.conv3d", FRAME_CACHE, bytes)
+}
+
 pub fn cache_gather(
     ctx: &Ctx,
     pool: &RecurrentPool,
@@ -138,4 +148,31 @@ pub fn cache_store(
             total.arg(),
         ],
     )
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    // A wan2 VAE asked its frame cache in each of its 108 regions, and a
+    // walk laid one cache a region, 35.7 GB: the regions of a stream share
+    // one, as wide as the widest asks.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_regions_of_a_stream_share_one_frame_cache() {
+        // SAFETY: nothing here fires; a size-only walk never hands the null
+        // stream to the runtime.
+        let ctx = unsafe { crate::kernels_cuda::jit::Ctx::on(core::ptr::null_mut()) };
+        crate::kernels_cuda::sizing::begin();
+        for (region, bytes) in [(1, 4096), (2, 8192), (3, 1024)] {
+            ctx.arm_region(region);
+            super::frame_cache(&ctx, bytes).expect("a walk takes any frame cache");
+        }
+        ctx.disarm_region();
+        let caches: Vec<_> = crate::kernels_cuda::sizing::end()
+            .keys
+            .into_iter()
+            .filter(|slab| slab.key.name == super::FRAME_CACHE)
+            .map(|slab| slab.asked)
+            .collect();
+        assert_eq!(caches, [8192], "one cache a stream, the widest ask");
+    }
 }

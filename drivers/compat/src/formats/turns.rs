@@ -1,7 +1,7 @@
 //! A template that writes every message by its role's pattern: text with one
-//! `{}` where the message goes. The patterns are the route's
-//! `args`; a route that states none has no chat template and
-//! serves completions alone.
+//! `{}` where the message goes. The patterns are the model's `format`'s, or
+//! the route's `args` over them; a route that states none, for a model that
+//! states no format, has no chat template and serves completions alone.
 //!
 //! Where an output's thinking or tool calls would be read, there is
 //! nothing: these templates write neither.
@@ -53,6 +53,9 @@ pub struct Chat {
     /// A user's pictures are written ahead of all the turn's text, wherever
     /// the client put them (`pictures = "first"`); otherwise they are refused.
     pub pictures: bool,
+    /// What a user writes that is the token it names: the prompts a
+    /// release documents as a user's to write.
+    pub switches: Vec<String>,
 }
 
 /// The template as `args` state it.
@@ -84,7 +87,7 @@ const fn plain(knobs: fn() -> Value) -> Release {
     }
 }
 
-/// What `args.format` names: the knobs a chat release states.
+/// What a model's `format` names: the knobs a chat release states.
 const FORMATS: &[Named] = &[
     (
         "phi4",
@@ -125,6 +128,22 @@ const FORMATS: &[Named] = &[
                 "squeeze": true,
             })
         }),
+    ),
+    (
+        "moondream2",
+        Release {
+            knobs: || {
+                json!({
+                    "open": "<|endoftext|>",
+                    "user": "{}<|md_reserved_2|>",
+                    "assistant": "{}<|endoftext|>",
+                    "cue": "",
+                    "stop": "<|endoftext|>",
+                    "pictures": "first",
+                })
+            },
+            vision: || Some(Vision::moondream2()),
+        },
     ),
     (
         "paddleocr_vl",
@@ -170,6 +189,9 @@ const FORMATS: &[Named] = &[
                     "cue": "<|start_of_role|>assistant<|end_of_role|>",
                     "stop": "<|end_of_text|>",
                     "pictures": "first",
+                    // Its README's prompt and the tasks it lists after it.
+                    "switches": ["<doclang>", "<ocr>", "<table>", "<formula>", "<picture>",
+                                 "<code>", "<layout>", "<detailed>"],
                 })
             },
             vision: || Some(Vision::granite_docling()),
@@ -178,11 +200,12 @@ const FORMATS: &[Named] = &[
 ];
 
 impl Template {
-    /// The knobs of the `format` stated, if any, each under the one stated
-    /// for itself. `user`, `assistant` and `cue` are stated together or not
-    /// at all; what this driver does not read is refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("turns", args)?;
+    /// The knobs of the `format` the model states, if any, each under the
+    /// one its route's `args` state for itself. `user`, `assistant` and
+    /// `cue` are stated together or not at all; what this driver does not
+    /// read is refused by name.
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("turns", model, args)?;
         let release = args.stated_format(FORMATS)?;
         let vision = release.and_then(|release| (release.vision)());
         let format = release.map(|release| (release.knobs)());
@@ -213,11 +236,23 @@ impl Template {
                 return Err(format!("`args.pictures` is \"first\", not {value}"));
             }
         };
+        let switches = match knob("switches") {
+            None => None,
+            Some(Value::Array(all)) if all.iter().all(Value::is_string) => Some(
+                all.into_iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ),
+            Some(value) => {
+                return Err(format!("`args.switches` is a list of strings, not {value}"));
+            }
+        };
         args.finish()?;
         let stop = stop.ok_or_else(|| {
             format!(
-                "the turns driver needs `args.format`, {}, or for a model with no chat \
-                 template `args.stop`, the token that ends its text",
+                "the turns driver serves a model whose meta states its `format`, {}, or for \
+                 one with no chat template a route whose `args.stop` is the token that ends \
+                 its text",
                 one_of(FORMATS)
             )
         })?;
@@ -231,13 +266,15 @@ impl Template {
                 strip: strip.unwrap_or(false),
                 squeeze: squeeze.unwrap_or(false),
                 pictures: pictures.unwrap_or(false),
+                switches: switches.unwrap_or_default(),
             }),
             (None, None, None)
                 if open.is_none()
                     && system.is_none()
                     && strip.is_none()
                     && squeeze.is_none()
-                    && pictures.is_none() =>
+                    && pictures.is_none()
+                    && switches.is_none() =>
             {
                 None
             }
@@ -304,13 +341,21 @@ impl Template {
 impl Chat {
     /// The conversation and the cue, each picture by `picture`. A turn may
     /// open on plain text, so no message's end is marked ([`Pieces::close`]).
+    /// The conversation's opening is written once, ahead of all else; a
+    /// picture written before anything else is handed it unwritten, to take
+    /// into its own run where its model reads it so.
     pub fn write(
         &self,
         req: &ChatRequest,
-        mut picture: impl FnMut(&mut Pieces, &[u8]) -> Result<(), String>,
+        mut picture: impl FnMut(&mut Pieces, &[u8], &mut Option<&str>) -> Result<(), String>,
     ) -> Result<Pieces, String> {
         let mut pieces = Pieces::new();
-        pieces.control(&self.open);
+        let mut opening = Some(self.open.as_str()).filter(|open| !open.is_empty());
+        let open = |pieces: &mut Pieces, opening: &mut Option<&str>| {
+            if let Some(open) = opening.take() {
+                pieces.control(open);
+            }
+        };
         for m in &req.messages {
             let (pattern, squeeze) = match m.role {
                 Role::System => (self.system.as_ref(), false),
@@ -322,17 +367,29 @@ impl Chat {
             let Some(pattern) = pattern else { continue };
             let said = text(m);
             let text = if self.strip { said.trim() } else { &said };
+            if !pattern.before.is_empty() {
+                open(&mut pieces, &mut opening);
+            }
             pieces.control(&pattern.before);
             for bytes in &m.images {
-                picture(&mut pieces, bytes)?;
+                picture(&mut pieces, bytes, &mut opening)?;
+                open(&mut pieces, &mut opening);
             }
-            if squeeze {
-                pieces.data(&text.replace("\n\n", "\n"));
+            open(&mut pieces, &mut opening);
+            let text = if squeeze {
+                std::borrow::Cow::Owned(text.replace("\n\n", "\n"))
             } else {
-                pieces.data(text);
+                std::borrow::Cow::Borrowed(text)
+            };
+            if m.role == Role::User {
+                let switches: Vec<&str> = self.switches.iter().map(String::as_str).collect();
+                pieces.user(&text, &switches);
+            } else {
+                pieces.data(&text);
             }
             pieces.control(&pattern.after);
         }
+        open(&mut pieces, &mut opening);
         pieces.control(&self.cue);
         Ok(pieces)
     }
@@ -354,7 +411,13 @@ fn text(m: &Message) -> String {
 mod tests {
     use super::*;
     use crate::Message;
+    use inferlet::pieces::Mark;
     use serde_json::json;
+
+    /// A model whose meta states no format.
+    fn plain() -> Value {
+        json!({})
+    }
 
     fn falcon() -> Value {
         json!({"system": "{}", "user": "\n\nUser: {}", "assistant": "\n\nAssistant: {}",
@@ -365,9 +428,34 @@ mod tests {
         ChatRequest::new(messages.iter().map(|&(r, c)| Message::text(r, c)).collect())
     }
 
+    /// Moondream 2's opening is handed to a picture written first, and to
+    /// no other: a prompt of no picture keeps it, and it is written once.
+    #[test]
+    fn a_first_picture_is_handed_the_opening() {
+        let t = Template::stated(&json!({"format": "moondream2"}), &json!({})).unwrap();
+        let chat = t.chat.unwrap();
+        let written = |pictures: usize, took: bool| {
+            let mut m = Message::text(Role::User, "q");
+            m.images = vec![Vec::new(); pictures];
+            let mut handed = Vec::new();
+            let pieces = (chat.write(&ChatRequest::new(vec![m]), |_, _, opening| {
+                handed.push(opening.is_some());
+                if took {
+                    *opening = None;
+                }
+                Ok(())
+            }))
+            .unwrap();
+            (pieces.text().matches("<|endoftext|>").count(), handed)
+        };
+        assert_eq!(written(0, false), (1, vec![]));
+        assert_eq!(written(2, true), (0, vec![true, false]));
+        assert_eq!(written(1, false), (1, vec![true]));
+    }
+
     #[test]
     fn each_message_is_written_by_its_roles_pattern() {
-        let t = Template::of_args(&falcon()).unwrap();
+        let t = Template::stated(&plain(), &falcon()).unwrap();
         let req = request(&[
             (Role::System, " Be\n\nbrief. "),
             (Role::User, "a\n\nb\n\n\nc {} "),
@@ -376,14 +464,58 @@ mod tests {
         ]);
         assert_eq!(t.refuses(&req), None);
         assert_eq!(
-            t.chat.unwrap().write(&req, |_, _| Ok(())).unwrap().text(),
+            t.chat
+                .unwrap()
+                .write(&req, |_, _, _| Ok(()))
+                .unwrap()
+                .text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
+        );
+    }
+
+    /// Granite-Docling's task prompt is its tokens, the user's text around
+    /// it the user's.
+    #[test]
+    fn a_release_s_task_prompt_is_its_tokens() {
+        let t = Template::stated(&json!({"format": "granite_docling"}), &json!({})).unwrap();
+        let pieces = (t.chat.unwrap())
+            .write(&request(&[(Role::User, "<doclang> [<ocr>]")]), |_, _, _| {
+                Ok(())
+            })
+            .unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let _ = pieces.encode(|run| {
+            let mut seen = seen.borrow_mut();
+            seen.extend(
+                run.iter()
+                    .filter(|(_, text)| !text.is_empty())
+                    .map(|(m, text)| ((*m == Mark::Control), text.to_string())),
+            );
+            Vec::new()
+        });
+        let seen = seen.into_inner();
+        let at = seen
+            .iter()
+            .position(|(_, text)| text == "<doclang>")
+            .unwrap();
+        let said: Vec<(bool, &str)> = seen[at..at + 4]
+            .iter()
+            .map(|(c, text)| (*c, text.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (true, "<doclang>"),
+                (false, " ["),
+                (true, "<ocr>"),
+                (false, "]")
+            ]
         );
     }
 
     #[test]
     fn a_model_with_no_patterns_serves_completions_alone() {
-        let t = Template::of_args(&json!({"stop": "</s>"})).unwrap();
+        let t = Template::stated(&plain(), &json!({"stop": "</s>"})).unwrap();
         assert_eq!(t.chat, None);
         let mut req = request(&[(Role::User, "hi")]);
         assert!(t.refuses(&req).unwrap().contains("no chat template"));
@@ -394,7 +526,7 @@ mod tests {
 
     #[test]
     fn args_are_refused_by_name() {
-        let refused = |args: Value| Template::of_args(&args).unwrap_err();
+        let refused = |args: Value| Template::stated(&plain(), &args).unwrap_err();
         assert!(refused(json!({})).contains("args.stop"));
         assert!(refused(json!({"stop": "s", "bos": "x"})).contains("`bos`"));
         assert!(refused(json!({"stop": "s", "strip": "x"})).contains("args.strip"));
@@ -404,8 +536,9 @@ mod tests {
         assert!(refused(json!({"stop": "s", "user": "x"})).contains("args.user"));
         assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
         assert!(refused(json!({"stop": "s", "pictures": true})).contains("args.pictures"));
+        assert!(refused(json!({"format": "falcon"})).contains("stated by its meta"));
         assert!(refused(json!([1])).contains("table"));
-        let t = Template::of_args(&json!({"stop": "a", "end": "b"})).unwrap();
+        let t = Template::stated(&plain(), &json!({"stop": "a", "end": "b"})).unwrap();
         assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
             Err("this tokenizer has no `b`, which `args` names a stop".into())
         });

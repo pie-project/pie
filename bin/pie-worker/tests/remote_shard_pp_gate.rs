@@ -198,6 +198,7 @@ GATE = struct(
     tied = True,
     theta = 1000000.0,
     norm_eps = 1e-6,
+    format = "qwen3",
     tokenizer = tokenizer.byte_bpe(
         vocab = 512,
         split = QWEN2_SPLIT_REGEX,
@@ -277,15 +278,12 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     ]
 }
 
-/// A worker's config under `home` mounting the chat driver at `/` with the
-/// format the gate's tokenizer spells.
+/// A worker's config under `home` mounting the chat driver at `/`, which
+/// reads the format the gate's entry states.
 fn chat_config(home: &Path) -> String {
-    write_cache_config(
-        home,
-        "[routes.\"/\"]\ndriver = \"chatml.wasm\"\nargs = { format = \"qwen3\" }\n",
-    )
-    .display()
-    .to_string()
+    write_cache_config(home, "[routes.\"/\"]\ndriver = \"chatml.wasm\"\n")
+        .display()
+        .to_string()
 }
 
 fn write_qwen3_sim_snapshot(dir: &Path) {
@@ -444,6 +442,9 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         "baseline CPU pie serve",
         Duration::from_secs(90),
     );
+    base_cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("baseline: {e}\n{}", base_proc.logs_raw()));
     let base_texts = query_chat_concurrent(base_cluster.gateway_http_addr, &prompts, 64)
         .unwrap_or_else(|e| panic!("baseline failed: {e}\n{}", base_proc.logs_raw()));
     base_proc.kill_now();
@@ -496,6 +497,15 @@ fn pie_serve_pull_rendezvous_two_process_http_64tok_3concurrent_matches_single_r
         "CPU pie serve --pp 2 --rendezvous",
         Duration::from_secs(90),
     );
+    pp_cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| {
+            panic!(
+                "pull-rendezvous PP=2: {e}\n--- leader ---\n{}\n--- follower ---\n{}",
+                pp_proc.logs_raw(),
+                shard_proc.logs_raw()
+            )
+        });
     let remote_texts = query_chat_concurrent(pp_cluster.gateway_http_addr, &prompts, 64)
         .unwrap_or_else(|e| {
             panic!(
@@ -575,20 +585,17 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
         Duration::from_secs(90),
     );
 
-    // Wait for EP follower to also print "Cluster runtime ready" so both EP runtimes
-    // are registered with `pie-controller` and dialed by `pie-gateway`.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !ep_follower
-        .logs_stripped()
-        .contains("Cluster runtime ready")
-    {
-        assert!(
-            Instant::now() < deadline,
-            "EP follower did not boot runtime within 60s:\n{}",
-            ep_follower.logs_raw()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // Both EP runtimes registered healthy and linked to the gateway: only
+    // then does it route the group.
+    cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| {
+            panic!(
+                "EP=2 group never became routable: {e}\n--- leader ---\n{}\n--- follower ---\n{}",
+                ep_leader.logs_raw(),
+                ep_follower.logs_raw()
+            )
+        });
 
     let prompts = ["t10 t11 t12 t13", "t20 t21 t22 t23 t24", "t30 t31 t32"];
     let out = query_chat_concurrent(cluster.gateway_http_addr, &prompts, 16).unwrap_or_else(|e| {

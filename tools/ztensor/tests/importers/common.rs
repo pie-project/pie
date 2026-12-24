@@ -206,9 +206,52 @@ pub fn program(arch: &str, args: &[&str]) -> Program {
 /// asserts it reads the release whole: every weight the program declares is
 /// read, and no tensor of the release is left unread.
 pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
+    reads_whole_without(arch, args, release, &[]);
+}
+
+/// [`reads_whole`] of a form of the release that holds nothing of the parts
+/// `without`: the import finds it lacks those alone, and what the program
+/// declares without them is read.
+pub fn reads_whole_without(arch: &str, args: &[&str], release: &Release, without: &[&str]) {
+    let read = reads(arch, args, release, without);
+    let unread: Vec<&str> = release
+        .names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !read.contains(*name))
+        .collect();
+    assert!(
+        unread.is_empty(),
+        "{arch} {args:?} leaves tensors of the release unread: {unread:?}"
+    );
+}
+
+/// Reads `release` onto the program `models/<arch>` makes of `args`, a cut
+/// shallower or narrower than the release, and asserts every weight the
+/// program declares is read.
+pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
+    reads(arch, args, release, &[]);
+}
+
+/// Reads `release` onto the program `models/<arch>` makes of `args` and
+/// asserts every weight it declares, but those of the parts `without`,
+/// lands: the release's tensors read.
+fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTreeSet<String> {
     let program = program(arch, args);
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+    let parts = (!without.is_empty()).then(|| {
+        let left: BTreeSet<String> = (program.parts())
+            .filter(|part| !without.contains(part))
+            .map(str::to_string)
+            .collect();
+        let live = program
+            .live_parts(&source)
+            .unwrap_or_else(|why| panic!("{arch} {args:?} tells the release's parts: {why:#}"));
+        assert_eq!(live, left, "{arch} {args:?}: the parts the release holds");
+        left
+    });
     let knobs = Knobs {
+        parts,
         precisions: program
             .stored_precisions(&source)
             .unwrap_or_else(|why| panic!("{arch} {args:?} tells what the release stores: {why:#}")),
@@ -239,14 +282,5 @@ pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
         unlanded.is_empty(),
         "{arch} {args:?} declares weights its importer reads nothing onto: {unlanded:?}"
     );
-    let unread: Vec<&str> = release
-        .names
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !read.contains(name))
-        .collect();
-    assert!(
-        unread.is_empty(),
-        "{arch} {args:?} leaves tensors of the release unread: {unread:?}"
-    );
+    read.into_iter().map(str::to_string).collect()
 }

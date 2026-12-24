@@ -677,20 +677,26 @@ impl Plane {
         context: &Context,
         registrations: &[ProgramRegistration],
     ) -> Result<()> {
-        let started = std::time::Instant::now();
         let kernels: Vec<eta_exec::EmittedKernel> = registrations
             .iter()
             .flat_map(|registration| registration.emitted_kernels.iter().cloned())
             .collect();
+        self.warm(context, &kernels)
+    }
+
+    /// Builds the region modules of `kernels` no load or prewarm has built,
+    /// once a text, and says what they took of the card.
+    pub fn warm(&mut self, context: &Context, kernels: &[eta_exec::EmittedKernel]) -> Result<()> {
+        let started = std::time::Instant::now();
         let compiled_before = self.cache.stats().compilations;
-        let regions = self.cache.warm(&Target::of(context)?, &kernels)?;
+        let free = crate::device::free_bytes().unwrap_or(0);
+        let regions = self.cache.warm(&Target::of(context)?, kernels)?;
         tracing::info!(
-            "guest regions prewarmed for {} standard program(s): {} region(s), \
-             {} compiled, in {} ms",
-            registrations.len(),
+            "guest regions prewarmed: {} region(s), {} compiled, in {} ms, {} MiB of the card",
             regions,
             self.cache.stats().compilations - compiled_before,
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            free.saturating_sub(crate::device::free_bytes().unwrap_or(0)) >> 20
         );
         Ok(())
     }

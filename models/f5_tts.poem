@@ -2,22 +2,31 @@
 # (`SIZES`). A ConvNeXt V2 character text embedder (`text_embed.*`), a grouped
 # Conv1d positional embedder (`input_embed.*`), and an AdaLN-Zero DiT
 # flow-matching transformer (`transformer_blocks.*`) with 1D RoPE and
-# bidirectional self-attention predicting mel velocity, each its own reading.
-# The DiT's projections state no dtype: the deployment's precisions hold them
-# (the weights it imports to, where its `weights` knob names a target). The
-# rest computes in bf16.
+# bidirectional self-attention predicting mel velocity, and its Vocos mel
+# vocoder (`models/lib/vocos.poem`), each its own reading.
+# The text embedder and the DiT compute in f16 (`COMPUTE`, the program's
+# `compute`), as the release's `load_checkpoint` casts the whole CFM to fp16
+# on CUDA (`f5_tts/infer/utils_infer.py`). Its weights and biases state no
+# dtype of their own: an import stores them at the f16 the program computes
+# in, and a deployment serves them as stored. An f16 product reads f16
+# weights only, so an artifact storing them otherwise is refused at load.
+# The vocoder is its own reading.
 
-load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/audio_schedules.poem", "epss_sway_times")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH")
 load("./lib/sizes.poem", "sized")
+load("./lib/vocos.poem", "vocos")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
 # each character of the text the line it is on, a space the first line, a
 # character the list does not hold the space's id. The text embedder adds 1
 # to every id, 0 its filler, so the model's ids are the list's shifted by 1.
+# The CFM computes in f16, as the release deploys it on CUDA.
+COMPUTE = dtype.f16
+
 TOKENIZER = tokenizer.char_bpe(
     vocab = 2546,
     unk_id = 0,
@@ -25,26 +34,67 @@ TOKENIZER = tokenizer.char_bpe(
     specials = {"<filler>": 0},
 )
 
-# Submodules: ConvNeXt V2 text encoder (Voxel), grouped ConvPosEmbed stem
-# (Voxel), and 22-layer AdaLN-Zero DiT flow-matching transformer (Token).
+# Submodules: ConvNeXt V2 text encoder, grouped ConvPosEmbed stem and the
+# 22-layer AdaLN-Zero DiT flow-matching transformer, then the Vocos vocoder.
+
+LN_10000 = 9.210340371976184
+
+def mish(x):
+    """`x * tanh(softplus(x))`, in F32."""
+    xf = x.cast(dtype.f32)
+    softplus = xf.max(0.0) + ((xf.abs() * -1.0).exp() + 1.0).log()
+    return (xf * softplus.tanh()).cast(x.dtype)
+
+def text_positions(positions, dim):
+    """F5-TTS's text positions (`precompute_freqs_cis`) at each row's
+    position: `cos(p f_i)` then `sin(p f_i)`, `f_i = 10000^(-2i / dim)`."""
+    half = dim // 2
+    p = positions.cast(dtype.f32)
+    cols = iota_like(p, dim)
+    freq = ((cols % half) * (-2.0 * LN_10000 / dim)).exp()
+    angle = p * freq
+    return cols.ge(half).select(angle.sin(), angle.cos())
+
+def time_embedding(t, dim):
+    """F5-TTS's `SinusPositionEmbedding` of `t` (scaled by 1000): `sin` then
+    `cos` of `1000 t exp(-i ln(10000) / (dim / 2 - 1))`."""
+    half = dim // 2
+    cols = iota_like(t, dim)
+    freq = ((cols % half) * (-LN_10000 / (half - 1))).exp()
+    angle = t * freq * 1000.0
+    return cols.ge(half).select(angle.cos(), angle.sin())
+
+def clip_mean(x, grid, part):
+    """Each channel's mean over its clip, on each of the clip's voxels: a
+    head of uniform attention (no query nor key) a `part` of the channels."""
+    parts = []
+    rem = x.cast(COMPUTE)
+    for i in range(x.width // part):
+        v, rem = ops.gather.split_cols(rem, part) if i + 1 < x.width // part else (rem, None)
+        zero = v * 0.0
+        parts.append(ops.attn.voxel(zero, zero, v, grid, 1.0))
+    return ops.gather.concat_cols(parts) if len(parts) > 1 else parts[0]
 
 def convnext_v2_block(dim, ffn, kernel, eps):
-    shape_dw = conv([1, kernel], [1, 1], [0, kernel // 2], depthwise = True)
+    shape_dw = conv([kernel, 1, 1], [1, 1, 1], [kernel // 2, 0, 0], depthwise = True)
     s = struct(
-        dwconv = conv3d(1, dim, kernel, dtype.bf16, bias = dtype.f32),
-        norm = layernorm(dim, dtype.bf16, eps = eps),
-        pwconv1 = linear(dim, ffn, dtype.bf16, bias = True),
+        dwconv = conv3d(1, dim, kernel, bias = True),
+        norm = layernorm(dim, eps = eps),
+        pwconv1 = linear(dim, ffn, bias = True),
         grn_gamma = weight([ffn], dtype.f32),
         grn_beta = weight([ffn], dtype.f32),
-        pwconv2 = linear(ffn, dim, dtype.bf16, bias = True),
+        pwconv2 = linear(ffn, dim, bias = True),
     )
 
     def forward(s, x, grid):
         h = s.dwconv(x, grid, shape_dw)[0]
-        h = ops.elemwise.gelu(s.pwconv1(s.norm(h)), True)
+        h = ops.elemwise.gelu(s.pwconv1(s.norm(h)), False)
+        # GRN: each channel's L2 norm over the clip's frames, over its mean
+        # across the channels (the norm taken as a mean over frames: the
+        # ratio is the release's).
         hf = h.cast(dtype.f32)
-        rms = ((hf * hf).sum_row() * fill_like(hf, 1.0 / ffn) + eps).rsqrt()
-        nx = hf.abs() * rms
+        gx = clip_mean(hf * hf, grid, 512).cast(dtype.f32).sqrt()
+        nx = gx / (gx.sum_row() * (1.0 / ffn) + 1e-6)
         h = (hf + (hf * nx) * s.grn_gamma + s.grn_beta).cast(h.dtype)
         return residual_add(s.pwconv2(h), x)
 
@@ -52,25 +102,34 @@ def convnext_v2_block(dim, ffn, kernel, eps):
 
 def text_embedder(c):
     s = struct(
-        embed = embed(c.vocab, c.text_dim, dtype.bf16),
+        embed = embed(c.vocab, c.text_dim),
         blocks = [convnext_v2_block(c.text_dim, c.text_ffn, c.text_kernel, c.eps) for _ in range(c.text_layers)],
     )
 
     def forward(s, arm):
+        """A token a frame, its character's id (0 the filler past the
+        text), embedded and laid over a clip of the frames, time along it;
+        and each frame's (`spans`, `[t, 1, 1, 2]`) whether it holds a
+        character (0 at a filler, the release's text mask; a lane of no
+        text, the guidance's, keeps the frames its text would) and its index
+        along the clip, at most `MAX_FRAMES` frames."""
         grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
-        x = ops.conv.unpatchify(s.embed(arm.tokens()), tgrid, [1, 1, 1], grid)
+        keep, frame = ops.gather.split_cols(arm.input("spans", dtype.f32, "voxel", 2, rows = most(MAX_FRAMES)), 1)
+        rows = s.embed(arm.tokens()).cast(dtype.f32)
+        x = ops.conv.unpatchify(rows, tgrid, [1, 1, 1], grid) + text_positions(frame, c.text_dim)
+        x = (x * keep).cast(COMPUTE)
         for blk in s.blocks:
-            x = blk(x, grid)
-        output("text_feat", x, grid = grid)
+            x = (blk(x, grid).cast(dtype.f32) * keep).cast(COMPUTE)
+        output("text_feat", x.cast(dtype.f32), grid = grid)
         return x
 
     return module(s, forward)
 
 def grouped_conv1d(dim, groups, kernel):
     g_ch = dim // groups
-    shape_c = conv([1, kernel], [1, 1], [0, kernel // 2])
+    shape_c = conv([kernel, 1, 1], [1, 1, 1], [kernel // 2, 0, 0])
     s = struct(
-        convs = [conv3d(g_ch, g_ch, kernel, dtype.bf16, bias = dtype.f32) for _ in range(groups)],
+        convs = [conv3d(g_ch, g_ch, kernel, bias = True) for _ in range(groups)],
     )
 
     def forward(s, x, grid):
@@ -87,17 +146,18 @@ def grouped_conv1d(dim, groups, kernel):
 def input_embedder(c):
     in_dim = 2 * c.mel_dim + c.text_dim
     s = struct(
-        proj = linear(in_dim, c.dim, dtype.bf16, bias = True),
+        proj = linear(in_dim, c.dim, bias = True),
         pos_conv0 = grouped_conv1d(c.dim, c.conv_pos_groups, c.conv_pos_kernel),
         pos_conv1 = grouped_conv1d(c.dim, c.conv_pos_groups, c.conv_pos_kernel),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
-        x = s.proj(arm.input("features", dtype.bf16, "voxel", in_dim))
-        p = ops.elemwise.silu(s.pos_conv0(x, grid))
-        p = ops.elemwise.silu(s.pos_conv1(p, grid))
-        output("dit_in", residual_add(p, x), grid = grid)
+    def forward(s, x, grid):
+        """The frames' rows: each frame's state, the reference's mel and the
+        text's row side by side (`x`), projected and convolved along time."""
+        x = s.proj(x.cast(COMPUTE))
+        p = mish(s.pos_conv0(x, grid))
+        p = mish(s.pos_conv1(p, grid))
+        return residual_add(p, x)
 
     return module(s, forward)
 
@@ -106,7 +166,7 @@ def dit_block(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        ada = linear(dim, 6 * dim, dtype.bf16, bias = True),
+        ada = linear(dim, 6 * dim, bias = True),
         q = linear(dim, c.heads * hd, bias = True),
         k = linear(dim, c.heads * hd, bias = True),
         v = linear(dim, c.heads * hd, bias = True),
@@ -125,7 +185,7 @@ def dit_block(c):
 
         h = modulate(layernorm_no_scale(x, c.eps), ops.gather.concat_cols([sc_a, sh_a]), lanes, "scale_shift")
         q, k, v = s.q(h), s.k(h), s.v(h)
-        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(interleaved = True), k = k)
         o = ops.attn.ragged(
             ops.gather.pack_rows(q, g.perm),
             ops.gather.pack_rows(k, g.perm),
@@ -146,28 +206,34 @@ def dit_block(c):
 def dit_backbone(c):
     dim = c.dim
     s = struct(
-        time_fc1 = linear(c.time_in, dim, dtype.bf16, bias = True),
-        time_fc2 = linear(dim, dim, dtype.bf16, bias = True),
+        time_fc1 = linear(c.time_in, dim, bias = True),
+        time_fc2 = linear(dim, dim, bias = True),
         blocks = [dit_block(c) for _ in range(c.layers)],
-        norm_out = linear(dim, 2 * dim, dtype.bf16, bias = True),
-        proj_out = linear(dim, c.mel_dim, dtype.bf16, bias = True),
+        norm_out = linear(dim, 2 * dim, bias = True),
+        proj_out = linear(dim, c.mel_dim, bias = True),
     )
 
-    def forward(s, arm):
+    def forward(s, x, t, arm):
+        """The velocity of the frames' rows `x` at each lane's time `t`."""
         lanes = arm.request_of_token()
         positions = arm.positions()
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        t = arm.input("t", dtype.f32, "lane", 1)
-        temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(sinusoid(t, c.time_in, 10000.0, False, 1000.0).cast(dtype.bf16))))
-        x = arm.input("dit_in", dtype.bf16, "row", dim)
+        temb = s.time_fc2(ops.elemwise.silu(s.time_fc1(time_embedding(t, c.time_in).cast(COMPUTE))))
         for blk in s.blocks:
             x = blk(x, temb, lanes, positions, g)
         out_mod = s.norm_out(ops.elemwise.silu(temb))
         sc, sh = ops.gather.split_cols(out_mod, dim)
         h = modulate(layernorm_no_scale(x, c.eps), ops.gather.concat_cols([sc, sh]), lanes, "scale_shift")
-        output("velocity", s.proj_out(h))
+        return s.proj_out(h)
 
     return module(s, forward)
+
+# The most frames a clip is sampled in, its reference's included: the
+# release's `CFM.sample` clamps the duration to `max_duration=65536`
+# (f5-tts 1.2.0, `f5_tts/model/cfm.py:95`, `:138`, the release's code).
+# The text's `spans` and the velocity's `features` are a row a frame of it;
+# the frames sampled past the reference are those its vocoder reads.
+MAX_FRAMES = 65536
 
 def f5_tts(c):
     """The F5-TTS model of dimensions `c`."""
@@ -176,18 +242,97 @@ def f5_tts(c):
         text = text_embedder(c),
         in_emb = input_embedder(c),
         dit = dit_backbone(c),
+        vocoder = vocos(c.vocoder, rows = most(MAX_FRAMES)),
     )
 
+    def velocity(s, arm):
+        """The velocity at a clip's `features`: each frame's state, the
+        reference's mel (0 past it), the text's row and the time, the
+        release's order; the frames over the clip, then their rows through
+        the transformer, a lane's time its frames'."""
+        grid, tgrid = arm.grid(), arm.token_grid([1, 1, 1])
+        width = 2 * c.mel_dim + c.text_dim
+        x, t = ops.gather.split_cols(arm.input("features", dtype.f32, "voxel", width + 1, rows = most(MAX_FRAMES)), width)
+        # The time rides onto the rows beside the frames, at f32 (the
+        # frames' bf16 widened and narrowed back exactly).
+        rows = ops.conv.patchify(ops.gather.concat_cols([s.in_emb(x, grid).cast(dtype.f32), t]), grid, [1, 1, 1], tgrid)
+        x, t = ops.gather.split_cols(rows, c.dim)
+        x = x.cast(COMPUTE)
+        t = ops.gather.segment_pool(ops.gather.pack_rows(t, arm.row_permutation()), arm.lane_indptr(), "mean")
+        output("velocity", s.dit(x, t, arm).cast(dtype.f32))
+
     def forward(s, inputs):
-        switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
+        switch("reading", ["text_embed", "velocity", "schedule", "vocoder"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The sampling times, F5-TTS's EPSS and sway, `SCHEDULE_WIDTH` wide.
         epss_sway_times(reading("schedule"), SCHEDULE_WIDTH)
-        s.dit(reading("dit"))
         s.text(reading("text_embed"))
-        s.in_emb(reading("conv_pos"))
+        velocity(s, reading("velocity"))
+        s.vocoder(reading("vocoder"))
 
-    return program(s, forward)
+    # What the guest that speaks through it reads: the rate it speaks at;
+    # `reference`, how a reference voice prompts it: the reading of the
+    # text's rows, how the clip is heard (`mel`: the log of each frame's mel
+    # magnitudes, the bank of `bins` HTK bands unnormalized over an STFT of
+    # `n_fft` every `hop` samples, centered, floored at `floor`), the
+    # loudness a quieter clip is raised to (`rms`, and the speech lowered by
+    # as much), how its transcript ends (`close`: the release's preprocess
+    # closes it ". "), whether the text joins it after a space where it ends
+    # in a one-byte character (`spaced`: `infer_batch_process` adds one, so
+    # an English transcript ends in two), and how the release's inference
+    # trims it (`trim`: split on each `splits` silence, longer than
+    # `silence_ms` under `db` dBFS sought every `seek_ms`, keeping `keep_ms`
+    # of it, its pieces joined while past `least_ms` they stay within
+    # `most_ms`, the next split tried where they do not, then cut at
+    # `most_ms`; its edges quieter than `edge_db` dropped in 10 ms steps,
+    # the tail's back from the end, `tail_ms` of silence after), and how a long text is spoken (`chunks`: split into
+    # sentences after each of `ends` and the whitespace past it, or right
+    # after each of `wide_ends`, gathered into chunks of at most the bytes
+    # the reference speaks in `seconds` less its own length; a chunk of
+    # fewer than `short_bytes` bytes spoken at `short_pace` of its pace;
+    # the chunks' audio crossfaded over `crossfade_ms`); `velocity`: its
+    # reading; `sampling`: the release's Euler `steps` over the times the
+    # `schedule` reading lays out (`schedule`: its inputs past `steps`, the
+    # sway), the text's guidance and the form the release combines it in
+    # (`push`: `c + (c - u) guidance`), and the float it holds the noise,
+    # the state, the time the model reads and each step's sums in (`dtype`:
+    # f16, as the release's CFM runs on CUDA); `vocoder`: its reading and the
+    # STFT its bins invert by; `max_frames`: the most frames a clip is
+    # sampled in (`MAX_FRAMES`).
+    meta = {
+        "rate": c.rate,
+        "reference": {
+            "text": "text_embed",
+            "mel": {"bins": c.mel_dim, "n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop, "floor": 1e-5},
+            "rms": 0.1,
+            "close": ". ",
+            "spaced": True,
+            "trim": {
+                "splits": [
+                    {"silence_ms": 1000, "db": -50.0, "keep_ms": 1000},
+                    {"silence_ms": 100, "db": -40.0, "keep_ms": 1000},
+                ],
+                "seek_ms": 10,
+                "least_ms": 6000,
+                "most_ms": 12000,
+                "edge_db": -42.0,
+                "tail_ms": 50,
+            },
+            "chunks": {
+                "seconds": 30.0,
+                "ends": ";:,.!?",
+                "wide_ends": "；：，。！？",
+                "short_bytes": 10,
+                "short_pace": 0.3,
+                "crossfade_ms": 150,
+            },
+        },
+        "velocity": "velocity",
+        "sampling": {"steps": 32, "guidance": 2.0, "form": "push", "dtype": "f16", "schedule": {"sway": -1.0}},
+        "vocoder": {"reading": "vocoder", "istft": {"n_fft": c.vocoder.n_fft, "hop": c.vocoder.hop}},
+        "max_frames": MAX_FRAMES,
+    }
+    return program(s, forward, compute = COMPUTE, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -210,6 +355,9 @@ SIZES = {
         time_in = 256,
         theta = 10000.0,
         eps = 1e-6,
+        rate = 24000,
+        # Its vocoder, Vocos (`charactr/vocos-mel-24khz`).
+        vocoder = struct(mels = 100, dim = 512, ffn = 1536, layers = 8, n_fft = 1024, hop = 256, eps = 1e-6),
     ),
 }
 

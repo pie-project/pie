@@ -321,7 +321,7 @@ def _vk_attn_voxel(call, dev):
     return launch(
         source = "attn/voxel.slang",
         entry = "attn_voxel_bf16_c_{}".format(c_max),
-        grid = [span, gy, 1],
+        grid = [1, span, gy],
         block = [128, 1, 1],
         smem = (5 * c_max + 160) * 4,
         args = [IN("q"), IN("k"), IN("v"), OUT("o"), IN("grid"), channels, clips, i32_val(seg_frames), sm_scale, rows, span, GRID_BASE(0)],

@@ -17,7 +17,8 @@ const RAGGED: &str = "attn/ragged.cu";
 
 const OP: &str = "attn.ragged";
 
-const SCRATCH: &str = "attn.ragged.schedule";
+/// The slab a ragged attention lays its work schedule in.
+pub(crate) const SCHEDULE: &str = "attn.ragged.schedule";
 
 const SCHEDULE_BLOCK: u32 = 1024;
 
@@ -67,6 +68,37 @@ pub fn padded_work_items(rows: u32, groups: u32, group_size: u32, head_dim: u32)
         .max(1)
 }
 
+/// The work items the schedule tables are laid for over `rows` query rows
+/// split into at most `groups` groups: the most any split of them pads to,
+/// a group a row or as many as the tables spell, whichever is more (a
+/// tiling's table spells empty groups past its windows, each of which pads
+/// a tile all the same).
+fn schedule_items(rows: u32, groups: u32, group_size: u32, head_dim: u32) -> u64 {
+    padded_work_items(rows, rows.max(groups).max(1), group_size, head_dim)
+}
+
+/// The bytes of the schedule slab ([`SCHEDULE`]) a ragged attention over
+/// `rows` query rows asks, its tables spelling at most `groups` groups,
+/// `group_size` query heads to a key head of `head_dim`: what its dispatch
+/// lays, so what its dispatch states and a voxel fit counts.
+#[must_use]
+pub(crate) fn schedule_bytes(rows: u32, groups: u32, group_size: u32, head_dim: u32) -> u64 {
+    Tables::lay(schedule_items(rows, groups, group_size, head_dim)).bytes
+}
+
+/// The named slabs a ragged attention over `rows` query rows, its tables
+/// spelling at most `groups` groups, lays, each a region: its schedule
+/// ([`SCHEDULE`], [`schedule_bytes`]).
+#[must_use]
+pub(crate) fn stated_scratch(
+    rows: u32,
+    groups: u32,
+    group_size: u32,
+    head_dim: u32,
+) -> Vec<(&'static str, u64)> {
+    vec![(SCHEDULE, schedule_bytes(rows, groups, group_size, head_dim))]
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Tables {
     request_indices: u64,
@@ -112,7 +144,7 @@ pub fn ragged(
     mask: RaggedMask,
     o: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    let half = dtype_dispatch!(OP, q.dtype, { Bf16 => false, F16 => true });
     debug_assert_eq!(k.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     debug_assert_eq!(v.dtype, q.dtype, "`{OP}` reads q, k and v in one element");
     if head_dim == 0 || head_dim > MAX_GENERAL_HEAD_DIM {
@@ -166,6 +198,15 @@ pub fn ragged(
     };
     let groups = kv::lanes_of(OP, shorter)?;
     if !HEAD_DIMS.contains(&head_dim) {
+        if half {
+            return Err(refuse(
+                OP,
+                format!(
+                    "f16 rows are stamped at head widths {HEAD_DIMS:?} alone; this head is \
+                     {head_dim} wide"
+                ),
+            ));
+        }
         return ragged_general(
             ctx,
             q,
@@ -196,19 +237,25 @@ pub fn ragged(
             )
         })?;
     // The schedule slab is laid ahead by a size-only walk of the fires it
-    // serves, which knows a fire's rows but not how they split into groups;
-    // each group pads its last tile, so the tables are laid for the most
-    // groups those rows can hold (one a row), a bound of the rows alone.
-    // The kernel still schedules `padded` items.
-    let bound = padded_work_items(q.rows, q.rows.max(1), group_size, head_dim).max(padded);
-    let tables = Tables::lay(bound);
+    // serves, which knows a fire's rows and its tables' length but not how
+    // the rows split into groups; each group pads its last tile, so the
+    // tables are laid for the most groups either bound allows: one a row,
+    // or each group the tables spell. The kernel still schedules `padded`
+    // items.
+    let tables = Tables::lay(schedule_items(
+        q.rows,
+        groups.unsigned_abs(),
+        group_size,
+        head_dim,
+    ));
+    debug_assert!(tables.bytes >= Tables::lay(padded).bytes);
     let bytes = usize::try_from(tables.bytes).map_err(|_| {
         refuse(
             OP,
             "the schedule tables do not fit this host's address space",
         )
     })?;
-    let slab = ctx.scratch(OP, SCRATCH, bytes)? as u64;
+    let slab = ctx.scratch(OP, SCHEDULE, bytes)? as u64;
 
     ctx.fire(
         OP,
@@ -275,6 +322,7 @@ pub fn ragged(
         padded_batch_size: padded_u32,
         num_kv_heads,
         device,
+        half,
     };
     match mask {
         RaggedMask::None => fa2::prefill_ragged(ctx, OP, point(RaggedArm::Full), &params),

@@ -6,7 +6,7 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/muse_spark.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "read_expr", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
 
 def probed(b, w, names):
     """Whether the reads are probed, `w`'s tensors `names` noted if so: a
@@ -43,7 +43,7 @@ def quark_bank(b, w, planes):
         tensor(scales_name(w.name), concat(0, scales), encoding(dtype.e8m0), shape = counted, scaling = w),
     ])
 
-def read_spark(b, s, c):
+def read_spark(b, s, c, cut):
     trunk = "model.language_model."
     probing = not b.reads_weights
     at = lambda leaf: trunk + leaf
@@ -65,13 +65,13 @@ def read_spark(b, s, c):
         read_over(b, w.post_ffw_scale, n("post_feedforward_layernorm.weight"), lambda x: x.bias(1.0))
         read_tensor(b, w.ffw_gate, n("post_feedforward_residual_gate.gate"))
         f = w.mlp
-        # A miniature's first experts: each expert-indexed tensor cut to
-        # them (the whole where it keeps every one).
+        # A miniature's first experts (`cut`): each expert-indexed tensor
+        # cut to them.
         count = f.gate.shape[0]
-        first = lambda name: lambda: src(name) if shape(name)[0] == count else src(name).slice(0, 0, count)
+        first = lambda name: lambda: cut_rows(src(name), name, count, cut)
         # The router's output multiplier folded into its weight, as vLLM does.
         router = n("mlp.gate.weight")
-        read_over(b, f.router, router, lambda x: (x if shape(router)[0] == count else x.slice(0, 0, count)).scale(c.output_multiplier))
+        read_over(b, f.router, router, lambda x: cut_rows(x, router, count, cut).scale(c.output_multiplier))
         bias = n("mlp.gate.e_score_correction_bias")
         read_expr(b, f.router_bias, bias, first(bias))
         read_tensor(b, f.pool, n("mlp.pre_expert_proj.weight"))
@@ -114,13 +114,13 @@ def read_spark(b, s, c):
                 # An import naming no deployment, or a miniature's first
                 # experts.
                 for w, leg in legs:
-                    nvfp4_leg(b, w, gate_up, leg)
+                    nvfp4_leg(b, w, gate_up, leg, cut)
                 if count == shape(down)[0]:
                     read_stacked_bank(b, f.down, down)
                 else:
-                    nvfp4_leg(b, f.down, down, None)
+                    nvfp4_leg(b, f.down, down, None, cut)
 
-def nvfp4_leg(b, w, stem, leg):
+def nvfp4_leg(b, w, stem, leg, cut):
     """The routed bank `w`, the `leg`th of the two (gate, up) unsloth's
     NVFP4 release stacks under `stem` (`[experts, 2 * rows, cols / 2]` e2m1
     pairs), or (`leg` None) all `stem` stores: its first experts' rows of
@@ -131,7 +131,7 @@ def nvfp4_leg(b, w, stem, leg):
     if w.dtype not in [dtype.nvfp4, dtype.nvfp4a4]:
         fail("`{}`: this checkpoint's experts are NVFP4, and this deployment reads them as {}; import the deployment that keeps them NVFP4".format(w.name, w.dtype))
     count, rows = w.shape[0], w.shape[1]
-    kept = lambda e: e if count == shape(stem)[0] else e.slice(0, 0, count)
+    kept = lambda e: cut_rows(e, stem, count, cut)
     part = lambda e: kept(e) if leg == None else kept(e).slice(1, leg * rows, rows)
     gains = kept(src(stem + "_weight_scale_2"))
     inputs = kept(src(stem + "_input_scale"))
@@ -162,5 +162,5 @@ def checkpoints(b, s, m):
         # Its first residual gate: every multimodal release under
         # `model.language_model.` holds the table.
         recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),
-        extra = lambda b, s: read_spark(b, s, c),
+        extra = lambda b, s: read_spark(b, s, c, cuts_experts(m)),
     )]

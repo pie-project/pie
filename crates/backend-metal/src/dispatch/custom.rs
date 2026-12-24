@@ -81,7 +81,8 @@ impl DispatchFused for Run<'_> {
                 "fused.softcap" => {
                     let x = self.tensor(call.req_in(0)).map_err(crate::error::kernel)?;
                     let cap = call.attr(0).as_f32();
-                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap);
+                    let y = self.tensor(call.req_out(0)).map_err(crate::error::kernel)?;
+                    let r = crate::kernels_metal::attn::logit_softcap(self.ctx(), x, cap, y);
                     self.settled(r).map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
@@ -809,6 +810,85 @@ impl Run<'_> {
             })
     }
 
+    /// A causal convolution whose first taps read the frames its clips'
+    /// sequences carry, and leaves them its own last ones.
+    fn carried_conv3d(
+        &mut self,
+        [x, grid, w, y_grid, y]: [poem_ir::ValueId; 5],
+        bias: Option<poem_ir::ValueId>,
+        state: poem_ir::ValueId,
+        conv: crate::kernels_metal::conv::conv3d::Conv3d,
+        bases: [u32; 2],
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use crate::kernels_metal::conv;
+        let refuse = |detail: String| crate::kernels_metal::Error::Backend {
+            op: "conv.conv3d",
+            detail,
+        };
+        let frames = conv.pad[0];
+        let [xt, clips] = [self.tensor(x)?, self.tensor(grid)?];
+        let pool = self.recurrent(state)?;
+        let slots = self.clip_slots(state)?.ok_or_else(|| {
+            refuse("no lane of the fire staged the clip slots its frame cache is read by".into())
+        })?;
+        // (counted from the grid's first clip, as its kernels count)
+        let rows = (bases[0].saturating_add(xt.rows)).saturating_mul(frames);
+        let held = self.carried_frames(rows, xt.width)?.ok_or_else(|| {
+            refuse(format!(
+                "this load reserved no {rows}x{} carried frames",
+                xt.width
+            ))
+        })?;
+        conv::resample::cache_gather(
+            self.ctx(),
+            pool.state,
+            slots,
+            pool.segments,
+            clips,
+            frames,
+            held,
+        )?;
+        conv::conv3d::conv3d(
+            self.ctx(),
+            self.tuning(),
+            xt,
+            clips,
+            self.tensor(w)?,
+            bias.map(|bias| self.tensor(bias)).transpose()?,
+            Some(held),
+            conv,
+            self.tensor(y_grid)?,
+            self.tensor(y)?,
+            bases,
+        )?;
+        conv::resample::cache_store(
+            self.ctx(),
+            xt,
+            held,
+            slots,
+            pool.segments,
+            clips,
+            frames,
+            pool.state,
+            bases[0],
+        )
+    }
+
+    /// Window-major `rows` start at the first clip's: a cut of them is no
+    /// window of a fire-wide grid's.
+    fn whole_windows(
+        &self,
+        op: &poem_ir::Conv,
+        grid: poem_ir::ValueId,
+        rows: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_metal::Error> {
+        use poem_ir::Operands as _;
+        match self.grid_base(grid, rows)? {
+            0 => Ok(()),
+            _ => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
+        }
+    }
+
     fn spatial(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_metal::Error> {
         use crate::kernels_metal::conv;
         use poem_ir::Conv;
@@ -908,65 +988,75 @@ impl Run<'_> {
                 pad,
                 pad_back,
                 causal_t,
-                time_pad,
+                pad_mode,
                 dilation,
                 depthwise,
                 cache,
                 y_grid,
                 y,
             } => {
-                if cache.is_some() {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "conv.conv3d (with a frame cache)",
-                    });
-                }
                 let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
-                if self.try_conv_primitive(
-                    "conv.conv3d",
-                    vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)],
-                    vec![Some(*y)],
-                    vec![
-                        poem_ir::BoundAttr::U32(k[0]),
-                        poem_ir::BoundAttr::U32(k[1]),
-                        poem_ir::BoundAttr::U32(k[2]),
-                        poem_ir::BoundAttr::U32(stride[0]),
-                        poem_ir::BoundAttr::U32(stride[1]),
-                        poem_ir::BoundAttr::U32(stride[2]),
-                        poem_ir::BoundAttr::U32(pad[0]),
-                        poem_ir::BoundAttr::U32(pad[1]),
-                        poem_ir::BoundAttr::U32(pad[2]),
-                        poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::Bool(matches!(time_pad, poem_ir::TimePad::Replicate)),
-                        poem_ir::BoundAttr::U32(dilation[0]),
-                        poem_ir::BoundAttr::U32(dilation[1]),
-                        poem_ir::BoundAttr::U32(dilation[2]),
-                        poem_ir::BoundAttr::Bool(*depthwise),
-                        poem_ir::BoundAttr::Bool(true),
-                    ],
-                    bases,
-                )? {
+                let conv = conv::conv3d::Conv3d {
+                    k: *k,
+                    stride: *stride,
+                    pad: *pad,
+                    pad_back: *pad_back,
+                    causal_t: *causal_t,
+                    pad_mode: *pad_mode,
+                    dilation: *dilation,
+                    depthwise: *depthwise,
+                };
+                if let Some(state) = cache {
+                    return self.carried_conv3d(
+                        [*x, *grid, *w, *y_grid, *y],
+                        *bias,
+                        *state,
+                        conv,
+                        bases,
+                    );
+                }
+                // The tiled forms are the host's: a manifest knows no GPU's.
+                let (c_in, c_out) = (self.tensor(*x)?.width, self.tensor(*y)?.width);
+                let tuning = self.tuning();
+                let tiled = conv::conv3d::mpp_tile(tuning, c_in, c_out, *depthwise).is_some()
+                    || conv::conv3d::mma(tuning, c_in, c_out, *depthwise);
+                if !tiled
+                    && self.try_conv_primitive(
+                        "conv.conv3d",
+                        vec![Some(*x), Some(*grid), Some(*w), *bias, None, Some(*y_grid)],
+                        vec![Some(*y)],
+                        vec![
+                            poem_ir::BoundAttr::U32(k[0]),
+                            poem_ir::BoundAttr::U32(k[1]),
+                            poem_ir::BoundAttr::U32(k[2]),
+                            poem_ir::BoundAttr::U32(stride[0]),
+                            poem_ir::BoundAttr::U32(stride[1]),
+                            poem_ir::BoundAttr::U32(stride[2]),
+                            poem_ir::BoundAttr::U32(pad[0]),
+                            poem_ir::BoundAttr::U32(pad[1]),
+                            poem_ir::BoundAttr::U32(pad[2]),
+                            poem_ir::BoundAttr::Bool(*causal_t),
+                            poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                            poem_ir::BoundAttr::U32(dilation[0]),
+                            poem_ir::BoundAttr::U32(dilation[1]),
+                            poem_ir::BoundAttr::U32(dilation[2]),
+                            poem_ir::BoundAttr::Bool(*depthwise),
+                            poem_ir::BoundAttr::Bool(true),
+                        ],
+                        bases,
+                    )?
+                {
                     return Ok(());
                 }
                 conv::conv3d::conv3d(
                     self.ctx(),
+                    self.tuning(),
                     self.tensor(*x)?,
                     self.tensor(*grid)?,
                     self.tensor(*w)?,
                     bias.map(|bias| self.tensor(bias)).transpose()?,
                     None,
-                    conv::conv3d::Conv3d {
-                        k: *k,
-                        stride: *stride,
-                        pad: *pad,
-                        pad_back: *pad_back,
-                        causal_t: *causal_t,
-                        time_pad: match time_pad {
-                            poem_ir::TimePad::Zero => conv::conv3d::TimePad::Zero,
-                            poem_ir::TimePad::Replicate => conv::conv3d::TimePad::Replicate,
-                        },
-                        dilation: *dilation,
-                        depthwise: *depthwise,
-                    },
+                    conv,
                     self.tensor(*y_grid)?,
                     self.tensor(*y)?,
                     bases,
@@ -1165,14 +1255,15 @@ impl Run<'_> {
                 let x = self.tensor(*x)?;
                 let grid = self.tensor(*grid)?;
                 let pool = self.recurrent(*cache)?;
-                let slots = self
-                    .clip_slots()?
-                    .ok_or(crate::kernels_metal::Error::Backend {
-                        op: "conv.cache_store",
-                        detail: "a frame-cache store needs the fire's clip slot table, which no \
+                let slots =
+                    self.clip_slots(*cache)?
+                        .ok_or(crate::kernels_metal::Error::Backend {
+                            op: "conv.cache_store",
+                            detail:
+                                "a frame-cache store needs the fire's clip slot table, which no \
                              lane of it staged"
-                            .to_string(),
-                    })?;
+                                    .to_string(),
+                        })?;
                 conv::resample::cache_store(
                     self.ctx(),
                     x,
@@ -1274,15 +1365,65 @@ impl Run<'_> {
                     base,
                 )
             }
-            Conv::MaxDown { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "conv.max_down",
-            }),
-            Conv::Windows { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: "conv.windows" })
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => conv::resample::resize_bilinear(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                *align_corners,
+                self.tensor(*y_grid)?,
+                self.tensor(*y)?,
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => conv::resample::max_down(
+                self.ctx(),
+                self.tensor(*x)?,
+                self.tensor(*grid)?,
+                *factor,
+                self.tensor(*y_grid)?,
+                self.tensor(*y)?,
+                [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?],
+            ),
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                self.whole_windows(op, *grid, *y)?;
+                conv::resample::windows(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*grid)?,
+                    tiling.size,
+                    self.tensor(*y)?,
+                    self.tensor(*indptr)?,
+                    self.grid_base(*grid, *x)?,
+                )
             }
-            Conv::Unwindows { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "conv.unwindows",
-            }),
+            Conv::Unwindows { x, grid, tiling, y } => {
+                self.whole_windows(op, *grid, *x)?;
+                conv::resample::unwindows(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*grid)?,
+                    tiling.size,
+                    self.tensor(*y)?,
+                    self.grid_base(*grid, *y)?,
+                )
+            }
         }
     }
 }
@@ -1290,15 +1431,27 @@ impl Run<'_> {
 impl poem_exec::DispatchProbe for Run<'_> {
     fn probe(&mut self, node: &poem_ir::Node) {
         use poem_ir::Operands as _;
-        if !crate::diag::on().nan_check {
-            return;
+        if crate::diag::on().nan_check {
+            let mut outs: Vec<poem_ir::ValueId> = Vec::new();
+            node.op.outputs(&mut outs);
+            self.nan_check(&outs);
         }
+    }
+
+    fn probe_cover(&mut self, cover: &poem_ir::Cover) {
+        if crate::diag::on().nan_check {
+            self.nan_check(&cover.outs);
+        }
+    }
+}
+
+impl Run<'_> {
+    /// Flags each of `outs` that holds a value past the limit, or none.
+    fn nan_check(&self, outs: &[poem_ir::ValueId]) {
         let Some(flags) = self.bindings().nan_flags else {
             return;
         };
-        let mut outs: Vec<poem_ir::ValueId> = Vec::new();
-        node.op.outputs(&mut outs);
-        for id in outs {
+        for &id in outs {
             if !self.resolvable(id) {
                 continue;
             }

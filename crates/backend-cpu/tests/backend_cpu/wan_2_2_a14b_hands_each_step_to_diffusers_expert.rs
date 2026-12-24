@@ -23,9 +23,12 @@ fn each_step_fires_the_expert_diffusers_fires() {
         let expert = lane.row("expert", steps, 21 * 60 * 104);
         let mut flips = 0;
         for i in 0..steps as usize {
-            // diffusers' timestep, a whole number, off the shifted linspace in f64
-            let s = 1.0 - i as f64 / f64::from(steps);
-            let t = (1000.0 * shift * s / (1.0 + (shift - 1.0) * s)).round();
+            // diffusers' timestep, a whole number, off UniPC's shifted flow
+            // linspace (`linspace(1, 1/1000, n + 1)`, the first held below 1)
+            // in f64
+            let s = 1.0 - i as f64 * (1.0 - 1e-3) / f64::from(steps);
+            let sigma = (shift * s / (1.0 + (shift - 1.0) * s)).min(1.0 - 1e-6);
+            let t = (1000.0 * sigma).floor();
             let (mine, theirs) = (expert[i], if t >= boundary { 0.0 } else { 1.0 });
             assert_eq!(mine, theirs, "{steps} steps, step {i} at t = {t}");
             if i > 0 && mine != expert[i - 1] {

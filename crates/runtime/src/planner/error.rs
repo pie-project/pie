@@ -108,9 +108,22 @@ pub enum PlannerError {
     /// so the others proceed ([`super::ResidencyPlanner::fail_tiers_full`]). Each
     /// tier's free and total pages.
     TiersFull {
+        /// Pages the process waiting asks, and pages this one holds on the
+        /// device.
+        need: u32,
+        held: u32,
         device: (u32, u32),
         host: (u32, u32),
         disk: (u32, u32),
+    },
+    /// A fire held for room asks more than the pool has beside its own
+    /// process's state: refused in a batch of its own with nobody else moving,
+    /// it would be with every other process gone. In chunks: what it `wanted`,
+    /// what was `available`, and the most all `others` hold.
+    HeldFireAlone {
+        wanted: u32,
+        available: u32,
+        others: u32,
     },
     /// A newcomer's first ask that fits nowhere: past what the device has
     /// free and what the tiers below could take of the evictions it would
@@ -143,6 +156,7 @@ impl PlannerError {
             | PlannerError::RsHog { .. }
             | PlannerError::RunPastPool { .. }
             | PlannerError::PastDevice { .. }
+            | PlannerError::HeldFireAlone { .. }
             | PlannerError::PastRung { .. } => Some(NEVER_FITS),
             _ => None,
         }
@@ -159,6 +173,13 @@ impl PlannerError {
             Some(code) => lead_code(code, text),
             None => text,
         }
+    }
+
+    /// The error as text, led by its code where it has one: where the
+    /// error goes on as text, not as itself, its code goes with it.
+    #[must_use]
+    pub fn coded(&self) -> String {
+        self.lead(self.to_string())
     }
 }
 
@@ -264,12 +285,29 @@ impl std::fmt::Display for PlannerError {
                  takes {need} chunks of a {total}-chunk pool, even with every other \
                  process moved off it"
             ),
-            PlannerError::TiersFull { device, host, disk } => write!(
+            PlannerError::TiersFull {
+                need,
+                held,
+                device,
+                host,
+                disk,
+            } => write!(
                 f,
                 "[tiers_full] every tier is full (device {} of {} pages free, host {} of {}, disk {} of {}) \
-                 and no move frees room for the process waiting: this one, the lowest in the \
-                 policy's order, fails so the others proceed",
+                 and no move frees the {need} pages the process waiting asks: this one, the lowest \
+                 in the policy's order, holds {held} no tier below takes, and fails so the others \
+                 proceed — try again once they are done",
                 device.0, device.1, host.0, host.1, disk.0, disk.1
+            ),
+            PlannerError::HeldFireAlone {
+                wanted,
+                available,
+                others,
+            } => write!(
+                f,
+                "a fire of this process can never fit beside what the process holds: it asks \
+                 {wanted} chunks of the device pool, where {available} are free and all others \
+                 hold {others} at most — raise [engine.memory] budget_device or ask for less"
             ),
             PlannerError::AdmissionRefused {
                 need,

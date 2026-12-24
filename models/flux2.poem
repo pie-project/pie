@@ -15,7 +15,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -135,11 +135,18 @@ def denoiser(c):
     hd = c.head_dim
     in_ch = 128
     vae_ch = 32
-    pack = 2
-    patch = [1, pack, pack]
+    patch = [1, PACK, PACK]
     rope_axes = 4
     ref_stride = 10
     eps = 1e-6
+    # Every prompt reaches the transformer padded out to the length its
+    # release cuts it to (`c.text`, KLEIN_TEXT / DEV_TEXT): exactly that many
+    # text rows a lane (a size stating no text, none).
+    text_rows = c.text["max_tokens"] if c.text else None
+    # The most latents a lane reads: the largest picture its maker states
+    # (`c.largest`, 4 MP), a token a 2×2 patch of 8×8-pixel latents; a
+    # reference is read under a megapixel, within it.
+    latents_most = c.largest // 64
     # 1/sqrt(128) as the reference rounds it, an ulp above the f32 quotient.
     sm_scale = 0.08838835
     s = struct(
@@ -214,13 +221,13 @@ def denoiser(c):
         pos_txt, pos_img = positions.on(text), positions.on(~text)
 
         if s.context_embed != None:
-            txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
+            txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in, rows = text_rows))
         else:
-            ctx = txt_in.input("context", dtype.bf16, "row", dim)
+            ctx = txt_in.input("context", dtype.bf16, "row", dim, rows = text_rows)
             perm = txt_in.row_permutation()
             txt = ops.gather.unpack_rows(ops.gather.pack_rows(ctx, perm), perm)
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(latents_most))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
@@ -278,7 +285,7 @@ def qwen3_layer(c, kv):
         v = s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale)
+        o = ops.attn.paged(q, plan, pages, None, hd, c.te_kv_heads, sm_scale, mask = arm.whole_mask())
         y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -325,6 +332,8 @@ def text_encoder(c, kv):
 
 # The VAE's GroupNorm epsilon.
 VAE_EPS = 1e-6
+# The side of the square of latents one token covers, and one packed channel.
+PACK = 2
 
 def vae_decoder(blocks, layers_per_block, groups):
     """2D VAE decoder from post-quant latents to RGB pixels."""
@@ -357,8 +366,9 @@ def vae_decoder(blocks, layers_per_block, groups):
 
     return module(s, forward)
 
-def vae_encoder(blocks, layers_per_block, groups):
-    """2D VAE encoder from RGB pixels to pre-quant latents."""
+def vae_encoder(blocks, layers_per_block, groups, pixels = None):
+    """2D VAE encoder from RGB pixels to pre-quant latents, a lane's fire
+    reading at most `pixels` of them where given."""
     vae_ch = 32
     rgb = 3
     top = blocks[-1]
@@ -378,7 +388,7 @@ def vae_encoder(blocks, layers_per_block, groups):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = made_for(pixels) if pixels != None else None)
         h = s.conv_in(x, grid, shape3)[0]
         for b in s.down:
             h, grid = b(h, grid)
@@ -392,7 +402,6 @@ def vae(c):
     """FLUX.2 VAE with packed per-channel batch normalization on its latents."""
     in_ch = 128
     vae_ch = 32
-    pack = 2
     shape1 = conv([1, 1], [1, 1], [0, 0])
     s = struct(
         bn_zero = weight([in_ch]),
@@ -402,27 +411,27 @@ def vae(c):
         quant_conv = conv3d(2 * vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         decoder = vae_decoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
-        encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups),
+        encoder = vae_encoder(c.vae_blocks, c.vae_layers_per_block, c.vae_groups, pixels = c.largest),
     )
 
     def forward(s, decode_arm, encode_arm):
         # Decode: denormalize packed latents, post-quant conv, spatial decode.
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(c.largest // 64))
         # The batch norm is per packed channel; the pack is also the input's fresh copy.
-        z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, pack, pack])
+        z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, PACK, PACK])
         z = standardize(z, s.bn_zero, s.bn_scale)
         z = add_bias(s.bn_mean, z)
-        z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, pack, pack])
+        z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, PACK, PACK])
         z = s.post_quant_conv(z, dgrid, shape1)[0]
         s.decoder(z, dgrid)
 
         # Encode: spatial encode, quant conv, normalize packed latents.
         h, egrid = s.encoder(encode_arm)
         mean = s.quant_conv(h, egrid, shape1)[0]
-        packed, egrid = ops.conv.pixel_unshuffle(mean, egrid, [1, pack, pack])
+        packed, egrid = ops.conv.pixel_unshuffle(mean, egrid, [1, PACK, PACK])
         ez = standardize(packed, s.bn_mean, s.bn_rscale)
-        ez, egrid = ops.conv.pixel_shuffle(ez, egrid, [1, pack, pack])
+        ez, egrid = ops.conv.pixel_shuffle(ez, egrid, [1, PACK, PACK])
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
@@ -443,31 +452,78 @@ def flux2(c):
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # Ahead of the towers: stated after the VAE, its nodes split the
-        # text tower's capture unit and the plan refused to compile.
-        empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.te(reading("text"))
+        empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
-    return program(
-        s,
-        forward,
-        meta = {
-            "latent": {
-                "channels": 32,
-                "spatial_compression": 8,
-                "temporal_compression": 1,
-                "first_frames": 1,
-            },
+    meta = {
+        # The largest picture it serves, in pixels, and the documentation
+        # that states it.
+        # (`enforced`: its release's code refuses a larger one; else it is
+        # its makers' word, and a deployment serves past it what it holds)
+        "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+        "sampling": c.sampling,
+        "latent": {
+            "channels": 32,
+            "spatial_compression": 8,
+            # (a picture's side in pixels is a multiple of this: 8 pixels
+            # a latent, a token's square of them)
+            "size_multiple": 8 * PACK,
+            "temporal_compression": 1,
+            "first_frames": 1,
+            # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+            # beside the unconditional where `guidance` is past 1)
+            "guidance": "embedded" if c.guidance_embeds else "cfg",
         },
-    )
+        # A reference picture is read under a megapixel, Lanczos-shrunk
+        # with its sides floored, its centre cut to the 16 pixels a
+        # token covers: as the release lays out each picture it edits.
+        "reference": {
+            "max_pixels": 1048576,
+            "multiple": 16,
+        },
+    }
+    if c.text:
+        meta["text"] = c.text
+    return program(s, forward, meta = published(c, meta))
+
+# How each release reads a prompt: padded out to 512 rows on the right,
+# each pad its tokenizer's `pad` token, the pads' keys masked in its text
+# encoder (`arm.whole_mask()`), and every row, the pads too, read by the
+# denoiser's joint attention unmasked. In diffusers@64e6f041:
+# [klein]: pipelines/flux2/pipeline_flux2_klein.py:233-239 tokenizes with
+# `padding="max_length"` to `max_sequence_length` (512, :214), :249-254
+# passes the `attention_mask` to the Qwen3 encoder, :854-862 hands all
+# its rows to the transformer with no mask (transformer_flux2.py:1226-1240
+# takes none); its tokenizer pads with `<|endoftext|>` (151643,
+# tokenizer_config.json:235), on the right (transformers'
+# tokenization_utils_base.py:989, the config stating no side).
+# Its tokenizer cuts the whole chat text at its end (`truncation=True`, :236).
+KLEIN_TEXT = {"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}
+
+# [dev]: pipelines/flux2/pipeline_flux2.py:323-332 tokenizes its chat with
+# `padding="max_length"` to `max_sequence_length` (512, :310), :336-343
+# passes the `attention_mask` to the Mistral 3 encoder, :975-984 hands all
+# its rows to the transformer with no mask; its tokenizer (the release's,
+# as diffusers/FLUX.2-dev-bnb-4bit@c30ad107 carries it) pads with `<pad>`
+# (11, tokenizer/tokenizer_config.json:9015), on the right (no side stated).
+# Its processor cuts the whole chat at its end (`truncation=True`, :330).
+DEV_TEXT = {"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}
 
 # The sizes, by name.
 SIZES = {
     # FLUX.2 [klein] 4B: 5 double- and 20 single-stream blocks, distilled to four
     # steps, with its Qwen3 4B text encoder and VAE.
     "klein_4b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 4},
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 27,
         vocab = 151936,
         dim = 3072,
@@ -493,10 +549,21 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = QWEN3_TEXT_TOKENIZER,
+        # Its release reads a prompt padded out to 512 rows (right-padded,
+        # the pads' keys masked) and denoises over all 512 (`KLEIN_TEXT`).
+        text = KLEIN_TEXT,
     ),
     # FLUX.2 [klein] 9B: 8 double- and 24 single-stream blocks, distilled to four
     # steps, with its Qwen3 8B text encoder and VAE.
     "klein_9b": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 4},
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 27,
         vocab = 151936,
         dim = 4096,
@@ -522,10 +589,21 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = QWEN3_TEXT_TOKENIZER,
+        # Its release reads a prompt padded out to 512 rows (right-padded,
+        # the pads' keys masked) and denoises over all 512 (`KLEIN_TEXT`).
+        text = KLEIN_TEXT,
     ),
     # FLUX.2 [dev]: 8 double- and 48 single-stream blocks, guidance-distilled, with
     # its Mistral Small 3.1 text encoder and VAE.
     "dev": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 50, "guidance": 4.0},
+        # Its largest picture, 4 MP (2048x2048): the release states none;
+        # BFL's documentation states it for the FLUX.2 family
+        # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
+        largest = 2048 * 2048,
+        largest_source = "BFL's FLUX.2 family limit, 4 MP (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits); the release states none",
         layers = 30,
         vocab = 131072,
         dim = 6144,
@@ -551,14 +629,21 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
         tokenizer = MISTRAL3_TOKENIZER,
+        # Its release reads a prompt padded out to 512 rows as [klein]'s
+        # does (`DEV_TEXT`).
+        text = DEV_TEXT,
     ),
 }
+
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"dev": "flux2", "klein_4b": "flux2_klein", "klein_9b": "flux2_klein"}
 
 def config(size = "klein_4b", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("FLUX.2", SIZES, size, overrides = overrides)
+    return sized("FLUX.2", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "klein_4b", **overrides):
     """FLUX.2 of the size `size` names (`SIZES`)."""

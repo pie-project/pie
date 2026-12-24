@@ -330,7 +330,10 @@ impl<'v> Arg<'v> for poem_ir::InputAxis {
     }
 }
 
-/// A count is exactly that many rows; `multiple_of(n)` the fewest that are a multiple of `n`.
+/// A count is exactly that many rows; `multiple_of(n)` the fewest that are a multiple of `n`;
+/// `most(n)` a voxel input's clips of at most `n` voxels;
+/// `patches_plus(k, patches = n)` a voxel input's patches (exactly `n` where stated) and `k`
+/// rows after them; `unbounded()` a voxel input whose release states no most.
 impl<'v> Arg<'v> for poem_ir::RowCount {
     fn arg(v: Option<Star<'v>>) -> anyhow::Result<Self> {
         let v = given(v)?;
@@ -345,7 +348,10 @@ impl<'v> Arg<'v> for poem_ir::RowCount {
         }
         match v.downcast_ref::<Whole>() {
             Some(Whole(Held::Rows(rows))) => Ok(*rows),
-            _ => wanted("a row count or `multiple_of(n)`", v),
+            _ => wanted(
+                "a row count, `multiple_of(n)`, `most(n)`, `patches_plus(k)` or `unbounded()`",
+                v,
+            ),
         }
     }
 }
@@ -376,6 +382,7 @@ impl<'v> Arg<'v> for RopeForm {
                 ("neox", Neox),
                 ("split", Split),
                 ("split_ladder", SplitLadder),
+                ("interleaved_tiled", InterleavedTiled),
             ],
         )
     }
@@ -672,6 +679,15 @@ impl<'v> StarlarkValue<'v> for OpValue {
     }
 }
 
+/// A conv's pad mode, "zero" or "replicate".
+fn pad_mode(what: &str, mode: &str) -> anyhow::Result<poem_ir::PadMode> {
+    match mode {
+        "zero" => Ok(poem_ir::PadMode::Zero),
+        "replicate" => Ok(poem_ir::PadMode::Replicate),
+        other => anyhow::bail!("a conv's {what} is zero or replicate, not {other}"),
+    }
+}
+
 fn axes(what: &str, v: Vec<u32>) -> anyhow::Result<[u32; 3]> {
     match v[..] {
         [h, w] => Ok([1, h, w]),
@@ -688,7 +704,9 @@ fn axes(what: &str, v: Vec<u32>) -> anyhow::Result<[u32; 3]> {
 pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv of kernel `k`, `stride` and `pad` over 2 (h, w) or 3 (t, h, w)
     /// axes; `pad_back` pads the far side otherwise, `causal` ("zero" or
-    /// "replicate") pads time on the near side only, as wide as the kernel.
+    /// "replicate") pads time on the near side only, as wide as the kernel;
+    /// `space_pad` ("zero" or "replicate") is what height and width read
+    /// past their edges.
     fn conv<'v>(
         #[starlark(require = pos)] k: Star<'v>,
         #[starlark(require = pos)] stride: Star<'v>,
@@ -697,6 +715,7 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         pad_back: starlark::values::none::NoneOr<Star<'v>>,
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
         causal: starlark::values::none::NoneOr<&str>,
+        #[starlark(require = named, default = "zero")] space_pad: &str,
         #[starlark(require = named, default = 1)] dilation: u32,
         #[starlark(require = named, default = false)] depthwise: bool,
     ) -> anyhow::Result<Whole> {
@@ -716,16 +735,10 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         }
         conv = match causal.into_option() {
             None => conv,
-            Some("zero") if pad[0] > 0 => {
-                conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Zero)
-            }
-            Some("zero") => conv.causal(poem_ir::ops::conv::TimePad::Zero),
-            Some("replicate") if pad[0] > 0 => {
-                conv.causal_pad(pad[0], poem_ir::ops::conv::TimePad::Replicate)
-            }
-            Some("replicate") => conv.causal(poem_ir::ops::conv::TimePad::Replicate),
-            Some(other) => anyhow::bail!("a causal conv pads with zero or replicate, not {other}"),
+            Some(mode) if pad[0] > 0 => conv.causal_pad(pad[0], pad_mode("causal", mode)?),
+            Some(mode) => conv.causal(pad_mode("causal", mode)?),
         };
+        conv = conv.space_pad(pad_mode("space_pad", space_pad)?);
         // Spaced taps along time, the one axis a dilated conv here spreads.
         if dilation != 1 {
             conv = conv.dilated([dilation, 1, 1]);
@@ -754,6 +767,112 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         Ok(Whole(Held::Rows(poem_ir::RowCount::Multiple(n))))
     }
 
+    /// At most `n` a lane, the most the program serves: a voxel input's
+    /// clips' voxels, or a row input's rows; with `tile`, a lane of a voxel
+    /// input past what one fire of it seats is read in tiles of at most
+    /// `tile` voxels, a fire each; with `multiple`, a voxel input's patches
+    /// padded to the fewest that are a multiple of it. `most` is for what
+    /// the release's code refuses past; `made_for(n)` for its makers'
+    /// largest, past which more may be served.
+    fn most(
+        #[starlark(require = pos)] n: u32,
+        #[starlark(require = named)] tile: Option<u32>,
+        #[starlark(require = named)] multiple: Option<u32>,
+    ) -> anyhow::Result<Whole> {
+        anyhow::ensure!(
+            n > 0,
+            "a lane carries at most a positive count of voxels or rows, not 0"
+        );
+        Ok(Whole(Held::Rows(match (tile, multiple) {
+            (None, None) => poem_ir::RowCount::Most(n),
+            (Some(_), Some(_)) => anyhow::bail!(
+                "a lane read a tile a fire pads no tile to a multiple: `most` takes `tile` or \
+                 `multiple`, not both"
+            ),
+            (None, Some(multiple)) => {
+                anyhow::ensure!(
+                    multiple > 0,
+                    "rows are a multiple of a positive count, not 0"
+                );
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: n,
+                    sized: false,
+                }
+            }
+            (Some(tile), None) => {
+                anyhow::ensure!(
+                    tile > 0 && tile <= n,
+                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
+                );
+                poem_ir::RowCount::Tiled { most: n, tile }
+            }
+        })))
+    }
+
+    /// A voxel input's clips, a lane's need sized at `n` voxels as `most(n)`
+    /// sizes it, where `n` is the largest its makers state and its release's
+    /// code refuses none larger (`most` is for what that code refuses past):
+    /// nothing refuses a clip past `n` by it; the deployment's seat does.
+    /// `tile` and `multiple` as `most`'s (a lane past one fire's seat is
+    /// read in tiles, whatever its size).
+    fn made_for(
+        #[starlark(require = pos)] n: u32,
+        #[starlark(require = named)] tile: Option<u32>,
+        #[starlark(require = named)] multiple: Option<u32>,
+    ) -> anyhow::Result<Whole> {
+        anyhow::ensure!(
+            n > 0,
+            "a lane's need is sized at a positive count of voxels, not 0"
+        );
+        Ok(Whole(Held::Rows(match (tile, multiple) {
+            (None, None) => poem_ir::RowCount::Sized(n),
+            (Some(_), Some(_)) => anyhow::bail!(
+                "a lane read a tile a fire pads no tile to a multiple: `made_for` takes `tile` or \
+                 `multiple`, not both"
+            ),
+            (None, Some(multiple)) => {
+                anyhow::ensure!(
+                    multiple > 0,
+                    "rows are a multiple of a positive count, not 0"
+                );
+                poem_ir::RowCount::MultipleUpTo {
+                    multiple,
+                    most: n,
+                    sized: true,
+                }
+            }
+            (Some(tile), None) => {
+                anyhow::ensure!(
+                    tile > 0 && tile <= n,
+                    "a tile is a positive count of voxels within the {n} a lane reads, not {tile}"
+                );
+                poem_ir::RowCount::Tiled { most: n, tile }
+            }
+        })))
+    }
+
+    /// A voxel input whose release states no most a lane: each deployment
+    /// seats it from the room its stated needs leave.
+    fn unbounded() -> anyhow::Result<Whole> {
+        Ok(Whole(Held::Rows(poem_ir::RowCount::Unbounded)))
+    }
+
+    /// A voxel input's rows: its clips' patches, then `k` rows the program
+    /// makes from their index; exactly `patches` patches where a fixed
+    /// position table reads them.
+    fn patches_plus(
+        #[starlark(require = pos)] k: u32,
+        #[starlark(require = named)] patches: Option<u32>,
+    ) -> anyhow::Result<Whole> {
+        anyhow::ensure!(k > 0, "rows past the patches are a positive count, not 0");
+        anyhow::ensure!(patches != Some(0), "a clip of 0 patches reads nothing");
+        Ok(Whole(Held::Rows(poem_ir::RowCount::PatchesPlus {
+            rows: k,
+            patches,
+        })))
+    }
+
     /// A ragged attention's mask that masks nothing.
     fn unmasked() -> anyhow::Result<Whole> {
         Ok(Whole(Held::Mask(RaggedMask::None)))
@@ -761,7 +880,8 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
 
     /// A conv stated whole: kernel `k`, `stride`, `pad` before and
     /// `pad_back` after each (t, h, w) axis, `causal_t` reading only past
-    /// frames, its time padded by `time_pad` ("zero" or "replicate").
+    /// frames, its time padded by `time_pad` and its height and width by
+    /// `space_pad` ("zero" or "replicate").
     fn conv3d<'v>(
         #[starlark(require = named)] k: Star<'v>,
         #[starlark(require = named)] stride: Star<'v>,
@@ -769,18 +889,16 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         #[starlark(require = named)] pad_back: Star<'v>,
         #[starlark(require = named, default = false)] causal_t: bool,
         #[starlark(require = named, default = "zero")] time_pad: &str,
+        #[starlark(require = named, default = "zero")] space_pad: &str,
     ) -> anyhow::Result<Whole> {
+        let space = pad_mode("space_pad", space_pad)?;
         Ok(Whole(Held::ConvShape(ConvShape {
             k: <[u32; 3]>::arg(Some(k))?,
             stride: <[u32; 3]>::arg(Some(stride))?,
             pad: <[u32; 3]>::arg(Some(pad))?,
             pad_back: <[u32; 3]>::arg(Some(pad_back))?,
             causal_t,
-            time_pad: match time_pad {
-                "zero" => poem_ir::ops::conv::TimePad::Zero,
-                "replicate" => poem_ir::ops::conv::TimePad::Replicate,
-                other => anyhow::bail!("a conv pads time with zero or replicate, not {other}"),
-            },
+            pad_mode: [pad_mode("time_pad", time_pad)?, space, space],
             dilation: [1, 1, 1],
             depthwise: false,
         })))
@@ -845,14 +963,20 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         ))))
     }
 
-    /// The voxels an attention reads: the whole clip, or runs of `frames`.
+    /// The voxels an attention reads: the whole clip, runs of `frames`, or
+    /// (`causal`) each frame its clip's frames up to and through its own.
     fn segment(
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
         frames: starlark::values::none::NoneOr<u32>,
+        #[starlark(require = named, default = false)] causal: bool,
     ) -> anyhow::Result<Whole> {
-        Ok(Whole(Held::Segment(match frames.into_option() {
-            None => VoxelSegment::Clip,
-            Some(n) => VoxelSegment::Frames(n),
+        Ok(Whole(Held::Segment(match (frames.into_option(), causal) {
+            (None, false) => VoxelSegment::Clip,
+            (Some(n), false) => VoxelSegment::Frames(n),
+            (None, true) => VoxelSegment::Causal,
+            (Some(_), true) => {
+                anyhow::bail!("a voxel segment is runs of frames or causal, not both")
+            }
         })))
     }
 }

@@ -117,6 +117,54 @@ pub fn done(t: &Transcript) -> serde_json::Value {
     json!({"type": "transcript.text.done", "text": t.text.trim(), "usage": usage(t)})
 }
 
+/// A stream that fails once open: the error's body as the stream's last
+/// event, an `error` event as [`cut_short`] is, since its status went out
+/// with the stream's first event; what failed, and whether another try may
+/// land (an overloaded error), where a stream dropped says nothing.
+pub fn failed(error: &compat::ApiError) -> serde_json::Value {
+    json!({"type": "error", "error": error.body["error"]})
+}
+
+/// The header (and stderr line) saying a transcript was kept short of its
+/// audio, one name for both.
+pub const CUT: &str = "x-transcript-cut";
+
+/// What [`CUT`] says of `cuts`, each piece's start and length in seconds
+/// (`a_second` samples each) and its tokens; none where there are none.
+pub fn cut(cuts: &[crate::Cut], a_second: f64) -> Option<String> {
+    let said: Vec<String> = cuts
+        .iter()
+        .map(|c| {
+            format!(
+                "start={:.2}s length={:.2}s tokens={}",
+                c.piece.start as f64 / a_second,
+                c.piece.len() as f64 / a_second,
+                c.tokens
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// A streamed transcript kept short of its audio: `said`, what [`cut`]
+/// says of its cuts; `again`, whether the same request without streaming
+/// hears more of it (its one piece halved, where it is long enough).
+pub fn cut_short(said: &str, again: bool) -> serde_json::Value {
+    let again = if again {
+        "; the same request without streaming hears that piece again in halves"
+    } else {
+        ""
+    };
+    json!({"type": "error", "error": {
+        "type": "server_error",
+        "code": "transcript_cut",
+        "message": format!(
+            "the transcript was kept short of its audio, a pass stopping at the most tokens \
+             this model writes ({said}){again}"
+        ),
+    }})
+}
+
 /// The text a stream has yet to send: what `text` holds past `sent`, held
 /// back while it ends inside a character (`U+FFFD` from a token cut mid
 /// byte sequence) or past what was sent (a decode that changed its mind).
@@ -131,6 +179,19 @@ pub fn unsent<'t>(text: &'t str, sent: &str) -> Option<&'t str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_kept_short_says_where_and_at_how_many_tokens() {
+        let cuts = [crate::Cut {
+            piece: 16_000..136_000,
+            tokens: 512,
+        }];
+        assert_eq!(
+            cut(&cuts, 16_000.0).as_deref(),
+            Some("start=1.00s length=7.50s tokens=512")
+        );
+        assert_eq!(cut(&[], 16_000.0), None);
+    }
 
     fn heard() -> Transcript {
         Transcript {
@@ -173,5 +234,17 @@ mod tests {
         assert_eq!(unsent("Help", "Hello"), None);
         assert_eq!(delta("lo")["type"], "transcript.text.delta");
         assert_eq!(done(&heard())["text"], "Hello there.");
+    }
+
+    #[test]
+    fn a_stream_that_fails_once_open_ends_with_its_error_event() {
+        let error = compat::ApiError::openai_server("the pool has no room for the clip");
+        let event = failed(&error);
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["error"], error.body["error"]);
+        assert_eq!(
+            event["error"]["message"],
+            "the pool has no room for the clip"
+        );
     }
 }

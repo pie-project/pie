@@ -151,8 +151,23 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         );
     }
     report_pipeline(&source.path)?;
-    let mut metadata = parse_metadata(&source.path)
-        .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?;
+    // The files the named program's import reads, where it names them: a
+    // release shipping several checkpoints beside each other, its tensors
+    // named alike, is read by the one the program is, the others not.
+    let files = match &as_stored {
+        Some(spec) if source.path.is_dir() => spec
+            .arch
+            .open_with_importer(spec.importer.as_deref())
+            .map_err(|why| anyhow!("--arch {}", why.0))?
+            .checkpoint_files()
+            .map(<[String]>::to_vec),
+        _ => None,
+    };
+    let mut metadata = match &files {
+        Some(files) => checkpoint::file::read::parse_metadata_files(&source.path, files),
+        None => parse_metadata(&source.path),
+    }
+    .map_err(|err| anyhow!("cannot read {}: {err}", source.path.display()))?;
     let onto_artifact = args.aux.is_some()
         && metadata
             .files
@@ -194,7 +209,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             source.name
         )));
     }
-    let mut opened = runtime::engine::load::open_source(&source.path)?;
+    let mut opened = runtime::engine::load::open_source(&source.path, files.as_deref())?;
     if let Some(overlay) = &overlay {
         let head = ztensor::Source::open(&overlay.path)
             .with_context(|| format!("open {}", overlay.path.display()))?;
@@ -1130,6 +1145,7 @@ fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) ->
             target.deploy.tp,
             target.deploy.ep,
             platform,
+            &[],
         )
         .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
         let contract = stored
@@ -2744,6 +2760,7 @@ def model():
                 &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
                 Some(Platform::Cuda),
+                &[],
             )
             .unwrap_or_else(|why| panic!("{}", why.0));
             assert_eq!(
@@ -2882,6 +2899,7 @@ def model():
                 &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
                 Some(Platform::Cuda),
+                &[],
             )
             .unwrap_or_else(|why| panic!("{format:?}: {}", why.0));
             let trace = served.trace(Platform::Cuda);

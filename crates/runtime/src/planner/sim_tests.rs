@@ -2429,7 +2429,7 @@ async fn bind(ctx: &Ctx, pid: ProcessId, program: u32) -> Result<InstanceId, Str
                 planner
                     .wait_idle_room(pid, run, pieces, singles)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.coded())
             }
         },
         |run, pieces, singles| {
@@ -2442,7 +2442,7 @@ async fn bind(ctx: &Ctx, pid: ProcessId, program: u32) -> Result<InstanceId, Str
                 planner
                     .wait_bind_room(pid, run, pieces, singles)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.coded())
             }
         },
         || roles.lock().unwrap().leave_guest_wait(pid),
@@ -3816,4 +3816,67 @@ fn the_simulated_fleet_settles_beside_idle_cache_on_its_seeds() {
         coverage.imports > 0 && coverage.pins > 0 && coverage.rung_lowers > 0,
         "{coverage:?}"
     );
+}
+
+/// Two processes that each hold guest state and then ask more than what the
+/// two leave free, in a pool that holds either alone: one is parked and both
+/// end where a tier below takes what it holds; where none does, the lower of
+/// them fails by name and the other ends.
+#[test]
+fn of_two_binds_that_each_hold_what_the_other_needs_one_gives_way() {
+    for (disk, ended) in [(200, 2), (10, 1), (0, 1)] {
+        let script = Script {
+            at: 0,
+            prompt: 1,
+            decode: 2,
+            grow_every: 4,
+            beams: 1,
+            bind: vec![(0, false), (1, true)],
+            idle: None,
+            rescore: None,
+            raise: None,
+            verify: None,
+            shares: false,
+            import: None,
+            pin: None,
+        };
+        let workload = Workload {
+            seed: 1,
+            pool: PoolShape {
+                total: 66,
+                segment: 66,
+                host_chunks: 0,
+                disk_chunks: disk,
+                programs: vec![
+                    Program {
+                        run: 1,
+                        scratch: 0,
+                        resident: 20 * MIB,
+                        per_pair: 0,
+                    },
+                    Program {
+                        run: 11,
+                        scratch: 33 * MIB,
+                        resident: 0,
+                        per_pair: 0,
+                    },
+                ],
+                governed: false,
+                span_on_demand: false,
+                act: vec![(16, 1), (256, 2)],
+            },
+            scripts: vec![script.clone(), script],
+            tier_full: Vec::new(),
+            late: 1000,
+            target: Vec::new(),
+            ring: None,
+            landing_fails: None,
+            default_policy: false,
+            late_refuse: false,
+            idle_cache: false,
+        };
+        let (failures, coverage) = run(&workload, None);
+        assert!(failures.is_empty(), "disk {disk}: {failures:?}");
+        assert_eq!(coverage.finished, ended, "disk {disk}: {coverage:?}");
+    }
 }

@@ -1,10 +1,11 @@
-# OWLv2 as a program: `model(size)` is the model of a size
-# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.poem reads
-# its releases. An open-vocabulary object
-# detector: a causal CLIP text encoder embedding the class queries, and a
-# CLIP ViT backbone with class-token feature fusion and per-patch class,
-# box and objectness heads, each read by its own value of the switch
-# `reading`. Its weights state no dtype: the deployment's precisions hold
+# OWLv2 as a program: `model(size)` is the model of a size (`SIZES`),
+# `owl2(c)` that of dimensions `c`; importers/owl2.poem reads its releases.
+# An open-vocabulary object detector: a causal CLIP text encoder embedding
+# the class queries (the `text` reading), and a CLIP ViT backbone over a
+# still's patches and the class token with class-token feature fusion and
+# per-patch class, box and objectness heads (the `detect` reading: a lane
+# carries the still as its clip and reads one row a patch, then the class
+# token's row). Its weights state no dtype: the deployment's precisions hold
 # them; its text encoder's kv rows are kept at the deployment's kv dtype. A
 # deployment imports its weights to the dtype its `weights` knob states: the
 # encoders' projections (the group `proj`); the tables, embeddings and heads
@@ -13,7 +14,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "quick_gelu")
-load("./lib/nn.poem", "layernorm")
+load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
 
 # CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
@@ -122,18 +123,27 @@ def vision_layer(c):
 
     return module(s, forward)
 
+def patch_stem(c):
+    """OWLv2's patch embedding: a still's pixels to its patches' rows."""
+    shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
+    s = struct(proj = conv3d(3, c.v_hidden, c.patch * c.patch))
+
+    def forward(s, x, grid):
+        return s.proj(x, grid, shape_p)
+
+    return module(s, forward)
+
 def detection_tower(c):
-    """OWLv2 vision backbone with per-patch class, bounding-box, and objectness heads."""
+    """OWLv2's ViT over the class token and a still's patches, with per-patch
+    class, bounding-box and objectness heads over the patches each scaled
+    by the encoded class token."""
     vh = c.v_hidden
-    patch = [1, c.patch, c.patch]
-    patch_w = 3 * c.patch * c.patch
-    n_patches = c.grid_side * c.grid_side
+    n_pos = c.grid_side * c.grid_side + 1
     dense = lambda i, o: linear(i, o, bias = True, group = "dense")
     s = struct(
-        patch_embed = linear(patch_w, vh, group = "dense"),
+        stem = patch_stem(c),
         class_embed = weight([vh]),
-        cls_pos_embed = weight([vh]),
-        pos_embed = weight([n_patches, vh]),
+        pos_embed = weight([n_pos, vh]),
         pre_ln = layernorm(vh, eps = c.eps),
         layers = [vision_layer(c) for _ in range(c.v_layers)],
         post_ln = layernorm(vh, eps = c.eps),
@@ -151,21 +161,50 @@ def detection_tower(c):
     )
 
     def forward(s, arm):
-        grid, tgrid = arm.grid(), arm.token_grid(patch)
-        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, tgrid))
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, n_patches)
-        y = s.pre_ln(residual_add(y, pos))
+        # A lane's clip is its still; its rows the still's patches, in
+        # order, then the class token's row. The position table is fixed: a
+        # still of another size is refused, though it cut into as many
+        # patches.
+        tgrid = arm.token_grid([1, c.patch, c.patch])
+        side = c.grid_side * c.patch
+        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1, patches = n_pos - 1), grid = [side, side])
+        v, vgrid = s.stem(x, arm.grid())
+        y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
+
+        # Each patch row's cell and its still's patch rows and columns;
+        # zeros on the class token's row. The position table holds the
+        # class token's first, then the patches' row-major.
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        is_patch = gh.ge(1.0)
+        is_cls = is_patch.eq(0.0)
+        cls_row = fill_like(y, 0.0) + s.class_embed.cast(dtype.f32)
+        y = is_cls.select(cls_row, y.cast(dtype.f32)).cast(y.dtype)
+        pos = ((row * gw + col + 1.0) * is_patch).cast(dtype.i32)
+        y = s.pre_ln(residual_add(y, ops.gather.embed(pos, s.pos_embed, n_pos)))
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         for blk in s.layers:
             y = blk(y, g)
         y = s.post_ln(y)
 
-        cls_feat = (fill_like(y, 0.0) + s.class_embed.cast(dtype.f32) + s.cls_pos_embed.cast(dtype.f32)).cast(y.dtype)
-        merged = s.det_ln((y.cast(dtype.f32) * cls_feat.cast(dtype.f32)).cast(y.dtype))
+        # Each row scaled by its lane's encoded class token, its last.
+        cls_out = ops.gather.rows(ops.gather.segment_pool(y, arm.lane_indptr(), "last"), arm.request_of_token())
+        merged = s.det_ln((y.cast(dtype.f32) * cls_out).cast(y.dtype))
         class_emb = s.class_dense(merged)
         scale_shift = ops.gather.concat_cols([elu_plus_one(s.class_scale(merged)), s.class_shift(merged)])
-        boxes = s.box_dense2(ops.elemwise.gelu(s.box_dense1(ops.elemwise.gelu(s.box_dense0(merged), False)), False))
+        box_logits = s.box_dense2(ops.elemwise.gelu(s.box_dense1(ops.elemwise.gelu(s.box_dense0(merged), False)), False))
+
+        # A patch's box `(cx, cy, w, h)` over the still: its logits biased
+        # by its cell's far corner and a cell's size, each its logit.
+        logit = lambda p: (p + 1e-4).log() - (-p + (1.0 + 1e-4)).log()
+        side_h, side_w = gh.max(1.0), gw.max(1.0)
+        bias = ops.gather.concat_cols([
+            logit((col + 1.0) / side_w),
+            logit((row + 1.0) / side_h),
+            logit(side_w.recip()),
+            logit(side_h.recip()),
+        ])
+        boxes = (box_logits.cast(dtype.f32) + bias).sigmoid()
         obj = s.obj_dense2(ops.elemwise.gelu(s.obj_dense1(ops.elemwise.gelu(s.obj_dense0(merged), False)), False))
 
         output("class_embeds", class_emb)
@@ -194,7 +233,30 @@ def owl2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # What a detector guest runs by: the still it reads (padded square
+    # with `pad`, resized to `size`, normalized), the readings, and the
+    # outputs it reads. The context it serves: the rows of the text
+    # encoder's position table, past which the release refuses a query. Its
+    # config states no length.
+    meta = {
+        "context": c.t_max_pos,
+        "detection": {
+            "size": c.image_size,
+            "patch_size": c.patch,
+            "pad": 0.5,
+            "mean": [0.48145466, 0.4578275, 0.40821073],
+            "std": [0.26862954, 0.26130258, 0.27577711],
+            "query": {"reading": "text", "output": "text_embeds"},
+            "detect": {
+                "reading": "detect",
+                "input": "pixels",
+                "class_embeds": "class_embeds",
+                "scale_shift": "class_scale_shift",
+                "boxes": "boxes",
+            },
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
 SIZES = {

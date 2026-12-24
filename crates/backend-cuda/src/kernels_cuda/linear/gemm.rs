@@ -13,6 +13,106 @@ use dtype::Dtype;
 
 #[cfg(feature = "cuda")]
 pub(crate) mod cublas;
+
+/// The plane an anchored region's unfused leg lands its products in.
+pub(crate) const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
+/// The most scratch the unfused leg's products take at once: the run a
+/// stream's slab is laid at, as main lays it, unless a stated size would
+/// otherwise be lost.
+pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// The least run the unfused leg's products are laid at, a stream, where a
+/// stated size would be lost at [`UNFUSED_BYTES`]: a run that fills 16 MiB
+/// of f32 products (4M of them) still takes longer than the launch that
+/// starts it, where a run of a row each would launch once a row. Each run
+/// is a launch, and a node of every body that captures it: haru's widest
+/// token body is 14212 nodes at this run, 1340 at [`UNFUSED_BYTES`].
+pub(crate) const ANCHOR_WORKING_BYTES: u64 = 16 << 20;
+/// A bias of zeros, one a column: the twin's, its products already biased.
+pub(crate) const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
+/// cuBLASLt's workspace, one a stream.
+pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
+
+/// The slabs a product asks one a stream: the unfused leg's products, a
+/// run of whole rows within `run` bytes of the widest of `products` (each
+/// its rows and its weight's rows; `cublas::unfused` takes up to
+/// [`UNFUSED_BYTES`] and runs a wider product in runs of what is laid), a
+/// zero bias as wide as the widest product (`widest` bf16 columns), and
+/// cuBLASLt's workspace (`workspace_mb`, the tuning's). What a voxel fit
+/// counts beside the slabs a dispatch states at its rows.
+#[must_use]
+pub(crate) fn stream_slabs(
+    workspace_mb: u32,
+    widest: u64,
+    products: &[(u32, u64)],
+    run: u64,
+) -> [(&'static str, u64, crate::dispatch::Laid); 3] {
+    use crate::dispatch::Laid;
+    let anchored = (products.iter())
+        .map(|&(m, wide)| rows_within(run, m, wide))
+        .max()
+        .unwrap_or(0);
+    [
+        (ANCHOR_PRODUCTS, anchored, Laid::Stream),
+        (ANCHOR_ZERO_BIAS, widest * 2, Laid::Stream),
+        (LT_WORKSPACE, u64::from(workspace_mb) << 20, Laid::Stream),
+    ]
+}
+/// The slabs a kernel runs in pieces of whatever is laid of them (the
+/// unfused leg's products, `cublas::unfused`, runs a product in runs of the
+/// rows its slab holds): a fit counts each at the run it chose
+/// ([`stream_slabs`]), and it is laid at that, whatever a walk asks.
+pub(crate) const ADAPTIVE: &[&str] = &[ANCHOR_PRODUCTS];
+
+/// The bytes of the most whole rows of a product of `m` rows against a
+/// weight of `wide` rows that `bytes` holds of its f32 products, at least
+/// one.
+fn rows_within(bytes: u64, m: u32, wide: u64) -> u64 {
+    let row = wide * 4;
+    if row == 0 {
+        return 0;
+    }
+    (bytes / row).clamp(1, u64::from(m.max(1))) * row
+}
+
+/// MXFP8 products' slabs on cuBLASLt (`cublas_lt_fp8::matmul_mx`), one a
+/// stream: the rows quantized e4m3, their 1x32 scales in atoms, and the
+/// padded tile a product of rows not a whole 128 lands its last in.
+pub(crate) const LT_MX_X: &str = "linear.lt_mx_x";
+pub(crate) const LT_MX_XS: &str = "linear.lt_mx_xs";
+pub(crate) const LT_MX_D: &str = "linear.lt_mx_d";
+
+/// The slabs an MXFP8 product of `m` rows, `k` deep and `n` wide asks on
+/// cuBLASLt, each at its most: the quantized rows and their atoms over
+/// the rows padded to whole 128s, and the landing tile, which is 128 rows
+/// on either route (the last tile past whole 128s, or every row where
+/// there are fewer than 128).
+#[must_use]
+pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(128)) * 128;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        (LT_MX_X, mpad * k),
+        (LT_MX_XS, mpad / 128 * k.div_ceil(128) * 512),
+        (LT_MX_D, 128 * n * 2),
+    ]
+}
+
+/// The slabs a block-FP8 (128-wide blocks) product of `m` rows, `k` deep
+/// and `n` wide asks on cuBLASLt (`cublas_lt_fp8`), each at its most: the
+/// rows quantized e4m3 and their block scales over the rows padded to whole
+/// fours, and the landing tile of the padded rows (laid only where the
+/// rows are not whole fours, so stated at its most).
+#[must_use]
+pub(crate) fn fp8_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let mpad = u64::from(m.div_ceil(4)) * 4;
+    let (n, k) = (u64::from(n), u64::from(k));
+    [
+        ("linear.lt_fp8_x", mpad * k),
+        ("linear.lt_fp8_xs", k / 128 * mpad * 4),
+        ("linear.lt_fp8_d", mpad * n * 2),
+    ]
+}
+
 #[cfg(feature = "cuda")]
 pub use cublas::{Tile, skinny_rows, tile, tile_rows};
 #[cfg(feature = "cuda")]
@@ -333,10 +433,17 @@ pub fn act_x_wt(
     w: Tensor,
     y: &mut Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
-    // The product reads both operands bf16 (`cublas::act_x_wt`): a weight
-    // held at another width is refused by name, never read at this one.
-    dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    // The product reads both operands at the activation's width, bf16
+    // (`cublas::act_x_wt`) or f16 (`cublas::act_x_wt_f16`), and lands the
+    // result at it: a weight or result held at another is refused by name,
+    // never read at this one.
+    let half = dtype_dispatch!(op, act.dtype, { Bf16 => false, F16 => true });
+    if half {
+        dtype_dispatch!(op, w.dtype, { F16 => () });
+        dtype_dispatch!(op, y.dtype, { F16 => () });
+    } else {
+        dtype_dispatch!(op, w.dtype, { Bf16 => () });
+    }
     debug_assert_eq!(
         act.rows, y.rows,
         "the activation's rows are the rows the result lands"
@@ -350,11 +457,14 @@ pub fn act_x_wt(
 
     #[cfg(feature = "cuda")]
     {
+        if half {
+            return cublas::act_x_wt_f16(ctx, op, act.ptr, w.ptr, y.ptr, m, n, k);
+        }
         cublas::act_x_wt(ctx, op, act.ptr, w.ptr, y.ptr, m, n, k)
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (ctx, w, m, n, k);
+        let _ = (ctx, w, m, n, k, half);
         Err(crate::kernels_cuda::jit::runtimeless(op))
     }
 }

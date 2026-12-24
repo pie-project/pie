@@ -155,7 +155,7 @@ async fn main(input: Input) -> Result<Output> {
     // The output's width is how the chains lie in memory; the depth is how
     // many of each chain's entries the head actually chained.
     let width = output("mtp.drafts").map_or(0, |drafts| drafts.width);
-    let depth = model::draft_depth().min(width);
+    let depth = model::draft_depth()?.min(width);
     let k = working_k(input.k, depth);
     if input.max_tokens == 0 {
         return Ok(Output::empty(input.k, k, depth));

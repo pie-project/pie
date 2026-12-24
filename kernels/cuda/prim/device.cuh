@@ -110,20 +110,12 @@ __device__ __forceinline__ float f16_to_f32(f16 v) {
     return __int_as_float(s | ((e + 112u) << 23) | (m << 13));
 }
 
+// Nearest, ties to even, subnormals kept and ±inf past 65504: torch's
+// `.half()` (`__float2half_rn`).
 __device__ __forceinline__ f16 f32_to_f16(float f) {
-    const unsigned int b = __float_as_int(f);
-    const unsigned int s = (b >> 16) & 0x8000u;
-    int e = static_cast<int>((b >> 23) & 0xffu) - 127 + 15;
-    const unsigned int m = b & 0x7fffffu;
-    if (e >= 31) {
-        return f16{static_cast<unsigned short>(
-            s | 0x7c00u | ((m && ((b >> 23 & 0xffu) == 0xffu)) ? 0x200u : 0u))};
-    }
-    if (e <= 0) return f16{static_cast<unsigned short>(s)};
-    const unsigned int mm = m >> 13;
-    const unsigned int round = ((m >> 12) & 1u) & (((m & 0xfffu) != 0u) | (mm & 1u));
-    return f16{static_cast<unsigned short>(
-        (s | (static_cast<unsigned int>(e) << 10) | mm) + round)};
+    unsigned short r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(f));
+    return f16{r};
 }
 
 __device__ __forceinline__ bf16::operator float() const { return bf16_to_f32(*this); }

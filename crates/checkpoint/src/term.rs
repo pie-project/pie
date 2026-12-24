@@ -122,6 +122,17 @@ impl QuantSpec {
                     offset: None,
                 }
             }
+            QuantScheme::Int8B128 => {
+                if bits != 8 {
+                    return None;
+                }
+                Fmt::Q {
+                    g: Group::N(group),
+                    elem: Elem::I(8),
+                    gain: &F16,
+                    offset: None,
+                }
+            }
 
             QuantScheme::Mxfp4E2M1E8M0 => {
                 const E8M0: Fmt<'static> = Fmt::Elem(Elem::E { e: 8, m: 0 });
@@ -307,6 +318,7 @@ pub fn spec_of_canonical(term: &Term) -> Option<QuantSpec> {
         }
         (g, Leaf::E2M1, Leaf::E8M0, Offset::None) => spec(QuantScheme::Mxfp4E2M1E8M0, 4, n(g)?),
         (g, Leaf::I(4), Leaf::F16, Offset::None) => spec(QuantScheme::Int4B8, 4, n(g)?),
+        (g, Leaf::I(8), Leaf::F16, Offset::None) => spec(QuantScheme::Int8B128, 8, n(g)?),
         (ZGroup::Row, Leaf::E4M3, Leaf::F32, Offset::None) => spec(QuantScheme::Fp8E4M3, 8, 1),
         (ZGroup::Tensor, Leaf::E4M3, Leaf::F32, Offset::None) => {
             spec(QuantScheme::Fp8E4M3Tensor, 8, 1)

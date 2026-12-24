@@ -4,16 +4,16 @@
 # VAE (Wan 2.1's 16-channel or Wan 2.2's residual 48-channel). The denoiser
 # reads its text context zero-padded to 512 rows. Its readings: `text`,
 # `vae.decode`, `vae.encode`, `denoise` and `schedule`, the flow schedule
-# it samples under (a static shift of `c.shift`). Its DiT's and text
-# encoder's projections and table are the group `proj`, held at the
+# it samples under (UniPC's flow sigmas, at a static shift of `c.shift`).
+# Its DiT's and text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the VAE computes in bf16. Read from a diffusers
 # pipeline (`dit.`, `te.`, `vae.`).
 
-load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
+load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "unipc_flow_sigmas")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_encoders.poem", "t5_encoder")
 load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
 
@@ -140,7 +140,7 @@ def block(c):
 def denoiser(c):
     """Wan 2.2 diffusion transformer over video latents with text cross-attention."""
     dim = c.dim
-    patch_dims = [1, 2, 2]
+    patch_dims = [1, PATCH, PATCH]
     patch = c.channels * 4
     context_len = 512
     eps = 1e-6
@@ -179,7 +179,10 @@ def denoiser(c):
         ctx = s.text_embed(ctx_arm.input("context", dtype.bf16, "row", c.text_dim, rows = context_len))
 
         grid, tgrid = vid_arm.grid(), vid_arm.token_grid(patch_dims)
-        latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels)
+        # A lane's latents, a clip's: its release bounds a frame's area
+        # (`c.largest`) but not its frames, any 4n+1 of them, so it states
+        # no most a lane (`unbounded()`; `c.largest_source`).
+        latents = vid_arm.input("latents", dtype.bf16, "voxel", c.channels, rows = unbounded())
         x = s.patch_embed(ops.conv.patchify(latents, grid, patch_dims, tgrid))
 
         for b in s.blocks:
@@ -313,8 +316,10 @@ def vae_down_block(c_in, c_out, plane, down_flag, temporal, residual, vdt):
 
     return module(s, forward)
 
-def vae_decoder(vdt, latents_mean, latents_std, residual):
-    """Causal 3D VAE decoder from standardized latents to clamped RGB pixels."""
+def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
+    """Causal 3D VAE decoder from standardized latents to RGB pixels, a frame
+    of at most `p0` latents; one wider than one fire seats read `tile`
+    latents a fire where given."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
     patch = 2 if residual else 1
@@ -325,7 +330,6 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
         else [(384, 384, 192), (192, 384, 192), (192, 192, 96), (96, 96, 96)]
     )
     temporal_up = [True, True, False, False]
-    p0 = 44 * 80
     plane = p0
     up = []
     for i, (c_in, c_out, res_out) in enumerate(stages):
@@ -352,7 +356,9 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
 
     def forward(s, arm, first):
         g0 = arm.grid()
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch))
+        # A fire decodes one latent frame, which the frame caches hold at
+        # most `p0` latents of.
+        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = most(p0, tile = tile) if tile != None else most(p0)))
         z = standardize(z, s.denorm_bias, s.denorm_scale)
         z, g = s.post_quant(z, g0, shape1)
         x, _ = s.conv_in(z, g, shape3)
@@ -367,13 +373,14 @@ def vae_decoder(vdt, latents_mean, latents_std, residual):
         x = ops.elemwise.silu(s.norm_out(x))
         y, gy = s.conv_out(x, g, shape3)
         pixels, gp = ops.conv.pixel_shuffle(y, gy, [1, patch, patch]) if patch > 1 else (y, gy)
-        pixels = clamp(pixels, -1.0, 1.0)
+        # Unclamped: the release blends its tiles before it clamps, and a
+        # clip's pixels are clamped as they are quantized.
         output("pixels", pixels, grid = gp)
         return pixels
 
     return module(s, forward)
 
-def vae_encoder(vdt, latents_mean, latents_std, residual):
+def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
     """Causal 3D VAE encoder from RGB pixels to standardized latents."""
     z_ch = 48 if residual else 16
     pix_ch = 12 if residual else 3
@@ -382,7 +389,6 @@ def vae_encoder(vdt, latents_mean, latents_std, residual):
     eps = 1e-12
     dims = [160, 160, 320, 640, 640] if residual else [96, 96, 192, 384, 384]
     temporal_down = [False, True, True, False]
-    p0 = 44 * 80
     plane = 64 * p0
     down = []
     for i in range(4):
@@ -408,7 +414,10 @@ def vae_encoder(vdt, latents_mean, latents_std, residual):
 
     def forward(s, arm, first):
         g0 = arm.grid()
-        px = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        # A fire encodes the frames of one latent frame, the temporal
+        # compression's four at most, each of the `64 * p0` pixels (after
+        # unshuffling) its frame cache holds.
+        px = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = most(4 * 64 * p0 * patch * patch))
         x, g = ops.conv.pixel_unshuffle(px, g0, [1, patch, patch]) if patch > 1 else (px, g0)
         x, g = s.conv_in(x, g, shape3)
 
@@ -457,9 +466,12 @@ def vae(c, vdt):
             2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
             3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.916,
         ]
+    # The latents of the largest frame its release documents
+    # (`c.largest` pixels): what its frame caches hold and a fire of it reads.
+    p0 = c.largest // (c.spatial_compression * c.spatial_compression)
     s = struct(
-        dec = vae_decoder(vdt, latents_mean, latents_std, residual),
-        enc = vae_encoder(vdt, latents_mean, latents_std, residual),
+        dec = vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = (c.vae_tile // 8) * (c.vae_tile // 8) if hasattr(c, "vae_tile") else None),
+        enc = vae_encoder(vdt, latents_mean, latents_std, residual, p0),
     )
 
     def forward(s, decode_arm, encode_arm):
@@ -497,37 +509,76 @@ def wan2(c):
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        sigmas = shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
+        sigmas = unipc_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         if s.dit2 != None:
             experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
         s.te(reading("text"))
-        # Every expert's token rows, then every expert's voxels: each axis is
-        # one stretch of the script.
-        denoised = [s.dit(reading("denoise"))]
-        if s.dit2 != None:
-            denoised.append(s.dit2(reading("denoise_2")))
-        for d in denoised:
+        for dit, name in zip([s.dit, s.dit2], denoise):
+            d = dit(reading(name))
             output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, d.patch, d.grid))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    latent = {
+        "channels": c.channels,
+        "spatial_compression": c.spatial_compression,
+        # (a picture's side in pixels is a multiple of this: `spatial_compression` pixels
+        # a latent, a token's square of them)
+        "size_multiple": c.spatial_compression * PATCH,
+        "temporal_compression": 4,
+        "first_frames": 1,
+        # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+        # beside the unconditional where `guidance` is past 1)
+        "guidance": "cfg",
+        # What the release's pipeline exports a clip at.
+        "fps": 16,
+    }
+    if hasattr(c, "vae_tile"):
+        # Its release's tiled decode, past what one fire seats.
+        latent["decode_tile"] = {
+            "pixels": c.vae_tile,
+            "stride": c.vae_tile_stride,
+            "blend": c.vae_tile_blend,
+            "source": c.vae_tile_source,
+        }
     return program(
         s,
         forward,
-        meta = {
-            "latent": {
-                "channels": c.channels,
-                "spatial_compression": c.spatial_compression,
-                "temporal_compression": 4,
-                "first_frames": 1,
+        meta = published(c, {
+            # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
+            # pipelines/wan/pipeline_wan.py:404, :173-181), masks its pads in
+            # its encoder (:183-186), drops their rows (:188) and reads zero rows past them to 512 (:189-191),
+            # as its `context` rows do: no pad token's row.
+            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            # The largest frame it serves, in pixels, of a clip of any
+            # count of frames, and the documentation that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "frames": None, "source": c.largest_source, "enforced": True},
+            "latent": latent,
+            # The release's pipeline's defaults, and its scheduler's solver
+            # (UniPCMultistepScheduler: `solver_order`, `solver_type`,
+            # `lower_order_final`; its flow sigmas are the `schedule`
+            # reading's).
+            "sampling": {
+                "steps": 50,
+                "guidance": 5.0,
+                "solver": {"kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": True},
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
+# The side of the square of latents one token covers.
+PATCH = 2
+
 SIZES = {
     # Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE.
     "t2v_1p3b": struct(
+        # Its largest frame, 832x480: its release serves only 480P
+        # (480*832, 832*480), of any 4n+1 frames.
+        largest = 832 * 480,
+        largest_source = "Wan-Video/Wan2.1@9737cba9 generate.py:94-96 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:45-53 (t2v-1.3B: 480*832, 832*480); --frame_num any 4n+1, 81 by default (Wan2.1@9737cba9 generate.py:84-85,117-121)",
         layers = 24,
         vocab = 256384,
         dim = 1536,
@@ -540,12 +591,25 @@ SIZES = {
         freq_dim = 256,
         shift = 3.0,
         spatial_compression = 8,
+        # Its release's tiled decode (its VAE, AutoencoderKLWan): 256-pixel
+        # tiles 192 apart, each blended over the 64 they overlap into the
+        # tiles above and left of it, then cropped to 192 (diffusers 0.43.0
+        # models/autoencoders/autoencoder_kl_wan.py:1080-1085, :1367-1368,
+        # :1400).
+        vae_tile = 256,
+        vae_tile_stride = 192,
+        vae_tile_blend = 256 - 192,
+        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_wan.py:1080-1085,1367-1368,1400 (AutoencoderKLWan.tiled_decode)",
     ),
     # Wan 2.2 T2V-A14B: two 14B Wan video DiTs over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE. The high-noise expert (`transformer`) denoises the steps
     # whose timestep is at or past `boundary · 1000`, the low-noise one
     # (`transformer_2`) the rest.
     "t2v_a14b": struct(
+        # Its largest frame, 1280x720: its release serves 480P and 720P
+        # (720*1280, 1280*720, 480*832, 832*480), of any 4n+1 frames.
+        largest = 1280 * 720,
+        largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (t2v-A14B: 720*1280, 1280*720, 480*832, 832*480); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
         layers = 24,
         vocab = 256384,
         dim = 5120,
@@ -560,10 +624,23 @@ SIZES = {
         experts = 2,
         boundary = 0.875,
         spatial_compression = 8,
+        # Its release's tiled decode (its VAE, AutoencoderKLWan): 256-pixel
+        # tiles 192 apart, each blended over the 64 they overlap into the
+        # tiles above and left of it, then cropped to 192 (diffusers 0.43.0
+        # models/autoencoders/autoencoder_kl_wan.py:1080-1085, :1367-1368,
+        # :1400).
+        vae_tile = 256,
+        vae_tile_stride = 192,
+        vae_tile_blend = 256 - 192,
+        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_wan.py:1080-1085,1367-1368,1400 (AutoencoderKLWan.tiled_decode)",
     ),
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
     "ti2v_5b": struct(
+        # Its largest frame, 1280x704: its release serves only 704*1280 and
+        # 1280*704, of any 4n+1 frames.
+        largest = 1280 * 704,
+        largest_source = "Wan-Video/Wan2.2@1ea34ff4 generate.py:100-102 (--size one of SUPPORTED_SIZES), wan/configs/__init__.py:43-50 (ti2v-5B: 704*1280, 1280*704); --frame_num any 4n+1, its config's by default (Wan2.2@1ea34ff4 generate.py:93-94,123-127)",
         layers = 24,
         vocab = 256384,
         dim = 3072,
@@ -579,11 +656,13 @@ SIZES = {
     ),
 }
 
+# The chat format every size's release writes its prompts in (UMT5 reads the
+# prompt as written); the model publishes it in its meta.
 def config(size = "t2v_1p3b", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Wan", SIZES, size, overrides = overrides)
+    return sized("Wan", SIZES, size, overrides = overrides, format = "plain")
 
 def model(size = "t2v_1p3b", **overrides):
     """Wan of the size `size` names (`SIZES`)."""

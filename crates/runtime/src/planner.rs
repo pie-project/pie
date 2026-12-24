@@ -45,12 +45,15 @@ pub use error::{
     TIERS_FULL, lead_code,
 };
 pub(crate) use global::reset;
+#[cfg(test)]
+pub(crate) use global::set_test_planner;
 pub use global::{
     assign, engine_of, init_planner, lane_state_pages, lead_result, place, planner, planner_for,
     planner_of, planners, rekey_holders, release, to_end_facts, wake,
 };
 pub use grant::{AllocationGrant, Demand};
-pub use in_flight::{FireInFlight, RoomHeldFire};
+pub(crate) use in_flight::HELD_WHILE;
+pub use in_flight::{FireBehindHeld, FireInFlight, RoomHeldFire};
 pub use pool::{ChunkMap, ChunkStats, PoolPort, RegistryPool, RiseRoom};
 pub use residency_planner::ResidencyPlanner;
 pub use stats::PlannerStats;

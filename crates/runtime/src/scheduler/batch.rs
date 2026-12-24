@@ -32,17 +32,27 @@ pub(crate) struct RequestCapacityUsage {
     pub(crate) replayed_rows: usize,
     pub(crate) page_refs: usize,
     /// The rows the request's sequence lanes read out
-    /// ([`crate::engine::FireRequest::sequence_readouts`]): a step reads out
-    /// no more than the engine's `max_readouts` of them, a fire bound. A
-    /// float lane's rows land through the engine's readout landing and are
-    /// not counted.
+    /// ([`crate::engine::FireRequest::sequence_readouts`]): what the engine's
+    /// fixed readout store holds them to. A float lane's rows land through
+    /// the engine's readout landing and are not counted.
     pub(crate) readouts: usize,
+    /// The rows every lane of the request reads out, its float lanes' (an
+    /// encoder's, an embedding's every row) included
+    /// ([`crate::engine::FireRequest::readouts`]): what a plane the program
+    /// carves at its readouts ceiling holds one fire to,
+    /// `max_plane_readouts`, as the load holds one fire's rows to
+    /// `max_forward_tokens`.
+    pub(crate) plane_readouts: usize,
     /// The images and patch rows carried in `FireRequest::media`.
     pub(crate) images: usize,
     pub(crate) patch_rows: usize,
     /// The voxel clips and voxel rows carried in `FireRequest::voxels`.
     pub(crate) clips: usize,
     pub(crate) voxel_rows: usize,
+    /// The voxel rows a fire of its voxel lanes' classes carries at most
+    /// (`pipeline::fire::voxel_ceiling`); 0 where it carries none, or no
+    /// model is registered (a scheduler built in a test).
+    pub(crate) voxel_ceiling: usize,
     /// The recurrent-state snapshots its lanes land inside the fire
     /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
     /// holds ([`snapshot_cap`]), else it walks with no recorded body.
@@ -65,6 +75,16 @@ pub(crate) fn mask_bits<'a>(lanes: impl IntoIterator<Item = &'a ::engine::fire::
             usize::try_from(rows.saturating_mul(buffer.saturating_add(rows))).unwrap_or(usize::MAX)
         })
         .fold(0usize, usize::saturating_add)
+}
+
+/// The voxel rows a step of members of ceilings `a` and `b` carries: the
+/// least stated (0: none states one, no bound).
+fn least_ceiling(a: usize, b: usize) -> usize {
+    match (a, b) {
+        (0, 0) => usize::MAX,
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -94,6 +114,14 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         .iter()
         .map(|v| usize::try_from(v.voxels()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
+    // Admission refused a voxel lane of no class (`admit_pass_voxels`).
+    let voxel_ceiling = crate::model::registered()
+        .and_then(|model| {
+            crate::pipeline::fire::voxel_ceiling(&req.request, model.classes())
+                .ok()
+                .flatten()
+        })
+        .map_or(0, |rows| usize::try_from(rows).unwrap_or(usize::MAX));
 
     RequestCapacityUsage {
         forward_requests,
@@ -102,10 +130,12 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
         replayed_rows: req.request.replayed as usize,
         page_refs: req.request.pages().count(),
         readouts: req.request.sequence_readouts(),
+        plane_readouts: req.request.readouts(),
         images,
         patch_rows,
         clips,
         voxel_rows,
+        voxel_ceiling,
         snapshots: req
             .request
             .lanes
@@ -161,6 +191,18 @@ impl AdmissionLimits {
                 req.instance_id.0, usage.readouts, self.limits.readout_store
             ));
         }
+        // Lanes reading out more rows than the load reserved for one fire's
+        // readout plane: no step seats them, as no step seats a request past
+        // the tokens one fire carries.
+        if self.limits.max_plane_readouts > 0
+            && usage.plane_readouts > self.limits.max_plane_readouts
+        {
+            return Some(format!(
+                "forward request of instance {} reads out {} rows, more than the {} rows \
+                 the load reserved for one fire's readout plane",
+                req.instance_id.0, usage.plane_readouts, self.limits.max_plane_readouts
+            ));
+        }
         if usage.page_refs > self.limits.max_page_refs {
             return Some(format!(
                 "forward request has {} page refs, exceeding engine limit {}",
@@ -185,10 +227,16 @@ impl AdmissionLimits {
                 req.instance_id.0, usage.clips, self.limits.max_clips
             ));
         }
-        if self.limits.max_voxel_rows > 0 && usage.voxel_rows > self.limits.max_voxel_rows {
-            return Some(format!(
-                "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
-                req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
+        // The same refusal as admission's (`pipeline::fire::admit_pass_voxels`),
+        // led by its code: the request is too large for this deployment.
+        if usage.voxel_ceiling > 0 && usage.voxel_rows > usage.voxel_ceiling {
+            return Some(crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "forward request of instance {} carries {} voxel rows, exceeding the {} a \
+                     fire of its classes holds",
+                    req.instance_id.0, usage.voxel_rows, usage.voxel_ceiling
+                ),
             ));
         }
         // Lanes stating masks past what the engine's staging holds a fire:
@@ -343,6 +391,8 @@ fn verifies(request: &PendingRequest) -> Vec<usize> {
 pub(crate) struct StepGroup {
     instances: HashSet<::engine::InstanceId>,
     verifies: Vec<usize>,
+    /// The words of its lanes that carry clips ([`clip_words`]).
+    clip_words: Vec<u64>,
     pipelines: HashSet<ProcessId>,
     /// The ring ends its fires move: a second fire moving one of them goes
     /// a step later, so a ring's cursor moves once a step at each end.
@@ -352,14 +402,20 @@ pub(crate) struct StepGroup {
     carried_rows: usize,
     replayed_rows: usize,
     page_refs: usize,
-    /// The rows its members read out: no more than the engine's
-    /// `max_readouts`, its fixed readout store's rows under its ceiling
-    /// ([`SchedulerLimits::read_out_by`]).
+    /// The rows its members' sequence lanes read out: no more than the
+    /// engine's `max_readouts`, its fixed readout store's rows under its
+    /// ceiling ([`SchedulerLimits::read_out_by`]).
     readouts: usize,
+    /// The rows every lane of its members reads out, their float lanes'
+    /// included: no more than `max_plane_readouts`, where the program
+    /// carves a plane at its readouts ceiling.
+    plane_readouts: usize,
     images: usize,
     patch_rows: usize,
     clips: usize,
     voxel_rows: usize,
+    /// The least of its members' voxel ceilings (0: none carries voxels).
+    voxel_ceiling: usize,
     /// The snapshots its members land: no more than [`snapshot_cap`].
     snapshots: usize,
     /// The mask bits its members' lanes stating masks stage.
@@ -386,6 +442,20 @@ fn decodes(request: &PendingRequest) -> bool {
         .lanes
         .iter()
         .any(|lane| lane.tokens.len() <= 1)
+}
+
+/// The words of `request`'s lanes that carry clips, each once.
+fn clip_words(request: &PendingRequest) -> Vec<u64> {
+    let mut words: Vec<u64> = Vec::new();
+    for voxels in &request.request.voxels {
+        let Some(lane) = request.request.lanes.get(voxels.lane as usize) else {
+            continue;
+        };
+        if !words.contains(&lane.lane.word) {
+            words.push(lane.lane.word);
+        }
+    }
+    words
 }
 
 /// One end of a ring: where its fires take (the head) or put (the tail).
@@ -441,6 +511,13 @@ impl StepGroup {
         if usage.images > 0 || self.images > 0 {
             return false;
         }
+        // The engine seats one voxel class a fire: a member carrying clips
+        // of another word than the step's clips goes in a later step.
+        if let Some(first) = self.clip_words.first()
+            && clip_words(request).iter().any(|word| word != first)
+        {
+            return false;
+        }
         // Prompts only, past what the engine carries a body for: refused
         // until a decoding lane joins.
         let lanes = self.lanes.saturating_add(request.request.lanes.len());
@@ -488,6 +565,9 @@ impl StepGroup {
             && self.page_refs.saturating_add(usage.page_refs) <= limits.max_page_refs
             && (limits.max_readouts == 0
                 || self.readouts.saturating_add(usage.readouts) <= limits.max_readouts)
+            && (limits.max_plane_readouts == 0
+                || self.plane_readouts.saturating_add(usage.plane_readouts)
+                    <= limits.max_plane_readouts)
             && (limits.max_images == 0
                 || self.forward_requests == 0
                 || self.images.saturating_add(usage.images) <= limits.max_images)
@@ -497,9 +577,11 @@ impl StepGroup {
             && (limits.max_clips == 0
                 || self.forward_requests == 0
                 || self.clips.saturating_add(usage.clips) <= limits.max_clips)
-            && (limits.max_voxel_rows == 0
-                || self.forward_requests == 0
-                || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // A fire of several voxel classes carries the least of their rows.
+            && (self.forward_requests == 0
+                || usage.voxel_rows == 0
+                || self.voxel_rows.saturating_add(usage.voxel_rows)
+                    <= least_ceiling(self.voxel_ceiling, usage.voxel_ceiling))
             // The masks the engine's staging holds a fire: a member stating
             // more goes in a step after.
             && (limits.max_mask_bits == 0
@@ -555,6 +637,11 @@ impl StepGroup {
         if self.forward_requests == 0 {
             self.verifies = verifies(request);
         }
+        for word in clip_words(request) {
+            if !self.clip_words.contains(&word) {
+                self.clip_words.push(word);
+            }
+        }
         self.instances.insert(request.instance_id);
         if let Some(pid) = request.pipeline_id {
             self.pipelines.insert(pid);
@@ -566,10 +653,17 @@ impl StepGroup {
         self.replayed_rows = self.replayed_rows.saturating_add(usage.replayed_rows);
         self.page_refs = self.page_refs.saturating_add(usage.page_refs);
         self.readouts = self.readouts.saturating_add(usage.readouts);
+        self.plane_readouts = self.plane_readouts.saturating_add(usage.plane_readouts);
         self.images = self.images.saturating_add(usage.images);
         self.patch_rows = self.patch_rows.saturating_add(usage.patch_rows);
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
+        if usage.voxel_ceiling > 0 {
+            self.voxel_ceiling = match self.voxel_ceiling {
+                0 => usage.voxel_ceiling,
+                held => held.min(usage.voxel_ceiling),
+            };
+        }
         self.snapshots = self.snapshots.saturating_add(usage.snapshots);
         self.mask_bits = self.mask_bits.saturating_add(usage.mask_bits);
         if self.replay_rungs.is_none() {
@@ -588,10 +682,11 @@ impl StepGroup {
             || (limits.max_replayed_rows > 0 && self.replayed_rows >= limits.max_replayed_rows)
             || self.page_refs >= limits.max_page_refs
             || (limits.max_readouts > 0 && self.readouts >= limits.max_readouts)
+            || (limits.max_plane_readouts > 0 && self.plane_readouts >= limits.max_plane_readouts)
             || (limits.max_images > 0 && self.images >= limits.max_images)
             || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
             || (limits.max_clips > 0 && self.clips >= limits.max_clips)
-            || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
+            || (self.voxel_ceiling > 0 && self.voxel_rows >= self.voxel_ceiling)
             || (limits.max_mask_bits > 0 && self.mask_bits >= limits.max_mask_bits)
     }
 }
@@ -910,6 +1005,7 @@ pub(crate) fn build_frame_submission(
                 .iter()
                 .map(|request| (request.logical_fire_id, request.queued))
                 .collect(),
+            pipelines: group.iter().map(|request| request.pipeline_id).collect(),
             lane_sets,
             submission: ::engine::Step {
                 lanes,
@@ -956,6 +1052,9 @@ mod tests {
             prelaunch_state_copy: None,
             frame: None,
             room_held: None,
+            behind_held: None,
+            held_since: None,
+            give_back: None,
         })
     }
 
@@ -976,11 +1075,11 @@ mod tests {
             prefill_lanes: 0,
             max_readouts: 0,
             readout_store: 0,
+            max_plane_readouts: 0,
             max_replayed_rows: 0,
             max_images: 0,
             max_patch_rows: 0,
             max_clips: 0,
-            max_voxel_rows: 0,
             max_mask_bits: 0,
             shapes: None,
         }
@@ -991,6 +1090,250 @@ mod tests {
         two_passes_groups_never_meet();
         a_frames_cells_are_one_per_member_and_never_shared();
         a_step_carries_no_more_than_its_rungs_tokens();
+        a_step_reads_out_no_more_rows_than_the_load_reserved();
+        a_step_seats_the_clips_of_one_word();
+        a_float_lane_no_plane_bounds_reads_out_past_the_sequence_readouts();
+        a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name();
+    }
+
+    /// Where the program carves a plane at its readouts ceiling, a float
+    /// lane's rows go through it as a sequence lane's do: a step reads out
+    /// no more rows than the load reserved, a member past it waiting for a
+    /// step after, and a request past it by itself is refused by name.
+    fn a_step_reads_out_no_more_rows_than_the_load_reserved() {
+        let reserved = SchedulerLimits {
+            max_readouts: 8,
+            max_plane_readouts: 8,
+            ..limits()
+        };
+        let float = |instance: u64, rows: u32| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![1; rows as usize], 0, vec![]);
+            lane.kv_less = true;
+            lane.readout = ::engine::fire::Readout::Rows((0..rows).collect());
+            pending(FireRequest::one(lane), InstanceId(instance))
+        };
+        let mut step = StepGroup::default();
+        assert!(!step.push(&pending(decode(9, 1), InstanceId(1)), reserved, 16));
+        assert!(
+            step.accepts(&float(2, 6), reserved, 16),
+            "within the reservation"
+        );
+        assert!(!step.push(&float(2, 6), reserved, 16));
+        assert!(
+            !step.accepts(&float(3, 6), reserved, 16),
+            "a float lane past the reservation waits for a step after"
+        );
+        let mut floats = StepGroup::default();
+        assert!(!floats.push(&float(4, 6), reserved, 16));
+        assert!(
+            !floats.accepts(&float(5, 6), reserved, 16),
+            "float lanes together are held to the reservation too"
+        );
+        let admission = AdmissionLimits::new(reserved, 16);
+        let refused = admission
+            .single_request_limit_error(&float(6, 9))
+            .expect("a request past the reservation by itself is refused");
+        assert!(refused.contains("readout plane"), "{refused}");
+        assert_eq!(admission.single_request_limit_error(&float(7, 8)), None);
+    }
+
+    /// The engine seats one voxel class a fire: requests carrying clips of
+    /// one word step together, one of another word goes in a later step,
+    /// and a request carrying none joins either.
+    fn a_step_seats_the_clips_of_one_word() {
+        let clips = |instance: u64, word: u64| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![0], 0, Vec::new());
+            lane.lane.word = word;
+            lane.lane.kv_less = true;
+            let request = FireRequest {
+                lanes: vec![lane],
+                voxels: vec![::engine::fire::StepVoxels {
+                    lane: 0,
+                    clips: vec![[1, 4, 4]],
+                    payload: Vec::new(),
+                    input: 0,
+                }],
+                ..FireRequest::default()
+            };
+            pending(request, InstanceId(instance))
+        };
+        let mut group = StepGroup::default();
+        assert!(!group.push(&clips(1, 0x10), limits(), 16));
+        assert!(
+            group.accepts(&clips(2, 0x10), limits(), 16),
+            "clips of the step's word"
+        );
+        assert!(
+            !group.accepts(&clips(2, 0x20), limits(), 16),
+            "clips of another word, which the engine seats in a fire of their own"
+        );
+        assert!(
+            group.accepts(&pending(decode(9, 1), InstanceId(3)), limits(), 16),
+            "a member carrying no clips"
+        );
+        let mut plain = StepGroup::default();
+        assert!(!plain.push(&pending(decode(9, 1), InstanceId(3)), limits(), 16));
+        assert!(plain.accepts(&clips(1, 0x20), limits(), 16));
+        assert!(!plain.push(&clips(1, 0x20), limits(), 16));
+        assert!(!plain.accepts(&clips(2, 0x10), limits(), 16));
+    }
+
+    /// A voxel class seated at what its program states, not at a voxel for
+    /// each clip a fire carries, holds fewer rows than a fire of every clip:
+    /// requests whose clips together pass its rows go in steps of their own,
+    /// one each where one more would pass them, though the load's clips
+    /// would seat them all; a request past the rows by itself, one clip or
+    /// several, is refused by name at admission, its pass too. The class's
+    /// rows are the registered model's, so the case runs in a process of its
+    /// own ([`crate::model::register_classes`]).
+    #[test]
+    fn requests_past_a_voxel_class_rows_go_in_steps_of_their_own() {
+        const CHILD: &str = "PIE_BATCH_VOXEL_CLASS_ROWS";
+        if std::env::var_os(CHILD).is_none() {
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scheduler::batch::tests::requests_past_a_voxel_class_rows_go_in_steps_of_their_own",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && said.contains("1 passed"),
+                "{said}{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            return;
+        }
+        let (word, rows) = (0x10, 1000);
+        let classes = poem_ir::LaneClasses {
+            mask: 0xff,
+            classes: vec![poem_ir::LaneClass {
+                words: vec![word],
+                reads_kv: false,
+                reads_state: false,
+                embeds: false,
+                wide: false,
+                outputs: Vec::new(),
+                patch: None,
+                voxel_rows: Some(rows),
+                whole: None,
+            }],
+        };
+        crate::model::register_classes(classes.clone());
+        let clips = |instance: u64, clips: &[[u32; 3]]| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![0], 0, Vec::new());
+            lane.lane.word = word;
+            lane.lane.kv_less = true;
+            let request = FireRequest {
+                lanes: vec![lane],
+                voxels: vec![::engine::fire::StepVoxels {
+                    lane: 0,
+                    clips: clips.to_vec(),
+                    payload: Vec::new(),
+                    input: 0,
+                }],
+                ..FireRequest::default()
+            };
+            pending(request, InstanceId(instance))
+        };
+        // the load's clips seat four a fire; the class's rows, three of these
+        let seated = SchedulerLimits {
+            max_clips: 4,
+            ..limits()
+        };
+        let clip = [1, 10, 30];
+        let mut step = StepGroup::default();
+        assert!(!step.push(&clips(1, &[clip]), seated, 16));
+        for at in 2..=3 {
+            assert!(step.accepts(&clips(at, &[clip]), seated, 16));
+            assert!(!step.push(&clips(at, &[clip]), seated, 16));
+        }
+        assert!(
+            !step.accepts(&clips(4, &[clip]), seated, 16),
+            "a fourth clip passes the class's rows: it goes in a step after"
+        );
+        let mut after = StepGroup::default();
+        assert!(after.accepts(&clips(4, &[clip]), seated, 16));
+        assert!(!after.push(&clips(4, &[clip]), seated, 16));
+        // a step at the class's rows is full
+        let mut full = StepGroup::default();
+        assert!(full.push(&clips(5, &[[1, 20, 50]]), seated, 16));
+        // past the rows alone: refused by name, as one clip or as several
+        let admission = AdmissionLimits::new(seated, 16);
+        assert_eq!(
+            admission.single_request_limit_error(&clips(6, &[clip])),
+            None
+        );
+        for past in [
+            clips(7, &[[1, 40, 30]]),
+            clips(8, &[[1, 20, 30], [1, 20, 30]]),
+        ] {
+            let refused = admission
+                .single_request_limit_error(&past)
+                .expect("a request past the class's rows is refused");
+            assert!(
+                refused.starts_with("[never_fits] ")
+                    && refused.contains("1200 voxel rows, exceeding the 1000"),
+                "{refused}"
+            );
+        }
+        let pass = |request: &PendingRequest| {
+            crate::pipeline::fire::admit_pass_voxels(&request.request, &classes)
+        };
+        assert_eq!(pass(&clips(9, &[clip])), Ok(()));
+        let one = pass(&clips(10, &[[1, 40, 30]])).unwrap_err();
+        assert!(one.contains("indivisible voxel clip"), "{one}");
+        let several = pass(&clips(11, &[[1, 20, 30], [1, 20, 30]])).unwrap_err();
+        assert!(several.contains("1200 voxel rows"), "{several}");
+    }
+
+    /// A pass no fire may cut (a cacheless encoder's lane, which the host
+    /// never cuts: `pipeline::fire::separable_rows`) past the tokens one
+    /// fire carries is refused by name at admission, never cut.
+    fn a_pass_past_the_top_that_no_fire_cuts_is_refused_by_name() {
+        let mut lane = crate::engine::fire::lane_of(0, vec![1; 100], 0, Vec::new());
+        lane.kv_less = true;
+        lane.readout = ::engine::fire::Readout::Rows(vec![0]);
+        let request = pending(FireRequest::one(lane), InstanceId(1));
+        let refused = AdmissionLimits::new(limits(), 16)
+            .single_request_limit_error(&request)
+            .expect("a pass past the top is refused");
+        assert!(
+            refused.contains("100 forward tokens, exceeding engine limit 64"),
+            "{refused}"
+        );
+    }
+
+    /// Where the program carves no plane at its readouts ceiling (a DiT's
+    /// velocity, an encoder's rows, each carved for the fire's tokens), a
+    /// float lane's rows are bounded by the step's tokens alone, past the
+    /// sequence lanes' `max_readouts`.
+    fn a_float_lane_no_plane_bounds_reads_out_past_the_sequence_readouts() {
+        let unplaned = SchedulerLimits {
+            max_readouts: 8,
+            max_plane_readouts: 0,
+            ..limits()
+        };
+        let float = |instance: u64, rows: u32| {
+            let mut lane = crate::engine::fire::lane_of(0, vec![1; rows as usize], 0, vec![]);
+            lane.kv_less = true;
+            lane.readout = ::engine::fire::Readout::Rows((0..rows).collect());
+            pending(FireRequest::one(lane), InstanceId(instance))
+        };
+        let admission = AdmissionLimits::new(unplaned, 64);
+        assert_eq!(admission.single_request_limit_error(&float(1, 12)), None);
+        let mut step = StepGroup::default();
+        assert!(!step.push(&pending(decode(9, 1), InstanceId(2)), unplaned, 64));
+        assert!(
+            step.accepts(&float(3, 12), unplaned, 64),
+            "a float lane's rows are no sequence readouts"
+        );
+        assert!(!step.push(&float(3, 12), unplaned, 64));
+        assert!(step.accepts(&float(4, 12), unplaned, 64));
     }
 
     /// A step's lanes share one rung's replay scratch, which holds the

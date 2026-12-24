@@ -409,6 +409,10 @@ impl<B: GpuApi> Run<'_, B> {
             Linear::Matmul { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
+            // A pick limited to its best groups of experts no kernel here takes.
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,

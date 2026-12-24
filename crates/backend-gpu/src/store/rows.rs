@@ -258,6 +258,18 @@ impl<B: GpuApi> RowCaches<B> {
         chunk_bytes: u64,
         arms: usize,
     ) -> Result<RowCaches<B>> {
+        // A gather of routed ids (`[Tokens, k]`) stages `k` rows a token.
+        let classes = poem_ir::residency::residency(trace);
+        let routes = shapes
+            .iter()
+            .flat_map(|shape| &shape.tables)
+            .filter_map(|table| match classes.get(table.param) {
+                Some(poem_ir::residency::Residency::Rows(atom)) => Some(atom.ids_per_token),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let rows = rows.saturating_mul(routes.max(1));
         let mut caches = Vec::with_capacity(shapes.len());
         let mut by_param = BTreeMap::new();
         let mut widest = 0u32;
@@ -852,7 +864,8 @@ impl<B: GpuApi> RowCaches<B> {
         };
         let cache = &self.caches[at];
         let table = cache.shape.tables[k];
-        let rows = ids.rows;
+        // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row.
+        let rows = ids.rows * ids.width.max(1);
         if u64::from(first) + u64::from(rows) > u64::from(self.rows) {
             return Err(Fault::Ceiling {
                 what: "rows a fire stages of a row table",

@@ -20,11 +20,11 @@ struct ConfigurationTests {
 
     @Test func encodesRoutesByPrefix() throws {
         var configuration = PieServer.Configuration()
-        configuration.routes = ["/": .init(driver: "chatml.wasm", args: ["format": "qwen35", "thinks": false])]
+        configuration.routes = ["/": .init(driver: "chatml.wasm", args: ["tools": "json", "thinks": false])]
         let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(configuration)) as? [String: Any]
         let root = (object?["routes"] as? [String: Any])?["/"] as? [String: Any]
         #expect(root?["driver"] as? String == "chatml.wasm")
-        #expect((root?["args"] as? [String: Any])?["format"] as? String == "qwen35")
+        #expect((root?["args"] as? [String: Any])?["tools"] as? String == "json")
     }
 
     @Test func decodesTheBootSummary() throws {

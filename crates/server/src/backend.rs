@@ -188,6 +188,7 @@ fn device_boot(
     let mut knobs = Knobs {
         profiles: Some(profiles_path.to_path_buf()),
         measuring: engine::rates::Measuring::of(measure),
+        guest_code: Some(runtime::engine::load::guest_code),
         ..Knobs::default()
     };
     if let Some(words) = opts.diagnostics.as_deref() {
@@ -355,7 +356,13 @@ fn default_disk_kv_dir(
     Ok(())
 }
 
-/// The context the served program publishes ([`poem::meta::CONTEXT`]).
+/// The context the model at `snapshot_dir` serves: the one its program
+/// publishes ([`poem::meta::CONTEXT`]), which a program states where its
+/// checkpoint's config would read as another, else the one the checkpoint's
+/// config declares ([`crate::weights::Model::declared_context`]). A program
+/// that states none (`qwen35.poem`, `qwen3.poem`) serves its release's
+/// context, as a load from the checkpoint did before the artifact carried
+/// the program.
 #[cfg_attr(
     not(any(feature = "backend-cuda", feature = "net")),
     allow(
@@ -363,10 +370,12 @@ fn default_disk_kv_dir(
         reason = "with no engine and no remote stages nothing loads a model"
     )
 )]
-fn declared_context() -> Option<u32> {
-    runtime::catalog::served_program()
+fn declared_context(snapshot_dir: &Path) -> Option<u32> {
+    let program = runtime::catalog::served_program()
         .and_then(|served| poem::meta::context(&served.meta()))
-        .and_then(|stated| u32::try_from(stated).ok())
+        .and_then(|stated| u32::try_from(stated).ok());
+    program
+        .or_else(|| crate::weights::Model::artifact(snapshot_dir.to_path_buf()).declared_context())
 }
 
 fn validate_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
@@ -500,7 +509,7 @@ fn open_local_engine(
                 .map_err(::anyhow::Error::msg)?;
             Ok((
                 backend,
-                cuda_budgets(max_context, declared_context()),
+                cuda_budgets(max_context, declared_context(snapshot_dir)),
                 poem_ir::Platform::Cuda,
                 "cuda",
             ))
@@ -521,7 +530,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Metal, "metal"))
         }
         #[cfg(feature = "vulkan")]
@@ -544,7 +557,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Vulkan, "vulkan"))
         }
         #[cfg(feature = "wgpu")]
@@ -564,7 +581,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Wgpu, "wgpu"))
         }
         #[cfg(feature = "xla")]
@@ -594,7 +615,11 @@ fn open_local_engine(
                 },
                 Ok,
             )?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Xla, "xla"))
         }
         #[cfg(feature = "cerebras")]
@@ -632,7 +657,11 @@ fn open_local_engine(
             let backend =
                 backend_cerebras::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(::anyhow::Error::msg)?;
-            let budgets = ceiling_budgets(backend.as_ref(), max_context, declared_context())?;
+            let budgets = ceiling_budgets(
+                backend.as_ref(),
+                max_context,
+                declared_context(snapshot_dir),
+            )?;
             Ok((backend, budgets, poem_ir::Platform::Cerebras, "cerebras"))
         }
         #[cfg(feature = "net")]
@@ -1402,9 +1431,9 @@ fn open_gpu_endpoints(
             let kind = shard.kind().to_string();
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
-                ("cuda", _) => cuda_budgets(ctx.max_context, declared_context()),
+                ("cuda", _) => cuda_budgets(ctx.max_context, declared_context(ctx.snapshot_dir)),
                 (_, Some(ceiling)) => {
-                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context())
+                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context(ctx.snapshot_dir))
                 }
                 _ if pp_stages > 1 => {
                     let defaults = engine::Budgets::default();
@@ -1654,10 +1683,9 @@ pub(crate) fn create_cpu_shard_group(
     }
 
     let page_size = engine::Budgets::default().page_size;
+    // The fire limits are fitted to the host below (`backend_cpu::fit_budgets`).
     let budgets = engine::Budgets {
-        max_lanes: 16,
-        max_tokens: 512,
-        buckets: vec![1, 16, 64, 256, 512],
+        buckets: Vec::new(),
         max_adapters: 0,
         page_size,
         max_context: ctx
@@ -1666,14 +1694,14 @@ pub(crate) fn create_cpu_shard_group(
             .unwrap_or(2048)
             .max(page_size),
         context_from: Default::default(),
-        slots: 16,
         max_patches: None,
         max_images: None,
         max_voxels: None,
         max_clips: None,
+        ..engine::Budgets::default()
     };
 
-    let base_request = if pp == 1 && max_tp == 1 {
+    let mut base_request = if pp == 1 && max_tp == 1 {
         load_request(
             ctx.snapshot_dir,
             cache_dir,
@@ -1696,10 +1724,18 @@ pub(crate) fn create_cpu_shard_group(
             ctx.overrides,
         )?
     };
+    // The group fits its fire limits once, so every shard compiles at them.
+    let host = backend_cpu::HostRoom {
+        device: base_request.residency.device,
+        weights_held: false,
+    };
+    backend_cpu::fit_budgets(&base_request.trace, &mut base_request.budgets, host)
+        .map_err(|why| anyhow!(why))?;
     let deployment = base_request.trace.name.clone();
     let global_analysis = poem_ir::GlobalAnalysis::from_trace(&base_request.trace).ok();
     let (whole_classes, whole_inputs) =
-        backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets);
+        backend_cpu::compile_trace_metadata(&base_request.trace, &base_request.budgets)
+            .map_err(|why| anyhow!(why))?;
     let whole_facts = base_request.trace.facts.clone();
 
     let (stage_traces, stages_plan) = if pp == 1 && max_tp == 1 {
@@ -2691,6 +2727,25 @@ fn without_vision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program that states no context (`qwen35.poem`, `qwen3.poem`)
+    /// serves the one its checkpoint declares: on 257e15977 the budgets took
+    /// the program's meta alone, so Qwen3.5 and Qwen3.6 (262144 declared)
+    /// and Qwen3 (40960) served 4096 tokens a sequence, and a 5k prompt was
+    /// refused as past the context.
+    #[test]
+    fn a_program_stating_no_context_serves_its_checkpoints() {
+        assert!(
+            runtime::catalog::served_program().is_none(),
+            "no unit test serves a program"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let qwen35 = br#"{"text_config": {"max_position_embeddings": 262144}}"#;
+        let model = crate::weights::tests::artifact(dir.path(), qwen35, true);
+        assert_eq!(declared_context(model.path()), Some(262_144));
+        let bare = crate::weights::tests::artifact(dir.path(), b"{}", true);
+        assert_eq!(declared_context(bare.path()), None);
+    }
 
     #[test]
     fn an_engine_takes_an_artifact_and_nothing_else() {

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use poem::ops::{elemwise, gather, linear, ssm};
 use poem::pattern::{Pattern, template};
-use poem_ir::{GluAct, Operands, Trace};
+use poem_ir::{Dim, Dtype, GluAct, Operands, Trace};
 
 struct Covered {
     trace: Trace,
@@ -296,4 +296,38 @@ fn a_residual_norm_before_a_dense_mlp_folds_with_it() {
             "elemwise.unary"
         ]
     );
+}
+
+#[test]
+fn a_bound_held_once_is_no_per_channel_clamp() {
+    let clamped = |width: u64| {
+        trace(|p| {
+            let x = elemwise::cast(&p.rows("x", 768), poem_ir::Dtype::F32);
+            let lo = elemwise::weight_val(&x, &p.weight("lo", [width]));
+            let hi = elemwise::weight_val(&x, &p.weight("hi", [width]));
+            elemwise::cast(
+                &elemwise::min(&elemwise::max(&x, &lo), &hi),
+                poem_ir::Dtype::Bf16,
+            );
+        })
+    };
+    assert_eq!(ops(&fuse(clamped(768), &["fused.clamp"])), ["fused.clamp"]);
+    assert!(!ops(&fuse(clamped(1), &["fused.clamp"])).contains(&"fused.clamp".to_string()));
+}
+
+/// A kernel written for two rows reads each at its own row, so a vector
+/// every row shares (a layer scale) stays with the ops that broadcast it.
+#[test]
+fn a_shared_vector_is_not_matched_as_rows() {
+    let product = |b: Vec<Dim>| {
+        let t = trace(|p| {
+            let a = elemwise::cast(&p.rows("a", 64), Dtype::F32);
+            let b = elemwise::cast(&p.tensor("b", b, Dtype::Bf16), Dtype::F32);
+            elemwise::cast(&elemwise::mul(&a, &b), Dtype::Bf16);
+        });
+        ops(&fuse(t, &["fused.mul_rounded"]))
+    };
+    let fused = ["fused.mul_rounded"];
+    assert_eq!(product(vec![Dim::Tokens, Dim::Const(64)]), fused);
+    assert_ne!(product(vec![Dim::Const(64)]), fused);
 }

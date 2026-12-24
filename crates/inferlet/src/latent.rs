@@ -11,8 +11,9 @@ pub use conditions::conditioned;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, PromptTemplate, ReadSchedule, Trace,
-        apg, at, cfg_combine, conditioned, dynamic_shift, euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
+        Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt, dynamic_shift,
+        euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -88,6 +89,62 @@ impl PromptTemplate {
         }
         Ok(ids)
     }
+
+    /// The tokens the template writes after the prompt ([`tokens`]'s last):
+    /// its text after the prompt, else the `eos` it ends with.
+    ///
+    /// # Errors
+    ///
+    /// What `encode` fails with.
+    ///
+    /// [`tokens`]: PromptTemplate::tokens
+    pub fn suffix<E>(
+        &self,
+        eos: Option<u32>,
+        mut encode: impl FnMut(&[(Mark, &str)]) -> Result<Vec<u32>, E>,
+    ) -> Result<Vec<u32>, E> {
+        if self.after.is_empty() {
+            return Ok(eos.into_iter().collect());
+        }
+        encode(&[(Mark::Control, &self.after)])
+    }
+}
+
+/// `ids`, ending in `suffix`, cut to at most `tokens` ids by the prompt's
+/// own before it, as a release's tokenizer truncates the prompt and then
+/// writes its template's suffix whole.
+///
+/// # Errors
+///
+/// `ids` do not end in `suffix`, or `suffix` alone is `tokens` or more.
+pub fn cut_prompt(mut ids: Vec<u32>, tokens: u32, suffix: &[u32]) -> Result<Vec<u32>, String> {
+    let tokens = tokens as usize;
+    if ids.len() <= tokens {
+        return Ok(ids);
+    }
+    if !ids.ends_with(suffix) || suffix.len() >= tokens {
+        return Err(format!(
+            "a prompt cut at {tokens} tokens keeps its template's {} after it, which its ids \
+             do not end in or which leave no room",
+            suffix.len()
+        ));
+    }
+    ids.truncate(tokens - suffix.len());
+    ids.extend_from_slice(suffix);
+    Ok(ids)
+}
+
+/// `ids` cut to at most `tokens` ids, as a release's tokenizer truncates:
+/// a cut keeps the `eos` the ids ended with.
+#[must_use]
+pub fn cut(mut ids: Vec<u32>, tokens: u32, eos: Option<u32>) -> Vec<u32> {
+    let tokens = tokens as usize;
+    if ids.len() > tokens {
+        let ends = eos.filter(|&eos| ids.last() == Some(&eos));
+        ids.truncate(tokens - usize::from(ends.is_some()));
+        ids.extend(ends);
+    }
+    ids
 }
 
 /// What a sampler hands the host, recorded on request (`"trace": true`)
@@ -120,8 +177,11 @@ fn bits<S: serde::Serializer>(xs: &[f32], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(xs.iter().map(|x| format!("{:08x}", x.to_bits())))
 }
 
+/// The noise levels a sampler steps through, whatever integrates them (a
+/// flow's Euler steps, DPM-Solver over a diffusion's sigmas): `sigmas`,
+/// descending to a final 0, and the timestep the model reads at each.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FlowMatchEuler {
+pub struct SamplingSchedule {
     pub sigmas: Vec<f32>,
     pub train_steps: u32,
     /// The timestep of each sigma as the model states it (its `schedule`
@@ -134,22 +194,22 @@ pub struct FlowMatchEuler {
     pub experts: Vec<u32>,
 }
 
-impl FlowMatchEuler {
-    pub fn from_model(steps: u32, rows: Option<u32>) -> Result<FlowMatchEuler, String> {
-        let Some(schedule) = crate::model::schedule() else {
+impl SamplingSchedule {
+    pub fn from_model(steps: u32, rows: Option<u32>) -> Result<SamplingSchedule, String> {
+        let Some(schedule) = crate::model::schedule()? else {
             return Err("this model states no schedule; nothing here denoises".to_string());
         };
-        FlowMatchEuler::from_schedule(&schedule, steps, rows)
+        SamplingSchedule::from_schedule(&schedule, steps, rows)
     }
 
     pub fn from_schedule(
         fact: &ScheduleFact,
         steps: u32,
         rows: Option<u32>,
-    ) -> Result<FlowMatchEuler, String> {
+    ) -> Result<SamplingSchedule, String> {
         if fact.kind != ScheduleKind::Flow {
             return Err(format!(
-                "FlowMatchEuler integrates a flow schedule; this model's is {:?}",
+                "a schedule built from its fact here is a flow's; this model's is {:?}",
                 fact.kind
             ));
         }
@@ -167,7 +227,7 @@ impl FlowMatchEuler {
             resample(&fact.pinned_sigmas, steps as usize)
         };
         sigmas.push(0.0);
-        Ok(FlowMatchEuler {
+        Ok(SamplingSchedule {
             sigmas,
             train_steps: fact.train_steps.max(1),
             timesteps: Vec::new(),
@@ -180,17 +240,17 @@ impl FlowMatchEuler {
     /// row of `sigmas`, and of `timesteps` where it states them, as wide as
     /// the lane's outputs); the stated schedule fact where the model has no
     /// such reading.
-    pub async fn of_model(steps: u32, cells: u32) -> Result<FlowMatchEuler, String> {
-        let fact = crate::model::schedule();
+    pub async fn of_model(steps: u32, cells: u32) -> Result<SamplingSchedule, String> {
+        let fact = crate::model::schedule()?;
         match (schedule_sigmas(steps, cells).await?, fact) {
             // The model's timesteps need no train steps of the host's.
-            (Some(read), fact) if !read.timesteps.is_empty() => Ok(FlowMatchEuler {
+            (Some(read), fact) if !read.timesteps.is_empty() => Ok(SamplingSchedule {
                 sigmas: read.sigmas,
                 train_steps: fact.map_or(1, |fact| fact.train_steps.max(1)),
                 timesteps: read.timesteps,
                 experts: read.experts,
             }),
-            (Some(read), Some(fact)) => Ok(FlowMatchEuler {
+            (Some(read), Some(fact)) => Ok(SamplingSchedule {
                 sigmas: read.sigmas,
                 train_steps: fact.train_steps.max(1),
                 timesteps: Vec::new(),
@@ -200,7 +260,7 @@ impl FlowMatchEuler {
                 "this model's `schedule` reads out no `timesteps` and it states no train steps"
                     .to_string(),
             ),
-            (None, Some(fact)) => FlowMatchEuler::from_schedule(&fact, steps, None),
+            (None, Some(fact)) => SamplingSchedule::from_schedule(&fact, steps, None),
             (None, None) => Err("this model states no schedule; nothing here denoises".to_string()),
         }
     }
@@ -208,9 +268,9 @@ impl FlowMatchEuler {
     /// The schedule from step `from` on: a partial denoise (img2img's
     /// strength) runs its last steps, sigmas and timesteps alike.
     #[must_use]
-    pub fn skip(&self, from: usize) -> FlowMatchEuler {
+    pub fn skip(&self, from: usize) -> SamplingSchedule {
         let from = from.min(self.sigmas.len().saturating_sub(1));
-        FlowMatchEuler {
+        SamplingSchedule {
             sigmas: self.sigmas[from..].to_vec(),
             train_steps: self.train_steps,
             timesteps: self
@@ -235,11 +295,11 @@ impl FlowMatchEuler {
     }
 
     #[must_use]
-    pub fn from_sigmas(mut sigmas: Vec<f32>, train_steps: u32) -> FlowMatchEuler {
+    pub fn from_sigmas(mut sigmas: Vec<f32>, train_steps: u32) -> SamplingSchedule {
         if sigmas.last().is_none_or(|&last| last != 0.0) {
             sigmas.push(0.0);
         }
-        FlowMatchEuler {
+        SamplingSchedule {
             sigmas,
             train_steps: train_steps.max(1),
             timesteps: Vec::new(),
@@ -299,6 +359,17 @@ pub struct ReadSchedule {
     pub experts: Vec<u32>,
 }
 
+/// The most steps the model's `schedule` reading holds: its `sigmas` row,
+/// one column a step and the terminal 0; `None` where it states no such
+/// reading (a stated schedule fact resamples to any count).
+#[must_use]
+pub fn most_steps() -> Option<u32> {
+    let lane = crate::model::lane_of(&[("reading", "schedule")]).ok()?;
+    (lane.outputs.iter())
+        .find(|o| o.name == "sigmas")
+        .map(|o| o.width.saturating_sub(1))
+}
+
 /// The schedule the model's `schedule` reading computes for `steps` steps
 /// over a latent of `cells` cells, or `None` when the model has no such
 /// reading. One row of `sigmas` (and of `timesteps`, where stated), as wide
@@ -306,16 +377,43 @@ pub struct ReadSchedule {
 /// column `steps` its terminal 0. A count of steps the row cannot hold is
 /// refused, naming that width.
 pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, None).await
+}
+
+/// The grid of its own a stream of the denoiser steps on, where the
+/// model's `schedule` reading reads one out for it (`<stream>.sigmas`, and
+/// `<stream>.timesteps` where stated: a joint model's audio at a shift of
+/// its own), as [`schedule_sigmas`] reads the model's; `None` where it
+/// reads none, the stream stepping on the model's grid.
+pub async fn stream_schedule_sigmas(
+    stream: &str,
+    steps: u32,
+    cells: u32,
+) -> Result<Option<ReadSchedule>, String> {
+    read_schedule(steps, cells, Some(stream)).await
+}
+
+async fn read_schedule(
+    steps: u32,
+    cells: u32,
+    stream: Option<&str>,
+) -> Result<Option<ReadSchedule>, String> {
     let Ok(lane) = crate::model::lane_of(&[("reading", "schedule")]) else {
         return Ok(None);
     };
+    let named = |name: &str| stream.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let width_of = |name: &str| {
+        let name = named(name);
         lane.outputs
             .iter()
             .find(|o| o.name == name)
             .map(|o| o.width)
     };
-    let width = width_of("sigmas").ok_or("the `schedule` reading reads out no `sigmas`")?;
+    let width = match (width_of("sigmas"), stream) {
+        (Some(width), _) => width,
+        (None, Some(_)) => return Ok(None),
+        (None, None) => return Err("the `schedule` reading reads out no `sigmas`".into()),
+    };
     let stated = |name: &str| match width_of(name) {
         None => Ok(false),
         Some(w) if w == width => Ok(true),
@@ -323,7 +421,9 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
             "the `schedule` reading's `{name}` is {w} wide and its `sigmas` {width}"
         )),
     };
-    let (timesteps, experts) = (stated("timesteps")?, stated("expert")?);
+    let timesteps = stated("timesteps")?;
+    // The experts a step fires are the model's, not a stream's.
+    let experts = stream.is_none() && stated("expert")?;
     let steps = steps.max(1);
     if steps >= width {
         return Err(format!(
@@ -347,10 +447,11 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
     let sig = Channel::new([1, width], crate::eta::dtype::f32);
     let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
     let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
+    let (sigmas_at, timesteps_at) = (named("sigmas"), named("timesteps"));
     pass.epilogue(move || {
-        sig.put(crate::eta::intrinsics::output_rows(0, "sigmas", 1));
+        sig.put(crate::eta::intrinsics::output_rows(0, &sigmas_at, 1));
         if let Some(ts) = ts {
-            ts.put(crate::eta::intrinsics::output_rows(0, "timesteps", 1));
+            ts.put(crate::eta::intrinsics::output_rows(0, &timesteps_at, 1));
         }
         if let Some(ex) = ex {
             ex.put(crate::eta::intrinsics::output_rows(0, "expert", 1));
@@ -473,7 +574,7 @@ pub struct DenoiseLoop {
 
 impl DenoiseLoop {
     #[must_use]
-    pub fn new(sched: &FlowMatchEuler) -> DenoiseLoop {
+    pub fn new(sched: &SamplingSchedule) -> DenoiseLoop {
         let mut ts = vec![sched.timestep(0)];
         ts.extend(sched.timesteps());
         ts.push(0.0);
@@ -552,7 +653,7 @@ pub struct Dpm2m {
 
 impl Dpm2m {
     #[must_use]
-    pub fn of(sched: &FlowMatchEuler) -> Dpm2m {
+    pub fn of(sched: &SamplingSchedule) -> Dpm2m {
         let s = &sched.sigmas;
         let lambda = |sigma: f32| ((1.0 - sigma).max(1e-12) / sigma.max(1e-12)).ln();
         let mut tables = Dpm2m {
@@ -606,6 +707,182 @@ pub struct Dpm2mChannels {
     pub mix: Channel,
 }
 
+/// DPM-Solver++ 2M (k-diffusion's `sample_dpmpp_2m`) over a variance-
+/// exploding sigma schedule, for a model preconditioned at `sigma_data`
+/// (k-diffusion's `VDenoiser`), as per-step scalar tables:
+/// step `k` runs the model on `c_in[k] · x` at `sigmas[k]`, reads the
+/// denoised `D = c_skip[k] · x + c_out[k] · F`, and lands on `sigmas[k + 1]`
+/// as `x <- ratio[k] · x + gain[k] · ((1 + mix[k]) · D - mix[k] · D_prev)`.
+/// The first step and the step onto sigma 0 are first order. `c_in` holds
+/// one entry past the last step (its sigma's, 0's), so a step can scale
+/// the next one's input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KDpm2m {
+    pub c_in: Vec<f32>,
+    pub c_skip: Vec<f32>,
+    pub c_out: Vec<f32>,
+    pub ratio: Vec<f32>,
+    pub gain: Vec<f32>,
+    pub mix: Vec<f32>,
+    /// The standard deviation of the noise a sample starts from:
+    /// `sqrt(sigmas[0]² + sigma_data²)` (the scheduler's `init_noise_sigma`).
+    pub init: f32,
+}
+
+impl KDpm2m {
+    /// The tables over `sigmas` (descending, ending in 0) for a model of
+    /// prediction `kind`, v.
+    ///
+    /// # Errors
+    ///
+    /// A flow schedule, which integrates its velocity instead.
+    pub fn of(sigmas: &[f32], sigma_data: f32, kind: ScheduleKind) -> Result<KDpm2m, String> {
+        let sign = match kind {
+            ScheduleKind::V => -1.0,
+            ScheduleKind::Flow => {
+                return Err("DPM-Solver++ over sigmas preconditions a v model; a \
+                            flow model integrates its velocity"
+                    .into());
+            }
+        };
+        let sd2 = sigma_data * sigma_data;
+        let steps = sigmas.len().saturating_sub(1);
+        let mut t = KDpm2m {
+            c_in: sigmas.iter().map(|s| 1.0 / (s * s + sd2).sqrt()).collect(),
+            c_skip: Vec::with_capacity(steps),
+            c_out: Vec::with_capacity(steps),
+            ratio: Vec::with_capacity(steps),
+            gain: Vec::with_capacity(steps),
+            mix: Vec::with_capacity(steps),
+            init: sigmas.first().map_or(1.0, |s| (s * s + sd2).sqrt()),
+        };
+        let mut h_prev: Option<f32> = None;
+        for k in 0..steps {
+            let (s, next) = (sigmas[k], sigmas[k + 1]);
+            t.c_skip.push(sd2 / (s * s + sd2));
+            t.c_out.push(sign * s * sigma_data / (s * s + sd2).sqrt());
+            let ratio = if s > 0.0 { next / s } else { 0.0 };
+            t.ratio.push(ratio);
+            t.gain.push(1.0 - ratio);
+            // (h = log(sigma / sigma'), infinite onto sigma 0)
+            let h = if next > 0.0 {
+                (s / next).ln()
+            } else {
+                f32::INFINITY
+            };
+            t.mix.push(match h_prev {
+                Some(hp) if h.is_finite() && hp.is_finite() && hp != 0.0 => h / (2.0 * hp),
+                _ => 0.0,
+            });
+            h_prev = Some(h);
+        }
+        Ok(t)
+    }
+}
+
+/// UniPC (diffusers' `UniPCMultistepScheduler`, `predict_x0`) over a flow's
+/// sigmas, as per-step scalar tables over the denoised `D = x - sigma · v`
+/// of the sample `x` the model read at `sigmas[k]`. Step `k` first corrects
+/// that sample (UniC, from the last corrected sample `x_c'` and the last two
+/// denoised), `x_c = keep[k] · x + last[k] · x_c' + d1[k] · D_{k-1} +
+/// d2[k] · D_{k-2} + now[k] · D_k` (`x` itself at step 0), then predicts
+/// the sample at `sigmas[k + 1]` (UniP), `x <- px[k] · x_c + pnow[k] · D_k +
+/// pd1[k] · D_{k-1}`. Each step's order is the config's, lowered for the
+/// first steps (warmup) and, under `lower_order_final`, the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UniPc {
+    pub keep: Vec<f32>,
+    pub last: Vec<f32>,
+    pub d1: Vec<f32>,
+    pub d2: Vec<f32>,
+    pub now: Vec<f32>,
+    pub px: Vec<f32>,
+    pub pnow: Vec<f32>,
+    pub pd1: Vec<f32>,
+}
+
+impl UniPc {
+    /// The tables over `sigmas` (descending, ending in 0) for a solver of
+    /// `order` (1 or 2), of `B(h) = e^h - 1` where `bh2` and `h` otherwise.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the tables are computed in f64 and stepped at the f32 the guest computes in"
+    )]
+    pub fn of(sigmas: &[f32], order: u32, bh2: bool, lower_order_final: bool) -> UniPc {
+        let sigma = |i: usize| f64::from(sigmas[i]);
+        // (lambda = log(alpha / sigma), alpha = 1 - sigma: infinite at 0)
+        let lambda = |i: usize| {
+            let s = sigma(i);
+            if s <= 0.0 {
+                f64::INFINITY
+            } else {
+                (1.0 - s).ln() - s.ln()
+            }
+        };
+        let steps = sigmas.len().saturating_sub(1);
+        let zeros = || vec![0.0f32; steps];
+        let mut t = UniPc {
+            keep: zeros(),
+            last: zeros(),
+            d1: zeros(),
+            d2: zeros(),
+            now: zeros(),
+            px: zeros(),
+            pnow: zeros(),
+            pd1: zeros(),
+        };
+        // One step from `s` to `t`: its `h`, `-h`, `h phi_1(-h)` and `B(h)`.
+        let step = |s: usize, t: usize| {
+            let h = lambda(t) - lambda(s);
+            let hh = -h;
+            let phi = hh.exp_m1();
+            (h, hh, phi, if bh2 { phi } else { hh })
+        };
+        let mut orders: Vec<usize> = Vec::with_capacity(steps);
+        for k in 0..steps {
+            let mut o = (order as usize).min(k + 1);
+            if lower_order_final {
+                o = o.min(steps - k);
+            }
+            orders.push(o);
+            // UniP, from `sigmas[k]` to `sigmas[k + 1]`.
+            let (h, _, phi, b) = step(k, k + 1);
+            let alpha = 1.0 - sigma(k + 1);
+            t.px[k] = (sigma(k + 1) / sigma(k)) as f32;
+            if o == 1 {
+                t.pnow[k] = (-alpha * phi) as f32;
+            } else {
+                let rk = (lambda(k - 1) - lambda(k)) / h;
+                t.pnow[k] = (-alpha * phi + alpha * b * 0.5 / rk) as f32;
+                t.pd1[k] = (-alpha * b * 0.5 / rk) as f32;
+            }
+            // UniC, of the step that landed here, at the order it took.
+            if k == 0 {
+                t.keep[k] = 1.0;
+                continue;
+            }
+            let (h, hh, phi, b) = step(k - 1, k);
+            let alpha = 1.0 - sigma(k);
+            let (r0, rl, rk) = if orders[k - 1] == 1 {
+                (0.0, 0.5, 1.0)
+            } else {
+                let rk = (lambda(k - 2) - lambda(k - 1)) / h;
+                // (R = [[1, 1], [rk, 1]], b_i = h phi_i(-h) i! / B(h))
+                let b1 = (phi / hh - 1.0) / b;
+                let b2 = ((phi / hh - 1.0) / hh - 0.5) * 2.0 / b;
+                let r0 = (b1 - b2) / (1.0 - rk);
+                (r0, b1 - r0, rk)
+            };
+            t.last[k] = (sigma(k) / sigma(k - 1)) as f32;
+            t.d1[k] = (-alpha * phi + alpha * b * r0 / rk + alpha * b * rl) as f32;
+            t.d2[k] = (-alpha * b * r0 / rk) as f32;
+            t.now[k] = (-alpha * b * rl) as f32;
+        }
+        t
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +893,69 @@ mod tests {
             .iter()
             .flat_map(|(_, text)| text.chars().map(u32::from))
             .collect())
+    }
+
+    // diffusers' UniPCMultistepScheduler of Wan 2.1's config (flow sigmas,
+    // shift 3, order 2, bh2, lower order final) over 6 steps, stepping
+    // `v = 0.7 sin(3x) + 0.1 k - 0.2 x`, lands where its tables do.
+    #[test]
+    fn unipc_steps_as_the_release_scheduler_does() {
+        let sigmas = [
+            0.999_999,
+            0.937_570_3,
+            0.857_326_5,
+            0.750_374_8,
+            0.600_719_45,
+            0.376_404_5,
+            0.0,
+        ];
+        let t = UniPc::of(&sigmas, 2, true, true);
+        let model = |x: f64, k: usize| 0.7 * (3.0 * x).sin() + 0.1 * k as f64 - 0.2 * x;
+        let landed: Vec<f64> = [0.3f64, -1.2, 0.8]
+            .iter()
+            .map(|&x0| {
+                let (mut x, mut last, mut d1, mut d2) = (x0, 0.0, 0.0, 0.0);
+                for k in 0..6 {
+                    let c = |table: &[f32]| f64::from(table[k]);
+                    let d = x - f64::from(sigmas[k]) * model(x, k);
+                    let xc = c(&t.keep) * x
+                        + c(&t.last) * last
+                        + c(&t.d1) * d1
+                        + c(&t.d2) * d2
+                        + c(&t.now) * d;
+                    x = c(&t.px) * xc + c(&t.pnow) * d + c(&t.pd1) * d1;
+                    (last, d2, d1) = (xc, d1, d);
+                }
+                x
+            })
+            .collect();
+        for (got, want) in landed.iter().zip([-0.199_317, -2.403_788, -0.089_892]) {
+            assert!((got - want).abs() < 1e-4, "{landed:?}");
+        }
+    }
+
+    #[test]
+    fn a_solver_is_the_one_its_release_states() {
+        let of = |meta: serde_json::Value| crate::meta::Solver::of(&meta);
+        assert_eq!(of(serde_json::json!({})), Ok(crate::meta::Solver::Euler));
+        assert_eq!(
+            of(serde_json::json!({"sampling": {"solver": "dpmpp_2m"}})),
+            Ok(crate::meta::Solver::Dpmpp2m)
+        );
+        let unipc = serde_json::json!({"sampling": {"solver": {
+            "kind": "unipc", "order": 2, "variant": "bh2", "lower_order_final": true
+        }}});
+        assert_eq!(
+            of(unipc),
+            Ok(crate::meta::Solver::UniPc {
+                order: 2,
+                bh2: true,
+                lower_order_final: true
+            })
+        );
+        let unstated = serde_json::json!({"sampling": {"solver": {"kind": "unipc", "order": 2}}});
+        assert!(of(unstated).unwrap_err().contains("`variant`"));
+        assert!(of(serde_json::json!({"sampling": {"solver": "ddim"}})).is_err());
     }
 
     #[test]
@@ -631,6 +971,54 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_past_its_encoders_tokens_is_cut_keeping_its_eos() {
+        // 129 tokens and an eos, cut to 128: the first 127, then the eos.
+        let ids: Vec<u32> = (2..131).chain([1]).collect();
+        assert_eq!(ids.len(), 130);
+        let kept = cut(ids.clone(), 128, Some(1));
+        assert_eq!(kept.len(), 128);
+        assert_eq!(kept[..127], ids[..127]);
+        assert_eq!(kept[127], 1);
+        // No eos stated: the first 128.
+        assert_eq!(cut(ids.clone(), 128, None), ids[..128]);
+        // Within the limit: as it was.
+        assert_eq!(cut(ids.clone(), 130, Some(1)), ids);
+    }
+
+    #[test]
+    fn a_prompt_cut_keeps_the_template_s_suffix_and_totals_the_cut() {
+        // krea2's: 34 rows of template, a 600-token prompt, 5 of suffix, cut at 546.
+        let suffix = [151_645, 198, 151_644, 77_091, 198];
+        let ids: Vec<u32> = (0..34).chain(1000..1600).chain(suffix).collect();
+        let cut = cut_prompt(ids.clone(), 546, &suffix).unwrap();
+        assert_eq!(cut.len(), 546);
+        assert!(cut.ends_with(&suffix));
+        assert_eq!(cut[..541], ids[..541]);
+        // A prompt within the cut is as it was; ids not ending in the suffix are refused.
+        assert_eq!(
+            cut_prompt(ids[..100].to_vec(), 546, &[]).unwrap(),
+            ids[..100]
+        );
+        assert!(cut_prompt(ids[..600].to_vec(), 546, &suffix).is_err());
+    }
+
+    #[test]
+    fn dpm_solver_preconditions_a_v_model_and_lands_on_zero_first_order() {
+        let t = KDpm2m::of(&[4.0, 2.0, 1.0, 0.0], 1.0, ScheduleKind::V).unwrap();
+        assert!((t.init - 17f32.sqrt()).abs() < 1e-6);
+        assert!((t.c_in[0] - 1.0 / 17f32.sqrt()).abs() < 1e-6);
+        assert_eq!(t.c_in.len(), 4);
+        assert!((t.c_skip[1] - 0.2).abs() < 1e-6);
+        assert!((t.c_out[1] + 2.0 / 5f32.sqrt()).abs() < 1e-6);
+        assert_eq!(t.ratio, vec![0.5, 0.5, 0.0]);
+        assert_eq!(t.gain, vec![0.5, 0.5, 1.0]);
+        // Equal log-steps mix half the last denoised in; the first step and
+        // the one onto sigma 0 none.
+        assert_eq!(t.mix, vec![0.0, 0.5, 0.0]);
+        assert!(KDpm2m::of(&[1.0, 0.0], 1.0, ScheduleKind::Flow).is_err());
+    }
+
+    #[test]
     fn latent_every_case() {
         a_flow_schedule_ends_at_zero_and_steps_downhill();
         a_shift_bends_the_sigmas_up();
@@ -641,13 +1029,14 @@ mod tests {
     fn a_flow_schedule_ends_at_zero_and_steps_downhill() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 1.0,
             train_steps: 1000,
             boundary: None,
             pinned_sigmas: Vec::new(),
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 4, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 4, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.75, 0.5, 0.25, 0.0]);
         assert_eq!(sched.steps(), 4);
         assert_eq!(sched.dt(0), -0.25);
@@ -658,13 +1047,14 @@ mod tests {
     fn a_shift_bends_the_sigmas_up() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 3.0,
             train_steps: 1000,
             boundary: Some(0.875),
             pinned_sigmas: Vec::new(),
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 4, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 4, None).unwrap();
         assert!(sched.sigmas[1] > 0.75, "{:?}", sched.sigmas);
         assert_eq!(sched.sigmas[0], 1.0);
         assert_eq!(*sched.sigmas.last().unwrap(), 0.0);
@@ -674,15 +1064,16 @@ mod tests {
     fn pinned_sigmas_are_taken_and_resampled() {
         let fact = ScheduleFact {
             kind: ScheduleKind::Flow,
+            sigma_data: None,
             shift: 1.0,
             train_steps: 1000,
             boundary: None,
             pinned_sigmas: vec![1.0, 0.5],
             stream_shifts: Vec::new(),
         };
-        let sched = FlowMatchEuler::from_schedule(&fact, 2, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 2, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.5, 0.0]);
-        let sched = FlowMatchEuler::from_schedule(&fact, 3, None).unwrap();
+        let sched = SamplingSchedule::from_schedule(&fact, 3, None).unwrap();
         assert_eq!(sched.sigmas, vec![1.0, 0.75, 0.5, 0.0]);
     }
 

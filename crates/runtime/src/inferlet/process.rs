@@ -1,5 +1,6 @@
 mod ctx;
 pub(crate) mod gate;
+mod idle;
 pub(crate) mod ordered;
 #[cfg(not(target_arch = "wasm32"))]
 mod outbound;
@@ -10,6 +11,7 @@ pub(crate) mod teardown;
 pub(crate) use ctx::Keying;
 pub(crate) use ctx::OutputMode;
 pub use ctx::ProcessCtx;
+pub(crate) use idle::GuestWaits;
 pub(crate) use residency::ProcessResidency;
 
 use crate::rt::Instant;
@@ -79,7 +81,9 @@ async fn call_run(
         Some(script) => script.envelope(&input),
         None => input,
     };
-    match run_func.call_async(&mut *store, (&input,)).await {
+    let (pid, waits) = (store.data().id(), store.data().guest_waits());
+    let call = run_func.call_async(&mut *store, (&input,));
+    match idle::idling(pid, waits, call).await {
         Ok((result,)) => result,
         Err(call_err) => Err(trap_text(&call_err, store.data().stderr_said())),
     }
@@ -105,16 +109,18 @@ async fn call_serve(
         request,
         args,
         sink,
+        request_id,
+        ..
     } = served;
     let Some((_, handler)) = instance.get_export(&mut *store, None, HANDLER_INTERFACE) else {
         let why = "this program is no driver: a `[routes]` entry mounts a `world driver` \
                    program, which exports `handler`, and this one exports `run` (`pie run` \
                    launches it)";
-        serve_failed(&sink, false, why).await;
+        serve_failed(&sink, &request_id, false, why).await;
         return Err(why.to_string());
     };
     let Some((_, serve_export)) = instance.get_export(&mut *store, Some(&handler), "serve") else {
-        serve_failed(&sink, false, "the driver exports no `serve`").await;
+        serve_failed(&sink, &request_id, false, "the driver exports no `serve`").await;
         return Err("No 'serve' function found".to_string());
     };
     let serve = match instance
@@ -123,7 +129,7 @@ async fn call_serve(
         Ok(serve) => serve,
         Err(why) => {
             let why = format!("the driver's `serve` is not the host's: {why:#}");
-            serve_failed(&sink, false, &why).await;
+            serve_failed(&sink, &request_id, false, &why).await;
             return Err(why);
         }
     };
@@ -142,7 +148,7 @@ async fn call_serve(
         Ok(body) => body,
         Err(why) => {
             let why = format!("the request body is not held: {why}");
-            serve_failed(&sink, false, &why).await;
+            serve_failed(&sink, &request_id, false, &why).await;
             return Err(why);
         }
     };
@@ -154,16 +160,18 @@ async fn call_serve(
         headers: request.headers,
         body,
     };
-    match serve.call_async(&mut *store, (request, &args)).await {
+    let (pid, waits) = (store.data().id(), store.data().guest_waits());
+    let call = serve.call_async(&mut *store, (request, &args));
+    match idle::idling(pid, waits, call).await {
         Ok((response,)) => match store.data_mut().ctx().table.delete(response) {
             Ok(Response::Whole { .. }) if store.data().serve_opened() => {
                 let why = "the driver opened a body stream and returned a whole response";
-                serve_failed(&sink, true, why).await;
+                serve_failed(&sink, &request_id, true, why).await;
                 Err(why.to_string())
             }
             Ok(Response::Streamed) if !store.data().serve_finished() => {
                 let why = "the driver returned a body stream it never finished";
-                serve_failed(&sink, true, why).await;
+                serve_failed(&sink, &request_id, true, why).await;
                 Err(why.to_string())
             }
             Ok(response) => {
@@ -172,13 +180,13 @@ async fn call_serve(
             }
             Err(why) => {
                 let why = format!("the driver's response is not the host's: {why}");
-                serve_failed(&sink, store.data().serve_opened(), &why).await;
+                serve_failed(&sink, &request_id, store.data().serve_opened(), &why).await;
                 Err(why)
             }
         },
         Err(call_err) => {
             let why = trap_text(&call_err, store.data().stderr_said());
-            serve_failed(&sink, store.data().serve_opened(), &why).await;
+            serve_failed(&sink, &request_id, store.data().serve_opened(), &why).await;
             Err(why)
         }
     }
@@ -187,14 +195,18 @@ async fn call_serve(
 /// Answers a served request whose driver failed: an abort where its
 /// response went out in part, else a 500 that names only a request id,
 /// under which `why` is logged.
-async fn serve_failed(sink: &crate::inferlet::host::serve::ServeSink, opened: bool, why: &str) {
+async fn serve_failed(
+    sink: &crate::inferlet::host::serve::ServeSink,
+    request_id: &str,
+    opened: bool,
+    why: &str,
+) {
     use crate::inferlet::host::serve::{Response, ServeEvent};
     if opened {
-        tracing::error!(%why, "served request aborted");
+        tracing::error!(%request_id, %why, "served request aborted");
         let _ = sink.send(ServeEvent::Abort).await;
         return;
     }
-    let request_id = uuid::Uuid::new_v4().simple().to_string();
     tracing::error!(%request_id, %why, "served request failed");
     Response::Whole {
         status: 500,
@@ -203,7 +215,7 @@ async fn serve_failed(sink: &crate::inferlet::host::serve::ServeSink, opened: bo
                 "content-type".to_string(),
                 "text/plain; charset=utf-8".to_string(),
             ),
-            ("x-request-id".to_string(), request_id.clone()),
+            ("x-request-id".to_string(), request_id.to_string()),
         ],
         body: bytes::Bytes::from(format!("internal error (request {request_id})\n")),
     }
@@ -228,6 +240,10 @@ pub(crate) struct Served {
     /// The route's args, as JSON.
     pub args: String,
     pub sink: crate::inferlet::host::serve::ServeSink,
+    /// The route's prefix, which its driver's log lines name.
+    pub route: String,
+    /// The id its log lines and a failure's 500 name.
+    pub request_id: String,
 }
 
 /// The served request of each launch that serves one, taken as it runs.
@@ -1404,10 +1420,13 @@ impl Process {
         let mut store_to_drop = None;
         let result: Result<String, String> = async {
             let instantiate_start = Instant::now();
-            let output = if capture_outputs {
-                OutputMode::Stream
-            } else {
-                OutputMode::Discard
+            let route = (SERVED.lock().unwrap().get(&process_id)).map(|served| {
+                output::RouteLog::new(served.route.clone(), served.request_id.clone())
+            });
+            let output = match route {
+                Some(log) => OutputMode::Route(log),
+                None if capture_outputs => OutputMode::Stream,
+                None => OutputMode::Discard,
             };
             let (mut store, instance) = linker::instantiate(process_id, &program, output)
                 .await

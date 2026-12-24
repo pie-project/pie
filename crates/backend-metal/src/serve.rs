@@ -159,6 +159,15 @@ pub struct Media<'a> {
     pub positions: &'a [i32],
     pub grids: &'a [i32],
     pub token_positions: &'a [i32],
+    /// Each row of a picture's run and the run's last row.
+    pub ends: &'a [[i32; 2]],
+    /// Each token row of the lane, its image mark; none where every row's
+    /// is 0.
+    pub marks: &'a [i32],
+    /// Each span, its run of the lane; empty, each its own.
+    pub runs: &'a [u32],
+    /// Each payload row, its still's place; empty where none is placed.
+    pub places: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -343,6 +352,9 @@ pub struct Shell {
     trace: Trace,
     /// Per value of `trace`, the nodes that read it.
     readers: crate::run::Readers,
+    /// Per value of `trace`: a selection's packing table, or made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     compiled: CompiledModel,
     budgets: Budgets,
     /// The Neural Engine's share of the dense MLPs, when this load has one.
@@ -373,6 +385,8 @@ pub struct Shell {
     outputs: Vec<poem_exec::feeds::ClassOutput>,
     /// Each voxel output's walk from the port grid to its own.
     grid_chains: Vec<Option<Vec<poem_ir::GridRule>>>,
+    /// What a fire's clips are laid in windows by.
+    tilings: Vec<crate::voxels::Tiled>,
     /// Where a capturing lane's score rows lie ([`CaptureLayout`]), when the
     /// trace reads scores out.
     capture: Option<CaptureLayout>,
@@ -418,11 +432,21 @@ pub struct Shell {
 
     patch_seat: Option<crate::inputs::PatchSeat>,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
+    /// Each voxel input, by id.
+    voxel_inputs: Vec<poem_exec::feeds::Seat>,
+    /// The classes that read each of `voxel_inputs`.
+    voxel_readers: Vec<poem_ir::ClassSet>,
     /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
+    /// The classes whose passes read or fold a state row.
+    stateful: poem_ir::ClassSet,
     patch_fold: u32,
     drops_patch_rows: bool,
     states_mrope: bool,
+    /// Whether the trace reads each token row's last key.
+    states_ends: bool,
+    /// Whether the trace reads each token row's image mark.
+    states_marks: bool,
     feeds: crate::feeds::Feeds,
 
     copies: bool,
@@ -486,10 +510,14 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
-/// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position or channel attention, and no stage fills
-/// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+/// What a trace may ask of this backend beyond the ops every backend runs.
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
+    poem_exec::Feature::ChannelAttn,
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
+];
 
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
@@ -726,6 +754,16 @@ impl Shell {
             ..boot
         };
         poem_exec::admit(&boot.trace, SERVES)?;
+        if let Some(found) = crate::dispatch::unserved(&boot.trace) {
+            let op = found.op;
+            if !found.some_served {
+                return Err(poem_exec::KernelError::Unsupported { op }.into());
+            }
+            tracing::warn!(
+                "no kernel of this backend runs `{op}`: a request whose reading needs it fails, \
+                 the model's others are served"
+            );
+        }
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -777,8 +815,23 @@ impl Shell {
                 why: "names the staged tile, which answers right only on an Apple10 GPU",
             });
         }
+        // A profile that picks a prompt's gated-delta scan by measurement
+        // reads each of the model's head shapes' two scans here, as the
+        // dense curves: stored, committed, or timed now, before anything is
+        // placed (their buffers are gone by the time the load's own are
+        // laid), and kept under the profiles.
+        let gdn_costs = crate::tune::gdn::at_load(
+            &device,
+            &chip,
+            boot.profiles.as_deref(),
+            &gdn_shapes(&boot.trace),
+            boot.measure,
+        );
         let tuning = crate::kernels_metal::Tuning::new(chip.clone(), wide_range, device.cores())
             .with_family(device.family());
+        for (shape, costs) in gdn_costs {
+            tuning.set_gdn_costs(shape, costs);
+        }
         let catalog = if poem_compiler::kernels::reference_floor_enabled() {
             poem_compiler::kernels::empty_catalog()
         } else {
@@ -1306,6 +1359,10 @@ impl PoolRoom<'_> {
                 total.div_ceil(per)
             )));
         }
+        let seats = match self.addressing {
+            Addressing::Refs => 0,
+            Addressing::Seats => self.slots,
+        };
         let mut layout = Layout::new(
             chunk,
             total,
@@ -1313,12 +1370,17 @@ impl PoolRoom<'_> {
             self.page_size,
             bytes,
             self.rows.pieces,
-            match self.addressing {
-                Addressing::Refs => 0,
-                Addressing::Seats => self.slots,
-            },
+            seats,
             seated.pages_per_slot,
         )?
+        // A load windowed in every kv row pages its lanes by a kv list of
+        // no bytes beside the rings.
+        .paged_beside_rings(poem_compiler::chunk::BesideRings::of(
+            self.rows.beside_rings,
+            u64::from(self.slots) * u64::from(seated.pages_per_slot),
+            total,
+            seats.saturating_mul(seated.pages_per_slot),
+        ))
         .with_tables(tables_chunks)
         .with_adapter(self.adapter_plane)?;
         for (window, pages) in self.rows.windows.iter().zip(&window_pages) {
@@ -1405,6 +1467,12 @@ impl PreparedLoad<'_> {
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
         let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
+        });
+        let stateful = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
+            matches!(def, poem_ir::Def::Cache(row) if matches!(
+                boot.trace.caches.get(*row as usize),
+                Some(poem_ir::CacheRow::State { .. })
+            ))
         });
 
         let Classes {
@@ -1538,6 +1606,10 @@ impl PreparedLoad<'_> {
             })
         });
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
+        let states_ends = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::PictureEnds)));
+        let states_marks = (boot.trace.values.iter())
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)));
 
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
@@ -1558,25 +1630,26 @@ impl PreparedLoad<'_> {
             });
         }
         let seats = feeds.seats();
-        let voxel_seat = boot.voxels.as_ref().map(|ladder| {
-            let mut channels = 0u64;
-            let mut dtype = None;
-            for (seat, _) in feeds.inputs.iter().filter(|(seat, _)| seat.voxel()) {
-                channels = channels.max(u64::from(seat.width));
-                dtype = Some(seat.dtype);
-            }
-            let dtype = dtype.unwrap_or(Dtype::Bf16);
-            crate::inputs::VoxelSeat {
-                rows: u64::from(ladder.max_voxels),
-                clips: u64::from(ladder.max_clips),
-                channels: channels.max(1),
-                dtype,
-                token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
-                    poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-                    _ => None,
-                }),
-            }
+        // Each voxel input, by id: staged at its own width and element.
+        let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_readers = (voxel_inputs.iter())
+            .map(|input| {
+                poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
+                    matches!(def, poem_ir::Def::Input(RuntimeInput::Guest { id, .. }) if *id == input.id)
+                })
+            })
+            .collect();
+        let voxel_seat = boot.voxels.as_ref().map(|ladder| crate::inputs::VoxelSeat {
+            rows: u64::from(ladder.max_voxels),
+            clips: u64::from(ladder.max_clips),
+            token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
+                poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
+                _ => None,
+            }),
         });
+        let clip_rows = crate::voxels::clip_rows(&boot.trace, &compiled);
+        let seated = crate::voxels::seats(&boot.trace, &compiled);
+        crate::voxels::state_seats(&mut boot.trace.inputs, &seated);
         let selections = feeds.selections.len();
         // The activation span: the range's top, the kernel
         // scratch plane, under it each rung's staged regions (a frame in
@@ -1624,7 +1697,10 @@ impl PreparedLoad<'_> {
                             gathers,
                             patch_seat,
                             voxel_seat,
+                            &clip_rows,
                             states_mrope,
+                            states_ends,
+                            states_marks,
                             &seats,
                             selections,
                             &bands,
@@ -1671,6 +1747,7 @@ impl PreparedLoad<'_> {
             .iter()
             .map(|out| out.grid.and_then(&grid_chain))
             .collect();
+        let tilings = crate::voxels::tilings(&boot.trace, &compiled, &grid_chain);
         // A pipeline stage ahead of the last reads nothing out: its fire's
         // product is the hidden state its `Collective::Send` hands on.
         let has_pp_send = boot.trace.nodes.iter().any(|n| {
@@ -2026,6 +2103,8 @@ impl PreparedLoad<'_> {
                     span_bytes: rung.span_bytes,
                     why: engine::load::TopWhy::OnlyFeasible,
                 }
+            } else if boot.voxels.is_some() {
+                crate::top::widest(&rungs, u64::from(part_chunks) * rows.chunk_bytes)?
             } else {
                 crate::top::choose(
                     &rungs,
@@ -2036,6 +2115,11 @@ impl PreparedLoad<'_> {
                     counts,
                 )?
             };
+            let pick = engine::load::holding_top(&rungs, pick, boot.trace.facts.picture_rows)
+                .map_err(|why| Fault::Device {
+                    call: "the fire top",
+                    why,
+                })?;
             let asked = budgets.tokens.max_tokens;
             tracing::info!(
                 "{}: {}",
@@ -2092,7 +2176,25 @@ impl PreparedLoad<'_> {
             can_ring: weight_caches.iter().all(|cache| cache.fileless().is_none()),
             adapter_plane: weights.widest_bank_plane(),
         };
-        let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
+        // What no file fills lies in the pool whole: a pool short of its
+        // state is short of that too, told at once.
+        let whole_bytes: u64 = weight_caches
+            .iter()
+            .filter(|cache| cache.fileless().is_some())
+            .map(|cache| u64::from(cache.shape.count) * cache.shape.slot_bytes)
+            .sum();
+        let (mut paging, mut pool_bytes, mut layout) =
+            room(tables_chunks).lay().map_err(|fault| match fault {
+                Fault::FitShort(short) if whole_bytes > 0 => Fault::DoesNotFit {
+                    needed: short.least + whole_bytes,
+                    room: short.room,
+                    why: format!(
+                        "{short}; the tables this load computes rather than reads take \
+                         {whole_bytes} bytes more"
+                    ),
+                },
+                fault => fault,
+            })?;
         // A fitted context the lay shortened, laid again at that context
         // over the weights already placed, keeping the ruled top when it
         // still fits. The load stages its inputs at that context. Not where the
@@ -2176,6 +2278,18 @@ impl PreparedLoad<'_> {
             let chunks = |cache: &crate::store::streamed::Cache| {
                 cache.shape.count.div_ceil(cache.shape.per_chunk.max(1))
             };
+            // Rows fitted to the room leave the state its working set beside
+            // what no file fills.
+            let fitted = (boot.voxels.as_ref()).is_some_and(|ladder| !ladder.class_rows.is_empty());
+            let stands = |paging, layout: &crate::store::layout::Layout| {
+                let held = u32::try_from(whole_bytes.div_ceil(rows.chunk_bytes.max(1)));
+                let held = held
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(rows.sequence_chunks(paging));
+                !fitted
+                    || whole_bytes == 0
+                    || held <= layout.bottom_chunks().saturating_sub(layout.tables)
+            };
             let whole = |ring: &[bool], layout: &crate::store::layout::Layout| {
                 let kept: Vec<(u32, u32)> = weight_caches
                     .iter()
@@ -2200,9 +2314,27 @@ impl PreparedLoad<'_> {
             let mut next = by_size.into_iter();
             // The shapes ringed whatever the pool seats are laid first.
             let mut forced = ring.iter().any(|ringed| *ringed);
-            while forced || !whole(&ring, &layout) {
+            while forced || !whole(&ring, &layout) || !stands(paging, &layout) {
                 if !forced {
                     let Some(at) = next.next() else { break };
+                    let cache = &weight_caches[at];
+                    // No file fills its slots: it is seated whole or the
+                    // load is short, by what the pool lacks of it beside
+                    // one working set.
+                    if cache.fileless().is_some() {
+                        let held = chunks(cache).saturating_add(rows.sequence_chunks(paging));
+                        let bottom = layout.bottom_chunks().saturating_sub(layout.tables);
+                        return Err(Fault::DoesNotFit {
+                            needed: u64::from(held) * rows.chunk_bytes,
+                            room: u64::from(bottom) * rows.chunk_bytes,
+                            why: format!(
+                                "{} and one working set take {held} chunks of {} bytes, and the \
+                                 pool holds {bottom}; a serving artifact, read rather than \
+                                 computed at load, needs a part of the table alone",
+                                cache.shape.name, rows.chunk_bytes
+                            ),
+                        });
+                    }
                     ring[at] = true;
                 }
                 forced = false;
@@ -2380,7 +2512,8 @@ impl PreparedLoad<'_> {
             rs_room,
             arms as u64,
         )
-        .beyond(own_bytes);
+        .beyond(own_bytes)
+        .clips(clip_carves(&boot.trace, &budgets, &compiled)?);
         // The runtime holds, from the start, the widest rung whose activation
         // the smallest rung's chunks hold (`SlotPool::rung` over this `act`),
         // and sends no notice for it: frames stage in that rung's regions
@@ -2506,6 +2639,12 @@ impl PreparedLoad<'_> {
                     fire_top,
                 })
         });
+        // A load carving no plane at the readouts ceiling reads out as many
+        // rows as a fire holds.
+        let readout_span = match poem_compiler::arena::plane_readouts(&boot.trace, &boot.budget) {
+            0 => boot.budget.max_tokens,
+            rows => u32::try_from(rows).unwrap_or(u32::MAX),
+        };
         let shell = Shell {
             sized_for: boot.context,
             addressing,
@@ -2523,6 +2662,7 @@ impl PreparedLoad<'_> {
             },
             handles,
             readers: crate::run::Readers::new(&boot.trace.values, &boot.trace.nodes),
+            packing_rowed: poem_ir::packing_rowed(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,
@@ -2545,6 +2685,7 @@ impl PreparedLoad<'_> {
             last_capture: CaptureRows::default(),
             outputs,
             grid_chains,
+            tilings,
             arms: Arms::of(arms),
             airborne: Airborne::new(),
             inflight: VecDeque::new(),
@@ -2563,10 +2704,15 @@ impl PreparedLoad<'_> {
             nan_flags,
             patch_seat,
             voxel_seat,
+            voxel_inputs,
+            voxel_readers,
             token_gridded,
+            stateful,
             patch_fold,
             drops_patch_rows,
             states_mrope,
+            states_ends,
+            states_marks,
             feeds,
             page_tables,
             copies: false,
@@ -2582,9 +2728,11 @@ impl PreparedLoad<'_> {
             programs: {
                 let mut plane = crate::program::Plane::new();
                 plane.set_flight(boot.budget.max_lanes, arms, boot.budget.readouts_per_lane);
-                plane.set_readout_span(
-                    u32::try_from(poem_compiler::arena::readouts_ceiling(&boot.budget))
-                        .unwrap_or(u32::MAX),
+                plane.set_readout_span(readout_span);
+                plane.set_fire_rows(
+                    (boot.voxels.as_ref())
+                        .map_or(0, |ladder| ladder.max_voxels)
+                        .max(boot.budget.max_tokens),
                 );
                 plane.set_capture(capture_bytes);
                 // A beam group's lists span at most a sequence's pages, and
@@ -2785,20 +2933,6 @@ impl Shell {
     /// its slot refs name, else its seat's.
     fn record_of(&self, seated: &Seated<'_>) -> Result<Vec<u32>> {
         self.pools.record(seated.record, seated.lane.slot)
-    }
-
-    /// The physical slot a lane's one-piece state sits in.
-    fn state_id(&self, seated: &Seated<'_>) -> Result<u32> {
-        let record = self.record_of(seated)?;
-        if record.len() != 1 {
-            return Err(Fault::Unbound {
-                what: format!(
-                    "a frame-cache seat of a record cut into {} pieces",
-                    record.len()
-                ),
-            });
-        }
-        Ok(record[0])
     }
 
     /// What this load timed, each by name; empty where it measured nothing.
@@ -3239,9 +3373,16 @@ impl Shell {
         })
     }
 
+    /// The voxel inputs the load reads, by id.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.voxel_seat.map(|seat| seat.dtype)
+    pub fn voxel_inputs(&self) -> &[poem_exec::feeds::Seat] {
+        &self.voxel_inputs
+    }
+
+    /// Whether the load seats a voxel axis.
+    #[must_use]
+    pub fn seats_voxels(&self) -> bool {
+        self.voxel_seat.is_some()
     }
 
     #[must_use]
@@ -3423,7 +3564,7 @@ impl Shell {
 
     /// What a lane of `class` is read back through on the host: the last
     /// float row or voxel output its class writes.
-    fn readback(&self, class: usize) -> Option<&poem_exec::feeds::ClassOutput> {
+    pub(crate) fn readback(&self, class: usize) -> Option<&poem_exec::feeds::ClassOutput> {
         self.outputs
             .iter()
             .rfind(|out| out.classes.contains(class) && read_back(out))
@@ -3669,6 +3810,8 @@ pub struct Clips<'a> {
     pub lane: u32,
     pub boxes: &'a [[u32; 3]],
     pub payload: &'a [u8],
+    /// The voxel input a host `payload` feeds.
+    pub input: u32,
 }
 
 /// A load's capturing lanes' score rows ([`poem_ir::Dim::Capturing`]):
@@ -4496,7 +4639,7 @@ impl Shell {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     refused(format!(
                         "no packing of selection {select:?} was staged for this fire"
@@ -4617,7 +4760,35 @@ fn activation_rungs(
         }
     }
     rungs.push((max, compiled.arena.clone()));
-    Ok(rungs)
+    Ok(crate::arena::ascending(rungs))
+}
+
+/// The carves of fires of fewer voxel rows than the load seats, `(rows, map)`
+/// ascending: a quarter of the rows each, as long as each is half the carve
+/// before it or less (what is left is the tokens').
+fn clip_carves(
+    trace: &poem_ir::Trace,
+    budgets: &Budgets,
+    compiled: &poem_compiler::CompiledModel,
+) -> Result<Vec<(u64, poem_compiler::ArenaMap)>> {
+    let Some(ladder) = &budgets.voxels else {
+        return Ok(Vec::new());
+    };
+    let mut carves = Vec::new();
+    let mut wider = compiled.arena.bytes;
+    let mut rows = ladder.max_voxels / 4;
+    while rows > 0 {
+        let map = poem_compiler::arena_clips(trace, budgets, compiled, rows)
+            .map_err(|why| Fault::Residency(format!("the carve of {rows} voxel rows: {why}")))?;
+        if map.bytes > wider / 2 {
+            break;
+        }
+        wider = map.bytes;
+        carves.push((u64::from(rows), map));
+        rows /= 4;
+    }
+    carves.reverse();
+    Ok(carves)
 }
 
 /// `f` under an autorelease pool of its own on Apple: what it autoreleases
@@ -4630,6 +4801,27 @@ fn pooled<T>(f: impl FnOnce() -> T) -> T {
 #[cfg(not(target_vendor = "apple"))]
 fn pooled<T>(f: impl FnOnce() -> T) -> T {
     f()
+}
+
+/// The head shapes of `trace`'s gated-delta layers, each once.
+fn gdn_shapes(trace: &poem_ir::Trace) -> Vec<crate::kernels_metal::tuning::GdnShape> {
+    let mut shapes = Vec::new();
+    for node in &trace.nodes {
+        if let poem_ir::Operation::Ssm(poem_ir::ops::Ssm::GatedDelta {
+            k_heads,
+            v_heads,
+            k_dim,
+            v_dim,
+            ..
+        }) = &node.op
+        {
+            let shape = (*k_heads, *v_heads, *k_dim, *v_dim);
+            if !shapes.contains(&shape) {
+                shapes.push(shape);
+            }
+        }
+    }
+    shapes
 }
 
 /// The widest beam group the head step runs on `device`: the largest whose

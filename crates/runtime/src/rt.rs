@@ -7,7 +7,11 @@ mod imp {
     pub use tokio::task::{JoinHandle, spawn, spawn_blocking, yield_now};
 
     pub mod time {
-        pub use tokio::time::{Instant, interval, sleep, timeout};
+        #[cfg(test)]
+        pub use super::super::test_clock::sleep;
+        #[cfg(not(test))]
+        pub use tokio::time::sleep;
+        pub use tokio::time::{Instant, interval, timeout};
     }
 
     pub use crossbeam::channel;
@@ -115,6 +119,18 @@ pub mod test_clock {
     /// Back to the wall clock.
     pub fn stop() {
         VIRTUAL.with(|clock| clock.set(None));
+    }
+
+    /// Until the clock has moved on by `by`: the virtual one, where the
+    /// thread turned it on, as the test advances it, else the wall clock.
+    pub async fn sleep(by: Duration) {
+        if VIRTUAL.with(Cell::get).is_none() {
+            return tokio::time::sleep(by).await;
+        }
+        let since = Instant::now();
+        while since.elapsed() < by {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Moves the virtual clock on by `by`.

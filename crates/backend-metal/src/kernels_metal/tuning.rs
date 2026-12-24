@@ -392,6 +392,52 @@ pub enum GdnScan {
     },
 }
 
+/// How a prompt's gated-delta scan runs: `sequential`, the recurrence a row
+/// at a time (`kernel.gdn.scan`'s form); `chunked`, the chunked (WY) scan,
+/// whose serial chain is a request's chunks; or `measured`, whichever of the
+/// two the costs the load measured at the model's own head shape predict is
+/// faster for the fire's rows ([`GdnCosts`]), sequential where none was
+/// measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decision)]
+#[decision(id = "kernel.gdn.prompt", default = "sequential", tune = search)]
+pub enum GdnPrompt {
+    Sequential,
+    Chunked,
+    Measured,
+}
+
+/// A gated-delta layer's head shape: `(k_heads, v_heads, k_dim, v_dim)`.
+pub type GdnShape = (u32, u32, u32, u32);
+
+/// What a load measured of a gated-delta head shape's two prompt scans, one
+/// request each: the sequential scan's GPU time as `fixed + per_row * rows`
+/// and the chunked scan's as `fixed + per_chunk * chunks`, each the line
+/// through its time at one chunk's rows and at the load's widest fire.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnCosts {
+    pub sequential: (f64, f64),
+    pub chunked: (f64, f64),
+}
+
+impl GdnCosts {
+    /// The line through `(x0, t0)` and `(x1, t1)`, as `(fixed, slope)`.
+    #[must_use]
+    pub fn line((x0, t0): (f64, f64), (x1, t1): (f64, f64)) -> (f64, f64) {
+        let slope = (t1 - t0) / (x1 - x0);
+        (t0 - slope * x0, slope)
+    }
+
+    /// Whether the chunked scan is predicted faster for `rows` rows a
+    /// request, `chunk` rows a chunk.
+    #[must_use]
+    pub fn chunked_wins(&self, rows: u32, chunk: u32) -> bool {
+        let chunks = f64::from(rows.div_ceil(chunk));
+        let (sf, sr) = self.sequential;
+        let (cf, cc) = self.chunked;
+        cf + cc * chunks < sf + sr * f64::from(rows)
+    }
+}
+
 /// How a short carry (each lane a decode row over at most a chunk of
 /// carried rows) runs its gated-delta scan: `prepared`, a pass a lane and
 /// value head ahead of it making the scan's inputs once and the scan
@@ -442,6 +488,7 @@ pub fn register(registry: &mut Registry) {
         .add::<SdpaKvQ8>()
         .add::<SdpaSplitBf16>()
         .add::<GdnScan>()
+        .add::<GdnPrompt>()
         .add::<GdnCarried>();
 }
 
@@ -457,7 +504,16 @@ pub struct Tuning {
     /// every encode pays for on the host. Shared by this tuning's clones;
     /// a new profile or family starts its own.
     dense_picks: DensePicks,
+    /// [`GdnCosts`] a load measured, by head shape. Shared by this tuning's
+    /// clones.
+    gdn_costs: GdnCostsByShape,
+    /// `kernel.gdn.prompt` as a measurement of one form sets it, over the
+    /// profile's.
+    gdn_prompt_as: Option<GdnPrompt>,
 }
+
+type GdnCostsByShape =
+    std::sync::Arc<std::sync::RwLock<std::collections::HashMap<GdnShape, GdnCosts>>>;
 
 /// `kernel.dense`'s picks a tuning has read, by `(rows, n, k)`.
 type DensePicks =
@@ -475,6 +531,8 @@ impl Tuning {
             cores,
             family: 0,
             dense_picks: std::sync::Arc::default(),
+            gdn_costs: std::sync::Arc::default(),
+            gdn_prompt_as: None,
         }
     }
 
@@ -731,6 +789,47 @@ impl Tuning {
     #[must_use]
     pub fn gdn_scan(&self) -> GdnScan {
         *self.profile.get::<GdnScan>()
+    }
+
+    #[must_use]
+    pub fn gdn_prompt(&self) -> GdnPrompt {
+        self.gdn_prompt_as
+            .unwrap_or_else(|| *self.profile.get::<GdnPrompt>())
+    }
+
+    /// This tuning with every prompt's gated-delta scan in `form`: what a
+    /// measurement of that form times.
+    #[must_use]
+    pub fn with_gdn_prompt(&self, form: GdnPrompt) -> Tuning {
+        Tuning {
+            gdn_prompt_as: Some(form),
+            ..self.clone()
+        }
+    }
+
+    /// Records what a load measured of `shape`'s prompt scans.
+    pub fn set_gdn_costs(&self, shape: GdnShape, costs: GdnCosts) {
+        if let Ok(mut all) = self.gdn_costs.write() {
+            all.insert(shape, costs);
+        }
+    }
+
+    #[must_use]
+    pub fn gdn_costs(&self, shape: GdnShape) -> Option<GdnCosts> {
+        self.gdn_costs.read().ok()?.get(&shape).copied()
+    }
+
+    /// Whether a prompt fire of `rows` rows a request on `shape` takes the
+    /// chunked scan of `chunk` rows a chunk.
+    #[must_use]
+    pub fn gdn_chunked(&self, shape: GdnShape, rows: u32, chunk: u32) -> bool {
+        match self.gdn_prompt() {
+            GdnPrompt::Sequential => false,
+            GdnPrompt::Chunked => true,
+            GdnPrompt::Measured => self
+                .gdn_costs(shape)
+                .is_some_and(|costs| costs.chunked_wins(rows, chunk)),
+        }
     }
 
     /// The form a short carry of `lanes` lanes (its rows: one a lane), each

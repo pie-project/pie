@@ -48,10 +48,7 @@ template <typename T, int C_MAX, int SIMDS>
   const int begin = span[0];
   const int end = span[1];
   device T* out = y + size_t(row) * size_t(c);
-  if (end <= begin) {
-    for (uint i = uint(tid); i < c; i += THREADS) out[i] = static_cast<T>(0.0f);
-    return;
-  }
+  if (end <= begin) return;
 
   const device T* q_row = q + size_t(row) * size_t(c);
   for (uint i = uint(tid); i < c; i += THREADS) q_s[i] = float(q_row[i]);

@@ -69,7 +69,9 @@ fn a_max_pool_keeps_each_blocks_largest() {
 
     let trace = trace_hybrid("max-pool", &Pool, Platform::Cuda);
     let source = ztensor::Source::open(&container).expect("the container opens");
-    let contract = poem::import::Builder::new(&source, 1, Platform::Cuda).build();
+    let contract = poem::import::Builder::new(&source, 1, Platform::Cuda)
+        .build()
+        .expect("the contract builds");
     drop(source);
     let mut shell = Shell::load(Boot {
         voxels: Some(VoxelLadder::new(256, 4)),
@@ -110,11 +112,13 @@ fn a_max_pool_keeps_each_blocks_largest() {
             lane: 0,
             clips: &boxes[..1],
             payload: &payloads[0],
+            input: 0,
         },
         Clips {
             lane: 1,
             clips: &boxes[1..],
             payload: &payloads[1],
+            input: 0,
         },
     ];
     let answered = shell.fire_voxels(&lanes, &fired).expect("the pool fires");

@@ -148,6 +148,7 @@ pub fn moe_routed_block(
         None,
         None,
         None,
+        None,
     );
     let w_gate = w_cut(
         format!("layers.{layer}.exp_gate"),

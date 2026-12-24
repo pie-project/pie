@@ -47,9 +47,7 @@ def read_hf(b, s):
     v = s.vlm
     v_pfx = "model.vlm_with_expert.vlm.model.text_model."
     read_weight(b, v.embed, v_pfx + "embed_tokens.weight")
-    read_weight(b, v.lm_head, "model.vlm_with_expert.vlm.lm_head.weight")
     biased(v.state_proj, "model.state_proj")
-    b.read(v.norm.w, v_pfx + "norm.weight")
     for l, layer in enumerate(v.layers):
         n = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
         b.read(layer.attn_norm.w, n("input_layernorm.weight"))

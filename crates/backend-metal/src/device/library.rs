@@ -44,6 +44,9 @@ pub struct Pipelines {
     /// Built before ready, then sealed ([`Pipelines::seal`]): a key met
     /// after is refused by name, never compiled in a fire.
     sealed: std::cell::Cell<bool>,
+    /// Whether the fire being encoded may still build one
+    /// ([`Pipelines::admit_new`]).
+    admits_new: std::cell::Cell<bool>,
     /// Fires refused for a key the load did not build.
     unbuilt: std::cell::Cell<u64>,
     /// The binary archive every pipeline is built against and recorded
@@ -138,6 +141,12 @@ impl Pipelines {
         self.sealed.set(true);
     }
 
+    /// Whether the next fire may build a pipeline past the seal: one whose
+    /// clips only its request shapes, which no walk could name.
+    pub fn admit_new(&self, admits: bool) {
+        self.admits_new.set(admits);
+    }
+
     /// The fires refused for an unbuilt key since the last call.
     pub fn take_unbuilt(&self) -> u64 {
         self.unbuilt.replace(0)
@@ -206,7 +215,7 @@ impl Pipelines {
         if let Some(pipeline) = self.pipelines.borrow().get(&key) {
             return Ok(pipeline.clone());
         }
-        if self.sealed.get() {
+        if self.sealed.get() && !self.admits_new.get() {
             self.unbuilt.set(self.unbuilt.get() + 1);
             return Err(Fault::Unprepared {
                 file: fire.file,

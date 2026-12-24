@@ -23,6 +23,13 @@ fn container(bytes: &[u8]) -> Option<&'static str> {
 
 /// A WAV file's samples, mono, at `rate` Hz.
 pub fn wav(bytes: &[u8], rate: u32) -> crate::front::Result<Vec<f32>> {
+    let (samples, from) = wav_as_sent(bytes)?;
+    Ok(resample(&samples, from, rate))
+}
+
+/// A WAV file's samples, mono, at the rate it was sent at, and that rate:
+/// for a model that hears a clip as its release does before resampling it.
+pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(refuse(match container(bytes) {
             Some(kind) => format!("the file is {kind}: send WAV (PCM or float)"),
@@ -85,23 +92,60 @@ pub fn wav(bytes: &[u8], rate: u32) -> crate::front::Result<Vec<f32>> {
         .chunks_exact(width * channels)
         .map(|frame| frame.chunks_exact(width).map(sample).sum::<f32>() / channels as f32)
         .collect();
-    Ok(resample(&frames, from_rate, rate))
+    Ok((frames, from_rate))
 }
 
-/// `samples` at `from` Hz, linearly interpolated to `to` Hz.
+/// `samples` at `from` Hz, resampled to `to` Hz band-limited as torchaudio's
+/// `Resample` does by default: a Hann-windowed sinc (`lowpass_filter_width`
+/// 6, `rolloff` 0.99) at each of the `to / gcd` output phases, the input
+/// zero-padded at both ends, `ceil(len · to / from)` samples out. A linear
+/// interpolation would image the band below `from / 2` above it.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || samples.is_empty() {
+    if from == to || samples.is_empty() || from == 0 || to == 0 {
         return samples.to_vec();
     }
-    let out = (samples.len() as u64 * u64::from(to) / u64::from(from)) as usize;
-    let last = samples.len() - 1;
+    const ZEROS: f64 = 6.0;
+    const ROLLOFF: f64 = 0.99;
+    let gcd = {
+        let (mut a, mut b) = (from, to);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let (orig, new) = ((from / gcd) as usize, (to / gcd) as usize);
+    let base = orig.min(new) as f64 * ROLLOFF;
+    let width = (ZEROS * orig as f64 / base).ceil() as usize;
+    let taps = 2 * width + orig;
+    // kernels[j][k]: output phase j's weight on the k-th padded input
+    let kernels: Vec<Vec<f64>> = (0..new)
+        .map(|j| {
+            (0..taps)
+                .map(|k| {
+                    let idx = (k as f64 - width as f64) / orig as f64;
+                    let t = ((-(j as f64) / new as f64 + idx) * base).clamp(-ZEROS, ZEROS);
+                    let window = (t * std::f64::consts::PI / ZEROS / 2.0).cos().powi(2);
+                    let t = t * std::f64::consts::PI;
+                    let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+                    sinc * window * base / orig as f64
+                })
+                .collect()
+        })
+        .collect();
+    let len = samples.len();
+    let at = |i: usize| -> f64 {
+        i.checked_sub(width)
+            .and_then(|i| samples.get(i))
+            .map_or(0.0, |&x| f64::from(x))
+    };
+    let out = (len as u64 * new as u64).div_ceil(orig as u64) as usize;
     (0..out)
-        .map(|i| {
-            let x = i as f64 * f64::from(from) / f64::from(to);
-            let j = x as usize;
-            let t = (x - j as f64) as f32;
-            let (a, b) = (samples[j.min(last)], samples[(j + 1).min(last)]);
-            a + (b - a) * t
+        .map(|n| {
+            let (frame, phase) = (n / new, n % new);
+            let start = frame * orig;
+            (kernels[phase].iter().enumerate())
+                .map(|(k, w)| w * at(start + k))
+                .sum::<f64>() as f32
         })
         .collect()
 }
@@ -113,6 +157,7 @@ mod tests {
     #[test]
     fn clip_every_case() {
         every_pcm_depth_and_float_reads_to_the_same_samples();
+        a_resampled_tone_keeps_its_band_and_images_none_above_it();
     }
 
     /// A WAV file of `frames`, each `channels` samples of `depth` bits.
@@ -165,5 +210,37 @@ mod tests {
             wav(&wav_of(3, 32, 1, rate, &f32s), rate).unwrap(),
             [0.5, -1.0]
         );
+    }
+
+    /// A 1 kHz tone at 16 kHz, resampled to 24 kHz: the tone as it was, of
+    /// `ceil(len · 3 / 2)` samples, and nothing of its image at 15 kHz
+    /// (16 - 1), which a linear interpolation leaves above 8 kHz.
+    fn a_resampled_tone_keeps_its_band_and_images_none_above_it() {
+        let tone = |rate: f64, n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / rate).sin() as f32)
+                .collect()
+        };
+        let up = resample(&tone(16_000.0, 3201), 16_000, 24_000);
+        assert_eq!(up.len(), 4802);
+        let want = tone(24_000.0, up.len());
+        let mid = 1200..3600;
+        let err = mid
+            .clone()
+            .map(|i| (up[i] - want[i]).abs())
+            .fold(0.0, f32::max);
+        assert!(err < 2e-3, "{err}");
+        let at = |f: f64| -> f64 {
+            let (re, im) = mid.clone().fold((0.0, 0.0), |(re, im), i| {
+                let a = 2.0 * std::f64::consts::PI * f * i as f64 / 24_000.0;
+                (
+                    re + f64::from(up[i]) * a.cos(),
+                    im + f64::from(up[i]) * a.sin(),
+                )
+            });
+            re.hypot(im) / mid.len() as f64
+        };
+        assert!(at(1000.0) > 0.45, "{}", at(1000.0));
+        assert!(at(15_000.0) < 1e-3, "{}", at(15_000.0));
     }
 }

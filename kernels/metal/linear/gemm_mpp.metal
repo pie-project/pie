@@ -9,14 +9,11 @@ using namespace mpp::tensor_ops;
 // `act . w^T` for bf16 activations and a bf16 weight of `N` rows of `K`, on the Metal 4
 // tensor-op matmul: qmm_mpp's core with the weight read as it lies in place of the dequantize.
 // A threadgroup lands an `M` x `N` tile, its float sum walked over the contraction 64 at a time;
-// a row tail past `rows` is not written.
+// a row tail past `rows` is not written. The tile of product columns from `column` lands in `y`
+// at `at` of rows `pitch` wide: the product's own row, or a segment of it (`dense_gemm_mpp_split`).
 template <int M, int N, int S>
-[[kernel]] void dense_gemm_mpp(const device bfloat *act [[buffer(0)]],
-                               const device bfloat *w [[buffer(1)]],
-                               device bfloat *y [[buffer(2)]], constant int &rows [[buffer(3)]],
-                               constant int &columns [[buffer(4)]],
-                               constant int &width [[buffer(5)]],
-                               uint3 position [[threadgroup_position_in_grid]]) {
+inline void dense_mpp_tile(const device bfloat *act, const device bfloat *w, device bfloat *y,
+                           int pitch, uint at, int rows, int width, uint3 position) {
   const uint row = position.y * M, column = position.x * N;
   const int held = min(M, rows - int(row));
   auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * width,
@@ -41,9 +38,9 @@ template <int M, int N, int S>
     // The tensor store lands the whole tile whatever the extents say: a tail lands its rows one
     // element at a time.
     mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) {
-      auto at = total.get_multidimensional_index(i);
-      if (at[1] < held)
-        y[ulong(row + at[1]) * columns + column + at[0]] = bfloat(total[i]);
+      auto index = total.get_multidimensional_index(i);
+      if (index[1] < held)
+        y[ulong(row + index[1]) * pitch + at + index[0]] = bfloat(total[i]);
     });
     return;
   }
@@ -51,15 +48,52 @@ template <int M, int N, int S>
       multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), bfloat>();
   mpp_for_each(total, valid_mask,
                [&](ushort i) __attribute__((always_inline)) { converted[i] = bfloat(total[i]); });
-  auto destination = tensor(y + ulong(row) * columns + column, dextents<int, 2>{columns, M},
-                            array<int, 2>{1, columns});
+  auto destination = tensor(y + ulong(row) * pitch + at, dextents<int, 2>{pitch, M},
+                            array<int, 2>{1, pitch});
   converted.store(destination.template slice<N, M>(0, 0));
+}
+
+template <int M, int N, int S>
+[[kernel]] void dense_gemm_mpp(const device bfloat *act [[buffer(0)]],
+                               const device bfloat *w [[buffer(1)]],
+                               device bfloat *y [[buffer(2)]], constant int &rows [[buffer(3)]],
+                               constant int &columns [[buffer(4)]],
+                               constant int &width [[buffer(5)]],
+                               uint3 position [[threadgroup_position_in_grid]]) {
+  dense_mpp_tile<M, N, S>(act, w, y, columns, position.x * N, rows, width, position);
+}
+
+// `dense_gemm_mpp` with the product's columns landed in two outputs, as a split of its rows at
+// column `cut` would copy them: the columns before `cut` in `left`, rows `cut` wide, the rest in
+// `right`, rows `columns - cut` wide. The host launches it only where `cut` and `columns` are
+// whole `N`-column tiles, so each tile lands in one of the two whole.
+template <int M, int N, int S>
+[[kernel]] void dense_gemm_mpp_split(const device bfloat *act [[buffer(0)]],
+                                     const device bfloat *w [[buffer(1)]],
+                                     device bfloat *left [[buffer(2)]],
+                                     constant int &rows [[buffer(3)]],
+                                     constant int &columns [[buffer(4)]],
+                                     constant int &width [[buffer(5)]],
+                                     device bfloat *right [[buffer(6)]],
+                                     constant int &cut [[buffer(7)]],
+                                     uint3 position [[threadgroup_position_in_grid]]) {
+  const uint column = position.x * N;
+  if (column < uint(cut))
+    dense_mpp_tile<M, N, S>(act, w, left, cut, column, rows, width, position);
+  else
+    dense_mpp_tile<M, N, S>(act, w, right, columns - cut, column - uint(cut), rows, width,
+                            position);
 }
 
 #define PIE_DENSE_MPP_POINT(name, m, n, s)                                                         \
   template [[host_name(name)]] [[kernel]] void dense_gemm_mpp<m, n, s>(                            \
       const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
       constant int &, constant int &, uint3);
+
+#define PIE_DENSE_MPP_SPLIT_POINT(name, m, n, s)                                                   \
+  template [[host_name(name)]] [[kernel]] void dense_gemm_mpp_split<m, n, s>(                      \
+      const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
+      constant int &, constant int &, device bfloat *, constant int &, uint3);
 
 // `act . w^T` for a few rows (a decode batch, 9 to 64): each simdgroup lands a `16 UM` x `16 UN`
 // block over a `KS`-th of the contraction, 64 at a time, the weight read by the tensor op from

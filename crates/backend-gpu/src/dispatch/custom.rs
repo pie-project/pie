@@ -27,12 +27,18 @@ impl<B: GpuApi> DispatchFused for Run<'_, B> {
             };
             match call.symbol.as_str() {
                 "fused.softcap" => {
-                    crate::kernels_slang::attn::merge::logit_softcap(
-                        self.ctx,
-                        self.tensor(call.req_in(0)),
-                        call.attr(0).as_f32(),
-                    )
-                    .map_err(crate::error::kernel)?;
+                    // The shader caps in place.
+                    let src = self.tensor(call.req_in(0));
+                    let dst = self.tensor(call.req_out(0));
+                    self.copy_into(src, dst)
+                        .and_then(|()| {
+                            crate::kernels_slang::attn::merge::logit_softcap(
+                                self.ctx,
+                                dst,
+                                call.attr(0).as_f32(),
+                            )
+                        })
+                        .map_err(crate::error::kernel)?;
                     return Ok(true);
                 }
                 "fused.mla_latents" => {
@@ -629,7 +635,7 @@ impl<B: GpuApi> Run<'_, B> {
                 pad,
                 pad_back,
                 causal_t,
-                time_pad,
+                pad_mode,
                 dilation,
                 depthwise,
                 cache,
@@ -656,7 +662,7 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(pad[1]),
                         poem_ir::BoundAttr::U32(pad[2]),
                         poem_ir::BoundAttr::Bool(*causal_t),
-                        poem_ir::BoundAttr::Bool(matches!(time_pad, poem_ir::TimePad::Replicate)),
+                        poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
                         poem_ir::BoundAttr::U32(dilation[0]),
                         poem_ir::BoundAttr::U32(dilation[1]),
                         poem_ir::BoundAttr::U32(dilation[2]),
@@ -678,10 +684,7 @@ impl<B: GpuApi> Run<'_, B> {
                         pad: *pad,
                         pad_back: *pad_back,
                         causal_t: *causal_t,
-                        time_pad: match time_pad {
-                            poem_ir::TimePad::Zero => conv3d::TimePad::Zero,
-                            poem_ir::TimePad::Replicate => conv3d::TimePad::Replicate,
-                        },
+                        pad_mode: *pad_mode,
                         dilation: *dilation,
                         depthwise: *depthwise,
                     },
@@ -947,6 +950,7 @@ impl<B: GpuApi> Run<'_, B> {
             }
             Conv::CacheStore { .. }
             | Conv::MaxDown { .. }
+            | Conv::ResizeBilinear { .. }
             | Conv::Windows { .. }
             | Conv::Unwindows { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })

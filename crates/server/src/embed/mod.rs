@@ -61,7 +61,7 @@ pub struct Settings {
     pub share_dir: Option<PathBuf>,
     /// The drivers that answer the HTTP API, each at a path prefix, as
     /// [`crate::config::Config::routes`] mounts them (`{"/": {"driver":
-    /// "chatml.wasm", "args": {"format": "qwen35"}}}`). None mounts nothing:
+    /// "chatml.wasm"}}`). None mounts nothing:
     /// only `/_pie/*` answers.
     pub routes: BTreeMap<String, Route>,
 }

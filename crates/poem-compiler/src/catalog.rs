@@ -54,6 +54,13 @@ pub struct Deployment {
     pub deploy: Deploy,
 }
 
+/// `{name}-{deploy}`: the deployment as a check or a log names it.
+impl std::fmt::Display for Deployment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.name, self.deploy)
+    }
+}
+
 impl Deployment {
     /// The program `program` serving `src` as `src` stores it, under
     /// `name`: the parts it holds, of each exclusive group `drafter` where
@@ -115,7 +122,8 @@ impl Deployment {
     /// The program `program` serving the canonical artifact `src` (each
     /// weight by its canonical name, at the format `formats` states it), as
     /// its weights laid out for `platform`, each of its `tp` tensor and `ep` expert ranks cutting
-    /// its share at load.
+    /// its share at load. A weight stored at a format in `unread`, which the
+    /// engine serving it has no kernel for as stored, is held widened.
     #[allow(clippy::too_many_arguments)]
     pub fn of_canonical(
         program: Program,
@@ -127,6 +135,7 @@ impl Deployment {
         tp: u32,
         ep: u32,
         platform: Platform,
+        unread: &[Dtype],
     ) -> Result<Deployment, Refused> {
         let program = Arc::new(program);
         let entry = program.entry().to_string();
@@ -177,7 +186,15 @@ impl Deployment {
                 tried.push(format!("{candidate:?}: {why:#}"));
                 continue;
             }
-            let precisions = program.artifact_precisions(formats, &[]);
+            // A weight stored at a format the platform (or, `unread`, the
+            // engine serving it) reads only widened lands at the model's own
+            // precision.
+            let read: BTreeMap<String, Dtype> = formats
+                .iter()
+                .filter(|(_, dtype)| platform.reads_stored(**dtype) && !unread.contains(dtype))
+                .map(|(name, dtype)| (name.clone(), *dtype))
+                .collect();
+            let precisions = program.artifact_precisions(&read, &[]);
             let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
             let knobs = Knobs {
                 kv: Some(kv),
@@ -512,6 +529,24 @@ impl Deployment {
             .import_lowered(src, platform, &s.knobs, &self.lowering(platform))
     }
 
+    /// [`contract`](Self::contract) of the checkpoint or artifact at
+    /// `checkpoint`.
+    ///
+    /// # Errors
+    ///
+    /// A file that does not open, or whose tensors the import does not fit.
+    pub fn contract_at(
+        &self,
+        checkpoint: &std::path::Path,
+        platform: Platform,
+    ) -> Result<ModelContract, String> {
+        let source = checkpoint::file::snapshot::open(checkpoint)
+            .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
+        self.contract(&source, platform).map_err(|error| {
+            format!("the import contract for `{self}` does not fit {checkpoint:?}: {error}")
+        })
+    }
+
     /// How a release lands as this deployment's canonical artifact: each
     /// weight the program declares under its own name, at its declared
     /// dtype, laid out for no platform.
@@ -721,40 +756,6 @@ pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
 
 /// The rank counts a split is tried at.
 pub const RANKS: [u32; 3] = [2, 4, 8];
-
-/// The contract `trace`'s params land from `checkpoint`, a raw checkpoint,
-/// by: the import contract of the program target `trace` names.
-pub fn contract_for(trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-    let source = checkpoint::file::snapshot::open(checkpoint)
-        .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-    let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
-    let deployment = parse(base_name).ok_or_else(|| {
-        format!(
-            "{:?} names no deployment of a model this build ships, so a checkpoint's \
-             tensors cannot be mapped onto its params",
-            trace.name
-        )
-    })?;
-    let ranks = stage_tp
-        .unwrap_or(deployment.deploy.tp)
-        .max(deployment.deploy.ep);
-    if ranks > 1 {
-        return Err(format!(
-            "{:?} is a {ranks}-rank deployment and {checkpoint:?} is an unconverted \
-             checkpoint: the ranks band their shares out of a stamped artifact, so convert \
-             it first (`ztensor import`) and serve the artifact",
-            trace.name
-        ));
-    }
-    deployment
-        .contract(&source, trace.platform)
-        .map_err(|error| {
-            format!(
-                "the import contract for {:?} does not fit {checkpoint:?}: {error}",
-                trace.name
-            )
-        })
-}
 
 /// The deployment a pipeline stage's trace (`{name}-pp{stage}of{stages}`,
 /// a `-tp{n}` after where the stage cuts its own ranks) is of, and the

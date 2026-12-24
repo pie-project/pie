@@ -14,7 +14,7 @@ use crate::kernel::{Expr, Kernel, Operand, Table};
 use crate::region::{
     Binary, Elem, Literal, Op, Reduce, Region, RegionError, Shape, Unary, ValueId,
 };
-use crate::skeleton::{Skeleton, round_bf16};
+use crate::skeleton::{Skeleton, round_bf16, round_f16};
 
 /// A parameter's value at one row.
 #[derive(Clone, Debug, PartialEq)]
@@ -277,6 +277,7 @@ fn narrowed(x: f64) -> f32 {
 fn rounded(dtype: Dtype, x: f32) -> Result<f32, InterpError> {
     match dtype {
         Dtype::Bf16 => Ok(round_bf16(x)),
+        Dtype::F16 => Ok(round_f16(x)),
         Dtype::F32 => Ok(x),
         other => Err(InterpError::Rounding(other)),
     }
@@ -459,6 +460,7 @@ impl Skeleton for OneRow {
     fn store(&mut self, k: u32, e: usize, v: f32) -> f32 {
         let v = match self.stored[k as usize] {
             Some(Dtype::Bf16) => round_bf16(v),
+            Some(Dtype::F16) => round_f16(v),
             _ => v,
         };
         self.out[k as usize][e] = v;
@@ -474,6 +476,7 @@ impl Skeleton for OneRow {
     fn round(&self, dtype: Dtype, v: f32) -> f32 {
         match dtype {
             Dtype::Bf16 => round_bf16(v),
+            Dtype::F16 => round_f16(v),
             _ => v,
         }
     }

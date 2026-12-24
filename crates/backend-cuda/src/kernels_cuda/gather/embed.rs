@@ -28,6 +28,46 @@ pub fn embed(
     embed_tabled(ctx, ids, table, RowTable::RESIDENT, vocab, y)
 }
 
+/// [`embed`] of a PTQ1_0 table (`g128_t3_f16_n`), its rows' ternary blocks
+/// decoded to bf16 as they land.
+pub fn embed_ptq1_0(
+    ctx: &Ctx,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(table.dtype, Dtype::Ptq1_0, "a ternary table");
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let hidden = nonzero(OP, "the embedded row's width", y.width)?;
+    if table.width != hidden || !hidden.is_multiple_of(128) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a PTQ1_0 table {} wide lands {hidden}-wide rows: its rows are whole \
+                 128-weight blocks of them",
+                table.width
+            ),
+        ));
+    }
+    let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, "::pie::gather::embed_ptq1_0"))
+            .apply(Launch::grid([rows, hidden / 128, 1], [128, 1, 1])),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg(),
+            stated(OP, hidden)?.arg(),
+            vocab.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 /// [`embed`] over a table whose row blocks lie where `rows` says (the weight
 /// cache's: a block in a pool slot, or in the mapped host copy), each read a
 /// plain load. A null row table is the contiguous `table`.
@@ -40,10 +80,24 @@ pub fn embed_tabled(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
-    dtype_dispatch!(OP, table.dtype, { Bf16 => () });
+    // A row moves as its 2-byte elements' bits, bf16 or f16 alike, and
+    // lands at the table's width.
+    dtype_dispatch!(OP, table.dtype, { Bf16 => (), F16 => () });
+    if y.dtype != table.dtype {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {:?} table lands {:?} rows; a gather moves its rows as they are",
+                table.dtype, y.dtype
+            ),
+        ));
+    }
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    // A token's ids (`[tokens, fan]`) land a row each.
+    let fan = ids.width.max(1);
     debug_assert_eq!(
-        ids.rows, y.rows,
+        ids.rows * fan,
+        y.rows,
         "the token ids handed over are the rows this gather lands"
     );
     let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
@@ -79,6 +133,7 @@ pub fn embed_tabled(
             )?
             .arg(),
             crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.hits),
+            stated(OP, fan)?.arg(),
         ],
     )
 }

@@ -86,6 +86,19 @@ impl WeightShape {
     }
 }
 
+/// Whether a pool of `chunks` holds `weights` chunks of streamable weights
+/// for the load's life: beside them it keeps the chunks one fire's rows take
+/// (`fire`, [`super::ChunkFacts::fire_chunks`]; one at least). A pool short
+/// of that would hold weights no fire of the load's widest can run over, so
+/// it streams them. The one test the engine that seats its weights before
+/// the runtime names any and the runtime both read, over the chunks each
+/// may name.
+#[must_use]
+pub const fn holds_whole(chunks: u32, weights: u32, fire: u32) -> bool {
+    let beside = if fire == 0 { 1 } else { fire };
+    weights.saturating_add(beside) <= chunks
+}
+
 /// One atom of one weight shape.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
@@ -161,7 +174,18 @@ pub fn routed_experts(routes: &[i32], experts: u32) -> Vec<i32> {
 
 #[cfg(test)]
 mod routed_tests {
-    use super::routed_experts;
+    use super::{holds_whole, routed_experts};
+
+    /// Weights that fit with a chunk to spare are not held where the widest
+    /// fire's rows do not fit beside them; an engine that states no fire
+    /// keeps one chunk.
+    #[test]
+    fn a_pool_holds_its_weights_only_beside_a_fires_rows() {
+        assert!(holds_whole(110, 100, 10));
+        assert!(!holds_whole(109, 100, 10));
+        assert!(holds_whole(101, 100, 0));
+        assert!(!holds_whole(100, 100, 0));
+    }
 
     #[test]
     fn routes_name_each_expert_once_and_pads_name_none() {

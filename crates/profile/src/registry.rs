@@ -1280,7 +1280,7 @@ impl<'a> Walk<'a> {
                 );
                 continue;
             }
-            if region.is_subset(&covered, &space) {
+            if region.is_subset(&covered) {
                 self.err(
                     at,
                     format!("rung {} of `{}` is unreachable: the rungs above it hold every shape it does", i + 1, spec.id),
@@ -1293,7 +1293,7 @@ impl<'a> Walk<'a> {
         if rungs.is_empty() {
             return;
         }
-        let gap = Region::full(&space).minus(&covered, &space);
+        let gap = Region::full(&space).minus(&covered);
         if !gap.is_empty() {
             let shown = crate::when::render(&gap, &vars).unwrap_or_default();
             let tail = if rungs.last().is_some_and(partial) {
@@ -1336,7 +1336,7 @@ impl<'a> Walk<'a> {
             let at = self.spans.get(id).copied().unwrap_or(0);
             if !alt.requires.is_empty() {
                 let req = When::compile(alt.requires, facts).expect("checked at registration");
-                if !assumed.intersect(&on).is_subset(&req.region, &fact_space) {
+                if !assumed.intersect(&on).is_subset(&req.region) {
                     self.err(
                         at,
                         format!(

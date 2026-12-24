@@ -18,7 +18,7 @@
 //! | `valid(e)` | `f.valid(e)` |
 //! | `flush(k)` | `f.template flush<k>()` |
 //! | `reduce(Sum or Max, a)` | `f.reduce_sum(a)`, `f.reduce_max(a)`; a minimum `-f.reduce_max(-a)` |
-//! | `round(Bf16, v)` | `f.round_bf16(v)` |
+//! | `round(Bf16, v)`, `round(F16, v)` | `f.round_bf16(v)`, `f.round_f16(v)` |
 //! | `column(e)` | `f.col(e)` |
 //! | `reduce_heads(Sum or Max, seg, a)` | `f.template reduce_sum_heads<seg>(a)`, `reduce_max_heads` |
 //! | `share(e, v)`, `peer(c)` | `f.share(e, v)`, `f.peer(c)`, the row complete between (`f.sync()`) |
@@ -815,6 +815,7 @@ fn held(round: Option<Dtype>, expr: String) -> Result<String, Unprinted> {
     match round {
         None => Ok(expr),
         Some(Dtype::Bf16) => Ok(format!("f.round_bf16({expr})")),
+        Some(Dtype::F16) => Ok(format!("f.round_f16({expr})")),
         Some(other) => Err(Unprinted(other)),
     }
 }

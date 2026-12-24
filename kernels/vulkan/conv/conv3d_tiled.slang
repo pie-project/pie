@@ -74,18 +74,31 @@ groupshared int live;
 int tap_row(int4 box, int4 at, int it, int ih, int iw) {
     int hi = at.y + ih * params.dh;
     int wi = at.z + iw * params.dw;
-    if (at.w < 0 || hi < 0 || hi >= box.y || wi < 0 || wi >= box.z) {
+    if (at.w < 0) {
         return -1;
+    }
+    // Past a spatial edge: the edge voxel where the axis replicates.
+    if (hi < 0 || hi >= box.y) {
+        if ((params.replicate & 2) == 0) {
+            return -1;
+        }
+        hi = clamp(hi, 0, box.y - 1);
+    }
+    if (wi < 0 || wi >= box.z) {
+        if ((params.replicate & 4) == 0) {
+            return -1;
+        }
+        wi = clamp(wi, 0, box.z - 1);
     }
     int ti = at.x + it * params.dt;
     if (ti < 0) {
-        if (params.replicate == 0) {
+        if ((params.replicate & 1) == 0) {
             return -1;
         }
         ti = 0;
     }
     if (ti >= box.x) {
-        if (params.causal != 0 || params.replicate == 0) {
+        if (params.causal != 0 || (params.replicate & 1) == 0) {
             return -1;
         }
         ti = box.x - 1;

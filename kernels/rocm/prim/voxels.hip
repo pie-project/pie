@@ -35,16 +35,22 @@ __device__ __forceinline__ int lane_of(const int* __restrict__ grid, int lanes, 
     return -1;
 }
 
-// The rows a voxel attends over: its whole lane, or its block of
-// `seg_frames` frames.
+// The rows a voxel attends over: its whole lane, its block of
+// `seg_frames` frames, or (`seg_frames < 0`) its frames through its own.
 __device__ __forceinline__ void segment_of(const Lane& g, int local, int seg_frames, int& begin, int& end) {
-    if (seg_frames <= 0) {
+    if (seg_frames == 0) {
         begin = g.off;
         end = g.off + g.voxels();
         return;
     }
     const int plane = g.plane();
     const int frame = plane > 0 ? local / plane : 0;
+    // Frame-causal (`seg_frames < 0`): the clip's frames through its own.
+    if (seg_frames < 0) {
+        begin = g.off;
+        end = g.off + min(frame + 1, g.t) * plane;
+        return;
+    }
     const int first = frame / seg_frames * seg_frames;
     const int last = min(first + seg_frames, g.t);
     begin = g.off + first * plane;

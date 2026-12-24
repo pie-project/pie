@@ -136,6 +136,7 @@ fn greedy_verifiers_bind_below_the_nine_chunk_limit() {
                 &ids,
                 session::Pooled {
                     pools: &pools,
+                    chunks: None,
                     instance: &instance,
                     rings: &rings,
                 },
@@ -252,6 +253,7 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     let (instance, rings) = slots_for(&pools, &plane.facts(id, &pools).unwrap(), 0);
     let pooled = session::Pooled {
         pools: &pools,
+        chunks: None,
         instance: &instance,
         rings: &rings,
     };

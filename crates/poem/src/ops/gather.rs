@@ -78,8 +78,17 @@ pub fn embed_weighted(ids: &Value, weights: &Value, table: &Weight, vocab: u32) 
     y
 }
 
+/// `x`'s columns cut into consecutive pieces of `widths`, which cover its
+/// row exactly.
 pub fn split_cols(x: &Value, widths: &[u32]) -> Vec<Value> {
     let r = x.rec();
+    // (A pattern's holes stand for any count.)
+    let covered: u64 = widths.iter().map(|&w| u64::from(w)).sum();
+    assert!(
+        r.is_pattern() || covered == x.width(),
+        "split_cols of a {}-wide row into {widths:?} ({covered} columns): the pieces must cover the row",
+        x.width()
+    );
     let outs: Vec<Value> = widths
         .iter()
         .map(|&w| r.fresh(tensor(x.rows(), w, x.dtype())))

@@ -98,6 +98,7 @@ pub fn layernorm_rope(
         },
         &[
             k.arg(),
+            k.arg(),
             weight.arg(),
             bias.arg(),
             positions.arg(),
@@ -143,6 +144,7 @@ pub fn rope(
             .apply(Launch::per_row(q.rows, q_rope_block(n_heads)))
         },
         &[
+            q.arg(),
             q.arg(),
             positions.arg(),
             n_heads.arg(),

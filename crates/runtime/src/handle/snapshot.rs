@@ -25,6 +25,7 @@ use super::HandleError;
 use super::held::{Held, Parts};
 use crate::inferlet::ProcessId;
 use crate::inferlet::host::working_set::Cursor;
+use crate::model::RsCaps;
 use crate::planner::{self, Demand};
 use crate::scheduler::{self, TierKind, TierMove};
 use crate::store::kv::hash::Hash256;
@@ -222,6 +223,11 @@ struct SavedState {
     /// unfolded slots, saved as a recurrent state's are; no window table.
     #[serde(default)]
     window_state: bool,
+    /// How the rings are cut into the record's pieces
+    /// ([`crate::model::RsCaps::ring_cut`]): a record of another cut has the
+    /// same bytes and holds its rows elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ring_cut: Option<u32>,
     /// A hybrid's window-buffer table (CONTRACT-BC 19, 21), beside the rs
     /// list's `buffer`, its slots' bytes after the buffer's, and its base.
     #[serde(default)]
@@ -793,6 +799,7 @@ fn saved_state(rs: &RsWorkingSet, set: &RsExport, bytes: u64) -> SavedState {
         frozen: set.frozen,
         bytes,
         window_state: crate::model::model().rs_caps().window_state,
+        ring_cut: crate::model::model().rs_caps().ring_cut,
         window_buffer: set.wbuffer.iter().map(Option::is_some).collect(),
         window_base: set.wbase,
     }
@@ -1323,17 +1330,18 @@ fn restored(cursor: SavedCursor) -> Cursor {
     }
 }
 
-/// The geometry a kept state is of, once it is this model's.
-fn state_geometry(saved: &SavedState) -> Result<RsGeometry, HandleError> {
+/// The geometry a kept state is of, once it is this model's, whose states
+/// are `caps`.
+fn state_geometry(saved: &SavedState, caps: RsCaps) -> Result<RsGeometry, HandleError> {
     let geom = RsGeometry {
         state_size: saved.state_size,
         buffer_page_tokens: saved.buffer_page_tokens,
     };
-    let caps = crate::model::model().rs_caps();
     if !caps.has_state()
         || caps.state_size != geom.state_size
         || caps.buffer_page_size != geom.buffer_page_tokens
         || caps.window_state != saved.window_state
+        || caps.ring_cut != saved.ring_cut
     {
         return Err(HandleError::invalid(
             "its recurrent state is not this model's",
@@ -1364,7 +1372,10 @@ async fn load_on_shards(
         .collect::<Option<Vec<[u8; 32]>>>()
         .ok_or_else(|| HandleError::invalid("its shards' digests are not digests"))?;
     let count = manifest.pages.len();
-    let geom = manifest.state.as_ref().map(state_geometry).transpose()?;
+    let caps = crate::model::model().rs_caps();
+    let geom = (manifest.state.as_ref())
+        .map(|saved| state_geometry(saved, caps))
+        .transpose()?;
     let rs = manifest
         .state
         .as_ref()
@@ -1511,7 +1522,7 @@ async fn load_state(
     bytes: &[u8],
 ) -> Result<RsWorkingSet, HandleError> {
     let stores = store_registry::get(0, engine);
-    let geom = state_geometry(saved)?;
+    let geom = state_geometry(saved, crate::model::model().rs_caps())?;
     let slots = usize::from(saved.folded);
     let pages = saved.buffer.iter().filter(|&&page| page).count();
     let wpages = saved.window_buffer.iter().filter(|&&page| page).count();
@@ -1617,6 +1628,36 @@ mod tests {
         assert!(!pages.join("orphan").exists());
         assert!(!pages.join("part-x").exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record's rings cut otherwise take the same pieces and bytes: only
+    /// the cut its state names tells them apart, and one that names none is
+    /// not of a ring cut by choice.
+    #[test]
+    fn a_state_whose_rings_are_cut_otherwise_is_refused() {
+        let caps = RsCaps {
+            state_size: 4096,
+            buffer_page_size: 16,
+            window_state: true,
+            ring_cut: Some(15),
+        };
+        let kept = |cut: &str| -> SavedState {
+            serde_json::from_str(&format!(
+                r#"{{"state_size": 4096, "buffer_page_tokens": 16, "folded": true,
+                    "buffer": [], "base": 0, "frozen": 0, "bytes": 0,
+                    "window_state": true{cut}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(state_geometry(&kept(r#", "ring_cut": 15"#), caps).is_ok());
+        for other in [r#", "ring_cut": 9"#, ""] {
+            assert!(state_geometry(&kept(other), caps).is_err(), "{other:?}");
+        }
+        let even = RsCaps {
+            ring_cut: None,
+            ..caps
+        };
+        assert!(state_geometry(&kept(""), even).is_ok());
     }
 
     #[test]

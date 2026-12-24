@@ -134,7 +134,7 @@ pub(crate) fn weight_bin_op<'v>(
                     f(&x, &y)
                 }
                 Operand::Scalar(s) => {
-                    let c = ew::fill(&x, s);
+                    let c = ew::scalar_beside(&x, s);
                     f(&x, &c)
                 }
             })
@@ -157,7 +157,7 @@ pub(crate) fn weight_rbin_op<'v>(
         lift_weight(&rhs_w)
             .and_then(|x| {
                 dsl(op_name, move || {
-                    let c = ew::fill(&x, s);
+                    let c = ew::scalar_beside(&x, s);
                     f(&c, &x)
                 })
             })
@@ -190,7 +190,7 @@ fn operand_value(like: &Value, v: Star<'_>, op: &str) -> anyhow::Result<Value> {
     match unpack_operand(v) {
         Some(Operand::Val(y)) => Ok(y),
         Some(Operand::Weight(w)) => dsl(op, || like.rec().weight_value(&w)),
-        Some(Operand::Scalar(s)) => dsl(op, || ew::fill(like, s)),
+        Some(Operand::Scalar(s)) => dsl(op, || ew::scalar_beside(like, s)),
         None => anyhow::bail!(
             "{op}: expected a value, weight, or number, got {}",
             v.get_type()
@@ -215,7 +215,7 @@ fn bin_op<'v>(
                 f(&x, &y)
             }
             Operand::Scalar(s) => {
-                let c = ew::fill(&x, s);
+                let c = ew::scalar_beside(&x, s);
                 f(&x, &c)
             }
         })
@@ -270,7 +270,7 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
         let x = held(*self);
         Some(
             dsl("add", move || {
-                let c = ew::fill(&x, s);
+                let c = ew::scalar_beside(&x, s);
                 ew::add(&c, &x)
             })
             .map(|y| heap.alloc(hold(y)))
@@ -303,7 +303,7 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
                     ew::mul(&x, &y)
                 }
                 Operand::Scalar(s) if x.dtype() == crate::Dtype::F32 => {
-                    let c = ew::fill(&x, s);
+                    let c = ew::scalar_beside(&x, s);
                     ew::mul(&x, &c)
                 }
                 Operand::Scalar(s) => x * s,
@@ -319,7 +319,7 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
         Some(
             dsl("mul", move || {
                 if x.dtype() == crate::Dtype::F32 {
-                    let c = ew::fill(&x, s);
+                    let c = ew::scalar_beside(&x, s);
                     ew::mul(&c, &x)
                 } else {
                     x * s
@@ -348,7 +348,7 @@ impl<'v> StarlarkValue<'v> for ValueHandle {
                     ew::div(&x, &y)
                 }
                 Operand::Scalar(s) => {
-                    let c = ew::fill(&x, s);
+                    let c = ew::scalar_beside(&x, s);
                     ew::div(&x, &c)
                 }
             };

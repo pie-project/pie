@@ -45,11 +45,15 @@ struct Model {
 
 impl Model {
     fn of(args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(args, token_id)
+        Self::find(&inferlet::meta::meta_value()?, args, token_id)
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+    fn find(
+        meta: &serde_json::Value,
+        args: &serde_json::Value,
+        id: impl Fn(&str) -> Option<u32>,
+    ) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -59,7 +63,7 @@ impl Model {
             })
         };
         Ok(Self {
-            format: Format::of_args(args)?,
+            format: Format::stated(meta, args)?,
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             marks: Marks::find(id)?,
         })
@@ -307,15 +311,15 @@ mod tests {
 
     #[test]
     fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let args = json!({"format": "inkling"});
+        let (meta, args) = (json!({"format": "inkling"}), json!({}));
         for lacks in [STOPS[0], template::MODEL, template::CALL] {
-            let Err(refused) = Model::find(&args, |t| (t != lacks).then_some(7)) else {
+            let Err(refused) = Model::find(&meta, &args, |t| (t != lacks).then_some(7)) else {
                 panic!("found");
             };
             assert!(refused.contains(lacks), "{refused}");
         }
-        assert!(Model::find(&args, |_| Some(7)).is_ok());
-        assert!(Model::find(&json!({"form": 1}), |_| Some(7)).is_err());
+        assert!(Model::find(&meta, &args, |_| Some(7)).is_ok());
+        assert!(Model::find(&meta, &json!({"form": 1}), |_| Some(7)).is_err());
     }
 
     #[test]

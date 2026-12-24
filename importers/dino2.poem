@@ -9,8 +9,8 @@ def read_hf(b, s, c, p):
     """`Dinov2Model` (`p` empty) or one under `dinov2.` (`p`)."""
     max_pos = 1 + c.grid_side * c.grid_side
     pw = p + "embeddings.patch_embeddings.projection.weight"
-    b.read_expr(s.stem.proj.w, src(pw).transmute(s.stem.proj.w.shape, stored(pw)))
-    b.read(s.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
+    b.read_expr(s.encoder.stem.proj.w, src(pw).transmute(s.encoder.stem.proj.w.shape, stored(pw)))
+    b.read(s.encoder.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
     enc = s.encoder
     b.read_expr(enc.cls_token, flattened(p + "embeddings.cls_token", [c.hidden]))
     if enc.register_tokens != None:

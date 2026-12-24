@@ -29,6 +29,9 @@ OutputDecl = _model.OutputDecl
 RowCount = _model.RowCount
 RowCount_Exact = _model.RowCount_Exact
 RowCount_Multiple = _model.RowCount_Multiple
+RowCount_PatchesPlus = _model.RowCount_PatchesPlus
+RowCount_Most = _model.RowCount_Most
+RowCount_MultipleUpTo = _model.RowCount_MultipleUpTo
 SwitchDecl = _model.SwitchDecl
 
 from .tokenizer import (  # noqa: F401 — re-exported, as the Rust `model` module does

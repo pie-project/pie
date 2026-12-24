@@ -73,11 +73,64 @@ pub fn freeze_others() -> Result<()> {
     Ok(())
 }
 
+/// What this process held of a device past its context when its latest
+/// load under a stated budget resolved its ceiling: its earlier loads'
+/// bytes, which lie outside this load's budget ([`freeze_charged`]).
+static EARLIER: std::sync::Mutex<Vec<(i32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Freezes, for a load under a stated budget, what this process holds of
+/// the bound device past `before` (its context and what binding it put
+/// down, [`before_loads`]): its earlier loads' bytes, outside the budget.
+/// Where the driver does not say what this process holds, nothing is
+/// frozen and [`charged`] answers nothing.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "each update of the list is one replace or push, never left half-made by a panic"
+)]
+pub fn freeze_charged(before: u64) -> Result<()> {
+    let device = bound()?;
+    let Ok(own) = held(device) else {
+        return Ok(());
+    };
+    let earlier = own.saturating_sub(before);
+    let mut frozen = EARLIER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match frozen.iter_mut().find(|(of, _)| *of == device) {
+        Some(entry) => entry.1 = earlier,
+        None => frozen.push((device, earlier)),
+    }
+    Ok(())
+}
+
+/// The bytes of the bound device the latest load under a stated budget has
+/// against it: what this process holds now, as the driver attributes it,
+/// less its earlier loads' ([`freeze_charged`]); its context is the
+/// budget's. `None` where nothing was frozen or the driver does not answer
+/// now: the room is then read off the card ([`in_use`]).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the list is only read here; an update is one replace or push"
+)]
+#[must_use]
+pub fn charged() -> Option<u64> {
+    let device = bound().ok()?;
+    let earlier = EARLIER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(of, _)| *of == device)
+        .map(|&(_, earlier)| earlier)?;
+    let own = held(device).ok()?;
+    Some(own.saturating_sub(earlier))
+}
+
 /// The bytes of the bound device a room reading counts in use: the card's
-/// (`total - free`), its other processes' counted as [`counted`] says
-/// against what they held when the ceiling was resolved ([`freeze_others`]).
-/// The card's own figure where nothing was frozen or the driver does not
-/// answer now.
+/// (`total - free`), less what its other processes put down since the
+/// ceiling was resolved ([`counted`], against [`freeze_others`]). The
+/// card's own figure where nothing was frozen or the driver does not answer
+/// now. A load under a stated budget reads its room by [`charged`] instead,
+/// no other process's figure in it.
 #[allow(
     clippy::disallowed_methods,
     reason = "the list is only read here; an update is one replace or push"
@@ -97,22 +150,15 @@ pub fn in_use(free: u64, total: u64) -> u64 {
     let (Some(frozen), Ok((_, others))) = (frozen, usage(device)) else {
         return card;
     };
-    counted(card, frozen, others, crate::device::card::budgeted())
+    counted(card, frozen, others)
 }
 
-/// Of the `card` bytes in use, what a room reading counts: those less what
-/// the other processes put down since the ceiling was resolved (they held
-/// `frozen` then, and `others` now). Under a stated budget (`budgeted`) what
-/// they gave back since is counted still: the ceiling is their `frozen`
-/// bytes and the budget, so the room is the budget less what this process
-/// holds, whoever comes and goes. With no budget the ceiling is the card,
-/// and what they gave back is the load's to take.
-fn counted(card: u64, frozen: u64, others: u64, budgeted: bool) -> u64 {
-    if budgeted {
-        card.saturating_sub(others).saturating_add(frozen)
-    } else {
-        card.saturating_sub(others.saturating_sub(frozen))
-    }
+/// Of the `card` bytes in use, what a room reading of the whole card counts:
+/// those less what the other processes put down since the ceiling was
+/// resolved (they held `frozen` then, and `others` now). What they gave
+/// back since is the load's to take.
+fn counted(card: u64, frozen: u64, others: u64) -> u64 {
+    card.saturating_sub(others.saturating_sub(frozen))
 }
 
 /// The bytes of the bound device in use, less what its other processes
@@ -363,26 +409,9 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    /// What a ceiling of the others' `frozen` bytes and `budget` leaves a
-    /// process holding `own` beside others who hold `others` by now.
-    fn room(budget: u64, frozen: u64, others: u64, own: u64) -> u64 {
-        (frozen + budget).saturating_sub(counted(own + others, frozen, others, true))
-    }
-
-    #[test]
-    fn a_budget_holds_whoever_frees_the_card() {
-        // Another process held 32371 MiB when the ceiling was resolved, and
-        // gave back all but 425 before the weights landed: a budget of 6 GiB
-        // read a room of 37 GiB.
-        let (budget, frozen, own) = (6144 * MIB, 32371 * MIB, 424 * MIB);
-        for others in [frozen, 425 * MIB, 0, frozen + 4096 * MIB] {
-            assert_eq!(room(budget, frozen, others, own), budget - own, "{others}");
-        }
-    }
-
     #[test]
     fn a_load_of_the_whole_card_takes_what_others_gave_back() {
-        let counted = |others| counted(MIB + others, 8 * MIB, others, false);
+        let counted = |others| counted(MIB + others, 8 * MIB, others);
         assert_eq!(counted(8 * MIB), 9 * MIB);
         assert_eq!(counted(2 * MIB), 3 * MIB, "given back");
         assert_eq!(counted(12 * MIB), 9 * MIB, "put down since");

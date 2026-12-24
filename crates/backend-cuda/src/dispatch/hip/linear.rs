@@ -1,6 +1,5 @@
 use crate::kernels_cuda::Tensor;
 use crate::kernels_cuda::linear;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 use poem_exec::{DispatchLinear, KernelError};
 use poem_ir::{Dtype, Linear, Operands, ValueId};
 
@@ -309,6 +308,10 @@ impl Run<'_> {
     /// A MoE router: the routes and their weights, and the routes grouped.
     fn linear_moe_route(&mut self, op: &Linear) -> Result<(), crate::kernels_cuda::Error> {
         match op {
+            // A pick limited to its best groups of experts no kernel here takes.
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::kernels_cuda::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 logits,
                 experts,
@@ -1125,14 +1128,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::matmul
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                 )
             }
@@ -1160,14 +1164,15 @@ impl Run<'_> {
                 } else {
                     linear::affine::lm_head
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                 )
             }

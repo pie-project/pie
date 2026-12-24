@@ -928,6 +928,8 @@ mod tests {
             [
                 ("conv.cells", HostKind::Table),
                 ("gather.split_cols", HostKind::Table),
+                // the computed positions copied over the rows not given them
+                ("elemwise.cast", HostKind::Table),
                 ("conv.patchify", HostKind::Rows),
                 ("conv.unpatchify", HostKind::Rows),
             ]

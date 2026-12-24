@@ -27,7 +27,7 @@ pub fn on(ordinal: i32) -> Option<String> {
     #[cfg(feature = "cuda")]
     {
         use cudarc::driver::sys as dr;
-        cudarc::driver::result::init().ok()?;
+        crate::kernels_cuda::jit::cache::driver_up()?;
         let mut device: dr::CUdevice = 0;
         let (mut major, mut minor, mut driver) = (0i32, 0i32, 0i32);
         // SAFETY: each call writes the one value it is handed.

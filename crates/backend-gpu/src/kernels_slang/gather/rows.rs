@@ -20,16 +20,22 @@ const ROWS: &str = "gather/rows.slang";
 const GROUP: u32 = 256;
 
 /// The words a `width`-wide row of `dtype` spans.
+/// `width` elements of `dtype` as the 4-byte words a row move moves: their
+/// bits, whatever they mean. A packed element (under a byte, or a block's)
+/// is refused, and so is a run of whole elements that is not whole words.
 fn words(op: &'static str, what: &str, dtype: Dtype, width: u32) -> Result<u32, Error> {
-    match dtype {
-        Dtype::Bf16 if width.is_multiple_of(2) => Ok(width / 2),
-        Dtype::Bf16 => Err(refuse(
+    let bits = match dtype.elem().map(|_| dtype.bits()) {
+        Some(bits @ (8 | 16 | 32 | 64)) => bits,
+        _ => return Err(Error::DtypeUnsupported { op, dtype }),
+    };
+    let bytes = u64::from(width) * bits / 8;
+    if !bytes.is_multiple_of(4) {
+        return Err(refuse(
             op,
-            format!("the {what} is {width} wide, and a bf16 row moves as whole words"),
-        )),
-        Dtype::F32 | Dtype::I32 => Ok(width),
-        other => Err(Error::DtypeUnsupported { op, dtype: other }),
+            format!("the {what} is {width} wide, and a {dtype} row moves as whole words"),
+        ));
     }
+    u32::try_from(bytes / 4).map_err(|_| refuse(op, format!("the {what} is past a u32 of words")))
 }
 
 fn grid(op: &'static str, words: u32, rows: u32) -> Result<Grid, Error> {
@@ -442,7 +448,6 @@ pub fn merge_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), 
 /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
 pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
     nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,
@@ -510,7 +515,6 @@ pub fn split_rows(
     right: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_rows";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => (), F32 => () });
     // Either half may be empty, the row it cuts not.
     nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(

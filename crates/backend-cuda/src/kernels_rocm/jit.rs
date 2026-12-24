@@ -2,7 +2,7 @@ pub mod abi;
 
 #[cfg(feature = "rocm")]
 pub mod cache;
-mod ctx;
+pub(crate) mod ctx;
 mod kernel;
 #[cfg(feature = "rocm")]
 mod launch;
@@ -126,3 +126,17 @@ macro_rules! dtype_dispatch {
 }
 
 pub(crate) use dtype_dispatch;
+
+/// The unsigned type a kernel that only moves elements moves `dtype`'s as,
+/// and its bytes: an element's bits, whatever they mean, so one kernel
+/// copies every whole element exactly. A packed element (under a byte, or a
+/// block's) is refused by name.
+pub(crate) fn moved(op: &'static str, dtype: dtype::Dtype) -> Result<(&'static str, u32), Error> {
+    match dtype.elem().map(|_| dtype.bits()) {
+        Some(8) => Ok(("::pie::u8", 1)),
+        Some(16) => Ok(("::pie::u16", 2)),
+        Some(32) => Ok(("::pie::u32", 4)),
+        Some(64) => Ok(("::pie::u64", 8)),
+        _ => Err(Error::DtypeUnsupported { op, dtype }),
+    }
+}

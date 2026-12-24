@@ -17,16 +17,14 @@ use tokio::sync::watch;
 
 use crate::session::Sessions;
 
-/// A client request's inline limit; a larger input goes as a blob
-/// reference.
-pub const MAX_CLIENT_FRAME_BYTES: usize = 7 * 1024 * 1024;
+/// What the client socket reads: as much as a link frame carries beside
+/// its envelope, the one bound a request crosses on its way to a worker (a
+/// launch's files travel in it whole).
+pub const MAX_CLIENT_FRAME_RECV_BYTES: usize = LINK_MAX_FRAME_BYTES - 1024 * 1024;
 
-/// What the client socket reads: past the request limit, so an oversized
-/// request is refused by name rather than cut off by the socket.
-pub const MAX_CLIENT_FRAME_RECV_BYTES: usize = MAX_CLIENT_FRAME_BYTES + 768 * 1024;
-
-// A request the socket reads fits, with its envelope, in one link frame.
-const _: () = assert!(MAX_CLIENT_FRAME_RECV_BYTES + 1024 * 1024 <= LINK_MAX_FRAME_BYTES);
+/// A client request's limit: short of what the socket reads, so an
+/// oversized request is refused by name rather than cut off by the socket.
+pub const MAX_CLIENT_FRAME_BYTES: usize = MAX_CLIENT_FRAME_RECV_BYTES - 768 * 1024;
 
 #[derive(Debug)]
 pub enum DispatchErr {

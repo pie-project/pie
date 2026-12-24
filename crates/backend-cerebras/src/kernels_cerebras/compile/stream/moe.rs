@@ -129,6 +129,7 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
         experts,
         top_k,
         score,
+        groups,
         routes,
         weights,
     }) = &trace.nodes[node as usize].op
@@ -137,6 +138,9 @@ pub fn group(trace: &Trace, node: u32, nodes: &[u32]) -> R<Group> {
     };
     if ids.is_some() || table.is_some() || hint.is_some() {
         return Err(refuse("by ids, a table or a hint"));
+    }
+    if groups.is_some() {
+        return Err(refuse("limited to its best groups"));
     }
     match score {
         RouteScore::Softmax if bias.is_none() => {}

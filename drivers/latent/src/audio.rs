@@ -1,0 +1,296 @@
+//! `/v1/audio/generations`: a prompt in, a WAV out, over a model whose
+//! latent decodes to a waveform (its meta's `audio`: sample rate and
+//! channels; its `latent`: the channels of a frame and the samples it
+//! covers, `temporal_compression`).
+//!
+//! The request (JSON): `prompt`; `negative_prompt` (by default the empty
+//! one, under guidance); `seconds`, the clip's length (by default 10);
+//! `seconds_start`, where in a longer piece it starts (0); `steps` and
+//! `guidance` (by default the model's `sampling`); `seed` (0); and
+//! `response_format`, `wav` (the default) or `pcm` (raw little-endian f32,
+//! interleaved).
+//!
+//! The latent is `ceil(seconds · rate / hop)` frames, one row each. The
+//! `denoise` reading is fired over every stream its model states, a lane
+//! each, the lanes of one prompt (and of its negative, under guidance) a
+//! group; each lane binds the inputs it states by name: `context` the
+//! prompt's `text` rows, `latents` the sample, `timestep`, and
+//! `seconds_start` / `seconds_total`, the request's. Its `velocity` is the
+//! latents lane's, stepped by the one denoise loop ([`crate::sampler`])
+//! with the solver the release states. The `vae.decode` reading turns the latent into `audio` rows,
+//! cut to the asked length.
+
+use compat::ApiError;
+use inferlet::frames::{AudioFormat, Pcm};
+use inferlet::latent::prelude::*;
+use serde_json::{Map, Value};
+
+use crate::{Failed, lane, on, sampler, sampling};
+
+/// The clip length a request that names none gets, in seconds.
+pub const DEFAULT_SECONDS: f32 = 10.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioRequest {
+    pub prompt: String,
+    pub negative_prompt: Option<String>,
+    pub seconds: f32,
+    pub seconds_start: f32,
+    pub steps: Option<u32>,
+    pub guidance: Option<f32>,
+    pub seed: u32,
+    pub raw: bool,
+}
+
+fn invalid(message: impl Into<String>, param: &str) -> ApiError {
+    ApiError::openai(message, Some(param))
+}
+
+fn number(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<f32>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(|x| Some(x as f32))
+            .ok_or_else(|| invalid(format!("`{key}` must be a number"), key)),
+    }
+}
+
+fn uint(body: &Map<String, Value>, key: &str) -> std::result::Result<Option<u32>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`{key}` must be a non-negative integer"), key)),
+    }
+}
+
+pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
+    let Some(body) = body.as_object() else {
+        return Err(ApiError::openai("the body must be a JSON object", None));
+    };
+    let text = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(format!("`{key}` must be a string"), key)),
+    };
+    let prompt = text("prompt")?
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
+    let seconds = number(body, "seconds")?.unwrap_or(DEFAULT_SECONDS);
+    if seconds <= 0.0 {
+        return Err(invalid("`seconds` must be more than 0", "seconds"));
+    }
+    let seconds_start = number(body, "seconds_start")?.unwrap_or(0.0);
+    if seconds_start < 0.0 {
+        return Err(invalid(
+            "`seconds_start` must be 0 or more",
+            "seconds_start",
+        ));
+    }
+    let raw = match text("response_format")?.as_deref() {
+        None | Some("wav") => false,
+        Some("pcm") => true,
+        Some(other) => {
+            return Err(invalid(
+                format!("`response_format` is `wav` or `pcm`, not `{other}`"),
+                "response_format",
+            ));
+        }
+    };
+    Ok(AudioRequest {
+        prompt,
+        negative_prompt: text("negative_prompt")?,
+        seconds,
+        seconds_start,
+        steps: uint(body, "steps")?,
+        guidance: number(body, "guidance")?,
+        seed: uint(body, "seed")?.unwrap_or(0),
+        raw,
+    })
+}
+
+/// The request's clip: its samples, interleaved, and the rate and channels
+/// they are at.
+pub struct Clip {
+    pub samples: Vec<f32>,
+    pub rate: u32,
+    pub channels: u32,
+}
+
+impl Clip {
+    /// The clip as the request asked it encoded, and its content type.
+    pub fn encoded(&self, raw: bool) -> Result<(Vec<u8>, &'static str)> {
+        let pcm = Pcm::from_f32(&self.samples, self.rate, self.channels)
+            .map_err(|why| format!("the decoded audio: {why:?}"))?;
+        Ok(if raw {
+            (pcm.encode(AudioFormat::RawF32).bytes(), "audio/pcm")
+        } else {
+            (pcm.encode(AudioFormat::Wav).bytes(), "audio/wav")
+        })
+    }
+}
+
+pub async fn generate(
+    req: &AudioRequest,
+    template: &PromptTemplate,
+) -> std::result::Result<Clip, Failed> {
+    let space = inferlet::model::latent()?.ok_or("this model states no latent space")?;
+    let audio = inferlet::model::audio()?
+        .ok_or("this model's latent decodes to no audio: its meta states no `audio`")?;
+    let stated = sampling()?;
+    let (stated_steps, stated_guidance) = (stated.steps, stated.guidance);
+    let steps = req
+        .steps
+        .or(stated_steps)
+        .ok_or_else(compat::images::steps_required)?;
+    let guidance = req.guidance.or(stated_guidance).unwrap_or(1.0);
+    let cfg = match space.guidance {
+        inferlet::model::Guidance::Embedded => false,
+        inferlet::model::Guidance::Cfg => guidance != 1.0,
+        inferlet::model::Guidance::Unguided if guidance == 1.0 => false,
+        inferlet::model::Guidance::Unguided => {
+            return Err(crate::unguided(guidance).into());
+        }
+    };
+
+    let (hop, c) = (space.temporal_compression.max(1), space.channels);
+    let wanted = (req.seconds * audio.sample_rate as f32).round().max(1.0) as u32;
+    let frames = wanted.div_ceil(hop);
+    // A clip past the frames the decoder states it reads a lane is the
+    // request's to fix: a 400 naming both, before any pass.
+    let vae = lane("vae.decode", "latents")?;
+    for input in vae.inputs.iter().filter(|i| i.name == "latents") {
+        if let Some(most) = input.rows.and_then(inferlet::model::RowCount::most)
+            && frames > most
+        {
+            return Err(invalid(
+                format!(
+                    "these `seconds` are {frames} latent frames; this model's `vae.decode` \
+                     reads at most {most}: ask for fewer `seconds`"
+                ),
+                "seconds",
+            )
+            .into());
+        }
+    }
+
+    if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
+        return Err(refused.into());
+    }
+    let sched = SamplingSchedule::of_model(steps, frames).await?;
+
+    // The denoiser's lanes, one a stream it states: the one reading
+    // `latents` denoises the clip's latent, `[frames, channels]`.
+    let streams = sampler::streams(|_, decl| {
+        Ok(decl
+            .inputs
+            .iter()
+            .any(|i| i.name == "latents")
+            .then(|| sampler::Sample {
+                input: "latents".into(),
+                shape: sampler::Shape::Rows([frames, c]),
+                velocity: "velocity".into(),
+            }))
+    })?;
+    let latents_at = streams
+        .iter()
+        .position(|s| s.sample.is_some())
+        .ok_or("`denoise` reads no `latents`")?;
+
+    // The prompt's text rows, and its negative's under guidance.
+    let pipe = Pipeline::new();
+    let mut texts = vec![req.prompt.as_str()];
+    if cfg {
+        texts.push(req.negative_prompt.as_deref().unwrap_or(""));
+    }
+    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    let denoised = sampler::denoise(
+        &pipe,
+        sampler::Denoise {
+            streams: &streams,
+            made: &made,
+            items: 1,
+            seed: req.seed,
+            sched: &sched,
+            cells: frames,
+            guidance,
+            cfg,
+            constants: vec![
+                ("seconds_start", req.seconds_start),
+                ("seconds_total", req.seconds_start + req.seconds),
+            ],
+            zeroed: Vec::new(),
+        },
+    )
+    .await?;
+    let x = denoised.samples[0][latents_at].ok_or("the clip's latent")?;
+
+    // The latent decoded: one clip of `frames` frames.
+    let decode = ForwardPass::new();
+    on(&decode, 0, "vae.decode", "latents")?;
+    let ws = WorkingSet::new();
+    if vae.state {
+        decode.state(&[&ws], StateGeometry::default())?;
+    }
+    let clip = Channel::new([frames, 1, 1, c], dtype::f32).queued();
+    decode.input(0, "latents", &clip)?;
+    decode.prologue(move || {
+        clip.put(reshape(x.read(), [frames, 1, 1, c]));
+    });
+    let rows = frames * hop;
+    let ch = audio.channels;
+    let wave = Channel::new([rows, ch], dtype::f32);
+    decode.epilogue(move || {
+        clip.take();
+        wave.put(intrinsics::output_rows(0, "audio", rows));
+    });
+    decode.submit(&pipe)?;
+    let mut samples: Vec<f32> = wave.take_host().await?;
+    pipe.close();
+    samples.truncate((wanted * ch) as usize);
+    Ok(Clip {
+        samples,
+        rate: audio.sample_rate,
+        channels: ch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_request_names_its_prompt_and_may_name_its_length() {
+        let req = parse(&json!({"prompt": "rain", "seconds": 5, "steps": 50})).unwrap();
+        assert_eq!(req.prompt, "rain");
+        assert_eq!(req.seconds, 5.0);
+        assert_eq!(req.seconds_start, 0.0);
+        assert_eq!(req.steps, Some(50));
+        assert!(!req.raw);
+        assert_eq!(
+            parse(&json!({"prompt": "rain"})).unwrap().seconds,
+            DEFAULT_SECONDS
+        );
+        for (body, param) in [
+            (json!({}), "prompt"),
+            (json!({"prompt": "rain", "seconds": 0}), "seconds"),
+            (
+                json!({"prompt": "rain", "seconds_start": -1}),
+                "seconds_start",
+            ),
+            (
+                json!({"prompt": "rain", "response_format": "mp3"}),
+                "response_format",
+            ),
+        ] {
+            let why = format!("{:?}", parse(&body).unwrap_err());
+            assert!(why.contains(param), "{body}: {why}");
+        }
+    }
+}

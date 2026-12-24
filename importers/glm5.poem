@@ -7,7 +7,7 @@
 # path of its field in the model's state.
 
 load("../models/glm5.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "kept", "land", "read_tensor", "read_weight", "notes_leaf", "told")
 load("./lib/rope.poem", "turns_at")
 
 def named(a, at):
@@ -57,13 +57,14 @@ def read_moe(b, at, f, part = None):
     for w, leaf in [(f.shared.gate, "gate_proj"), (f.shared.up, "up_proj"), (f.shared.down, "down_proj")]:
         read_weight(b, w, at("mlp.shared_experts.{}.weight".format(leaf)), quantized = "widen", part = part)
 
-def read_mtp(b, s, hidden):
-    """GLM-5.3's draft head, the layer after the last, as the part `mtp`:
-    its fused `eh_proj` dequantized and cut in two."""
+def read_mtp(b, s, hidden, cut):
+    """GLM-5.3's draft head, the layer after the release's last, as the part
+    `mtp`: its fused `eh_proj` dequantized and cut in two."""
     if not hasattr(s, "mtp"):
         return
     m = s.mtp
-    at = lambda tail: "model.layers.{}.{}".format(len(s.layers), tail)
+    draft = layer_after(lambda i, leaf: "model.layers.{}.{}".format(i, leaf), "eh_proj.weight", len(s.layers), cut)
+    at = lambda tail: "model.layers.{}.{}".format(draft, tail)
     t = lambda w, name: read_tensor(b, w, at(name), part = "mtp")
     t(m.pre_fc.embedding.w if m != None else None, "enorm.weight")
     t(m.pre_fc.hidden.w if m != None else None, "hnorm.weight")
@@ -87,7 +88,7 @@ def read_mtp(b, s, hidden):
     read_moe(b, at, m.mlp, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 
-def read(b, s):
+def read(b, s, cut):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
@@ -104,7 +105,7 @@ def read(b, s):
             read_weight(b, f.gate, at("mlp.gate_proj.weight"), quantized = "widen")
             read_weight(b, f.up, at("mlp.up_proj.weight"), quantized = "widen")
             read_weight(b, f.down, at("mlp.down_proj.weight"), quantized = "widen")
-    read_mtp(b, s, s.final_norm.w.shape[0])
+    read_mtp(b, s, s.final_norm.w.shape[0], cut)
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
@@ -119,5 +120,5 @@ def checkpoints(b, s, m):
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
         # at GLM-5.3's extents: the configuration tells them.
         states = turns_at(c.theta),
-        extra = read,
+        extra = lambda b, s: read(b, s, cuts_layers(m)),
     )]

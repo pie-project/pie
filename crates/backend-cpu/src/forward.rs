@@ -9,8 +9,8 @@
 //! A stream step ([`Forward::stream`]) runs several lanes at once, each its own
 //! request word: a diffusion transformer's denoise, its lanes attending each other.
 //!
-//! Each value is f32 on the host, rounded to bf16 where the trace types it
-//! so (an [`Forward::exact`] forward keeps it f32). A row's result depends only on that row (and, in attention, on its
+//! Each value is f32 on the host, rounded to bf16 or f16 where the trace
+//! types it so (an [`Forward::exact`] forward keeps it f32). A row's result depends only on that row (and, in attention, on its
 //! lane's earlier rows), never on which other rows a step or a rank holds:
 //! one rank holding every expert and `N` ranks holding a part each answer
 //! the same bits, which is what [`Forward`] is for.
@@ -32,13 +32,15 @@ use std::sync::Arc;
 use engine::placement::Placement;
 use poem_ir::{
     Attn, Binding, Collective, Def, Dim, Dtype, Elemwise, Gather, GeomKind, Guard, Linear,
-    Operands, Operation, RegionRead, RouteScore, RuntimeInput, Split, Ssm, Trace, Turn, Ty,
-    ValueId,
+    Operands, Operation, RegionRead, RouteGroups, RouteScore, RuntimeInput, Split, Ssm, Trace,
+    Turn, Ty, ValueId,
 };
+use poem_loop::skeleton::round_f16;
 
 pub use crate::exchange::{Exchange, MeshComm, P2pPayload, Post};
 pub use stream::{Captured, StreamLane, StreamStep};
 
+mod par;
 mod stream;
 
 /// A value as the forward holds it: rows of `width` elements.
@@ -98,6 +100,106 @@ struct Lane {
     v: Vec<Option<Vec<f32>>>,
     /// A short conv's state (`ssm.short_conv`): its last rows, oldest first.
     hist: Vec<f32>,
+}
+
+/// The bytes one fire of `compiled` under `budgets` holds on the host as
+/// this forward runs it: every value a node of any class makes (and every
+/// input and merge), each held whole until the fire ends and each element
+/// four bytes (an `f32`, or an `i32`), at the fire's ceilings. A stream
+/// step holds the values of each word its lanes run at once, so every
+/// class's values count. A width the context sizes counts at `context`
+/// rows of `page_size`-row pages. Weights are shared, so they are not
+/// counted.
+#[must_use]
+pub fn held_bytes(
+    trace: &Trace,
+    compiled: &poem_compiler::CompiledModel,
+    budgets: &poem_compiler::Budgets,
+    context: u32,
+    page_size: u32,
+) -> u64 {
+    let table = &compiled.classes;
+    let fire = poem_compiler::FireRows::ceilings(budgets);
+    let rows = poem_compiler::arena::value_rows(trace, table, &compiled.voxel_growth);
+    let made = |decl: &poem_ir::ValueDecl| match &decl.def {
+        Def::Op(node) => {
+            (table.node_mask.get(*node as usize)).is_none_or(|set| set.iter().next().is_some())
+        }
+        Def::Input(_) | Def::Merge(_) => true,
+        _ => false,
+    };
+    (trace.values.iter().zip(rows))
+        .filter(|(decl, _)| made(decl))
+        .map(|(decl, rows)| {
+            let (Some(rows), Ty::Tensor { shape, .. }) = (rows, &decl.ty) else {
+                return 0;
+            };
+            let width: u64 = (shape.iter().skip(1))
+                .map(|dim| match *dim {
+                    Dim::Const(n) => n,
+                    Dim::ContextTimes(k) => u64::from(context).saturating_mul(u64::from(k)),
+                    Dim::ContextPages => u64::from(context.div_ceil(page_size.max(1))),
+                    other => poem_compiler::RowExpr::of(other).at(fire),
+                })
+                .fold(1u64, u64::saturating_mul);
+            rows.at(fire).saturating_mul(width).saturating_mul(4)
+        })
+        .fold(0u64, u64::saturating_add)
+}
+
+/// The bytes one position of a kv row costs a slot's forward beyond its
+/// values: an `Option<Vec<f32>>` and the allocation behind it.
+const POSITION_OVERHEAD: u64 = std::mem::size_of::<Option<Vec<f32>>>() as u64 + 16;
+
+/// The bytes one sequence of `context` rows holds on the host, both of its
+/// copies: the slot's forward (each kv plane's row an `f32` vector a
+/// position, each recurrent state's slab `f32`) and the engine's page
+/// store (each page as [`Forward::export_kv_page`] encodes it, in the
+/// layout of `page_size`-row pages the trace's caches make).
+#[must_use]
+pub fn sequence_bytes(trace: &Trace, context: u32, page_size: u32) -> u64 {
+    let forward: u64 = (trace.caches.iter())
+        .map(|row| match row {
+            poem_ir::CacheRow::Kv { planes, .. } => (planes.iter())
+                .map(|&width| width.saturating_mul(4).saturating_add(POSITION_OVERHEAD))
+                .fold(0u64, u64::saturating_add)
+                .saturating_mul(u64::from(context)),
+            poem_ir::CacheRow::State { slab, .. } => slab.iter().product::<u64>().saturating_mul(4),
+        })
+        .fold(0u64, u64::saturating_add);
+    let page_size = page_size.max(1);
+    let layout = engine::wire::shard_layout_from_trace(
+        trace,
+        engine::wire::ShardCoord::default(),
+        page_size,
+    );
+    let pages = u64::from(context.div_ceil(page_size));
+    forward.saturating_add(pages.saturating_mul(exported_page_bytes(&layout)))
+}
+
+/// The bytes [`Forward::export_kv_page`] writes for one page of `layout`.
+#[must_use]
+pub fn exported_page_bytes(layout: &state::ShardLayout) -> u64 {
+    (layout.layers.iter())
+        .map(|layer| {
+            let bits = match layer.encoding {
+                state::ElementEncoding::Dense { dtype_bits } => dtype_bits,
+                state::ElementEncoding::BlockScaled(_) => 16,
+            };
+            match layer.kind {
+                state::LayerKind::Recurrent { state_bytes } => state_bytes,
+                state::LayerKind::FullKv
+                | state::LayerKind::WindowedKv { .. }
+                | state::LayerKind::Latent { .. } => {
+                    u64::from(layer.planes)
+                        * u64::from(layer.heads.local_heads())
+                        * u64::from(layer.head_dim)
+                        * u64::from(layout.page_tokens)
+                        * u64::from((bits / 8).max(1))
+                }
+            }
+        })
+        .sum()
 }
 
 /// A layer's placement: the dispatch's table (`stride` i32 an expert) and
@@ -178,7 +280,7 @@ pub struct Forward {
     /// Values consumed directly by `Collective::AllReduce`: keep full f32
     /// partial sums until after reduction so TP=N matches TP=1 bf16 rounding.
     pre_allreduce: Vec<bool>,
-    /// Whether every value is held at f32, bf16-typed or not ([`Forward::exact`]).
+    /// Whether every value is held at f32, bf16- or f16-typed or not ([`Forward::exact`]).
     exact: bool,
 }
 
@@ -211,6 +313,32 @@ pub(crate) fn laid(layout: poem_ir::ParamLayout, v: Vec<f32>) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Every expert outside the `g.kept` best of `g.count` equal groups, a group
+/// scored by its two best keys, set below any pick.
+fn keep_best_groups(keyed: &mut [f32], g: RouteGroups) {
+    let size = keyed.len() / g.count as usize;
+    let score = |group: &[f32]| {
+        let (mut a, mut b) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &v in group {
+            if v > a {
+                (a, b) = (v, a);
+            } else if v > b {
+                b = v;
+            }
+        }
+        a + b
+    };
+    let scores: Vec<f32> = keyed.chunks(size).map(score).collect();
+    for (at, group) in keyed.chunks_mut(size).enumerate() {
+        let ahead = (scores.iter().enumerate())
+            .filter(|&(i, &s)| s > scores[at] || (s == scores[at] && i < at))
+            .count();
+        if ahead >= g.kept as usize {
+            group.fill(f32::NEG_INFINITY);
+        }
+    }
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -626,9 +754,11 @@ impl Forward {
                     v.len()
                 ));
             }
-            // A plane declared f32 is read at f32; any other at bf16.
+            // A plane declared f32 is read at f32, one declared f16 at f16;
+            // any other at bf16.
             let v = match param.dtype {
                 Dtype::F32 => v,
+                Dtype::F16 => v.into_iter().map(round_f16).collect(),
                 _ => v.into_iter().map(bf16).collect(),
             };
             weights[id] = Some(Held::Floats {
@@ -801,10 +931,10 @@ impl Forward {
                 }
             };
             let width: usize = bank.shape.iter().product::<u64>() as usize;
-            let quantized: Vec<f32> = if bank.dtype == Dtype::Bf16 {
-                local.into_iter().map(bf16).collect()
-            } else {
-                local
+            let quantized: Vec<f32> = match bank.dtype {
+                Dtype::Bf16 => local.into_iter().map(bf16).collect(),
+                Dtype::F16 => local.into_iter().map(round_f16).collect(),
+                _ => local,
             };
             let (cur_rows, mut buf) = match self.weights[id].take() {
                 Some(Held::Floats { rows, v, .. }) => (rows, (*v).clone()),
@@ -857,7 +987,9 @@ impl Forward {
                     width: 1,
                     v: tokens.iter().map(|&t| t as i32).collect(),
                 },
-                Def::Input(RuntimeInput::Positions) => Held::Ints {
+                // (a text row's last key is its own; the runtime refuses this
+                // backend the pictures that read further)
+                Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => Held::Ints {
                     rows: n,
                     width: 1,
                     v: positions.clone(),
@@ -892,7 +1024,27 @@ impl Forward {
                 Def::Input(RuntimeInput::Mask | RuntimeInput::Geometry { .. }) | Def::Cache(_) => {
                     Held::Opaque
                 }
-                Def::Input(other) => return Err(format!("no input {other:?} here")),
+                // another reading's input (a tower's pixels beside a text
+                // reading) is left unbound: no node the word runs reads it
+                Def::Input(other) => {
+                    let me = poem_ir::ValueId(id as u32);
+                    let mut ins = Vec::new();
+                    let read = self.trace.nodes.iter().any(|node| {
+                        ins.clear();
+                        poem_ir::Operands::inputs(&node.op, &mut ins);
+                        node.guard.holds(word) && ins.contains(&me)
+                    }) || self.trace.values.iter().any(|decl| match &decl.def {
+                        // (a merge's arm the word takes reads it too)
+                        Def::Merge(arms) => arms
+                            .iter()
+                            .any(|(arm, guard)| *arm == me && guard.holds(word)),
+                        _ => false,
+                    });
+                    if read {
+                        return Err(format!("no input {other:?} here"));
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             vals[id] = Some(held);
@@ -1097,7 +1249,9 @@ impl Run<'_> {
     }
 
     /// Lands `v` (`rows` of the value's width) as value `id`, rounded to
-    /// bf16 where the trace types it so.
+    /// bf16 or f16 where the trace types it so: an f16 value is computed in
+    /// f32 and rounded once as it lands, as torch's half ops compute in their
+    /// f32 opmath and round their result.
     fn put(&mut self, id: ValueId, rows: usize, v: Vec<f32>) -> Result<(), String> {
         let ty = &self.trace.values[id.0 as usize].ty;
         let width = v.len().checked_div(rows).unwrap_or_else(|| width(ty));
@@ -1117,6 +1271,9 @@ impl Run<'_> {
             Ty::Tensor {
                 dtype: Dtype::Bf16, ..
             } if !keep_f32 && !self.exact => v.into_iter().map(bf16).collect(),
+            Ty::Tensor {
+                dtype: Dtype::F16, ..
+            } if !keep_f32 && !self.exact => v.into_iter().map(round_f16).collect(),
             _ => v,
         };
         self.vals[id.0 as usize] = Some(Held::Floats {
@@ -1534,8 +1691,17 @@ impl Run<'_> {
         let group = heads / kv_heads.max(1);
         let mut out = vec![0.0; q.rows * q.width];
         let mut lses = vec![0.0; q.rows * heads];
-        for t in 0..q.rows {
-            let p = self.positions[t] as usize;
+        let (streamed, positions) = (self.rows.is_some(), &self.positions);
+        // each query row on its own, over the host's cores
+        let row = |t: usize, out: &mut [f32], lses: &mut [f32]| -> Result<(), String> {
+            // (a stream step's row of a lane the attention's guard keeps from is NaN: it reads
+            // no key, and stays NaN)
+            if streamed && q.row(t).iter().any(|x| x.is_nan()) {
+                out.fill(f32::NAN);
+                lses.fill(f32::NAN);
+                return Ok(());
+            }
+            let p = positions[t] as usize;
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
@@ -1577,7 +1743,7 @@ impl Run<'_> {
                 }
                 let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
-                let row = &mut out[t * q.width + h * hd..][..hd];
+                let row = &mut out[h * hd..][..hd];
                 for (i, s) in scores.iter().enumerate() {
                     let at = first + i;
                     if *s == f32::NEG_INFINITY {
@@ -1589,9 +1755,18 @@ impl Run<'_> {
                         *o += w * v;
                     }
                 }
-                lses[t * heads + h] = max + sum.ln();
+                lses[h] = max + sum.ln();
             }
-        }
+            Ok(())
+        };
+        par::try_rows2(
+            &mut out,
+            q.width,
+            &mut lses,
+            heads,
+            2 * q.width * self.positions.iter().max().map_or(1, |&p| p as usize + 1),
+            row,
+        )?;
         let rows = q.rows;
         self.put(o, rows, out)?;
         if let Some(lse) = lse {
@@ -1703,10 +1878,14 @@ impl Run<'_> {
             } => {
                 // (a stated table: pair i turns at position * inv_freq[i], its cos and sin
                 // scaled by mscale, as the CUDA rope does)
+                // Pair i is elements (i, i + span) of a head, or (2i, 2i + 1)
+                // interleaved; it turns at `theta^(-i / span)` either way.
                 let hd = head_dim as usize;
-                let (pairs, span) = match turn {
-                    Turn::Partial { rotary_dim, span } => (rotary_dim as usize / 2, span as usize),
-                    Turn::Full { interleaved: false } => (hd / 2, hd / 2),
+                let (pairs, span, interleaved) = match turn {
+                    Turn::Partial { rotary_dim, span } => {
+                        (rotary_dim as usize / 2, span as usize, false)
+                    }
+                    Turn::Full { interleaved } => (hd / 2, hd / 2, interleaved),
                     other => return Err(format!("a rotary turn {other:?}")),
                 };
                 let pos = self.ints(positions)?.v.to_vec();
@@ -1724,9 +1903,14 @@ impl Run<'_> {
                                 };
                                 let (sin, cos) = (p as f32 * inv).sin_cos();
                                 let (sin, cos) = (sin * m, cos * m);
-                                let (a, b) = (v[at + i], v[at + i + span]);
-                                v[at + i] = a * cos - b * sin;
-                                v[at + i + span] = b * cos + a * sin;
+                                let (ia, ib) = if interleaved {
+                                    (at + 2 * i, at + 2 * i + 1)
+                                } else {
+                                    (at + i, at + i + span)
+                                };
+                                let (a, b) = (v[ia], v[ib]);
+                                v[ia] = a * cos - b * sin;
+                                v[ib] = b * cos + a * sin;
                             }
                         }
                     }
@@ -1908,6 +2092,56 @@ impl Run<'_> {
                 let rows = ids.rows;
                 self.put(y, rows, out)
             }
+            // Each row the sum of its taps' table rows, each times its
+            // weight; a tap past the table is refused.
+            Gather::Embed {
+                ids,
+                weights: Some(weights),
+                table,
+                scales: None,
+                vocab,
+                concat: false,
+                y,
+            } => {
+                let ids_id = ids;
+                let (ids, weights) = (self.ints(ids)?, self.floats(weights)?);
+                let table = self.floats(table)?;
+                if (ids.rows, ids.width) != (weights.rows, weights.width) {
+                    return Err(format!(
+                        "{} x {} taps and {} x {} weights; every tap is weighted",
+                        ids.rows, ids.width, weights.rows, weights.width
+                    ));
+                }
+                if table.rows < vocab as usize {
+                    return Err(format!(
+                        "a weighted gather reads a whole table of {vocab} rows, and this one \
+                         holds {}",
+                        table.rows
+                    ));
+                }
+                let mut out = vec![0.0f32; ids.rows * table.width];
+                for (r, row) in out.chunks_mut(table.width.max(1)).enumerate() {
+                    for t in 0..ids.width {
+                        let raw = ids.v[r * ids.width + t];
+                        let at = usize::try_from(raw)
+                            .ok()
+                            .filter(|&at| at < vocab as usize)
+                            .ok_or_else(|| {
+                                format!(
+                                    "a weighted gather's taps (value {}) read id {raw} at row \
+                                     {r}, past the table's {vocab} rows",
+                                    ids_id.0
+                                )
+                            })?;
+                        let w = weights.v[r * weights.width + t];
+                        for (o, v) in row.iter_mut().zip(table.row(at)) {
+                            *o += w * v;
+                        }
+                    }
+                }
+                let rows = ids.rows;
+                self.put(y, rows, out)
+            }
             Gather::Rows { x, rows, y } => {
                 let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
                 let mut out = Vec::with_capacity(picks.rows * xs.width);
@@ -1945,24 +2179,18 @@ impl Run<'_> {
                     .get(y.0 as usize)
                     .copied()
                     .unwrap_or(false);
-                let rows = a.rows;
+                let (rows, n) = (a.rows, w.rows);
+                // each product of a row by a weight row on its own, over the host's cores
+                let product = |at: usize| dot_f64(a.row(at / n), w.row(at % n));
                 if keep_f64 {
-                    let mut out64 = Vec::with_capacity(rows * w.rows);
-                    let mut out32 = Vec::with_capacity(rows * w.rows);
-                    for t in 0..rows {
-                        for o in 0..w.rows {
-                            let s = dot_f64(a.row(t), w.row(o));
-                            out64.push(s);
-                            out32.push(s as f32);
-                        }
-                    }
+                    let mut out64 = vec![0.0f64; rows * n];
+                    par::each(&mut out64, a.width, |at, o| *o = product(at));
+                    let out32 = out64.iter().map(|&s| s as f32).collect();
                     self.f64_partials.insert(y, out64);
                     self.put(y, rows, out32)
                 } else {
-                    let mut out = Vec::with_capacity(rows * w.rows);
-                    for t in 0..rows {
-                        out.extend((0..w.rows).map(|o| dot(a.row(t), w.row(o))));
-                    }
+                    let mut out = vec![0.0f32; rows * n];
+                    par::each(&mut out, a.width, |at, o| *o = product(at) as f32);
                     self.put(y, rows, out)
                 }
             }
@@ -2089,6 +2317,7 @@ impl Run<'_> {
                 experts,
                 top_k,
                 score: RouteScore::Softmax,
+                groups: None,
                 routes,
                 weights,
             } => {
@@ -2119,8 +2348,9 @@ impl Run<'_> {
                 self.put_ints(routes, rows, k, picks);
                 self.put(weights, rows, ws)
             }
-            // Sigmoid scores, the pick by them plus the bias where given, the
-            // picked scores the weights (renormalized where stated), scaled.
+            // Sigmoid scores, the pick by them plus the bias where given (from
+            // the best groups only, where limited), the picked scores the
+            // weights (renormalized where stated), scaled.
             Linear::MoeRoute {
                 ids: None,
                 table: None,
@@ -2135,6 +2365,7 @@ impl Run<'_> {
                         renormalize,
                         scaling,
                     },
+                groups,
                 routes,
                 weights,
             } => {
@@ -2147,6 +2378,9 @@ impl Run<'_> {
                     let mut keyed: Vec<f32> = (scores.iter().enumerate())
                         .map(|(i, s)| s + bias.as_ref().map_or(0.0, |b| b[i]))
                         .collect();
+                    if let Some(g) = groups {
+                        keep_best_groups(&mut keyed, g);
+                    }
                     let mut best = Vec::with_capacity(k);
                     for _ in 0..k {
                         let (at, _) = (keyed.iter().copied().enumerate()).fold(
@@ -2187,6 +2421,7 @@ impl Run<'_> {
                 experts,
                 top_k,
                 score: RouteScore::SigmoidSink { sink, scaling },
+                groups: None,
                 routes,
                 weights,
             } => {
@@ -2616,6 +2851,8 @@ mod tests {
             cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: Vec::new(),
         };
         let w = 8u64;

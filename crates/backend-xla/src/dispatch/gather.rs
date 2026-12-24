@@ -368,7 +368,7 @@ impl Run<'_> {
                 lanes,
                 y,
             } => crate::lower::lower(self.ctx(), |l| {
-                let x_v = l.read(self.tensor(*x))?;
+                let x_v = l.read(self.uncut(*x))?;
                 let csr_v = l.read(self.tensor(*csr))?;
                 let groups_v = l.read(self.tensor(*groups))?;
                 let lanes_v = l.read(self.tensor(*lanes))?;

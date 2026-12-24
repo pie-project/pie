@@ -60,6 +60,12 @@ pub fn holds(
 /// growth counts it. The cache rows are then
 /// what the bodies leave, as on a load that reads their measured figure,
 /// and a first boot holds the weights a later one does.
+///
+/// Where the card holds both, the claim is no less than `seated` either:
+/// the working set's bytes and the weights' added are not what backing
+/// their chunks grows the range by (the activation's span ahead of them,
+/// whole pages), and a working set of a few chunks (a model of no kv rows)
+/// leaves the fit a chunk short of the weights and the one past them.
 pub(super) fn claim(
     need: u64,
     weights: u64,
@@ -68,12 +74,40 @@ pub(super) fn claim(
     programs: u64,
     bodies: u64,
 ) -> u64 {
-    let whole = need.saturating_add(weights);
-    match seated.map(|seated| seated.max(need)) {
+    let seated = seated.map(|seated| seated.max(need));
+    let bytes = need.saturating_add(weights);
+    let whole = bytes.max(seated.unwrap_or(0));
+    match seated {
         _ if live >= whole.saturating_add(programs) => whole,
+        // A card between their bytes and that backing still claims their
+        // bytes: the pool is a weights' size wider, whether it seats them.
+        _ if live >= bytes.saturating_add(programs) => bytes,
         Some(seated) if bodies == MEASURING && live >= seated.saturating_add(programs) => seated,
         _ => need,
     }
+}
+
+/// The bytes `chunks` chunks of `chunk` bytes take backed: the last map
+/// unit of `unit` bytes whole.
+fn backed(chunks: u64, chunk: u64, unit: u64) -> u64 {
+    let unit = unit.max(1);
+    chunks
+        .saturating_mul(chunk)
+        .div_ceil(unit)
+        .saturating_mul(unit)
+}
+
+/// What the pool's `weight_chunks` grow its claim by beside a working set
+/// of `least` chunks: the backing of both together, in whole map units,
+/// past the working set's own. Their bytes alone, added to a working set
+/// already rounded up to a map unit, are lost again where the room is
+/// rounded down to whole map units: a pool of no kv rows, whose working set
+/// is its first chunks, then fits no chunk past them for its weights, and
+/// streams a table it would hold.
+pub(super) fn weights_claim(least: u32, weight_chunks: u64, chunk: u64, unit: u64) -> u64 {
+    let least = u64::from(least);
+    backed(least.saturating_add(weight_chunks), chunk, unit)
+        .saturating_sub(backed(least, chunk, unit))
 }
 
 /// What the card has left to grow the pool's range by, in whole pages of
@@ -81,6 +115,36 @@ pub(super) fn claim(
 /// (`unbacked`) and what is `held` beside the pool, counted once.
 pub(super) fn growth_room(free: u64, unbacked: u64, held: u64, page: u64) -> u64 {
     free.saturating_sub(unbacked.saturating_add(held)) / page.max(1)
+}
+
+/// The most chunks from `least` up to `most` whose backing grows the range
+/// by no more than `have` pages of `page` bytes, a chunk taking `chunk`
+/// bytes; `least` where none does. Stepped down by the bytes it is over,
+/// then back up a chunk at a time: a range backs whole map units, so the
+/// step can pass chunks that share a unit already backed, and grow it by
+/// nothing.
+pub(super) fn most_grown(
+    least: u32,
+    most: u32,
+    have: u64,
+    page: u64,
+    chunk: u64,
+    growth: impl Fn(u32) -> Result<u64>,
+) -> Result<u32> {
+    let mut fitted = most;
+    while fitted > least {
+        let grows = growth(fitted)?;
+        if grows <= have {
+            break;
+        }
+        let over = (grows - have).saturating_mul(page).div_ceil(chunk);
+        fitted = fitted.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
+    }
+    let mut fitted = fitted.max(least);
+    while fitted < most && growth(fitted + 1)? <= have {
+        fitted += 1;
+    }
+    Ok(fitted)
 }
 
 /// What a pool takes of the card's room (`live`: free bytes and what the
@@ -372,9 +436,30 @@ pub fn load_ceiling(allowance: engine::Allowance, latch: bool) -> Result<u64> {
     let own = crate::device::own::before_loads(latch)?.unwrap_or(0);
     let held = (total - free).saturating_sub(own);
     // The load's ceiling: what the other holders hold is frozen with it, so
-    // the room read against it later is this process's own past it.
+    // the room read against it later is this process's own past it. Under
+    // a stated budget what this process holds is frozen instead: the room
+    // is then the budget less what the load puts down, whoever else comes
+    // and goes (`elastic::budget_room`).
     if latch {
         crate::device::own::freeze_others()?;
+        if let Some(budget) = allowance.budget {
+            crate::device::own::freeze_charged(own)?;
+            let room = free.saturating_sub(elastic::safety_floor_bytes());
+            if room < budget.saturating_sub(own) {
+                let mib = |bytes: u64| bytes >> 20;
+                tracing::warn!(
+                    "`[engine.memory] budget_device` states {} MiB, and the card has {} MiB free \
+                     past the driver's {} MiB floor as the load begins: {} MiB of its {} MiB are \
+                     held by other processes (or by one still giving its memory back). The load \
+                     takes what is free when it reads the room, up to the budget",
+                    mib(budget),
+                    mib(room),
+                    mib(elastic::safety_floor_bytes()),
+                    mib(held),
+                    mib(total),
+                );
+            }
+        }
     }
     Ok(elastic::ceiling_of(total, held, allowance))
 }
@@ -399,11 +484,11 @@ impl Pools {
 
     /// The bytes `chunks` chunks take backed: the last map unit whole.
     pub(crate) fn chunk_bytes(&self, chunks: u32) -> u64 {
-        let unit = self.chunks.map_unit().max(1);
-        u64::from(chunks)
-            .saturating_mul(self.chunks.layout().chunk_bytes)
-            .div_ceil(unit)
-            .saturating_mul(unit)
+        backed(
+            u64::from(chunks),
+            self.chunks.layout().chunk_bytes,
+            self.chunks.map_unit(),
+        )
     }
 
     #[must_use]
@@ -450,9 +535,7 @@ impl Pools {
     /// whole, as the fit counts them.
     pub(super) fn pages_within(&self, chunks: u32) -> u64 {
         let layout = self.chunks.layout();
-        let weights =
-            u32::try_from(self.weight_pool_bytes() / layout.chunk_bytes.max(1)).unwrap_or(u32::MAX);
-        let kv_chunks = chunks.saturating_sub(if weights <= chunks { weights } else { 0 });
+        let kv_chunks = chunks.saturating_sub(self.weights_within(chunks));
         pages_in(layout, &self.paging, kv_chunks, 0, 1, self.ceiling)
     }
 
@@ -595,16 +678,16 @@ impl Pools {
         // bodies are held out of what is left after the weights, so their
         // allowance never turns weights that fit into weights that stream.
         // A card short of that streams them (the runtime's call).
-        let claim = stated.or(self.budget).unwrap_or_else(|| {
-            claim(
-                need,
-                self.weight_pool_bytes(),
-                seated,
-                live,
-                programs,
-                bodies,
-            )
-        });
+        let chunk = self.chunks.layout().chunk_bytes;
+        let weights = weights_claim(
+            least,
+            self.weight_pool_bytes() / chunk.max(1),
+            chunk,
+            self.chunks.map_unit(),
+        );
+        let claim = stated
+            .or(self.budget)
+            .unwrap_or_else(|| claim(need, weights, seated, live, programs, bodies));
         let (bodies, programs) = holds(claim, live, bodies, programs)?;
         let room = live.saturating_sub(programs.saturating_add(bodies));
         // Whole map units of the room, in whole chunks, of the range's.
@@ -768,13 +851,14 @@ impl Pools {
         };
         // What backing the chunks a held load's weights seat in takes of
         // the card, counted as the growth below counts it: the pool's first
-        // chunk, which seats none, the weights' and one past them
+        // chunk, which seats none, the weights' and the widest fire's rows'
         // ([`Pools::preseat_plan`]). A range that cannot grow to them has
         // none, and the weights stream.
         let weight_seats = self.weight_pool_bytes() / chunk.max(1);
         let seated = (weight_seats > 0)
             .then(|| {
-                let chunks = u32::try_from(weight_seats + 2).ok()?;
+                let beside = u64::from(self.fire_chunks().max(1));
+                let chunks = u32::try_from(weight_seats + 1 + beside).ok()?;
                 self.backing_bytes(chunks, placed, activation.saturating_sub(unbacked))
                     .ok()
             })
@@ -896,24 +980,18 @@ impl Pools {
             // part rounded apart would come a page short of a claim that
             // is exactly its growth.
             let have = growth_room(free, unbacked, held, page);
-            let mut fitted = fitted;
-            while fitted > least {
+            let growth = |chunks: u32| -> Result<u64> {
                 let boundary = if whole {
-                    self.chunks.boundary_unbacked_bytes(fitted).div_ceil(page)
+                    self.chunks.boundary_unbacked_bytes(chunks).div_ceil(page)
                 } else {
                     0
                 };
-                let growth = self
+                Ok(self
                     .chunks
-                    .growth_for(fitted, placed.then_some(self.contiguous))?
-                    .saturating_add(boundary);
-                if growth <= have {
-                    break;
-                }
-                let over = (growth - have).saturating_mul(page).div_ceil(chunk);
-                fitted = fitted.saturating_sub(u32::try_from(over).unwrap_or(u32::MAX).max(1));
-            }
-            fitted.max(least)
+                    .growth_for(chunks, placed.then_some(self.contiguous))?
+                    .saturating_add(boundary))
+            };
+            most_grown(least, fitted, have, page, chunk, growth)?
         } else {
             fitted
         };
@@ -927,27 +1005,37 @@ impl Pools {
         // a load filling them starves with nothing to discard. Where they
         // leave less than one working set at the declared context, the
         // pages are what they leave.
-        let weight_chunks = u32::try_from(self.weight_pool_bytes() / chunk).unwrap_or(u32::MAX);
-        let weights_held = if weight_chunks <= fitted {
-            weight_chunks
-        } else {
-            0
-        };
+        let weights_held = self.weights_within(fitted);
         let kv_chunks = fitted.saturating_sub(weights_held);
         let layout = self.chunks.layout();
         let floor = if kv_chunks >= least {
             one_slot
         } else {
             if settled {
+                // The null page is none of a sequence's.
+                let reach = pages_in(
+                    layout,
+                    &self.paging,
+                    kv_chunks,
+                    u32::from(self.has_record()),
+                    1,
+                    one_slot,
+                );
                 tracing::info!(
                     "the weights this card holds whole leave the cache rows {} MiB, \
-                     under one sequence at the declared context ({} MiB): the kv pool states \
-                     what they leave, and live demand takes chunks from the weight cache as it \
-                     needs them. Lower `[engine] max_context` or raise `[engine.memory] \
-                     budget_device` to hold more.",
+                     under one sequence at the context asked ({} MiB): one request reaches {} \
+                     tokens at most, and one past that is refused. Lower `[engine.memory] \
+                     budget_device` to stream the weights and serve longer ones, slower.",
                     (u64::from(kv_chunks) * chunk) >> 20,
                     need >> 20,
+                    reach.saturating_mul(u64::from(self.paging.page_size)),
                 );
+                // Of a context the model declares, what one request reaches
+                // is what is served, and a request past it is refused by
+                // that bound; one the operator states stands.
+                if can_shorten_declared_context(self.declared, self.stated.is_some()) {
+                    self.paging.pages_per_slot = u32::try_from(reach).unwrap_or(u32::MAX);
+                }
             }
             1
         };
@@ -1145,6 +1233,92 @@ mod tests {
     }
 
     const MIB: u64 = 1 << 20;
+
+    /// A model of no kv rows whose tables take more than one chunk (an
+    /// 82M-parameter speech model's voices and text encoder's: three 8 MiB
+    /// chunks beside a working set of the pool's first three, in 32 MiB map
+    /// units): the pool fitted to its claim seats every weight chunk past
+    /// the first, with one to spare, where the weights' bytes added alone
+    /// fitted four chunks and the tables streamed.
+    #[test]
+    fn a_pool_of_no_kv_rows_seats_a_table_of_several_chunks() {
+        let (chunk, unit, least, weight_chunks) = (8 * MIB, 32 * MIB, 3u32, 3u64);
+        let need = backed(u64::from(least), chunk, unit);
+        let room = need + weights_claim(least, weight_chunks, chunk, unit);
+        let fitted = room / unit * unit / chunk;
+        // The first chunk seats none ([`Pools::preseat_plan`]).
+        assert!(
+            1 + weight_chunks < fitted,
+            "{fitted} chunks seat the first, {weight_chunks} of weights and one past"
+        );
+        assert!(
+            fitted >= u64::from(least) + weight_chunks,
+            "and the working set beside them: {fitted} chunks"
+        );
+        // A claim already in whole map units is the weights' bytes exactly.
+        assert_eq!(weights_claim(least, 8, chunk, unit), 8 * chunk);
+    }
+
+    /// A mixture held whole on a tight card: 276 chunks lie in 32 MiB units
+    /// already backed and one more takes a unit, past the 3 MiB free.
+    /// Stepped down by those bytes the pool stopped at 275, a chunk short
+    /// of a request's own state, and refused every one.
+    #[test]
+    fn a_fit_keeps_every_chunk_a_backed_unit_holds() {
+        let (page, chunk) = (2 * MIB, 29_859_840);
+        let growth = |chunks: u32| Ok(u64::from(chunks.saturating_sub(276)) * 16);
+        let fitted = |least, most| most_grown(least, most, 1, page, chunk, growth).expect("fits");
+        assert_eq!(fitted(70, 277), 276);
+        assert_eq!(fitted(70, 280), 276);
+        assert_eq!(fitted(70, 200), 200);
+        assert_eq!(fitted(278, 280), 278, "never under the least");
+    }
+
+    /// A 0.6B masked-diffusion speech model of no kv rows on a 48 GB card,
+    /// with room for everything: a working set of four 11 MiB chunks, the
+    /// weights' 28 beside it. The working set's bytes and the weights' came
+    /// to 32 chunks, but backing them grows the range past the activation's
+    /// span still to back, so the fit stopped at 29: the first chunk and
+    /// the weights' 28, none past them, and the held weights streamed from
+    /// the host for the load's life. The claim is what seats them.
+    #[test]
+    fn a_roomy_fit_claims_the_backing_that_seats_the_weights() {
+        let (page, chunk) = (2 * MIB, 11 * MIB);
+        let (free, backed, activation, unbacked) = (44_000 * MIB, 0, 1_600 * MIB, 1_600 * MIB);
+        let live = free + backed - activation;
+        let (need, weights, programs) = (4 * chunk, 28 * chunk, 64 * MIB);
+        // The range's pages for the first chunk, the weights' 28 and one
+        // past them, from a base the activation's span sits ahead of.
+        let growth = 30 * chunk / page + 24;
+        let seated = claim_of(growth, page, backed, activation - unbacked);
+        assert!(seated > need + weights, "their bytes alone fall short");
+
+        let claimed = claim(need, weights, Some(seated), live, programs, MEASURING);
+        let (bodies, programs) = holds(claimed, live, MEASURING, programs).expect("held");
+        assert!(
+            growth_room(free, unbacked, bodies + programs, page) >= growth,
+            "the fit grows the range to the 30 chunks that seat the weights: claimed {} MiB",
+            claimed / MIB
+        );
+        // A card between their bytes and that backing claims their bytes,
+        // as before; one byte under them, the working set alone.
+        let tight = need + weights + programs;
+        assert_eq!(
+            claim(need, weights, Some(seated), tight, programs, MEASURING),
+            need + weights
+        );
+        assert_eq!(
+            claim(need, weights, Some(seated), tight - 1, programs, MEASURING),
+            need
+        );
+        // A working set wider than that claims its own bytes and the
+        // weights', as before.
+        let wide = 64 * chunk;
+        assert_eq!(
+            claim(wide, weights, Some(seated), live, programs, MEASURING),
+            wide + weights
+        );
+    }
 
     /// gpt-oss-20b on a 16 GB budget of a 48 GB card, as a first boot found the
     /// card: its experts take 768 of the pool's 13 MB chunks and are held,

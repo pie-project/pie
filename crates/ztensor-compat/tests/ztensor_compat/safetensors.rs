@@ -125,3 +125,46 @@ fn convert_to_canonical_zt() {
         assert!(caps.evict);
     }
 }
+
+/// Files joined into one source (a pipeline's components, each under its
+/// prefix) each keep what they state of themselves: two stating one key
+/// apart answer, for each tensor, its own file's, in either order.
+#[test]
+fn joined_files_each_keep_what_they_state() {
+    let one = f32s(&[1.0]);
+    let dit = st_file(
+        "stated_dit.safetensors",
+        &[("blocks.0.wq.weight", "F32", &[1], &one)],
+        &[("quantized", "mxfp8")],
+    );
+    let te = st_file(
+        "stated_te.safetensors",
+        &[("layers.0.q.weight", "F32", &[1], &one)],
+        &[("quantized", "none")],
+    );
+    let own = |src: &ztensor::Source, name: &str| {
+        src.attributes_of(name)
+            .and_then(|a| a.get("quantized"))
+            .and_then(|v| v.as_text())
+            .map(str::to_string)
+    };
+    for files in [[&dit, &te], [&te, &dit]] {
+        let src = ztensor_compat::index_all(&files).unwrap();
+        assert_eq!(own(&src, "blocks.0.wq.weight").as_deref(), Some("mxfp8"));
+        assert_eq!(own(&src, "layers.0.q.weight").as_deref(), Some("none"));
+        let parts = (files.iter())
+            .zip(["a.", "b."])
+            .map(|(file, prefix)| ztensor_compat::index(file).unwrap().under(prefix).unwrap())
+            .collect();
+        let joined = ztensor::Source::merge(parts).unwrap();
+        let (dit_at, te_at) = if files[0] == &dit {
+            ("a.", "b.")
+        } else {
+            ("b.", "a.")
+        };
+        let dit_name = format!("{dit_at}blocks.0.wq.weight");
+        let te_name = format!("{te_at}layers.0.q.weight");
+        assert_eq!(own(&joined, &dit_name).as_deref(), Some("mxfp8"));
+        assert_eq!(own(&joined, &te_name).as_deref(), Some("none"));
+    }
+}

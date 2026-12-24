@@ -1,6 +1,6 @@
 # CUDA Convolution & Voxel Kernel Manifest (`kernels/cuda/conv/conv.poem`).
 # Direct Tier-1 primitive dispatch for `conv.upsample`, `conv.pixel_shuffle`,
-# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.max_down`, `conv.windows`,
+# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.resize_bilinear`, `conv.max_down`, `conv.windows`,
 # `conv.unwindows`, `conv.group_norm`, `conv.cache_store`,
 # `conv.conv3d`, `conv.grid`, `conv.cells`, `conv.patchify`, and `conv.unpatchify`.
 
@@ -11,6 +11,13 @@ def _resample_elem(call):
     if dt == dtype.f16:
         return "::pie::f16"
     return None
+
+def _patch_elem(call):
+    """A patch's element: what a resample's is, or f32, moved and not
+    computed (a time beside a clip's frames rides onto its rows exactly)."""
+    if call.dtype("x") == dtype.f32:
+        return "float"
+    return _resample_elem(call)
 
 def _valid_grid_pair(call):
     if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
@@ -81,7 +88,7 @@ kernel(
 
 # 2. conv.pixel_shuffle & conv.unpatchify
 def _pixel_shuffle(call, dev):
-    t = _resample_elem(call)
+    t = _patch_elem(call)
     if t == None:
         return None
     lanes = _valid_grid_pair(call)
@@ -101,10 +108,11 @@ def _pixel_shuffle(call, dev):
         return None
     if call.dtype("y") != call.dtype("x"):
         return None
-    if o_rows > 2147483647 // c_out:
-        return None
+    # An element is indexed at 64 bits; a voxel row and the grid at 32.
     total = o_rows * c_out
     blocks = (total + 255) // 256
+    if o_rows > 2147483647 or blocks > 2147483647:
+        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::pixel_shuffle<{}>".format(t),
@@ -137,6 +145,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_shuffle),
     ],
 )
 
@@ -150,12 +159,13 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_shuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_shuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_shuffle),
     ],
 )
 
 # 3. conv.pixel_unshuffle & conv.patchify
 def _pixel_unshuffle(call, dev):
-    t = _resample_elem(call)
+    t = _patch_elem(call)
     if t == None:
         return None
     lanes = _valid_grid_pair(call)
@@ -174,10 +184,11 @@ def _pixel_unshuffle(call, dev):
         return None
     if call.dtype("y") != call.dtype("x"):
         return None
-    if o_rows > 2147483647 // c_out:
-        return None
+    # An element is indexed at 64 bits; a voxel row and the grid at 32.
     total = o_rows * c_out
     blocks = (total + 255) // 256
+    if o_rows * vol > 2147483647 or blocks > 2147483647:
+        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::pixel_unshuffle<{}>".format(t),
@@ -209,6 +220,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_unshuffle),
     ],
 )
 
@@ -222,6 +234,7 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _pixel_unshuffle),
         variant(when = {"x.dtype": dtype.f16}, configure = _pixel_unshuffle),
+        variant(when = {"x.dtype": dtype.f32}, configure = _pixel_unshuffle),
     ],
 )
 
@@ -283,6 +296,54 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _avg_down),
         variant(when = {"x.dtype": dtype.f16}, configure = _avg_down),
+    ],
+)
+
+# 4a. conv.resize_bilinear
+def _resize_bilinear(call, dev):
+    t = _resample_elem(call)
+    if t == None:
+        return None
+    lanes = _valid_grid_pair(call)
+    if lanes <= 0:
+        return None
+    c = call.cols("x")
+    o_rows = call.rows("y")
+    if c <= 0 or o_rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
+        return None
+    if o_rows > 2147483647 // c:
+        return None
+    total = o_rows * c
+    blocks = (total + 255) // 256
+    return launch(
+        source = "resample.cu",
+        entry = "::pie::conv::resize_bilinear<{}>".format(t),
+        grid = [blocks, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            IN("y_grid", offset = False),
+            c,
+            lanes,
+            1 if call.attr("align_corners", False) else 0,
+            GRID_BASE(0),
+            GRID_BASE(1),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.resize_bilinear",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "grid", "y_grid"],
+    outs = ["y"],
+    attrs = ["align_corners"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _resize_bilinear),
+        variant(when = {"x.dtype": dtype.f16}, configure = _resize_bilinear),
     ],
 )
 
@@ -470,7 +531,7 @@ def _group_norm(call, dev):
     groups = call.attr("groups", 32)
     eps = call.attr("eps", 1e-5)
     silu = 1 if call.attr("silu", False) else 0
-    if c <= 0 or rows <= 0 or lanes <= 0 or groups <= 0 or groups > 1024 or c % groups != 0:
+    if c <= 0 or rows <= 0 or lanes <= 0 or groups <= 0 or c % groups != 0:
         return None
     if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
         return None
@@ -480,7 +541,9 @@ def _group_norm(call, dev):
         return None
     if call.dtype("bias") != dtype.f32 or call.rows("bias") * call.cols("bias") != c:
         return None
-    if rows > 2147483647 // c:
+    # Rows are i32 in the grid, elements i64: the apply pass's blocks are
+    # what an x grid holds.
+    if (rows * c + 255) // 256 > 2147483647:
         return None
 
     splits = (rows + 255) // 256
@@ -495,7 +558,8 @@ def _group_norm(call, dev):
     p_stats = launch(
         source = "cuda/elemwise/norm.cu",
         entry = "pie_group_norm_stats",
-        grid = [splits, lanes, 1],
+        # a block reads at most 1024 groups
+        grid = [splits, lanes, (groups + 1023) // 1024],
         block = [1024, 1, 1],
         args = [
             IN("x", offset = False),
@@ -611,7 +675,9 @@ def _conv3d(call, dev):
     lanes = _valid_grid_pair(call)
     if lanes <= 0:
         return None
-    if call.dtype("w") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    # bf16 planes, or f16 (torch's half convolution) on the direct kernels
+    half = call.dtype("x") == dtype.f16
+    if call.dtype("w") != call.dtype("x") or call.dtype("y") != call.dtype("x"):
         return None
     c_in = call.cols("x")
     c_out = call.cols("y")
@@ -629,7 +695,8 @@ def _conv3d(call, dev):
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)
     causal = 1 if call.attr("causal", False) else 0
-    replicate = 1 if call.attr("replicate", False) else 0
+    # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
+    replicate = call.attr("replicate", 0)
     depthwise = call.attr("depthwise", False)
     aligned16 = call.attr("aligned16", False)
     if c_in <= 0 or c_out <= 0 or rows_out <= 0:
@@ -648,7 +715,7 @@ def _conv3d(call, dev):
     if has_bias and (call.dtype("bias") != dtype.f32 or call.rows("bias") * call.cols("bias") != c_out):
         return None
     has_cache = call.has("cache")
-    if has_cache and (not causal or pt == 0 or call.dtype("cache") != dtype.bf16 or call.cols("cache") != c_in):
+    if has_cache and (not causal or pt == 0 or call.dtype("cache") != call.dtype("x") or call.cols("cache") != c_in):
         return None
 
     args = [
@@ -686,13 +753,13 @@ def _conv3d(call, dev):
         blocks = (rows_out * c_out + 255) // 256
         return launch(
             source = "conv3d.cu",
-            entry = "pie_conv3d_depthwise",
+            entry = "pie_conv3d_depthwise_f16" if half else "pie_conv3d_depthwise",
             grid = [blocks, 1, 1],
             block = [256, 1, 1],
             args = args,
         )
     mma_smem = 3 * (128 + 128) * (32 + 8) * 2
-    if aligned16 and (c_in % 8 == 0) and dev.sm_major >= 8 and dev.max_smem_optin >= mma_smem:
+    if not half and aligned16 and (c_in % 8 == 0) and dev.sm_major >= 8 and dev.max_smem_optin >= mma_smem:
         return launch(
             source = "conv3d.cu",
             entry = "pie_conv3d_mma",
@@ -703,7 +770,7 @@ def _conv3d(call, dev):
         )
     return launch(
         source = "conv3d.cu",
-        entry = "pie_conv3d_direct",
+        entry = "pie_conv3d_direct_f16" if half else "pie_conv3d_direct",
         grid = [(rows_out + 63) // 64, (c_out + 63) // 64, 1],
         block = [256, 1, 1],
         args = args,
@@ -725,6 +792,7 @@ kernel(
     ],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _conv3d),
+        variant(when = {"x.dtype": dtype.f16}, configure = _conv3d),
     ],
 )
 

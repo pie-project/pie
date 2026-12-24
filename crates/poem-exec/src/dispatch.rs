@@ -56,6 +56,9 @@ pub trait DispatchProbe {
 
     fn probe(&mut self, _node: &Node) {}
 
+    /// After `cover` dispatched as one launch, its nodes never alone.
+    fn probe_cover(&mut self, _cover: &poem_ir::Cover) {}
+
     /// After a node or cover ending at exclusive node index `node_end` finishes.
     fn reached(&mut self, _node_end: u32) {}
 }

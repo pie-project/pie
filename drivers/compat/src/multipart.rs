@@ -317,8 +317,7 @@ fn ext_value(v: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
+            out.push(inferlet::serve::hex_byte(bytes[i + 1], bytes[i + 2])?);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -373,6 +372,19 @@ impl<'a, S: Source + ?Sized> Form<'a, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `filename*` escape is two hex digits: a sign or a `%` before a
+    /// wider character refuses the value, as any other non-digit does.
+    #[test]
+    fn an_extended_value_escape_is_two_hex_digits() {
+        assert_eq!(
+            ext_value("utf-8''%C3%A9.wav").as_deref(),
+            Some("\u{e9}.wav")
+        );
+        assert_eq!(ext_value("utf-8''%+a.wav"), None);
+        assert_eq!(ext_value("utf-8''%a\u{e9}.wav"), None);
+        assert_eq!(ext_value("utf-8''%zz.wav"), None);
+    }
 
     const TYPE: &str = "multipart/form-data; boundary=XyZ";
 

@@ -90,6 +90,14 @@ interface frames {
         bilinear-no-antialias,
     }
 
+    // How `mirror` reads a picture past its edge: `reflect` about the edge
+    // pixel (`d c b | a b c d | c b a`), `symmetric` about the edge
+    // (`c b a | a b c d | d c b`), as numpy's `pad` modes of those names.
+    enum mirror-edge {
+        reflect,
+        symmetric,
+    }
+
     // How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
     // every player takes); `raw-f32` is the parity format — the samples as
     // little-endian f32, interleaved, no header.
@@ -198,6 +206,13 @@ interface frames {
         // refused.
         crop: func(left: s32, top: s32, width: u32, height: u32,
                    fill: tuple<u8, u8, u8>) -> result<frames, error>;
+
+        // Every frame set at the pixel (`left`, `top`) of a `width` x
+        // `height` canvas, the canvas past it the frame mirrored about its
+        // edges by `edge` (again and again, where the canvas reaches past
+        // a side's length). A zero side is refused.
+        mirror: func(left: u32, top: u32, width: u32, height: u32,
+                     edge: mirror-edge) -> result<frames, error>;
 
         // The `index`-th frame, alone: a still out of a clip. Errors past the
         // last frame.

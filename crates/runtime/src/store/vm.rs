@@ -35,7 +35,7 @@ pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 /// Callback invoked whenever the shard's stated `target_capacity_pages`
 /// moves: the room the shared pool leaves under it moved with it
 /// ([`crate::store::slots::SlotPool::budget_moved`]).
-pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+pub type VmCapacityListener = Arc<dyn Fn() + Send + Sync>;
 
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
@@ -229,13 +229,87 @@ fn split_independent_reclaim(ops: Vec<ShardMutation>) -> (Vec<ShardMutation>, Ve
     (reclaim, rest)
 }
 
+/// Guest state a shard placed itself: an instance's, or a channel's ring,
+/// which outlives the instance it was opened with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GuestItem {
+    Instance(engine::InstanceId),
+    Channel(engine::ChannelId),
+}
+
+/// What one bind had the shard place: an instance and the channels opened
+/// with it.
+#[derive(Debug)]
+struct GuestBound {
+    holder: Option<crate::inferlet::process::ProcessId>,
+    /// The chunks it opened, less those its closes freed.
+    chunks: u32,
+    /// Its items not closed.
+    live: u32,
+}
+
+/// Who holds the guest state a shard placed, bind by bind.
+#[derive(Debug, Default)]
+struct Guests {
+    next: u64,
+    bound: HashMap<u64, GuestBound>,
+    of: HashMap<GuestItem, u64>,
+}
+
+/// When the device is asked again for the segments it refused the pool
+/// ([`ShardMutation::BackMore`]), while a need is short: at once, then after
+/// 1, 2, 4 and 8 s and each 8 s. It starts over once the device backed one,
+/// or nobody was short for a while.
+#[derive(Debug, Default)]
+struct AskAgain {
+    /// Where the shard states its pool ends for it
+    /// ([`engine::CapacityUpdate::refused_at`]).
+    refused_at: Option<u32>,
+    asked: Option<crate::rt::Instant>,
+    /// Times asked since it started over.
+    times: u32,
+    out: bool,
+}
+
+impl AskAgain {
+    const LEAST: std::time::Duration = std::time::Duration::from_secs(1);
+    const MOST: std::time::Duration = std::time::Duration::from_secs(8);
+
+    fn stated(&mut self, refused_at: Option<u32>) {
+        if refused_at.is_none() || refused_at > self.refused_at {
+            self.times = 0;
+        }
+        self.refused_at = refused_at;
+    }
+
+    /// Whether to ask now, noted as asked.
+    fn due(&mut self, now: crate::rt::Instant) -> bool {
+        if self.refused_at.is_none() || self.out {
+            return false;
+        }
+        let wait = (Self::LEAST * (1 << self.times.saturating_sub(1).min(3))).min(Self::MOST);
+        match self.asked.map(|at| now - at) {
+            Some(since) if since < wait => return false,
+            Some(since) if since >= wait + Self::MOST => self.times = 0,
+            _ => {}
+        }
+        self.asked = Some(now);
+        self.times = self.times.saturating_add(1);
+        self.out = true;
+        true
+    }
+}
+
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
-    target_capacity_pages: AtomicU32,
+    /// The shard's last statement, one word so it is read whole: the kv
+    /// target in pages (low half) and the guest chunks it is net of (high
+    /// half; [`engine::CapacityUpdate::guest_chunks`]).
+    stated: AtomicU64,
     pinned_pages: AtomicU32,
     unpin_preserve_ops: AtomicU64,
     budget_ops: AtomicU64,
@@ -244,15 +318,17 @@ pub struct VmTracker {
     /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
     take_gate: RwLock<()>,
+    /// The guest chunks the shard last stated open.
+    guest_open: AtomicU32,
+    guest_closes: AtomicU64,
+    ask_again: Mutex<AskAgain>,
+    guests: Mutex<Guests>,
 }
 
 impl std::fmt::Debug for VmTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmTracker")
-            .field(
-                "target_capacity_pages",
-                &self.target_capacity_pages.load(Ordering::Relaxed),
-            )
+            .field("target_capacity_pages", &self.target_capacity_pages())
             .field("pinned_pages", &self.pinned_pages.load(Ordering::Relaxed))
             .field(
                 "max_fire_tokens",
@@ -275,14 +351,108 @@ impl VmTracker {
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
-            target_capacity_pages: AtomicU32::new(0),
+            stated: AtomicU64::new(0),
             pinned_pages: AtomicU32::new(0),
             unpin_preserve_ops: AtomicU64::new(0),
             budget_ops: AtomicU64::new(0),
             last_budget_gen: AtomicU64::new(0),
             state: Mutex::new(VmState::default()),
             take_gate: RwLock::new(()),
+            guest_open: AtomicU32::new(0),
+            ask_again: Mutex::default(),
+            guest_closes: AtomicU64::new(0),
+            guests: Mutex::default(),
         }
+    }
+
+    /// The guest chunks open on the shard: read on the lane before a bind or
+    /// a close, for what that opens or frees. The shard states them from
+    /// inside the apply.
+    #[must_use]
+    pub fn guest_open(&self) -> u32 {
+        self.guest_open.load(Ordering::Acquire)
+    }
+
+    /// `items` are bound together, the shard's guest state having stood at
+    /// `before` chunks: they are booked as one until the last of them closes.
+    pub fn guest_bound(&self, items: impl IntoIterator<Item = GuestItem>, before: u32) {
+        let opened = self.guest_open().saturating_sub(before);
+        let mut guests = self.guests.lock().unwrap();
+        guests.next += 1;
+        let of = guests.next;
+        let mut live = 0;
+        for item in items {
+            guests.of.insert(item, of);
+            live += 1;
+        }
+        let holder = None;
+        let bound = GuestBound {
+            holder,
+            chunks: opened,
+            live,
+        };
+        guests.bound.insert(of, bound);
+    }
+
+    /// `pid` holds what was bound with `item`, unless that closed meanwhile.
+    pub fn guest_held_by(&self, item: GuestItem, pid: crate::inferlet::process::ProcessId) {
+        let mut guests = self.guests.lock().unwrap();
+        if let Some(of) = guests.of.get(&item).copied()
+            && let Some(bound) = guests.bound.get_mut(&of)
+        {
+            bound.holder = Some(pid);
+        }
+    }
+
+    /// `items` closed, the shard's guest state having stood at `before`
+    /// chunks: what they freed is off the books of what they were bound with.
+    /// Room given back whatever the shard's counts say: a close that opens no
+    /// chunk may still leave a part to one user, or a hole beside another.
+    pub fn guest_closed(&self, items: impl IntoIterator<Item = GuestItem>, before: u32) {
+        let mut freed = before.saturating_sub(self.guest_open());
+        let mut guests = self.guests.lock().unwrap();
+        for item in items {
+            let Some(of) = guests.of.remove(&item) else {
+                continue;
+            };
+            let Some(bound) = guests.bound.get_mut(&of) else {
+                continue;
+            };
+            let gone = freed.min(bound.chunks);
+            bound.chunks -= gone;
+            freed -= gone;
+            bound.live -= 1;
+            if bound.live == 0 {
+                guests.bound.remove(&of);
+            }
+        }
+        drop(guests);
+        self.guest_closes.fetch_add(1, Ordering::AcqRel);
+        self.room_moved();
+    }
+
+    /// The closes of guest state so far.
+    #[must_use]
+    pub fn guest_closes(&self) -> u64 {
+        self.guest_closes.load(Ordering::Acquire)
+    }
+
+    fn room_moved(&self) {
+        let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// The chunks the shard opened for what `pid` has bound and not closed;
+    /// `None` with nothing left. What it holds may lie in chunks another's
+    /// bind opened, and be none of its own.
+    #[must_use]
+    pub fn guest_chunks_of(&self, pid: crate::inferlet::process::ProcessId) -> Option<u32> {
+        (self.guests.lock().unwrap().bound.values())
+            .filter(|bound| bound.holder == Some(pid))
+            .map(|bound| bound.chunks)
+            .reduce(|all, chunks| all + chunks)
     }
 
     /// Held from a pool's check of the target to its [`Self::note_alloc`]:
@@ -316,13 +486,21 @@ impl VmTracker {
     /// The kv pages the shard last stated it can hand out (`0`: none stated).
     #[must_use]
     pub fn target_capacity_pages(&self) -> u32 {
-        self.target_capacity_pages.load(Ordering::Acquire)
+        self.stated().0
+    }
+
+    /// The kv pages the shard last stated it can hand out, and the guest
+    /// chunks that target is net of, from one statement.
+    #[must_use]
+    pub fn stated(&self) -> (u32, u32) {
+        let word = self.stated.load(Ordering::Acquire);
+        (word as u32, (word >> 32) as u32)
     }
 
     /// Current active-pin debt (`pinned_pages.saturating_sub(target_capacity_pages)`).
     #[must_use]
     pub fn active_pin_debt(&self) -> u32 {
-        let target = self.target_capacity_pages.load(Ordering::Acquire);
+        let target = self.target_capacity_pages();
         if target == 0 {
             return 0;
         }
@@ -551,7 +729,10 @@ impl VmTracker {
         engine: &mut ShardGroup,
         pin_ops: Vec<ShardMutation>,
     ) -> Result<()> {
-        let _ = self.flush_pending_ops(engine)?;
+        // Room asked for waits on no allocation queued: one may be short of it.
+        if !matches!(pin_ops[..], [ShardMutation::BackMore { .. }]) {
+            let _ = self.flush_pending_ops(engine)?;
+        }
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
@@ -571,6 +752,25 @@ impl VmTracker {
         Ok(())
     }
 
+    /// Whether the device is to be asked again now for the segments it
+    /// refused ([`AskAgain`]), a need being short; the asker says when it
+    /// answered ([`Self::answered`]).
+    pub fn ask_again(&self) -> bool {
+        self.ask_again
+            .lock()
+            .unwrap()
+            .due(crate::rt::Instant::now())
+    }
+
+    pub fn answered(&self) {
+        self.ask_again.lock().unwrap().out = false;
+    }
+
+    /// Whether the device was asked and has not answered.
+    pub fn asking(&self) -> bool {
+        self.ask_again.lock().unwrap().out
+    }
+
     pub fn on_evicted(&self, kind: PageKind, pages: Vec<u32>) {
         if pages.is_empty() {
             return;
@@ -583,9 +783,11 @@ impl VmTracker {
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
-        let before = self
-            .target_capacity_pages
-            .swap(update.target_capacity_pages, Ordering::AcqRel);
+        let stated =
+            u64::from(update.target_capacity_pages) | (u64::from(update.guest_chunks) << 32);
+        self.guest_open.store(update.guest_open, Ordering::Release);
+        self.ask_again.lock().unwrap().stated(update.refused_at);
+        let before = self.stated.swap(stated, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {
@@ -605,13 +807,11 @@ impl VmTracker {
                 cb(debt, update);
             }
         }
-        // The target moved: the room the pools bound by it leave moved
-        // with it, and no take or give of theirs tells that.
-        if before != update.target_capacity_pages {
-            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
-            for listener in listeners {
-                listener(update);
-            }
+        // The target moved, or the guest it is net of: the room the pools
+        // bound by it leave moved with it, and no take or give of theirs
+        // tells that.
+        if before != stated {
+            self.room_moved();
         }
     }
 
@@ -829,10 +1029,11 @@ impl VmTracker {
                     free_pages = n_free,
                     re_pinned = re_pinned.len(),
                     ensure_rows = need_ensure.then_some(max_step_rows),
+                    standing_rows = cur_max_tokens,
                     %planner,
                     shared = %shared_line(),
                     shard_pinned = self.pinned_pages.load(Ordering::Relaxed),
-                    shard_target = self.target_capacity_pages.load(Ordering::Relaxed),
+                    shard_target = self.target_capacity_pages(),
                     "vm flush refused"
                 );
             }
@@ -1109,7 +1310,7 @@ pub(crate) fn reset() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::kv::KvStore;
     use crate::store::kv::write::PageCommit;
@@ -1164,12 +1365,12 @@ mod tests {
                     prefill_rows: 0,
                     prefill_lanes: 0,
                     max_readouts: 0,
+                    max_plane_readouts: 0,
                     replayed_rows: 0,
                     dispatch_depth: 1,
                     max_images: 0,
                     max_patch_rows: 0,
                     max_clips: 0,
-                    max_voxel_rows: 0,
                     mask_bits: 0,
                 },
                 ports: PortMask::NONE,
@@ -1180,6 +1381,7 @@ mod tests {
                 windowed_state: false,
                 rs_snapshots: 0,
                 picture_row_cuts: false,
+                picture_ceilings: false,
                 bidirectional_attention: false,
                 adapter_attachments: false,
                 has_lora: false,
@@ -1191,6 +1393,7 @@ mod tests {
                 frames_in_flight: 1,
                 mixed_lanes: MixedLanes::default(),
                 host_ops: HostOps::default(),
+                ring_cells: None,
                 steps: StatedSteps::default(),
                 pages_per_lane: false,
                 hold_for_arrivals: false,
@@ -1259,7 +1462,7 @@ mod tests {
         }
     }
 
-    fn open_mock_vm_group(
+    pub(crate) fn open_mock_vm_group(
         reject_pin: bool,
     ) -> (ShardGroup, Arc<AtomicBool>, Arc<Mutex<Vec<ShardMutation>>>) {
         let reject = Arc::new(AtomicBool::new(reject_pin));
@@ -1276,6 +1479,8 @@ mod tests {
                 caches: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
+                whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),
@@ -1296,6 +1501,40 @@ mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    /// While a need is short of a segment the device refused, it is asked at
+    /// once, after 1, 2, 4 and 8 s and each 8 s; from 1 s again once it
+    /// backed one or nobody was short for a while; never twice at a time.
+    #[test]
+    fn a_refused_segment_is_asked_for_again_ever_more_rarely() {
+        let began = crate::rt::Instant::now();
+        let mut ask = AskAgain::default();
+        // Asked each 100 ms from `from` for `span` s, answered at once: the
+        // seconds it was due at.
+        let due = |ask: &mut AskAgain, from: u64, span: u64| -> Vec<u64> {
+            (from * 10..=(from + span) * 10)
+                .filter(|tenth| {
+                    let due = ask.due(began + std::time::Duration::from_millis(tenth * 100));
+                    ask.out = false;
+                    due
+                })
+                .map(|tenth| tenth / 10 - from)
+                .collect()
+        };
+        assert!(due(&mut ask, 0, 10).is_empty(), "none was refused");
+        ask.stated(Some(5));
+        assert_eq!(due(&mut ask, 0, 32), [0, 1, 3, 7, 15, 23, 31]);
+        ask.stated(Some(5));
+        assert!(due(&mut ask, 32, 5).is_empty(), "stated again, none backed");
+        ask.stated(Some(6));
+        assert_eq!(due(&mut ask, 38, 3), [0, 1, 3], "it backed one");
+        assert_eq!(due(&mut ask, 3600, 3), [0, 1, 3], "quiet for an hour");
+        assert!(ask.due(began + std::time::Duration::from_secs(7200)));
+        assert!(
+            !ask.due(began + std::time::Duration::from_secs(7300)),
+            "unanswered"
+        );
     }
 
     #[test]

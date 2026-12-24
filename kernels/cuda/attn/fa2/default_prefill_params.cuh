@@ -145,6 +145,10 @@ struct BatchPrefillPagedParams {
   // column `c` is key `boundary + c`, rows of `kv_len - boundary` bits. Null:
   // every boundary 0, every row wide (the mask's bits alone bound it).
   uint32_t* maybe_mask_origin;
+  // PIE: each query row's last key (`attn.paged`'s `ceiling`), at the row's
+  // place in `q`; a row reads on to it where it lies past its own. Read by a
+  // `Ceiled` variant alone.
+  int32_t* maybe_ceiling;
 
   __host__ __device__ __forceinline__ uint32_t get_qo_len(uint32_t batch_idx) const {
     return q_indptr[batch_idx + 1] - q_indptr[batch_idx];

@@ -31,10 +31,10 @@ fn container_has_lora_sink(container: &eta_ir::container::TraceContainer) -> boo
 
 mod beam;
 pub mod context;
+pub mod counted;
 mod cuts;
 mod device;
 mod finalize;
-pub mod float;
 pub mod geometry;
 pub mod host_geometry;
 pub mod kv;
@@ -327,6 +327,47 @@ impl RsTxnsGuard {
     fn into_inner(mut self) -> Option<rs::RsTxn> {
         self.txn.take()
     }
+
+    fn seqs(&self) -> Vec<u64> {
+        self.txn
+            .as_ref()
+            .map_or_else(Vec::new, |txn| txn.seqs().to_vec())
+    }
+}
+
+/// What a fire gives back while its process is away and it is held out of
+/// the engine ([`crate::scheduler::FireGiveBack`]): its sets' leases and
+/// its recurrent-state writes' touches; its device folds are told once
+/// marked ([`note_device_folds`]).
+fn give_back_of<'a>(
+    stores: &crate::store::registry::Stores,
+    leases: impl IntoIterator<Item = &'a KvFireLease>,
+    rstxns: &RsTxnsGuard,
+) -> std::sync::Arc<crate::scheduler::FireGiveBack> {
+    crate::scheduler::FireGiveBack::new(
+        leases.into_iter().map(KvFireLease::back).collect(),
+        Some(stores.rs.clone()),
+        rstxns.seqs(),
+    )
+}
+
+/// The sets `parts` fold by a count the device computes, marked at the
+/// submit ([`mark_device_folds`]), told to what the fire gives back.
+fn note_device_folds(back: &crate::scheduler::FireGiveBack, parts: &[FireWs]) {
+    let folds: Vec<_> = parts
+        .iter()
+        .filter_map(|part| match &part.fold {
+            Some(FoldAt {
+                by: FoldBy::Settled { rs: Some(rs), .. },
+                ..
+            }) if rs.submitted.is_some() => Some(rs.sets().collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if !folds.is_empty() {
+        back.note_folds(folds);
+    }
 }
 
 impl Drop for RsTxnsGuard {
@@ -361,8 +402,10 @@ fn host_kv_demand_locked(
         .ok_or_else(|| "KV demand exceeds usize".to_string())
 }
 
+/// What a fire writes of a set: the pages the host placed, and the token
+/// its rows end at; or the pages the device may place them on.
 enum Written {
-    Span(std::ops::Range<u64>),
+    Span(std::ops::Range<u64>, u64),
     Pages(Vec<u64>),
 }
 
@@ -372,7 +415,7 @@ fn kv_demand(
     written: &Written,
 ) -> Result<usize, String> {
     crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| match written {
-        Written::Span(span) => host_kv_demand_locked(store, ws, span.clone()),
+        Written::Span(span, _) => host_kv_demand_locked(store, ws, span.clone()),
         Written::Pages(pages) => store
             .write_demand(ws.id, pages)
             .map_err(|error| error.to_string()),
@@ -391,7 +434,7 @@ fn alone_kv_pages(
     crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| {
         let mapped = store.mapped_len(ws.id).map_err(|error| error.to_string())?;
         let (held, asked) = match written {
-            Written::Span(span) => (
+            Written::Span(span, _) => (
                 mapped.min(span.end),
                 host_kv_demand_locked(store, ws, span.clone())?,
             ),
@@ -639,16 +682,23 @@ impl PendingOp {
         }
     }
 
-    /// Tells the scheduler that the process waits on this fire's output:
-    /// until it settles, its lane submits nothing, and no frame waits on it.
-    pub(crate) fn tell_awaited(&self) {
+    /// Tells the scheduler, through its guest's `waits`, that the process
+    /// waits on this fire's output: until it settles, its lane submits
+    /// nothing, and no frame waits on it; nor on its process's idle lanes,
+    /// where its whole guest waits (`suspended`, or every task of it
+    /// waiting: [`crate::inferlet::process::GuestWaits`]).
+    pub(crate) fn tell_awaited(
+        &self,
+        waits: &crate::inferlet::process::GuestWaits,
+        suspended: bool,
+    ) {
         match self {
             PendingOp::Fire(PendingFire {
                 completion,
                 engine,
                 lane: Some(lane),
                 ..
-            }) => crate::scheduler::worker::notify_lane_waits(*engine, *lane, completion.clone()),
+            }) => waits.tell(*engine, *lane, completion, suspended),
             PendingOp::Fire(_) => {}
         }
     }
@@ -1399,6 +1449,10 @@ pub(crate) mod lifecycle_tests;
 #[cfg(test)]
 #[path = "fire/tests/static_admission_tests.rs"]
 mod static_admission_tests;
+
+#[cfg(test)]
+#[path = "fire/tests/mixed_lane_tests.rs"]
+mod mixed_lane_tests;
 
 /// A piece wider than the rung never waits on a rung that does not come:
 /// one of the held width fires at once, one wider asks its rise as a keyed

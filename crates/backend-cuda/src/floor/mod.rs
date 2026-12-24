@@ -780,6 +780,13 @@ __global__ void floor_peer_op(
 // axis_kind: 0 = Row ([R, W] -> [R, 1]), 1 = Head(param) ([R, W] -> [R, W/param]),
 //            2 = Stride(param) ([R, M*param] -> [R, param])
 // op_code:   0 = Sum, 1 = Max, 2 = Min
+// lanes:     the threads (1, or a power of two from a warp to the block) an
+//            output's run is dealt to in turn, their parts joined over the
+//            block
+__device__ __forceinline__ float floor_reduce_join(uint32_t op_code, float a, float b) {
+    return op_code == 0u ? a + b : (op_code == 1u ? fmaxf(a, b) : fminf(a, b));
+}
+
 __global__ void floor_reduce_op(
     const void* __restrict__ x,
     void* __restrict__ y,
@@ -793,43 +800,45 @@ __global__ void floor_reduce_op(
     uint32_t op_code,
     const uint32_t* __restrict__ win,
     uint32_t follows,
-    uint32_t fan
+    uint32_t fan,
+    uint32_t lanes
 ) {
-    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    size_t total = static_cast<size_t>(rows) * y_cols;
-    if (tid >= total) return;
-    uint32_t r = static_cast<uint32_t>(tid / y_cols);
-    uint32_t oc = static_cast<uint32_t>(tid % y_cols);
+    __shared__ float parts[8];
+    const size_t at = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) / lanes;
+    const uint32_t lane = threadIdx.x % lanes;
+    // An output's threads are whole warps, so a warp stays or leaves as one.
+    if (at >= static_cast<size_t>(rows) * y_cols) return;
+    const uint32_t r = static_cast<uint32_t>(at / y_cols);
+    const uint32_t oc = static_cast<uint32_t>(at % y_cols);
     if (r >= floor_live_rows(win, fan, rows)) return;
     const uint32_t off = floor_row_offset(win, fan);
-    size_t row_base = static_cast<size_t>(floor_param_row(follows, 0u, r, off, 0u, 0u)) * x_cols;
+    const size_t row_base = static_cast<size_t>(floor_param_row(follows, 0u, r, off, 0u, 0u)) * x_cols;
 
-    float acc = (op_code == 0u) ? 0.0f : ((op_code == 1u) ? -3.402823466e38f : 3.402823466e38f);
-    if (axis_kind == 0u) {
-        for (uint32_t c = 0u; c < x_cols; ++c) {
-            float v = floor_load_as_f32(x, x_dt, row_base + c);
-            if (op_code == 0u) acc += v;
-            else if (op_code == 1u) acc = fmaxf(acc, v);
-            else acc = fminf(acc, v);
-        }
-    } else if (axis_kind == 1u) {
-        uint32_t start = oc * axis_param;
-        for (uint32_t k = 0u; k < axis_param; ++k) {
-            float v = floor_load_as_f32(x, x_dt, row_base + start + k);
-            if (op_code == 0u) acc += v;
-            else if (op_code == 1u) acc = fmaxf(acc, v);
-            else acc = fminf(acc, v);
-        }
-    } else {
-        uint32_t count = x_cols / axis_param;
-        for (uint32_t m = 0u; m < count; ++m) {
-            float v = floor_load_as_f32(x, x_dt, row_base + m * axis_param + oc);
-            if (op_code == 0u) acc += v;
-            else if (op_code == 1u) acc = fmaxf(acc, v);
-            else acc = fminf(acc, v);
+    const uint32_t count = axis_kind == 0u ? x_cols : (axis_kind == 1u ? axis_param : x_cols / axis_param);
+    const uint32_t step = axis_kind == 2u ? axis_param : 1u;
+    const size_t start = row_base + (axis_kind == 0u ? 0u : (axis_kind == 1u ? oc * axis_param : oc));
+
+    const float inf = __int_as_float(0x7f800000);
+    float acc = op_code == 0u ? 0.0f : (op_code == 1u ? -inf : inf);
+    for (uint32_t k = lane; k < count; k += lanes) {
+        acc = floor_reduce_join(op_code, acc, floor_load_as_f32(x, x_dt, start + static_cast<size_t>(k) * step));
+    }
+    if (lanes > 1u) {
+        for (int by = 16; by > 0; by >>= 1) {
+            acc = floor_reduce_join(op_code, acc, __shfl_xor_sync(0xffffffffu, acc, by));
         }
     }
-    floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * y_cols + oc, acc);
+    if (lanes > 32u) {
+        const uint32_t warp = threadIdx.x >> 5;
+        if ((threadIdx.x & 31u) == 0u) parts[warp] = acc;
+        __syncthreads();
+        if (lane == 0u) {
+            for (uint32_t w = 1u; w < lanes / 32u; ++w) acc = floor_reduce_join(op_code, acc, parts[warp + w]);
+        }
+    }
+    if (lane == 0u) {
+        floor_store_from_f32(y, y_dt, static_cast<size_t>(floor_result_row(follows, r, off)) * y_cols + oc, acc);
+    }
 }
 
 }  // extern "C"
@@ -1657,6 +1666,17 @@ pub fn dispatch_peer(
     }
 }
 
+/// The threads a reduction deals each output's run of `count` elements to:
+/// one for a run shorter than a warp, else as many whole warps as the run
+/// fills, up to the block.
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+fn reduce_lanes(count: u32) -> u32 {
+    match count {
+        0..32 => 1,
+        _ => (1 << count.ilog2()).min(256),
+    }
+}
+
 /// Layer 0 Reference Floor dispatch for `Elemwise::Reduce` (`Row`, `Head`, `Stride`).
 pub fn dispatch_reduce(
     ctx: &crate::kernels_cuda::Ctx,
@@ -1685,12 +1705,13 @@ pub fn dispatch_reduce(
         };
         let (mut px, mut py) = (x.ptr, y.ptr);
         let (mut rows, mut xc, mut yc) = (y.rows, x.width, y.width);
+        let mut lanes = reduce_lanes(xc / yc.max(1));
         let Staged {
             win: mut pwin,
             mut follows,
             mut fan,
         } = staged;
-        let mut params: [*mut core::ffi::c_void; 13] = [
+        let mut params: [*mut core::ffi::c_void; 14] = [
             (&raw mut px).cast(),
             (&raw mut py).cast(),
             (&raw mut x_dt).cast(),
@@ -1704,11 +1725,12 @@ pub fn dispatch_reduce(
             (&raw mut pwin).cast(),
             (&raw mut follows).cast(),
             (&raw mut fan).cast(),
+            (&raw mut lanes).cast(),
         ];
         launch_1d(
             ctx,
             "floor_reduce_op",
-            u64::from(rows) * u64::from(yc),
+            u64::from(rows) * u64::from(yc) * u64::from(lanes),
             &mut params,
         )
     }

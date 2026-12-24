@@ -106,6 +106,13 @@ pub(super) const REACH: u32 = 64;
 #[must_use]
 pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
     let escapes = Escapes::of(trace);
+    let mut search = Search {
+        escapes: &escapes,
+        serves,
+        ties: Ties::of(trace),
+        missed: std::collections::HashSet::new(),
+        fits: std::collections::HashMap::new(),
+    };
     let mut out = Vec::new();
     let count = u32::try_from(trace.nodes.len()).unwrap_or(u32::MAX);
     let mut taken = vec![false; trace.nodes.len()];
@@ -181,7 +188,7 @@ pub fn chains(trace: &Trace, serves: Serves<'_>) -> Vec<Chain> {
         let chain = if within_missed {
             None
         } else {
-            let chain = held(trace, &run, &escapes, serves);
+            let chain = held(trace, &run, &mut search);
             if chain.is_none() {
                 missed.clone_from(&run);
             }
@@ -236,7 +243,7 @@ fn needs_loop_floor(trace: &Trace, node: u32) -> bool {
 /// ends in a norm keeps it, as the rules' matches do) that is a chain the
 /// backend serves: its ops lower, the ops between them keep their order,
 /// the row core schedules its region and `serves` takes it.
-fn held(trace: &Trace, run: &[u32], escapes: &Escapes, serves: Serves<'_>) -> Option<Chain> {
+fn held(trace: &Trace, run: &[u32], search: &mut Search<'_, '_>) -> Option<Chain> {
     let min_len = if run.iter().any(|&n| needs_loop_floor(trace, n)) {
         1
     } else {
@@ -248,16 +255,7 @@ fn held(trace: &Trace, run: &[u32], escapes: &Escapes, serves: Serves<'_>) -> Op
             if part.len() == 1 && !needs_loop_floor(trace, part[0]) {
                 continue;
             }
-            if !keeps_order(trace, part) {
-                continue;
-            }
-            let Some(chain) = lower(trace, part, escapes) else {
-                continue;
-            };
-            let fits = poem_loop::schedule(&chain.region).is_ok()
-                && serves(&chain.region, &chain.ins, &chain.outs)
-                && lands_apart(trace, &chain);
-            if fits {
+            if let Some(chain) = search.part(trace, part) {
                 return Some(chain);
             }
         }
@@ -265,52 +263,153 @@ fn held(trace: &Trace, run: &[u32], escapes: &Escapes, serves: Serves<'_>) -> Op
     None
 }
 
+/// What one fold has learnt of the parts it tried: a part's chain is a
+/// function of the part alone, and a region's fit of the region and its
+/// planes alone, so neither is asked twice (runs from neighbouring ops
+/// share most of their parts, and a program's layers repeat their regions).
+struct Search<'a, 's> {
+    escapes: &'a Escapes,
+    serves: Serves<'s>,
+    ties: Ties,
+    /// The parts no chain is held of.
+    missed: std::collections::HashSet<Vec<u32>>,
+    /// Whether the row core schedules a region and `serves` takes it, by
+    /// the region and its planes' forms.
+    fits: std::collections::HashMap<String, bool>,
+}
+
+impl Search<'_, '_> {
+    /// The chain `part` is, if it keeps its order, lowers, fits and lands
+    /// apart.
+    fn part(&mut self, trace: &Trace, part: &[u32]) -> Option<Chain> {
+        if self.missed.contains(part) {
+            return None;
+        }
+        let chain = keeps_order(trace, part)
+            .then(|| lower(trace, part, self.escapes))
+            .flatten()
+            .filter(|chain| self.fits(chain) && lands_apart(&self.ties, chain));
+        if chain.is_none() {
+            self.missed.insert(part.to_vec());
+        }
+        chain
+    }
+
+    fn fits(&mut self, chain: &Chain) -> bool {
+        let by = |v: Option<ValueId>| v.and_then(|v| chain.ins.iter().position(|i| i.value == v));
+        let ins: Vec<_> = chain
+            .ins
+            .iter()
+            .map(|i| {
+                (
+                    i.dtype,
+                    i.shared,
+                    i.one,
+                    i.each,
+                    by(i.by),
+                    i.by.is_some(),
+                    i.from,
+                )
+            })
+            .collect();
+        let outs: Vec<Dtype> = chain.outs.iter().map(|o| o.dtype).collect();
+        let key = format!("{:?}|{ins:?}|{outs:?}", chain.region);
+        if let Some(&fits) = self.fits.get(&key) {
+            return fits;
+        }
+        let fits = poem_loop::schedule(&chain.region).is_ok()
+            && (self.serves)(&chain.region, &chain.ins, &chain.outs);
+        self.fits.insert(key, fits);
+        fits
+    }
+}
+
 /// Whether each value `chain` writes lands on a plane apart from every one
 /// it reads, once it is one op: no result is a merge's arm (or tied in
 /// place by an op past the chain) beside a value it reads, the plane the
 /// merge's arms all land on. The ties the chain's own ops make in place
 /// are its op's to break, each result a plane of its own.
-fn lands_apart(trace: &Trace, chain: &Chain) -> bool {
-    lands_apart_of(trace, &chain.nodes, &chain.ins, &chain.outs)
+fn lands_apart(ties: &Ties, chain: &Chain) -> bool {
+    ties.apart(&chain.nodes, &chain.ins, &chain.outs)
 }
 
 /// [`lands_apart`] of the values `ins` and `outs` an op replacing `nodes`
 /// reads and writes.
 pub(super) fn lands_apart_of(trace: &Trace, nodes: &[u32], ins: &[In], outs: &[Out]) -> bool {
-    let mut tied: Vec<u32> = (0..u32::try_from(trace.values.len()).unwrap_or(u32::MAX)).collect();
-    fn find(tied: &mut [u32], mut v: u32) -> u32 {
-        while tied[v as usize] != v {
-            tied[v as usize] = tied[tied[v as usize] as usize];
-            v = tied[v as usize];
-        }
-        v
-    }
-    let mut tie = |a: ValueId, b: ValueId| {
-        let (a, b) = (find(&mut tied, a.0), find(&mut tied, b.0));
-        tied[a as usize] = b;
-    };
-    for (at, decl) in (0u32..).zip(&trace.values) {
-        if let Def::Merge(arms) = &decl.def {
-            for (arm, _) in arms {
-                tie(ValueId(at), *arm);
+    Ties::of(trace).apart(nodes, ins, outs)
+}
+
+/// The planes a trace's values share: each merge with its arms, and each
+/// value an op writes in place with the one it overwrites. Built once a
+/// trace, for every chain asked of it.
+struct Ties {
+    /// Each value's merge root: the merges and their arms, tied.
+    merged: Vec<u32>,
+    /// Each op's in-place writes, `(op, written, overwritten)`.
+    in_place: Vec<(u32, ValueId, ValueId)>,
+}
+
+impl Ties {
+    fn of(trace: &Trace) -> Ties {
+        let mut merged: Vec<u32> =
+            (0..u32::try_from(trace.values.len()).unwrap_or(u32::MAX)).collect();
+        for (at, decl) in (0u32..).zip(&trace.values) {
+            if let Def::Merge(arms) = &decl.def {
+                for (arm, _) in arms {
+                    let (a, b) = (find(&mut merged, at), find(&mut merged, arm.0));
+                    merged[a as usize] = b;
+                }
             }
         }
-    }
-    let mut pairs = Vec::new();
-    for (at, node) in (0u32..).zip(&trace.nodes) {
-        if nodes.contains(&at) {
-            continue;
+        for v in 0..merged.len() {
+            let root = find(&mut merged, v as u32);
+            merged[v] = root;
         }
-        pairs.clear();
-        node.op.aliases(&mut pairs);
-        for &(out, overwritten) in &pairs {
-            tie(out, overwritten);
+        let mut in_place = Vec::new();
+        let mut pairs = Vec::new();
+        for (at, node) in (0u32..).zip(&trace.nodes) {
+            pairs.clear();
+            node.op.aliases(&mut pairs);
+            in_place.extend(pairs.iter().map(|&(out, over)| (at, out, over)));
         }
+        Ties { merged, in_place }
     }
-    outs.iter().all(|out| {
-        ins.iter()
-            .all(|input| find(&mut tied, out.value.0) != find(&mut tied, input.value.0))
-    })
+
+    /// Whether no value of `outs` shares a plane with one of `ins` once the
+    /// ops `nodes` are one op (their own in-place writes broken).
+    fn apart(&self, nodes: &[u32], ins: &[In], outs: &[Out]) -> bool {
+        // The in-place ties of the ops past `nodes`, over the merge roots.
+        let mut tied: BTreeMap<u32, u32> = BTreeMap::new();
+        fn root(tied: &BTreeMap<u32, u32>, mut v: u32) -> u32 {
+            while let Some(&up) = tied.get(&v) {
+                v = up;
+            }
+            v
+        }
+        for &(at, out, over) in &self.in_place {
+            if nodes.contains(&at) {
+                continue;
+            }
+            let a = root(&tied, self.merged[out.0 as usize]);
+            let b = root(&tied, self.merged[over.0 as usize]);
+            if a != b {
+                tied.insert(a, b);
+            }
+        }
+        let plane = |v: ValueId| root(&tied, self.merged[v.0 as usize]);
+        outs.iter().all(|out| {
+            ins.iter()
+                .all(|input| plane(out.value) != plane(input.value))
+        })
+    }
+}
+
+fn find(tied: &mut [u32], mut v: u32) -> u32 {
+    while tied[v as usize] != v {
+        tied[v as usize] = tied[tied[v as usize] as usize];
+        v = tied[v as usize];
+    }
+    v
 }
 
 /// Whether `node` reads a value an op of `run` computes.
@@ -776,6 +875,9 @@ pub(super) fn form(trace: &Trace, v: ValueId) -> Option<Form> {
             .ty
             .table_shape()
             .map(|(_, width)| Form::Table { width }),
+        // (a `[1, D]` value an op computes, a weight row cast to f32, has no
+        // form: an op reading it has no row, and a run breaks there,
+        // stranding a row sum before it, Kimi-K3's blend norms')
         _ => decl
             .ty
             .row_shape()

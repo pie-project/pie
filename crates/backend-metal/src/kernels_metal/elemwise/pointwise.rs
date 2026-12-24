@@ -433,6 +433,7 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.add_bias";
     let entry = match (out.dtype, bias.dtype) {
         (Dtype::Bf16, Dtype::Bf16) => "add_bias_bfloat16",
+        (Dtype::Bf16, Dtype::F32) => "add_bias_bfloat16_f32",
         (Dtype::F32, Dtype::F32) => "add_bias_float32",
         (Dtype::F32, Dtype::Bf16) => "add_bias_float32_bf16",
         (row, bank) => {

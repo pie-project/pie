@@ -235,6 +235,63 @@ fn builtin_prefill(vocab: u32, page_size: u32, outputs: &[OutputDecl]) -> Result
         .map_err(|error| format!("the built-in `prefill`: {error}"))
 }
 
+/// The guest code [`registrations`]' programs run for a model of `trace`, as
+/// `codegen` emits it: what a load builds before it sizes what it holds. A
+/// region's text reads the vocabulary alone, so it is known ahead of the
+/// load: neither the rows a fire binds nor the channels' capacity nor
+/// another output is in it.
+///
+/// # Errors
+///
+/// A sampler that does not trace or register, by name.
+pub fn guest_code(
+    trace: &poem_ir::Trace,
+    page_size: u32,
+    codegen: &str,
+) -> Result<Vec<eta_ir::artifact::EmittedKernel>, String> {
+    let logits = trace
+        .outputs
+        .iter()
+        .find(|output| output.name == "logits")
+        .and_then(|output| trace.values.get(output.value.0 as usize)?.ty.row_shape());
+    let Some((_, vocab)) = logits else {
+        return Ok(Vec::new());
+    };
+    let vocab = u32::try_from(vocab).map_err(|_| format!("a vocabulary of {vocab} tokens"))?;
+    let outputs = vec![OutputDecl {
+        name: "logits".into(),
+        axis: eta_ir::registry::Axis::Lane,
+        width: vocab,
+        dtype: eta_ir::Dtype::F32,
+        layers: 0,
+        readout: true,
+    }];
+    emitted(vocab, page_size, &outputs, 2, 1, codegen)
+}
+
+/// What `codegen` emits for the standard programs at `vocab`, each
+/// registered at the most `rows` a fire binds, its landing channels of
+/// `capacity`.
+fn emitted(
+    vocab: u32,
+    page_size: u32,
+    outputs: &[OutputDecl],
+    capacity: u32,
+    rows: u32,
+    codegen: &str,
+) -> Result<Vec<eta_ir::artifact::EmittedKernel>, String> {
+    let mut kernels = Vec::new();
+    for (name, traced) in traces(vocab, page_size, outputs, capacity)? {
+        let program = super::program::alone(traced.encode(), vec![outputs.to_vec()], rows)
+            .map_err(|error| format!("the standard sampler `{name}`: {error}"))?;
+        let emitted = program
+            .emitted(codegen)
+            .ok_or_else(|| format!("no guest code is emitted for `{codegen}`"))?;
+        kernels.extend(emitted.kernels.iter().cloned());
+    }
+    Ok(kernels)
+}
+
 /// The standard samplers as the served model registers them: traced at its
 /// vocabulary and default lane's outputs, registered with the runtime as a
 /// guest's program is, and with what `backend`'s host codegen emits.
@@ -310,6 +367,32 @@ mod tests {
             layers: 0,
             readout: true,
         }]
+    }
+
+    /// A load builds the samplers' code before it knows the rows a fire
+    /// binds or the lane's other outputs, and engines key it by its text:
+    /// the texts are the same whatever those are, so the prewarm that
+    /// registers them after the load finds every one built.
+    #[test]
+    fn the_samplers_code_is_known_before_the_load() {
+        let texts = |outputs: &[OutputDecl], page, capacity, rows| {
+            emitted(VOCAB, page, outputs, capacity, rows, "cuda")
+                .expect("emits")
+                .into_iter()
+                .filter(|kernel| !kernel.source.is_empty())
+                .map(|kernel| kernel.source.replace(&kernel.entry_name, ""))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let ahead = texts(&outputs(), 16, 2, 1);
+        assert!(!ahead.is_empty());
+        let mut more = outputs();
+        more.push(OutputDecl {
+            name: "hidden".into(),
+            width: 4096,
+            ..outputs().remove(0)
+        });
+        assert_eq!(texts(&more, 16, 8, 8192), ahead);
+        assert_eq!(texts(&outputs(), 64, 32, u32::MAX), ahead);
     }
 
     /// A standard prompt pass and the built-in `prefill` register, at the

@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::op::Op;
+use super::op::{Op, spec};
 use crate::types::{
     Dtype, MAX_RANK, Predicate, Shape, ValueId, ValueType, float_result, is_float, is_int,
     is_numeric, supports,
@@ -29,8 +29,12 @@ pub struct BodyError {
 #[non_exhaustive]
 pub enum BodyErrorKind {
     ValueIdOutOfRange(ValueId),
-    ShapeMismatch,
-    ShapeMismatchBin(Shape, Shape),
+    /// The op's name and the shapes it was handed: its operands', then
+    /// the one it states (a channel's, a reshape's or broadcast's target).
+    ShapeMismatch {
+        op: &'static str,
+        shapes: Vec<Shape>,
+    },
     DTypeMismatch,
     UnsupportedDtype(Dtype),
     ChannelOutOfRange(u32),
@@ -47,20 +51,22 @@ impl fmt::Display for BodyError {
                     self.op_index
                 )
             }
-            BodyErrorKind::ShapeMismatch => {
-                write!(f, "op {}: incompatible operand shapes", self.op_index)
+            BodyErrorKind::ShapeMismatch { op, shapes } => {
+                write!(
+                    f,
+                    "op {} ({op}): incompatible operand shapes",
+                    self.op_index
+                )?;
+                for (i, shape) in shapes.iter().enumerate() {
+                    let sep = if i == 0 { " " } else { " vs " };
+                    write!(f, "{sep}{:?}", shape.dims())?;
+                }
+                Ok(())
             }
             BodyErrorKind::UnsupportedDtype(d) => {
                 write!(
                     f,
                     "op {}: {d:?} is not a dtype ETA computes in",
-                    self.op_index
-                )
-            }
-            BodyErrorKind::ShapeMismatchBin(a, b) => {
-                write!(
-                    f,
-                    "op {}: incompatible operand shapes {a:?} vs {b:?}",
                     self.op_index
                 )
             }
@@ -172,9 +178,19 @@ fn infer(
     types: &[ValueType],
     ctx: &BodyCtx<'_>,
 ) -> Result<Results, BodyError> {
-    let shape_err = || err(op_index, BodyErrorKind::ShapeMismatch);
-    let shape_err2 = |a: crate::types::Shape, b: crate::types::Shape| {
-        err(op_index, BodyErrorKind::ShapeMismatchBin(a, b))
+    // (the shape an op states beside its operands')
+    let stated = match *op {
+        Op::ChanPut { chan: c, .. } => ctx.channel_types.get(c as usize).map(|t| t.shape),
+        Op::Reshape { shape, .. } | Op::Broadcast { shape, .. } => Some(shape),
+        _ => None,
+    };
+    let shape_err = || {
+        let operands = op.operands().into_iter();
+        let shapes = (operands.filter_map(|v| types.get(v as usize).map(|t| t.shape)))
+            .chain(stated)
+            .collect();
+        let op = spec(op.tag()).map_or("?", |row| row.name);
+        err(op_index, BodyErrorKind::ShapeMismatch { op, shapes })
     };
     let dtype_err = || err(op_index, BodyErrorKind::DTypeMismatch);
     let g = |id: ValueId| -> Result<ValueType, BodyError> {
@@ -247,10 +263,7 @@ fn infer(
             }
             push(
                 &mut out,
-                ValueType::new(
-                    broadcast2(ta.shape, tb.shape).ok_or_else(|| shape_err2(ta.shape, tb.shape))?,
-                    dtype,
-                ),
+                ValueType::new(broadcast2(ta.shape, tb.shape).ok_or_else(shape_err)?, dtype),
             );
         }
         Op::Div(a, b) => {
@@ -261,10 +274,7 @@ fn infer(
             }
             push(
                 &mut out,
-                ValueType::new(
-                    broadcast2(ta.shape, tb.shape).ok_or_else(|| shape_err2(ta.shape, tb.shape))?,
-                    dtype,
-                ),
+                ValueType::new(broadcast2(ta.shape, tb.shape).ok_or_else(shape_err)?, dtype),
             );
         }
 
@@ -277,7 +287,7 @@ fn infer(
             push(
                 &mut out,
                 ValueType::new(
-                    broadcast2(ta.shape, tb.shape).ok_or_else(|| shape_err2(ta.shape, tb.shape))?,
+                    broadcast2(ta.shape, tb.shape).ok_or_else(shape_err)?,
                     Dtype::Bool,
                 ),
             );
@@ -290,7 +300,7 @@ fn infer(
             push(
                 &mut out,
                 ValueType::new(
-                    broadcast2(ta.shape, tb.shape).ok_or_else(|| shape_err2(ta.shape, tb.shape))?,
+                    broadcast2(ta.shape, tb.shape).ok_or_else(shape_err)?,
                     Dtype::Bool,
                 ),
             );
@@ -309,8 +319,7 @@ fn infer(
                 return Err(dtype_err());
             }
             let dtype = float_result(ta.dtype, tb.dtype).ok_or_else(dtype_err)?;
-            let ab =
-                broadcast2(ta.shape, tb.shape).ok_or_else(|| shape_err2(ta.shape, tb.shape))?;
+            let ab = broadcast2(ta.shape, tb.shape).ok_or_else(shape_err)?;
             push(
                 &mut out,
                 ValueType::new(broadcast2(ab, tc.shape).ok_or_else(shape_err)?, dtype),
@@ -640,6 +649,20 @@ mod tests {
         // An int never mixes with bf16.
         let ops = vec![Op::ChanTake(0), Op::ChanTake(1), Op::Add(0, 1)];
         assert!(body_types(&ops, &ctx_with(&chans)).is_err());
+    }
+
+    #[test]
+    fn a_shape_mismatch_names_the_op_and_the_shapes_it_was_handed() {
+        let chans = [
+            ValueType::new(Shape::matrix(8, 3), Dtype::F32),
+            ValueType::new(Shape::matrix(8, 4), Dtype::F32),
+        ];
+        let ops = vec![Op::ChanTake(1), Op::ChanPut { chan: 0, value: 0 }];
+        let why = body_types(&ops, &ctx_with(&chans)).unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "op 1 (chan_put): incompatible operand shapes [8, 4] vs [8, 3]"
+        );
     }
 
     #[test]

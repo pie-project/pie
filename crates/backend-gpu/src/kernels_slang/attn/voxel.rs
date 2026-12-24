@@ -14,15 +14,6 @@ const OP: &str = "attn.voxel";
 
 const THREADS: u32 = 128;
 
-/// The keys a query row attends to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Segment {
-    /// Its whole clip.
-    Clip,
-    /// Its clip's run of this many frames.
-    Frames(u32),
-}
-
 /// The instantiation whose accumulators hold a `channels`-wide head.
 fn entry(channels: u32) -> Result<&'static str, Error> {
     match channels {
@@ -48,7 +39,7 @@ pub fn attention(
     k: Tensor,
     v: Tensor,
     grid: Tensor,
-    segment: Segment,
+    segment: poem_ir::VoxelSegment,
     sm_scale: f32,
     y: Tensor,
     base: u32,
@@ -80,16 +71,12 @@ pub fn attention(
             format!("the query has {} rows and the answer {}", q.rows, y.rows),
         ));
     }
-    let frames = match segment {
-        Segment::Clip => 0i32,
-        Segment::Frames(0) => {
-            return Err(refuse(
-                OP,
-                "a segment of zero frames names no block; `Clip` is what one block per \
-                 clip is spelled",
-            ));
-        }
-        Segment::Frames(n) => i32::try_from(n).unwrap_or(i32::MAX),
+    let Some(frames) = segment.code() else {
+        return Err(refuse(
+            OP,
+            "a segment of zero frames names no block; `Clip` is what one block per \
+             clip is spelled",
+        ));
     };
     if q.rows == 0 {
         return Ok(());

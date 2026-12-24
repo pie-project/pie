@@ -978,11 +978,12 @@ pub struct MemoryConfig {
     /// under `disk_path`. Omitted: the engine derives it from what can be
     /// parked (every seat's state and kv at the full context, and the guest
     /// state the device holds live), within the free space under
-    /// `disk_path` less the OS's own low-storage reserve (Android's
-    /// low-storage threshold; elsewhere what the filesystem keeps from an
-    /// unprivileged process), named in the boot line. 0: no disk tier (the tiers are the device and, where
-    /// there is one, the host), so kv pressure on a device with no host
-    /// tier restarts processes.
+    /// `disk_path` less what is left for everything else there (the smaller
+    /// of a tenth of the disk and 20 GB; on Android its low-storage threshold)
+    /// and what the filesystem keeps from an unprivileged process, named in
+    /// the boot line. 0, or a disk with no more free than that: no disk tier
+    /// (the tiers are the device and, where there is one, the host), so kv
+    /// pressure on a device with no host tier restarts processes.
     pub budget_disk: Option<ByteSize>,
     /// Where the disk tier's slot files go. Omit for
     /// `<cache_dir>/kv/<checkpoint digest>`.

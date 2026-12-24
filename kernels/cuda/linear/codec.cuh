@@ -108,4 +108,19 @@ constexpr int kOffPreInt = 1;
 
 constexpr int kOffPreReal = 2;
 
+constexpr int kOffPreConst = 3;
+
+// A group's offset in post-offset form (`s·c + b`): its stored one, or, for
+// offset-binary codes, `b = −2^(bits−1)·s`.
+template <int kOffset, int kBits, class F>
+__device__ __forceinline__ float affine_offset(float s, const F* biases, long long at) {
+    static_assert(kOffset == kOffPost || kOffset == kOffPreConst,
+                  "a post-offset form reads a stated offset or the codes' midpoint");
+    if constexpr (kOffset == kOffPreConst) {
+        return -static_cast<float>(1 << (kBits - 1)) * s;
+    } else {
+        return Elem<F>::to_f32(biases[at]);
+    }
+}
+
 }

@@ -14,7 +14,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 
 # The MiniMax-M3 tokenizer (one file in M3, its MXFP8 release and
@@ -204,6 +204,7 @@ def minimax_m3(c, experts = None, kv_dtype = None):
         # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
         # experts, NVFP4 ones, as the releases' configs state.
         acts = {"proj": dtype.mxfp8a8g32, "index": dtype.mxfp8a8g32, "experts": [dtype.mxfp8a8g32, dtype.nvfp4a4]},
+        meta = published(c),
         **({"kv": getattr(dtype, kv_dtype)} if kv_dtype != None else {})
     )
 
@@ -245,11 +246,15 @@ SIZES = {
 # release's `sparse_attention_freq` all 1), its first three dense ones too.
 SIZES["m3p1_flash"] = amended(SIZES["m3"], theta = 10000000.0, index_from = 0)
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"m3": "m3", "m3p1_flash": "m3p1"}
+
 def config(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides)
+    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
     """MiniMax-M3's language model of the size `size` names (`SIZES`),

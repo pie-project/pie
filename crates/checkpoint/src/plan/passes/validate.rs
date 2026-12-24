@@ -136,6 +136,11 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                         .from
                         .zip(transform.to)
                         .is_some_and(|(from, to)| from.transcodes_to(to)))
+                || (*kind == TileMapKind::Split
+                    && transform
+                        .from
+                        .zip(transform.to)
+                        .is_some_and(|(from, to)| from.splits_to(to)))
                 || (*kind == TileMapKind::Repack
                     && program.target.native_mxfp4_moe
                     && transform.repack.is_some_and(|repack| {
@@ -236,18 +241,27 @@ pub(super) fn validate_bound_encodings(program: &mut LoadPlan) -> Result<usize> 
 
 fn binds_block(backend: BackendKind, scheme: QuantScheme) -> bool {
     match backend {
-        BackendKind::Cuda
-        | BackendKind::Vulkan
-        | BackendKind::Wgpu
-        | BackendKind::Xla
-        | BackendKind::Cerebras => matches!(
+        // CUDA reads the PTQ1_0 ternary block as stored too (its decode-in-dot
+        // kernel, `linear/ptq1_0.cu`).
+        BackendKind::Cuda => matches!(
             scheme,
             QuantScheme::GgufQ2K
                 | QuantScheme::GgufQ3K
                 | QuantScheme::GgufQ4K
                 | QuantScheme::GgufQ5K
                 | QuantScheme::GgufQ6K
+                | QuantScheme::Ptq1_0
         ),
+        BackendKind::Vulkan | BackendKind::Wgpu | BackendKind::Xla | BackendKind::Cerebras => {
+            matches!(
+                scheme,
+                QuantScheme::GgufQ2K
+                    | QuantScheme::GgufQ3K
+                    | QuantScheme::GgufQ4K
+                    | QuantScheme::GgufQ5K
+                    | QuantScheme::GgufQ6K
+            )
+        }
         // Metal reads the PTQ1_0 ternary block as stored (the M1b decode-in-dot
         // kernel), so its inline-scale bank binds directly rather than decoding.
         BackendKind::Metal => matches!(scheme, QuantScheme::Ptq1_0),

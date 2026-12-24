@@ -1,18 +1,13 @@
 # How a release of Kokoro is read onto the program `models/kokoro.poem`
-# makes: the release's PyTorch weights, weight-normed or not. Each weight is
-# read under its canonical name, the path of its field in the model's
-# state.
+# makes: the release's PyTorch weights (`kokoro-v1_0.pth`'s parts, each
+# key `<part>.<key>` with DataParallel's `module.` dropped), its
+# convolutions weight-normed as it trained them, and its voices
+# (`voices/<name>.pt`, each a `[510, 1, 256]` table, as `voices.<name>`
+# `[510, 256]`) stacked into one table in `VOICES`'s order.
 
-load("../models/kokoro.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
-
-def held_of(names):
-    """The first of `names` the checkpoint holds: a weight-normed release
-    spells its weight otherwise."""
-    for name in names:
-        if has(name):
-            return name
-    return names[-1]
+load("../models/kokoro.poem", "VOICES", "config")
+load("./lib/codec.poem", "notes_leaf", "read_tensor", "read_wb", "told")
+load("./lib/vocoder.poem", "read_constant", "read_conv_transpose", "read_weight_normed")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
@@ -20,98 +15,137 @@ def checkpoints(b, s, m):
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["config.json#vocab"])
 
-    def read_conv(reads, cv, stem, biased = True):
-        names = [stem + ".weight", stem + ".weight_v"]
-        read_expr(reads, cv.w, names, lambda: (lambda name: src(name).transmute(cv.w.shape, stored(name)))(held_of(names)))
+    def read_conv(reads, cv, stem, c_in, c_out, k, biased = True):
+        read_weight_normed(reads, cv.w, stem, [c_out, c_in, k])
         if biased:
             read_tensor(reads, cv.bias, stem + ".bias")
 
-    def read_adain_blk(reads, blk, stem):
-        read_wb(reads, blk.norm1, stem + ".norm1.fc")
-        read_conv(reads, blk.conv1, stem + ".conv1")
-        read_wb(reads, blk.norm2, stem + ".norm2.fc")
-        read_conv(reads, blk.conv2, stem + ".conv2")
-        if blk.conv1x1 != None:
-            read_conv(reads, blk.conv1x1, stem + ".conv1x1", biased = False)
-        if blk.pool != None:
-            read_conv(reads, blk.pool, stem + ".pool")
+    def read_adain(reads, a, stem):
+        read_constant(reads, a.norm.w, 1.0)
+        read_constant(reads, a.norm.bias, 0.0)
+        read_wb(reads, a.fc, stem + ".fc")
 
-    def read_bilstm(reads, cell, stem):
-        read_tensor(reads, cell.fwd_ih.w, stem + ".weight_ih_l0")
-        read_tensor(reads, cell.fwd_ih.bias, stem + ".bias_ih_l0")
-        read_tensor(reads, cell.fwd_hh.w, stem + ".weight_hh_l0")
-        read_tensor(reads, cell.fwd_hh.bias, stem + ".bias_hh_l0")
-        read_tensor(reads, cell.bwd_ih.w, stem + ".weight_ih_l0_reverse")
-        read_tensor(reads, cell.bwd_ih.bias, stem + ".bias_ih_l0_reverse")
-        read_tensor(reads, cell.bwd_hh.w, stem + ".weight_hh_l0_reverse")
-        read_tensor(reads, cell.bwd_hh.bias, stem + ".bias_hh_l0_reverse")
+    def read_adain_blk(reads, blk, stem, c_in, c_out):
+        read_adain(reads, blk.norm1, stem + ".norm1")
+        read_conv(reads, blk.conv1, stem + ".conv1", c_in, c_out, 3)
+        read_adain(reads, blk.norm2, stem + ".norm2")
+        read_conv(reads, blk.conv2, stem + ".conv2", c_out, c_out, 3)
+        if blk.conv1x1 != None:
+            read_conv(reads, blk.conv1x1, stem + ".conv1x1", c_in, c_out, 1, biased = False)
+        if blk.pool != None:
+            read_conv_transpose(reads, blk.pool, stem + ".pool", c_in, c_in, 3, 2, 1, groups = c_in)
+
+    def read_lstm(reads, step, stem):
+        for d, leg in [("fwd", ""), ("bwd", "_reverse")]:
+            ih = getattr(step, d + "_ih")
+            hh = getattr(step, d + "_hh")
+            read_tensor(reads, ih.w, stem + ".weight_ih_l0" + leg)
+            read_tensor(reads, ih.bias, stem + ".bias_ih_l0" + leg)
+            read_tensor(reads, hh.w, stem + ".weight_hh_l0" + leg)
+            read_tensor(reads, hh.bias, stem + ".bias_hh_l0" + leg)
+
+    def read_resblock(reads, rb, stem, ch, kernel):
+        for j in range(len(c.res_dilations)):
+            read_conv(reads, rb.convs1[j], stem + ".convs1.{}".format(j), ch, ch, kernel)
+            read_conv(reads, rb.convs2[j], stem + ".convs2.{}".format(j), ch, ch, kernel)
+            read_adain(reads, rb.adain1[j], stem + ".adain1.{}".format(j))
+            read_adain(reads, rb.adain2[j], stem + ".adain2.{}".format(j))
+            for alpha, name in [(rb.alpha1[j].alpha, stem + ".alpha1.{}".format(j)), (rb.alpha2[j].alpha, stem + ".alpha2.{}".format(j))]:
+                if not reads.reads_weights:
+                    notes_leaf(reads, alpha, [name])
+                else:
+                    reads.read_expr(alpha, src(name).transmute([ch], stored(name)))
+
+    def read_voices(reads, table):
+        names = ["voices." + v for v in VOICES]
+        if not reads.reads_weights:
+            notes_leaf(reads, table, names)
+            return
+        reads.read_expr(table, concat(0, [src(n) for n in names]))
 
     def read(reads, m):
-        read_tensor(reads, m.plbert.word_embed, "bert.embeddings.word_embeddings.weight")
-        read_tensor(reads, m.plbert.pos_embed, "bert.embeddings.position_embeddings.weight")
-        read_wb(reads, m.plbert.emb_norm, "bert.embeddings.LayerNorm")
-        read_wb(reads, m.plbert.emb_proj, "bert.encoder.embedding_hidden_mapping_in")
+        h = c.hidden
+        p = m.plbert
+        read_tensor(reads, p.word_embed, "bert.embeddings.word_embeddings.weight")
+        read_tensor(reads, p.pos_embed, "bert.embeddings.position_embeddings.weight")
+        tt = "bert.embeddings.token_type_embeddings.weight"
+        if not reads.reads_weights:
+            notes_leaf(reads, p.tok_type_bias, [tt])
+        else:
+            reads.read_expr(p.tok_type_bias, src(tt).slice(0, 0, 1).transmute([c.plbert_emb], stored(tt)))
+        read_wb(reads, p.emb_norm, "bert.embeddings.LayerNorm")
+        read_wb(reads, p.emb_proj, "bert.encoder.embedding_hidden_mapping_in")
         ap = "bert.encoder.albert_layer_groups.0.albert_layers.0."
-        read_wb(reads, m.plbert.layer.q, ap + "attention.query")
-        read_wb(reads, m.plbert.layer.k, ap + "attention.key")
-        read_wb(reads, m.plbert.layer.v, ap + "attention.value")
-        read_wb(reads, m.plbert.layer.o, ap + "attention.dense")
-        read_wb(reads, m.plbert.layer.attn_norm, ap + "attention.LayerNorm")
-        read_wb(reads, m.plbert.layer.ff1, ap + "ffn")
-        read_wb(reads, m.plbert.layer.ff2, ap + "ffn_output")
-        read_wb(reads, m.plbert.layer.ff_norm, ap + "full_layer_layer_norm")
-        read_wb(reads, m.plbert.bert_proj, "bert_encoder")
+        read_wb(reads, p.layer.q, ap + "attention.query")
+        read_wb(reads, p.layer.k, ap + "attention.key")
+        read_wb(reads, p.layer.v, ap + "attention.value")
+        read_wb(reads, p.layer.o, ap + "attention.dense")
+        read_wb(reads, p.layer.attn_norm, ap + "attention.LayerNorm")
+        read_wb(reads, p.layer.ff1, ap + "ffn")
+        read_wb(reads, p.layer.ff2, ap + "ffn_output")
+        read_wb(reads, p.layer.ff_norm, ap + "full_layer_layer_norm")
+        read_wb(reads, p.bert_proj, "bert_encoder")
+        read_tensor(reads, p.text_embed, "text_encoder.embedding.weight")
 
-        read_tensor(reads, m.text_cnn.embedding, "text_encoder.embedding.weight")
         for i, (cv, ln) in enumerate(zip(m.text_cnn.convs, m.text_cnn.norms)):
-            read_conv(reads, cv, "text_encoder.cnn.{}.0".format(i))
+            read_conv(reads, cv, "text_encoder.cnn.{}.0".format(i), h, h, c.text_kernel)
             read_tensor(reads, ln.w, "text_encoder.cnn.{}.1.gamma".format(i))
             read_tensor(reads, ln.bias, "text_encoder.cnn.{}.1.beta".format(i))
-        read_bilstm(reads, m.duration.text_lstm, "text_encoder.lstm")
+        read_lstm(reads, m.lstm_text, "text_encoder.lstm")
 
-        for i, (cell, norm) in enumerate(zip(m.duration.pred_lstms, m.duration.pred_norms)):
-            read_bilstm(reads, cell, "predictor.text_encoder.lstms.{}".format(2 * i))
-            read_wb(reads, norm, "predictor.text_encoder.lstms.{}.fc".format(2 * i + 1))
-        read_bilstm(reads, m.duration.dur_lstm, "predictor.lstm")
-        read_wb(reads, m.duration.duration_proj, "predictor.duration_proj.linear_layer")
-        read_bilstm(reads, m.duration.shared_lstm, "predictor.shared")
+        # The duration encoder's LSTMs and the AdaLayerNorm after each: a
+        # step reads the norm of the LSTM before it.
+        enc = "predictor.text_encoder.lstms."
+        for i, step in enumerate(m.lstm_p):
+            read_lstm(reads, step, enc + str(2 * i))
+            if step.ada != None:
+                read_wb(reads, step.ada, enc + "{}.fc".format(2 * i - 1))
+        last = enc + "{}.fc".format(2 * c.pred_layers - 1)
+        read_lstm(reads, m.lstm_dur, "predictor.lstm")
+        read_wb(reads, m.lstm_dur.ada, last)
+        read_lstm(reads, m.lstm_shared, "predictor.shared")
+        read_wb(reads, m.lstm_shared.ada, last)
+        read_wb(reads, m.duration.proj, "predictor.duration_proj.linear_layer")
+        read_voices(reads, m.voice.table)
 
+        half = h // 2
+        dims = [(h, h), (h, half), (half, half)]
         for i, blk in enumerate(m.prosody.f0):
-            read_adain_blk(reads, blk, "predictor.F0.{}".format(i))
+            read_adain_blk(reads, blk, "predictor.F0.{}".format(i), dims[i][0], dims[i][1])
         for i, blk in enumerate(m.prosody.n):
-            read_adain_blk(reads, blk, "predictor.N.{}".format(i))
-        read_conv(reads, m.prosody.f0_proj, "predictor.F0_proj")
-        read_conv(reads, m.prosody.n_proj, "predictor.N_proj")
+            read_adain_blk(reads, blk, "predictor.N.{}".format(i), dims[i][0], dims[i][1])
+        read_conv(reads, m.prosody.f0_proj, "predictor.F0_proj", half, 1, 1)
+        read_conv(reads, m.prosody.n_proj, "predictor.N_proj", half, 1, 1)
+
+        read_wb(reads, m.source.m_source.l_linear, "decoder.generator.m_source.l_linear")
 
         v = m.vocoder
-        read_conv(reads, v.f0_conv, "decoder.F0_conv")
-        read_conv(reads, v.n_conv, "decoder.N_conv")
-        read_conv(reads, v.asr_res, "decoder.asr_res.0")
-        read_adain_blk(reads, v.encode, "decoder.encode")
+        dec_ch = 2 * h
+        dec_in = dec_ch + c.asr_res_ch + 2
+        read_conv(reads, v.f0_conv, "decoder.F0_conv", 1, 1, 3)
+        read_conv(reads, v.n_conv, "decoder.N_conv", 1, 1, 3)
+        read_conv(reads, v.asr_res, "decoder.asr_res.0", h, c.asr_res_ch, 1)
+        read_adain_blk(reads, v.encode, "decoder.encode", h + 2, dec_ch)
         for i, blk in enumerate(v.decode):
-            read_adain_blk(reads, blk, "decoder.decode.{}".format(i))
+            read_adain_blk(reads, blk, "decoder.decode.{}".format(i), dec_in, c.istft_ch if i == len(v.decode) - 1 else dec_ch)
+        g = "decoder.generator."
+        n_bins = c.n_fft + 2
         ch = c.istft_ch
         rb_idx = 0
-        for i, r in enumerate(c.up_rates):
+        for i, (r, k) in enumerate(zip(c.up_rates, c.up_kernels)):
             c_out = ch // 2
-            up_stem = "decoder.generator.ups.{}".format(i)
-            up_ws = [up_stem + ".weight", up_stem + ".weight_v"]
-            read_expr(reads, v.ups[i].w, up_ws, lambda: (lambda up_w: src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)))(held_of(up_ws)))
-            read_expr(reads, v.ups[i].bias, up_stem + ".bias", lambda: src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
-            for rb in v.resblocks[i]:
-                rp = "decoder.generator.resblocks.{}.".format(rb_idx)
-                for j in range(len(c.res_dilations)):
-                    read_conv(reads, rb.convs1[j], rp + "convs1.{}".format(j))
-                    read_conv(reads, rb.convs2[j], rp + "convs2.{}".format(j))
-                    read_wb(reads, rb.adain1[j], rp + "adain1.{}.fc".format(j))
-                    read_wb(reads, rb.adain2[j], rp + "adain2.{}.fc".format(j))
-                    a1 = rp + "alpha1.{}".format(j)
-                    a2 = rp + "alpha2.{}".format(j)
-                    read_expr(reads, rb.alpha1[j].alpha, a1, lambda: src(a1).transmute([c_out], stored(a1)))
-                    read_expr(reads, rb.alpha2[j].alpha, a2, lambda: src(a2).transmute([c_out], stored(a2)))
+            read_conv_transpose(reads, v.ups[i], g + "ups.{}".format(i), ch, c_out, k, r, (k - r) // 2)
+            for rb, rk in zip(v.resblocks[i], c.res_kernels):
+                read_resblock(reads, rb, g + "resblocks.{}".format(rb_idx), c_out, rk)
                 rb_idx += 1
+            nk = 1
+            for later in c.up_rates[i + 1:]:
+                nk *= later
+            nk = 2 * nk if i + 1 < len(c.up_rates) else 1
+            read_conv(reads, v.noise_convs[i], g + "noise_convs.{}".format(i), n_bins, c_out, nk)
+            read_resblock(reads, v.noise_res[i], g + "noise_res.{}".format(i), c_out, 7 if i + 1 < len(c.up_rates) else 11)
             ch = c_out
-        read_conv(reads, v.conv_post, "decoder.generator.conv_post")
+        read_conv(reads, v.conv_post, g + "conv_post", ch, n_bins, 7)
 
     return [
         checkpoint(

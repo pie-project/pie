@@ -90,9 +90,10 @@ pub struct InputBinding {
 pub struct DitBindings {
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire is fed, by id.
+    pub voxels: Vec<(u32, Tensor)>,
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, PackingBindings)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, PackingBindings)>,
     pub inputs: Vec<InputBinding>,
     pub group_masks: Vec<GroupMask>,
 }
@@ -219,6 +220,10 @@ pub struct Run<'c> {
     /// rows (`crate::rows`), and a readout-rowed value telling them.
     readout_rowed: (std::sync::Arc<Vec<bool>>, Option<ValueId>),
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: std::sync::Arc<Vec<bool>>,
+
     /// Index selections that list every key their rows see, and the ratio
     /// they were ranked at: the index pool's page bound holds no more keys
     /// than the budget, so `attn.index_topk` answers each row all of them,
@@ -298,6 +303,7 @@ impl<'c> Run<'c> {
             probed: std::cell::RefCell::new(Vec::new()),
             head_norms: Vec::new(),
             readout_rowed: (std::sync::Arc::new(Vec::new()), None),
+            packing_rowed: std::sync::Arc::new(Vec::new()),
             full_selections: Vec::new(),
             appended: Vec::new(),
             group_routes: Vec::new(),
@@ -536,6 +542,14 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// Leaves whole a selection's packing tables, and what is made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub fn with_packing_rowed(mut self, rowed: &std::sync::Arc<Vec<bool>>) -> Self {
+        self.packing_rowed = std::sync::Arc::clone(rowed);
+        self
+    }
+
     /// Hands the walk this fire's recurrent seat, when a lane buffers.
     #[must_use]
     pub fn with_rs(mut self, rs: Option<std::rc::Rc<crate::rs::Seat>>) -> Self {
@@ -695,14 +709,13 @@ impl<'c> Run<'c> {
 
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
         let at = id.0 as usize;
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return handle;
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -841,7 +854,9 @@ impl<'c> Run<'c> {
         match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
-            Def::Input(RuntimeInput::Positions) => self.fire.positions,
+            // (a text row's last key is its own; the runtime refuses this
+            // backend the pictures that read further)
+            Def::Input(RuntimeInput::Positions | RuntimeInput::PictureEnds) => self.fire.positions,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.unwrap_or_else(|| {
@@ -868,6 +883,7 @@ impl<'c> Run<'c> {
                     kind:
                         GeomKind::GroupOfLane
                         | GeomKind::GroupIndptr { .. }
+                        | GeomKind::GroupIndptrAt { .. }
                         | GeomKind::LaneIndptr { .. },
                     ..
                 }),
@@ -896,6 +912,7 @@ impl<'c> Run<'c> {
                     GeomKind::WriteOffset { .. } => seat.write_offset,
                     GeomKind::GroupOfLane
                     | GeomKind::GroupIndptr { .. }
+                    | GeomKind::GroupIndptrAt { .. }
                     | GeomKind::LaneIndptr { .. } => None,
                 };
                 bound.unwrap_or_else(|| {
@@ -907,6 +924,10 @@ impl<'c> Run<'c> {
             }
             Def::Input(RuntimeInput::ImageMarks) => unreachable!(
                 "value {at} reads this fire's image marks, which this backend does not stage: \
+                 its load admits no trace reading them (`poem_exec::admit`)"
+            ),
+            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => unreachable!(
+                "value {at} reads this fire's patch places, which this backend does not stage: \
                  its load admits no trace reading them (`poem_exec::admit`)"
             ),
             Def::Input(
@@ -956,10 +977,10 @@ impl<'c> Run<'c> {
         let missing = |what: &str| -> ! {
             panic!("value {at} reads {which:?} ({what}), which this fire staged none of")
         };
-        let packing = |select: poem_ir::Selection| -> PackingBindings {
+        let packing = |key: poem_exec::fire::PackingKey| -> PackingBindings {
             dit.packings
                 .iter()
-                .find(|(have, _)| *have == select)
+                .find(|(have, _)| *have == key)
                 .map(|(_, tables)| *tables)
                 .unwrap_or_else(|| missing("the packing of its selection"))
         };
@@ -972,14 +993,17 @@ impl<'c> Run<'c> {
                 id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
-                ..
+                dtype,
             } => {
-                let voxels = dit.voxels.unwrap_or_else(|| missing("the voxel input"));
+                let voxels = (dit.voxels.iter())
+                    .find(|(fed, _)| *fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| missing("the voxel input"));
                 assert_eq!(
-                    voxels.width, width,
-                    "value {at} reads a {width}-wide voxel input (guest input {id}) and this \
-                     fire fed a {}-wide one: the clips ran in another class",
-                    voxels.width
+                    (voxels.width, voxels.dtype),
+                    (width, dtype),
+                    "value {at} reads voxel input {id} as {width}-wide {dtype:?} and this fire \
+                     staged it otherwise",
                 );
                 voxels
             }
@@ -998,13 +1022,26 @@ impl<'c> Run<'c> {
                 );
                 tensor
             }
-            RuntimeInput::RowPermutation { select } => packing(select).permutation,
+            RuntimeInput::RowPermutation { select } => {
+                packing(poem_exec::fire::PackingKey::of(select)).permutation
+            }
             RuntimeInput::Geometry { kind } => match kind {
                 GeomKind::GroupOfLane => dit
                     .group_of_lane
                     .unwrap_or_else(|| missing("the group table")),
-                GeomKind::GroupIndptr { select } => packing(select).group_indptr,
-                GeomKind::LaneIndptr { select } => packing(select).lane_indptr,
+                GeomKind::GroupIndptr { select } => {
+                    packing(poem_exec::fire::PackingKey::of(select)).group_indptr
+                }
+                GeomKind::GroupIndptrAt { select, down } => {
+                    let key = poem_exec::fire::PackingKey {
+                        select,
+                        down: Some(down),
+                    };
+                    packing(key).group_indptr
+                }
+                GeomKind::LaneIndptr { select } => {
+                    packing(poem_exec::fire::PackingKey::of(select)).lane_indptr
+                }
                 _ => missing("a geometry table"),
             },
             _ => missing("an input"),

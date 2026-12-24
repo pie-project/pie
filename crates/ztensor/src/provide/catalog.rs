@@ -117,6 +117,10 @@ impl Catalog {
         self.entries.insert(name.into(), entry)
     }
 
+    pub fn remove(&mut self, name: &str) -> Option<Entry> {
+        self.entries.remove(name)
+    }
+
     pub fn set_attributes(&mut self, attributes: Option<Value>) {
         self.attributes = attributes;
     }

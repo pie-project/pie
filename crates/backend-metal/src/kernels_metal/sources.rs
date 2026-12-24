@@ -41,6 +41,14 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/attn/q8_mpp.metal")),
     ),
     (
+        "attn/ragged_mpp.metal",
+        include_str!(concat!(source_root!(), "/attn/ragged_mpp.metal")),
+    ),
+    (
+        "attn/ragged_span.h",
+        include_str!(concat!(source_root!(), "/attn/ragged_span.h")),
+    ),
+    (
         "attn/sdpa_nax.metal",
         include_str!(concat!(source_root!(), "/attn/sdpa_nax.metal")),
     ),
@@ -55,6 +63,14 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "attn/ragged.metal",
         include_str!(concat!(source_root!(), "/attn/ragged.metal")),
+    ),
+    (
+        "attn/channel.metal",
+        include_str!(concat!(source_root!(), "/attn/channel.metal")),
+    ),
+    (
+        "attn/rel_pos.metal",
+        include_str!(concat!(source_root!(), "/attn/rel_pos.metal")),
     ),
     (
         "attn/score.metal",
@@ -79,6 +95,18 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "conv/conv3d.metal",
         include_str!(concat!(source_root!(), "/conv/conv3d.metal")),
+    ),
+    (
+        "conv/conv3d_mma.metal",
+        include_str!(concat!(source_root!(), "/conv/conv3d_mma.metal")),
+    ),
+    (
+        "conv/conv3d_mpp.metal",
+        include_str!(concat!(source_root!(), "/conv/conv3d_mpp.metal")),
+    ),
+    (
+        "conv/conv_tap.h",
+        include_str!(concat!(source_root!(), "/conv/conv_tap.h")),
     ),
     (
         "conv/grid.h",
@@ -379,6 +407,10 @@ pub const SOURCES: &[(&str, &str)] = &[
     (
         "ssm/gated_delta.metal",
         include_str!(concat!(source_root!(), "/ssm/gated_delta.metal")),
+    ),
+    (
+        "ssm/gdn_chunk.metal",
+        include_str!(concat!(source_root!(), "/ssm/gdn_chunk.metal")),
     ),
     (
         "ssm/gdn_prep.metal",

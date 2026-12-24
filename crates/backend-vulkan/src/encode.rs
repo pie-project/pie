@@ -482,8 +482,10 @@ impl Sink<'_> {
 
         let declared = pipeline.bindings as usize;
         let params_at = pipeline.fire.as_ref().map(|fire| fire.binding as usize);
-        for at in infos.len()..declared {
-            if pipeline.used[at] && Some(at) != params_at {
+        // Indexed, so a `used` shorter than the bindings still panics.
+        let passed = infos.len().min(declared);
+        for (at, &used) in (passed..).zip(&pipeline.used[passed..declared]) {
+            if used && Some(at) != params_at {
                 return Err(Sink::backend(
                     fire,
                     format!(

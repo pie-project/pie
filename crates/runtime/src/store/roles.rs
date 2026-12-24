@@ -251,11 +251,12 @@ pub enum RolesError {
     /// waits for that room ([`bind_when_resident`]), and only a need past
     /// the whole device is refused
     /// ([`crate::planner::PlannerError::PastDevice`]).
-    #[error("{}", ::engine::Error::GuestShort { runs: runs.clone(), singles: *singles, free: *free })]
+    #[error("{}", ::engine::Error::GuestShort { runs: runs.clone(), singles: *singles, free: *free, lacks: *lacks })]
     EngineShort {
         runs: Vec<(u32, u32)>,
         singles: u32,
         free: u32,
+        lacks: u32,
     },
     #[error(
         "a {role:?} item must lie in one run of {slots} adjacent slots of {slot_bytes} bytes, \
@@ -299,14 +300,24 @@ impl RolesError {
             // Its runs, as long as the longest of them: room for a run of
             // that length holds a shorter one, so where it stands each
             // part lands, and nothing is sent again on room counted in
-            // single chunks or in runs too short. Its single chunks beside.
-            Self::EngineShort { runs, singles, .. } => {
+            // single chunks or in runs too short. Its single chunks beside,
+            // and as many more as the free ones lacked, whatever they came to
+            // by count: counted alone, chunks in pieces stood for the bind
+            // and nobody was moved for it.
+            Self::EngineShort {
+                runs,
+                singles,
+                free,
+                lacks,
+            } => {
                 let run = runs.iter().map(|&(run, _)| run).max().unwrap_or(1);
                 let pieces = runs
                     .iter()
                     .map(|&(_, pieces)| pieces)
                     .fold(0, u32::saturating_add);
-                Some((run, pieces, *singles))
+                let asked = run.saturating_mul(pieces).saturating_add(*singles);
+                let more = free.saturating_add(*lacks).saturating_sub(asked);
+                Some((run, pieces, singles.saturating_add(more)))
             }
             _ => None,
         }

@@ -104,6 +104,15 @@ class Filter(Enum):
     LANCZOS = 4
     BILINEAR_NO_ANTIALIAS = 5
 
+class MirrorEdge(Enum):
+    """
+    How `mirror` reads a picture past its edge: `reflect` about the edge
+    pixel (`d c b | a b c d | c b a`), `symmetric` about the edge
+    (`c b a | a b c d | d c b`), as numpy's `pad` modes of those names.
+    """
+    REFLECT = 0
+    SYMMETRIC = 1
+
 class AudioFormat(Enum):
     """
     How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
@@ -235,6 +244,16 @@ class Frames:
         there, as RGB, so a crop pads as well: a picture set on a larger
         canvas is the canvas-sized window around it. A zero side is
         refused.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def mirror(self, left: int, top: int, width: int, height: int, edge: MirrorEdge) -> Self:
+        """
+        Every frame set at the pixel (`left`, `top`) of a `width` x
+        `height` canvas, the canvas past it the frame mirrored about its
+        edges by `edge` (again and again, where the canvas reaches past
+        a side's length). A zero side is refused.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

@@ -266,6 +266,7 @@ pub(crate) enum Stored {
     Bf16 = 0,
     F32 = 1,
     I32 = 2,
+    F16 = 3,
 }
 
 /// The threads a row of `width` takes: the fewest, a power of two, that

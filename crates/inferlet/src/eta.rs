@@ -6,7 +6,7 @@ use eta_dsl::builder::Builder;
 use eta_dsl::channel::PutValue;
 use eta_dsl::eta::registry::{Axis, OutputDecl};
 use eta_dsl::value::ConstData;
-use eta_dsl::{Channel as DslChannel, IntoConst, IntoPut, IntoShape, Port, Shape, Stage, Tensor};
+use eta_dsl::{Channel as DslChannel, IntoPut, IntoShape, Port, Shape, Stage, Tensor};
 
 use crate::pie::inferlet::channel as wit_channel;
 use crate::pie::inferlet::forward as wit_forward;
@@ -19,6 +19,7 @@ pub use crate::pie::inferlet::working_set::ShareScope;
 pub use eta_dsl::intrinsics;
 
 pub use eta_dsl::Dtype;
+pub use eta_dsl::IntoConst;
 pub use eta_dsl::{
     abs, add, and, broadcast, cast, causal_mask, cos, cummass_le, cumprod, cumsum, div, dtype,
     entropy, entropy_from_logprobs, eq, exp, gather, gather_row, ge, gt, gumbel, gumbel_argmax,

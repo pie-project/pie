@@ -1,7 +1,7 @@
 //! The Qwen families' importers (`qwen3`, `qwen4` with its tower, and
 //! `qwen36_bonsai`'s MLX release), each read whole at its smallest size.
 
-use crate::common::{Dtype, Tensors, reads_whole};
+use crate::common::{Dtype, Tensors, reads_cut, reads_whole};
 
 /// A dense or routed Qwen 2 / Qwen 3 model's dimensions.
 struct Qwen {
@@ -311,10 +311,10 @@ fn qwen4_hf(c: &Qwen4) -> Tensors {
     t
 }
 
-#[test]
-fn qwen4_reads_a_release_whole() {
-    let c = Qwen4 {
-        layers: 4,
+/// Qwen 4 35B-A3B's dimensions, `layers` deep and `experts` wide.
+fn qwen4_35b(layers: usize, experts: usize) -> Qwen4 {
+    Qwen4 {
+        layers,
         vocab: 248320,
         hidden: 2048,
         q_heads: 16,
@@ -326,7 +326,7 @@ fn qwen4_reads_a_release_whole() {
         v_dim: 128,
         streams: 4,
         lowrank: 256,
-        experts: 16,
+        experts,
         inter: 512,
         shared_inter: 512,
         ple_base_vocab: 10000000,
@@ -335,10 +335,37 @@ fn qwen4_reads_a_release_whole() {
         vision_depth: 27,
         vision_hidden: 1152,
         vision_inter: 4304,
-    };
+    }
+}
+
+#[test]
+fn qwen4_reads_a_release_whole() {
+    let c = qwen4_35b(4, 16);
     reads_whole(
         "qwen4.poem",
         &["experts=16", "layers=4", "size=35b_a3b"],
         &qwen4_hf(&c).release(),
     );
+}
+
+/// A cut (`layers=4,experts=16`) reads a release deeper and wider than it:
+/// the first layers' first experts, routers and fused banks cut to them.
+#[test]
+fn qwen4_cuts_a_deeper_wider_release() {
+    reads_cut(
+        "qwen4.poem",
+        &["experts=16", "layers=4", "size=35b_a3b"],
+        &qwen4_hf(&qwen4_35b(5, 32)).release(),
+    );
+}
+
+/// A release holding more experts than the model's size declares is no cut
+/// unless `experts=` asks for one: refused, not read as its first experts.
+#[test]
+fn qwen4_refuses_a_wider_release_no_cut_names() {
+    let release = qwen4_hf(&qwen4_35b(4, 512)).release();
+    let read = std::panic::catch_unwind(|| {
+        reads_cut("qwen4.poem", &["layers=4", "size=35b_a3b"], &release)
+    });
+    assert!(read.is_err(), "a 512-expert release read as 35b_a3b's 256");
 }

@@ -1,0 +1,18 @@
+# How a release of Vocos is read onto the program `models/vocos.poem` makes:
+# its `pytorch_model.bin` state (`backbone.*`, `head.out.*`;
+# the feature extractor's and the iSTFT's buffers are not read).
+
+load("./lib/codec.poem", "told")
+load("./lib/vocos.poem", "has_vocos", "read_vocos")
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`."""
+    b.read_files(["pytorch_model.bin"])
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has_vocos(),
+            extra = lambda b, s: read_vocos(b, s.vocoder),
+        ),
+    ]

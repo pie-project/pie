@@ -166,6 +166,7 @@ impl Toy {
                 experts: EXPERTS as u32,
                 top_k: TOP_K,
                 score: RouteScore::Softmax,
+                groups: None,
                 routes,
                 weights,
             }

@@ -2,7 +2,6 @@ use crate::kernels_cuda::Tensor;
 use crate::kernels_cuda::linear;
 #[cfg(feature = "cuda")]
 use crate::kernels_cuda::linear::act_quant;
-use crate::kernels_cuda::linear::affine::OffsetKind;
 #[cfg(feature = "cuda")]
 use crate::kernels_cuda::linear::gemv_fp8;
 use crate::kernels_cuda::linear::moe::GroupSeat;
@@ -534,6 +533,7 @@ impl Run<'_> {
                 logits,
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 scale: None,
@@ -552,6 +552,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -566,6 +568,7 @@ impl Run<'_> {
                 scale: Some(scale),
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score: poem_ir::RouteScore::Softmax,
@@ -583,6 +586,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -597,6 +602,7 @@ impl Run<'_> {
                 bias,
                 experts,
                 top_k,
+                groups,
                 routes,
                 weights,
                 hint: _,
@@ -620,6 +626,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.count)),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.kept)),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -635,6 +643,7 @@ impl Run<'_> {
                 scale,
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling, .. },
@@ -651,6 +660,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::Bool(false),
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(*sink),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
@@ -749,6 +760,7 @@ impl Run<'_> {
                 bias: Some(bias),
                 experts,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score: poem_ir::RouteScore::Predict,
@@ -766,6 +778,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(1.0),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -781,6 +795,7 @@ impl Run<'_> {
                 experts,
                 top_k,
                 hint: _,
+                groups,
                 routes,
                 weights,
                 score:
@@ -803,6 +818,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.count)),
+                        poem_ir::BoundAttr::U32(groups.map_or(0, |g| g.kept)),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -818,6 +835,7 @@ impl Run<'_> {
                 logits,
                 experts: _,
                 top_k,
+                groups: None,
                 routes,
                 weights,
                 score:
@@ -841,6 +859,8 @@ impl Run<'_> {
                         poem_ir::BoundAttr::F32(*scaling),
                         poem_ir::BoundAttr::U32(0),
                         poem_ir::BoundAttr::U32(*vocab),
+                        poem_ir::BoundAttr::U32(0),
+                        poem_ir::BoundAttr::U32(0),
                     ],
                     crate::plugins::PrimitiveMeta::default(),
                 )? {
@@ -1379,6 +1399,13 @@ impl Run<'_> {
             )?
         {
             return Ok(());
+        }
+        // An MXFP8 bank (e4m3 codes, an e8m0 exponent a 32 of each row),
+        // W8A16: its codes are bytes, not the e2m1 pairs the 4-bit selects
+        // below read.
+        #[cfg(feature = "cuda")]
+        if codes.dtype == Dtype::E4m3 {
+            return self.select_w8a16("linear.indexed_matmul", x_id, bank, routes_id, y);
         }
         per_tensor_e4m3_is_a_table("linear.indexed_matmul", codes)?;
         // A bank the weight cache streams: each expert where its table says,
@@ -1949,6 +1976,52 @@ impl Run<'_> {
         }
     }
 
+    /// A block-FP8 bank's select against the rows as they are, bf16 (W8A16),
+    /// its exponents laid in atoms at load.
+    #[cfg(feature = "cuda")]
+    fn select_w8a16(
+        &mut self,
+        op: &'static str,
+        x: ValueId,
+        bank: ValueId,
+        routes: ValueId,
+        y: ValueId,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        let (codes, scales, _) = self.planes(bank);
+        if !self.scales_in_atoms(bank) {
+            return Err(unlaid(op));
+        }
+        let Some(gran) = fp8_bank_gran(scales, self.tensor(x).width) else {
+            return Err(unlaid(op));
+        };
+        let table = self.bank_table(bank);
+        if !table.tabled() && crate::device::alloc::is_host_pointer(codes.ptr) {
+            return Err(crate::kernels_cuda::Error::Backend {
+                op,
+                detail: "a W8A16 select reads a resident bank, and this one is seated by a \
+                         streaming tier"
+                    .to_string(),
+            });
+        }
+        let routes = self.tensor(routes);
+        if table.streams() {
+            linear::moe::note_routes(self.ctx(), op, routes, codes.rows, table.hits)?;
+        }
+        linear::moe::select_fp8_w8a16(
+            self.ctx(),
+            op,
+            self.tensor(x),
+            codes.ptr,
+            scales.ptr,
+            codes.rows,
+            gran,
+            routes,
+            &mut self.tensor(y),
+            None,
+            table,
+        )
+    }
+
     /// An activation-quantizing select where there are no tcgen05 GEMMs: the
     /// bank against the rows as they are, bf16 (W4A16 for an MXFP4 or NVFP4
     /// bank, W8A16 for a block-FP8 one).
@@ -2014,6 +2087,17 @@ impl Run<'_> {
                 let Some(gran) = fp8_bank_gran(scales, self.tensor(x).width) else {
                     return Err(unlaid(op));
                 };
+                // A batch's routes quantized as the deployment says, on the
+                // FP8 MMA where there is one (W8A8), whose kernels read an
+                // exponent a 128 of K: an MXFP8 bank's (one a 32) stays W8A16.
+                let fan = self.tensor(routes);
+                if !(gran == 128
+                    && linear::moe::fp8_w8a8_capable()
+                    && fan.rows * fan.width >= self.ctx().tuning().fp8a8_from
+                    && linear::moe::fp8_select_takes(self.tensor(x), self.tensor(y).width))
+                {
+                    return self.select_w8a16(op, x, bank, routes, y);
+                }
                 // A bank the weight cache takes is read through its table
                 // (one that streams counts its routes here).
                 let table = self.bank_table(bank);
@@ -2032,78 +2116,55 @@ impl Run<'_> {
                 if table.streams() {
                     linear::moe::note_routes(self.ctx(), op, routes, codes.rows, table.hits)?;
                 }
-                // A batch's routes quantized as the deployment says, on the
-                // FP8 MMA where there is one (W8A8), whose kernels read an
-                // exponent a 128 of K: an MXFP8 bank's (one a 32) stays W8A16.
-                if gran == 128
-                    && linear::moe::fp8_w8a8_capable()
-                    && routes.rows * routes.width >= self.ctx().tuning().fp8a8_from
-                    && linear::moe::fp8_select_takes(x, self.tensor(y).width)
+                let n_w = self.tensor(y).width;
+                let route_count = routes.rows * routes.width;
+                let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
+                let per = route_count.div_ceil(experts);
+                let t = self.ctx().tuning();
+                let ws_from = t.fp8a8_ws_from();
+                let windowed = table.tabled() && table.window != (0, 0);
+                let mode = if !table.streams()
+                    && ws_from > 0
+                    && per >= ws_from
+                    && t.fp8a8_tma()
+                    && n_w.is_multiple_of(256)
+                    && !t.fp8a8_ws_narrow()
                 {
-                    let n_w = self.tensor(y).width;
-                    let route_count = routes.rows * routes.width;
-                    let experts = codes.rows.clamp(1, linear::moe::EXPERT_CAP);
-                    let per = route_count.div_ceil(experts);
-                    let t = self.ctx().tuning();
-                    let ws_from = t.fp8a8_ws_from();
-                    let windowed = table.tabled() && table.window != (0, 0);
-                    let mode = if !table.streams()
-                        && ws_from > 0
-                        && per >= ws_from
-                        && t.fp8a8_tma()
-                        && n_w.is_multiple_of(256)
-                        && !t.fp8a8_ws_narrow()
-                    {
-                        Some("fp8a8_tma")
-                    } else if !table.streams() && !(ws_from > 0 && per >= ws_from) && t.fp8a8_wgtma
-                    {
-                        Some("fp8a8_wgtma")
-                    } else {
-                        None
-                    };
-                    if let Some(mode) = mode
-                        && (!table.tabled() || windowed)
-                        && self.try_linear_primitive(
-                            "linear.indexed_matmul",
-                            vec![Some(x_id), Some(bank), Some(routes_id)],
-                            vec![Some(y)],
-                            vec![
-                                poem_ir::BoundAttr::Str(mode.to_owned()),
-                                poem_ir::BoundAttr::U32(128),
-                                poem_ir::BoundAttr::Bool(table.tabled()),
-                                poem_ir::BoundAttr::Bool(windowed),
-                                poem_ir::BoundAttr::Bool(false),
-                            ],
-                            crate::plugins::PrimitiveMeta {
-                                expert_bank: Some(bank),
-                                ..Default::default()
-                            },
-                        )?
-                    {
-                        return Ok(());
-                    }
-                    return linear::moe::select_fp8_w8a8(
-                        self.ctx(),
-                        x,
-                        codes.ptr,
-                        scales.ptr,
-                        codes.rows,
-                        routes,
-                        &mut self.tensor(y),
-                        table,
-                    );
+                    Some("fp8a8_tma")
+                } else if !table.streams() && !(ws_from > 0 && per >= ws_from) && t.fp8a8_wgtma {
+                    Some("fp8a8_wgtma")
+                } else {
+                    None
+                };
+                if let Some(mode) = mode
+                    && (!table.tabled() || windowed)
+                    && self.try_linear_primitive(
+                        "linear.indexed_matmul",
+                        vec![Some(x_id), Some(bank), Some(routes_id)],
+                        vec![Some(y)],
+                        vec![
+                            poem_ir::BoundAttr::Str(mode.to_owned()),
+                            poem_ir::BoundAttr::U32(128),
+                            poem_ir::BoundAttr::Bool(table.tabled()),
+                            poem_ir::BoundAttr::Bool(windowed),
+                            poem_ir::BoundAttr::Bool(false),
+                        ],
+                        crate::plugins::PrimitiveMeta {
+                            expert_bank: Some(bank),
+                            ..Default::default()
+                        },
+                    )?
+                {
+                    return Ok(());
                 }
-                linear::moe::select_fp8_w8a16(
+                linear::moe::select_fp8_w8a8(
                     self.ctx(),
-                    op,
                     x,
                     codes.ptr,
                     scales.ptr,
                     codes.rows,
-                    gran,
                     routes,
                     &mut self.tensor(y),
-                    None,
                     table,
                 )
             }
@@ -2427,21 +2488,23 @@ impl Run<'_> {
                 } else {
                     linear::affine::matmul
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act_t,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
             }
             None => match self.maybe_stored(*w) {
                 Some(block) => {
-                    if self.tensor(*y).rows > 0
+                    if block.dtype == Dtype::U8
+                        && self.tensor(*y).rows > 0
                         && self.try_linear_primitive(
                             "linear.matmul_kquant",
                             vec![Some(*act), Some(*w)],
@@ -2452,12 +2515,19 @@ impl Run<'_> {
                     {
                         return Ok(());
                     }
-                    linear::kquant::matmul(
-                        self.ctx(),
-                        self.tensor(*act),
-                        block,
-                        &mut self.tensor(*y),
-                    )
+                    let act_t = self.tensor(*act);
+                    if block.dtype == Dtype::Ptq1_0
+                        && act_t.rows >= self.ctx().tuning().qmm_gemm_from()
+                        && self.decoded_tile_holds(2 * block.rows, block.width)
+                    {
+                        return linear::kquant::ptq1_0_via_dense(
+                            self.ctx(),
+                            act_t,
+                            block,
+                            &mut self.tensor(*y),
+                        );
+                    }
+                    linear::kquant::matmul(self.ctx(), act_t, block, &mut self.tensor(*y))
                 }
                 None => linear::gemm::matmul(
                     self.ctx(),
@@ -2509,21 +2579,23 @@ impl Run<'_> {
                 } else {
                     linear::affine::lm_head
                 };
+                let (offset, factor) = linear::affine::form_of("linear.matmul", codes)?;
                 entry(
                     self.ctx(),
                     act_t,
                     codes,
                     scales,
-                    OffsetKind::Post,
+                    offset,
                     biases,
-                    Dtype::Bf16,
+                    factor,
                     &mut self.tensor(*y),
                     GroupSeat::RESIDENT,
                 )
             }
             None => match self.maybe_stored(*w) {
                 Some(block) => {
-                    if self.tensor(*y).rows > 0
+                    if block.dtype == Dtype::U8
+                        && self.tensor(*y).rows > 0
                         && self.try_linear_primitive(
                             "linear.matmul_kquant",
                             vec![Some(*act), Some(*w)],

@@ -66,11 +66,11 @@ def _pat_rmsnorm(kind):
         if kind == "plus_one_row":
             y = rmsnorm_plus_one(x, p.weight("weight", [W]), eps)
         elif kind == "plus_one_head":
-            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head_plus_one(x, p.weight("weight", [1]), p.u32("d"), eps)
         elif kind == "scaled_row":
             y = rmsnorm(x, p.weight("weight", [W]), eps)
         elif kind == "scaled_head":
-            y = rmsnorm_per_head(x, p.weight("weight", [W]), p.u32("d"), eps)
+            y = rmsnorm_per_head(x, p.weight("weight", [1]), p.u32("d"), eps)
         else:
             y = rmsnorm_no_scale(x, p.u32("d"), eps)
         p.export("y", y)
@@ -87,9 +87,9 @@ def _pat_rmsnorm_gated(weighted, act):
     def trace(p):
         p.free("value")
         p.free("axis")
-        x = p.rows("x", W)
+        x = p.rows("x", W, dtype.f32)
         gate = p.rows("gate", W)
-        w = p.weight("weight", [W], precision = dtype.f32) if weighted else None
+        w = p.weight("weight", [1], precision = dtype.f32) if weighted else None
         y = rmsnorm_gated(x, gate, w, W, 1e-5, act)
         p.export("y", y)
     return trace
@@ -149,7 +149,7 @@ def _pat_res_add_gated_lane(p):
 
 def _pat_res_add_gated_row(p):
     r_in = p.rows("y", W)
-    g = p.rows("g", W)
+    g = p.rows("g", W, dtype.f32)
     x = p.rows("x", W)
     p.export("y_out", gated_residual_add(r_in, g, x, None))
 
@@ -185,8 +185,11 @@ def _pat_clamp_fixed(p):
     p.export("y", y)
 
 def _pat_clamp_learned(p):
+    # This backend's learned clamp reads one bound each, broadcast over the row.
     x = p.rows("x", W)
-    y = clamp_learned(x, p.weight("lo", [W]), p.weight("hi", [W]))
+    y = clamp_learned(x, p.weight("lo", [1]), p.weight("hi", [1]))
+    p.require("lo", req(max_cols = 1))
+    p.require("hi", req(max_cols = 1))
     p.export("y", y)
 
 def _pat_standardize(p):
@@ -247,7 +250,7 @@ def _pat_modulate(form, slices, by_lane):
             m = p.tensor("m", ["lanes", m_width], dtype.f32)
             lanes = p.indices("lane_of_row")
         else:
-            m = p.rows("m", m_width)
+            m = p.rows("m", m_width, dtype.f32)
             lanes = None
         y = modulate(x, m, lanes, form)
         p.export("y", y)
@@ -333,8 +336,8 @@ def _pat_hc_fold_pre_shifted(p):
     streams = hc_fold(
         p.rows("x", W),
         p.rows("residual", 4 * W),
-        p.rows("post_in", 4),
-        p.rows("comb_in", 16),
+        p.rows("post_in", 4, dtype.f32),
+        p.rows("comb_in", 16, dtype.f32),
     )
     p.export("folded", streams)
     _shifted_pre(p, streams)
@@ -392,8 +395,8 @@ def _pat_hc_fold(p):
     y = hc_fold(
         p.rows("x", W),
         p.rows("streams", 4 * W),
-        p.rows("post_mix", 4),
-        p.rows("comb_mix", 16),
+        p.rows("post_mix", 4, dtype.f32),
+        p.rows("comb_mix", 16, dtype.f32),
     )
     p.export("y", y)
 
@@ -910,7 +913,7 @@ kernel(
     stage = "post_chain",
     unconditional = True,
     inplace = {"y_out": "y"},
-    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_residual_add_bf16)],
+    variants = [variant(when = {"x.dtype": dtype.bf16, "y.dtype": dtype.bf16}, configure = _metal_residual_add_bf16)],
 )
 
 # 3. fused.residual_add_rmsnorm
@@ -1448,9 +1451,13 @@ def _metal_modulate_bf16(call, dev):
     form = 0 if form_str == "scale_shift" else (1 if form_str == "scale" else 2)
     m_width = (2 if form == 0 else 1) * w
     has_lanes = call.has("lane_of_row")
+    # The vectors ride f32 where the pattern binds them so, else the rows' bf16.
+    entry = {dtype.f32: "modulate_bfloat16_f32", dtype.bf16: "modulate_bfloat16"}.get(call.dtype("m"))
+    if entry == None:
+        return None
     return launch(
         source = "modulate.metal",
-        entry = "modulate_bfloat16",
+        entry = entry,
         grid = _cols_bounded(w, _rows(call))[0],
         block = _cols_bounded(w, _rows(call))[1],
         args = [

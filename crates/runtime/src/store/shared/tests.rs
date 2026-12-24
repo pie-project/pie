@@ -640,9 +640,53 @@ fn one_lane_fire(shape: EngineShape, refs: Vec<u32>) -> crate::engine::FrameFire
             member_lanes: vec![0, 1],
             instances: Vec::new(),
             fire_stamps: Vec::new(),
+            pipelines: Vec::new(),
             lane_sets: Vec::new(),
             shapes: None,
         }],
         wave_slot: 0,
     }
+}
+
+// A load windowed in every kv row states a kv list of no bytes, every
+// lane's pages at the context a chunk: counted in its slots, a host or a
+// disk tier of a few thousand chunks passed a u32 slot ref, and its pages
+// would have been moved below the device for nothing.
+#[test]
+fn a_kv_list_of_no_bytes_takes_no_tier_below_the_device() {
+    let mut facts = facts();
+    facts.shapes[0].slot_bytes = 0;
+    facts.shapes[0].slots_per_chunk = 1 << 26;
+    facts.host_chunks = 4096;
+    facts.disk_chunks = 4096;
+    facts.validate().unwrap();
+    let tiers = Tiers::of(&facts).expect("the tiers count past a u32 of list slots");
+    assert_eq!((tiers.disk_slots, tiers.disk_chunk_slots), (0, 0));
+    let host = tiers
+        .host
+        .as_ref()
+        .expect("the host tier holds the records");
+    assert!(host.lock().unwrap().list().is_some());
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let stores = crate::store::registry::shared_stores(&shared, &tiers, 16, 4096);
+    let kv = stores.kv.lock();
+    assert_eq!((kv.host_swap_capacity(), kv.disk_free_slots()), (0, 0));
+}
+
+// A load windowed in every kv row pages by its kv list of no bytes as any
+// load with a list does: its rows take the list's pages, each a slot ref in
+// a chunk the pool opened. Held at no pages, its lanes named none, and the
+// engine read their slots as refs in the null chunk.
+#[test]
+fn rows_beside_a_kv_list_of_no_bytes_take_its_pages_past_the_null_chunk() {
+    let mut facts = facts();
+    facts.shapes[0].slot_bytes = 0;
+    let per_chunk = facts.shapes[0].slots_per_chunk;
+    facts.validate().unwrap();
+    let shared: Shared = Arc::new(Mutex::new(SharedPool::new(&facts, 256).unwrap()));
+    let stores = crate::store::registry::shared_stores(&shared, &Tiers::default(), 16, 256);
+    assert_eq!(stores.page_rows(), Some(16));
+    let mut kv = stores.kv.lock();
+    let pages = kv.reserve_device_pages(2).expect("the list's pages");
+    assert!(pages.iter().all(|page| page.0 >= per_chunk), "{pages:?}");
 }

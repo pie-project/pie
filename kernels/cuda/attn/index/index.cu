@@ -166,9 +166,12 @@ __device__ __forceinline__ void rope_interleave_inplace(
     }
 }
 
+// The rows of `from`, normed and turned into `idx_k`: the same plane, or one
+// apart where an arena kept the two apart.
 template <class T>
 __global__ void index_knorm_rope(
-    T* __restrict__ idx_k,
+    T* idx_k,
+    const T* from,
     const T* __restrict__ w,
     const T* __restrict__ b,
     const i32* __restrict__ positions,
@@ -182,22 +185,23 @@ __global__ void index_knorm_rope(
     const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int tid = static_cast<int>(threadIdx.x);
     T* row = idx_k + static_cast<long long>(n_row) * head_dim;
+    const T* in = from + static_cast<long long>(n_row) * head_dim;
 
     __shared__ float red[kBlock];
     float s = 0.f;
-    for (int d = tid; d < head_dim; d += kBlock) s += Elem<T>::to_f32(row[d]);
+    for (int d = tid; d < head_dim; d += kBlock) s += Elem<T>::to_f32(in[d]);
     red[tid] = s; __syncthreads();
     for (int o = kBlock / 2; o > 0; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; __syncthreads(); }
     const float mean = red[0] / head_dim;
     __syncthreads();
     float vv = 0.f;
-    for (int d = tid; d < head_dim; d += kBlock) { float x = Elem<T>::to_f32(row[d]) - mean; vv += x * x; }
+    for (int d = tid; d < head_dim; d += kBlock) { float x = Elem<T>::to_f32(in[d]) - mean; vv += x * x; }
     red[tid] = vv; __syncthreads();
     for (int o = kBlock / 2; o > 0; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; __syncthreads(); }
     const float inv = rsqrtf(red[0] / head_dim + eps);
     __syncthreads();
     for (int d = tid; d < head_dim; d += kBlock) {
-        const float x = (Elem<T>::to_f32(row[d]) - mean) * inv;
+        const float x = (Elem<T>::to_f32(in[d]) - mean) * inv;
         row[d] = Elem<T>::from_f32(x * Elem<T>::to_f32(w[d]) + Elem<T>::to_f32(b[d]));
     }
     __syncthreads();
@@ -209,9 +213,12 @@ __global__ void index_knorm_rope(
     }
 }
 
+// The rows of `from`, each head's first `rope_dim` dims turned, into `idx_q`:
+// the same plane, or one apart, which then takes the dims past them too.
 template <class T>
 __global__ void index_q_rope(
-    T* __restrict__ idx_q,
+    T* idx_q,
+    const T* from,
     const i32* __restrict__ positions,
     i32 n_heads, i32 head_dim, i32 rope_dim, float theta,
     const u32* __restrict__ win)
@@ -223,11 +230,15 @@ __global__ void index_q_rope(
     const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int h = static_cast<int>(threadIdx.x);
     if (h >= n_heads) return;
-    T* row = idx_q + (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+    const long long at = (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+    T* row = idx_q + at;
+    const T* in = from + at;
     float buf[kMaxRopeDim];
-    for (int d = 0; d < rope_dim; ++d) buf[d] = Elem<T>::to_f32(row[d]);
+    for (int d = 0; d < rope_dim; ++d) buf[d] = Elem<T>::to_f32(in[d]);
     rope_interleave_inplace(buf, rope_dim, positions[n_row], theta);
     for (int d = 0; d < rope_dim; ++d) row[d] = Elem<T>::from_f32(buf[d]);
+    if (idx_q != from)
+        for (int d = rope_dim; d < head_dim; ++d) row[d] = in[d];
 }
 
 // `index_knorm_rope` a warp a row (rows_vec): the layer norm's moments by
@@ -235,7 +246,8 @@ __global__ void index_q_rope(
 // rotated pairs a lane each, every pair's frequency its own.
 template <class T>
 __global__ void index_knorm_rope_warp(
-    T* __restrict__ idx_k,
+    T* idx_k,
+    const T* from,
     const T* __restrict__ w,
     const T* __restrict__ b,
     const i32* __restrict__ positions,
@@ -247,20 +259,21 @@ __global__ void index_knorm_rope_warp(
     const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int lane = static_cast<int>(threadIdx.x);
     T* row = idx_k + static_cast<long long>(n_row) * head_dim;
+    const T* in = from + static_cast<long long>(n_row) * head_dim;
     float s = 0.f;
-    for (int d = lane; d < head_dim; d += 32) s += Elem<T>::to_f32(row[d]);
+    for (int d = lane; d < head_dim; d += 32) s += Elem<T>::to_f32(in[d]);
     s = ::pie::warp_sum(s);
     const float mean = s / head_dim;
     float vv = 0.f;
     for (int d = lane; d < head_dim; d += 32) {
-        const float x = Elem<T>::to_f32(row[d]) - mean;
+        const float x = Elem<T>::to_f32(in[d]) - mean;
         vv += x * x;
     }
     vv = ::pie::warp_sum(vv);
     const float inv = rsqrtf(vv / head_dim + eps);
     __syncwarp();
     for (int d = lane; d < head_dim; d += 32) {
-        const float x = (Elem<T>::to_f32(row[d]) - mean) * inv;
+        const float x = (Elem<T>::to_f32(in[d]) - mean) * inv;
         row[d] = Elem<T>::from_f32(x * Elem<T>::to_f32(w[d]) + Elem<T>::to_f32(b[d]));
     }
     __syncwarp();
@@ -280,7 +293,8 @@ __global__ void index_knorm_rope_warp(
 // rotation, every pair at once rather than a head's pairs in turn.
 template <class T>
 __global__ void index_q_rope_pairs(
-    T* __restrict__ idx_q,
+    T* idx_q,
+    const T* from,
     const i32* __restrict__ positions,
     i32 n_heads, i32 head_dim, i32 rope_dim, float theta,
     const u32* __restrict__ win)
@@ -290,15 +304,24 @@ __global__ void index_q_rope_pairs(
     const int n_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
     const int half = rope_dim / 2;
     const int pos = positions[n_row];
-    for (int it = static_cast<int>(threadIdx.x); it < n_heads * half; it += static_cast<int>(blockDim.x)) {
-        const int h = it / half;
-        const int i = it % half;
-        T* row = idx_q + (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+    // the pairs a head writes: the turned ones, and apart from its input all
+    const int per = idx_q != from ? head_dim / 2 : half;
+    for (int it = static_cast<int>(threadIdx.x); it < n_heads * per; it += static_cast<int>(blockDim.x)) {
+        const int h = it / per;
+        const int i = it % per;
+        const long long at = (static_cast<long long>(n_row) * n_heads + h) * head_dim;
+        T* row = idx_q + at;
+        const T* in = from + at;
+        if (i >= half) {
+            row[2 * i] = in[2 * i];
+            row[2 * i + 1] = in[2 * i + 1];
+            continue;
+        }
         const float freq = powf(theta, -2.f * static_cast<float>(i) / static_cast<float>(rope_dim));
         float c, sn;
         __sincosf(static_cast<float>(pos) * freq, &sn, &c);
-        const float a = Elem<T>::to_f32(row[2 * i]);
-        const float bb = Elem<T>::to_f32(row[2 * i + 1]);
+        const float a = Elem<T>::to_f32(in[2 * i]);
+        const float bb = Elem<T>::to_f32(in[2 * i + 1]);
         row[2 * i] = Elem<T>::from_f32(a * c - bb * sn);
         row[2 * i + 1] = Elem<T>::from_f32(bb * c + a * sn);
     }

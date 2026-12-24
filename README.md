@@ -25,21 +25,35 @@ ROCm, Metal, Vulkan, XLA and WebGPU.
 
 ## Install
 
+This README describes `main`, built from source with
+[Rust](https://rustup.rs):
+
+```bash
+git clone https://github.com/pie-project/pie && cd pie
+cargo build --release -p pie-server --features metal   # or: cuda, vulkan, wgpu, rocm, xla
+cargo build --release -p pie -p ztensor-cli
+bash scripts/build-share.sh target/share/pie           # policies, drivers, models, importers
+export PATH="$PWD/target/release:$PATH"
+```
+
+The install script installs the last release, whose commands differ from the
+ones below: follow the [install guide](https://pie-project.org/docs/install)
+with it.
+
 ```bash
 curl -fsSL https://pie-project.org/install.sh | bash        # Linux, macOS, WSL
 irm https://pie-project.org/install.ps1 | iex               # Windows PowerShell
 ```
 
 Import a checkpoint for an architecture (a file in `share/pie/models`;
-`ztensor families` lists them), then serve it:
+`ztensor families` lists them), then serve it (`hf` is
+`pip install huggingface_hub`'s):
 
 ```bash
 hf download Qwen/Qwen3.5-0.8B --local-dir qwen3.5-0.8b
 ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
-pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt
+pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt --driver chatml.wasm
 ```
-
-More in the [install guide](https://pie-project.org/docs/install).
 
 ## Write an inferlet
 
@@ -79,13 +93,23 @@ in [`examples/`](examples).
 
 ## Run
 
+Built from source, a Python or JavaScript inferlet needs its language
+component first (`uv tool install componentize-py`; Node for JavaScript):
+
+```bash
+bash scripts/build-languages.sh target/languages
+tar -C target/share/pie -xzf target/languages/pie-language-python.tar.gz
+```
+
+With `pie-server` running:
+
 ```bash
 pie run main.py -- --prompt "The capital of France is"
 ```
 
-`pie-server` also serves the OpenAI, Anthropic and Gemini APIs through a
-[driver](drivers/README.md) (`--driver chatml.wasm`, or `[routes]` in the
-config). Pie's own endpoints are under `/_pie/`.
+`pie-server` also serves the OpenAI, Anthropic and Gemini APIs through the
+model's [driver](drivers/README.md) (`--driver` above, or `[routes]` in the
+config); without one they answer 404. Pie's own endpoints are under `/_pie/`.
 
 ```python
 from openai import OpenAI
@@ -106,13 +130,6 @@ await (await client.run("chat", ws=checkpoint, prompt="Instead...")).result()
 Clients and embeddings: [`pie-client`](packages/python/client),
 [`pie-server`](packages/python/server) (Python),
 [`@pie-project/server`](packages/javascript/server) (Node, browsers).
-
-## Build from source
-
-```bash
-cargo build --release -p pie-server --features metal   # or: cuda, vulkan, wgpu, rocm, xla
-cargo build --release -p pie -p ztensor-cli
-```
 
 ## Community & License
 

@@ -209,14 +209,10 @@ impl SlotPool {
         free: impl Fn(u32) -> bool,
     ) -> Vec<u32> {
         let run = run.max(1);
-        if run > self.segments.segment_chunks() {
-            return Vec::new();
-        }
         let limit = below.min(self.ceiling);
         let most = (room / run) as usize;
         let mut firsts = Vec::new();
-        for segment in 0..self.segments.count() {
-            let range = self.segments.range(segment);
+        for range in self.segments.run_ranges() {
             let mut stretch = 0u32;
             for chunk in range.start..range.end.min(limit) {
                 if !free(chunk) {
@@ -439,19 +435,17 @@ impl SlotPool {
     #[must_use]
     pub fn committable_runs(&self, run: u32) -> u32 {
         let run = run.max(1);
-        if run > self.segments.segment_chunks() {
-            return 0;
-        }
-        let limit = self.state_limit().min(self.ceiling);
-        let prefix: u32 = self
-            .segments
-            .uncommitted()
-            .filter(|&segment| segment < self.top_segment && self.backs(segment))
+        let to_commit: Vec<bool> = (0..self.segments.count())
             .map(|segment| {
-                let range = self.segments.range(segment);
-                range.end.min(limit).saturating_sub(range.start) / run
+                self.segments.state(segment) == SegmentState::Uncommitted
+                    && segment < self.top_segment
+                    && self.backs(segment)
             })
-            .sum();
+            .collect();
+        let prefix = self.runs_where(run, u32::MAX, |chunk| {
+            to_commit[self.segments.of(chunk) as usize]
+        });
+        let prefix = u32::try_from(prefix.len()).unwrap_or(u32::MAX);
         let lent: u32 = self
             .lent_unbacked()
             .iter()
@@ -461,15 +455,15 @@ impl SlotPool {
     }
 
     /// `pieces` runs of `run` adjacent free chunks for `holder`, each run
-    /// inside one segment, the lowest first, each chunk opened for `shape`
+    /// inside one range of segments, the lowest first, each chunk opened for `shape`
     /// and all its slots taken: refs in order, a run's chunks in physical
     /// order. A run longer than one is kept so (an evacuation moves it
     /// whole) until its first chunk is free again. All or nothing.
     ///
     /// # Errors
     ///
-    /// [`SlotError::RunPastSegment`] where `run` is past a segment's
-    /// chunks; [`SlotError::NoChunkRun`] where fewer than `pieces` such
+    /// [`SlotError::RunPastSegment`] where `run` is past such a
+    /// range's chunks; [`SlotError::NoChunkRun`] where fewer than `pieces` such
     /// runs are free, naming what was.
     pub fn acquire_chunk_runs(
         &mut self,
@@ -484,7 +478,7 @@ impl SlotPool {
             .ok_or(SlotError::UnknownShape(shape))?
             .spc();
         let run = run.max(1);
-        let segment = self.segments.segment_chunks();
+        let segment = self.segments.run_chunks();
         if run > segment {
             return Err(SlotError::RunPastSegment { run, segment });
         }
@@ -498,13 +492,11 @@ impl SlotPool {
                 free_chunks: self.free_chunks(),
             });
         }
-        // Each piece inside one segment, whatever found it: on Metal a
-        // segment is a buffer of its own, and a piece across its end reads
-        // past it ("a guest piece ... lies across the end of its
-        // segment").
+        // Each piece inside one range of the engine's, whatever found it: on
+        // Metal a buffer, and a piece across its end reads past it.
         if let Some(&first) = firsts[..pieces as usize]
             .iter()
-            .find(|&&first| self.segments.of(first) != self.segments.of(first + run - 1))
+            .find(|&&first| first / segment != (first + run - 1) / segment)
         {
             return Err(SlotError::RunAcrossSegment { first, run });
         }

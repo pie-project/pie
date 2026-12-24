@@ -30,7 +30,7 @@ pub enum Format {
     MiniCpm,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Format)] = &[
     ("dots", Format::Dots),
     ("ernie", Format::Ernie),
@@ -39,10 +39,10 @@ const FORMATS: &[(&str, Format)] = &[
 ];
 
 impl Format {
-    /// The form `args.format` names; what this driver does not read is
+    /// The form the model's `format` names; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("invoke", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let args = Args::of("invoke", model, args)?;
         let format = args.format(FORMATS)?;
         args.finish()?;
         Ok(format)

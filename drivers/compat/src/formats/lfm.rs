@@ -43,7 +43,7 @@ pub struct Variant {
     pub format: Format,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
     (
         "lfm2",
@@ -66,10 +66,10 @@ const FORMATS: &[(&str, Variant)] = &[
 ];
 
 impl Variant {
-    /// The form `args.format` names; what this driver does not read is
+    /// The form the model's `format` names; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("LFM", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let args = Args::of("LFM", model, args)?;
         let variant = args.format(FORMATS)?;
         args.finish()?;
         Ok(variant)
@@ -451,8 +451,8 @@ impl crate::tagged::Family for Variant {
     const STOPS: &'static [&'static str] = &STOPS;
     const OPENS_ON_BOS: bool = true;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
-        Variant::of_args(args)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        Variant::stated(model, args)
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {

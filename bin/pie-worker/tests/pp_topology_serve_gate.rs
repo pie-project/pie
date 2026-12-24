@@ -281,6 +281,9 @@ fn one_rank(zt: &Path, home: &Path, what: &str) -> Vec<Position> {
         format!("{} {what}", BACKEND.label),
         Duration::from_secs(600),
     );
+    cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{what}: {e}\n{}", serve.logs_raw()));
     let lp = prompt_logprobs(cluster.gateway_http_addr);
     serve.stop_graceful(Duration::from_secs(15));
     lp
@@ -409,6 +412,9 @@ fn spawn_mesh(zt: &Path, tmp: &Path, tag: &str, pp: u32, tp: u32, member_budgets
         format!("{} {tag} pie serve --rendezvous", BACKEND.label),
         Duration::from_secs(600),
     );
+    cluster
+        .wait_routable(Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("{tag}: {e}\n{}", serve.logs_raw()));
     let addr = cluster.gateway_http_addr;
     Mesh {
         _cluster: cluster,

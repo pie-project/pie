@@ -17,7 +17,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Dots3 NOTE's tokenizer: Qwen 2's byte-level BPE (NFC, its split), its
 # 151643 merges' vocabulary then 85 added tokens, each pinned where the
@@ -259,6 +259,7 @@ def dots3_note(c):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -310,7 +311,7 @@ def config(size = "prev", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides)
+    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides, format = "dots")
     if layers != None:
         c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
     if experts != None:

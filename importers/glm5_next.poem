@@ -7,7 +7,7 @@
 # its field in the model's state.
 
 load("../models/glm5_next.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
+load("./lib/codec.poem", "bank", "cuts_layers", "layer_after", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
 
 # Reading a checkpoint: each weight from its tensor, as the release keeps it
 # (`hf`, its FP8 dequantized where the deployment holds another dtype) or
@@ -165,11 +165,12 @@ def read_tower(b, r, t, c):
     ]:
         t_(w, name)
 
-def read_mtp(b, r, s, c):
-    """The draft head, the layer after the last, as the part `mtp`: its
-    fused `eh_proj` cut in two."""
+def read_mtp(b, r, s, c, cut):
+    """The draft head, the layer after the release's last, as the part
+    `mtp`: its fused `eh_proj` cut in two."""
     m = s.mtp
-    n = lambda leaf: "model.language_model.layers.{}.{}".format(c.layers, leaf)
+    draft = layer_after(lambda i, leaf: "model.language_model.layers.{}.{}".format(i, leaf), "eh_proj.weight", c.layers, cut)
+    n = lambda leaf: "model.language_model.layers.{}.{}".format(draft, leaf)
     part = "mtp"
     t = lambda w, name: read_tensor(b, w, n(name), part = part)
     t(m.pre_fc.embedding.w if m != None else None, "enorm.weight")
@@ -185,7 +186,7 @@ def read_mtp(b, r, s, c):
     read_moe(b, r, n, m.mlp, part)
     t(m.norm.w, "shared_head.norm.weight")
 
-def read(b, s, c, r):
+def read(b, s, c, r, cut):
     one(b, r, s.embed, "model.language_model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.language_model.norm.weight")
     one(b, r, s.head, "lm_head.weight")
@@ -215,7 +216,7 @@ def read(b, s, c, r):
     if hasattr(s, "tower"):
         read_tower(b, r, s.tower, c)
     if hasattr(s, "mtp"):
-        read_mtp(b, r, s, c)
+        read_mtp(b, r, s, c, cut)
 
 def released():
     """Whether the checkpoint is the release's: its projections FP8 beside
@@ -232,7 +233,7 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: released(),
-            extra = lambda b, s: read(b, s, c, reader(True)),
+            extra = lambda b, s: read(b, s, c, reader(True), cuts_layers(m)),
         ),
         checkpoint(
             "mlx",
@@ -240,6 +241,6 @@ def checkpoints(b, s, m):
             # Its streams' mix is its own: every multimodal release under
             # `model.language_model.` holds the table.
             recognizes = lambda ckpt: has("model.language_model.layers.0.hc_attn_base") and not released(),
-            extra = lambda b, s: read(b, s, c, reader(False)),
+            extra = lambda b, s: read(b, s, c, reader(False), cuts_layers(m)),
         ),
     ]

@@ -3,18 +3,13 @@ use dtype::Dtype;
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
+use crate::kernels_metal::tuning::Tuning;
 
 const FILE: &str = "attn/voxel.metal";
 
 const OP: &str = "attn.voxel";
 
 const THREADS: u32 = 128;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Segment {
-    Clip,
-    Frames(u32),
-}
 
 fn stamp(channels: u32) -> Result<&'static str, Error> {
     match channels {
@@ -35,11 +30,12 @@ fn stamp(channels: u32) -> Result<&'static str, Error> {
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     ctx: &Ctx<'_>,
+    tuning: &Tuning,
     q: Tensor,
     k: Tensor,
     v: Tensor,
     grid: Tensor,
-    segment: Segment,
+    segment: poem_ir::VoxelSegment,
     sm_scale: f32,
     y: Tensor,
     base: u32,
@@ -70,19 +66,41 @@ pub fn attention(
             format!("the query has {} rows and the answer {}", q.rows, y.rows),
         ));
     }
-    let frames = match segment {
-        Segment::Clip => 0i32,
-        Segment::Frames(0) => {
-            return Err(refuse(
-                OP,
-                "a segment of zero frames names no block; `Clip` is what one block per \
-                 clip is spelled",
-            ));
-        }
-        Segment::Frames(n) => i32::try_from(n).unwrap_or(i32::MAX),
+    let Some(frames) = segment.code() else {
+        return Err(refuse(
+            OP,
+            "a segment of zero frames names no block; `Clip` is what one block per \
+             clip is spelled",
+        ));
     };
     if q.rows == 0 {
         return Ok(());
+    }
+    if let Some(split) = super::ragged::nax_split(tuning, channels) {
+        let symbol = crate::kernels_metal::linear::qmm::symbol;
+        let entry = symbol(&format!("voxel_nax_c{channels}"));
+        let point = symbol(&format!(
+            "PIE_VOXEL_NAX_POINT(\"{entry}\",{channels},{split})"
+        ));
+        let threads = 32 * split;
+        let tiles = q.rows.div_ceil(super::ragged::NAX_ROWS);
+        return ctx.fire(
+            Fire::at(super::ragged::NAX_FILE, entry)
+                .stamp(point)
+                .apply(Grid::of([tiles * threads, 1, 1], [threads, 1, 1])),
+            &[
+                q.arg(),
+                k.arg(),
+                v.arg(),
+                y.arg_mut(),
+                grid.arg(),
+                q.rows.arg(),
+                clips.arg(),
+                frames.arg(),
+                sm_scale.arg(),
+                stated(OP, base)?.arg(),
+            ],
+        );
     }
     let width = stamp(channels)?;
     let entry = match width {

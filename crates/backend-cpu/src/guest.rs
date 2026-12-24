@@ -252,6 +252,32 @@ impl GuestPlane {
         }
     }
 
+    /// The oldest cell guest input channel `id` holds, as `f32`s: what a
+    /// lane feeding it reads at this fire.
+    pub(crate) fn input_values(&self, id: ChannelId) -> Result<Vec<f32>> {
+        let ring = self.channels.get(&id).ok_or_else(|| {
+            Error::Program(format!(
+                "a guest input feed names channel {id}, which no instance here carries"
+            ))
+        })?;
+        if ring.is_empty() {
+            return Err(Error::Program(format!(
+                "guest input channel {id} holds no cell; publish one before the fire that \
+                 reads it"
+            )));
+        }
+        Ok(match ring.front() {
+            Value::F32(v) => v,
+            Value::Bf16(v) => v
+                .into_iter()
+                .map(|bits| f32::from_bits(u32::from(bits) << 16))
+                .collect(),
+            Value::I32(v) => v.into_iter().map(|x| x as f32).collect(),
+            Value::U32(v) => v.into_iter().map(|x| x as f32).collect(),
+            Value::Bool(v) => v.into_iter().map(|x| f32::from(u8::from(x))).collect(),
+        })
+    }
+
     pub(crate) fn take(&mut self, instance: InstanceId, channel: u32) -> Result<Option<Vec<u8>>> {
         let seat = self.instances.get_mut(&instance).ok_or(Error::Closed {
             what: "instance",

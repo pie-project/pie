@@ -14,7 +14,7 @@ from pie.server import Server
 async def main():
     cfg = Config(
         model=ModelConfig(arch="qwen35.poem", args={"size": "d0p8b"}, weights="./qwen35-0.8b.zt"),
-        routes={"/": Route(driver="chatml.wasm", args={"format": "qwen35"})},
+        routes={"/": Route(driver="chatml.wasm")},
         engine=EngineConfig(type="cuda", device=["cuda:0"]),
     )
     async with Server(cfg) as server:

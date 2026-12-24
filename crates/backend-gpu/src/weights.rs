@@ -819,6 +819,14 @@ fn pairings<'a>(
                           stamps reads one; it serves on cuda",
                 });
             }
+            ScaleForm::F16Gains => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
+                          and no point this shell stamps reads one; it serves on cuda, rocm \
+                          and the host",
+                });
+            }
         };
 
         let biases = match (attachment.scale_form, attachment.zero_point_tensor) {

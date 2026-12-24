@@ -206,29 +206,25 @@ impl Region {
 
     #[must_use]
     pub fn complement(&self, space: &[Set]) -> Region {
-        let mut out = Region::full(space);
-        for b in &self.boxes {
-            let mut outside = Region::nothing();
-            for (var, set) in b.iter().enumerate() {
-                outside = outside.union(&Region::on(space, var, &space[var].minus(set)));
-            }
-            out = out.intersect(&outside);
-            if out.is_empty() {
-                break;
-            }
-        }
-        out
+        Region::full(space).minus(self)
     }
 
+    /// The points of `self` outside `other`. Each box of `other` is cut out
+    /// of the boxes it meets, the rest of one split in disjoint pieces: what
+    /// is left never holds a point twice, however many boxes overlap.
     #[must_use]
-    pub fn minus(&self, other: &Region, space: &[Set]) -> Region {
-        self.intersect(&other.complement(space))
+    pub fn minus(&self, other: &Region) -> Region {
+        let mut left = self.boxes.clone();
+        for cut in &other.boxes {
+            left = left.into_iter().flat_map(|b| outside(b, cut)).collect();
+        }
+        Region { boxes: left }.simplified()
     }
 
     /// Whether every point of `self` lies in `of`.
     #[must_use]
-    pub fn is_subset(&self, of: &Region, space: &[Set]) -> bool {
-        self.minus(of, space).is_empty()
+    pub fn is_subset(&self, of: &Region) -> bool {
+        self.minus(of).is_empty()
     }
 
     /// The region with `var` pinned to `value`, or nothing when no box holds
@@ -289,9 +285,46 @@ impl Region {
     }
 }
 
+/// Box `b` outside box `cut`, in disjoint boxes: at each variable, what the
+/// cut leaves of it, over the part of the variables before it the cut holds.
+fn outside(mut b: Vec<Set>, cut: &[Set]) -> Vec<Vec<Set>> {
+    if b.iter().zip(cut).any(|(x, y)| x.intersect(y).is_empty()) {
+        return vec![b];
+    }
+    let mut out = Vec::new();
+    for (var, set) in cut.iter().enumerate() {
+        let rest = b[var].minus(set);
+        b[var] = b[var].intersect(set);
+        if !rest.is_empty() {
+            let mut piece = b.clone();
+            piece[var] = rest;
+            out.push(piece);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A measured ladder states a box a shape and row range, hundreds of
+    /// them: what they leave uncovered is told in no time, and exactly.
+    #[test]
+    fn many_boxes_cut_out_leave_exactly_the_points_outside_them() {
+        let space = vec![Set::span(0, 63), Set::span(0, 63), Set::span(0, 63)];
+        let mut cover = Region::nothing();
+        for i in 0..200i64 {
+            let sides = [i * 7 % 64, i * 13 % 64, i * 29 % 64];
+            let b = sides.map(|at| Set::span(at, at + i % 9)).to_vec();
+            cover = cover.union(&Region { boxes: vec![b] });
+        }
+        let gap = cover.complement(&space);
+        for i in 0..64 * 64 * 64i64 {
+            let at = [i / 4096, i / 64 % 64, i % 64];
+            assert_ne!(cover.contains(&at), gap.contains(&at), "{at:?}");
+        }
+    }
 
     #[test]
     fn a_set_minus_cuts_holes_and_ends() {

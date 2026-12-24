@@ -238,6 +238,22 @@ impl Buffers {
     }
 }
 
+/// The bytes the extended run's scratch takes once arming's fires have
+/// backed it, under a widest bucket of `max_rows` tokens: what
+/// [`Buffers::reserve`] widens the activation's span by
+/// (`RsScratch::need` at [`Buffers::rows_ext`]); 0 for a trace that
+/// buffers no recurrence. Haru's, 57,728 bytes a row of the run, is 6624
+/// MiB at a 60097-token top.
+pub fn extended_run_bytes(trace: &Trace, max_rows: u32) -> Result<u64> {
+    if read(trace, 1)?.is_none() {
+        return Ok(0);
+    }
+    Ok(crate::run::RsScratch::need(
+        Buffers::rows_ext(max_rows),
+        ext_row_bytes(trace)?,
+    ))
+}
+
 fn ext_row_bytes(trace: &Trace) -> Result<u64> {
     let mut defined: HashMap<u32, usize> = HashMap::new();
     for (at, node) in trace.nodes.iter().enumerate() {
@@ -1087,6 +1103,19 @@ mod tests {
     const HEAD_DIM: u64 = 32;
     const PAGE: u32 = 16;
 
+    /// Haru's extended run at a 60097-token top takes 6624 MiB once
+    /// arming has fired it, the term no fit counted (the A40's ledger:
+    /// "rs scratch 6624"); at main's 65536, 7223. A trace that buffers
+    /// nothing takes none.
+    #[test]
+    fn an_extended_run_takes_twice_the_top_of_its_widest_rows() {
+        let haru = poem_compiler::testing::deployment("haru-bf16-kv-bf16").trace(Platform::Cuda);
+        assert_eq!(extended_run_bytes(&haru, 60097).unwrap() >> 20, 6624);
+        assert_eq!(extended_run_bytes(&haru, 65536).unwrap() >> 20, 7223);
+        let clip = poem_compiler::testing::deployment("clip-bf16-kv-bf16").trace(Platform::Cuda);
+        assert_eq!(extended_run_bytes(&clip, 65536).unwrap(), 0);
+    }
+
     fn row(width: u64, dtype: Dtype) -> ValueDecl {
         ValueDecl {
             def: Def::Op(0),
@@ -1154,6 +1183,8 @@ mod tests {
             cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: Vec::new(),
         }
     }

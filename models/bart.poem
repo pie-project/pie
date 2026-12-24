@@ -70,7 +70,7 @@ def bart_encoder(c, n_layers):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
         pos_idx = (arm.positions().cast(dtype.f32) + 2.0).cast(dtype.i32)
         pos = ops.gather.embed(pos_idx, s.pos_embed, pos_slots)
-        y = s.emb_norm(residual_add(shared(arm.tokens()), pos))
+        y = s.emb_norm(residual_add(shared(arm.tokens(lanes = 1)), pos))
         for layer in s.layers:
             y = layer(y, g)
         output("hidden", y)
@@ -166,7 +166,17 @@ def bart(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions)
+    # The decoder opens on `</s>`, the release's `decoder_start_token_id`,
+    # then `<s>`, its `forced_bos_token_id`. The context it serves: the
+    # encoder's rows (the memory) and the decoder's tokens each fill a set
+    # of their own, and each is at most the `max_pos` its position table
+    # indexes.
+    return program(
+        s,
+        forward,
+        precisions = precisions,
+        meta = {"decoder_start": [2, 0], "context": c.max_pos},
+    )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

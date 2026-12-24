@@ -7,10 +7,10 @@
 //! One rule states the bytes and lays them: a set (or an arm's scratch) is
 //! laid whole, back to back, where the runtime gives one run of slots (it
 //! does when two of the state share a chunk); else in pieces of `run` whole
-//! chunks, `run` the chunks the largest set needs, the sets packed in their
-//! order, each whole in one piece ([`state_of`], [`places`]). The runtime
-//! takes the pieces the stated bytes ask (`store::roles::scratch_part`), so
-//! the two agree by construction.
+//! chunks, `run` the chunks the largest set of the pair and its instance
+//! needs, the sets packed in their order, each whole in one piece
+//! ([`state_of`], [`places`]). The runtime takes the pieces the stated bytes
+//! ask (`store::roles::scratch_part`), so the two agree by construction.
 
 use engine::program::GuestState;
 
@@ -33,8 +33,11 @@ impl Room {
     }
 
     /// The chunks a piece takes: what the largest of `sets` needs, one at
-    /// least.
+    /// least, and 0 where they share a run of slots.
     fn run_of(&self, sets: &[u64]) -> u32 {
+        if self.in_slots(sets.iter().sum()) {
+            return 0;
+        }
         let largest = sets.iter().copied().max().unwrap_or(0);
         u32::try_from(largest.div_ceil(self.chunk_bytes.max(1)).max(1)).unwrap_or(u32::MAX)
     }
@@ -56,25 +59,22 @@ fn pack(sets: &[u64], piece: u64) -> Vec<(usize, u64)> {
     out
 }
 
-/// The bytes `sets` take as the pool places them, and the chunks a piece
-/// takes where they lie in whole chunks (0 where they share a run of slots).
+/// The bytes `sets` take as the pool places them: in one run of slots, or in
+/// pieces of `run` chunks.
 #[must_use]
-pub fn state_of(sets: &[u64], room: Room) -> (u64, u32) {
+pub fn state_of(sets: &[u64], run: u32, room: Room) -> u64 {
     let total: u64 = sets.iter().sum();
-    if total == 0 {
-        return (0, 0);
-    }
     if room.in_slots(total) {
-        return (total, 0);
+        return total;
     }
-    let run = room.run_of(sets);
     let piece = u64::from(run) * room.chunk_bytes;
     let pieces = pack(sets, piece).last().map_or(0, |&(at, _)| at + 1);
-    (pieces as u64 * piece, run)
+    pieces as u64 * piece
 }
 
-/// A pair's and an instance's state, each by [`state_of`]: what the engine
-/// states for a (program, extents) pair (`engine::Engine::guest_state`).
+/// A pair's and an instance's state, each by [`state_of`] in pieces of the
+/// one run the runtime takes for both: what the engine states for a
+/// (program, extents) pair (`engine::Engine::guest_state`).
 #[must_use]
 pub fn guest_state(
     pair_sets: &[u64],
@@ -82,8 +82,9 @@ pub fn guest_state(
     resident: u64,
     room: Room,
 ) -> GuestState {
-    let (per_pair, pair_run) = state_of(pair_sets, room);
-    let (per_instance, instance_run) = state_of(&with_resident(resident, instance_sets), room);
+    let instance_sets = with_resident(resident, instance_sets);
+    let run = room.run_of(pair_sets).max(room.run_of(&instance_sets));
+    let per_instance = state_of(&instance_sets, run, room);
     GuestState {
         // What a later fire reads as a fire left it (a beam group's state): laid first in the instance's place, copied
         // down a tier at a park and back byte for byte. A group's state
@@ -94,8 +95,8 @@ pub fn guest_state(
         // arm (today's arms folded in), the place's packing slack with it.
         scratch: per_instance - resident,
         scratch_arms: 1,
-        per_pair,
-        run: pair_run.max(instance_run),
+        per_pair: state_of(pair_sets, run, room),
+        run,
     }
 }
 
@@ -142,5 +143,27 @@ pub fn places(sets: &[u64], pieces: &[u64]) -> Result<Vec<(usize, u64)>> {
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pair's sets lie in the pieces the runtime takes for its bytes, where
+    /// its instance's larger set makes them longer than its own ask.
+    #[test]
+    fn a_pairs_sets_lie_in_pieces_as_long_as_its_instances() {
+        let room = Room {
+            slot_bytes: 64 << 10,
+            chunk_slots: 16,
+            chunk_bytes: 1 << 20,
+        };
+        let (pair, instance) = ([9 << 20; 4], [14 << 20]);
+        let state = guest_state(&pair, &instance, 0, room);
+        assert_eq!((state.run, state.per_pair), (14, 4 * (14 << 20)));
+        let piece = u64::from(state.run) * room.chunk_bytes;
+        let taken = vec![piece; state.per_pair.div_ceil(piece) as usize];
+        assert_eq!(places(&pair, &taken).unwrap().last(), Some(&(3, 0)));
     }
 }

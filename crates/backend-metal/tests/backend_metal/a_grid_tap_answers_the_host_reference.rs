@@ -155,9 +155,12 @@ fn a_grid_tap_answers_the_host_reference() {
                 want_ids[..],
                 "{kind:?} patch ({row}, {col}) of {rows}x{cols}"
             );
+            // A weight is a place on the table less a whole tap, so it errs by
+            // the place's rounding: a last bit or two of a number near `SIDE`.
+            let bound = 2.0 * SIDE as f32 * f32::EPSILON;
             for (g, w) in got_w[at].iter().zip(&want_w) {
                 assert!(
-                    (g - w).abs() <= 1e-6,
+                    (g - w).abs() <= bound,
                     "{kind:?} patch ({row}, {col}) of {rows}x{cols}: weight {g} against {w}"
                 );
             }

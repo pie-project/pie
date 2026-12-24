@@ -107,13 +107,22 @@ impl<'v> StarlarkValue<'v> for PatternHandle {
 #[allow(unused_variables)]
 #[starlark_module]
 fn pattern_methods(builder: &mut MethodsBuilder) {
-    fn rows(
+    /// A hole of rows `width` wide, bf16 unless `dt` states another dtype
+    /// (an f32 gate, an i32 page).
+    fn rows<'v>(
         #[starlark(this)] _this: &PatternHandle,
         #[starlark(require = pos)] name: &str,
         #[starlark(default = 64)] width: i32,
+        #[starlark(default = NoneOr::None)] dt: NoneOr<Star<'v>>,
     ) -> anyhow::Result<ValueHandle> {
         let w = u64::try_from(width).map_err(|_| anyhow::anyhow!("width must be >= 0"))?;
-        let v = with_active(|p| p.rows(name.to_owned(), w))?;
+        let v = match dt {
+            NoneOr::None => with_active(|p| p.rows(name.to_owned(), w))?,
+            NoneOr::Other(dt) => {
+                let dtype = unpack_dtype(dt)?;
+                with_active(|p| p.tensor(name.to_owned(), vec![Dim::Tokens, Dim::Const(w)], dtype))?
+            }
+        };
         Ok(hold(v))
     }
 

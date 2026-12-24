@@ -81,7 +81,8 @@ def read_safetensors(b, s, trunk, head_name, tower = None):
 
 def checkpoints(b, s, m):
     """The formats a Mistral 3 release is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    # Devstral Small's release holds a `tekken.json` alone.
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tekken.json"])
     t = getattr(config(**m.args), "vision", None)
     return [
         checkpoint(

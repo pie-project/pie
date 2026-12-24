@@ -27,6 +27,19 @@ static CUDA_WORK_QUEUES: extern "C" fn() = {
     queues
 };
 
+/// What the memory cgroup this process runs in has counted, as the host
+/// reads its cgroups ([`engine::host_memory::counted`]): what a process's
+/// watch ([`daemon::watch`]) reads at its start and its child's end.
+#[must_use]
+pub fn watched_memory() -> daemon::watch::Memory {
+    let counted = engine::host_memory::counted();
+    daemon::watch::Memory {
+        oom_kills: counted.oom_kills,
+        limit: counted.limit,
+        peak: counted.peak,
+    }
+}
+
 /// Installs process-wide startup globals (the `rustls` crypto provider and
 /// linker retention for the Linux CUDA `.init_array` work-queue constructor).
 pub fn install_process_globals() {

@@ -56,6 +56,7 @@ windows-sys = { version = "0.61", features = [
 # The tests read releases as `ztensor import` does.
 checkpoint = { path = ".", features = ["import"] }
 tempfile = "3"
+zip = { version = "7", default-features = false }
 
 [lints]
 workspace = true

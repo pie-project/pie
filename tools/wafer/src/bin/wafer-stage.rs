@@ -60,7 +60,7 @@ fn run() -> Result<(), String> {
                     .transpose()?,
             };
             let plan = target::plan(&trace, &ask)?.plan;
-            let contract = poem_compiler::catalog::contract_for(&trace, &checkpoint)?;
+            let contract = d.contract_at(&checkpoint, poem_ir::Platform::Cerebras)?;
             (plan, land(&trace, &contract, &checkpoint)?)
         }
     };

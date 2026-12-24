@@ -3,7 +3,7 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/qwen4.poem", "config")
-load("./lib/codec.poem", "at_path", "flattened", "nvfp4_bank", "product", "read_bank", "read_expr", "read_fused", "read_tensor", "squeezed", "notes_leaf", "told")
+load("./lib/codec.poem", "at_path", "cuts_experts", "flattened", "nvfp4_bank", "product", "read_bank", "read_cut", "read_expr", "read_fused", "read_tensor", "squeezed", "notes_leaf", "told")
 
 # How a Qwen 3.8 Flash Next checkpoint is laid out: transformers' names,
 # modelopt's NVFP4 export of them (each expert its own e2m1 planes, the
@@ -76,9 +76,10 @@ LAYOUTS = [
 
 CHANNELS = 3
 
-def recognizes(c, layers, layout):
+def recognizes(c, layers, cut, layout):
     """`layout` is recognized by its embedding, its hyper-connection stream
-    width and layer count; modelopt's, which shares transformers' names, by
+    width and layer count (at least `layers` where the program is `cut`
+    short of the release, whose deeper layers are left unread); modelopt's, which shares transformers' names, by
     the e4m3 scales of its first expert; mlx_vlm's, which shares mlx_lm's,
     by the name of its first n-gram part."""
     scaled = lambda: has(layout.trunk + "layers.0.mlp.experts.0.gate_proj.weight_scale")
@@ -92,7 +93,7 @@ def recognizes(c, layers, layout):
         and has(hc_norm)
         and shape(hc_norm) == [c.streams * c.hidden]
         and has(last_layer)
-        and not has(past_layer)
+        and (cut or not has(past_layer))
         and scaled() == layout.nvfp4
         and vlm() == layout.vlm
     )
@@ -173,15 +174,17 @@ def read_tower(b, t, prefix, channels_last):
     ]:
         tensor(at_path(t, path), v(name))
 
-def reader(b, root, part):
+def reader(b, root, part, cut = False):
     """How the weights below `root` (a layer, or the part `part`'s head,
-    which may be cut: `None`) are read, each by its dotted path."""
+    which may be cut: `None`) are read, each by its dotted path; under `cut`
+    (`cuts_experts`) a release's first experts."""
     w = lambda path: at_path(root, path)
     return struct(
         tensor = lambda path, name: read_tensor(b, w(path), name, part = part),
+        cut = lambda path, name: read_cut(b, w(path), name, cut, part = part),
         expr = lambda path, name, expr: read_expr(b, w(path), name, expr, part = part),
         rows = lambda path, name, start, rows: read_rows(b, w(path), name, start, rows, part = part),
-        fused = lambda paths, name, axis: read_fused(b, [w(p) for p in paths], name, axis = axis, part = part),
+        fused = lambda paths, name, axis: read_fused(b, [w(p) for p in paths], name, axis = axis, part = part, cut = cut),
         bank = lambda path, experts: read_bank(b, w(path), experts, part = part),
         nvfp4_bank = lambda path, experts: read_nvfp4_bank(b, w(path), experts, part = part),
     )
@@ -208,7 +211,7 @@ def read_gdn(r, n):
     r.tensor("gdn.out_proj", n("linear_attn.out_proj.weight"))
 
 def read_routed(r, n, layout, num_experts, probing):
-    r.tensor("mlp.router", n("mlp.gate.weight"))
+    r.cut("mlp.router", n("mlp.gate.weight"))
     expert = lambda e, leg: n("mlp.experts.{}.{}_proj".format(e, leg))
     if has(expert(0, "gate") + ".weight_scale_inv"):
         # The FP8 releases' experts, and the MTP head's in NVFP4 ones: one by
@@ -224,7 +227,7 @@ def read_routed(r, n, layout, num_experts, probing):
     else:
         # The release stores each expert's gate rows, then its up rows.
         r.fused(["mlp.gate", "mlp.up"], n("mlp.experts.gate_up_proj"), 1)
-        r.tensor("mlp.down", n("mlp.experts.down_proj"))
+        r.cut("mlp.down", n("mlp.experts.down_proj"))
     for leg in ["gate", "up", "down"]:
         r.tensor("mlp.shared." + leg, n("mlp.shared_expert.{}_proj.weight".format(leg)))
     r.tensor("mlp.shared_gate", n("mlp.shared_expert_gate.weight"))
@@ -304,7 +307,7 @@ def read_e4m3_table(b, w, shards, scale):
     parts.append(tensor(w.name, concat(0, [out("{}.shard{}".format(w.name, i)) for i in range(len(shards))]), raw(dtype.bf16), shape = w.shape))
     b.extend(parts)
 
-def read(b, s, c, layout):
+def read(b, s, c, layout, cut):
     probing = not b.reads_weights
     norm = norm_of(layout)
     trunk = lambda tail: layout.trunk + tail
@@ -315,7 +318,7 @@ def read(b, s, c, layout):
 
     for l, w in enumerate(s.layers):
         n = lambda tail: trunk("layers.{}.{}".format(l, tail))
-        read_layer(reader(b, w, None), w.attn != None, n, layout, norm, c, num_experts, probing)
+        read_layer(reader(b, w, None, cut), w.attn != None, n, layout, norm, c, num_experts, probing)
 
     # The draft head, the part `mtp`: one layer, its attention without an
     # indexer, and its own mixer.
@@ -328,7 +331,7 @@ def read(b, s, c, layout):
         r.tensor("fc_embed", n("fc_embedding.weight"))
         fc = n("fc_hidden.weight")
         r.expr("fc_hidden", fc, lambda: concat(0, [src(fc) for _ in range(c.streams)]))
-        block = reader(b, at_path(mtp, "block"), "mtp")
+        block = reader(b, at_path(mtp, "block"), "mtp", cut)
         read_layer(block, True, lambda tail: "mtp.layers.0." + tail, layout, norm, c, num_experts, probing, indexed = False)
         read_mixer(r, "mixer.", norm, n("hyper_connection_mixer"), c, False, probing)
 
@@ -370,8 +373,8 @@ def checkpoints(b, s, m):
         return checkpoint(
             layout.kind,
             told = told,
-            recognizes = recognizes(c, layers, layout),
-            extra = lambda b, s: read(b, s, c, layout),
+            recognizes = recognizes(c, layers, "layers" in m.args, layout),
+            extra = lambda b, s: read(b, s, c, layout, cuts_experts(m)),
         )
 
     return [format(layout) for layout in LAYOUTS]

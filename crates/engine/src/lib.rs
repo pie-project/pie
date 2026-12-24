@@ -58,7 +58,7 @@ pub use engine::{
     LandingSink, LaneFault, Peers, Pool, Prepared, ProgramCompile, Programs, SettledTokens,
     StepDone, StepOutcome, TapGroups, TapSink, Tapped, Taps, Tiers, WeightCache,
 };
-pub use error::{Error, Result};
+pub use error::{Error, REQUEST_REFUSED, Result};
 pub use fire::{
     Attachment, FireId, FireTicket, FoldLen, FrameId, FrameSubmission, FrameTicket, KvDelta, Lane,
     LaneReadout, LaneRecord, LaneReplay, ListKind, Mask, Masking, Readout, ReplayBound, ReplayPast,

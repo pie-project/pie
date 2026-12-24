@@ -583,6 +583,8 @@ pub fn packed_planes(trace: &poem_ir::Trace, codes: usize) -> Vec<Option<u32>> {
             Some(zeros) => Some(zeros),
             None => return Vec::new(),
         },
+        // Offset-binary codes under f16 gains: no offset plane.
+        Dtype::I4g32 | Dtype::I8g32 => None,
         _ => return Vec::new(),
     };
     // An MXFP4 bank ROCm lays in the matrix core's lane order: its codes
@@ -1501,6 +1503,33 @@ impl Layout {
             rows,
             experts,
         })
+    }
+
+    /// The layout with the kv list of no bytes `beside` states, where it
+    /// lays no kv list of its own: its every kv row lies in the rings and
+    /// the window buffer, and a working set still pages its tokens by the
+    /// kv list, `tokens` a page.
+    #[must_use]
+    pub fn paged_beside_rings(
+        mut self,
+        tokens: u32,
+        beside: Option<poem_compiler::chunk::BesideRings>,
+    ) -> Layout {
+        if let Some(beside) = beside
+            && self.list.is_none()
+        {
+            self.list = Some(SlotShape {
+                id: LIST,
+                tokens,
+                slot_bytes: 0,
+                per_chunk: beside.per_chunk,
+                grain: self.chunk_bytes,
+                window: None,
+                rows: Vec::new(),
+                pools: Vec::new(),
+            });
+        }
+        self
     }
 
     #[must_use]

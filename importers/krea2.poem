@@ -2,7 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "told")
+load("./lib/codec.poem", "told", "weight")
 load("../models/krea2.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -99,19 +99,23 @@ def checkpoints_of(c):
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
 
+    def read_proj(reads, w, name):
+        if not reads.note(w, name):
+            weight(reads, w, name)
+
     def read_fusion_block(reads, b, bp):
         reads.read(b.prenorm.w, bp + "prenorm.scale")
-        reads.read(b.wq, bp + "attn.wq.weight")
-        reads.read(b.wk, bp + "attn.wk.weight")
-        reads.read(b.wv, bp + "attn.wv.weight")
+        read_proj(reads, b.wq, bp + "attn.wq.weight")
+        read_proj(reads, b.wk, bp + "attn.wk.weight")
+        read_proj(reads, b.wv, bp + "attn.wv.weight")
         reads.read(b.q_norm.w, bp + "attn.qknorm.qnorm.scale")
         reads.read(b.k_norm.w, bp + "attn.qknorm.knorm.scale")
-        reads.read(b.gate, bp + "attn.gate.weight")
-        reads.read(b.wo, bp + "attn.wo.weight")
+        read_proj(reads, b.gate, bp + "attn.gate.weight")
+        read_proj(reads, b.wo, bp + "attn.wo.weight")
         reads.read(b.postnorm.w, bp + "postnorm.scale")
-        reads.read(b.mlp.gate, bp + "mlp.gate.weight")
-        reads.read(b.mlp.up, bp + "mlp.up.weight")
-        reads.read(b.mlp.down, bp + "mlp.down.weight")
+        read_proj(reads, b.mlp.gate, bp + "mlp.gate.weight")
+        read_proj(reads, b.mlp.up, bp + "mlp.up.weight")
+        read_proj(reads, b.mlp.down, bp + "mlp.down.weight")
 
     def read_dit(reads, d, p):
         dim = c.dim

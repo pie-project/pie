@@ -195,8 +195,10 @@ pub fn plane_bytes(param: &Param) -> u64 {
     let elements = rows.saturating_mul(width);
     match param.dtype {
         // An MXFP4 plane states its packed bytes as its last axis.
-        Dtype::Mxfp4 | Dtype::U8g64 | Dtype::E4m3tensor => elements,
-        Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => elements.div_ceil(2),
+        Dtype::Mxfp4 | Dtype::U8g64 | Dtype::I8g32 | Dtype::E4m3tensor => elements,
+        Dtype::U4g64 | Dtype::U4g32 | Dtype::I4g32 | Dtype::U4g64tiled | Dtype::Nvfp4 => {
+            elements.div_ceil(2)
+        }
         Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => elements.div_ceil(4),
         Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => elements,
         other => match elem_bytes(other) {

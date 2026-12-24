@@ -59,6 +59,20 @@ impl OffsetKind {
     }
 }
 
+/// The offset arm and factor width a bank's codes state: offset-binary codes
+/// under f16 gains (`i4g32`, `i8g32`) subtract their midpoint; codes bound as
+/// bytes are an MLX bank, beside bf16 factor pairs.
+pub fn form_of(op: &'static str, codes: Tensor) -> Result<(OffsetKind, Dtype), Error> {
+    match codes.dtype {
+        Dtype::I4g32 | Dtype::I8g32 => Ok((OffsetKind::PreConst, Dtype::F16)),
+        Dtype::U8 => Ok((OffsetKind::Post, Dtype::Bf16)),
+        other => Err(refuse(
+            op,
+            format!("{other:?} codes state no affine offset arm"),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn matmul(
     ctx: &Ctx,
@@ -128,7 +142,10 @@ pub(crate) fn affine(
     biases: Option<Tensor>,
     y: &Tensor,
 ) -> Result<Affine, Error> {
-    debug_assert_eq!(codes.dtype, Dtype::U8, "a packed plane binds as bytes");
+    debug_assert!(
+        matches!(codes.dtype, Dtype::U8 | Dtype::I4g32 | Dtype::I8g32),
+        "a packed plane binds as bytes or as the offset-binary codes it states"
+    );
     debug_assert_eq!(scales.dtype, Dtype::U8, "a packed plane binds as bytes");
     debug_assert!(
         biases.is_none_or(|b| b.dtype == Dtype::U8),

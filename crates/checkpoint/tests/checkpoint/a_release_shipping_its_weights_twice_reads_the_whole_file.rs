@@ -55,3 +55,27 @@ fn a_stray_index_that_does_not_parse_leaves_the_whole_file_read() {
     let source = checkpoint::file::snapshot::open(dir.path()).unwrap();
     assert_eq!(source.names().collect::<Vec<_>>(), vec!["lm_head.weight"]);
 }
+
+#[test]
+fn a_policy_s_statistics_beside_a_release_are_no_part_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    safetensors(&dir.path().join("model.safetensors"), "w", &[1.0]);
+    for side in [
+        "policy_preprocessor.safetensors",
+        "policy_postprocessor.safetensors",
+    ] {
+        safetensors(&dir.path().join(side), "action.mean", &[2.0]);
+    }
+    safetensors(
+        &dir.path().join("engram_token_map.safetensors"),
+        "w",
+        &[3.0],
+    );
+    let source = checkpoint::file::snapshot::open(dir.path()).unwrap();
+    assert_eq!(source.names().collect::<Vec<_>>(), vec!["w"]);
+    let why = source.tensor("action.mean").unwrap_err().to_string();
+    assert!(
+        why.contains("policy_preprocessor") && why.contains("policy_postprocessor"),
+        "{why}"
+    );
+}

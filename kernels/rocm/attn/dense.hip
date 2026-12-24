@@ -190,7 +190,8 @@ __global__ __launch_bounds__(WAVES * 64) void dense_bidirectional(
 }  // namespace pie::attn
 
 // Attention over a voxel grid (a video VAE's mid-block): a voxel attends to
-// every voxel of its lane, or of its block of `seg_frames` frames; one head
+// every voxel of its lane, of its block of `seg_frames` frames, or of its
+// frames through its own (`seg_frames < 0`); one head
 // the row's whole width C. A wavefront answers QPW consecutive query rows,
 // each lane holding C/64 of a row's channels; the score's dot product is a
 // wavefront sum, the softmax online in the log2 domain. Rows of different
@@ -280,7 +281,7 @@ __global__ __launch_bounds__(128) void attention(const bf16* __restrict__ q, con
         bool active[QPW];
 #pragma unroll
         for (int i = 0; i < QPW; ++i) {
-            active[i] = !done[i] && seg_begin[i] == begin;
+            active[i] = !done[i] && seg_begin[i] == begin && seg_end[i] == end;
             if (active[i]) done[i] = true;
         }
         for (int j = begin; j < end; ++j) {

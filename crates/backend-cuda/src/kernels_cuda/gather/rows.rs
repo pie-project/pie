@@ -3,7 +3,8 @@
 
 use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, moved, nonzero, refuse,
+    stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 use dtype::Dtype;
@@ -254,7 +255,8 @@ pub fn split_rows(
     fan: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_cols";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
+    // A cut moves its elements' bits, whatever they mean.
+    let (t, bytes) = moved(OP, x.dtype)?;
     debug_assert_eq!(
         left.width, width,
         "the left half is the width this cut states"
@@ -269,7 +271,7 @@ pub fn split_rows(
     nonzero(OP, "the row this cut halves", x.width)?;
     let left_dim = stated(OP, left.width)?;
     let right_dim = stated(OP, right.width)?;
-    let vectors = x.dtype == Dtype::Bf16
+    let vectors = bytes == 2
         && left.width.is_multiple_of(VEC_WIDTH)
         && right.width.is_multiple_of(VEC_WIDTH)
         && aligned16(x.ptr)
@@ -277,7 +279,7 @@ pub fn split_rows(
         && aligned16(right.ptr);
     let (entrypoint, launch) = if vectors {
         (
-            "::pie::gather::split_rows_vec8<::pie::bf16>".to_string(),
+            format!("::pie::gather::split_rows_vec8<{t}>"),
             Launch::grid(
                 [left.rows, (x.width / VEC_WIDTH).div_ceil(BLOCK), 1],
                 [BLOCK, 1, 1],
@@ -308,11 +310,7 @@ pub fn split_rows(
 /// Contiguous per-row sub-slice `y[row, 0..width] = x[row, offset..offset + width]`.
 pub fn slice(ctx: &Ctx, x: Tensor, offset: u32, width: u32, y: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
-    let t = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "::pie::bf16",
-        F16 => "::pie::f16",
-        F32 => "float",
-    });
+    let (t, _) = moved(OP, x.dtype)?;
     nonzero(OP, "slice width", width)?;
     if offset.checked_add(width).is_none_or(|end| end > x.width) {
         return Err(refuse(

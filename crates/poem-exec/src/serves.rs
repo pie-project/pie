@@ -17,6 +17,9 @@ pub enum Feature {
     SegmentPool,
     /// Each token row's image mark (`inputs.image_marks()`).
     ImageMarks,
+    /// Each patch row's place in its run's mosaic (`inputs.patch_places()`)
+    /// and the patch rows by run (`inputs.run_segments()`).
+    PatchPlaces,
 }
 
 impl Feature {
@@ -26,6 +29,7 @@ impl Feature {
         Feature::ChannelAttn,
         Feature::SegmentPool,
         Feature::ImageMarks,
+        Feature::PatchPlaces,
     ];
 
     fn of_op(op: &Operation) -> Option<Feature> {
@@ -41,6 +45,7 @@ impl Feature {
     fn input_name(self) -> &'static str {
         match self {
             Feature::ImageMarks => "inputs.image_marks",
+            Feature::PatchPlaces => "inputs.patch_places",
             Feature::RelPosAttn | Feature::ChannelAttn | Feature::SegmentPool => {
                 unreachable!("{self:?} is an op, named by its node")
             }
@@ -50,6 +55,9 @@ impl Feature {
     fn of_input(def: &Def) -> Option<Feature> {
         match def {
             Def::Input(RuntimeInput::ImageMarks) => Some(Feature::ImageMarks),
+            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => {
+                Some(Feature::PatchPlaces)
+            }
             _ => None,
         }
     }

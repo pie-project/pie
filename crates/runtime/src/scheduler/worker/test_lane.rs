@@ -4,6 +4,13 @@ pub(crate) struct TestLane {
     engine: usize,
     rx: tokio::sync::mpsc::UnboundedReceiver<SchedulerItem>,
     pub(crate) device_busy: bool,
+    /// The chunks each ask for refused segments named
+    /// (`ShardMutation::BackMore`), until taken.
+    pub(crate) asked: Vec<u32>,
+    /// The processes whose held fires the last take was asked back, each to
+    /// be answered with how many went ([`crate::scheduler::give_back_held`]):
+    /// unanswered by the next take, none did.
+    pub(crate) give_backs: Vec<(ProcessId, tokio::sync::oneshot::Sender<usize>)>,
 }
 
 /// One copy handed to the lane, unlanded.
@@ -67,6 +74,8 @@ impl TestLane {
             engine,
             rx,
             device_busy: false,
+            asked: Vec::new(),
+            give_backs: Vec::new(),
         }
     }
 
@@ -78,6 +87,7 @@ impl TestLane {
         rebind: &mut dyn FnMut(::engine::Rebind) -> Result<()>,
     ) -> Vec<LaneCopy> {
         let mut copies = Vec::new();
+        self.give_backs.clear();
         while let Ok(item) = self.rx.try_recv() {
             match item {
                 SchedulerItem::CopyTracked { plan, completion } => {
@@ -113,8 +123,21 @@ impl TestLane {
                     let _ = answer.send(self.device_busy);
                     let _ = response.send(Ok(()));
                 }
+                SchedulerItem::Pool {
+                    op: PoolOp::PinVm(ops),
+                    response,
+                } => {
+                    self.asked.extend(ops.iter().filter_map(|op| match op {
+                        ::engine::wire::ShardMutation::BackMore { chunks } => Some(*chunks),
+                        _ => None,
+                    }));
+                    let _ = response.send(Ok(()));
+                }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));
+                }
+                SchedulerItem::GiveBackHeld(pid, _, answer) => {
+                    self.give_backs.push((pid, answer));
                 }
                 SchedulerItem::HostKv { response, .. } => {
                     let _ = response.send(Ok(Vec::new()));

@@ -147,11 +147,20 @@ def xlm_roberta(c, layers = None):
             return {"table": compute(target), "head": compute(target)}
         return {"table": compute(target)}
 
+    # The context it serves: the rows of its learned position table, which
+    # are the tokens its release reads (its specials among them). Its
+    # config's `max_position_embeddings` counts the offset's rows past them
+    # too (`pos_offset`: XLM-R's and MPNet's positions start at the padding
+    # id plus one, `create_position_ids_from_input_ids`), and read as a
+    # context it held tokens its table has no row for.
+    # BGE-M3 and its reranker read the model's own 8192, not FlagEmbedding's
+    # API default of 512 a text, which a caller sets.
     return program(
         s,
         forward,
         parts = {p: p for p in heads},
         precisions = precisions,
+        meta = {"context": pos_len},
         # An embedder pools each lane to one normalized vector, which is what
         # `/v1/embeddings` asks; a classifier reads out a score instead, and
         # no API route of this build serves it.

@@ -307,12 +307,9 @@ fn fused_fits(
     y: &Tensor,
 ) -> bool {
     const VEC: u32 = 8;
-    shape.conv_dim.is_multiple_of(VEC)
-        && (shape.k_heads * shape.k_dim).is_multiple_of(VEC)
-        && shape.v_dim.is_multiple_of(FUSED_BV)
-        && shape.k_dim.is_multiple_of(16)
+    // (whole 16s of each head's widths load `qkv` 8 wide)
+    shape.walk_shape().steps_fused()
         && rows.keeps(i64::from(VEC))
-        && shape.k_dim <= FUSED_BK
         && [qkv.ptr, y.ptr, state.slab.ptr]
             .iter()
             .all(|&at| aligned16(at))

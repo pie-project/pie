@@ -381,9 +381,16 @@ impl Builder<'_> {
 
     fn affine(&mut self, expr: &Expr, decl: &TensorDecl) -> Result<Value> {
         // A copy list moves a computed buffer only whole; a gather over one
-        // is a permutation of it, however few runs it makes.
-        let max_runs = match expr {
-            Expr::Gather { src, .. } if matches!(**src, Expr::Out(_)) => 0,
+        // is a permutation of it, however few runs it makes, read back at
+        // any shape (a permute is a gather of the buffer flattened).
+        fn unshaped(mut e: &Expr) -> &Expr {
+            while let Expr::Transmute { src, .. } = e {
+                e = src;
+            }
+            e
+        }
+        let max_runs = match unshaped(expr) {
+            Expr::Gather { src, .. } if matches!(unshaped(src), Expr::Out(_)) => 0,
             _ => MAX_RUNS,
         };
         let lowering = compile(expr, self.resolver.checked(), max_runs)?;
@@ -486,15 +493,17 @@ impl Builder<'_> {
                     }));
                 }
                 Value::Buffer(buffer) if rect.is_byte_run() => {
+                    // A view of a view is a view of the buffer it windows.
+                    let (input, offset) = self.backing(buffer, rect.src_offset)?;
                     let out = self.view_buffer(decl, role == Role::Declared);
                     let instr = self.next_instr();
                     self.program.instrs.push(StorageInstr::CreateView {
                         id: instr,
-                        input: buffer,
+                        input,
                         output: out,
                         view: DestExtent {
                             buffer: out,
-                            offset: rect.src_offset,
+                            offset,
                             stride: storage_extent_for_shape(&decl.shape, &decl.encoding)?,
                         },
                     });
@@ -631,6 +640,12 @@ impl Builder<'_> {
                         ..TransformSpec::default()
                     },
                 )?
+            }
+            (Encoding::Quant(source), Encoding::Quant(target))
+                if source.scheme.splits_to(target.scheme) =>
+            {
+                let metadata = self.quant_metadata_outputs(&out)?;
+                self.split(value, &out, source.scheme, target.scheme, &metadata)?
             }
             (Encoding::Quant(_), Encoding::Quant(_)) => {
                 return Err(Error::Internal(
@@ -801,6 +816,59 @@ impl Builder<'_> {
             if decl.visibility == Visibility::Public {
                 self.finalize(*buffer, &decl.name)?;
             }
+        }
+        Ok(Value::Buffer(out))
+    }
+
+    /// `value`'s blocks of `from` landed as the codes of `to` (`decl`) and
+    /// their gains (`metadata`), as an encode lands its codes and scales.
+    fn split(
+        &mut self,
+        value: Value,
+        decl: &TensorDecl,
+        from: QuantScheme,
+        to: QuantScheme,
+        metadata: &[TensorDecl],
+    ) -> Result<Value> {
+        let [gains] = metadata else {
+            return Err(Error::Internal(format!(
+                "a split to {to:?} lands one gains plane beside its codes, not {}",
+                metadata.len()
+            )));
+        };
+        let out = self.allocate(decl, false)?;
+        let mut inputs = Vec::new();
+        let source = match value {
+            Value::Source(source) => Some(self.source_extent(&source)?),
+            Value::Buffer(buffer) => {
+                inputs.push(buffer);
+                None
+            }
+        };
+        let gains_out = self.allocate(gains, false)?;
+        self.tile_map(
+            TileMapKind::Split,
+            source,
+            None,
+            inputs,
+            vec![out, gains_out],
+            TransformSpec {
+                from: Some(from),
+                to: Some(to),
+                ..TransformSpec::default()
+            },
+        );
+        self.resolver.publish(
+            &gains.name,
+            TensorType {
+                shape: gains.shape.clone(),
+                encoding: gains.encoding.clone(),
+            },
+        );
+        self.values
+            .insert(gains.name.clone(), Value::Buffer(gains_out));
+        if gains.visibility == Visibility::Public {
+            self.finalize(gains_out, &gains.name)?;
         }
         Ok(Value::Buffer(out))
     }
@@ -1127,6 +1195,25 @@ impl Builder<'_> {
         Ok(buffer)
     }
 
+    /// The buffer holding `buffer`'s bytes, and where `offset` into it
+    /// lies there: `buffer` itself, or what the views it is windows.
+    fn backing(&self, buffer: BufferId, offset: u64) -> Result<(BufferId, u64)> {
+        let (mut buffer, mut offset) = (buffer, offset);
+        while let Some((input, at)) = self.program.instrs.iter().find_map(|instr| match instr {
+            StorageInstr::CreateView {
+                input,
+                output,
+                view,
+                ..
+            } if *output == buffer => Some((*input, view.offset)),
+            _ => None,
+        }) {
+            buffer = input;
+            offset = offset.checked_add(at).or_overflow("view offset")?;
+        }
+        Ok((buffer, offset))
+    }
+
     fn view_buffer(&mut self, decl: &TensorDecl, declared: bool) -> BufferId {
         let buffer = BufferId(self.next_buffer);
         self.next_buffer += 1;
@@ -1356,6 +1443,26 @@ impl ScaleLayout {
                     group_size: 16,
                     channel_axis: axis(lead.len()),
                     scale_form: ScaleForm::E4m3TensorScaled,
+                })
+            }
+            QuantScheme::Int4B8 | QuantScheme::Int8B128 => {
+                let group = spec.normalized_group_size();
+                if group == 0 || cols % i64::from(group) != 0 {
+                    return Err(Error::Contract(format!(
+                        "{scheme:?} groups {group} columns under one gain, but the \
+                         output has {cols}"
+                    )));
+                }
+                Ok(Self {
+                    suffix: dtype::SCALES,
+                    zero_point: None,
+                    naming: MetaNaming::Extend,
+                    shape: crate::types::grouped_shape(lead, cols / i64::from(group)),
+                    encoding: Encoding::Raw(DType::F16),
+                    granularity: QuantGranularity::PerGroup,
+                    group_size: group,
+                    channel_axis: axis(lead.len()),
+                    scale_form: ScaleForm::F16Gains,
                 })
             }
             QuantScheme::MlxAffineU4 => {

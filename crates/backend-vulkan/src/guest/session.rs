@@ -56,11 +56,11 @@ pub struct Library {
 impl Drop for Library {
     fn drop(&mut self) {
         let d = &self.core.device;
+        let built = self.pipelines.get_mut().expect("library lock poisoned");
+        let retired = self.retired.get_mut().expect("library lock poisoned");
         // SAFETY: the last `Arc<Library>` is gone with the plane and every
         // session that ran its pipelines; each session settles its frames
         // before it drops, so no pending command uses them.
-        let built = self.pipelines.get_mut().expect("library lock poisoned");
-        let retired = self.retired.get_mut().expect("library lock poisoned");
         unsafe {
             for pipeline in built.iter().flatten().chain(retired.iter()) {
                 d.destroy_pipeline(*pipeline, None);

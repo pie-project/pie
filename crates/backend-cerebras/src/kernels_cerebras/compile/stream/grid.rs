@@ -1621,7 +1621,7 @@ impl B<'_> {
                 dilation,
                 depthwise,
                 cache,
-                time_pad,
+                pad_mode,
                 y,
                 ..
             }) => {
@@ -1638,13 +1638,14 @@ impl B<'_> {
                     )));
                 }
                 // (a causal convolution pads in front alone: its output grid says so)
-                if (*causal_t && !self.temporal)
-                    || cache.is_some()
-                    || *time_pad != poem_ir::TimePad::Zero
-                    || dilation[0] != 1
-                {
+                if (*causal_t && !self.temporal) || cache.is_some() || dilation[0] != 1 {
                     return Err(refuse(
                         "conv.conv3d causal or cached: a plain convolution's taps alone".into(),
+                    ));
+                }
+                if pad_mode.contains(&poem_ir::PadMode::Replicate) {
+                    return Err(refuse(
+                        "conv.conv3d padded with its edge voxels: zeros alone".into(),
                     ));
                 }
                 // (a depthwise one's channels its own: a tile of its weights' diagonal, the tile's
@@ -1959,10 +1960,12 @@ impl B<'_> {
                     poem_ir::VoxelSegment::Frames(per) => {
                         per > 0 && self.grid_of(*q).is_ok_and(|g| g[0] <= per)
                     }
+                    poem_ir::VoxelSegment::Causal => false,
                 };
                 if !whole {
                     return Err(refuse(
-                        "attn.voxel over blocks of frames: a clip's every row alone".into(),
+                        "attn.voxel over blocks of frames or frame-causal: a clip's every row alone"
+                            .into(),
                     ));
                 }
                 if self.attn.is_some() {

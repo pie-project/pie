@@ -25,7 +25,7 @@ The library finds `share/pie` next to where it was loaded. Otherwise, set
 
 const char *config =
     "{\"arch\": \"qwen35.poem\", \"args\": {\"size\": \"d0p8b\"},"
-    " \"routes\": {\"/\": {\"driver\": \"chatml.wasm\", \"args\": {\"format\": \"qwen35\"}}}}";
+    " \"routes\": {\"/\": {\"driver\": \"chatml.wasm\"}}}";
 pie_server *server = NULL;
 char *error = NULL;
 if (pie_server_start("qwen35-0.8b.zt", config, &server, &error) != PIE_OK) {

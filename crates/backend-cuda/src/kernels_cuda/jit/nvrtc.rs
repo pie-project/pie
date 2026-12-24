@@ -6,11 +6,15 @@ use cudarc::nvrtc::sys as nvrtc;
 use crate::kernels_cuda::jit::{Fault, Toolchain};
 use crate::kernels_cuda::source::Header;
 
-#[cfg(test)]
-pub(crate) fn nvrtc_is_here() -> bool {
+fn loads() -> bool {
     // SAFETY: probing for the library only tries to load it; no symbol
     // from it is called.
-    let present = unsafe { nvrtc::is_culib_present() };
+    unsafe { nvrtc::is_culib_present() }
+}
+
+#[cfg(test)]
+pub(crate) fn nvrtc_is_here() -> bool {
+    let present = loads();
     if !present {
         eprintln!("skipping: libnvrtc is not loadable on this machine");
     }
@@ -18,6 +22,12 @@ pub(crate) fn nvrtc_is_here() -> bool {
 }
 
 pub(crate) fn version() -> Result<Toolchain, Fault> {
+    // (its first call panics where the library does not load)
+    if !loads() {
+        return Err(Fault::Absent {
+            library: "libnvrtc",
+        });
+    }
     let mut major = 0i32;
     let mut minor = 0i32;
 
@@ -387,7 +397,7 @@ mod tests {
                 "BatchPrefillWithPagedKVCacheKernel",
                 "pie_fa2_prefill_paged",
             ),
-            prefill_ragged_symbol(OP, &prefill, RaggedArm::Full).expect("a ragged prefill"),
+            prefill_ragged_symbol(OP, &prefill, RaggedArm::Full, false).expect("a ragged prefill"),
         ];
         let listed: &[(&str, &[&str])] = &[
             (
@@ -427,7 +437,7 @@ mod tests {
                 "attn/dense.cu",
                 &[
                     "::pie::attn::dense_bidirectional<64, 4>",
-                    "::pie::attn::voxel::attention<64, 8>",
+                    "::pie::attn::voxel::attention<::pie::bf16, 64, 8>",
                 ],
             ),
             (

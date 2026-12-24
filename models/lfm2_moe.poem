@@ -15,7 +15,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
 # and its added tokens after them, the last at 125016.
@@ -137,7 +137,7 @@ def lfm2_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return program(s, forward)
+    return program(s, forward, meta = published(c))
 
 # The sizes of the releases, each its dimensions.
 SIZES = {
@@ -183,11 +183,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"24b_a2b": "lfm25", "8b_a1b": "lfm2"}
+
 def config(size = "8b_a1b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("LFM2 MoE", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("LFM2 MoE", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
     return c
 
 def model(size = "8b_a1b", layers = None, experts = None, kv_dtype = None, **overrides):

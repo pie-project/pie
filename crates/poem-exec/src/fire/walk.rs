@@ -101,7 +101,7 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
             Lowering::Switch { arm, arms, .. } => (arm == 0, Some(arm), arm + 1 == arms),
         };
 
-        sink.region_begin(region);
+        sink.region_begin(index as u32, region);
         if dispatches {
             for &event in &region.wait {
                 sink.join(event);
@@ -266,6 +266,7 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
                         sink.tail(node_at >= ctx.tail_start);
                     }
                     if crate::dispatch::DispatchFused::cover(dispatch, trace, cover, ctx.rows)? {
+                        dispatch.probe_cover(cover);
                         dispatch.reached(cover.span.end);
                         node_at = cover.span.end;
                         continue;

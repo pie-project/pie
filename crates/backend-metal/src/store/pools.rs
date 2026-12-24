@@ -13,7 +13,6 @@ use super::layout::{FIXED, LIST, Layout, MAX_WINDOWS, RING, RS, Slots, WINDOWS};
 use super::pool::Pool;
 use super::{
     Seats, Spill, TableSeat, compressed_rows, elem_bytes, elem_size, narrow, row_stride, split,
-    state_dtype,
 };
 use crate::device::ctx::Frame;
 use crate::device::{Buffer, Context, Handles};
@@ -191,6 +190,10 @@ pub struct Rows {
     /// record's ring takes (`layout::RING`, one slot a chunk) and the
     /// windowed layers it holds, each with its bytes (`ChunkFacts::windowed`).
     pub ring: Option<RingRows>,
+    /// Every kv row is windowed ([`poem_compiler::chunk::windowed_throughout`]):
+    /// the load pages its lanes by a kv list of no bytes beside the rings
+    /// ([`Layout::paged_beside_rings`]).
+    pub beside_rings: bool,
 }
 
 /// A windowed recipe's rings, as [`Rows::plan`] reads them.
@@ -261,6 +264,7 @@ impl Rows {
         let facts = Facts::default();
         let mut token = 0u64;
         let mut state = 0u64;
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             match row {
                 CacheRow::Kv {
@@ -273,10 +277,8 @@ impl Rows {
                     let kv = kv_cells(index, name, planes, *dtype, *head_dim, &facts)?;
                     token += kv.keys_cell + if kv.own_values { kv.values_cell } else { 0 };
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
-                    let dtype = state_dtype(*dtype);
+                CacheRow::State { name, slab, .. } => {
+                    let dtype = stored[index];
                     state += slab.iter().product::<u64>() * elem_bytes(name, dtype)?;
                 }
             }
@@ -391,6 +393,7 @@ impl Rows {
         let mut maps = 0usize;
         let mut kv_rows = Vec::new();
         let mut state_rows = Vec::new();
+        let stored = poem_compiler::budget::f32_states(trace);
         for (index, row) in trace.caches.iter().enumerate() {
             let id = RowId::Cache(u32::try_from(index).unwrap_or(u32::MAX));
             match row {
@@ -446,11 +449,9 @@ impl Rows {
                         values_cell: kv.values_cell,
                     });
                 }
-                CacheRow::State {
-                    name, slab, dtype, ..
-                } => {
+                CacheRow::State { name, slab, .. } => {
                     let stride: u64 = slab.iter().product();
-                    let dtype = state_dtype(*dtype);
+                    let dtype = stored[index];
                     let bytes = stride * elem_bytes(name, dtype)?;
                     let run = fixed_runs.iter().find(|run| run.row == id).ok_or_else(|| {
                         disagree(format!("lays state row `{name}` in no fixed slot"))
@@ -553,6 +554,7 @@ impl Rows {
             rs,
             kv_rows,
             state_rows,
+            beside_rings: poem_compiler::chunk::windowed_throughout(trace),
             ring: recipe.windowed.as_ref().and_then(|windowed| {
                 let SlotLayout::Fixed { pieces_per_ws, .. } = windowed.ring_shape(recipe)? else {
                     return None;
@@ -794,6 +796,7 @@ impl Pools {
             kv_rows: Vec::new(),
             state_rows: Vec::new(),
             ring: None,
+            beside_rings: false,
         };
         let paging = super::kv::Paging::of(16, 256, 1, 1)?;
         let mut pools = Pools::reserve(device, rows, layout, paging)?;
@@ -830,6 +833,7 @@ impl Pools {
             kv_rows: Vec::new(),
             state_rows: Vec::new(),
             ring: None,
+            beside_rings: false,
         };
         let paging = super::kv::Paging::of(16, 256, 1, 1)?;
         let mut pools = Pools::reserve(device, rows, layout, paging)?;
@@ -851,9 +855,11 @@ impl Pools {
         // the buffer or by its chunk and index (`PageIds`): the paged shapes
         // (kv list, window lists, rs list) decide which, refused by name
         // where the bits do not hold them.
+        // A kv list of no bytes names no page a kernel reads.
         let paged: Vec<(u32, u64)> = layout
             .list
             .iter()
+            .filter(|list| list.slot_bytes > 0)
             .chain(
                 (0..MAX_WINDOWS)
                     .filter_map(|k| layout.window(k))
@@ -1120,6 +1126,7 @@ impl Pools {
             self.pool.committed_segments(),
             &self.shape_rows,
         );
+        facts.run_chunks = self.pool.part_chunks();
         // A windowed load's rings: the layers they hold, and their bytes in
         // the record; the record's state bytes are the
         // shell's to add (`Shell::chunk_facts`).
@@ -1339,8 +1346,9 @@ impl Pools {
     /// list shape) as physical pages, or, seat-addressed, seat `seat`'s
     /// `pages` pages.
     pub fn kv_pages(&self, refs: &[u32], seat: Option<(u32, u32)>) -> Result<Vec<u32>> {
-        // A load whose every kv row is windowed pages nothing in a list.
-        if self.layout.list.is_none() {
+        // A load whose every kv row is windowed pages nothing in a list
+        // (its kv list, beside the rings, holds no bytes).
+        if self.layout.list.is_none_or(|list| list.slot_bytes == 0) {
             return Ok(Vec::new());
         }
         if let Some((slot, pages)) = seat
@@ -1573,25 +1581,17 @@ impl Pools {
 
     /// A lane's record as kernels address it, one physical id a piece:
     /// `refs` (slot refs of the fixed shape, a piece each), or seat
-    /// `seat`'s record.
+    /// `seat`'s record. The null record has none.
     pub fn record(&self, refs: Option<&[u32]>, seat: u32) -> Result<Vec<u32>> {
         if !self.has_state() {
             return Ok(vec![seat]);
         }
         let pieces = self.layout.pieces;
         match refs {
-            Some(refs) => {
-                if refs.len() != pieces as usize {
-                    return Err(Fault::Unbound {
-                        what: format!(
-                            "a record named by {} slot refs, where this pool's records are {pieces} \
-                             pieces",
-                            refs.len()
-                        ),
-                    });
-                }
-                refs.iter().map(|&r| self.physical(FIXED, r)).collect()
-            }
+            Some(refs) => stated(refs, pieces)?
+                .iter()
+                .map(|&r| self.physical(FIXED, r))
+                .collect(),
             None => {
                 let fixed = *self.shape(FIXED)?;
                 (0..pieces)
@@ -1607,7 +1607,7 @@ impl Pools {
             return Ok(None);
         }
         match refs {
-            Some(refs) => Ok(refs.first().copied()),
+            Some(refs) => Ok(refs.first().copied().filter(|&r| r != 0)),
             None => Ok(Some(
                 self.shape(FIXED)?.seat_ref(seat * self.layout.pieces)?,
             )),
@@ -2265,6 +2265,10 @@ impl Pools {
     /// Copies whole slots of `id` (slot refs) `(src, dst)` on the device.
     fn copy_whole(&self, frame: &mut Frame, id: ShapeId, moves: &[(u32, u32)]) -> Result<()> {
         let shape = *self.shape(id)?;
+        // A slot of no bytes (a kv list beside the rings) moves nothing.
+        if shape.slot_bytes == 0 {
+            return Ok(());
+        }
         for &(src, dst) in moves {
             let from = self.slot_offset(id, src)?;
             let to = self.slot_offset(id, dst)?;
@@ -3405,6 +3409,36 @@ impl Pools {
                 .flatten()
                 .any(|slot| seats.contains(&(slot / cache.shape.per_chunk.max(1))))
         })
+    }
+}
+
+/// The slot refs a lane states its record by, one for each of `pieces`; none
+/// of the null record's (ref 0 a piece), a lane's that carries no state.
+fn stated(refs: &[u32], pieces: u32) -> Result<&[u32]> {
+    if refs.len() != pieces as usize {
+        return Err(Fault::Unbound {
+            what: format!(
+                "a record named by {} slot refs, where this pool's records are {pieces} pieces",
+                refs.len()
+            ),
+        });
+    }
+    Ok(if refs.iter().all(|&r| r == 0) {
+        &[]
+    } else {
+        refs
+    })
+}
+
+#[cfg(test)]
+mod record_tests {
+    /// The null record names no slot; a record of no refs is no null record.
+    #[test]
+    fn a_record_is_stated_whole_or_null() {
+        assert_eq!(super::stated(&[3, 0], 2).unwrap(), [3, 0]);
+        assert!(super::stated(&[0, 0], 2).unwrap().is_empty());
+        assert!(super::stated(&[], 2).is_err());
+        assert!(super::stated(&[0], 2).is_err());
     }
 }
 

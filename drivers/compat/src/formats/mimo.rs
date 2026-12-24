@@ -24,7 +24,7 @@ const TURN_END: &str = "<|im_end|>";
 pub struct Variant;
 
 impl Variant {
-    pub fn of_args(args: &Value) -> Result<Self, String> {
+    pub fn stated(_model: &Value, args: &Value) -> Result<Self, String> {
         match args {
             Value::Null => Ok(Self),
             Value::Object(args) => match args.keys().next() {
@@ -218,8 +218,8 @@ impl crate::tagged::Family for Variant {
     const DRIVER: &'static str = "MiMo";
     const STOPS: &'static [&'static str] = &STOPS;
 
-    fn of_args(args: &Value) -> Result<Self, String> {
-        Variant::of_args(args)
+    fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        Variant::stated(model, args)
     }
 
     fn think(&self) -> Option<(&'static str, &'static str)> {
