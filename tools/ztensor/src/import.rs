@@ -497,36 +497,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .map_or(0, checkpoint::plan::LoadPlan::published_bytes);
         // What it lands each weight at, its planes' bytes by its dtype, and
         // the artifact's size.
-        let dtype_of: BTreeMap<&str, poem::Dtype> = declared
-            .iter()
+        let weights: Vec<(&str, poem::Dtype)> = (declared.iter())
             .map(|w| (w.name.as_str(), w.dtype))
             .collect();
-        let mut at: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-        for weight in &declared {
-            at.entry(poem::star::word(weight.dtype)).or_default().0 += 1;
-        }
-        for plane in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
-            let mut owner = Some(plane.name.as_str());
-            let dtype = loop {
-                match owner {
-                    Some(name) if dtype_of.contains_key(name) => break dtype_of.get(name),
-                    Some(name) => owner = name.rsplit_once('.').map(|(head, _)| head),
-                    None => break None,
-                }
-            };
-            let bytes = plane
-                .shape
-                .as_deref()
-                .and_then(|shape| checkpoint::types::encoding_nbytes(shape, &plane.encoding))
-                .unwrap_or(0);
-            if let Some(dtype) = dtype {
-                at.entry(poem::star::word(*dtype)).or_default().1 += bytes;
-            }
-        }
-        let at: Vec<String> = at
-            .iter()
-            .map(|(word, (n, bytes))| format!("{n} at {word} ({})", crate::ui::bytes(*bytes)))
-            .collect();
+        let at = landed_at(&weights, &contract, &landing);
         eprintln!(
             "dry run: would land its weights {}: {} in all",
             at.join(", "),
@@ -697,6 +671,50 @@ fn read_of<'a>(contract: &'a ModelContract, consulted: &'a BTreeSet<String>) -> 
         .flat_map(|tensor| tensor.expr.sources())
         .chain(contract.factors.values().map(String::as_str))
         .chain(consulted.iter().map(String::as_str))
+        .collect()
+}
+
+/// Each dtype the weights land at: how many weights, and the bytes of the
+/// planes they own (a plane's shape where the contract states none, from
+/// the plan it lands by). A dtype one of whose planes has no size known
+/// states no bytes.
+fn landed_at(
+    weights: &[(&str, poem::Dtype)],
+    contract: &ModelContract,
+    landing: &LoadPlan,
+) -> Vec<String> {
+    let dtype_of: BTreeMap<&str, poem::Dtype> = weights.iter().copied().collect();
+    let landed: BTreeMap<&str, &TensorDecl> = (landing.tensors.iter())
+        .map(|tensor| (tensor.name.as_str(), tensor))
+        .collect();
+    let mut at: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
+    for (_, dtype) in weights {
+        at.entry(poem::star::word(*dtype)).or_insert((0, Some(0))).0 += 1;
+    }
+    for plane in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
+        let mut owner = Some(plane.name.as_str());
+        let dtype = loop {
+            match owner {
+                Some(name) if dtype_of.contains_key(name) => break dtype_of.get(name),
+                Some(name) => owner = name.rsplit_once('.').map(|(head, _)| head),
+                None => break None,
+            }
+        };
+        let Some(dtype) = dtype else { continue };
+        let bytes = match plane.shape.as_deref() {
+            Some(shape) => checkpoint::types::encoding_nbytes(shape, &plane.encoding),
+            None => (landed.get(plane.name.as_str())).and_then(|tensor| {
+                checkpoint::types::encoding_nbytes(&tensor.shape, &tensor.encoding)
+            }),
+        };
+        let sum = &mut at.entry(poem::star::word(*dtype)).or_insert((0, Some(0))).1;
+        *sum = sum.zip(bytes).map(|(sum, bytes)| sum + bytes);
+    }
+    (at.iter())
+        .map(|(word, (n, bytes))| match bytes {
+            Some(bytes) => format!("{n} at {word} ({})", crate::ui::bytes(*bytes)),
+            None => format!("{n} at {word} (its size unknown)"),
+        })
         .collect()
 }
 
@@ -2291,6 +2309,7 @@ mod tests {
         codes_landing_as_wider_floats_are_counted_with_what_they_add();
         a_tensor_no_plane_reads_is_named_and_a_part_read_of_nothing_counted();
         the_block_factors_a_cast_is_scaled_by_are_read();
+        a_plane_the_contract_states_no_shape_of_is_sized_by_its_plan();
     }
 
     /// A release's FP8 plane read through a cast reads the block factors
@@ -2319,6 +2338,50 @@ mod tests {
         );
         let consulted = ["blocks.0.mlp.up_proj.g_idx".to_string()].into();
         assert!(read_of(&contract, &consulted).contains("blocks.0.mlp.up_proj.g_idx"));
+    }
+
+    /// A plane the contract states no shape of is sized by the plan it
+    /// lands by; one neither sizes leaves its dtype no sum.
+    fn a_plane_the_contract_states_no_shape_of_is_sized_by_its_plan() {
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let mut shapeless =
+            TensorContract::new("b", Expr::src("b".to_string()), vec![8], bf16.clone());
+        shapeless.shape = None;
+        let mut lost = TensorContract::new("c", Expr::src("c".to_string()), vec![8], bf16.clone());
+        lost.shape = None;
+        let contract = ModelContract {
+            alignment: 64,
+            tensors: vec![
+                TensorContract::new("a", Expr::src("a".to_string()), vec![4], bf16.clone()),
+                shapeless,
+                lost,
+            ],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        let mut landing = LoadPlan::empty(decode_target());
+        landing.tensors.push(TensorDecl {
+            id: TensorId(0),
+            name: "b".to_string(),
+            shape: vec![8],
+            encoding: bf16,
+            alignment: 64,
+            visibility: Visibility::Public,
+        });
+        let weights = [("a", poem::Dtype::Bf16), ("b", poem::Dtype::Bf16)];
+        assert_eq!(
+            landed_at(&weights, &contract, &landing),
+            ["2 at bf16 (24B)"]
+        );
+        let weights = [
+            ("a", poem::Dtype::Bf16),
+            ("b", poem::Dtype::Bf16),
+            ("c", poem::Dtype::U8g64),
+        ];
+        assert_eq!(
+            landed_at(&weights, &contract, &landing),
+            ["2 at bf16 (24B)", "1 at u8g64 (its size unknown)"]
+        );
     }
 
     /// A tensor no plane reads beside ones that are, two layers' buffers of
