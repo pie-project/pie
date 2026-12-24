@@ -150,9 +150,157 @@ pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
+/// The share of the lower rate's band a [`Resampler`] keeps whole, past
+/// which it falls to nothing at the band's end, and how far below in dB.
+const KEPT: f64 = 0.913;
+const DOWN: f64 = 120.0;
+
+/// Resamples a stream as it comes, in parts of any length: what comes out
+/// is what one part of the whole gives. A Kaiser-windowed sinc of linear
+/// phase, its first sample out at the first in's time; it looks some 6 ms
+/// ahead (at 16 kHz).
+pub struct Resampler {
+    /// The rates, by their common divisor.
+    from: u64,
+    to: u64,
+    /// A weight an input each side of an output, by where between two inputs
+    /// it falls.
+    kernels: Vec<Vec<f32>>,
+    /// Inputs from the first an output still reads; zeros before the first.
+    held: Vec<f32>,
+    /// Inputs come, and outputs gone.
+    came: u64,
+    gone: u64,
+}
+
+impl Resampler {
+    #[must_use]
+    pub fn new(from: u32, to: u32) -> Resampler {
+        let (mut a, mut b) = (from.max(1), to.max(1));
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        let (from, to) = (u64::from(from.max(1) / a), u64::from(to.max(1) / a));
+        // The lower band, of the input's; a cosine's width in inputs is as
+        // much longer.
+        let band = (to as f64 / from as f64).min(1.0);
+        let cut = band * f64::midpoint(KEPT, 1.0);
+        let half =
+            ((DOWN - 8.0) / (2.285 * std::f64::consts::PI * band * (1.0 - KEPT)) / 2.0).ceil();
+        let beta = 0.1102 * (DOWN - 8.7);
+        let bessel = |x: f64| {
+            let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+            while term > sum * 1e-12 {
+                term *= (x / 2.0 / k) * (x / 2.0 / k);
+                sum += term;
+                k += 1.0;
+            }
+            sum
+        };
+        let weight = |t: f64| {
+            let x = std::f64::consts::PI * cut * t;
+            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+            let within = (1.0 - (t / half) * (t / half)).max(0.0).sqrt();
+            sinc * bessel(beta * within)
+        };
+        let kernel = |phase: u64| {
+            let at = phase as f64 / to as f64;
+            let taps = (0..2 * half as usize).map(|k| weight(k as f64 - (half - 1.0) - at));
+            let taps: Vec<f64> = taps.collect();
+            let whole: f64 = taps.iter().sum();
+            taps.into_iter().map(|w| (w / whole) as f32).collect()
+        };
+        let kernels: Vec<Vec<f32>> = match from == to {
+            true => Vec::new(),
+            false => (0..to).map(kernel).collect(),
+        };
+        let before = kernels.first().map_or(0, |k| k.len() / 2 - 1);
+        Resampler {
+            from,
+            to,
+            kernels,
+            held: vec![0.0; before],
+            came: 0,
+            gone: 0,
+        }
+    }
+
+    /// What `samples` let out.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        if self.kernels.is_empty() {
+            return samples.to_vec();
+        }
+        self.came += samples.len() as u64;
+        self.held.extend_from_slice(samples);
+        self.out(u64::MAX)
+    }
+
+    /// What is left, the stream having ended: as long out as in.
+    pub fn finish(&mut self) -> Vec<f32> {
+        let Some(taps) = self.kernels.first().map(Vec::len) else {
+            return Vec::new();
+        };
+        self.held.resize(self.held.len() + taps, 0.0);
+        self.out((self.came * self.to).div_ceil(self.from))
+    }
+
+    fn out(&mut self, most: u64) -> Vec<f32> {
+        let taps = self.kernels[0].len();
+        // The input the first of the held ones is, by the output read next.
+        let first = self.gone * self.from / self.to;
+        let mut out = Vec::new();
+        while self.gone < most {
+            let at = (self.gone * self.from / self.to - first) as usize;
+            let Some(read) = self.held.get(at..at + taps) else {
+                break;
+            };
+            let kernel = &self.kernels[(self.gone * self.from % self.to) as usize];
+            out.push(kernel.iter().zip(read).map(|(w, x)| w * x).sum());
+            self.gone += 1;
+        }
+        let read = (self.gone * self.from / self.to - first) as usize;
+        self.held.drain(..read.min(self.held.len()));
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream in parts comes out as in one, a tone within the band as it
+    /// was and one past the lower band not at all.
+    #[test]
+    fn a_stream_resampled_in_parts_is_the_whole_resampled() {
+        for (from, to) in [(24_000u32, 16_000u32), (8_000, 16_000), (44_100, 24_000)] {
+            let tone = |hz: f64, rate: u32| -> Vec<f32> {
+                let at = |i: u32| std::f64::consts::TAU * hz * f64::from(i) / f64::from(rate);
+                (0..rate / 5).map(|i| at(i).sin() as f32).collect()
+            };
+            let whole = |x: &[f32]| {
+                let mut r = Resampler::new(from, to);
+                [r.push(x), r.finish()].concat()
+            };
+            let out = whole(&tone(1_000.0, from));
+            let mut parts = Resampler::new(from, to);
+            let x = tone(1_000.0, from);
+            let mut cut: Vec<f32> = x.chunks(77).flat_map(|c| parts.push(c)).collect();
+            cut.extend(parts.finish());
+            assert_eq!(cut, out);
+            let expected = tone(1_000.0, to);
+            assert_eq!(out.len(), expected.len());
+            let inner = out.len() / 4..out.len() * 3 / 4;
+            let off = |a: &[f32], b: &[f32]| {
+                let pairs = a[inner.clone()].iter().zip(&b[inner.clone()]);
+                pairs.map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+            };
+            assert!(off(&out, &expected) < 2e-4, "{from} to {to}");
+            if from > to {
+                let past = whole(&tone(f64::from(to) / 2.0 + 300.0, from));
+                assert!(off(&past, &vec![0.0; past.len()]) < 1e-4, "{from} to {to}");
+            }
+        }
+    }
 
     #[test]
     fn clip_every_case() {
