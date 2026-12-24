@@ -50,6 +50,7 @@ fn push_content(message: &mut Message, content: &Value, what: &str) -> Result<()
     match content {
         Value::String(s) => message.push_text(s.as_str()),
         Value::Array(parts) => {
+            message.listed = true;
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
                     Some("input_text") | Some("output_text") | Some("text") => {

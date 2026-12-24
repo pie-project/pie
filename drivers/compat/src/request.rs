@@ -40,6 +40,9 @@ pub struct Message {
     /// order. `content`, `images` and `clips` say the same without the order
     /// between them; the `push_*` functions keep them all.
     pub parts: Vec<Part>,
+    /// Whether the client sent the content as a list of parts: to some
+    /// templates a list of one is not the same as its text alone.
+    pub listed: bool,
     /// The texts of `parts`, joined.
     pub content: String,
     /// The reasoning an assistant turn carried (`reasoning_content`), which a
@@ -69,6 +72,7 @@ impl Message {
         Self {
             role,
             parts: Vec::new(),
+            listed: false,
             content: String::new(),
             reasoning: String::new(),
             images: Vec::new(),
@@ -86,6 +90,11 @@ impl Message {
         let mut message = Self::new(role);
         message.push_text(content);
         message
+    }
+
+    /// Whether the content is several parts, or a list of any number.
+    pub fn in_parts(&self) -> bool {
+        self.listed || self.parts.len() > 1
     }
 
     /// Appends a text part.
