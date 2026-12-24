@@ -608,6 +608,9 @@ impl Run<'_> {
         let [at] = self.readers_of(y) else {
             return Ok(false);
         };
+        if self.covered(*at) {
+            return Ok(false);
+        }
         let Some(Operation::Gather(poem_ir::Gather::SplitCols { x, widths, outs })) =
             self.nodes().get(*at as usize).map(|n| &n.op)
         else {
@@ -762,6 +765,7 @@ impl Run<'_> {
                             && outs.len() == 2
                             && self.readers_of(y).len() == 1
                             && nodes.contains(&at)
+                            && !self.covered(at)
                             && at > last
                             && widths[0] % 64 == 0
                             && widths[0] < out.width =>

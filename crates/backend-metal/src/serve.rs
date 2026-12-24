@@ -2665,7 +2665,7 @@ impl PreparedLoad<'_> {
                 pipelines
             },
             handles,
-            readers: crate::run::Readers::new(&boot.trace.values, &boot.trace.nodes),
+            readers: crate::run::Readers::new(&boot.trace),
             packing_rowed: poem_ir::packing_rowed(&boot.trace),
             vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,

@@ -199,17 +199,21 @@ pub enum StructSlot {
     Mla(MlaPlan),
 }
 
-/// Per value of a trace, the nodes that read it, in trace order: a fact of
-/// the trace alone, made once for every fire that walks it.
-pub struct Readers(Vec<Vec<u32>>);
+/// Per value of a trace, the nodes that read it, in trace order, and per node
+/// whether a cover holds it: facts of the trace alone, made once for every
+/// fire that walks it.
+pub struct Readers {
+    of: Vec<Vec<u32>>,
+    covered: Vec<bool>,
+}
 
 impl Readers {
     #[must_use]
-    pub fn new(values: &[ValueDecl], nodes: &[Node]) -> Self {
+    pub fn new(trace: &poem_ir::Trace) -> Self {
         use poem_ir::Operands as _;
-        let mut readers = vec![Vec::new(); values.len()];
+        let mut readers = vec![Vec::new(); trace.values.len()];
         let mut inputs = Vec::new();
-        for (at, node) in nodes.iter().enumerate() {
+        for (at, node) in trace.nodes.iter().enumerate() {
             inputs.clear();
             node.op.inputs(&mut inputs);
             inputs.sort_unstable_by_key(|v| v.0);
@@ -220,11 +224,15 @@ impl Readers {
                 }
             }
         }
-        Self(readers)
+        let covers = poem_ir::cover::cover_of_node(&trace.covers, trace.nodes.len());
+        Self {
+            of: readers,
+            covered: covers.iter().map(Option::is_some).collect(),
+        }
     }
 
     fn of(&self, value: ValueId) -> &[u32] {
-        self.0.get(value.0 as usize).map_or(&[], Vec::as_slice)
+        self.of.get(value.0 as usize).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -971,6 +979,13 @@ impl<'c> Run<'c> {
     /// The nodes that read `value`, in trace order.
     pub(crate) fn readers_of(&self, value: ValueId) -> &'c [u32] {
         self.readers.of(value)
+    }
+
+    /// Whether a cover holds node `at`: one launch may then run it with its
+    /// neighbours, reading what it reads and landing what the last of them
+    /// lands, so nothing may be landed in its place.
+    pub(crate) fn covered(&self, at: u32) -> bool {
+        (self.readers.covered.get(at as usize)).is_some_and(|&covered| covered)
     }
 
     /// When a projection of `value` may run on the register tile (a 4-bit,
