@@ -15,7 +15,8 @@ inline void staged_dequant(uint4 codes, float scale, float bias, threadgroup hal
   }
 }
 
-template <int M, int SPLIT>
+// The bank's scales and zero points are a `GROUP` codes, 64 or 32: a lane decodes 32 at a time.
+template <int GROUP, int M, int SPLIT>
 METAL_FUNC void staged_tile(const device uint *weights, const device bfloat *scales,
                             const device bfloat *biases, const device bfloat *input,
                             device bfloat *output, constant int &width, constant int &columns,
@@ -32,8 +33,8 @@ METAL_FUNC void staged_tile(const device uint *weights, const device bfloat *sca
       reinterpret_cast<const device uint4 *>(weights + ulong(column + lane / 2) * (stride / 8)) +
       lane % 2;
   const ulong half_rows = ulong(N / 2) * (stride / 32);
-  const device bfloat *scale = scales + ulong(column + lane) * (stride / 64);
-  const device bfloat *bias = biases + ulong(column + lane) * (stride / 64);
+  const device bfloat *scale = scales + ulong(column + lane) * (stride / GROUP);
+  const device bfloat *bias = biases + ulong(column + lane) * (stride / GROUP);
   auto activations = tensor(const_cast<device bfloat *>(input), dextents<int, 2>{width, M},
                             array<int, 2>{1, width});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> front(stage, dextents<int, 2>{K, N},
@@ -61,12 +62,15 @@ METAL_FUNC void staged_tile(const device uint *weights, const device bfloat *sca
       low = codes[2 * block + 2];
       high = codes[half_rows + 2 * block + 2];
     }
-    const float s = scale[block], b = bias[block];
+    constexpr int HALVES = 64 / GROUP;
+    const float s = scale[block * HALVES], b = bias[block * HALVES];
     staged_dequant(pair[2 * lane], s, b, stage + lane * K);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     auto even = activations.template slice<K, M>(2 * block * K, 0);
     multiply.run(even, b0, total);
-    staged_dequant(pair[2 * lane + 1], s, b, stage + K * N + lane * K);
+    const int second = block * HALVES + HALVES - 1;
+    staged_dequant(pair[2 * lane + 1], HALVES > 1 ? float(scale[second]) : s,
+                   HALVES > 1 ? float(bias[second]) : b, stage + K * N + lane * K);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     auto odd = activations.template slice<K, M>((2 * block + 1) * K, 0);
     multiply.run(odd, b1, total);
@@ -87,7 +91,7 @@ METAL_FUNC void staged_tile(const device uint *weights, const device bfloat *sca
   }
 }
 
-template <int M, int SPLIT>
+template <int GROUP, int M, int SPLIT>
 [[kernel]] void
 affine_qmm_staged(const device uint *weights [[buffer(0)]], const device bfloat *scales [[buffer(1)]],
                   const device bfloat *biases [[buffer(2)]], const device bfloat *input [[buffer(3)]],
@@ -99,12 +103,12 @@ affine_qmm_staged(const device uint *weights [[buffer(0)]], const device bfloat 
                   uint simd [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stages[2 * 2 * 32 * 32];
   threadgroup uint4 pairs[2 * 2 * 32];
-  staged_tile<M, SPLIT>(weights, scales, biases, input, output, width, columns, partials, rows,
+  staged_tile<GROUP, M, SPLIT>(weights, scales, biases, input, output, width, columns, partials, rows,
                         stride, position, lane, simd, stages, pairs);
 }
 
-#define PIE_STAGED_POINT(name, m, split)                                                           \
-  template [[host_name(name)]] [[kernel]] void affine_qmm_staged<m, split>(                        \
+#define PIE_STAGED_POINT(name, gs, m, split)                                                       \
+  template [[host_name(name)]] [[kernel]] void affine_qmm_staged<gs, m, split>(                    \
       const device uint *, const device bfloat *, const device bfloat *, const device bfloat *,    \
       device bfloat *, constant int &, constant int &, device float *, constant int &,             \
       constant int &, uint2, uint, uint);
@@ -113,7 +117,7 @@ affine_qmm_staged(const device uint *weights [[buffer(0)]], const device bfloat 
 // threadgroup stage, and a lane reads 32 contiguous bytes of a column a step, four
 // lanes a whole 128-byte line. Inside each 256-wide span of the contraction the order
 // of k is permuted alike for both operands, so a lane's share of a column is one whole
-// quant group (one scale, one bias): logical k = 4q + 16t + r of run `cc` is physical
+// group of 64 codes (one scale and one bias, or two of each): logical k = 4q + 16t + r of run `cc` is physical
 // 64q + 8cc + 4t + r. Cooperative inputs need the 26.2 tensor ops; an older system
 // compiles these points as the staged tile they replace.
 #if __TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_26_2
@@ -136,7 +140,7 @@ inline auto coop_destination() {
 
 // Adds the products of spans [first, last) of the contraction, for the bank's 32 columns from
 // `column`, to `total`.
-template <class Acc>
+template <int GROUP, class Acc>
 METAL_FUNC void coop_walk(const device uint *weights, const device bfloat *scales,
                           const device bfloat *biases, const device bfloat *input, int width,
                           int rows, int stride, uint column, int first, int last, uint lane,
@@ -149,21 +153,24 @@ METAL_FUNC void coop_walk(const device uint *weights, const device bfloat *scale
   // activations) or column (of the weights, plus 8j) `sub`, both as they lay it out.
   const ushort q = (lane & 1) + 2 * ((lane >> 3) & 1);
   const ushort sub = ((lane >> 1) & 3) + 4 * ((lane >> 4) & 1);
-  const ulong words = ulong(stride) / 32, groups = ulong(stride) / 64;
+  constexpr ushort HALVES = 64 / GROUP;
+  const ulong words = ulong(stride) / 32, groups = ulong(stride) / GROUP;
   const bool live = int(sub) < rows;
   const device uint4 *codes =
       reinterpret_cast<const device uint4 *>(weights) + ulong(column + sub) * words + 2 * q;
-  const device bfloat *scale = scales + ulong(column + sub) * groups + q;
-  const device bfloat *bias = biases + ulong(column + sub) * groups + q;
+  const device bfloat *scale = scales + ulong(column + sub) * groups + q * HALVES;
+  const device bfloat *bias = biases + ulong(column + sub) * groups + q * HALVES;
   const device uint4 *x = reinterpret_cast<const device uint4 *>(
                               input + ulong(min(int(sub), rows - 1)) * width) + 8 * q;
   for (int span = first; span < last; ++span) {
-    half2 s[4], z[4];
+    half2 s[HALVES][4], z[HALVES][4];
 #pragma unroll
-    for (ushort j = 0; j < 4; ++j) {
-      s[j] = half2(half(float(scale[8 * j * groups + span * 4])));
-      z[j] = half2(half(float(bias[8 * j * groups + span * 4])));
-    }
+    for (ushort g = 0; g < HALVES; ++g)
+#pragma unroll
+      for (ushort j = 0; j < 4; ++j) {
+        s[g][j] = half2(half(float(scale[8 * j * groups + span * 4 * HALVES + g])));
+        z[g][j] = half2(half(float(bias[8 * j * groups + span * 4 * HALVES + g])));
+      }
 #pragma unroll
     for (ushort h = 0; h < 2; ++h) {
       uint4 w[4];
@@ -185,7 +192,7 @@ METAL_FUNC void coop_walk(const device uint *weights, const device bfloat *scale
 #pragma unroll
           for (ushort r = 0; r < 4; ++r) {
             half2 v = as_type<half2>(((word >> (4 * r)) & 0x000F000Fu) | 0x64006400u) - half2(1024.0h);
-            v = fma(v, s[j], z[j]);
+            v = fma(v, s[h % HALVES][j], z[h % HALVES][j]);
             b[4 * j + r] = v.x;
             b[16 + 4 * j + r] = v.y;
           }
@@ -202,7 +209,7 @@ METAL_FUNC void coop_walk(const device uint *weights, const device bfloat *scale
 // spans, as the register tile cuts them) of columns `32c` on. Each partition past the first
 // hands its sums over in threadgroup memory, and the first adds them in partition order from
 // zero, as the split reduction of the partials would.
-template <int SPLIT>
+template <int GROUP, int SPLIT>
 [[kernel]] void
 affine_qmm_coop(const device uint *weights [[buffer(0)]], const device bfloat *scales [[buffer(1)]],
                 const device bfloat *biases [[buffer(2)]], const device bfloat *input [[buffer(3)]],
@@ -217,8 +224,8 @@ affine_qmm_coop(const device uint *weights [[buffer(0)]], const device bfloat *s
   const int spans = width / 256;
   const int first = int(part) * spans / SPLIT, last = (int(part) + 1) * spans / SPLIT;
   auto total = coop_destination();
-  coop_walk(weights, scales, biases, input, width, rows, stride, column, first, last, lane,
-            total);
+  coop_walk<GROUP>(weights, scales, biases, input, width, rows, stride, column, first, last, lane,
+                   total);
   // The eight live rows of a lane's elements, in element order.
   threadgroup float handed[SPLIT > 1 ? (SPLIT - 1) * 2 * 8 * 32 : 1];
   threadgroup float *mine = handed + (simd % 2) * 8 * 32 + lane;
@@ -261,7 +268,7 @@ affine_qmm_coop(const device uint *weights [[buffer(0)]], const device bfloat *s
   threadgroup uint4 pairs[2 * 2 * 32];
   if (simd >= 2)
     return;
-  staged_tile<8, 1>(weights, scales, biases, input, output, width, columns, nullptr, rows,
+  staged_tile<GROUP, 8, 1>(weights, scales, biases, input, output, width, columns, nullptr, rows,
                     stride, position, lane, simd, stages, pairs);
 #endif
 }
@@ -300,8 +307,8 @@ affine_qmm_coop_segments(const device uint *w0 [[buffer(0)]], const device bfloa
   const uint column = uint(i == 0 ? first0 : i == 1 ? first1 : first2) + local;
 #if __TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_26_2
   auto total = coop_destination();
-  coop_walk(weights, scales, biases, input, width, rows, stride, column, 0, width / 256, lane,
-            total);
+  coop_walk<64>(weights, scales, biases, input, width, rows, stride, column, 0, width / 256, lane,
+                total);
 #pragma unroll
   for (ushort e = 0; e < total.get_capacity(); ++e) {
     if (!total.is_valid_element(e))
@@ -349,8 +356,8 @@ affine_qmm_coop_swiglu(const device uint *weights [[buffer(0)]], const device bf
   threadgroup bfloat up[16 * 32];
   const uint column = position.x * 32;
   auto total = coop_destination();
-  coop_walk(weights, scales, biases, input, width, rows, stride, column + simd * intermediate, 0,
-            width / 256, lane, total);
+  coop_walk<64>(weights, scales, biases, input, width, rows, stride, column + simd * intermediate, 0,
+                width / 256, lane, total);
   if (simd == 1) {
 #pragma unroll
     for (ushort i = 0; i < total.get_capacity(); ++i)
@@ -399,8 +406,8 @@ affine_qmm_coop_swiglu(const device uint *weights [[buffer(0)]], const device bf
 #endif
 }
 
-#define PIE_COOP_POINT(name, split)                                                                \
-  template [[host_name(name)]] [[kernel]] void affine_qmm_coop<split>(                             \
+#define PIE_COOP_POINT(name, gs, split)                                                            \
+  template [[host_name(name)]] [[kernel]] void affine_qmm_coop<gs, split>(                         \
       const device uint *, const device bfloat *, const device bfloat *, const device bfloat *,    \
       device bfloat *, constant int &, constant int &, constant int &, constant int &, uint2,      \
       uint, uint);
