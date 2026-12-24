@@ -2774,13 +2774,11 @@ impl<'c> Run<'c> {
     }
 
     pub(crate) fn planes(&self, id: ValueId) -> Ran<Bank> {
-        self.banked(id)?.ok_or_else(|| {
-            run_fault(format!(
-                "value {} is bound as one dense handle, and this op reads a split-plane \
-                 bank",
-                id.0
-            ))
-        })
+        self.banked(id)?
+            .ok_or_else(|| crate::kernels_metal::Error::Unstamped {
+                op: "run",
+                detail: "it reads a split-plane bank, and its weight is one dense plane".into(),
+            })
     }
 
     /// The address table weight `id` is read through, where the weight

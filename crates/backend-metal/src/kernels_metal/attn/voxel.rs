@@ -1,6 +1,6 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated};
+use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, refuse, stated, unstamped};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
@@ -17,7 +17,7 @@ fn stamp(channels: u32) -> Result<&'static str, Error> {
         257..=512 => Ok("voxel_attention_bfloat16_c_512"),
         513..=1024 => Ok("voxel_attention_bfloat16_c_1024"),
         1025..=1152 => Ok("voxel_attention_bfloat16_c_1152"),
-        other => Err(refuse(
+        other => Err(unstamped(
             OP,
             format!(
                 "no point is stamped for a {other}-wide head; this plane holds heads of \

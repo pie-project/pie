@@ -2,6 +2,7 @@ use dtype::Dtype;
 
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, elementwise_rows, nonzero, refuse, stated,
+    unstamped,
 };
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
@@ -437,7 +438,7 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
         (Dtype::F32, Dtype::F32) => "add_bias_float32",
         (Dtype::F32, Dtype::Bf16) => "add_bias_float32_bf16",
         (row, bank) => {
-            return Err(refuse(
+            return Err(unstamped(
                 OP,
                 format!("no point adds a {bank:?} bias to a {row:?} row"),
             ));

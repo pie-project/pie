@@ -15,7 +15,7 @@ use dtype::Dtype;
 
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise, head_grid, head_group, nonzero, refuse,
-    stated,
+    stated, unstamped,
 };
 use crate::kernels_metal::tensor::{KvPool, RaggedTensor, Tensor};
 
@@ -254,7 +254,7 @@ pub fn plan_prefill(
 
 fn head_point(op: &'static str, head_dim: u32, points: &[u32]) -> Result<usize, Error> {
     points.iter().position(|&p| p == head_dim).ok_or_else(|| {
-        refuse(
+        unstamped(
             op,
             format!("no sdpa shader is stamped at head width {head_dim}"),
         )
@@ -265,7 +265,7 @@ fn head_point(op: &'static str, head_dim: u32, points: &[u32]) -> Result<usize, 
 /// narrower than them ([`head_constants`] states the width it pads).
 fn head_stamp(op: &'static str, head_dim: u32) -> Result<usize, Error> {
     (SDPA_WIDTHS.iter().position(|&stamp| stamp >= head_dim)).ok_or_else(|| {
-        refuse(
+        unstamped(
             op,
             format!("no sdpa shader is stamped as wide as a {head_dim}-wide head"),
         )
@@ -608,7 +608,7 @@ pub fn relative_lse(
     };
     let entry = table[shape.at];
     if entry.is_empty() {
-        return Err(refuse(
+        return Err(unstamped(
             OP,
             format!("no relative-bias decode is stamped at head width {head_dim}"),
         ));
@@ -1293,7 +1293,7 @@ fn append_paged(
                 128 => "kv_append_paged_pack_sym4_bfloat16_d_128",
                 256 => "kv_append_paged_pack_sym4_bfloat16_d_256",
                 other => {
-                    return Err(refuse(
+                    return Err(unstamped(
                         op,
                         format!(
                             "the packed KV codec has no write shader stamped at head width \
