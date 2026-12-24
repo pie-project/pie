@@ -292,7 +292,7 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
     };
     let fed = open
         .zip(handle.feeder())
-        .map(|(body, feeder)| stream::Fed::start(body, feeder, state.idle));
+        .map(|(body, feeder)| stream::Fed::start(body, feeder));
     // The head decides the response.
     let failed = |why: String| {
         log_fault(uri.path(), StatusCode::BAD_GATEWAY.as_u16(), why.as_bytes());
@@ -310,7 +310,7 @@ pub async fn relay(State(state): State<GatewayState>, request: Request) -> Respo
                 if let Some(upgrade) = upgrade
                     && status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
                 {
-                    return stream::socket(upgrade, &headers, handle, rx, state.idle);
+                    return stream::socket(upgrade, &headers, handle, rx);
                 }
                 return streamed(uri.path(), status, &headers, (handle, fed), rx);
             }
