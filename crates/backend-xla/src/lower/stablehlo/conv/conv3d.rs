@@ -28,12 +28,6 @@ fn conv_checks(
     if w.dtype() != Dtype::Bf16 || y.dtype() != Dtype::Bf16 {
         return Err(refuse(op, "the weight and the landing are bf16"));
     }
-    if conv.pad_mode.contains(&PadMode::Reflect) {
-        return Err(refuse(
-            op,
-            "a pad by reflection: zeros or the edge voxel alone",
-        ));
-    }
     nonzero(op, "the input channels", x.width())?;
     nonzero(op, "the output channels", y.width())?;
     for (i, a) in ["kt", "kh", "kw"].into_iter().enumerate() {
@@ -89,6 +83,22 @@ fn conv_checks(
     Ok(())
 }
 
+/// Index `at` of an axis `n` long read by reflection
+/// ([`PadMode::read`]): `-at` before it and `2(n-1) - at` past it, the edge
+/// itself not repeated. The host refuses a clip too small to mirror its
+/// pads; the clamp after only keeps such a read inside the axis.
+fn mirror(f: &mut Func, at: Val, n: Val) -> Result<Val, Error> {
+    let back = f.neg(at);
+    let at = f.max(at, back)?;
+    let last = add_k(f, n, -1)?;
+    let twice = f.add(last, last)?;
+    let past = f.sub(twice, at)?;
+    let at = f.min(at, past)?;
+    let z = k(f, at, 0);
+    let at = f.max(at, z)?;
+    Ok(f.min(at, last)?)
+}
+
 /// Bias and zeroed dead rows on an f32 accumulator, then the bf16 landing.
 /// The accumulator with the bias added and the rows no output lane holds
 /// zeroed: the convolution's result.
@@ -117,8 +127,9 @@ const TAP_BUDGET: i64 = 256 << 20;
 
 /// A 3-d convolution over each clip of `grid`, landing clip `l` of `y_grid`
 /// (kernels-cuda `conv::conv3d`). Padding: each axis pads front by `pad`
-/// and back by `pad_back` (time none when `causal_t`) with zeros, or with
-/// the edge voxel where its `pad_mode` replicates; under
+/// and back by `pad_back` (time none when `causal_t`) with zeros, with
+/// the edge voxel where its `pad_mode` replicates, or with the voxels inside
+/// the edge mirrored about it where it reflects; under
 /// `causal_t` a `cache` of `pad[0]` frames per clip (clip `l`'s at row
 /// `pad[0] * Σ_{j<l} h_j*w_j`) stands in front of frame 0. f32 accumulation,
 /// f32 bias, one bf16 rounding; a row no output lane holds lands zero.
@@ -175,6 +186,7 @@ pub fn conv3d(
     let [st, sh, sw] = conv.stride.map(i64::from);
     let [pt, ph, pw] = conv.pad.map(i64::from);
     let replicate = conv.pad_mode[0] == PadMode::Replicate;
+    let reflect = conv.pad_mode[0] == PadMode::Reflect;
     let mut index = Vec::with_capacity(taps);
     for tap in 0..taps as i64 {
         let (it, rest) = (tap / (kh * kw), tap % (kh * kw));
@@ -184,17 +196,21 @@ pub fn conv3d(
         let wi = mul_k(f, o.v.w, sw)?;
         let wi = add_k(f, wi, iw - pw)?;
         // Past a spatial edge: the edge voxel where the axis replicates,
-        // else a zero.
+        // the voxel mirrored inside it where it reflects, else a zero.
         let mut oks = vec![o.valid];
         let mut edge = |f: &mut Func, at: Val, n: Val, mode: PadMode| -> Result<Val, Error> {
-            if mode == PadMode::Replicate {
-                let last = add_k(f, n, -1)?;
-                let z = k(f, at, 0);
-                let at = f.max(at, z)?;
-                Ok(f.min(at, last)?)
-            } else {
-                oks.push(within(f, at, n)?);
-                Ok(at)
+            match mode {
+                PadMode::Replicate => {
+                    let last = add_k(f, n, -1)?;
+                    let z = k(f, at, 0);
+                    let at = f.max(at, z)?;
+                    Ok(f.min(at, last)?)
+                }
+                PadMode::Reflect => mirror(f, at, n),
+                PadMode::Zero => {
+                    oks.push(within(f, at, n)?);
+                    Ok(at)
+                }
             }
         };
         let hi = edge(f, hi, inb.h, conv.pad_mode[1])?;
@@ -219,16 +235,22 @@ pub fn conv3d(
         } else if replicate {
             let z = k(f, ti, 0);
             f.select(before, z, ti)?
+        } else if reflect {
+            let mirrored = mirror(f, ti, inb.t)?;
+            f.select(before, mirrored, ti)?
         } else {
             let keep = f.not(before);
             ok = f.and(ok, keep)?;
             ti
         };
         // Frames after it.
-        let ti = if conv.causal_t || !replicate {
+        let ti = if conv.causal_t || !(replicate || reflect) {
             let keep = f.not(after);
             ok = f.and(ok, keep)?;
             ti
+        } else if reflect {
+            let mirrored = mirror(f, ti, inb.t)?;
+            f.select(after, mirrored, ti)?
         } else {
             let last = add_k(f, inb.t, -1)?;
             f.select(after, last, ti)?
@@ -355,7 +377,34 @@ pub fn conv3d_boxed(
             })
         };
         let replicate = conv.pad_mode[0] == PadMode::Replicate;
+        let reflect = conv.pad_mode[0] == PadMode::Reflect;
         let pt = i64::from(conv.pad[0]);
+        let back = i64::from(conv.back_t());
+        // The `count` voxels next to the edge at `edge` of `axis` (of `n`),
+        // inside it, reversed: a pad by reflection.
+        let mirrored = |f: &mut Func,
+                        vol: Val,
+                        axis: usize,
+                        n: i64,
+                        front: bool,
+                        count: i64|
+         -> Result<Val, Error> {
+            if count >= n {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "a side reflected by {count} of an axis {n} long has nothing to mirror"
+                    ),
+                ));
+            }
+            let (from, to) = if front {
+                (1, count + 1)
+            } else {
+                (n - 1 - count, n - 1)
+            };
+            let inside = f.slice_axis(vol, axis, from, to)?;
+            Ok(f.reverse(inside, &[axis as i64]))
+        };
         let mut vol5 = Vec::new();
         if pt > 0 {
             vol5.push(match (&cv, conv.causal_t) {
@@ -367,21 +416,24 @@ pub fn conv3d_boxed(
                     let f0 = frame(f, 0)?;
                     fill(f, Some(f0), pt)?
                 }
+                _ if reflect => mirrored(f, clip, 1, t, true, pt)?,
                 _ => fill(f, None, pt)?,
             });
         }
         vol5.push(clip);
-        let back = i64::from(conv.back_t());
         if back > 0 {
             vol5.push(if replicate {
                 let fl = frame(f, t - 1)?;
                 fill(f, Some(fl), back)?
+            } else if reflect {
+                mirrored(f, clip, 1, t, false, back)?
             } else {
                 fill(f, None, back)?
             });
         }
         let mut vol5 = f.concat(&vol5, 1)?;
-        // A replicating spatial axis padded here with its edge voxels, the
+        // A replicating spatial axis padded here with its edge voxels, a
+        // reflecting one with the voxels inside its edges reversed, the
         // convolution then padding it with nothing.
         let mut dims = [1, pt + t + back, h, wd, c_in];
         let mut zero_pad = [
@@ -390,7 +442,8 @@ pub fn conv3d_boxed(
         ];
         for axis in [2usize, 3] {
             let [front, back] = zero_pad[axis - 2].map(i64::from);
-            if conv.pad_mode[axis - 1] != PadMode::Replicate || front + back == 0 {
+            let mode = conv.pad_mode[axis - 1];
+            if mode == PadMode::Zero || front + back == 0 {
                 continue;
             }
             let n = dims[axis];
@@ -401,12 +454,21 @@ pub fn conv3d_boxed(
                 Ok(f.broadcast(at, &shape, &[0, 1, 2, 3, 4])?)
             };
             let mut whole = Vec::with_capacity(3);
+            let reflects = mode == PadMode::Reflect;
             if front > 0 {
-                whole.push(edge(f, 0, front)?);
+                whole.push(if reflects {
+                    mirrored(f, vol5, axis, n, true, front)?
+                } else {
+                    edge(f, 0, front)?
+                });
             }
             whole.push(vol5);
             if back > 0 {
-                whole.push(edge(f, n - 1, back)?);
+                whole.push(if reflects {
+                    mirrored(f, vol5, axis, n, false, back)?
+                } else {
+                    edge(f, n - 1, back)?
+                });
             }
             vol5 = f.concat(&whole, axis as i64)?;
             dims[axis] = n + front + back;

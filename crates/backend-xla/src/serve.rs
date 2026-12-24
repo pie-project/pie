@@ -2709,6 +2709,25 @@ impl Shell {
         let token_feeds = std::mem::take(&mut self.token_feeds);
         self.check_media(lanes)?;
         let (clips_of, shots_of) = clips_by_lane(clips, lanes)?;
+        // A clip a conv reflecting its pads has too few voxels to mirror is
+        // refused in its request's words, before the fire is built.
+        for (seated, shot) in lanes.iter().zip(&clips_of) {
+            let Some(shot) = shot else { continue };
+            let classes = &self.compiled.classes;
+            let Some(class) = classes.class_of(seated.lane.word & classes.mask) else {
+                continue;
+            };
+            for clip in shot.clips {
+                if let Some(why) =
+                    poem_exec::feeds::reflect_refusal(&self.trace, classes, class, *clip)
+                {
+                    return Err(Fault::Program {
+                        at: "voxel grid",
+                        why: format!("lane {}: {why}", shot.lane),
+                    });
+                }
+            }
+        }
         let mut submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&clips_of)
