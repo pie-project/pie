@@ -264,11 +264,14 @@ def llama_layer(c, kv):
     return module(s, forward)
 
 def llama_encoder(c, kv):
-    """Llama-3 8B text encoder emitting hidden states."""
+    """Llama-3 8B text encoder emitting the hidden states its release reads:
+    those `te_skip` layers before its last, without its final norm
+    (hyvideo/text_encoder/__init__.py:311-316 over `hidden_states[-3]`,
+    hyvideo/config.py:125-135: skip 2, no `--apply-final-norm`). The
+    layers past them, and its final norm, are not run."""
     s = struct(
         embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
-        layers = [llama_layer(c, kv) for _ in range(c.te_layers)],
-        final_norm = rmsnorm(c.te_hidden, eps = c.te_eps),
+        layers = [llama_layer(c, kv) for _ in range(c.te_layers - c.te_skip)],
     )
 
     def forward(s, arm):
@@ -276,9 +279,8 @@ def llama_encoder(c, kv):
         y = s.embed(arm.tokens())
         for layer in s.layers:
             y = layer(y, arm, positions)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
+        output("hidden", y)
+        return y
 
     return module(s, forward)
 
@@ -489,6 +491,8 @@ SIZES = {
         te_head_dim = 128,
         te_inter = 14336,
         te_layers = 32,
+        # (its release reads the hidden states two layers before the last)
+        te_skip = 2,
         te_theta = 500000.0,
         te_eps = 1e-5,
         clip_vocab = 49408,
