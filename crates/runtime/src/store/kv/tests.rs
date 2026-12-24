@@ -301,10 +301,10 @@ fn a_logged_partial_or_decode_prefix_keys_the_same_as_one_pass() {
             store.share(ws, tenant_of(tenant)).unwrap();
         }
         commit_opaque(&mut store, ws, 4);
-        store.log_rows(ws, 0, &tokens[..20]).unwrap();
+        store.log_rows(ws, 0, &tokens[..20].into()).unwrap();
         store.fold(ws, 20, false).unwrap();
         for start in [20, 48, 53] {
-            store.log_rows(ws, 20, &tokens[20..start]).unwrap();
+            store.log_rows(ws, 20, &tokens[20..start].into()).unwrap();
             store.fold(ws, start as u64, true).unwrap();
             let keys = keys_ahead(&store, ws, start as u64, &tokens[start..]);
             assert_eq!(keys == expected, shares);
@@ -316,7 +316,7 @@ fn a_logged_partial_or_decode_prefix_keys_the_same_as_one_pass() {
         store.truncate(ws, 50).unwrap();
         let mut changed = tokens.clone();
         changed[50] += 1;
-        store.log_rows(ws, 50, &changed[50..53]).unwrap();
+        store.log_rows(ws, 50, &changed[50..53].into()).unwrap();
         store.fold(ws, 53, true).unwrap();
         let keys = keys_ahead(&store, ws, 53, &changed[53..]);
         let from_zero = keys_ahead(&store, ws, 0, &changed);
@@ -424,7 +424,7 @@ fn a_working_set_maps_in_what_another_sealed() {
     let run = store.cached_run(&keys);
     assert_eq!(run.len(), 4);
     assert_eq!(
-        store.attach_run(ws, &run, 3).unwrap(),
+        store.attach_run(ws, &run, 3, |pages| pages).unwrap(),
         3,
         "short of the limit"
     );
@@ -488,7 +488,7 @@ fn idle_cache_goes_to_the_host_and_comes_back_on_a_hit() {
     let pin = store.commit_promote(txn).unwrap();
     assert_eq!(on_device(&mut store, &tokens), 3);
     let run = store.cached_run(&keys);
-    assert_eq!(store.attach_run(reader, &run, 3).unwrap(), 3);
+    assert_eq!(store.attach_run(reader, &run, 3, |pages| pages).unwrap(), 3);
     store.release_reader(pin);
     store.release_working_set(reader, store.current_epoch());
     store.retire_idle();
@@ -641,7 +641,7 @@ fn no_page_is_free_while_a_fire_that_reads_it_is_in_flight() {
                     let keys = keys_ahead(&store, ws, 0, &tokens);
                     let run = store.cached_run(&keys);
                     let limit = 1 + below(6) as u64;
-                    let held = store.attach_run(ws, &run, limit).unwrap() as usize;
+                    let held = store.attach_run(ws, &run, limit, |pages| pages).unwrap() as usize;
                     sets.push((ws, tokens[..held * 16].to_vec()));
                 }
                 // Grows by a page or two along its prompt, or past it.

@@ -568,7 +568,7 @@ impl KvStore {
 
     /// Whether `ws` has keyed nothing yet: no row logged, no page sealed.
     fn unkeyed(&self, ws: WorkingSetId) -> Result<bool, KvStoreError> {
-        Ok(self.table.logged(ws)?.is_empty() && self.table.sealed_prefix(ws)? == 0)
+        Ok(self.table.logged(ws)?.1 == 0 && self.table.sealed_prefix(ws)? == 0)
     }
 
     /// `ws` shares as `ask` says (`working-set.share`): asked before it
@@ -723,13 +723,14 @@ impl KvStore {
         end: u64,
         page_size: u32,
     ) -> Result<Option<Vec<Hash256>>, KvStoreError> {
-        let logged = self.table.logged(ws)?;
-        let Some(tokens) = logged.get(base as usize..end as usize) else {
+        let (logged, settled) = self.table.logged(ws)?;
+        if base > end || end > settled as u64 {
             return Ok(None);
-        };
+        }
+        let (from, to) = (base as usize, end as usize);
         Ok(self
             .stored_chain_root(ws, base, page_size)?
-            .map(|prev| hash::chain_slots(&self.domain_of(ws), prev, base, tokens)))
+            .map(|prev| logged.chain(&self.domain_of(ws), prev, 0, from, to)))
     }
 
     #[cfg(test)]
@@ -2519,8 +2520,23 @@ impl KvStore {
     /// Host slots to land pages in that come from another worker; given
     /// back with [`Self::free_host_slots`] unless an import takes them.
     /// The tokens written to `ws`, as far as every write since is known.
-    pub fn logged(&self, ws: WorkingSetId) -> Result<&[u32], KvStoreError> {
-        Ok(self.table.logged(ws)?)
+    #[cfg(test)]
+    pub fn logged_len(&self, ws: WorkingSetId) -> Result<usize, KvStoreError> {
+        Ok(self.table.logged(ws)?.1)
+    }
+
+    /// The first `rows` rows `ws` logs, where it logs as many and their
+    /// tokens are all they hold.
+    pub fn logged_text(
+        &self,
+        ws: WorkingSetId,
+        rows: u64,
+    ) -> Result<Option<Vec<u32>>, KvStoreError> {
+        let (logged, settled) = self.table.logged(ws)?;
+        if rows > settled as u64 {
+            return Ok(None);
+        }
+        Ok(logged.cut(0, rows as usize).text().map(<[u32]>::to_vec))
     }
 
     ///
@@ -2726,10 +2742,10 @@ impl KvStore {
         );
         let domain = domain_now(&self.domain, &ask);
         // Its first row's hash says the scope it was keyed under.
-        let tenants = set.logged.first().is_some_and(|&token| {
+        let tenants = !set.logged.is_empty() && {
             let first = set.pages.first().and_then(|page| page.token_hashes.first());
-            first == Some(&Some(hash::chain_slots(&domain, None, 0, &[token])[0]))
-        });
+            first == Some(&Some(set.logged.chain(&domain, None, 0, 0, 1)[0]))
+        };
         let ws = self.table.imported(set, backings, tenants)?;
         self.refresh_flat(ws);
         if tenants {
@@ -3123,9 +3139,9 @@ impl KvStore {
         &mut self,
         ws: WorkingSetId,
         start: u64,
-        tokens: &[u32],
+        rows: &hash::Rows,
     ) -> Result<(), KvStoreError> {
-        Ok(self.table.log_rows(ws, start, tokens)?)
+        Ok(self.table.log_rows(ws, start, rows)?)
     }
 
     pub fn log_begin(&mut self, ws: WorkingSetId, cut: u64) -> Result<u64, KvStoreError> {
@@ -3138,7 +3154,7 @@ impl KvStore {
         &mut self,
         ws: WorkingSetId,
         seq: u64,
-        rows: Option<(u64, &[u32])>,
+        rows: Option<(u64, &hash::Rows)>,
     ) -> Result<(), KvStoreError> {
         Ok(self.table.log_end(ws, seq, rows)?)
     }
@@ -3192,8 +3208,8 @@ impl KvStore {
             return Ok(0);
         }
         let sealed = self.table.sealed_prefix(ws)?;
-        let logged = self.table.logged(ws)?;
-        let full = (logged.len() as u64)
+        let (logged, settled) = self.table.logged(ws)?;
+        let full = (settled as u64)
             .min(folded)
             .div_euclid(page)
             .min(self.table.mapped_len(ws)?);
@@ -3204,8 +3220,8 @@ impl KvStore {
         let Some(prev) = self.chain_root(ws, start, self.page_size)? else {
             return Ok(0);
         };
-        let tokens = logged[start as usize..(full * page) as usize].to_vec();
-        let slots = hash::chain_slots(&self.domain_of(ws), prev, start, &tokens);
+        let (from, to) = (start as usize, (full * page) as usize);
+        let slots = logged.chain(&self.domain_of(ws), prev, 0, from, to);
         self.seal_rows(ws, start, &slots, self.page_size)?;
         if prompt {
             self.table.reach_prompt(ws, full)?;
@@ -3248,12 +3264,14 @@ impl KvStore {
     /// Maps in only when the pages `ws` holds are the run's first. What is
     /// mapped in is sealed and not frozen: the folded length is what a pass
     /// states, whatever the cache held, and a row written into a mapped
-    /// page copies it first, as any write to a sealed page does.
+    /// page copies it first, as any write to a sealed page does. As many
+    /// pages as could be mapped are cut to those `whole` answers of them.
     pub fn attach_run(
         &mut self,
         ws: WorkingSetId,
         run: &[TriePageLocation],
         limit: u64,
+        whole: impl Fn(u64) -> u64,
     ) -> Result<u64, KvStoreError> {
         let held = self.table.mapped_len(ws)?;
         let found = run.len();
@@ -3295,6 +3313,7 @@ impl KvStore {
         } else if path.len() < keyed {
             short("a page is moving or below the device");
         }
+        let path = &path[..path.len().min(whole(path.len() as u64) as usize)];
         let Some(&last) = path.last().filter(|_| path.len() as u64 > held) else {
             return Ok(0);
         };

@@ -4,7 +4,7 @@ use std::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
-use super::hash::Hash256;
+use super::hash::{Hash256, Rows};
 use crate::inferlet::process::ProcessId;
 use crate::store::genmap::{GenKey, GenMap};
 use crate::store::pool::PoolId;
@@ -101,7 +101,7 @@ pub struct ExportedSet {
     pub page_len: u64,
     pub folded: u64,
     pub prompt_pages: u64,
-    pub logged: Vec<u32>,
+    pub logged: Rows,
 }
 
 #[derive(Debug, Clone)]
@@ -156,7 +156,7 @@ struct WorkingSetEntry {
     prompt_pages: u64,
     owner: Option<ProcessId>,
     /// As far as every write since is known.
-    logged: Vec<u32>,
+    logged: Rows,
     /// One that never settles leaves the log cut there.
     pending: BTreeMap<u64, u64>,
 }
@@ -173,7 +173,7 @@ impl WorkingSetEntry {
             bound: false,
             prompt_pages: 0,
             owner: None,
-            logged: Vec::new(),
+            logged: Rows::default(),
             pending: BTreeMap::new(),
         }
     }
@@ -318,12 +318,12 @@ impl KvPageTable {
         &mut self,
         ws: WorkingSetId,
         start: u64,
-        tokens: &[u32],
+        rows: &Rows,
     ) -> Result<(), KvTableError> {
         let logged = &mut self.entry_mut(ws)?.logged;
         logged.truncate(start as usize);
         if logged.len() as u64 == start {
-            logged.extend_from_slice(tokens);
+            logged.extend(rows);
         }
         Ok(())
     }
@@ -337,14 +337,14 @@ impl KvPageTable {
         &mut self,
         ws: WorkingSetId,
         seq: u64,
-        rows: Option<(u64, &[u32])>,
+        rows: Option<(u64, &Rows)>,
     ) -> Result<(), KvTableError> {
         let entry = self.entry_mut(ws)?;
         let Some(cut) = entry.pending.remove(&seq) else {
             return Ok(());
         };
         match rows {
-            Some((start, tokens)) => self.log_rows(ws, start, tokens),
+            Some((start, rows)) => self.log_rows(ws, start, rows),
             None => {
                 entry.logged.truncate(cut as usize);
                 Ok(())
@@ -352,7 +352,9 @@ impl KvPageTable {
         }
     }
 
-    pub fn logged(&self, ws: WorkingSetId) -> Result<&[u32], KvTableError> {
+    /// The rows `ws` logs, and how many of them no fire on its way may
+    /// still change.
+    pub fn logged(&self, ws: WorkingSetId) -> Result<(&Rows, usize), KvTableError> {
         let entry = self.entry(ws)?;
         let end = entry
             .pending
@@ -361,7 +363,7 @@ impl KvPageTable {
             .map_or(entry.logged.len(), |&cut| {
                 entry.logged.len().min(cut as usize)
             });
-        Ok(&entry.logged[..end])
+        Ok((&entry.logged, end))
     }
 
     pub fn sealed_prefix(&self, ws: WorkingSetId) -> Result<u64, KvTableError> {
