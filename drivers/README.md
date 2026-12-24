@@ -165,6 +165,7 @@ template of its own.
 | `nanbeige4` | `driver = "chatml.wasm"` | |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | |
+| `nemotron_h(size=cascade3_30b)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=super)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=ultra)` | `driver = "nemotron.wasm"` | |
 | `nomic_embed(size=gte_multilingual_base)` | `driver = "embed.wasm"` | |

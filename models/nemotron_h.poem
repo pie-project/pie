@@ -230,29 +230,34 @@ def nemotron_h(c):
         meta = published(c),
     )
 
+# Nemotron-3 Nano: the same mixers, its experts on the residual itself.
+NANO = struct(
+    layers = 52,
+    vocab = 131072,
+    pattern = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+    hidden = 2688,
+    heads = 32,
+    kv_heads = 2,
+    head_dim = 128,
+    mamba_heads = 64,
+    mamba_head_dim = 64,
+    groups = 8,
+    state_dim = 128,
+    conv_kernel = 4,
+    experts = 128,
+    top_k = 6,
+    moe_inter = 1856,
+    shared_inter = 3712,
+    scaling = 2.5,
+    eps = 1e-5,
+)
+
 # The sizes of the releases, each its dimensions.
 SIZES = {
-    # Nemotron-3 Nano: the same mixers, its experts on the residual itself.
-    "nano": struct(
-        layers = 52,
-        vocab = 131072,
-        pattern = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
-        hidden = 2688,
-        heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        mamba_heads = 64,
-        mamba_head_dim = 64,
-        groups = 8,
-        state_dim = 128,
-        conv_kernel = 4,
-        experts = 128,
-        top_k = 6,
-        moe_inter = 1856,
-        shared_inter = 3712,
-        scaling = 2.5,
-        eps = 1e-5,
-    ),
+    "nano": NANO,
+    # Nemotron-Labs Cascade-3 (nvidia/Nemotron-Labs-Cascade-3-30B-A3B): Nano
+    # trained further, its prompts written otherwise.
+    "cascade3_30b": NANO,
     # Nemotron-3 Nano 4B: Mamba-2 mixers, NoPE attention and dense relu2 MLPs.
     "nano_4b": struct(
         layers = 42,
@@ -324,7 +329,7 @@ SIZES = {
 
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"nano": "nano", "nano_4b": "nano", "super": "super", "ultra": "ultra"}
+FORMATS = {"nano": "nano", "nano_4b": "nano", "cascade3_30b": "cascade3", "super": "super", "ultra": "ultra"}
 
 def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

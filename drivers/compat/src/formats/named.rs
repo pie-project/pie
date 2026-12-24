@@ -72,6 +72,7 @@ pub const NAMES: &[&str] = &[
     "nemotron/nano",
     "nemotron/super",
     "nemotron/ultra",
+    "nemotron/cascade3",
     "turns/falcon",
     "turns/granite_docling",
     "turns/moondream2",
