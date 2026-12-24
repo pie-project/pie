@@ -336,8 +336,10 @@ async fn take_logprob(
 /// out, row `i` scored against token `i + 1` — its logprob under the raw
 /// logits (the logit itself in a logits `mode`: no processor reads a prompt
 /// row), its rank, and the `top` likeliest tokens' — in passes of at most
-/// the runtime's readout rows. The last prompt token is left for the pass
-/// that samples after it.
+/// the runtime's readout rows, and of half as many each time the device's
+/// state room holds none so long: a row takes its vocabulary's logits
+/// several times over. The last prompt token is left for the pass that
+/// samples after it.
 async fn score_prompt(
     ws: &WorkingSet,
     pipe: &Pipeline,
@@ -349,15 +351,15 @@ async fn score_prompt(
 ) -> Result<Vec<Logprob>> {
     let vocab = model::output_vocab_size();
     let rows = prompt.len().saturating_sub(1) as u32;
-    let max = model::lane_of(&[])?
+    let mut most = model::lane_of(&[])?
         .outputs
         .iter()
         .find(|output| output.name == "logits")
         .map_or(1, |output| output.max_rows);
     let mut scored = Vec::with_capacity(rows as usize);
-    for &(base, end) in readout_spans(rows, max).iter() {
-        let len = end - base;
-        let (base, end) = (base as usize, end as usize);
+    while let Some(&(_, len)) = readout_spans(rows - scored.len() as u32, most).first() {
+        let base = scored.len();
+        let end = base + len as usize;
         let toks = Channel::from(&prompt[base..end]);
         let embed_indptr = Channel::from([0u32, len]);
         let readout = Channel::from_iter(0..len);
@@ -398,6 +400,13 @@ async fn score_prompt(
             }
         });
         fwd.checkpoints(ends)?;
+        match fwd.bind() {
+            Err(refused) if refused.starts_with(NEVER_FITS) && len > 1 => {
+                most = len / 2;
+                continue;
+            }
+            bound => bound.with_context(|| format!("prompt scoring bind @{base}"))?,
+        }
         fwd.submit(pipe)
             .with_context(|| format!("prompt scoring submit @{base}"))?;
         let chosen = chosen_out.take_host::<Vec<f32>>().await?;
@@ -1002,6 +1011,10 @@ pub enum Generation {
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
 const STOPPED: &str = "stopped by policy: ";
+
+/// What the host leads the refusal of a pass with that no wait makes room
+/// for (`runtime::planner::NEVER_FITS`).
+const NEVER_FITS: &str = "[never_fits] ";
 
 /// The host's reason for stopping the process, where that is what `error`
 /// says.
