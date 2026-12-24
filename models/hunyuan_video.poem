@@ -277,7 +277,8 @@ def llama_encoder(c, kv):
 
     def forward(s, arm):
         positions = arm.positions()
-        y = s.embed(arm.tokens())
+        # (one prompt a pass, at most the 351 tokens its release cuts at)
+        y = s.embed(arm.tokens(lanes = 1, most = 351))
         for layer in s.layers:
             y = layer(y, arm, positions)
         output("hidden", y)
@@ -385,6 +386,8 @@ def hunyuan_video(c, kv = dtype.bf16):
             c.clip_eps,
             kv,
             embed_dtype = dtype.bf16,
+            # (its prompt cut or padded to its 77 positions)
+            most = c.clip_max_pos,
         ),
         vae = vae(c),
         tokenizer = LLAMA3_TOKENIZER,
