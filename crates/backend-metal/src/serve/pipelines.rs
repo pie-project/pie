@@ -775,6 +775,19 @@ impl Shell {
         } else {
             self.rehost(self.arena.current());
         }
+        // The walk's lanes state no attention mask; a request's may.
+        for node in &self.trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+                head_dim,
+                mask: poem_ir::RaggedMask::Stated,
+                ..
+            }) = &node.op
+            {
+                let fire =
+                    crate::kernels_metal::attn::ragged::masked_kernel(&self.tuning, *head_dim)?;
+                self.pipelines.warm(&self.device, fire)?;
+            }
+        }
         // Build the plain kernels the image fires' shapes route to at every row count.
         for &(columns, contraction, out, most) in &pictured {
             for rows in 1..=most {
