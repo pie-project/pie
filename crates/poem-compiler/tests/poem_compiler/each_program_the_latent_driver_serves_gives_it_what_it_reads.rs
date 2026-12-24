@@ -538,8 +538,8 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
 }
 
 /// A size a program states its release samples a plain request at (`sampling.size`) is one it
-/// serves: whole latents, none past what a lane of its `latents` reads at most, so that a
-/// plain request is never the one refused.
+/// serves: whole latents, none past what a lane of its widest `latents` reads at most, so that
+/// a plain request is never the one refused.
 #[test]
 fn each_stated_size_is_one_the_program_reads() {
     let mut stating = Vec::new();
@@ -577,14 +577,18 @@ fn each_stated_size_is_one_the_program_reads() {
         let picture = meta["latent"]["temporal_compression"]
             .as_u64()
             .is_none_or(|t| t <= 1);
+        // (a program of several streams reads a `latents` in each, a
+        // sound's beside the picture's: the picture's is the widest)
+        let most = (trace.inputs.iter().filter(|i| i.name == "latents"))
+            .map(|input| input.rows.and_then(RowCount::most))
+            .try_fold(0, |widest, most| most.map(|most| widest.max(most)));
+        assert!(
+            most.is_none_or(|most| cells <= most),
+            "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
+             its widest `latents` reads"
+        );
         let mut defaulted = 0;
         for input in trace.inputs.iter().filter(|i| i.name == "latents") {
-            let most = input.rows.and_then(RowCount::most);
-            assert!(
-                most.is_none_or(|most| cells <= most),
-                "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
-                 its `latents` reads"
-            );
             // A reading a plain request passes through states the latents
             // its default size reads, the floor a load seats: from the one
             // size the meta publishes, never stated twice (an edit's
@@ -1077,12 +1081,7 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
 /// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
 /// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
 /// list.
-const ROWS_UNSTATED: [(&str, &str, &str); 4] = [
-    (
-        "ltx2",
-        "latents",
-        "not yet served: its family's own work states them",
-    ),
+const ROWS_UNSTATED: [(&str, &str, &str); 3] = [
     (
         "flux3",
         "latents",
