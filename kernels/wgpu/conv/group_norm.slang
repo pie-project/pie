@@ -10,7 +10,7 @@
 // workgroup a (group, clip) folds the splits into `stats`, the mean and
 // `1 / sqrt(var + eps)`. `PIE_APPLY`: a lane a pair of channels (one bf16
 // word) and a row a grid row lands the normalized row; a row no clip holds
-// lands zero.
+// is another lane's: unwritten.
 
 void welford_merge(inout float cnt, inout float mean, inout float m2, float cnt_b, float mean_b, float m2_b) {
     float n = cnt + cnt_b;
@@ -181,10 +181,10 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     }
     Clip box;
     int l = clip_of(grid, int(params.clips), int(row + params.base), box);
-    float2 v = float2(0.0);
-    if (l >= 0) {
-        v = float2(normed(uint(l), row, col), normed(uint(l), row, col + 1u));
+    if (l < 0) {
+        return;
     }
+    float2 v = float2(normed(uint(l), row, col), normed(uint(l), row, col + 1u));
     y[(row * params.channels + col) >> 1] = pack_bf16(v.x, v.y);
 }
 #endif

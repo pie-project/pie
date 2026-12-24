@@ -9,7 +9,7 @@
 // is read from `o_grid`, its taps from the input clip `grid` names at the
 // same index: strided, padded, causal in time (no future frame) and with
 // time padding either zero or the edge frame repeated. A row no clip holds
-// lands zero.
+// is another lane's: unwritten.
 //
 // The weight is `[c_out, taps * c_in]`, taps-major in `(t, h, w)` order, or
 // `[c_out, taps]` for a depthwise one, each channel convolved alone; the
@@ -179,25 +179,25 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 #if defined(PIE_FLAT)
-    // Strips 0 and 2 land their output and the next one's as a word, the
-    // next one zero past the end.
-    if (lane == 0 && (strip & 1) == 0 && live) {
-        float2 sum = float2(0.0);
-        if (flat_l[strip] >= 0) {
-            sum.x = conv_fold[strip][0] + (params.has_bias != 0u ? bias[flat_n[strip]] : 0.0);
+    // Strips 0 and 2 land their output and the next one's as a word; a half
+    // of no clip, or past the end, keeps what it holds.
+    if (lane == 0 && (strip & 1) == 0 && live && (flat_l[strip] >= 0 || flat_l[strip + 1] >= 0)) {
+        bool held = flat_l[strip] >= 0;
+        bool next = flat_l[strip + 1] >= 0;
+        float x = conv_fold[strip][0] + (params.has_bias != 0u ? bias[flat_n[strip]] : 0.0);
+        float y = conv_fold[strip + 1][0] + (params.has_bias != 0u ? bias[flat_n[strip + 1]] : 0.0);
+        uint word = pack_bf16(held ? x : 0.0, next ? y : 0.0);
+        if (!held || !next) {
+            uint kept = o[slot >> 1] & (held ? 0xffff0000u : 0x0000ffffu);
+            word = (word & (held ? 0x0000ffffu : 0xffff0000u)) | kept;
         }
-        if (flat_l[strip + 1] >= 0) {
-            sum.y = conv_fold[strip + 1][0] + (params.has_bias != 0u ? bias[flat_n[strip + 1]] : 0.0);
-        }
-        o[slot >> 1] = pack_bf16(sum.x, sum.y);
+        o[slot >> 1] = word;
     }
 #else
     // Strips 0 and 2 land their channel and the next one's as a word.
-    if (lane == 0 && (strip & 1) == 0 && live) {
+    if (lane == 0 && (strip & 1) == 0 && live && l >= 0) {
         float2 sum = float2(conv_fold[strip][0], conv_fold[strip + 1][0]);
-        if (l < 0) {
-            sum = float2(0.0);
-        } else if (params.has_bias != 0u) {
+        if (params.has_bias != 0u) {
             sum += float2(bias[n], bias[n + 1]);
         }
         o[(uint(row) * uint(params.c_out) + uint(n)) >> 1] = pack_bf16(sum.x, sum.y);

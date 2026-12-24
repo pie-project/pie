@@ -1,3 +1,4 @@
+mod dense;
 mod kv_append;
 mod packing_bounds;
 mod pool;
