@@ -13,16 +13,17 @@ using namespace mpp::tensor_ops;
 // multiplied where they lie; where they are not (a row past an edge, a line's end under a stride,
 // the last rows) they are gathered in threadgroup memory, a voxel past an edge zero. A frame before
 // the first is the cache's where one is carried: its rows are named from `CACHED`.
+// The rows, the weight and the answer are `T`: bf16 or f16.
 constant constexpr int CACHED = 1 << 30;
 
-template <int M, int N, int K>
+template <typename T, int M, int N, int K>
 [[kernel, max_total_threads_per_threadgroup(128)]] void conv3d_mpp(
-    const device bfloat* x            [[buffer(0)]],
+    const device T* x                 [[buffer(0)]],
     const device int* grid            [[buffer(1)]],
-    const device bfloat* w            [[buffer(2)]],
+    const device T* w                 [[buffer(2)]],
     const device float* bias          [[buffer(3)]],
-    const device bfloat* cache        [[buffer(4)]],
-    device bfloat* o                  [[buffer(5)]],
+    const device T* cache             [[buffer(4)]],
+    device T* o                       [[buffer(5)]],
     const device int* o_grid          [[buffer(6)]],
     const constant int& c_in          [[buffer(7)]],
     const constant int& c_out         [[buffer(8)]],
@@ -50,7 +51,7 @@ template <int M, int N, int K>
     uint simd_gid                     [[simdgroup_index_in_threadgroup]],
     uint simd_lid                     [[thread_index_in_simdgroup]]) {
   static_assert(M <= 128, "a thread finds one row's voxel");
-  threadgroup bfloat gathered[M * K];
+  threadgroup T gathered[M * K];
   threadgroup int from[M];
   threadgroup bool agrees[4];
 
@@ -96,8 +97,8 @@ template <int M, int N, int K>
       matmul2d_descriptor(M, N, K % 16 == 0 ? K : static_cast<int>(dynamic_extent), false, true,
                           false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<4>> multiply;
-  using Voxels = tensor<device bfloat, extents<int, K, M>, tensor_inline>;
-  using Slab = tensor<device bfloat, extents<int, K, N>, tensor_inline>;
+  using Voxels = tensor<device T, extents<int, K, M>, tensor_inline>;
+  using Slab = tensor<device T, extents<int, K, N>, tensor_inline>;
   auto total = multiply.template get_destination_cooperative_tensor<Voxels, Slab, float>();
   const ulong valid_mask = mpp_valid_mask(total);
   mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) { total[i] = 0; });
@@ -114,25 +115,24 @@ template <int M, int N, int K>
     const bool even =
         everywhere(lid >= M || (at >= 0 && step > 0 && step < CACHED / M &&
                                 row - at == lid * step && from_cache == (at >= CACHED)));
-    const device bfloat* read = at >= CACHED ? cache + size_t(at - CACHED) * c_in
-                                             : x + size_t(max(at, 0)) * c_in;
-    device bfloat* slab =
-        const_cast<device bfloat*>(w) + size_t(column) * width + size_t(tap) * c_in;
+    const device T* read = at >= CACHED ? cache + size_t(at - CACHED) * c_in
+                                        : x + size_t(max(at, 0)) * c_in;
+    device T* slab = const_cast<device T*>(w) + size_t(column) * width + size_t(tap) * c_in;
     for (int k = 0; k < c_in; k += K) {
       Slab rhs(slab + k, extents<int, K, N>(), array<int, 2>{1, width});
       if (even) {
-        Voxels lhs(const_cast<device bfloat*>(read) + k, extents<int, K, M>(),
+        Voxels lhs(const_cast<device T*>(read) + k, extents<int, K, M>(),
                    array<int, 2>{1, step * c_in});
         multiply.run(lhs, rhs, total);
       } else {
         for (int e = lid; e < M * K; e += 128) {
           const int source = from[e / K];
-          gathered[e] = source < 0         ? bfloat(0)
+          gathered[e] = source < 0         ? T(0)
                         : source >= CACHED ? cache[size_t(source - CACHED) * c_in + k + e % K]
                                            : x[size_t(source) * c_in + k + e % K];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        tensor<threadgroup bfloat, extents<int, K, M>, tensor_inline> lhs(
+        tensor<threadgroup T, extents<int, K, M>, tensor_inline> lhs(
             gathered, extents<int, K, M>());
         multiply.run(lhs, rhs, total);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -152,22 +152,22 @@ template <int M, int N, int K>
     mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) {
       auto index = total.get_multidimensional_index(i);
       if (index[1] < held && from[index[1]] >= 0)
-        o[size_t(first + index[1]) * c_out + column + index[0]] = bfloat(total[i]);
+        o[size_t(first + index[1]) * c_out + column + index[0]] = T(total[i]);
     });
     return;
   }
-  auto landed = multiply.template get_destination_cooperative_tensor<Voxels, Slab, bfloat>();
+  auto landed = multiply.template get_destination_cooperative_tensor<Voxels, Slab, T>();
   mpp_for_each(total, valid_mask,
-               [&](ushort i) __attribute__((always_inline)) { landed[i] = bfloat(total[i]); });
-  tensor<device bfloat, extents<int, N, M>, tensor_inline> destination(
+               [&](ushort i) __attribute__((always_inline)) { landed[i] = T(total[i]); });
+  tensor<device T, extents<int, N, M>, tensor_inline> destination(
       o + size_t(first) * c_out + column, extents<int, N, M>(), array<int, 2>{1, c_out});
   landed.store(destination);
 }
 
-#define PIE_CONV3D_MPP_POINT(name, m, n, k)                                                        \
-  template [[host_name(name)]] [[kernel]] void conv3d_mpp<m, n, k>(                                \
-      const device bfloat*, const device int*, const device bfloat*, const device float*,          \
-      const device bfloat*, device bfloat*, const device int*, const constant int&,                \
+#define PIE_CONV3D_MPP_POINT(name, T, m, n, k)                                                     \
+  template [[host_name(name)]] [[kernel]] void conv3d_mpp<T, m, n, k>(                             \
+      const device T*, const device int*, const device T*, const device float*,                    \
+      const device T*, device T*, const device int*, const constant int&,                          \
       const constant int&,                                                                         \
       const constant int&, const constant int&, const constant int&, const constant int&,          \
       const constant int&, const constant int&, const constant int&, const constant int&,          \
