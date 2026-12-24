@@ -247,6 +247,17 @@ mod imp {
             None
         }
 
+        /// Publishes to the peers the last sequence this rank's GPU
+        /// signaled, and answers it.
+        fn publish(&self) -> u64 {
+            let mine = self.mine.0.signaledValue();
+            let published = &self.hdr().published[self.rank];
+            if mine > published.load(Ordering::Relaxed) {
+                published.store(mine, Ordering::Release);
+            }
+            mine
+        }
+
         fn run(&self) {
             let hdr = self.hdr();
             let mut released = 0u64;
@@ -263,11 +274,7 @@ mod imp {
                     unsafe { libc::shm_unlink(self.name.as_ptr()) };
                     unlinked = true;
                 }
-                // Publish this rank's progress.
-                let mine = self.mine.0.signaledValue();
-                if mine > hdr.published[self.rank].load(Ordering::Relaxed) {
-                    hdr.published[self.rank].store(mine, Ordering::Release);
-                }
+                let mine = self.publish();
                 // Release what every peer has reached.
                 let reached = (0..self.world)
                     .filter(|&r| r != self.rank)
@@ -718,6 +725,9 @@ mod imp {
             if let Some(relay) = self.relay.take() {
                 let _ = relay.join();
             }
+            // The relay may have stopped before it saw the last exchange
+            // signaled, which a peer still waits on.
+            self.shared.publish();
             // Nothing queued may wait on a group that is gone.
             self.shared.ready.0.setSignaledValue(PAST_ALL);
             for gate in
