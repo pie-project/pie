@@ -848,7 +848,7 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
 
 /// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
 /// count of its release's to state, or no request of the driver's to answer.
-const NO_STEPS: [(&str, &str); 6] = [
+const NO_STEPS: [(&str, &str); 4] = [
     ("hunyuan3_image.poem", "no driver serves it"),
     ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
     (
@@ -859,8 +859,6 @@ const NO_STEPS: [(&str, &str); 6] = [
         "kandinsky_sr(size=2p0)",
         "its `denoise` states no `stream`: a 501",
     ),
-    ("minimax_h3.poem", "its release states no step count"),
-    ("minimax_h3(size=fl2va)", "its release states no step count"),
 ];
 
 /// Every latent program answers a request of a prompt alone with a step count, as the driver

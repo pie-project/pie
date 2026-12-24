@@ -556,9 +556,12 @@ def minimax_h3(c):
 SIZES = {
     # MiniMax H3 FL2VA: the joint video-and-audio DiT with its Qwen3-VL text encoder.
     "fl2va": struct(
-        # What a request naming none is sampled at: its release states no
-        # step count, so none.
-        sampling = {},
+        # What a request naming none is sampled at: its release's 50 steps,
+        # the default of the `num_inference_steps` its FL2VA denoising reads
+        # (diffusers@64e6f041 modular_pipelines/minimax_h3/
+        # modular_blocks_minimax_h3.py:371, before_denoise.py:1152), unguided:
+        # it has no guider (denoise.py:55-56).
+        sampling = {"steps": 50},
         dim = 5376,
         heads = 56,
         head_dim = 128,
