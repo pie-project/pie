@@ -593,6 +593,35 @@ pub(crate) fn negative(
     ))
 }
 
+/// The one log line naming the keys of a picture request nothing reads,
+/// none where it names none: never their values, which may hold a user's
+/// text. The keys are a client's text too, so each is quoted (a line break
+/// in one writes no line of its own), cut to its first 40 characters, and
+/// only the first 8 named, with their count.
+fn unread_line(keys: &[String]) -> Option<String> {
+    const SHOWN: usize = 8;
+    const CHARS: usize = 40;
+    if keys.is_empty() {
+        return None;
+    }
+    let named: Vec<String> = (keys.iter().take(SHOWN))
+        .map(|key| {
+            let cut: String = key.chars().take(CHARS).collect();
+            if cut.len() < key.len() {
+                format!("{cut:?}...")
+            } else {
+                format!("{cut:?}")
+            }
+        })
+        .collect();
+    let more = if keys.len() > SHOWN { ", ..." } else { "" };
+    Some(format!(
+        "images: the request's {} key(s) nothing reads: {}{more}",
+        keys.len(),
+        named.join(", ")
+    ))
+}
+
 /// The 400 for a guidance asked of a model whose release samples without
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {
@@ -679,6 +708,9 @@ async fn serve_image(
     } else {
         images::parse(&incoming.body)?
     };
+    if let Some(line) = unread_line(&req.unread) {
+        eprintln!("{line}");
+    }
     let stated = sampling().map_err(ApiError::openai_server)?;
     // (an edit naming no size still takes its first picture's)
     (req.width, req.height) = picture_size(&req, stated);
@@ -1299,6 +1331,21 @@ mod tests {
     /// A negative prompt is the unconditional's text where a pair guides by
     /// text; where none runs, text is a 400 naming the field and why, and the
     /// empty one passes as none does. Spaces are text.
+    /// The keys nothing reads are one log line, each quoted and cut, the
+    /// first few named with their count.
+    #[test]
+    fn the_keys_nothing_reads_are_logged_on_one_line() {
+        assert_eq!(super::unread_line(&[]), None);
+        let mut keys = vec!["quality".to_string(), "a\nb".to_string(), "x".repeat(50)];
+        let line = super::unread_line(&keys).expect("a line");
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.contains(r#""quality", "a\nb", ""#), "{line}");
+        assert!(line.contains(&format!("{:?}...", "x".repeat(40))), "{line}");
+        keys.extend((0..10_000).map(|i| format!("k{i}")));
+        let line = super::unread_line(&keys).expect("a line");
+        assert!(line.contains("10003 key(s)") && line.ends_with(", ...") && line.len() < 400);
+    }
+
     #[test]
     fn a_negative_prompt_is_read_where_a_negative_runs_and_refused_where_none_does() {
         use inferlet::model::Guidance::{Cfg, Embedded, Unguided};
