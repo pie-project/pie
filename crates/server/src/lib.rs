@@ -39,7 +39,9 @@ fn return_freed_heap() {
 /// and the heap at ready no larger. A landing holds at most its largest
 /// blob's pages past what it would hold with them set. The first
 /// landing to end sets them for the process: a second engine of the same
-/// server lands with them set.
+/// server lands with them set. A Mac's lands with them set too: held off,
+/// 100 to 200 MiB stayed at ready (Qwen3 4B on an M5), which returning the
+/// heap at the landing's end did not give back, for a tenth of a second.
 #[cfg(feature = "net")]
 #[allow(unsafe_code)]
 fn hold_no_freed_heap() {
