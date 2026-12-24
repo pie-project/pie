@@ -212,6 +212,18 @@ def pi0(c):
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
+        # What a guest runs it by (`examples/robot-actions`): an action
+        # reads the whole chunk.
+        meta = {
+            "policy": {
+                "chunk": c.chunk_size,
+                "steps": c.steps,
+                "task_tokens": c.task_tokens,
+                "picture_side": c.vision.image_size,
+                "picture_centered": True,
+                "whole_chunk": True,
+            },
+        },
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -230,6 +242,7 @@ SIZES = {
         action_dim = 32,
         state_dim = 32,
         chunk_size = 50,
+        task_tokens = 48,
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,
