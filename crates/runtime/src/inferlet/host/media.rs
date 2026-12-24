@@ -38,6 +38,9 @@ pub struct Hearing {
     /// The samples normalized over the clip (`"scale": "normalized"`),
     /// where it hears them ([`media::mel::normalize_bands`]).
     pub normalize: Option<media::mel::Normalization>,
+    /// What a clip of another rate is resampled through; torchaudio's filter
+    /// where none.
+    pub resample: Option<media::clip::Kaiser>,
     /// The samples a clip is padded with silence to a multiple of (Whisper's
     /// 30-second window); 0 for none.
     pub pad_to: usize,
@@ -51,7 +54,8 @@ pub struct Hearing {
 /// and `"scale": "normalized"` where it hears them normalized over the
 /// clip. A scale `"normalized"` states its form, its release's:
 /// `"normalize": {"eps", "eps_on": "variance" | "deviation", "unbiased"}`.
-/// Either may state `"pad_to"`.
+/// Either may state `"pad_to"`, and `"resample": {"taps", "cutoff",
+/// "beta"}`, the Kaiser window a clip of another rate is resampled through.
 fn hearing() -> Result<Hearing, String> {
     let m = crate::model::model();
     let none = || {
@@ -84,6 +88,21 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
     let pad_to = match stated("pad_to") {
         None => 0,
         Some(_) => figure("pad_to")? as usize,
+    };
+    let resample = match stated("resample") {
+        None => None,
+        Some(by) => {
+            let number = |key: &str| {
+                (by.get(key).and_then(serde_json::Value::as_f64))
+                    .filter(|n| *n > 0.0)
+                    .ok_or_else(|| format!("the model's `meta.audio.resample` states no `{key}`"))
+            };
+            Some(media::clip::Kaiser {
+                taps: number("taps")?,
+                cutoff: number("cutoff")?,
+                beta: number("beta")?,
+            })
+        }
     };
     let mel = match word("features", "log_mel")?.as_str() {
         "samples" => None,
@@ -175,6 +194,7 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
         rate,
         mel,
         normalize,
+        resample,
         pad_to,
     })
 }
@@ -214,7 +234,12 @@ fn normalization(audio: &serde_json::Value) -> Result<media::mel::Normalization,
 
 /// `bytes`, a WAV file, as `hearing` hears it.
 pub fn hear(bytes: &[u8], hearing: Hearing) -> Result<Audio, String> {
-    let samples = media::clip::wav(bytes, hearing.rate).map_err(|f| f.to_string())?;
+    let (sent, from) = media::clip::wav_as_sent(bytes).map_err(|f| f.to_string())?;
+    let filter = match hearing.resample {
+        None => media::clip::Filter::HANN,
+        Some(by) => by.between(from, hearing.rate),
+    };
+    let samples = media::clip::resample_by(&sent, from, hearing.rate, filter);
     hear_samples(Arc::new(samples), hearing)
 }
 
@@ -737,6 +762,7 @@ mod tests {
         rate: 16_000,
         mel: Some(spec(8)),
         normalize: None,
+        resample: None,
         pad_to: 0,
     };
 

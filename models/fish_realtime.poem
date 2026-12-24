@@ -134,8 +134,10 @@ def thinker_meta(c):
     # Its release's `fish_audio_frontend`: a clip padded to 640 samples, its
     # last frame dropped, floored below its own peak. `span` is what a chat
     # writes around a clip's rows; `largest`, in seconds, the rows its
-    # encoder places (`max_source_positions` 32000, 13 a second).
+    # encoder places (`max_source_positions` 32000, 13 a second). FFmpeg
+    # resampled what it learned from, by the filter `resample` states.
     heard = dict(hearing(c), scale = "peak", pad_to = 640, trim = 1, largest = 2461)
+    heard["resample"] = {"taps": 32, "cutoff": 0.97, "beta": 9.0}
     heard["span"] = ["<|audio_start|>", "<|audio_pad|>", "<|audio_end|>"]
     return published(c, {"audio": heard})
 
@@ -144,6 +146,7 @@ def detector_meta(c):
     # within the last `window` (zeros before the context's first), of whose
     # rows it reads `rows`; it writes `[slot, open, rows, close, state]` and
     # the last row says the label. `decode` turns those into decisions.
+    # A chunk is 8 rows, and a context starts over by its 2000th.
     return {
         "context": 16000,
         "period_ms": 320.0,
