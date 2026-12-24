@@ -8,7 +8,8 @@
 // 16-wide steps staged in workgroup memory. A step stays inside one tap, so
 // `c_in` is a multiple of 16; a lane lands its channels two to a bf16 word,
 // so `c_out` is even. The tile's rows find their voxels and clips once, then
-// each step's tap row; a tile no clip reaches computes nothing. The 4 x 4
+// each step's tap row; a tile no clip reaches computes nothing, and a row
+// no clip holds is another lane's: unwritten. The 4 x 4
 // lane fits WGSL's 16 KiB of workgroup memory; the 8-row lanes are SPIR-V's.
 
 #ifndef BN
@@ -227,18 +228,17 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         if (row >= params.rows_out) {
             continue;
         }
-        bool alive = corner[local.y * uint(RM) + r].w >= 0;
+        if (corner[local.y * uint(RM) + r].w < 0) {
+            continue;
+        }
         [ForceUnroll] for (uint c = 0u; c < uint(CN); c += 2u) {
             int col = col0 + int(local.x * uint(CN) + c);
             if (col >= params.c_out) {
                 continue;
             }
-            float2 sum = float2(0.0);
-            if (alive) {
-                sum = float2(acc[r][c / 4u][c % 4u], acc[r][c / 4u][c % 4u + 1u]);
-                if (params.has_bias != 0u) {
-                    sum += float2(bias[col], bias[col + 1]);
-                }
+            float2 sum = float2(acc[r][c / 4u][c % 4u], acc[r][c / 4u][c % 4u + 1u]);
+            if (params.has_bias != 0u) {
+                sum += float2(bias[col], bias[col + 1]);
             }
             o[(uint(row) * uint(params.c_out) + uint(col)) >> 1] = pack_bf16(sum.x, sum.y);
         }
