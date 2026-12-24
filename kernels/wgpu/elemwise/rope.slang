@@ -48,6 +48,71 @@ void main(uint3 gid : SV_DispatchThreadID) {
     rotate_halves(x, i1, i1 + span, turns(t0, t1));
 }
 
+#elif defined(PIE_TABLE)
+
+// Rotary embedding at the frequencies a checkpoint states, in place: pair
+// `i` of each head, `(i, i + span)` or, `interleaved`, `(2i, 2i + 1)`, turns
+// by `position * inv_freq[i]`, its cos and sin scaled by `mscale`. Where
+// `s1` or `s2` is set the positions are (t, h, w) triples and pair `i` reads
+// axis `i % 3` while under its section (M-RoPE interleaved). A lane turns
+// pairs `2g` and `2g + 1`; the grid is (pair lanes, heads, rows). The table
+// rides the fire's block, four pairs a vector.
+
+[[vk::binding(0)]] RWStructuredBuffer<uint> x;
+[[vk::binding(1)]] StructuredBuffer<int> position;
+
+struct Params {
+    uint head_dim;
+    uint pairs;
+    uint span;
+    uint interleaved;
+    uint heads;
+    uint s1;
+    uint s2;
+    float mscale;
+    // The window's first row in the bound rows, and in the bound
+    // positions: the fire's data.
+    uint row0;
+    uint pos0;
+    uint pad0;
+    uint pad1;
+    float4 inv_freq[PIE_TABLE_PAIRS / 4];
+};
+PIE_PARAMS_FIRE_ONLY(2, Params, params);
+
+float table_at(uint i) {
+    float4 v = PIE_FIRE(inv_freq)[i >> 2];
+    uint k = i & 3u;
+    return k == 0u ? v.x : (k == 1u ? v.y : (k == 2u ? v.z : v.w));
+}
+
+float pair_pos(uint p, uint i) {
+    if (PIE_FIRE(s1) == 0u && PIE_FIRE(s2) == 0u) {
+        return float(position[p]);
+    }
+    uint m = i % 3u;
+    uint axis = (m == 1u && i < 3u * PIE_FIRE(s1)) ? 1u : ((m == 2u && i < 3u * PIE_FIRE(s2)) ? 2u : 0u);
+    return float(position[3u * p + axis]);
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint i = 2u * gid.x;
+    if (i >= PIE_FIRE(pairs)) {
+        return;
+    }
+    uint row = PIE_FIRE(row0) + gid.z;
+    uint p = PIE_FIRE(pos0) + gid.z;
+    float4 cs = turns(pair_pos(p, i) * table_at(i), pair_pos(p, i + 1u) * table_at(i + 1u)) * PIE_FIRE(mscale);
+    uint head = (row * PIE_FIRE(heads) + gid.y) * PIE_FIRE(head_dim);
+    if (PIE_FIRE(interleaved) != 0u) {
+        rotate_adjacent(x, head + 2u * i, cs);
+    } else {
+        rotate_halves(x, head + i, head + i + PIE_FIRE(span), cs);
+    }
+}
+
 #elif defined(PIE_TAIL)
 
 // Rotary embedding of each head's last `2 * pair_half` columns, in place: by
@@ -413,6 +478,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #endif
 
 // pie:instantiate elemwise_rope_neox_bf16 PIE_NEOX=1 PIE_GROUP_X=64
+// pie:instantiate elemwise_rope_table_bf16 PIE_TABLE=1 PIE_TABLE_PAIRS=256 PIE_GROUP_X=64
 // pie:instantiate elemwise_rope_tail_bf16 PIE_TAIL=1 PIE_GROUP_X=64
 // pie:instantiate elemwise_rope_yarn_bf16 PIE_YARN=1 PIE_GROUP_X=64
 // pie:instantiate elemwise_rope_mrope_interleaved_bf16 PIE_MROPE=1 PIE_GROUP_X=64

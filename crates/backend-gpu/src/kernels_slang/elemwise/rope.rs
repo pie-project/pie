@@ -8,7 +8,9 @@
 //! positions (`pos0`) are the fire's data.
 #![allow(clippy::too_many_arguments)]
 
-use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_slang::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::ssm::RowSpan;
 use crate::kernels_slang::tensor::Tensor;
@@ -113,6 +115,100 @@ fn rotate(
             window.row0.arg(),
             pos0.arg(),
         ],
+    )
+}
+
+/// The most pairs a stated table turns (`PIE_TABLE_PAIRS`).
+pub const TABLE_PAIRS: usize = 256;
+
+/// Turns each head of `x` at the frequencies a checkpoint states (CUDA's
+/// `rope_table`): pair `i`, `(i, i + span)` or, `interleaved`,
+/// `(2i, 2i + 1)`, by `position * inv_freq[i]`, cos and sin scaled by
+/// `mscale`; `sections`, an interleaved M-RoPE's (t, h, w) split, where the
+/// positions are triples.
+pub fn table(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    positions: Tensor,
+    window: RowSpan,
+    pos0: u32,
+    head_dim: u32,
+    span: u32,
+    interleaved: bool,
+    sections: Option<[u32; 3]>,
+    inv_freq: &[f32],
+    mscale: f32,
+) -> Result<(), Error> {
+    const OP: &str = "elemwise.rope";
+    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_rope_table_bf16" });
+    let n = inv_freq.len();
+    if n == 0 || n > TABLE_PAIRS || !n.is_multiple_of(2) {
+        return Err(refuse(
+            OP,
+            format!("a stated table turns an even 2 to {TABLE_PAIRS} pairs, not {n}"),
+        ));
+    }
+    let pairs = u32::try_from(n).unwrap_or(u32::MAX);
+    nonzero(OP, "the head width this rotation states", head_dim)?;
+    let reach = if interleaved { 2 * pairs } else { span + pairs };
+    if !head_dim.is_multiple_of(2)
+        || (!interleaved && (span < pairs || !span.is_multiple_of(2)))
+        || reach > head_dim
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "{pairs} pairs {span} apart do not sit in a {head_dim}-wide head on whole bf16 words{}",
+                if interleaved { " (interleaved)" } else { "" }
+            ),
+        ));
+    }
+    if x.width == 0 || !x.width.is_multiple_of(head_dim) {
+        return Err(refuse(
+            OP,
+            format!(
+                "the {}-wide row is not a whole number of {head_dim}-wide heads",
+                x.width
+            ),
+        ));
+    }
+    let axes = if sections.is_some() { 3 } else { 1 };
+    if positions.dtype != Dtype::I32 || positions.width != axes {
+        return Err(refuse(
+            OP,
+            format!(
+                "the position stream is {} wide {:?}, and this rotation reads {axes} i32 a row",
+                positions.width, positions.dtype
+            ),
+        ));
+    }
+    let rows = window.held(OP, x)?;
+    let heads = x.width / head_dim;
+    let [_, s1, s2] = sections.unwrap_or([0; 3]);
+    let mut args = vec![
+        x.arg_mut(),
+        positions.arg(),
+        head_dim.arg(),
+        pairs.arg(),
+        span.arg(),
+        u32::from(interleaved).arg(),
+        heads.arg(),
+        s1.arg(),
+        s2.arg(),
+        mscale.arg(),
+        window.row0.arg(),
+        pos0.arg(),
+        0u32.arg(),
+        0u32.arg(),
+    ];
+    args.extend(inv_freq.iter().map(|&f| f.arg()));
+    let unused = u32::try_from(TABLE_PAIRS - n).unwrap_or(u32::MAX);
+    if unused > 0 {
+        args.push(ArgValue::Zeros(unused));
+    }
+    ctx.fire(
+        Fire::at(ROPE, entry).apply(Grid::of([pairs / 2, heads, rows], [GROUP, 1, 1])),
+        &args,
     )
 }
 
