@@ -179,12 +179,7 @@ mod minimax_m2 {
         let release = written(minimax_m2(&M25_MINI));
         reads_whole(
             "minimax_m2.poem",
-            &[
-                "experts=16",
-                "experts_dtype=e4m3tile128",
-                "layers=4",
-                "size=m2p5",
-            ],
+            &["experts=16", "layers=4", "size=m2p5"],
             &release,
         );
     }

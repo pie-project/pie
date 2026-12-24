@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 
 use checkpoint::contract::ModelContract;
 pub use checkpoint::file::formats::artifact_formats;
-use poem::star::{Deploy, Knobs, Model, Program};
+use poem::star::{Deploy, Knobs, Model, Program, word};
 use poem::{Dtype, Platform, Trace};
 
 /// Why a model does not serve a deployment.
@@ -117,6 +117,111 @@ impl Deployment {
         };
         Deployment::of_served(Arc::new(program), name, knobs, deploy, digest)
             .map_err(|e| said(&e.0))
+    }
+
+    /// The program `program` importing `src` to the target `target`, under
+    /// `name`: each weight the release stores at a plain float laid out as
+    /// the model's `precisions(target)` states its group, else at `target`;
+    /// each it stores quantized held as stored, and returned by its name
+    /// with the precision it is held at, for the import to say so. A model
+    /// stating no `precisions(target)`, a target no import writes, or one a
+    /// weight cannot be held at (its contraction no whole number of the
+    /// target's groups, or its own quantized dtype stated) is refused by
+    /// name, with the targets the model takes.
+    pub fn of_program_at(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        target: Dtype,
+    ) -> Result<(Deployment, BTreeMap<String, poem::Precision>), Refused> {
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        let parts = program
+            .serving_parts(src, None, None)
+            .map_err(|e| said(&e))?;
+        // A weight the release stores quantized is held as it is stored; one
+        // stored at a plain float is the target's to lay out.
+        let kept: BTreeMap<String, poem::Precision> = program
+            .stored_precisions(src)
+            .map_err(|e| said(&e))?
+            .into_iter()
+            .filter(|(_, p)| poem::compute_dtype(p.dtype) != Some(p.dtype))
+            .collect();
+        let kv = program.kv().unwrap_or(Dtype::Bf16);
+        let knobs = |at: Dtype| Knobs {
+            kv: Some(kv),
+            weights: Some(at),
+            precisions: kept.clone(),
+            parts: Some(parts.clone()),
+            ..Knobs::default()
+        };
+        let refused = |at: Dtype| -> Result<Option<String>, Refused> {
+            if !program.states_precisions() {
+                return Ok(Some(
+                    "the model states no `precisions(target)`, so it is imported as its \
+                     release stores it"
+                        .to_string(),
+                ));
+            }
+            if poem::compute_dtype(at) == Some(at) {
+                return Ok(Some(format!(
+                    "{} is no quantized target: without `--precision` each weight lands as \
+                     the release stores it",
+                    word(at)
+                )));
+            }
+            if !poem::import::encoded_on_import(at) {
+                return Ok(Some(format!("no import writes a weight at {}", word(at))));
+            }
+            let knobs = knobs(at);
+            if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
+                return Ok(Some(why));
+            }
+            program.contradicted(&knobs).map_err(|e| said(&e))
+        };
+        if let Some(why) = refused(target)? {
+            let mut takes = Vec::new();
+            if program.states_precisions() {
+                for at in Dtype::ALL {
+                    if refused(at)?.is_none() {
+                        takes.push(word(at));
+                    }
+                }
+            }
+            let takes = if takes.is_empty() {
+                "it takes none".to_string()
+            } else {
+                format!("it takes {}", takes.join(", "))
+            };
+            return Err(said(&format!("no {} target: {why}; {takes}", word(target))));
+        }
+        let knobs = knobs(target);
+        let mut weights = stated_weights(&program, &kept).map_err(|e| said(&e))?;
+        weights.push(poem::Precision::of(target));
+        weights.dedup();
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let drafters = drafters_of(&program);
+        let weightless = program.weightless();
+        let (served_drafters, served_parts): (Vec<String>, Vec<String>) = parts
+            .iter()
+            .filter(|p| !weightless.contains(*p))
+            .cloned()
+            .partition(|p| drafters.contains(p));
+        let deploy = Deploy {
+            weights,
+            kv,
+            tp: 1,
+            ep: 1,
+            parts: served_parts,
+            drafter: served_drafters.into_iter().next(),
+            yarn: None,
+            tap: None,
+            layers: None,
+            experts: None,
+        };
+        let served = Deployment::of_served(Arc::new(program), name, knobs, deploy, digest)
+            .map_err(|e| said(&e.0))?;
+        Ok((served, kept))
     }
 
     /// The program `program` serving the canonical artifact `src` (each

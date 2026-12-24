@@ -156,6 +156,20 @@ impl QuantScheme {
         gguf_name(self).is_some()
     }
 
+    /// Whether an import writes codes of `self` from a wide weight: the
+    /// schemes the encoder quantizes to.
+    #[must_use]
+    pub fn encodes(self) -> bool {
+        matches!(
+            self,
+            QuantScheme::MlxAffineU4
+                | QuantScheme::Nvfp4E2M1E4M3
+                | QuantScheme::Mxfp4E2M1E8M0
+                | QuantScheme::Fp8E4M3
+                | QuantScheme::Int8Symmetric
+        )
+    }
+
     /// Whether a block of `self` lands as `to` with every weight kept, its
     /// bytes rearranged rather than quantized again.
     #[must_use]
