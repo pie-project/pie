@@ -182,7 +182,7 @@ fn out_of_range_tokens<B: Serve>(
             .find(|attachment| attachment_lanes(attachment).contains(&lane_at))
         {
             Some(attachment) => {
-                let why = format!("{what}, of instance {}", attachment.instance);
+                let why = format!("instance {}: {what}", attachment.instance);
                 envelope.refused(step, attachment, &why, faulted);
             }
             None => {

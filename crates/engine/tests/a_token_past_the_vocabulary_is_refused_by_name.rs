@@ -69,7 +69,7 @@ fn a_token_past_the_vocabulary_is_refused_by_name() {
         .iter()
         .map(|fault| (fault.lane, fault.instance, fault.reason.as_str()))
         .collect();
-    let past = "[invalid_request] token 32, out of range for a vocabulary of 32, of instance 7";
+    let past = "instance 7: [invalid_request] token 32, out of range for a vocabulary of 32";
     let skip = "a skip row (token -1), which this engine does not carry yet";
     assert_eq!(
         named,

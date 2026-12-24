@@ -712,9 +712,13 @@ async fn serve_video(
 }
 
 /// What no request to this deployment can be served, the program its model
-/// is being one this driver cannot sample: a 501 saying what it lacks.
+/// is being one this driver cannot sample: a 501 saying what it lacks, in
+/// the driver's own words (no host failure to cut).
 fn unservable(why: impl Into<String>) -> ApiError {
-    ApiError::openai_server(why).with_status(501)
+    ApiError::new(
+        501,
+        serde_json::json!({"error": {"message": why.into(), "type": "server_error", "param": null, "code": null}}),
+    )
 }
 
 /// Whether the program's `denoise` states the `stream` switch this driver

@@ -2668,8 +2668,8 @@ mod tests {
                 .all(|f| f.instance == Some(engine::InstanceId(7)))
         );
         assert!(
-            faults[0].reason.starts_with(
-                "[invalid_request] token 200000, out of range for a vocabulary of 151936"
+            faults[0].reason.ends_with(
+                ": [invalid_request] token 200000, out of range for a vocabulary of 151936"
             ),
             "{}",
             faults[0].reason
