@@ -176,11 +176,23 @@ SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"0p6b": "qwen3", "14b": "qwen3", "1p7b": "qwen3", "32b": "qwen3", "4b": "qwen3", "4b_2507": "qwen3_instruct", "8b": "qwen3"}
 
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "0p6b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "1p7b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "4b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "8b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "14b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "32b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "4b_2507": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+}
+
 def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter

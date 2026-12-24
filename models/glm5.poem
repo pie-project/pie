@@ -329,11 +329,15 @@ SIZES["v5p4"] = amended(
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"v5p3": "glm53", "v5p4": "glm53_flash"}
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95}
+
 def config(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size))
     # A cut ahead of the loop's end keeps the looped layers it reaches.
     return amended(c, loop_start = min(c.loop_start, c.layers), loop_end = min(c.loop_end, c.layers))
 

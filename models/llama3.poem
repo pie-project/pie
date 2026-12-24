@@ -217,11 +217,15 @@ SIZES = {
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"1b": "llama32", "3b": "llama32"}
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 0.6, "top_p": 0.9}
+
 def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size, "llama31"))
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size, "llama31"))
 
 def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter
