@@ -5,7 +5,7 @@
 # model's state.
 
 load("../models/lfm2_moe.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
+load("./lib/codec.poem", "notes_leaf", "read_expr", "read_tensor", "squeezed", "told")
 
 def read_bank(b, w, names):
     """A routed bank from each expert's plane, stacked on its leading axis."""
@@ -38,7 +38,10 @@ def read_release(b, s, mlx):
             tensor(v.in_proj, n("conv.in_proj.weight"))
             # The taps 1024 times the checkpoint's (see `short_conv`).
             conv = n("conv.conv.weight")
-            read_expr(b, v.w, conv, lambda: squeezed(conv).scale(1024.0))
+            if b.reads_weights:
+                b.read_over(v.w, conv, lambda _: squeezed(conv).scale(1024.0))
+            else:
+                notes_leaf(b, v.w, conv)
             tensor(v.out_proj, n("conv.out_proj.weight"))
         f = w.mlp
         if not hasattr(f, "router"):
