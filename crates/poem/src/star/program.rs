@@ -2374,6 +2374,12 @@ impl Program {
         })
     }
 
+    /// Whether the model states the dtype each group of weights is
+    /// imported to at a target (`precisions(target)`).
+    pub fn states_precisions(&self) -> bool {
+        !self.frozen_model().precisions.to_value().is_none()
+    }
+
     /// The first weight `knobs`' target holds that contracts over no whole
     /// number of the target's groups, named with its contracted extent: a
     /// leaf of a served part stating no dtype, held neither by

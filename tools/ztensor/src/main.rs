@@ -95,9 +95,18 @@ pub struct ImportArgs {
     /// One of the arguments the architecture's `def model(...)` takes
     /// (`-a size=4b`): a TOML scalar, else the text as written. Repeatable.
     /// An import writes the canonical artifact, each weight as the program
-    /// declares it: it takes no deployment's precision, parts or kv.
+    /// declares it, at `--precision` where one is named: it takes no
+    /// deployment's parts or kv.
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
+
+    /// The target its weights are imported to (`u4g64`): each group at the
+    /// dtype the model's `precisions(target)` states, else at it; a weight
+    /// the release stores quantized is kept as stored. None named, each as
+    /// the release stores it. The artifact holds them so: serving it names
+    /// none.
+    #[arg(long, value_name = "DTYPE", requires = "arch", value_parser = parse_precision)]
+    pub precision: Option<poem::Dtype>,
 
     /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.poem`,
     /// loading its family's `../models/<family>.poem` for its `config`);
@@ -398,6 +407,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// The dtype `--precision` spells (`u4g64`).
+fn parse_precision(spelled: &str) -> Result<poem::Dtype, String> {
+    poem::star::dtype_of(spelled).ok_or_else(|| format!("`{spelled}` names no dtype"))
+}
+
 /// The program `--arch` and `-a` name, whose canonical artifact the import
 /// writes: `-a` carries the arguments of its family's `def model(...)`
 /// alone, as an import takes no deployment's.
@@ -438,6 +452,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 source: args.source,
                 aux: args.aux,
                 spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
+                precision: args.precision,
                 out: args.out,
                 dry_run: args.dry_run,
                 force: args.force,

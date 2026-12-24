@@ -4280,6 +4280,16 @@ fn names_a_plane(dtype: Dtype) -> bool {
     )
 }
 
+/// Whether an import writes a weight at `dtype` from a wide one: a
+/// quantized dtype naming one plane, of a scheme the encoder writes.
+#[must_use]
+pub fn encoded_on_import(dtype: Dtype) -> bool {
+    !dtype.placed()
+        && crate::compute_dtype(dtype).is_some_and(|wide| wide != dtype)
+        && names_a_plane(dtype)
+        && matches!(encoding(dtype), Encoding::Quant(spec) if spec.scheme.encodes())
+}
+
 pub fn encoding(dtype: Dtype) -> Encoding {
     match dtype {
         Dtype::Bf16 => Encoding::Raw(DType::Bf16),
