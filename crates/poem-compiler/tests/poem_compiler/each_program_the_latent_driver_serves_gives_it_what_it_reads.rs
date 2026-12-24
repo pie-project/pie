@@ -991,12 +991,12 @@ const ROWS_UNSTATED: [(&str, &str, &str); 11] = [
     ),
 ];
 
-/// Each voxel input of each program of the catalog, at its default size, states the rows a
-/// request makes of it (`most`, `made_for`, or a `grid` it is read on): a load sizes a voxel
-/// class by them, and one stating none is seated at the uniform fit's few rows a class, which
-/// refuses its picture on a card whose room is tight beside its weights. Those that state none
-/// yet are named, so that a family new to the catalog meets the rule and a cured one leaves the
-/// list.
+/// Each voxel input of each program of the catalog, at its default size and with all its parts,
+/// states the rows a request makes of it (`most`, `made_for`, or a `grid` it is read on): a
+/// load sizes a voxel class by them, and one stating none is seated at the uniform fit's few
+/// rows a class, which refuses its picture on a card whose room is tight beside its weights.
+/// Those that state none yet are named, so that a family new to the catalog meets the rule and
+/// a cured one leaves the list.
 #[test]
 fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
     let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];

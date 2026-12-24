@@ -279,9 +279,23 @@ pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deploymen
     })
 }
 
-/// Each of [`targets`] in `formats` with its trace on `platform`, where that
-/// builds, traced once a process: a test binary's catalog sweeps share what
-/// the first of them traces, and only it pays for the tracing.
+/// `row` serving every part its model has: a sweep over the plain target
+/// passes over what only a part reads, as a vision tower's pixels.
+fn whole(row: &'static Deployment) -> &'static Deployment {
+    if row.model.parts.is_empty() {
+        return row;
+    }
+    let mut deploy = row.deploy.clone();
+    deploy.parts.clone_from(&row.model.parts);
+    let name = format!("{}-{deploy}", row.model.id);
+    catalog::spelled_target(&name, &row.model.id, deploy)
+        .unwrap_or_else(|why| panic!("no target `{name}`: {}", why.0))
+}
+
+/// Each of [`targets`] in `formats`, serving every part its model has
+/// ([`whole`]), with its trace on `platform`, traced once a process: a test
+/// binary's catalog sweeps share what the first of them traces, and only it
+/// pays for the tracing.
 pub fn traced(
     formats: &[(Dtype, Dtype)],
     platform: Platform,
@@ -299,7 +313,7 @@ pub fn traced(
     {
         return traced;
     }
-    let rows: Vec<&'static Deployment> = targets(formats).collect();
+    let rows: Vec<&'static Deployment> = targets(formats).map(whole).collect();
     let slots: Vec<Mutex<Option<Trace>>> = rows.iter().map(|_| Mutex::new(None)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     on_threads(rows.len(), || {
@@ -308,9 +322,7 @@ pub fn traced(
             let Some(row) = rows.get(at) else {
                 break;
             };
-            if let Ok(trace) = row.try_trace(platform) {
-                *slots[at].lock().expect("sweep slot") = Some(trace);
-            }
+            *slots[at].lock().expect("sweep slot") = Some(row.trace(platform));
         }
     });
     let traced: Traced = Vec::leak(
@@ -370,8 +382,8 @@ fn on_threads(items: usize, work: impl Fn() + Sync) {
     }
 }
 
-/// `f` over each of `rows` with its trace on `platform`, where that builds:
-/// tracing each once, on up to 32 threads. The results come back in the
+/// `f` over each of `rows` with its trace on `platform`, tracing each once, on
+/// up to 32 threads. The results come back in the
 /// order `rows` lists.
 pub fn sweep_over<'a, T: Send>(
     rows: impl IntoIterator<Item = &'a Deployment>,
@@ -388,9 +400,7 @@ pub fn sweep_over<'a, T: Send>(
             let Some(item) = items.get(idx) else {
                 break;
             };
-            if let Ok(trace) = item.try_trace(platform) {
-                *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
-            }
+            *slots[idx].lock().expect("sweep slot") = Some(f(item, item.trace(platform)));
         }
     });
     slots
