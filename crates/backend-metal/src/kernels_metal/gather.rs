@@ -2,7 +2,7 @@ use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_metal::encode::{
-    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated,
+    Arg, Ctx, Fire, Grid, dtype_dispatch, elementwise_rows, nonzero, refuse, stated, unstamped,
 };
 use crate::kernels_metal::tensor::{Bank, Tensor};
 
@@ -536,14 +536,20 @@ fn affine_point(op: &'static str, group: i32, bits: i32) -> Result<usize, Error>
         64 => 1,
         128 => 2,
         _ => {
-            return Err(refuse(op, format!("no affine point at group size {group}")));
+            return Err(unstamped(
+                op,
+                format!("no affine point at group size {group}"),
+            ));
         }
     };
     let b = match bits {
         4 => 0,
         8 => 1,
         _ => {
-            return Err(refuse(op, format!("no affine point at bit width {bits}")));
+            return Err(unstamped(
+                op,
+                format!("no affine point at bit width {bits}"),
+            ));
         }
     };
     Ok(g * 2 + b)
@@ -588,7 +594,7 @@ fn gather_mb_4bit(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{op}` gathers by i32 token ids");
     nonzero(op, "the row count this embedding table states", vocab)?;
     let Some(biases) = table.biases else {
-        return Err(refuse(
+        return Err(unstamped(
             op,
             format!(
                 "the table is a symmetric {}-bit bank in groups of {}, and \

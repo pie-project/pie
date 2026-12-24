@@ -596,6 +596,9 @@ pub fn kernel(error: crate::kernels_metal::Error) -> KernelError {
         crate::kernels_metal::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
         }
+        crate::kernels_metal::Error::Unstamped { op, detail } => {
+            KernelError::Unstamped { op, detail }
+        }
         crate::kernels_metal::Error::Backend { op, detail } => KernelError::Backend { op, detail },
     }
 }
