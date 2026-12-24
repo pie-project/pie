@@ -243,7 +243,7 @@ def flow_head(c):
     return module(s, forward)
 
 def convnext_block(dim, eps):
-    shape_dw = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
+    shape_dw = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero", depthwise = True)
     s = struct(
         conv = conv3d(1, dim, 7, dtype.bf16, bias = dtype.f32, cache = tail(6, dim)),
         norm = rmsnorm(dim, eps = eps),
@@ -274,7 +274,7 @@ def tail(frames, ch):
 # `CodecStream` codes it; a fire with no state behind it starts from zero.
 def audio_codec(c):
     a = c.audio
-    shape7 = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    shape7 = conv([7, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
     # The samples a latent frame spans: its strides' product.
     hop = 1
     for st in a.strides:
@@ -317,7 +317,7 @@ def audio_codec(c):
                 eh = blk(eh, egrid)
             if i < len(s.enc_dns):
                 st = enc_strides[i]
-                eh, egrid = s.enc_dns[i](eh, egrid, conv([2 * st, 1, 1], [st, 1, 1], [st, 0, 0], causal = "zero"))
+                eh, egrid = s.enc_dns[i](eh, egrid, conv([2 * st, 1, 1], [st, 1, 1], [st, 0, 0], time_pad = "causal zero"))
         return s.enc_head(eh, egrid, shape7)[0], egrid
 
     def forward(s, arm = None, lanes = None, latents = None, grid = None):

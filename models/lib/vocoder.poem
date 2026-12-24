@@ -34,7 +34,7 @@ def conv_transpose1d(c_in, c_out, kernel, stride, pad, dtype = None, bias = None
     if cache != None and not (causal and front > 0):
         fail("a transposed convolution carries frames across fires only where it is causal and reads back")
     if cache != None:
-        shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], causal = "zero")
+        shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], time_pad = "causal zero")
     else:
         shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0])
     s = struct(
