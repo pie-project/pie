@@ -97,7 +97,8 @@ fn frames(spec: &Clip, blob: &Blob) -> Result<(Channel, Vec<u32>)> {
     let sized =
         |side: u32| (u64::from(side) * u64::from(spec.shortest_edge) / u64::from(short)) as u32;
     let (w, h, crop) = (sized(clip.width()), sized(clip.height()), spec.crop);
-    let window = |side: u32| (f64::from(side - crop) / 2.0).round_ties_even() as i32;
+    // A half pixel to the top left, as Transformers' processors cut.
+    let window = |side: u32| ((side - crop) / 2) as i32;
     let filter = filter(&spec.filter)?;
     let mut pixels = Vec::with_capacity((count * crop * crop * 3) as usize);
     for i in 0..count {
