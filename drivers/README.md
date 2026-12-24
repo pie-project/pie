@@ -52,7 +52,10 @@ async fn serve(
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
   (a transcript kept short of its audio, a pass stopping at the most tokens
   the model writes, says `x-transcript-cut: start=Ss length=Ss tokens=N` for
-  each such piece, and a streamed one ends with a `transcript_cut` error event)
+  each such piece, and a streamed one ends with a `transcript_cut` error event;
+  `timestamp_granularities[]=word` for a model that times words, and the form
+  field `transcript_mode` for one that writes a transcript more than one way,
+  such as `verbatim` and `clean`)
 - `tts`: `/v1/audio/speech`
   (speech that reaches the most frames a request may speak, short of its
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a

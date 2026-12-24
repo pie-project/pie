@@ -85,6 +85,11 @@ pub struct Ear {
     /// How a run of the clip lies in the stem's grid.
     #[serde(default)]
     pub grid: Grid,
+    /// Samples a second, and samples a frame steps (a frame a sample where
+    /// unstated).
+    pub rate: u32,
+    #[serde(default)]
+    pub hop: Option<u32>,
     /// The stem's convolutions over the frames.
     pub convs: Vec<Conv>,
     /// The frames one encoder pass hears, each window transcribed on its
@@ -123,6 +128,11 @@ impl Grid {
 }
 
 impl Ear {
+    /// The seconds between two frames.
+    pub fn frame_seconds(&self) -> f64 {
+        f64::from(self.hop.unwrap_or(1)) / f64::from(self.rate.max(1))
+    }
+
     /// The bound model's, its `meta.audio`.
     pub fn bound() -> Result<Ear> {
         let audio = model::meta_value()?

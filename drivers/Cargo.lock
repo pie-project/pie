@@ -86,6 +86,7 @@ dependencies = [
  "inferlet",
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
