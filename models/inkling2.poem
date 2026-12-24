@@ -328,7 +328,7 @@ def inkling2(c, packed = False):
         s,
         forward,
         precisions = precisions,
-        meta = published(c),
+        meta = published(c, getattr(c, "chat", {})),
     )
 
 # The sizes of the release, each its dimensions.
@@ -373,8 +373,21 @@ SIZES = {
 }
 
 # Neutrino 2 (FermionResearch/Neutrino-2): Inkling 2 Mini in codes of its own,
-# read out as values, so there is no packed bank to keep.
-SIZES["neutrino2"] = amended(SIZES["mini"], packs = False)
+# read out as values, so there is no packed bank to keep. It writes Inkling 2's
+# chat format with efforts and an identity of its own.
+SIZES["neutrino2"] = amended(
+    SIZES["mini"],
+    packs = False,
+    chat = {
+        "efforts": {"minimal": 0.1, "low": 0.2, "medium": 0.45, "high": 0.8, "xhigh": 0.95},
+        "default_effort": "medium",
+        "identity": "You are Neutrino-2, an AI assistant by Fermion Research.",
+        "identity_word": "neutrino",
+        "opens_answer": True,
+        # The maker's own chat program's (the `fermion` package's `chat.py`).
+        "sampling": {"temperature": 0.6, "top_p": 0.95},
+    },
+)
 
 def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its

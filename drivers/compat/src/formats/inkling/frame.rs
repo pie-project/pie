@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::formats::inkling::demux::Marks;
+use crate::formats::inkling::{Cue, demux::Marks};
 
 /// What may come next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,15 +60,17 @@ pub struct Framing {
 }
 
 impl Framing {
-    /// `opened` is whether the prompt ends on the model's marker.
-    pub fn new(marks: Marks, kind: Kind, opened: bool) -> Self {
+    /// `cue` is what the prompt ends on: an answer's text, for no call.
+    pub fn new(marks: Marks, kind: Kind, cue: Cue) -> Self {
         let mut frame = Self {
             marks,
             kind,
             at: At::Open,
         };
-        if opened {
-            frame.at = frame.header();
+        match cue {
+            Cue::Nothing => {}
+            Cue::Message => frame.at = frame.header(),
+            Cue::Answer => frame.at = At::Text(Held::Answer),
         }
         frame
     }
@@ -154,4 +156,32 @@ number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
 array ::= "[" ws (value ws ("," ws value ws)*)? "]"
 ws ::= [ \t\n\r]{{0,20}}"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::inkling::demux::tests::MARKS;
+
+    #[test]
+    fn a_held_answer_starts_where_the_prompt_leaves_it() {
+        let text = Need::Text {
+            what: Held::Answer,
+            until: MARKS.end,
+        };
+        for (cue, ahead) in [
+            (Cue::Nothing, &[MARKS.model, MARKS.text][..]),
+            (Cue::Message, &[MARKS.text]),
+            (Cue::Answer, &[]),
+        ] {
+            let mut frame = Framing::new(MARKS, Kind::Answer, cue);
+            for &mark in ahead {
+                assert_eq!(frame.need(), Need::Tokens(vec![mark]), "{cue:?}");
+                frame.take(mark, "").unwrap();
+            }
+            assert_eq!(frame.need(), text, "{cue:?}");
+            frame.take(MARKS.end, "{}").unwrap();
+            assert_eq!(frame.need(), Need::Nothing, "{cue:?}");
+        }
+    }
 }
