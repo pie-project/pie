@@ -7,11 +7,14 @@ fn undilated() -> [u32; 3] {
     [1, 1, 1]
 }
 
-/// What a conv reads past an axis's edge: zeros, or the edge voxel.
+/// What a conv reads past an axis's edge: zeros, the edge voxel, or the
+/// voxels inside it mirrored about it, the edge itself not repeated
+/// (torch's `reflect`: index -1 reads 1, index `n` reads `n - 2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PadMode {
     Zero,
     Replicate,
+    Reflect,
 }
 
 impl PadMode {
@@ -19,11 +22,75 @@ impl PadMode {
     /// conv kernel's `replicate` argument.
     #[must_use]
     pub fn replicating(modes: [PadMode; 3]) -> u32 {
+        Self::axes_of(modes, PadMode::Replicate)
+    }
+
+    /// The axes (t, h, w) padded by reflection, as bits 0, 1, 2: a conv
+    /// kernel's `reflect` argument.
+    #[must_use]
+    pub fn reflecting(modes: [PadMode; 3]) -> u32 {
+        Self::axes_of(modes, PadMode::Reflect)
+    }
+
+    fn axes_of(modes: [PadMode; 3], mode: PadMode) -> u32 {
         modes
             .iter()
             .enumerate()
-            .filter(|(_, m)| **m == PadMode::Replicate)
+            .filter(|(_, m)| **m == mode)
             .fold(0, |bits, (at, _)| bits | 1 << at)
+    }
+
+    /// The index `at` of an axis of `n` reads, or none (a zero). A
+    /// reflected index past the far side of the mirror is clamped into the
+    /// axis: no clip is served where that would happen
+    /// ([`PadMode::refusal`]), so the clamp only keeps a read inside the
+    /// plane.
+    #[must_use]
+    pub fn read(self, at: i64, n: usize) -> Option<usize> {
+        let last = i64::try_from(n).ok()? - 1;
+        if (0..=last).contains(&at) {
+            return usize::try_from(at).ok();
+        }
+        let at = match self {
+            PadMode::Zero => return None,
+            PadMode::Replicate => at,
+            PadMode::Reflect if at < 0 => -at,
+            PadMode::Reflect => 2 * last - at,
+        };
+        usize::try_from(at.clamp(0, last.max(0)))
+            .ok()
+            .filter(|_| n > 0)
+    }
+
+    /// Why a clip of `extent` can't be read by a conv reflecting where
+    /// `modes` state, padded `pad` in front and `pad_back` behind (behind
+    /// none on time where it is causal): a reflected side as wide as its
+    /// axis or wider has no voxels to mirror, as torch refuses it.
+    #[must_use]
+    pub fn refusal(
+        modes: [PadMode; 3],
+        pad: [u32; 3],
+        pad_back: [u32; 3],
+        causal_t: bool,
+        extent: [u32; 3],
+    ) -> Option<String> {
+        const AXES: [&str; 3] = ["time", "height", "width"];
+        (0..3).find_map(|axis| {
+            let back = if causal_t && axis == 0 {
+                0
+            } else {
+                pad_back[axis]
+            };
+            let widest = pad[axis].max(back);
+            (modes[axis] == PadMode::Reflect && widest > 0 && widest >= extent[axis]).then(|| {
+                format!(
+                    "a conv reflecting its {} pads it by {widest}, and a clip {} long has \
+                     too few voxels to mirror (each side reflected must be shorter than its \
+                     axis)",
+                    AXES[axis], extent[axis]
+                )
+            })
+        })
     }
 }
 
@@ -511,7 +578,7 @@ pub enum Conv {
 
 #[cfg(test)]
 mod tests {
-    use super::{GridRule, Tiling};
+    use super::{GridRule, PadMode, Tiling};
 
     #[test]
     fn conv_every_case() {
@@ -556,6 +623,37 @@ mod tests {
         assert_eq!(rows.windows([1, 2, 6]), 4);
         assert!(rows.admits([1, 2, 6]));
         assert_eq!(rows.windows([1, 0, 6]), 0);
+    }
+
+    #[test]
+    fn a_reflected_axis_reads_what_torch_reads_and_refuses_what_torch_refuses() {
+        let reads: Vec<_> = (-3..8).map(|at| PadMode::Reflect.read(at, 5)).collect();
+        // torch: F.pad(arange(5), (3, 3), mode="reflect") = [3, 2, 1, 0, 1, 2, 3, 4, 3, 2, 1]
+        assert_eq!(reads, [3, 2, 1, 0, 1, 2, 3, 4, 3, 2, 1].map(Some).to_vec());
+        assert_eq!(PadMode::Zero.read(-1, 5), None);
+        assert_eq!(PadMode::Replicate.read(6, 5), Some(4));
+        // Past the mirror's far side, and an axis of one: kept inside it.
+        assert_eq!(PadMode::Reflect.read(-6, 5), Some(4));
+        assert_eq!(PadMode::Reflect.read(1, 1), Some(0));
+        assert_eq!(PadMode::Reflect.read(0, 0), None);
+        let space = [PadMode::Zero, PadMode::Reflect, PadMode::Reflect];
+        assert_eq!(PadMode::reflecting(space), 0b110);
+        assert_eq!(PadMode::replicating(space), 0);
+        assert_eq!(
+            PadMode::refusal(space, [1, 1, 1], [1, 1, 1], false, [1, 2, 2]),
+            None
+        );
+        let one = PadMode::refusal(space, [0, 1, 1], [0, 1, 1], false, [1, 1, 4]);
+        assert!(one.is_some_and(|why| why.contains("height") && why.contains("1 long")));
+        // `pad_back` alone as wide as its axis.
+        let back = PadMode::refusal(space, [0, 0, 0], [0, 0, 3], false, [1, 4, 3]);
+        assert!(back.is_some_and(|why| why.contains("width") && why.contains("by 3")));
+        // A causal time pads behind nothing.
+        let time = [PadMode::Reflect; 3];
+        assert_eq!(
+            PadMode::refusal(time, [2, 0, 0], [5, 0, 0], true, [3, 4, 4]),
+            None
+        );
     }
 
     fn a_grid_rule_maps_boxes_the_way_torch_does() {

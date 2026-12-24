@@ -372,6 +372,8 @@ def _conv3d(call, dev):
     causal = 1 if call.attr("causal", False) else 0
     # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
     replicate = call.attr("replicate", 0)
+    # The axes padded by reflection, the edge not repeated: bits as `replicate`'s.
+    reflect = call.attr("reflect", 0)
     depthwise = call.attr("depthwise", False)
     aligned16 = call.attr("aligned16", False)
     if depthwise or dt != 1 or dh != 1 or dw != 1:
@@ -413,6 +415,7 @@ def _conv3d(call, dev):
         pw,
         causal,
         replicate,
+        reflect,
         lanes,
         rows_out,
         GRID_BASE(0),
@@ -437,7 +440,7 @@ kernel(
         "kt", "kh", "kw",
         "st", "sh", "sw",
         "pt", "ph", "pw",
-        "causal", "replicate",
+        "causal", "replicate", "reflect",
         "dt", "dh", "dw",
         "depthwise", "aligned16",
     ],

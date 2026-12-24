@@ -995,6 +995,11 @@ impl Run<'_> {
                 y_grid,
                 y,
             } => {
+                if pad_mode.contains(&poem_ir::PadMode::Reflect) {
+                    return Err(crate::kernels_metal::Error::Unsupported {
+                        op: "conv.conv3d (padded by reflection)",
+                    });
+                }
                 let bases = [self.grid_base(*grid, *x)?, self.grid_base(*y_grid, *y)?];
                 let conv = conv::conv3d::Conv3d {
                     k: *k,

@@ -684,7 +684,8 @@ fn pad_mode(what: &str, mode: &str) -> anyhow::Result<poem_ir::PadMode> {
     match mode {
         "zero" => Ok(poem_ir::PadMode::Zero),
         "replicate" => Ok(poem_ir::PadMode::Replicate),
-        other => anyhow::bail!("a conv's {what} is zero or replicate, not {other}"),
+        "reflect" => Ok(poem_ir::PadMode::Reflect),
+        other => anyhow::bail!("a conv's {what} is zero, replicate or reflect, not {other}"),
     }
 }
 
@@ -704,12 +705,12 @@ fn axes(what: &str, v: Vec<u32>) -> anyhow::Result<[u32; 3]> {
 pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv of kernel `k`, `stride` and `pad` over 2 (h, w) or 3 (t, h, w)
     /// axes; `pad_back` pads the far side otherwise. `time_pad` is what time
-    /// reads past its edges and on which: "zero" or "replicate" on both
-    /// sides as `pad` and `pad_back` state, or "causal zero" or "causal
-    /// replicate" on the near side only (as wide as the kernel, or as `pad`
-    /// states where it states one), reading past frames alone. `space_pad`
-    /// ("zero" or "replicate") is what height and width read past their
-    /// edges.
+    /// reads past its edges and on which: "zero", "replicate" or "reflect"
+    /// on both sides as `pad` and `pad_back` state, or "causal zero",
+    /// "causal replicate" or "causal reflect" on the near side only (as wide
+    /// as the kernel, or as `pad` states where it states one), reading past
+    /// frames alone. `space_pad` ("zero", "replicate" or "reflect") is what
+    /// height and width read past their edges.
     fn conv<'v>(
         #[starlark(require = pos)] k: Star<'v>,
         #[starlark(require = pos)] stride: Star<'v>,
@@ -890,7 +891,7 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv stated whole: kernel `k`, `stride`, `pad` before and
     /// `pad_back` after each (t, h, w) axis, `causal_t` reading only past
     /// frames, its time padded by `time_pad` and its height and width by
-    /// `space_pad` ("zero" or "replicate").
+    /// `space_pad` ("zero", "replicate" or "reflect").
     fn conv3d<'v>(
         #[starlark(require = named)] k: Star<'v>,
         #[starlark(require = named)] stride: Star<'v>,

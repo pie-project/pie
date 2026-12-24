@@ -1648,6 +1648,11 @@ impl B<'_> {
                         "conv.conv3d padded with its edge voxels: zeros alone".into(),
                     ));
                 }
+                if pad_mode.contains(&poem_ir::PadMode::Reflect) {
+                    return Err(refuse(
+                        "conv.conv3d padded by reflection: zeros alone".into(),
+                    ));
+                }
                 // (a depthwise one's channels its own: a tile of its weights' diagonal, the tile's
                 // zeros off it held as the dense one's, the weight budget its taps' bound)
                 if *depthwise && width(t, *x) != width(t, *y) {
