@@ -178,54 +178,88 @@ pub struct FireBindings {
 }
 
 impl FireBindings {
-    /// A fire of one row a lane that stages nothing: `trace`'s guest inputs
-    /// at their widths and elements, and what a load reserves by its shape
-    /// left out.
+    /// A fire of one row a lane that stages nothing: each input `trace`
+    /// reads seated at its width and element, and what a load reserves by
+    /// its shape (page tables, records, clip slots) left out.
     pub(crate) fn unstaged(trace: &poem_ir::Trace) -> FireBindings {
         use crate::device::handles::NIL;
         let ints = |rows: u32| Tensor::new(NIL, rows, 1, poem_ir::Dtype::I32);
-        let (mut inputs, mut payloads) = (Vec::new(), Vec::new());
+        let boxes = Tensor::new(NIL, 1, 4, poem_ir::Dtype::I32);
+        let packed = crate::inputs::PackingHandles {
+            group_indptr: ints(2),
+            lane_indptr: ints(2),
+            lane_bounds: Tensor::new(NIL, 1, 2, poem_ir::Dtype::I32),
+            permutation: ints(1),
+        };
+        let (mut inputs, mut payloads, mut packings) = (Vec::new(), Vec::new(), Vec::new());
+        let mut patches = None;
         for decl in &trace.values {
-            if let Def::Input(RuntimeInput::Guest {
-                id,
-                axis,
-                width,
-                dtype,
-            }) = &decl.def
-            {
-                let fed = (*id, Tensor::new(NIL, 1, *width, *dtype));
-                match axis {
-                    poem_ir::InputAxis::Voxel => payloads.push(fed),
-                    poem_ir::InputAxis::Row | poem_ir::InputAxis::Lane => inputs.push(fed),
+            let Def::Input(input) = &decl.def else {
+                continue;
+            };
+            match input {
+                RuntimeInput::Guest {
+                    id,
+                    axis,
+                    width,
+                    dtype,
+                } => {
+                    let fed = (*id, Tensor::new(NIL, 1, *width, *dtype));
+                    match axis {
+                        poem_ir::InputAxis::Voxel => payloads.push(fed),
+                        poem_ir::InputAxis::Row | poem_ir::InputAxis::Lane => inputs.push(fed),
+                    }
                 }
+                RuntimeInput::RowPermutation { select }
+                | RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select },
+                } => packings.push((poem_exec::fire::PackingKey::of(*select), packed)),
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                } => {
+                    let key = poem_exec::fire::PackingKey {
+                        select: *select,
+                        down: Some(*down),
+                    };
+                    packings.push((key, packed));
+                }
+                RuntimeInput::Patches => {
+                    if let (Some((_, width)), Ty::Tensor { dtype, .. }) =
+                        (decl.ty.row_shape(), &decl.ty)
+                    {
+                        let width = u32::try_from(width).unwrap_or(u32::MAX);
+                        patches = Some(Tensor::new(NIL, 1, width, *dtype));
+                    }
+                }
+                _ => {}
             }
         }
         FireBindings {
             tokens: ints(1),
             positions: ints(1),
             rotations: ints(1),
-            adapter_routes: None,
+            adapter_routes: Some(ints(1)),
             readout_rows: ints(1),
             readout_indptr: vec![0, 1],
             nan_flags: None,
-            patches: None,
-            patch_segments: None,
-            patch_routes: None,
-            patch_positions: None,
-            patch_grids: None,
-            patch_places: None,
-            run_segments: None,
-            mrope_positions: None,
-            picture_ends: None,
-            image_marks: None,
-            group_of_lane: None,
-            packings: Vec::new(),
+            patches,
+            patch_segments: Some(ints(2)),
+            patch_routes: Some(ints(1)),
+            patch_positions: Some(ints(1)),
+            patch_grids: Some(ints(1)),
+            patch_places: Some(ints(1)),
+            run_segments: Some(ints(2)),
+            mrope_positions: Some(ints(1)),
+            picture_ends: Some(ints(1)),
+            image_marks: Some(ints(1)),
+            group_of_lane: Some(ints(1)),
+            packings,
             group_masks: Vec::new(),
             inputs,
             voxels: Some(crate::inputs::VoxelHandles {
                 payloads,
-                grid: ints(1),
-                token_grid: Some(ints(1)),
+                grid: boxes,
+                token_grid: Some(boxes),
                 slots: Vec::new(),
             }),
             geometry: Vec::new(),
