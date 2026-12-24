@@ -141,7 +141,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     && transform
                         .from
                         .zip(transform.to)
-                        .is_some_and(|(from, to)| from.splits_to(to)))
+                        .is_some_and(|(from, to)| from.split_to(to).is_some()))
                 || (*kind == TileMapKind::Repack
                     && program.target.native_mxfp4_moe
                     && transform.repack.is_some_and(|repack| {

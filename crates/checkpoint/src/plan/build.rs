@@ -731,9 +731,7 @@ impl Builder<'_> {
                     },
                 )?
             }
-            (Encoding::Quant(source), Encoding::Quant(target))
-                if source.scheme.splits_to(target.scheme) =>
-            {
+            (Encoding::Quant(source), Encoding::Quant(target)) if source.splits_to(&target) => {
                 let metadata = self.quant_metadata_outputs(&out)?;
                 self.split(value, &out, source.scheme, target.scheme, &metadata)?
             }
@@ -911,7 +909,7 @@ impl Builder<'_> {
     }
 
     /// `value`'s blocks of `from` landed as the codes of `to` (`decl`) and
-    /// their gains (`metadata`), as an encode lands its codes and scales.
+    /// their factors (`metadata`), as an encode lands its codes and scales.
     fn split(
         &mut self,
         value: Value,
@@ -920,12 +918,6 @@ impl Builder<'_> {
         to: QuantScheme,
         metadata: &[TensorDecl],
     ) -> Result<Value> {
-        let [gains] = metadata else {
-            return Err(Error::Internal(format!(
-                "a split to {to:?} lands one gains plane beside its codes, not {}",
-                metadata.len()
-            )));
-        };
         let out = self.allocate(decl, false)?;
         let mut inputs = Vec::new();
         let source = match value {
@@ -935,30 +927,35 @@ impl Builder<'_> {
                 None
             }
         };
-        let gains_out = self.allocate(gains, false)?;
+        let mut outputs = vec![out];
+        for factors in metadata {
+            outputs.push(self.allocate(factors, false)?);
+        }
         self.tile_map(
             TileMapKind::Split,
             source,
             None,
             inputs,
-            vec![out, gains_out],
+            outputs.clone(),
             TransformSpec {
                 from: Some(from),
                 to: Some(to),
                 ..TransformSpec::default()
             },
         );
-        self.resolver.publish(
-            &gains.name,
-            TensorType {
-                shape: gains.shape.clone(),
-                encoding: gains.encoding.clone(),
-            },
-        );
-        self.values
-            .insert(gains.name.clone(), Value::Buffer(gains_out));
-        if gains.visibility == Visibility::Public {
-            self.finalize(gains_out, &gains.name)?;
+        for (decl, buffer) in metadata.iter().zip(outputs.iter().skip(1)) {
+            self.resolver.publish(
+                &decl.name,
+                TensorType {
+                    shape: decl.shape.clone(),
+                    encoding: decl.encoding.clone(),
+                },
+            );
+            self.values
+                .insert(decl.name.clone(), Value::Buffer(*buffer));
+            if decl.visibility == Visibility::Public {
+                self.finalize(*buffer, &decl.name)?;
+            }
         }
         Ok(Value::Buffer(out))
     }
