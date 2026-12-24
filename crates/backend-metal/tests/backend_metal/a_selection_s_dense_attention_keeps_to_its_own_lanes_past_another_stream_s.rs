@@ -4,8 +4,8 @@
 //! first in the fire: the selection's lane bounds count the fire's rows, so
 //! its rows are read from where the bounds count them, not the window its
 //! own rows start at. An image lane, then two text lanes, each text lane's
-//! rows attending its own (q, k and v its embedded rows): against the
-//! host, and bit for bit the same whatever the lane in front holds, the
+//! rows attending its own (q, k and v its embedded rows): each lane's last
+//! row against the host, and bit for bit the same whatever the lane in front holds, the
 //! lane behind it holds, or the fire before it held. backend-gpu's suite
 //! holds the same test (`runtime/dense_selection.rs`); this is Metal's,
 //! through its own engine.
@@ -112,7 +112,8 @@ fn a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s() 
             .facts
             .word(&Request::new(tokens.len() as u32, false).switched("stream", stream)),
         tokens: tokens.to_vec(),
-        readout: Readout::Rows((0..tokens.len() as u32).collect()),
+        // (Metal reads out rows by list only where a guest is attached.)
+        readout: Readout::Last,
         kv_less: true,
         ..Lane::default()
     };
@@ -147,44 +148,38 @@ fn a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s() 
     );
     let base = fired("the fire", fire(&front, &first, &second));
     let row = |token: u32| &table[token as usize * width..][..width];
+    let last = |tokens: &[u32]| row(*tokens.last().expect("a lane has rows"));
     let attended = |tokens: &[u32]| -> Vec<f32> {
-        let mut o = Vec::with_capacity(tokens.len() * width);
-        for &i in tokens {
-            let scores: Vec<f32> = tokens
-                .iter()
-                .map(|&j| (0..width).map(|c| row(i)[c] * row(j)[c]).sum::<f32>() * SCALE)
-                .collect();
-            let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let weights: Vec<f32> = scores.iter().map(|s| (s - peak).exp()).collect();
-            let mass: f32 = weights.iter().sum();
-            for c in 0..width {
-                let at: f32 = tokens
+        let q = last(tokens);
+        let scores: Vec<f32> = tokens
+            .iter()
+            .map(|&j| q.iter().zip(row(j)).map(|(a, b)| a * b).sum::<f32>() * SCALE)
+            .collect();
+        let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|s| (s - peak).exp()).collect();
+        let mass: f32 = weights.iter().sum();
+        (0..width)
+            .map(|c| {
+                tokens
                     .iter()
                     .zip(&weights)
                     .map(|(&j, w)| w / mass * row(j)[c])
-                    .sum();
-                o.push(at);
-            }
-        }
-        o
+                    .sum()
+            })
+            .collect()
     };
     assert_eq!(base.len(), 3, "a readout a lane");
-    let doubled: Vec<f32> = front
-        .iter()
-        .flat_map(|&t| row(t).iter().map(|x| 2.0 * x))
-        .collect();
+    let doubled: Vec<f32> = last(&front).iter().map(|x| 2.0 * x).collect();
     for (have, want, what) in [
         (&base[0], &doubled, "the image lane"),
         (&base[1], &attended(&first), "the first text lane"),
         (&base[2], &attended(&second), "the second text lane"),
     ] {
-        assert_eq!(have.len(), want.len(), "{what}: rows");
-        for (i, (h, w)) in have.iter().zip(want).enumerate() {
+        assert_eq!(have.len(), want.len(), "{what}: width");
+        for (c, (h, w)) in have.iter().zip(want).enumerate() {
             assert!(
                 (h - w).abs() <= 2e-2 * w.abs().max(1.0),
-                "{what}, row {}, column {}: {h}, where its own rows' attention makes {w}",
-                i / width,
-                i % width
+                "{what}, column {c}: {h}, where its own rows' attention makes {w}"
             );
         }
     }

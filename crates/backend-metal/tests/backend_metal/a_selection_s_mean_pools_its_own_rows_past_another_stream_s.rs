@@ -4,7 +4,8 @@
 //! stream's lane comes first in the fire: the packing's lane bounds count
 //! the fire's rows, so a selection's pool reads from the fire's first row,
 //! not the window its own rows start at. An image lane, then a text lane:
-//! each text row adds its lane's mean, each image row doubles.
+//! each text row adds its lane's mean, each image row doubles, each
+//! lane's last row read out.
 //! backend-gpu's suite holds the same test (`runtime/pooled_selection.rs`);
 //! this is Metal's, through its own engine.
 
@@ -114,7 +115,8 @@ fn a_selection_s_mean_pools_its_own_rows_past_another_stream_s() {
             .facts
             .word(&Request::new(tokens.len() as u32, false).switched("stream", stream)),
         tokens: tokens.to_vec(),
-        readout: Readout::Rows((0..tokens.len() as u32).collect()),
+        // (Metal reads out rows by list only where a guest is attached.)
+        readout: Readout::Last,
         kv_less: true,
         ..Lane::default()
     };
@@ -136,21 +138,19 @@ fn a_selection_s_mean_pools_its_own_rows_past_another_stream_s() {
     let readouts = &ticket.steps[0].readouts;
     assert_eq!(readouts.len(), 2, "a readout a lane");
     for (readout, tokens, pooled) in [(&readouts[0], &image, false), (&readouts[1], &text, true)] {
-        assert_eq!(readout.values.len(), tokens.len() * width);
-        for (r, &token) in tokens.iter().enumerate() {
-            for c in 0..width {
-                let want = if pooled {
-                    row(token)[c] + mean[c]
-                } else {
-                    2.0 * row(token)[c]
-                };
-                let have = readout.values[r * width + c];
-                assert!(
-                    (have - want).abs() <= 2e-2 * want.abs().max(1.0),
-                    "{} row {r}, column {c}: {have}, where its own rows' mean makes {want}",
-                    if pooled { "text" } else { "image" }
-                );
-            }
+        assert_eq!(readout.values.len(), width);
+        let token = *tokens.last().expect("a lane has rows");
+        for (c, &have) in readout.values.iter().enumerate() {
+            let want = if pooled {
+                row(token)[c] + mean[c]
+            } else {
+                2.0 * row(token)[c]
+            };
+            assert!(
+                (have - want).abs() <= 2e-2 * want.abs().max(1.0),
+                "{}, column {c}: {have}, where its own rows' mean makes {want}",
+                if pooled { "text" } else { "image" }
+            );
         }
     }
     drop(engine);
