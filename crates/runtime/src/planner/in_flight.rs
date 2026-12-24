@@ -37,11 +37,15 @@ pub(crate) const HELD_WHILE: Duration = Duration::from_millis(250);
 
 /// The chunks a refused fire wanted and those available, of the engine's word
 /// for it: the pool's own, or those a wider rung lacks, which it counts the
-/// same. Pages count in another unit, and a missing run of chunks says
-/// nothing of how many are free.
+/// same. Pages count in another unit: a page with no place wants a chunk at
+/// least, and none is free, or it would open that. A missing run of chunks
+/// says nothing of how many are free.
 fn chunks_short(why: &str) -> Option<(u32, u32)> {
     let (what, counts) = why.split_once(" exhausted: wanted ")?;
     let what = what.rsplit([' ', ':']).next()?;
+    if what == "kv_pages" {
+        return Some((1, 0));
+    }
     if !["chunks", ::engine::error::FIRE_RUNG].contains(&what) {
         return None;
     }
@@ -245,6 +249,11 @@ impl ResidencyPlanner {
         if let Some(signal) = signal {
             signal.notify_waiters();
         }
+        // The planner's beat, which ends what no room comes for, sleeps while
+        // nobody waits: held with nobody queued, this alone starts it.
+        if let Some(drain) = self.returns.drain.get() {
+            drain.notify_one();
+        }
         static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         RoomHeldFire {
             id: HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -376,7 +385,13 @@ impl ResidencyPlanner {
         if self.ask_device_again() {
             return false;
         }
-        let others = self.port.others_chunks_most(pid);
+        // What is not a lone process's own is nobody's: no exit gives it.
+        let lone = self.with_inner(|inner| inner.procs.keys().all(|&other| other == pid));
+        let others = if lone {
+            0
+        } else {
+            self.port.others_chunks_most(pid)
+        };
         let error = match short {
             Some((wanted, available)) if wanted > available.saturating_add(others) => {
                 super::PlannerError::HeldFireAlone {
@@ -528,7 +543,7 @@ mod tests {
             (::engine::error::FIRE_RUNG, Some((7, 1))),
             ("contiguous_chunks", None),
             ("scratch_chunks", None),
-            ("kv_pages", None),
+            ("kv_pages", Some((1, 0))),
         ] {
             let why = ::engine::Error::Exhausted {
                 resource,

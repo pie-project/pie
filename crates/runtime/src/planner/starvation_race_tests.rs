@@ -3139,6 +3139,43 @@ async fn of_ten_whose_fires_are_held_for_room_the_last_gives_way() {
     drop(ten);
 }
 
+/// A process alone on the device whose fire the pool has no page for is
+/// refused by name, for good, with no one but the scheduler asking: nobody
+/// waits in the queue, and nothing else happens to wake the planner.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lone_process_whose_fire_finds_no_page_is_refused_for_good() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let pool = RacePool {
+        rs_model: Some(model),
+        ..RacePool::with_swap(8, 64)
+    };
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(pool) as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    let one = leaving(&planner, model, false);
+    // The drain task has seen to what registering said, and sleeps.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let _fire = planner.fire_in_flight(one.pid);
+    let held = planner.fire_held_for_room(one.pid);
+    let why = ::engine::Error::Exhausted {
+        resource: "kv_pages",
+        wanted: 1,
+        available: 0,
+    };
+    let failed = || planner.with_inner(|inner| inner.failed.get(&one.pid).copied());
+    for _ in 0..150 {
+        held.refused(true, &why.to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if failed().is_some() {
+            break;
+        }
+    }
+    let why = failed().expect("its fire is not tried for ever");
+    assert_eq!(why.code(), Some("never_fits"), "{why}");
+}
+
 /// No held fire is without an end: over fleets of any size and room, each
 /// process holding chunks and a fire or two that lack some, the tiers below
 /// with room or without, every one lands or its process fails by name: for
