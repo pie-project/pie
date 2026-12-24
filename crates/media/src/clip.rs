@@ -95,77 +95,55 @@ pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
     Ok((frames, from_rate))
 }
 
-/// `samples` at `from` Hz, resampled to `to` Hz band-limited as torchaudio's
-/// `Resample` does by default: a Hann-windowed sinc (`lowpass_filter_width`
-/// 6, `rolloff` 0.99) at each of the `to / gcd` output phases, the input
-/// zero-padded at both ends, `ceil(len · to / from)` samples out. A linear
-/// interpolation would image the band below `from / 2` above it.
+/// `samples` at `from` Hz, resampled to `to` Hz as torchaudio's `Resample`
+/// does by default ([`Filter::HANN`]): zeros at both ends, as long out as in.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || samples.is_empty() || from == 0 || to == 0 {
-        return samples.to_vec();
-    }
-    const ZEROS: f64 = 6.0;
-    const ROLLOFF: f64 = 0.99;
-    let gcd = {
-        let (mut a, mut b) = (from, to);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
-    let (orig, new) = ((from / gcd) as usize, (to / gcd) as usize);
-    let base = orig.min(new) as f64 * ROLLOFF;
-    let width = (ZEROS * orig as f64 / base).ceil() as usize;
-    let taps = 2 * width + orig;
-    // kernels[j][k]: output phase j's weight on the k-th padded input
-    let kernels: Vec<Vec<f64>> = (0..new)
-        .map(|j| {
-            (0..taps)
-                .map(|k| {
-                    let idx = (k as f64 - width as f64) / orig as f64;
-                    let t = ((-(j as f64) / new as f64 + idx) * base).clamp(-ZEROS, ZEROS);
-                    let window = (t * std::f64::consts::PI / ZEROS / 2.0).cos().powi(2);
-                    let t = t * std::f64::consts::PI;
-                    let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
-                    sinc * window * base / orig as f64
-                })
-                .collect()
-        })
-        .collect();
-    let len = samples.len();
-    let at = |i: usize| -> f64 {
-        i.checked_sub(width)
-            .and_then(|i| samples.get(i))
-            .map_or(0.0, |&x| f64::from(x))
-    };
-    let out = (len as u64 * new as u64).div_ceil(orig as u64) as usize;
-    (0..out)
-        .map(|n| {
-            let (frame, phase) = (n / new, n % new);
-            let start = frame * orig;
-            (kernels[phase].iter().enumerate())
-                .map(|(k, w)| w * at(start + k))
-                .sum::<f64>() as f32
-        })
-        .collect()
+    let mut resampler = Resampler::new(from, to, Filter::HANN);
+    let mut out = resampler.push(samples);
+    out.extend(resampler.finish());
+    out
 }
 
-/// The share of the lower rate's band a [`Resampler`] keeps whole, past
-/// which it falls to nothing at the band's end, and how far below in dB.
-const KEPT: f64 = 0.913;
-const DOWN: f64 = 120.0;
+/// A windowed sinc a [`Resampler`] filters by, in the samples and the band
+/// of the lower of its rates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Filter {
+    /// The samples it reads each side of an output.
+    pub half: f64,
+    /// Where it cuts, of the band.
+    pub cut: f64,
+    /// The Kaiser window's shape; a Hann window where none.
+    pub beta: Option<f64>,
+}
+
+impl Filter {
+    /// torchaudio's by default: 6 zero crossings of a sinc that rolls off at
+    /// 0.99.
+    pub const HANN: Filter = Filter {
+        half: 6.0 / 0.99,
+        cut: 0.99,
+        beta: None,
+    };
+
+    /// As soxr's HQ: nine tenths of the band kept whole, what lies past the
+    /// band 120 dB down.
+    pub const SHARP: Filter = Filter {
+        half: 89.7,
+        cut: 0.9565,
+        beta: Some(12.265),
+    };
+}
 
 /// Resamples a stream as it comes, in parts of any length: what comes out
-/// is what one part of the whole gives. A Kaiser-windowed sinc of linear
-/// phase, its first sample out at the first in's time; it looks some 6 ms
-/// ahead (at 16 kHz).
+/// is what one part of the whole gives. Of linear phase, its first sample out
+/// at the first in's time.
 pub struct Resampler {
     /// The rates, by their common divisor.
     from: u64,
     to: u64,
     /// A weight an input each side of an output, by where between two inputs
     /// it falls.
-    kernels: Vec<Vec<f32>>,
+    kernels: Vec<Vec<f64>>,
     /// Inputs from the first an output still reads; zeros before the first.
     held: Vec<f32>,
     /// Inputs come, and outputs gone.
@@ -175,19 +153,14 @@ pub struct Resampler {
 
 impl Resampler {
     #[must_use]
-    pub fn new(from: u32, to: u32) -> Resampler {
+    pub fn new(from: u32, to: u32, filter: Filter) -> Resampler {
         let (mut a, mut b) = (from.max(1), to.max(1));
         while b != 0 {
             (a, b) = (b, a % b);
         }
         let (from, to) = (u64::from(from.max(1) / a), u64::from(to.max(1) / a));
-        // The lower band, of the input's; a cosine's width in inputs is as
-        // much longer.
+        // The lower band, of the input's.
         let band = (to as f64 / from as f64).min(1.0);
-        let cut = band * f64::midpoint(KEPT, 1.0);
-        let half =
-            ((DOWN - 8.0) / (2.285 * std::f64::consts::PI * band * (1.0 - KEPT)) / 2.0).ceil();
-        let beta = 0.1102 * (DOWN - 8.7);
         let bessel = |x: f64| {
             let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
             while term > sum * 1e-12 {
@@ -198,19 +171,22 @@ impl Resampler {
             sum
         };
         let weight = |t: f64| {
-            let x = std::f64::consts::PI * cut * t;
+            let x = std::f64::consts::PI * filter.cut * band * t;
             let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
-            let within = (1.0 - (t / half) * (t / half)).max(0.0).sqrt();
-            sinc * bessel(beta * within)
+            let at = (t * band / filter.half).clamp(-1.0, 1.0);
+            let window = match filter.beta {
+                Some(beta) => bessel(beta * (1.0 - at * at).sqrt()) / bessel(beta),
+                None => (at * std::f64::consts::FRAC_PI_2).cos().powi(2),
+            };
+            filter.cut * band * sinc * window
         };
+        let half = (filter.half / band).ceil() as i32 + 1;
         let kernel = |phase: u64| {
             let at = phase as f64 / to as f64;
-            let taps = (0..2 * half as usize).map(|k| weight(k as f64 - (half - 1.0) - at));
-            let taps: Vec<f64> = taps.collect();
-            let whole: f64 = taps.iter().sum();
-            taps.into_iter().map(|w| (w / whole) as f32).collect()
+            let taps = (1 - half..=half).map(|k| weight(f64::from(k) - at));
+            taps.collect()
         };
-        let kernels: Vec<Vec<f32>> = match from == to {
+        let kernels: Vec<Vec<f64>> = match from == to {
             true => Vec::new(),
             false => (0..to).map(kernel).collect(),
         };
@@ -255,7 +231,12 @@ impl Resampler {
                 break;
             };
             let kernel = &self.kernels[(self.gone * self.from % self.to) as usize];
-            out.push(kernel.iter().zip(read).map(|(w, x)| w * x).sum());
+            let sum: f64 = kernel
+                .iter()
+                .zip(read)
+                .map(|(w, x)| w * f64::from(*x))
+                .sum();
+            out.push(sum as f32);
             self.gone += 1;
         }
         let read = (self.gone * self.from / self.to - first) as usize;
@@ -278,11 +259,11 @@ mod tests {
                 (0..rate / 5).map(|i| at(i).sin() as f32).collect()
             };
             let whole = |x: &[f32]| {
-                let mut r = Resampler::new(from, to);
+                let mut r = Resampler::new(from, to, Filter::SHARP);
                 [r.push(x), r.finish()].concat()
             };
             let out = whole(&tone(1_000.0, from));
-            let mut parts = Resampler::new(from, to);
+            let mut parts = Resampler::new(from, to, Filter::SHARP);
             let x = tone(1_000.0, from);
             let mut cut: Vec<f32> = x.chunks(77).flat_map(|c| parts.push(c)).collect();
             cut.extend(parts.finish());

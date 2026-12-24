@@ -4,7 +4,7 @@
 
 use super::talk::{Call, Thought, Voiced};
 use compat::fetch::{self, Answer};
-use media::clip::Resampler;
+use media::clip::{Filter, Resampler};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -73,7 +73,7 @@ impl Leg {
         }
         let said = async {
             let mut answer = self.ask(body).await?;
-            let mut to = Resampler::new(self.rate, rate);
+            let mut to = Resampler::new(self.rate, rate, Filter::SHARP);
             let (mut odd, mut any) = (Vec::new(), false);
             while let Some(bytes) = answer.next().await? {
                 odd.extend(bytes);
