@@ -184,8 +184,8 @@ impl Shell {
         };
         let hybrid = self.has_state();
         let mut shapes: Vec<Vec<Want>> = Vec::new();
-        // A class reads a lane's mask (the mask fold: data, not a class).
-        let masks = !self.masked.is_empty();
+        // A decode's class reads a lane's mask (the mask fold: data, not a class).
+        let masks = self.applies_mask(decode);
         // Where each part of the ladder starts in `shapes`: the load line
         // states the programs each part adds.
         let mut parts: Vec<(&str, usize)> = vec![("decode", 0)];
@@ -579,16 +579,17 @@ impl Shell {
         // Every fire of prompts alone, beside its masked twin: a lane stating
         // a mask (a beam's rescore, a guest's) stages the plane, a program of
         // its own. A fire of prompts beside decodes stages it either way.
-        if masks {
-            let twins: Vec<Vec<Want>> = shapes
-                .iter()
-                .filter(|shape| !shape.is_empty() && shape.iter().all(|w| w.rows > 1 && !w.masked))
-                .map(|shape| {
-                    let mut lanes = shape.clone();
-                    lanes[0].masked = true;
-                    lanes
-                })
-                .collect();
+        let twins: Vec<Vec<Want>> = shapes
+            .iter()
+            .filter(|shape| shape.iter().all(|w| w.rows > 1 && !w.masked))
+            .filter(|shape| shape.first().is_some_and(|w| self.applies_mask(w.word)))
+            .map(|shape| {
+                let mut lanes = shape.clone();
+                lanes[0].masked = true;
+                lanes
+            })
+            .collect();
+        if !twins.is_empty() {
             parts.push(("masked prompts", shapes.len()));
             shapes.extend(twins);
         }

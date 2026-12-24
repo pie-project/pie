@@ -993,3 +993,96 @@ fn a_relative_bias_decode_returns_its_lse() {
     check_rows(&b.read_f32(o), &want, qh * d, rows, 1e-3);
     assert_close(&b.read_f32(lse), &want_lse, 1e-3, 1e-4);
 }
+
+/// A lane's mask hides its keys and no other lane's, in a decode, a causal
+/// prompt and one read both ways, a lane stating none beside it.
+#[test]
+fn a_lanes_mask_hides_its_keys_from_every_walk() {
+    let mut rng = Rng(53);
+    let (qh, kvh, d, stride) = (4usize, 2usize, 64usize, 256usize);
+    let lanes: Vec<Vec<i32>> = vec![(0..4).collect(), (4..8).collect(), (8..12).collect()];
+    let pool = Pool::new(&mut rng, 16, kvh, d, 12, lanes, 4);
+    // Lanes 0 and 2 state masks, lane 1 none.
+    let state = |rows: &[(i32, i32)], held: [i32; 3], flag: u8| {
+        let mut fire = Fire::plain(rows);
+        fire.kv_len = held.to_vec();
+        fire.stride = stride as u32;
+        fire.mask = vec![0; rows.len() * stride];
+        for (r, &(lane, position)) in rows.iter().enumerate() {
+            if position >= 0 && lane != 1 {
+                fire.enabled[r] = flag;
+                let last = if flag == 2 {
+                    held[lane as usize]
+                } else {
+                    position + 1
+                };
+                for key in (0..last).filter(|key| (key + lane) % 3 != 1) {
+                    fire.mask[r * stride + key as usize] = 1;
+                }
+            }
+        }
+        fire
+    };
+    let ones = state(&[(0, 40), (1, 9), (2, 63), (0, -1)], [41, 10, 64], 1);
+    let runs = [(0, 20, 30), (1, 0, 40), (2, 0, 50)];
+    let prompt = state(&prefill_rows(&runs, 8), [50, 40, 50], 1);
+    let wide = state(&prefill_rows(&runs, 8), [50, 40, 50], 2);
+    let (n1, n) = (ones.positions.len(), prompt.positions.len());
+    let (q1, q) = (rng.bf16s(n1 * qh * d, 1.0), rng.bf16s(n * qh * d, 1.0));
+    let (w, scale) = ((qh * d) as u32, 0.125f32);
+    let mut b = Bench::new();
+    let kv = pool.bind(&mut b);
+    let decode = ones.decode(&mut b);
+    let (causal, both) = (prompt.prefill(&mut b), wide.prefill(&mut b));
+    let qt1 = b.bf16(n1 as u32, w, &q1);
+    let qt = b.bf16(n as u32, w, &q);
+    let qr = ragged(&mut b, &runs, qt);
+    let o1 = b.zeros(Dtype::Bf16, n1 as u32, w);
+    let [oc, ob] = [(); 2].map(|()| b.zeros(Dtype::Bf16, n as u32, w));
+    if !b
+        .run(|ctx| {
+            low::attend(
+                ctx,
+                attn::decode(qt1, &decode, None, d as u32, scale, o1)?,
+                kv,
+            )?;
+            for (plan, one_way, o) in [(&causal, true, oc), (&both, false, ob)] {
+                let call =
+                    arbiter::masked(qr, plan, plan.mask, None, one_way, d as u32, scale, o, 3)?;
+                low::attend(ctx, call, kv)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (fire, q, one_way, o) in [
+        (&ones, &q1, true, o1),
+        (&prompt, &q, true, oc),
+        (&wide, &q, false, ob),
+    ] {
+        let rows = fire.positions.len();
+        let (want, _) = sdpa(
+            q,
+            rows,
+            qh,
+            kvh,
+            d,
+            d,
+            &pool.keys,
+            &pool.values,
+            f64::from(scale),
+            &|r| {
+                if fire.positions[r] < 0 {
+                    return Vec::new();
+                }
+                fire.admitted(&pool, r, 0, one_way)
+            },
+            &no_bias,
+            &unit,
+        );
+        let live = fire.positions.iter().filter(|&&p| p >= 0).count();
+        check_rows(&b.read_f32(o), &want, qh * d, live, 2e-3);
+    }
+}

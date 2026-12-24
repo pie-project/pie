@@ -25,9 +25,9 @@
 //!   of its whole extent (the fire's lanes or rows by its width).
 //!
 //! The classes enumerated are the words the load's compiled classes run
-//! (decode, prefill, and their masked forms where a class runs a mask),
-//! not the warm ladder's: the ladder holds no masked, wide or corrected
-//! fire. A real fire past its slab is refused by name
+//! (decode, prefill, and a masked lane's in every reading that applies a
+//! mask, `Shell::masked_words`), not the warm ladder's: the ladder holds
+//! no wide or corrected fire. A real fire past its slab is refused by name
 //! (`crate::store::stage::Ring::write`), the proof none does.
 
 use engine::fire::{FoldLen, Mask, Masking, RsVerb};
@@ -41,24 +41,19 @@ impl Shell {
     pub(crate) fn staged_sets(&mut self) -> Result<Vec<(u32, u32)>> {
         let facts = self.trace().facts.clone();
         let classes = &self.compiled.classes;
-        let masked = !self.masked.is_empty();
         let mut words = vec![
             (facts.word(&Request::new(1, false)), true, false),
             (facts.word(&Request::new(2, false)), false, false),
         ];
-        if masked {
-            words.push((facts.word(&Request::new(1, true)), true, true));
-            words.push((facts.word(&Request::new(2, true)), false, true));
+        for one_row in [true, false] {
+            words.extend((self.masked_words(one_row).into_iter()).map(|w| (w, one_row, true)));
         }
         // Only words a compiled class runs.
         words.retain(|&(word, ..)| classes.class_of(word & classes.mask).is_some());
         let buckets = self.budgets.tokens.buckets.clone();
-        let lanes_cap = self
-            .budgets
-            .tokens
-            .max_lanes
-            .min(self.held.len() as u32)
-            .max(1);
+        let max_lanes = self.budgets.tokens.max_lanes;
+        let lanes_cap = max_lanes.min(self.held.len() as u32).max(1);
+        let kv_less = self.kv_less_words();
         let context = self.lane_rows();
         let mut sets: Vec<(u32, u32)> = Vec::new();
         self.sizing = Some(0);
@@ -83,7 +78,7 @@ impl Shell {
                         .collect()
                 };
                 for lanes in counts {
-                    match self.stage_widest(word, rung, lanes, decode, with_mask, context, None) {
+                    match self.stage_widest(word, rung, lanes, decode, with_mask, context, &[]) {
                         Ok(rows) => most = most.max(rows),
                         Err(fault) => {
                             out = Err(fault);
@@ -94,30 +89,26 @@ impl Shell {
             }
             // A masked load's mixed fire stages the mask plane whatever its
             // lanes' masks (`Shell::fire_full`): its decodes beside a prompt,
-            // over the most lanes the rung seats, each at the page bound.
-            let masked_words = (
-                words.iter().find(|w| w.1 && w.2).map(|w| w.0),
-                words.iter().find(|w| !w.1 && w.2).map(|w| w.0),
-            );
-            if let (Some(decode_word), Some(prompt_word)) = masked_words {
-                // Lanes that all together hold fewer rows than the rung leave
-                // a seat for the lane that pads it.
-                let seats = if u64::from(lanes_cap) * u64::from(context) < u64::from(rung) {
-                    lanes_cap - 1
-                } else {
-                    lanes_cap
-                };
+            // over the most lanes the rung seats, each at the page bound. The
+            // lanes keeping no cache lie beside them, past the load's slots,
+            // each class's rows a window of its own.
+            let decode_word = words.iter().find(|w| w.1 && w.2).map(|w| w.0);
+            let beside: Vec<u64> = decode_word.into_iter().chain(kv_less.clone()).collect();
+            let most_seats = if kv_less.is_empty() {
+                lanes_cap
+            } else {
+                max_lanes
+            };
+            // Lanes that all together hold fewer rows than the rung leave a
+            // seat for the lane that pads it.
+            let short = u64::from(most_seats) * u64::from(context) < u64::from(rung);
+            let seats = most_seats - u32::from(short);
+            let prompts = words.iter().filter(|w| !w.1 && w.2);
+            for &(prompt_word, ..) in prompts {
                 let lanes = rung.min(seats);
                 if lanes > 1 {
-                    match self.stage_widest(
-                        prompt_word,
-                        rung,
-                        lanes,
-                        false,
-                        true,
-                        context,
-                        Some(decode_word),
-                    ) {
+                    match self.stage_widest(prompt_word, rung, lanes, false, true, context, &beside)
+                    {
                         Ok(rows) => most = most.max(rows),
                         Err(fault) => {
                             out = Err(fault);
@@ -156,16 +147,16 @@ impl Shell {
         decode: bool,
         with_mask: bool,
         context: u32,
-        beside: Option<u64>,
+        beside: &[u64],
     ) -> Result<u32> {
         let slots = self.held.len().max(1) as u32;
         let page = self.paging().page_size.max(1);
         // No lane holds more rows than the context. A mixed fire (`beside`:
-        // its decodes' word) is decodes of one row, then the prompts the
-        // rung's other rows take, as few as hold them.
+        // the words beside its prompts, in turn) is lanes of one row, then
+        // the prompts the rung's other rows take, as few as hold them.
         let rows: Vec<u32> = if decode {
             vec![1; lanes as usize]
-        } else if beside.is_some() {
+        } else if !beside.is_empty() {
             let mut left = rung.saturating_sub(lanes);
             let mut rows: Vec<u32> = (0..lanes)
                 .map(|_| {
@@ -210,17 +201,33 @@ impl Shell {
                 )
             })
             .collect();
+        // Each lane's word, and whether it keeps no cache.
+        let classes = &self.compiled.classes;
+        let kinds: Vec<(u64, bool)> = (rows.iter().enumerate())
+            .map(|(at, &n)| {
+                let word = match beside {
+                    [] => return (word, false),
+                    _ if n > 1 || at + 1 == lanes as usize => word,
+                    words => words[at % words.len()],
+                };
+                let class = classes.class_of(word & classes.mask);
+                (word, class.is_some_and(|c| !self.kv_classes.contains(c)))
+            })
+            .collect();
         let replays = self.pools.rs_shape().is_some();
-        // The rung's carried room, spread over the lanes.
+        // The rung's carried room, spread over the lanes that keep a cache:
+        // one that keeps none buffers no rows for its state.
         let room = crate::rs::carried_room(rung);
-        let carried_of = |at: u32| room / lanes + u32::from(at < room % lanes);
+        let keep = kinds.iter().filter(|(_, kv_less)| !kv_less).count().max(1) as u32;
+        let mut kept = 0..keep;
         let verbs: Vec<RsVerb> = owned
             .iter()
             .enumerate()
             .map(|(at, (tokens, _, scratch, _))| {
                 let first = context - tokens.len() as u32;
-                let carried = carried_of(at as u32);
-                if replays {
+                if replays && !kinds[at].1 {
+                    let at = kept.next().unwrap_or(0);
+                    let carried = room / keep + u32::from(at < room % keep);
                     RsVerb::Buffer {
                         pages: scratch.rs.clone(),
                         base: 0,
@@ -272,12 +279,7 @@ impl Shell {
             .enumerate()
             .zip(verbs.iter().zip(&feeds))
             .map(|((at, (tokens, readout, scratch, mask)), (verb, inputs))| {
-                let word = match beside {
-                    Some(decode_word) if tokens.len() == 1 && at + 1 < lanes as usize => {
-                        decode_word
-                    }
-                    _ => word,
-                };
+                let (word, kv_less) = kinds[at];
                 let mut seated = Seated::of(Lane {
                     slot: at as u32 % slots,
                     word,
@@ -288,7 +290,8 @@ impl Shell {
                 seated.fixed = &scratch.fixed;
                 seated.held = Some(context - tokens.len() as u32);
                 seated.readout = Some(readout);
-                seated.mask = mask.as_ref();
+                seated.kv_less = kv_less;
+                seated.mask = mask.as_ref().filter(|_| !kv_less);
                 seated.rs = verb;
                 seated.inputs = inputs;
                 seated

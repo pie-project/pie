@@ -152,8 +152,7 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
                 q,
                 plan,
@@ -302,8 +301,8 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // A lane stating a mask is refused beside a selection
+                // (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
                 q,
                 plan,
@@ -466,8 +465,8 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // A lane stating a mask is refused beside a bias
+                // (`Fault::MaskUnread`), so the masks state none.
                 mask: _,
                 q,
                 plan,
@@ -590,8 +589,7 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask never reaches `attn.decode` here: its
-                // fire is refused (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk applies them.
                 mask: _,
                 q,
                 plan,
