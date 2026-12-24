@@ -735,6 +735,74 @@ fn each_stated_sound_is_one_its_program_decodes() {
     }
 }
 
+/// Each stream a program denoises beside its clip (its sound's, or one it states a rate for),
+/// as the driver samples it: a latent of the stream's own name, read
+/// as rows, as many as its stated rate (`latent.stream_rates`) makes of the clip's seconds. Read
+/// as cells of a clip instead, the driver lays it on the clip's own grid, a sound as many rows as
+/// the picture.
+#[test]
+fn each_stream_beside_the_clip_reads_rows_of_its_own_at_its_stated_rate() {
+    let every = (SERVED.iter())
+        .chain(&SOUNDED)
+        .chain(&FILMED)
+        .chain(&APART)
+        .chain(&VIDEO);
+    let mut beside = Vec::new();
+    for entry in every {
+        let program = opened(entry);
+        let latent = meta(&program)["latent"].clone();
+        let mut streams = BTreeSet::new();
+        streams.extend(
+            latent["stream_rates"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(s, _)| s.clone()),
+        );
+        streams.extend(latent["sound"]["stream"].as_str().map(str::to_string));
+        streams.remove("latents");
+        if streams.is_empty() {
+            continue;
+        }
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for stream in &streams {
+            let axis = trace.values.iter().find_map(|decl| match decl.def {
+                Def::Input(RuntimeInput::Guest { id, axis, .. })
+                    if trace.inputs[id as usize].name == *stream =>
+                {
+                    Some(axis)
+                }
+                _ => None,
+            });
+            assert_eq!(
+                axis,
+                Some(InputAxis::Row),
+                "{entry}: denoises `{stream}` beside its clip, and reads no `{stream}` latent as rows"
+            );
+            assert!(
+                latent["stream_rates"][stream]
+                    .as_f64()
+                    .is_some_and(|r| r > 0.0),
+                "{entry}: denoises `{stream}` beside its clip, and states no `latent.stream_rates.{stream}`"
+            );
+            // (as many rows as the clip's seconds make: no lane is held to
+            // one count of them)
+            for input in trace.inputs.iter().filter(|i| i.name == *stream) {
+                assert!(
+                    !matches!(input.rows, Some(RowCount::Exact(_))),
+                    "{entry}: its `{stream}` rows are a clip's seconds' worth, and it holds a lane \
+                     to exactly {:?}",
+                    input.rows
+                );
+            }
+        }
+        beside.push(entry.to_string());
+    }
+    assert_eq!(beside, ["ltx2(size=2p5)", "minimax_h3(size=fl2va)"]);
+}
+
 /// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
 /// latent frames, and each stream of `decode_streams` a lane of its ids beside the clip's, a
 /// value of the `stream` switch its `vae.decode` reading reads.

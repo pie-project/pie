@@ -768,10 +768,13 @@ pub fn sample_of(
 /// The rows a stream's latent of a clip of `frames` frames at `fps` takes:
 /// `channels` packed one after another, each `rate` rows a second of the
 /// clip, rounded to the nearest (a stereo latent's two channels each of as
-/// many rows).
+/// many rows). As the releases count them: the clip's seconds times the
+/// rate, a half to the even row (Python's `round`, as LTX-2's
+/// `round(duration_s * audio_latents_per_second)`).
 #[must_use]
 pub fn stream_rows(rate: f64, channels: u32, frames: u32, fps: f32) -> u32 {
-    channels.max(1) * (rate * f64::from(frames) / f64::from(fps)).round() as u32
+    let seconds = f64::from(frames) / f64::from(fps);
+    channels.max(1) * (seconds * rate).round_ties_even() as u32
 }
 
 /// [`stream_rows`] as the model's latent states them for `stream`: its
@@ -796,6 +799,48 @@ fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u
         .and_then(|c| u32::try_from(c).ok())
         .unwrap_or(1);
     Some(stream_rows(rate, channels, frames, fps))
+}
+
+/// The 400 for a clip whose stream beside it takes more rows than a
+/// reading reads a lane: `rows` of `input` on `stream` past the `most` that
+/// `reading` states, the clip's `frames` at `fps` the request's to fix.
+/// `None` where they fit.
+#[must_use]
+pub fn stream_rows_refusal(
+    (reading, stream, input): (&str, &str, &str),
+    rows: u32,
+    most: u32,
+    (frames, fps): (u32, f32),
+) -> Option<ApiError> {
+    (rows > most).then(|| {
+        invalid(
+            format!(
+                "{frames} `frames` at {fps} `fps` make {rows} rows of `{input}` on the \
+                 stream `{stream}`; this model's `{reading}` reads at most {most}: ask for \
+                 fewer `frames` or a higher `fps`"
+            ),
+            "frames",
+        )
+    })
+}
+
+/// The first of [`stream_rows_refusal`] over `samples` of rows on
+/// `reading` (a stream's name, its sample, and the lane that reads it),
+/// each by its lane's `most` of the input it is bound as.
+fn samples_rows_refusal<'a>(
+    reading: &str,
+    samples: impl IntoIterator<Item = (&'a str, &'a Sample, &'a model::LaneDecl)>,
+    clip: (u32, f32),
+) -> Option<ApiError> {
+    samples.into_iter().find_map(|(stream, sample, decl)| {
+        let Shape::Rows([rows, _]) = sample.shape else {
+            return None;
+        };
+        let most = (decl.inputs.iter())
+            .find(|i| i.name == sample.input)
+            .and_then(|i| i.rows.and_then(model::RowCount::most))?;
+        stream_rows_refusal((reading, stream, &sample.input), rows, most, clip)
+    })
 }
 
 /// Whether the sampler leaves `stream` out: a stream that conditions (no
@@ -868,6 +913,13 @@ pub async fn generate(
         })
     };
     let streams = lay(frames, lt, (lw, lh))?;
+    // A stream beside the clip longer than its lane reads is the request's to
+    // fix, before any pass: its rows are the clip's seconds, whatever its size.
+    let sampled =
+        || (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)));
+    if let Some(refused) = samples_rows_refusal("denoise", sampled(), (frames, fps)) {
+        return Err(refused.into());
+    }
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
     let negative = crate::negative(
@@ -1512,6 +1564,34 @@ mod tests {
         assert_eq!(stream_rows(40.0, 2, 56, 24.0), 186);
         assert_eq!(stream_rows(40.0, 0, 56, 24.0), 93, "one channel by default");
         assert_eq!(stream_rows(40.0, 2, 9, 24.0), 30);
+        // LTX-2: 25 latents a second at 24 fps; 9 frames are 9.375, 9.
+        assert_eq!(stream_rows(25.0, 1, 9, 24.0), 9);
+        assert_eq!(stream_rows(25.0, 1, 17, 24.0), 18);
+        // At a half, the even row, as the release's `round` takes it: 9
+        // frames at 10 fps are 22.5 latents, 22 (not 23).
+        assert_eq!(stream_rows(25.0, 1, 9, 10.0), 22);
+        assert_eq!(stream_rows(25.0, 1, 7, 10.0), 18, "17.5 is 18");
+    }
+
+    #[test]
+    fn a_stream_longer_than_its_lane_reads_is_a_400_naming_frames_and_fps() {
+        // LTX-2's longest clip at 24 fps: 257 frames are 267.7 latents, 268,
+        // within the 500 its lanes read; at 10 fps the same frames are 642.
+        let at = |fps| stream_rows(25.0, 1, 257, fps);
+        let named = ("denoise", "audio", "audio");
+        assert!(stream_rows_refusal(named, at(24.0), 500, (257, 24.0)).is_none());
+        assert_eq!(at(10.0), 642);
+        let refused = stream_rows_refusal(named, at(10.0), 500, (257, 10.0))
+            .expect("642 rows past 500 are refused");
+        assert_eq!((refused.status, refused.param()), (400, Some("frames")));
+        let why = refused.message();
+        for said in [
+            "257 `frames` at 10 `fps` make 642 rows of `audio`",
+            "`denoise` reads at most 500",
+            "fewer `frames` or a higher `fps`",
+        ] {
+            assert!(why.contains(said), "{why}");
+        }
     }
 
     #[test]
