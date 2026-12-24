@@ -315,30 +315,25 @@ pub(super) async fn finalize_fire_await(fire: PendingFire) -> FinalizeOutcome {
         for (ws, LogFire { seq, rows }) in logs {
             let known = match rows {
                 _ if !success => None,
-                LogRows::Known { start, tokens } => Some((start, tokens)),
+                LogRows::Known { start, rows } => Some((start, rows)),
                 LogRows::Reported {
                     tag,
                     pages,
                     page_size,
                 } => reported
                     .get(&tag)
-                    .and_then(|written| reported_rows(written, &pages, page_size)),
+                    .and_then(|written| reported_rows(written, &pages, page_size))
+                    .map(|(start, tokens)| (start, Rows::from(tokens.as_slice()))),
                 LogRows::Unknown => None,
             };
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-                kv.log_end(
-                    ws,
-                    seq,
-                    known
-                        .as_ref()
-                        .map(|(start, tokens)| (*start, tokens.as_slice())),
-                )
+                kv.log_end(ws, seq, known.as_ref().map(|(start, rows)| (*start, rows)))
             });
             if let Err(error) = logged {
                 tracing::debug!(%error, "pipeline: logging what a fire wrote");
             }
-            if let Some((start, tokens)) = &known {
-                written_ends.insert(ws, start + tokens.len() as u64);
+            if let Some((start, rows)) = &known {
+                written_ends.insert(ws, start + rows.len() as u64);
             }
         }
         // What the fire froze seals now that its rows are logged.

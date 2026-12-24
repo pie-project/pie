@@ -31,7 +31,7 @@ fn offline_names_are_scoped_and_only_the_last_link_frees_pages() -> anyhow::Resu
             page_len: 0,
             folded: 0,
             prompt_pages: 0,
-            logged: Vec::new(),
+            logged: crate::store::kv::hash::Rows::default(),
             pages: Vec::new(),
             files: pages.iter().map(|p| (*p).into()).collect(),
             state: None,

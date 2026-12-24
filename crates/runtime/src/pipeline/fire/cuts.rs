@@ -676,42 +676,49 @@ pub(super) fn separable_lanes(req: &crate::engine::FireRequest) -> bool {
         })
 }
 
-/// The leading rows whose KV is their tokens' alone (before any media row), so their pages seal.
-pub(super) fn keyed_rows(req: &crate::engine::FireRequest) -> u32 {
+/// The rows whose KV is what their tokens and the media among them make it
+/// (all or none), so their pages may seal.
+pub(super) fn keyed_rows(req: &crate::engine::FireRequest, lag: u32) -> u32 {
     let [lane] = req.lanes.as_slice() else {
         return 0;
     };
-    let held = lane.kv.held;
     let keyed = plain_lane(lane)
         && lane.mask.is_none()
         && !lane.tokens.contains(&u32::MAX)
-        && (lane.positions.is_empty()
-            || lane
-                .positions
-                .iter()
-                .enumerate()
-                .all(|(i, &at)| at == held + i as u32));
+        && at_its_slots(lane, lag);
     if !keyed {
         return 0;
     }
-    let rows = u32::try_from(lane.tokens.len()).unwrap_or(u32::MAX);
-    first_media_row(req).unwrap_or(rows).min(rows)
+    u32::try_from(lane.tokens.len()).unwrap_or(u32::MAX)
+}
+
+/// Whether the lane's rows stand where the set's own rows put them: each at
+/// its slot, or `lag` behind, past media that moved it.
+pub(super) fn at_its_slots(lane: &::engine::Lane, lag: u32) -> bool {
+    if lane.positions.is_empty() {
+        return lag == 0;
+    }
+    (lane.kv.held..)
+        .zip(&lane.positions)
+        .all(|(slot, &at)| at + lag == slot)
 }
 
 /// The rows a pass over `rows` keeps its state at: those the inferlet asks
-/// for (`asked`), each floored to whole pages and within the `keyed` pages
-/// the pass keys. The runtime keeps none unasked: where a state is kept is
+/// for (`asked`), each floored to whole pages, to the start of a picture
+/// that would end inside (`whole`), and within the `keyed` pages the pass
+/// keys. The runtime keeps none unasked: where a state is kept is
 /// the inferlet's (and its policy's) to say.
 pub(crate) fn checkpoint_rows(
     asked: &[u32],
     rows: std::ops::Range<u64>,
     page_size: u32,
     keyed: usize,
+    whole: impl Fn(u64) -> u64,
 ) -> Vec<u64> {
     let page = u64::from(page_size.max(1));
     let mut at: Vec<u64> = asked
         .iter()
-        .map(|&row| u64::from(row) / page * page)
+        .map(|&row| whole(u64::from(row) / page * page))
         .filter(|&row| rows.start < row && row <= rows.end && row / page <= keyed as u64)
         .collect();
     at.sort_unstable();

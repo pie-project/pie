@@ -460,9 +460,16 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
 
     let lora_program = lora_program_of(ctx, &fwd)?;
     // A decode lane whose KV is its tokens' alone asks the engine what it
-    // wrote, so its slots are logged.
-    let plain_decode =
-        !reads_each_other && switched.plain() && plain_decode(&req, lora_program, fire_wide_mask);
+    // wrote, so its slots are logged. Past media that moved its positions
+    // the program states them, which no key would say.
+    let moved = pass_lanes
+        .places
+        .iter()
+        .any(|place| !place.spans.is_empty());
+    let plain_decode = !moved
+        && !reads_each_other
+        && switched.plain()
+        && plain_decode(&req, lora_program, fire_wide_mask);
     let mut parts = Vec::with_capacity(group_sets.len());
     for ((((((set, (log_seq, log_pages, boundary)), lease), kvtxn), (_, lanes)), &stated), &end) in
         group_sets

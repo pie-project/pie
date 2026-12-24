@@ -37,7 +37,7 @@ use crate::store::rs::{RsExport, RsGeometry, RsSlotId, RsUnits};
 
 pub(crate) mod maintenance;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Names are file names here, written out in hex.
 pub(crate) const MAX_NAME_BYTES: usize = 100;
 /// Pages read or written at a time: each passes through host slots of the
@@ -166,7 +166,7 @@ struct Manifest {
     page_len: u64,
     folded: u64,
     prompt_pages: u64,
-    logged: Vec<u32>,
+    logged: crate::store::kv::hash::Rows,
     /// Each page's key, where sealed.
     pages: Vec<Option<String>>,
     /// Each page's file under `pages/`, which holds what `kv/` links.
@@ -1700,7 +1700,7 @@ mod tests {
             page_len: 0,
             folded: 0,
             prompt_pages: 0,
-            logged: Vec::new(),
+            logged: crate::store::kv::hash::Rows::default(),
             pages: Vec::new(),
             files: Vec::new(),
             state: None,
