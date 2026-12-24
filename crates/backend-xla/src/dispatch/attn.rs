@@ -482,7 +482,7 @@ impl Run<'_> {
                         log_floor,
                         log_alpha,
                     }),
-                lse: None,
+                lse,
             } if self.is_decode_plan(*plan) => {
                 let pool = *self.pool(*cache);
                 let call = attn::rel::decode_rel(
@@ -498,6 +498,7 @@ impl Run<'_> {
                     *head_dim,
                     *sm_scale,
                     self.tensor(*o),
+                    lse.map(|lse| self.tensor(lse)),
                 )?;
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
@@ -524,7 +525,7 @@ impl Run<'_> {
                         log_floor,
                         log_alpha,
                     }),
-                lse: None,
+                lse,
             } => {
                 let pool = *self.pool(*cache);
                 let call = attn::rel::prefill_rel(
@@ -542,6 +543,7 @@ impl Run<'_> {
                     *kv_heads,
                     *sm_scale,
                     self.tensor(*o),
+                    lse.map(|lse| self.tensor(lse)),
                 )?;
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }

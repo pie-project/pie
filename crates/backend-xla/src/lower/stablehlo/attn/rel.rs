@@ -24,7 +24,8 @@ pub struct RelBias<T> {
 }
 
 /// Causal paged attention with the relative bias; the fire's custom mask is
-/// not read (as on CUDA).
+/// not read (as on CUDA). `lse`: where each row's log-sum-exp of its biased,
+/// scaled logits lands, as a plain decode's.
 pub fn decode_rel<T: Stored>(
     q: T,
     plan: &DecodePlan<T>,
@@ -33,6 +34,7 @@ pub fn decode_rel<T: Stored>(
     head_dim: u32,
     sm_scale: f32,
     o: T,
+    lse: Option<T>,
 ) -> Result<Paged<T>, Error> {
     let call = rel_call(
         "attn.decode",
@@ -43,6 +45,7 @@ pub fn decode_rel<T: Stored>(
         head_dim,
         sm_scale,
         o,
+        lse,
         Walk::PerRow,
     );
     Ok(call)
@@ -58,6 +61,7 @@ pub fn prefill_rel<T: Stored>(
     kv_heads: u32,
     sm_scale: f32,
     o: T,
+    lse: Option<T>,
 ) -> Result<Paged<T>, Error> {
     const OP: &str = "attn.prefill";
     kv_heads_agree(OP, pool, head_dim, kv_heads)?;
@@ -70,6 +74,7 @@ pub fn prefill_rel<T: Stored>(
         head_dim,
         sm_scale,
         o,
+        lse,
         Walk::Auto,
     );
     Ok(call)
@@ -84,6 +89,7 @@ fn rel_call<T>(
     head_dim: u32,
     sm_scale: f32,
     o: T,
+    lse: Option<T>,
     walk: Walk,
 ) -> Paged<T> {
     Paged {
@@ -96,7 +102,7 @@ fn rel_call<T>(
         head_dim,
         sm_scale,
         o,
-        lse: None,
+        lse,
         walk,
         selection: None,
         rel: Some((rel.bias, rel.extent, rel.log_floor, rel.log_alpha)),

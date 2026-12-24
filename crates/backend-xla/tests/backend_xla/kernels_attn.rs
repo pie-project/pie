@@ -913,3 +913,74 @@ fn a_padded_kv_row_s_padding_is_written_as_zeros_and_never_read() {
         );
     }
 }
+
+/// A windowed decode under a relative bias (Inkling 2's) returns its
+/// log-sum-exp: each row's over its biased, scaled logits, as the host's.
+#[test]
+fn a_relative_bias_decode_returns_its_lse() {
+    let mut rng = Rng(17);
+    let (qh, kvh, d, extent, window) = (4usize, 2usize, 32usize, 8usize, 6u32);
+    let pool = Pool::new(&mut rng, 4, kvh, d, 6, vec![vec![3, 1, 4], vec![0, 5]], 3);
+    let fire = Fire::plain(&[(0, 9), (1, 3)]);
+    let rows = fire.positions.len();
+    let q = rng.bf16s(rows * qh * d, 1.0);
+    let table: Vec<f32> = (0..rows * qh * extent)
+        .map(|i| (i % 7) as f32 / 4.0 - 0.75)
+        .collect();
+    let scale = 1.0 / (d as f64).sqrt();
+    let mut b = Bench::new();
+    let kv = pool.bind(&mut b);
+    let plan = fire.decode(&mut b);
+    let qt = b.bf16(rows as u32, (qh * d) as u32, &q);
+    let bias = b.f32(rows as u32, (qh * extent) as u32, &table);
+    let o = b.zeros(Dtype::Bf16, rows as u32, (qh * d) as u32);
+    let lse = b.zeros(Dtype::F32, rows as u32, qh as u32);
+    if !b
+        .run(|ctx| {
+            let call = attn::rel::decode_rel(
+                qt,
+                &plan,
+                attn::rel::RelBias {
+                    bias,
+                    extent: extent as u32,
+                    log_floor: 0,
+                    log_alpha: 0.0,
+                },
+                Some(window),
+                d as u32,
+                scale as f32,
+                o,
+                Some(lse),
+            )?;
+            low::attend(ctx, call, kv)
+        })
+        .unwrap()
+    {
+        return;
+    }
+    // The `j`-th key a row reads is its window's `j`-th position.
+    let first = |r: usize| (fire.positions[r] + 1 - window as i32).max(0) as usize;
+    let (want, want_lse) = sdpa(
+        &q,
+        rows,
+        qh,
+        kvh,
+        d,
+        d,
+        &pool.keys,
+        &pool.values,
+        scale,
+        &|r| fire.admitted(&pool, r, window, true),
+        &|r, h, j| {
+            let distance = fire.positions[r] as usize - (first(r) + j);
+            if distance < extent {
+                f64::from(table[(r * qh + h) * extent + distance])
+            } else {
+                0.0
+            }
+        },
+        &unit,
+    );
+    check_rows(&b.read_f32(o), &want, qh * d, rows, 1e-3);
+    assert_close(&b.read_f32(lse), &want_lse, 1e-3, 1e-4);
+}
