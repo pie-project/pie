@@ -1,7 +1,7 @@
 //! `gather.segment_pool` on the first device against the host: each lane's
 //! first row, last row and mean, of bf16 and of f32 rows, 1 and 6 wide, a
 //! lane of no rows among them, the bounds a window's (rows of the fire
-//! past its first lanes').
+//! past its first lanes') and its seats' packed out of order.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::gather::rows::segment_pool;
@@ -17,10 +17,15 @@ fn a_lanes_rows_pool_to_its_first_last_or_mean() {
         eprintln!("not asked: no device");
         return;
     };
-    // The window's lanes: rows 2..5, none, 5..9 of the fire.
-    let csr = [2i32, 5, 5, 9];
-    let lanes = csr.len() - 1;
-    let bounds = Tensor::new(gpu.up_i32(&csr), csr.len() as u32, 1, Dtype::I32);
+    // The window's lanes: rows 6..9, none, 2..6 of the fire.
+    let seats = [[6i32, 9], [9, 9], [2, 6]];
+    let lanes = seats.len();
+    let bounds = Tensor::new(
+        gpu.up_i32(seats.as_flattened()),
+        lanes as u32,
+        2,
+        Dtype::I32,
+    );
     for width in [1usize, 6] {
         let values = noise(width as u64, ROWS * width);
         let (bf, rounded) = gpu.up(&values);
@@ -29,7 +34,7 @@ fn a_lanes_rows_pool_to_its_first_last_or_mean() {
             for pooling in 0u32..3 {
                 let mut want = vec![0.0f64; lanes * width];
                 for lane in 0..lanes {
-                    let (lo, hi) = (csr[lane] as usize, csr[lane + 1] as usize);
+                    let [lo, hi] = seats[lane].map(|row| row as usize);
                     if hi == lo {
                         continue;
                     }

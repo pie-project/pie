@@ -45,19 +45,22 @@ fn a_segment_pool_answers_the_host_reference() {
         Tensor::new(handle, rows as u32, cols as u32, dtype)
     };
 
-    let mut bounds = vec![0usize];
-    for rows in LANES {
-        bounds.push(bounds.last().unwrap() + rows);
-    }
-    let rows = *bounds.last().unwrap();
+    // The seats' rows packed last seat first.
+    let rows: usize = LANES.iter().sum();
+    let mut end = rows;
+    let firsts = LANES.map(|rows| {
+        end -= rows;
+        end
+    });
     // Exact in bf16, so both dtypes pool the same numbers.
     let x: Vec<f32> = (0..rows * WIDTH)
         .map(|i| (i * 37 % 255) as f32 / 64.0 - 2.0)
         .collect();
-    let csr_bytes: Vec<u8> = (bounds.iter())
-        .flat_map(|&n| (n as i32).to_le_bytes())
+    let seats: Vec<u8> = (firsts.iter().zip(LANES))
+        .flat_map(|(&first, rows)| [first, first + rows])
+        .flat_map(|n| (n as i32).to_le_bytes())
         .collect();
-    let csr = bound(&csr_bytes, bounds.len(), 1, Dtype::I32);
+    let bounds = bound(&seats, LANES.len(), 2, Dtype::I32);
     let f32s: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bf16s: Vec<u8> = (x.iter())
         .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
@@ -74,7 +77,7 @@ fn a_segment_pool_answers_the_host_reference() {
         for pooling in [Pooling::First, Pooling::Last, Pooling::Mean] {
             let frame = device.frame().expect("a frame");
             let sink = Sink::new(&device, &frame, &pipelines, &handles);
-            gather::segment_pool(&sink, source, csr, pooling.code(), y).expect("it launches");
+            gather::segment_pool(&sink, source, bounds, pooling.code(), y).expect("it launches");
             frame.commit().expect("the frame lands");
             let got: Vec<f32> = (handles.read(y.buf, bytes as u64).expect("read back"))
                 .as_chunks::<4>()
@@ -83,7 +86,7 @@ fn a_segment_pool_answers_the_host_reference() {
                 .map(|b| f32::from_le_bytes(*b))
                 .collect();
             for (lane, got) in got.as_chunks::<WIDTH>().0.iter().enumerate() {
-                let want = reference(&x, bounds[lane], LANES[lane], pooling);
+                let want = reference(&x, firsts[lane], LANES[lane], pooling);
                 assert!(
                     got.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 1e-6),
                     "{:?} {pooling:?} of lane {lane}",

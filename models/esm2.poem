@@ -8,8 +8,8 @@
 # `token_dropout`, its embeddings are rescaled by each lane's masked share
 # (`drop_masked`).
 #
-# It runs on CUDA and the CPU alone: that share is a `gather.segment_pool`,
-# which Metal, wgpu, Vulkan, XLA and ROCm refuse by name, having no kernel.
+# It runs on neither XLA nor ROCm: that share is a `gather.segment_pool`,
+# which both refuse by name, having no kernel.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection of the encoder; `table` the token table and

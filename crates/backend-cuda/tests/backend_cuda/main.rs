@@ -67,6 +67,7 @@ mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
 mod a_kv_less_lane_starts_no_record_its_slot_names;
+mod a_lane_s_pool_is_its_own_whatever_order_its_groups_are_seated_in;
 mod a_lane_embeds_tokens_beside_its_clip;
 mod a_lane_past_another_classs_rows_reads_out_its_own;
 mod a_lane_reads_no_slot_its_set_has_not_written;

@@ -395,13 +395,13 @@ pub fn pool_rows(ctx: &Ctx<'_>, x: Tensor, side: u32, y: Tensor) -> Result<(), E
     )
 }
 
-/// One f32 row a lane of `x`'s rows, the segments the i32 `csr` (`[lanes +
-/// 1]`, rows of `x`) bounds: the first (`pooling` 0), the last (1) or their
-/// mean (2); zeros for a lane of none.
+/// One f32 row a lane of `x`'s rows, those the i32 `bounds` (`[lanes, 2]`)
+/// states for its seat, `[first, end)`: the first (`pooling` 0), the last (1)
+/// or their mean (2); zeros for a lane of none.
 pub fn segment_pool(
     ctx: &Ctx<'_>,
     x: Tensor,
-    csr: Tensor,
+    bounds: Tensor,
     pooling: u32,
     y: Tensor,
 ) -> Result<(), Error> {
@@ -410,26 +410,27 @@ pub fn segment_pool(
         Bf16 => "gather_rows_segment_pool_bf16",
         F32 => "gather_rows_segment_pool_f32",
     });
-    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+    if bounds.dtype != Dtype::I32
+        || bounds.width != 2
+        || y.dtype != Dtype::F32
+        || y.width != x.width
+    {
         return Err(refuse(
             OP,
             format!(
-                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
-                 {} columns of {:?}",
-                x.width, csr.dtype, y.width, y.dtype
+                "a pair of i32 bounds a lane pools {} columns to as many f32 ones, and these are \
+                 {} of {:?} and {} columns of {:?}",
+                x.width, bounds.width, bounds.dtype, y.width, y.dtype
             ),
         ));
     }
-    let lanes = u64::from(csr.rows) * u64::from(csr.width);
-    let lanes = u32::try_from(lanes.saturating_sub(1))
-        .unwrap_or(0)
-        .min(y.rows);
+    let lanes = bounds.rows.min(y.rows);
     nonzero(OP, "lanes", lanes)?;
     ctx.fire(
         Fire::at(ROWS, entry).apply(grid(OP, x.width, lanes)?),
         &[
             x.arg(),
-            csr.arg(),
+            bounds.arg(),
             y.arg_mut(),
             stated(OP, x.width)?.arg(),
             stated(OP, x.rows)?.arg(),

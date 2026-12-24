@@ -397,6 +397,7 @@ struct SeatAt {
 pub struct PackingFire<'a> {
     pub group_indptr: &'a [i32],
     pub lane_indptr: &'a [i32],
+    pub lane_bounds: &'a [[i32; 2]],
     pub permutation: &'a [i32],
 }
 
@@ -404,6 +405,7 @@ pub struct PackingFire<'a> {
 pub struct PackingHandles {
     pub group_indptr: Tensor,
     pub lane_indptr: Tensor,
+    pub lane_bounds: Tensor,
     pub permutation: Tensor,
 }
 
@@ -411,6 +413,7 @@ pub struct PackingHandles {
 struct PackingAt {
     group_indptr: u64,
     lane_indptr: u64,
+    lane_bounds: u64,
     permutation: u64,
 }
 
@@ -1409,6 +1412,7 @@ impl Inputs {
             .map(|_| PackingAt {
                 group_indptr: take((lanes + 1) * 4),
                 lane_indptr: take((lanes + 1) * 4),
+                lane_bounds: take(lanes * 8),
                 permutation: take(rows * 4),
             })
             .collect();
@@ -1887,6 +1891,13 @@ impl Inputs {
                     lane_table.resize(table_lanes as usize + 1, last);
                     put(offset, bytes_of(&lane_table), what)?;
                 }
+                let mut bounds = packing.lane_bounds.to_vec();
+                bounds.resize(table_lanes as usize, [0; 2]);
+                put(
+                    at.lane_bounds,
+                    bytes_of(bounds.as_flattened()),
+                    "staged lane bounds by seat",
+                )?;
                 row_table.clear();
                 row_table.extend_from_slice(packing.permutation);
                 row_table.resize(rows as usize, -1);
@@ -2377,10 +2388,12 @@ impl Inputs {
             for at in &packing_places {
                 copy(at.group_indptr, (table_lanes as usize + 1) * 4)?;
                 copy(at.lane_indptr, (table_lanes as usize + 1) * 4)?;
+                copy(at.lane_bounds, table_lanes as usize * 8)?;
                 copy(at.permutation, rows as usize * 4)?;
                 packings.push(PackingHandles {
                     group_indptr: i32s(base + at.group_indptr, table_lanes + 1),
                     lane_indptr: i32s(base + at.lane_indptr, table_lanes + 1),
+                    lane_bounds: Tensor::new(base + at.lane_bounds, table_lanes, 2, Dtype::I32),
                     permutation: i32s(base + at.permutation, rows),
                 });
             }

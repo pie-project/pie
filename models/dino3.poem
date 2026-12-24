@@ -124,7 +124,7 @@ def dinov3_encoder(c, n_layers):
         at, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
         is_patch = gh.ge(1.0)
         lane_hw = ops.gather.rows(
-            ops.gather.segment_pool(gh * gw, arm.lane_indptr(), "first"),
+            ops.gather.segment_pool(ops.gather.pack_rows(gh * gw, g.perm), g.csr, "first"),
             arm.request_of_token(),
         )
         prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
