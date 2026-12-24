@@ -759,15 +759,7 @@ impl Shell {
         };
         poem_exec::admit(&boot.trace, SERVES)?;
         let device = Context::bind()?;
-        if let Some(found) = crate::dispatch::unserved(&device, &boot.trace)? {
-            let why = found.why;
-            if !found.some_served {
-                return Err(why.into());
-            }
-            tracing::warn!(
-                "{why}: a request whose reading needs it fails, the model's others are served"
-            );
-        }
+        crate::dispatch::admit(&device, &boot.trace)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
