@@ -4,16 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::key::{Hash256, cache_domain};
 
-/// The model, independent of how it is served: not its quantization, its
-/// tensor parallelism, its page size or its engine. Two workers whose
-/// identities are equal compute state with the same meaning.
+/// The model, independent of how it is served: not its tensor parallelism,
+/// its page size or its engine. Two workers whose identities are equal
+/// compute state with the same meaning.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelIdentity {
     /// The package's model id, such as `qwen-3.5-0.8b`.
     pub model: String,
-    /// Which weights. Until artifacts carry a digest of their source weights
-    /// this is the package's model id: two workers of one model agree, and
-    /// nothing yet tells a fine-tune apart from its base.
+    /// Which weights: the digest of the artifact's manifest, so a fine-tune,
+    /// and another import of one release, is another model. The package's
+    /// model id where an artifact states no digests.
     pub weights: String,
     /// A digest of the tokenizer's objects: a different tokenizer gives the
     /// same text different tokens, and so different keys.
