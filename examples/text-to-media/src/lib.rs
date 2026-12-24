@@ -245,11 +245,19 @@ async fn main(input: Input) -> Result<Output> {
     let images = prompts.len();
     let template = template_of(&input)?;
     // A model stating what a prompt makes of its inputs reads one in each of
-    // its tokenizers, by `template` or as the text alone.
+    // its tokenizers as given: a template is a `text` reading's alone.
     let stated = model::conditions()?;
     let made_by = template.clone().unwrap_or_default();
     let tokens = match (stated.is_empty(), template) {
-        (false, _) => None,
+        (false, None) => None,
+        (false, Some(template)) if template == PromptTemplate::default() => None,
+        (false, Some(_)) => {
+            return Err(
+                "this model states its conditions, each reading the prompt as given: pass no \
+                 `template` or `prompt_format` but the text alone"
+                    .into(),
+            );
+        }
         (true, Some(template)) => Some(reader(template)),
         (true, None) => {
             return Err(
@@ -375,7 +383,7 @@ async fn main(input: Input) -> Result<Output> {
         None => {
             let inputs: Vec<&model::InputDecl> =
                 context.inputs.iter().chain(&latents.inputs).collect();
-            conditioned(&pipe, &stated, &inputs, &made_by, &texts, &mut trace)?
+            conditioned(&pipe, &stated, &inputs, &texts, &mut trace)?
         }
     };
     let uncond = cfg.then(|| encoded.pop()).flatten();

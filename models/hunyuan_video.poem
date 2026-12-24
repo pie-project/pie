@@ -14,8 +14,8 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
-load("./lib/text_encoders.poem", "clip_encoder")
+load("./lib/sizes.poem", "published", "sized")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 
@@ -212,9 +212,18 @@ def denoiser(c):
         lanes_txt, lanes_vid = lanes.on(text), lanes.on(~text)
         pos_vid = positions.on(~text)
 
-        pooled_txt = txt_in.input("pooled_text", dtype.bf16, "lane", c.text_dim)
+        # The refiner's pooled text: the mean of a prompt's own rows, before
+        # their projection, its pads masked (Tencent-Hunyuan/HunyuanVideo@4eda9cb4
+        # hyvideo/modules/token_refiner.py:222-229): here the rows of its
+        # lane, read unpadded.
+        context = txt_in.input("context", dtype.bf16, "row", c.text_dim)
+        pooled_txt = ops.gather.segment_pool(
+            ops.gather.pack_rows(context, txt_in.row_permutation()),
+            txt_in.lane_indptr(),
+            "mean",
+        ).cast(dtype.bf16)
         ref_c = ops.elemwise.silu(ops.elemwise.add(s.ref_t_embed(t_sin.on(text)), s.ref_vec_embed(pooled_txt)))
-        txt = s.context_proj(txt_in.input("context", dtype.bf16, "row", c.text_dim))
+        txt = s.context_proj(context)
         for rb in s.refiner:
             txt = rb(txt, ref_c, lanes_txt, txt_g)
 
@@ -399,10 +408,13 @@ def hunyuan_video(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    # A prompt is Llama's rows in its format's template, the template's own
+    # cut, and CLIP-L's pooled at its end of text over the prompt as given,
+    # cut or padded to 77 (hyvideo/text_encoder/__init__.py:248-249, :174).
     return program(
         s,
         forward,
-        meta = {
+        meta = published(c, {
             # Its release cuts the templated prompt at 256 tokens past the
             # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
             # pipeline_hunyuan_video.py:80, :206, :231-241) and pads it out,
@@ -427,7 +439,14 @@ def hunyuan_video(c, kv = dtype.bf16):
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "embedded" if c.guidance_embeds else "cfg",
             },
-        },
+            # Its release's defaults: its steps and its embedded guidance
+            # (hyvideo/config.py:266-269, :343-346); its unembedded
+            # `cfg_scale` is 1, no negative (:340).
+            "sampling": {"steps": c.steps, "guidance": 6.0},
+            "conditions": [
+                {"input": "pooled", "blocks": [[encoding("clip", "tokenizer_2", c.clip_max_pos, rows = "end")]]},
+            ],
+        }),
     )
 
 def latents_read(c):
@@ -492,11 +511,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"13b": "hunyuan_video"}
+
 def config(size = "13b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("HunyuanVideo", SIZES, size, overrides = overrides)
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "13b", kv_dtype = None, **overrides):
     """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows
