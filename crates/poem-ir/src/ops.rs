@@ -64,6 +64,13 @@ impl Operation {
         Self::vocabulary().any(|op| op == name)
     }
 
+    /// Whether the op looks a row's request up by its lane in the fire
+    /// ([`Attn::reads_fire_lanes`]): no gathered copy carries it.
+    #[must_use]
+    pub fn reads_fire_lanes(&self) -> bool {
+        matches!(self, Self::Attn(op) if op.reads_fire_lanes())
+    }
+
     fn operands(&self) -> &dyn Operands {
         match self {
             Self::Attn(op) => op,

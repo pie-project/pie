@@ -335,7 +335,12 @@ pub enum Attn {
         entries: ValueId,
     },
     /// Where the rows close entries of a pool compressing `ratio` positions
-    /// each.
+    /// each. `boundary_req` holds each row's lane in the fire (its
+    /// `request_of_token`), whichever window the row runs in, and every
+    /// reader of it (`attn.pool_kv_append`, `attn.pool_gather`,
+    /// `attn.index_block_mean`) looks that lane up in the whole fire's page
+    /// tables. A row that closes no entry has `boundary_pos` -1, and no
+    /// reader looks its request up.
     PoolBoundary {
         #[input(I32)]
         positions: ValueId,
@@ -454,6 +459,44 @@ pub enum Attn {
         #[output]
         o: ValueId,
     },
+}
+
+impl Attn {
+    /// Whether the op names a row's request by its lane in the fire and
+    /// looks it up in the whole fire's tables (`request_of_token`, or a
+    /// table made of it: `attn.pool_boundary`'s `boundary_req`). A gathered
+    /// copy numbers its seats itself, so such an op cannot run over one.
+    /// Every variant is listed, so a new one is classified on purpose.
+    #[must_use]
+    pub const fn reads_fire_lanes(&self) -> bool {
+        match self {
+            Self::PoolBoundary { .. }
+            | Self::PoolGather { .. }
+            | Self::IndexBlockMean { .. }
+            | Self::PoolKvAppend { .. }
+            | Self::PoolLse { .. }
+            | Self::KvEnds { .. }
+            | Self::WindowSink { .. } => true,
+            Self::Plan { .. }
+            | Self::Paged { .. }
+            | Self::Dense { .. }
+            | Self::Ragged { .. }
+            | Self::Voxel { .. }
+            | Self::Channel { .. }
+            | Self::RelPos { .. }
+            | Self::ScoreCapture { .. }
+            | Self::ScorePages { .. }
+            | Self::KvAppend { .. }
+            | Self::MlaPlan { .. }
+            | Self::MlaAbsorbQ { .. }
+            | Self::MlaAbsorbOut { .. }
+            | Self::MlaKvAppend { .. }
+            | Self::MlaPaged { .. }
+            | Self::IndexTopk { .. }
+            | Self::PoolStateWrite { .. }
+            | Self::ReplayFloor { .. } => false,
+        }
+    }
 }
 
 /// The blocks a selection reads, `ratio` keys each: one run every head

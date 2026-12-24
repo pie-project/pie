@@ -2509,6 +2509,16 @@ impl<'c> Run<'c> {
         self.cut(id, self.whole(id))
     }
 
+    /// Each row's lane in the fire (`request_of_token`'s table), cut as
+    /// `rows` is: row for row beside it, walked or captured. `None` where
+    /// the region reads gathered seats.
+    pub(crate) fn lanes_of_rows(&self, rows: ValueId) -> Option<Tensor> {
+        if self.window().gathered.is_some() {
+            return None;
+        }
+        Some(self.cut(rows, self.fire.lane_of_row))
+    }
+
     pub(crate) fn resolvable(&self, id: ValueId) -> bool {
         let at = id.0 as usize;
         match self.values.get(at).map(|decl| &decl.def) {
