@@ -397,7 +397,8 @@ mod tests {
                 "BatchPrefillWithPagedKVCacheKernel",
                 "pie_fa2_prefill_paged",
             ),
-            prefill_ragged_symbol(OP, &prefill, RaggedArm::Full, false).expect("a ragged prefill"),
+            prefill_ragged_symbol(OP, &prefill, prefill.head_dim, RaggedArm::Full, false)
+                .expect("a ragged prefill"),
         ];
         let listed: &[(&str, &[&str])] = &[
             (

@@ -24,6 +24,15 @@ const SCHEDULE_BLOCK: u32 = 1024;
 
 const HEAD_DIMS: [u32; 3] = [64, 128, 256];
 
+/// The width of the tile a `head_dim`-wide head runs in on the tensor-core
+/// kernel: the next stamped, its columns loaded eight at a time. None where
+/// the scalar kernel runs it.
+fn tile_dim(head_dim: u32) -> Option<u32> {
+    HEAD_DIMS
+        .into_iter()
+        .find(|&tile| head_dim <= tile && head_dim > 0 && head_dim.is_multiple_of(8))
+}
+
 const MAX_GENERAL_HEAD_DIM: u32 = 512;
 
 const GENERAL_WARPS: u32 = 4;
@@ -90,7 +99,7 @@ pub(crate) fn schedule_bytes(rows: u32, groups: u32, group_size: u32, head_dim: 
 
 /// The named slabs a ragged attention over `rows` query rows, its tables
 /// spelling at most `groups` groups, lays, each a region: its schedule
-/// ([`SCHEDULE`], [`schedule_bytes`]).
+/// ([`SCHEDULE`], [`schedule_bytes`]), where the tensor-core kernel runs it.
 #[must_use]
 pub(crate) fn stated_scratch(
     rows: u32,
@@ -98,7 +107,9 @@ pub(crate) fn stated_scratch(
     group_size: u32,
     head_dim: u32,
 ) -> Vec<(&'static str, u64)> {
-    vec![(SCHEDULE, schedule_bytes(rows, groups, group_size, head_dim))]
+    (tile_dim(head_dim).into_iter())
+        .map(|tile| (SCHEDULE, schedule_bytes(rows, groups, group_size, tile)))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -199,13 +210,14 @@ pub fn ragged(
         q_indptr
     };
     let groups = kv::lanes_of(OP, shorter)?;
-    if !HEAD_DIMS.contains(&head_dim) {
+    let Some(tile_dim) = tile_dim(head_dim) else {
         if half {
             return Err(refuse(
                 OP,
                 format!(
-                    "f16 rows are stamped at head widths {HEAD_DIMS:?} alone; this head is \
-                     {head_dim} wide"
+                    "f16 rows run on the tensor-core kernel alone, at heads a multiple of 8 wide \
+                     up to {}; this head is {head_dim} wide",
+                    HEAD_DIMS[HEAD_DIMS.len() - 1]
                 ),
             ));
         }
@@ -224,11 +236,11 @@ pub fn ragged(
             mask,
             o,
         );
-    }
+    };
     let rows = count(OP, "the query rows this attention answers", q.rows)?;
     let group_size = num_q_heads / num_kv_heads;
 
-    let padded = padded_work_items(q.rows, groups.unsigned_abs(), group_size, head_dim);
+    let padded = padded_work_items(q.rows, groups.unsigned_abs(), group_size, tile_dim);
     let padded_u32 = u32::try_from(padded)
         .ok()
         .filter(|&n| n <= i32::MAX as u32)
@@ -248,7 +260,7 @@ pub fn ragged(
         q.rows,
         groups.unsigned_abs(),
         group_size,
-        head_dim,
+        tile_dim,
     ));
     debug_assert!(tables.bytes >= Tables::lay(padded).bytes);
     let bytes = usize::try_from(tables.bytes).map_err(|_| {
@@ -268,7 +280,7 @@ pub fn ragged(
             groups.arg(),
             stated(OP, padded_u32)?.arg(),
             stated(OP, group_size)?.arg(),
-            stated(OP, cta_tile_q(head_dim))?.arg(),
+            stated(OP, cta_tile_q(tile_dim))?.arg(),
             KV_CHUNK_SENTINEL.arg(),
             ArgValue::Ptr(slab + tables.request_indices),
             ArgValue::Ptr(slab + tables.qo_tile_indices),
@@ -319,7 +331,8 @@ pub fn ragged(
     })?;
     let point = |arm: RaggedArm| RaggedPoint {
         head_dim,
-        cta_tile_q: cta_tile_q(head_dim),
+        tile_dim,
+        cta_tile_q: cta_tile_q(tile_dim),
         arm,
         padded_batch_size: padded_u32,
         num_kv_heads,
