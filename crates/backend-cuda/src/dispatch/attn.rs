@@ -2069,6 +2069,16 @@ impl Run<'_> {
                 selection: None,
                 top_k: None,
             } => {
+                // Each row reads its request's entries against the whole
+                // fire's tables: `request_of_token` names a row's fire lane,
+                // wherever the window starts.
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
+                let pool = self.pool_whole(*entries).ok_or_else(|| {
+                    crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_lse",
+                        detail: "a pool over gathered seats".to_string(),
+                    }
+                })?;
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -2093,7 +2103,7 @@ impl Run<'_> {
                             ],
                             crate::plugins::PrimitiveMeta {
                                 kv_cache: Some(*entries),
-                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                kv_pool_mode: crate::plugins::KvPoolMode::Whole,
                                 live_rows: o_t.rows,
                                 ..Default::default()
                             },
@@ -2109,7 +2119,7 @@ impl Run<'_> {
                         self.tensor(*q),
                         self.tensor(*positions),
                         self.tensor(*request_of_token),
-                        &self.pool(*entries),
+                        &pool,
                         *ratio,
                         *heads,
                         *head_dim,
@@ -2151,6 +2161,16 @@ impl Run<'_> {
                 o,
                 lse,
             } => {
+                // Each row reads its request's entries against the whole
+                // fire's tables: `request_of_token` names a row's fire lane,
+                // wherever the window starts.
+                #[cfg_attr(not(feature = "rocm"), allow(unused_variables))]
+                let pool = self.pool_whole(*entries).ok_or_else(|| {
+                    crate::kernels_cuda::Error::Backend {
+                        op: "attn.pool_lse",
+                        detail: "a pool over gathered seats".to_string(),
+                    }
+                })?;
                 #[cfg(feature = "device")]
                 {
                     let o_t = self.tensor(*o);
@@ -2175,7 +2195,7 @@ impl Run<'_> {
                             ],
                             crate::plugins::PrimitiveMeta {
                                 kv_cache: Some(*entries),
-                                kv_pool_mode: crate::plugins::KvPoolMode::Windowed,
+                                kv_pool_mode: crate::plugins::KvPoolMode::Whole,
                                 live_rows: o_t.rows,
                                 ..Default::default()
                             },
@@ -2192,7 +2212,7 @@ impl Run<'_> {
                         self.tensor(*positions),
                         self.tensor(*request_of_token),
                         self.tensor(*selection),
-                        &self.pool(*entries),
+                        &pool,
                         *ratio,
                         *top_k,
                         *heads,
