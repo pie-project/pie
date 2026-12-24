@@ -1167,3 +1167,82 @@ fn derive<T: Copy>(
         }
     }
 }
+
+/// Why a clip of `extent` a lane of `class` lays is refused by a conv of
+/// `trace` reflecting its pads: a side of the clip that conv reads (the box
+/// the grid rules making its grid from the fire's map the clip to) reflected
+/// as wide as its axis has no voxels to mirror ([`poem_ir::PadMode::refusal`]).
+/// None where every reflecting conv the class runs mirrors its clip.
+#[must_use]
+pub fn reflect_refusal(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    extent: [u32; 3],
+) -> Option<String> {
+    use poem_ir::{Conv, Operation, PadMode};
+
+    let runs = |node: &poem_ir::Node| {
+        classes
+            .classes
+            .get(class)
+            .is_none_or(|class| class.words.iter().any(|&word| node.guard.holds(word)))
+    };
+    // The box a clip of `extent` is in `grid`: the rules making it from the
+    // fire's grid applied in turn; none where another op made it or a rule
+    // maps the clip to nothing.
+    let boxed = |grid: ValueId| -> Option<[u32; 3]> {
+        let mut rules = Vec::new();
+        let mut at = grid;
+        while !matches!(
+            trace.values.get(at.0 as usize)?.def,
+            Def::Input(RuntimeInput::Grid)
+        ) {
+            let (from, rule) = trace.nodes.iter().find_map(|node| match &node.op {
+                Operation::Conv(Conv::Grid { grid, rule, y }) if *y == at => Some((*grid, *rule)),
+                _ => None,
+            })?;
+            rules.push(rule);
+            at = from;
+            if rules.len() > trace.values.len() {
+                return None;
+            }
+        }
+        rules
+            .iter()
+            .rev()
+            .try_fold(extent, |e, rule| rule.out_extent(e))
+    };
+    trace
+        .nodes
+        .iter()
+        .filter(|node| runs(node))
+        .find_map(|node| {
+            let Operation::Conv(Conv::Conv3d {
+                grid,
+                pad,
+                pad_back,
+                causal_t,
+                pad_mode,
+                ..
+            }) = &node.op
+            else {
+                return None;
+            };
+            if !pad_mode.contains(&PadMode::Reflect) {
+                return None;
+            }
+            let read = boxed(*grid)?;
+            let why = PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, read)?;
+            let side = |e: [u32; 3]| format!("{}x{}x{}", e[0], e[1], e[2]);
+            Some(if read == extent {
+                format!("a {} clip: {why}", side(extent))
+            } else {
+                format!(
+                    "a {} clip, {} where that conv reads it: {why}",
+                    side(extent),
+                    side(read)
+                )
+            })
+        })
+}
