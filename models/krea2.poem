@@ -4,9 +4,10 @@
 # (`layerwise` and `refiner` blocks), a Qwen3-VL 4B text encoder read at its
 # taps, and a 16-channel RMSNorm VAE. Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
-# under (a static exponential shift `c.mu`, a shift of `e^mu`). Its DiT's and
-# text encoder's projections and table are the group `proj`, held at the
-# deployment's precision; the VAE states its own dtypes. Read from
+# under (a static exponential shift `c.mu`, a shift of `e^mu`). Its DiT
+# blocks' attention projections, gates and MLPs are the group `blocks`, the
+# rest of its DiT's and its text encoder's projections and table `proj`; the
+# VAE states its own dtypes. Read from
 # Comfy-Org's single file, bare or prefixed (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "copy", "gate_sigmoid_mul", "gated_residual_add", "modulate", "residual_add", "sinusoid")
@@ -143,15 +144,15 @@ def dit_block(c):
     s = struct(
         mod_lin = weight([6 * dim], dtype.f32),
         prenorm = rmsnorm(dim, dtype.f32, eps = c.eps, plus_one = True),
-        wq = linear(dim, dim, group = "proj"),
-        wk = linear(dim, kv_w, group = "proj"),
-        wv = linear(dim, kv_w, group = "proj"),
+        wq = linear(dim, dim, group = "blocks"),
+        wk = linear(dim, kv_w, group = "blocks"),
+        wv = linear(dim, kv_w, group = "blocks"),
         q_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, dtype.f32, eps = c.eps, plus_one = True),
-        gate = linear(dim, dim, group = "proj"),
-        wo = linear(dim, dim, group = "proj"),
+        gate = linear(dim, dim, group = "blocks"),
+        wo = linear(dim, dim, group = "blocks"),
         postnorm = rmsnorm(dim, dtype.f32, eps = c.eps, plus_one = True),
-        mlp = swiglu(dim, c.inter, group = "proj"),
+        mlp = swiglu(dim, c.inter, group = "blocks"),
     )
 
     def forward(s, x, tproj, lanes, positions, attention):
@@ -408,9 +409,18 @@ def krea2(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    # Imported to a target, the DiT blocks' attention projections, gates and
+    # SwiGLU MLPs are held at it; the TextFusion blocks, the shared timestep
+    # modulation, the input, timestep and output projections, the Qwen3-VL
+    # text encoder and the VAE stay wide. Krea publishes no quantized export
+    # of Krea-2: the set is ours, the usual one.
+    def precisions(target):
+        return {"proj": compute(target)}
+
     return program(
         s,
         forward,
+        precisions = precisions,
         # Over an MXFP8 release, MXFP8 activations in blocks of 32.
         acts = [dtype.mxfp8a8g32],
         meta = published(c, {
