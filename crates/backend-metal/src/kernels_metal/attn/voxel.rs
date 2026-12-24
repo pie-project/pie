@@ -13,14 +13,15 @@ const THREADS: u32 = 128;
 
 fn stamp(channels: u32) -> Result<&'static str, Error> {
     match channels {
-        1..=256 => Ok("256"),
-        257..=512 => Ok("512"),
-        513..=1024 => Ok("1024"),
+        1..=256 => Ok("voxel_attention_bfloat16_c_256"),
+        257..=512 => Ok("voxel_attention_bfloat16_c_512"),
+        513..=1024 => Ok("voxel_attention_bfloat16_c_1024"),
+        1025..=1152 => Ok("voxel_attention_bfloat16_c_1152"),
         other => Err(refuse(
             OP,
             format!(
-                "no point is stamped for a {other}-wide head; this plane holds 256, 512 \
-                 and 1024, which is every VAE mid block under study"
+                "no point is stamped for a {other}-wide head; this plane holds heads of \
+                 1 to 1152"
             ),
         )),
     }
@@ -102,12 +103,7 @@ pub fn attention(
             ],
         );
     }
-    let width = stamp(channels)?;
-    let entry = match width {
-        "256" => "voxel_attention_bfloat16_c_256",
-        "512" => "voxel_attention_bfloat16_c_512",
-        _ => "voxel_attention_bfloat16_c_1024",
-    };
+    let entry = stamp(channels)?;
     ctx.fire(
         Fire::at(FILE, entry).apply(Grid::of([q.rows * THREADS, 1, 1], [THREADS, 1, 1])),
         &[
