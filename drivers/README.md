@@ -122,6 +122,7 @@ template of its own.
 | `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling` | `driver = "inkling.wasm"` | |
 | `inkling2` | `driver = "inkling.wasm"` | |
+| `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
 | `kimi_k3(size=2p8t)` | `driver = "kimi.wasm"` | |
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |

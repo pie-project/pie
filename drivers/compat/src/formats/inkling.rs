@@ -4,13 +4,18 @@
 //! thinking effort, a number, is another ahead of the first message that is
 //! no system message, and the model's turn ends on
 //! `<|content_model_end_sampling|>`. The releases are two forms
-//! ([`Format`], a route's `args`).
+//! ([`Form`]), and a model's meta states where it differs from its form's:
+//! `efforts`, the numbers of the efforts by name; `default_effort`, the one
+//! of a request that states none; `identity`, a line that opens the first
+//! system message, or is one where a conversation has none, and
+//! `identity_word`, whose presence in that message leaves the line out; and
+//! `opens_answer`, whether the prompt opens the answer where thinking is off.
 
 pub mod demux;
 pub mod frame;
 
 use crate::args::Args;
-use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value, json};
 
@@ -29,7 +34,7 @@ pub const STOPS: [&str; 2] = [END_SAMPLING, "<|endoftext|>"];
 
 /// A release's form of the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
+pub enum Form {
     /// Inkling and Inkling-Small: the prompt ends on the model's
     /// `<|message_model|>`, and a past call's arguments are sorted by key
     /// throughout.
@@ -40,25 +45,99 @@ pub enum Format {
 }
 
 /// What a model's `format` names.
-const FORMATS: &[(&str, Format)] = &[("inkling", Format::Inkling), ("inkling2", Format::Inkling2)];
+const FORMATS: &[(&str, Form)] = &[("inkling", Form::Inkling), ("inkling2", Form::Inkling2)];
+
+/// The efforts by name, and the number Inkling and Inkling 2 write for each.
+const EFFORTS: [(&str, &str); 5] = [
+    ("minimal", "0.1"),
+    ("low", "0.2"),
+    ("medium", "0.7"),
+    ("high", "0.9"),
+    ("xhigh", "0.99"),
+];
+
+/// Where among [`EFFORTS`] the one of `name` is.
+fn place(name: &str) -> Result<usize, String> {
+    let place = EFFORTS.iter().position(|(known, _)| *known == name);
+    place.ok_or_else(|| {
+        let known = crate::args::one_of(&EFFORTS);
+        format!("the model states the effort {name:?}, and an effort is {known}")
+    })
+}
+
+/// What of its own turn the prompt opens for the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    Nothing,
+    /// Its `<|message_model|>`.
+    Message,
+    /// Its answer: a message of text.
+    Answer,
+}
+
+/// The template as a model states it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Format {
+    form: Form,
+    /// What each of [`EFFORTS`] is written as.
+    levels: [String; 5],
+    /// The effort of a request that states none, by its place.
+    default_effort: usize,
+    identity: Option<String>,
+    identity_word: Option<String>,
+    opens_answer: bool,
+}
 
 impl Format {
     /// The form the model's `format` names; what this driver does not read is
     /// refused by name.
     pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
         let args = Args::of("Inkling", model, args)?;
-        let format = args.format(FORMATS)?;
+        let mut format = Self {
+            form: args.format(FORMATS)?,
+            levels: EFFORTS.map(|(_, level)| level.into()),
+            default_effort: place("high")?,
+            identity: args.model_text("identity")?.map(String::from),
+            identity_word: args.model_text("identity_word")?.map(str::to_lowercase),
+            opens_answer: args.model_flag("opens_answer")?.unwrap_or(false),
+        };
+        for (name, level) in args.model_table("efforts")?.into_iter().flatten() {
+            if !level.as_f64().is_some_and(|n| (0.0..1.0).contains(&n)) {
+                return Err(format!(
+                    "the model's effort {name:?} is a number from 0 up to 1, not {level}"
+                ));
+            }
+            format.levels[place(name)?] = level.to_string();
+        }
+        if let Some(name) = args.model_text("default_effort")? {
+            format.default_effort = place(name)?;
+        }
         args.finish()?;
         Ok(format)
     }
 
-    /// Whether the prompt ends on the model's `<|message_model|>`.
-    pub fn cues(self) -> bool {
-        self == Self::Inkling
+    /// What the prompt for `req` ends on. A forced call is none of an
+    /// answer's text, so its messages are left to the model.
+    pub fn cue(&self, req: &ChatRequest) -> Cue {
+        let answered = req
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::Assistant);
+        if self.form == Form::Inkling {
+            Cue::Message
+        } else if self.opens_answer
+            && req.thinking == Thinking::Disabled
+            && !answered
+            && !req.forces_tool_call()
+        {
+            Cue::Answer
+        } else {
+            Cue::Nothing
+        }
     }
 
     /// The conversation and the cue.
-    pub fn write(self, req: &ChatRequest) -> Result<Pieces, String> {
+    pub fn write(&self, req: &ChatRequest) -> Result<Pieces, String> {
         if req.messages.iter().any(|m| !m.images.is_empty()) {
             return Err(
                 "the Inkling driver serves the language model, which takes no pictures".into(),
@@ -72,46 +151,80 @@ impl Format {
                 .control(END)
                 .close();
         }
+        let mut identity = self.identity.as_deref();
+        if !req.messages.iter().any(|m| m.role == Role::System)
+            && let Some(line) = identity.take()
+        {
+            message(&mut p, SYSTEM, "", TEXT, line);
+        }
         let mut stated = false;
         for m in &req.messages {
             if !stated && m.role != Role::System {
-                effort(&mut p, req);
+                self.effort(&mut p, req);
                 stated = true;
             }
             match m.role {
-                Role::System => message(&mut p, SYSTEM, "", TEXT, &m.content),
-                Role::User => message(&mut p, USER, "", TEXT, &m.content),
+                Role::System => match identity.take().filter(|_| !self.identified(&m.content)) {
+                    Some(line) if m.parts.len() > 1 => {
+                        message(&mut p, SYSTEM, "", TEXT, line);
+                        texts(&mut p, SYSTEM, "", m);
+                    }
+                    Some(line) if m.content.trim().is_empty() => {
+                        message(&mut p, SYSTEM, "", TEXT, line);
+                    }
+                    Some(line) => {
+                        let body = format!("{line}\n\n{}", m.content);
+                        message(&mut p, SYSTEM, "", TEXT, &body);
+                    }
+                    None => texts(&mut p, SYSTEM, "", m),
+                },
+                Role::User => texts(&mut p, USER, "", m),
                 Role::Tool => {
                     let name = m.tool_name.as_deref().unwrap_or_default();
-                    message(&mut p, TOOL, name, TEXT, &m.content);
+                    match self.form {
+                        Form::Inkling => message(&mut p, TOOL, name, TEXT, &m.content),
+                        Form::Inkling2 => texts(&mut p, TOOL, name, m),
+                    }
                 }
                 Role::Assistant => self.assistant(&mut p, m)?,
             }
         }
         if !stated {
-            effort(&mut p, req);
+            self.effort(&mut p, req);
         }
-        if self.cues() {
-            p.control(MODEL);
+        match self.cue(req) {
+            Cue::Nothing => {}
+            Cue::Message => {
+                p.control(MODEL);
+            }
+            Cue::Answer => {
+                p.control(MODEL).control(TEXT);
+            }
         }
         Ok(p)
+    }
+
+    /// Whether `system` says who the model is, by the word that tells.
+    fn identified(&self, system: &str) -> bool {
+        let word = self.identity_word.as_ref();
+        word.is_some_and(|word| system.to_lowercase().contains(word))
     }
 
     /// An assistant turn: its reasoning, text and calls, each a message. A
     /// turn of reasoning or calls alone has no text message (the request
     /// does not tell a null text from an empty one).
-    fn assistant(self, p: &mut Pieces, m: &Message) -> Result<(), String> {
+    fn assistant(&self, p: &mut Pieces, m: &Message) -> Result<(), String> {
         if !m.reasoning.is_empty() {
             message(p, MODEL, "", THINKING, &m.reasoning);
         }
         if !m.content.is_empty() || (m.reasoning.is_empty() && m.tool_calls.is_empty()) {
-            message(p, MODEL, "", TEXT, &m.content);
+            texts(p, MODEL, "", m);
         }
         for call in &m.tool_calls {
             let mut arguments = arguments(&call.name, &call.arguments)?;
-            match self {
-                Self::Inkling => arguments = sorted(arguments),
-                Self::Inkling2 => {
+            match self.form {
+                Form::Inkling => arguments = sorted(arguments),
+                Form::Inkling2 => {
                     if let Value::Object(map) = &mut arguments {
                         map.sort_keys();
                     }
@@ -124,6 +237,40 @@ impl Format {
         p.control(END_SAMPLING).close();
         Ok(())
     }
+
+    /// The effort as the number its name stands for.
+    fn effort(&self, p: &mut Pieces, req: &ChatRequest) {
+        let place = match req.effort {
+            None => self.default_effort,
+            Some(Effort::Low) if req.effort_minimal => 0,
+            Some(Effort::Low) => 1,
+            Some(Effort::Medium) => 2,
+            Some(Effort::High) => 3,
+            Some(Effort::Xhigh) => 4,
+        };
+        let level = match req.thinking {
+            Thinking::Disabled => "0",
+            _ => &self.levels[place],
+        };
+        p.control(SYSTEM)
+            .control(TEXT)
+            .control("Thinking effort level: ")
+            .control(level)
+            .control(END)
+            .close();
+    }
+}
+
+/// The text of `m`, each of several parts a message of its own.
+fn texts(p: &mut Pieces, role: &str, name: &str, m: &Message) {
+    if m.parts.len() < 2 {
+        return message(p, role, name, TEXT, &m.content);
+    }
+    for part in &m.parts {
+        if let Part::Text(text) = part {
+            message(p, role, name, TEXT, text);
+        }
+    }
 }
 
 fn message(p: &mut Pieces, role: &str, name: &str, kind: &str, body: &str) {
@@ -131,24 +278,6 @@ fn message(p: &mut Pieces, role: &str, name: &str, kind: &str, body: &str) {
         .data(name)
         .control(kind)
         .data(body)
-        .control(END)
-        .close();
-}
-
-/// The effort as the number the release's name for it stands for: 0.9 where
-/// the request states none.
-fn effort(p: &mut Pieces, req: &ChatRequest) {
-    let level = match (req.thinking, req.effort) {
-        (Thinking::Disabled, _) => "0",
-        (_, Some(Effort::Low)) => "0.2",
-        (_, Some(Effort::Medium)) => "0.7",
-        (_, Some(Effort::High) | None) => "0.9",
-        (_, Some(Effort::Xhigh)) => "0.99",
-    };
-    p.control(SYSTEM)
-        .control(TEXT)
-        .control("Thinking effort level: ")
-        .control(level)
         .control(END)
         .close();
 }
@@ -213,4 +342,75 @@ pub fn parse_call(body: &str) -> Option<(String, String)> {
         None => Map::new(),
     };
     Some((name, Value::Object(arguments).to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ToolChoice;
+
+    #[test]
+    fn a_model_states_its_efforts_its_identity_and_how_an_answer_opens() {
+        let plain = json!({"format": "inkling2"});
+        let own = json!({
+            "format": "inkling2",
+            "efforts": {"medium": 0.45, "high": 0.8},
+            "default_effort": "medium",
+            "identity": "You are M.",
+            "identity_word": "m.",
+            "opens_answer": true,
+        });
+        let asked = |system: Option<&str>| {
+            let mut req = ChatRequest::new(Vec::new());
+            let system = system.map(|text| Message::text(Role::System, text));
+            req.messages.extend(system);
+            req.messages.push(Message::text(Role::User, "Hi"));
+            req
+        };
+        let written = |model: &Value, req: &ChatRequest| {
+            let format = Format::stated(model, &json!({})).unwrap();
+            format.write(req).unwrap().text()
+        };
+        let prompt = |system: &str, level: &str| {
+            let system = match system {
+                "" => String::new(),
+                system => format!("{SYSTEM}{TEXT}{system}{END}"),
+            };
+            format!("{system}{SYSTEM}{TEXT}Thinking effort level: {level}{END}{USER}{TEXT}Hi{END}")
+        };
+        assert_eq!(written(&plain, &asked(None)), prompt("", "0.9"));
+        for (system, body) in [
+            (None, "You are M."),
+            (Some(" "), "You are M."),
+            (Some("Be brief."), "You are M.\n\nBe brief."),
+            (Some("I am M. now"), "I am M. now"),
+        ] {
+            assert_eq!(written(&own, &asked(system)), prompt(body, "0.45"));
+        }
+
+        let mut req = asked(None);
+        req.effort = Some(Effort::High);
+        assert_eq!(written(&own, &req), prompt("You are M.", "0.8"));
+        req.effort = Some(Effort::Low);
+        req.effort_minimal = true;
+        assert_eq!(written(&own, &req), prompt("You are M.", "0.1"));
+
+        req.thinking = Thinking::Disabled;
+        let off = prompt("You are M.", "0");
+        assert_eq!(written(&own, &req), format!("{off}{MODEL}{TEXT}"));
+        assert_eq!(written(&plain, &req), prompt("", "0"));
+        req.tool_choice = ToolChoice::Required;
+        assert_eq!(written(&own, &req), off);
+
+        for (key, value) in [
+            ("efforts", json!({"hgih": 0.8})),
+            ("efforts", json!({"high": "0.8"})),
+            ("default_effort", json!("most")),
+            ("identity", json!(1)),
+        ] {
+            let mut model = plain.clone();
+            model[key] = value;
+            assert!(Format::stated(&model, &json!({})).is_err(), "{key}");
+        }
+    }
 }
