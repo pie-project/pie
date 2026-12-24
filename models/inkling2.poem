@@ -1,8 +1,9 @@
 # Inkling 2: `def model(size, layers, experts, packed, kv_dtype)` is the program its
 # arguments name (`-a size=mini`), `inkling2(c)` the model of dimensions
-# `c`. The text tower: a looped
-# transformer whose middle layers run `c.passes` passes over shared
-# weights, each pass with caches of its own. No rotary: each attention
+# `c`. The text tower: a
+# transformer whose middle layers, where `c` loops any, run `c.passes`
+# passes over shared weights, each pass with caches of its own (Small loops
+# none). No rotary: each attention
 # reads a relative bias drawn from its row, sinks of its row and a sigmoid
 # gate; short causal convolutions on its keys and values and on both
 # residual branches (their taps a row's own on the full-attention layers'
@@ -317,7 +318,10 @@ def inkling2(c, packed = False):
     # target.
     def precisions(target):
         held = compute(target)
-        stated = {"dense": held, "router": held}
+        stated = {"router": held}
+        # The loop's gates.
+        if c.loop_start < c.loop_end:
+            stated["dense"] = held
         if packed:
             # Packed banks are declared in the formats their layers state,
             # and a declaration holds its weight: the group at the compute
@@ -361,6 +365,40 @@ SIZES = {
         # The first layer whose experts the release stores as MXFP8 (NVFP4
         # before it).
         mx_from = 20,
+        route_scale = 8.0,
+        gate_cap = 4.0,
+        up_cap = 25.0,
+        qk_clip = 22.627416997969522,
+        rel_clip = 8.0,
+        log_floor = 8192,
+        log_alpha = 0.1,
+        logit_cap = 30.0,
+        norm_eps = 1e-6,
+    ),
+    # Inkling 2 Small (thinkingmachines/Inkling-2-Small), the text tower: 48
+    # layers, none looped, 384 routed experts, eight a token.
+    "small": struct(
+        layers = 48,
+        loop_start = 0,
+        loop_end = 0,
+        passes = 1,
+        gate_rank = 0,
+        experts = 384,
+        vocab = 200058,
+        embed_vocab = 201024,
+        hidden = 4608,
+        heads = 48,
+        kv_heads = 8,
+        head_dim = 128,
+        d_rel = 16,
+        extent = 1024,
+        window = 1024,
+        conv_width = 4,
+        global_every = 6,
+        block = 6,
+        top_k = 8,
+        moe_inter = 2304,
+        mx_from = 40,
         route_scale = 8.0,
         gate_cap = 4.0,
         up_cap = 25.0,
