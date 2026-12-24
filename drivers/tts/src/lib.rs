@@ -81,7 +81,7 @@ pub mod tower;
 pub mod unmask;
 pub mod voiced;
 
-use compat::ApiError;
+use compat::{ApiError, voices};
 use inferlet::serve::{BodyStream, Message, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
@@ -113,12 +113,6 @@ pub struct Reference {
     pub audio: String,
     pub text: String,
 }
-
-/// OpenAI's own voices, which a client names without knowing the model.
-const OPENAI_VOICES: &[&str] = &[
-    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
-    "shimmer", "verse",
-];
 
 /// The speakers and languages a model's meta states.
 pub trait Voices {
@@ -173,7 +167,7 @@ pub fn voice<'m, M: Voices>(
     let name = match args.voices.get(voice) {
         Some(mapped) => mapped.as_str(),
         None if meta.speaker(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => args
+        None if voices::is_openai(voice) => args
             .default_voice
             .as_deref()
             .unwrap_or(meta.default_speaker()),
@@ -506,52 +500,10 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     })
 }
 
-/// The reference `voice` names among the route's: by the route's `voices`
-/// map, by its own name, or (for one of OpenAI's) the route's default, else
-/// the route's one reference.
+/// The reference `voice` names among the route's ([`voices::reference`]).
 pub fn reference<'a>(voice: &str, args: &'a Args) -> Result<(&'a str, &'a Reference), ApiError> {
-    let find = |name: &str| {
-        args.references
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(n, r)| (n.as_str(), r))
-    };
-    let known = || {
-        if args.references.is_empty() {
-            "the route's args state no `references`".to_string()
-        } else {
-            format!(
-                "it speaks as {}",
-                args.references
-                    .keys()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    };
-    let unknown = |name: &str| {
-        ApiError::openai(
-            format!(
-                "this model speaks in a reference voice, and has none `{name}`: {}",
-                known()
-            ),
-            Some("voice"),
-        )
-    };
-    let name = match args.voices.get(voice) {
-        Some(mapped) => mapped.as_str(),
-        None if find(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
-            match (&args.default_voice, args.references.len()) {
-                (Some(default), _) => default.as_str(),
-                (None, 1) => args.references.keys().next().map_or(voice, String::as_str),
-                (None, _) => return Err(unknown(voice)),
-            }
-        }
-        None => return Err(unknown(voice)),
-    };
-    find(name).ok_or_else(|| unknown(name))
+    let default = args.default_voice.as_deref();
+    voices::reference(voice, &args.voices, default, &args.references)
 }
 
 /// The name of the one voice a flow model holds.
@@ -570,7 +522,7 @@ async fn speak_flow(
         .get(&ask.voice)
         .unwrap_or(&ask.voice)
         .to_ascii_lowercase();
-    if name != FLOW_VOICE && !OPENAI_VOICES.contains(&name.as_str()) {
+    if name != FLOW_VOICE && !voices::is_openai(&name) {
         return Err(ApiError::openai(
             format!("this model has no voice `{name}`: it speaks as {FLOW_VOICE}"),
             Some("voice"),
@@ -682,7 +634,7 @@ pub fn durations_voice(
     let name = match args.voices.get(voice) {
         Some(mapped) => mapped.as_str(),
         None if meta.voice(voice).is_some() => voice,
-        None if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) => {
+        None if voices::is_openai(voice) => {
             args.default_voice.as_deref().unwrap_or(&meta.default_voice)
         }
         None => voice,
@@ -729,7 +681,7 @@ fn depth_speaker(voice: &str, args: &Args, default_speaker: u32) -> Result<u32, 
     if let Ok(n) = voice.trim().parse::<u32>() {
         return Ok(n);
     }
-    if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) {
+    if voices::is_openai(voice) {
         return match &args.default_voice {
             Some(d) => number(d, "default_voice"),
             None => Ok(default_speaker),

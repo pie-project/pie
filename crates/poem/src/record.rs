@@ -588,6 +588,14 @@ impl Recorder {
         ValueId((p.values.len() - 1) as u32)
     }
 
+    /// The patch token grid `id` cuts its clips by, where it is one.
+    pub fn token_patch(&self, id: ValueId) -> Option<[u32; 3]> {
+        match self.inner.borrow().values.get(id.0 as usize)?.def {
+            Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
+            _ => None,
+        }
+    }
+
     pub fn input(&self, which: RuntimeInput, ty: Ty) -> Value {
         let mut p = self.inner.borrow_mut();
         let id = match p.values.iter().position(|v| v.def == Def::Input(which)) {
