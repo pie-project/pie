@@ -1428,20 +1428,20 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             // The derived voxel rung's room is still the configured share of the
             // card past the weights (`engine.working_set_percent`), less one
             // sequence's cache.
-            let share = after_weights / 100 * u64::from(engine.working_set_percent);
             // (a picture's lane short of its whole grows a fit's room from it,
             // from the cache, by what it misses; see the split)
-            let configured_room = {
-                let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
-                let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
-                share.min(after_weights.saturating_sub(cache))
-            };
+            let configured_room = crate::store::voxel_room(
+                &boot.trace,
+                Paging::of(boot.page_size, boot.context, boot.slots, 1)?,
+                after_weights,
+                engine.working_set_percent,
+            )?;
             // One sequence of `tokens`' cache, and a picture's prompts: its texts'
             // sequences summed (none where it reads no text whole), each at its
             // stated length, else the served context, past which no text encoder's
             // sequence runs (`texts`).
             let sequence = |tokens: u32| -> Result<u64> {
-                let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?;
+                let paging = Paging::of(boot.page_size, tokens, boot.slots, 1)?.held(window);
                 crate::store::least_sequence_bytes(&boot.trace, paging)
             };
             let picture_of = |lengths: Option<&[u32]>| -> Result<Option<u64>> {
@@ -1970,10 +1970,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                     let (classes, _, lengths, _, silent_passes, text, bounds) =
                         classes_at(*tokens)?;
                     let lengths = texts(&lengths);
-                    let share = after_weights / 100 * u64::from(engine.working_set_percent);
-                    let paging = Paging::of(boot.page_size, boot.context, boot.slots, 1)?;
-                    let cache = crate::store::least_sequence_bytes(&boot.trace, paging)?;
-                    let room = share.min(after_weights.saturating_sub(cache));
+                    let room = crate::store::voxel_room(
+                        &boot.trace,
+                        Paging::of(boot.page_size, boot.context, boot.slots, 1)?,
+                        *after_weights,
+                        engine.working_set_percent,
+                    )?;
                     let ladder = voxels.clone().ok_or_else(|| {
                         Fault::program("serve::load", "a derived voxel fit states no ladder")
                     })?;
