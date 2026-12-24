@@ -889,7 +889,7 @@ impl Engine for Metal {
             steps,
             contract,
         } = request;
-        let trace = crate::legs::a16(trace);
+        let trace = poem_exec::metal::a16(trace);
 
         if ordinal > 0 {
             return Err(Error::unsupported("metal", "device ordinal selection"));
