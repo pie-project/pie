@@ -60,6 +60,13 @@ impl WorkingSet {
         self.ws.share(&scope)
     }
 
+    /// Maps in what this set's scope holds of the sequence `prefix` begins,
+    /// and answers how many of its rows the set now holds; go on from there.
+    /// Ask before its first pass, on `on`, which that pass follows.
+    pub fn hold(&self, on: &Pipeline, prefix: &[Run<'_>]) -> Result<u32, String> {
+        self.ws.hold(&on.wit, prefix)
+    }
+
     /// [`WorkingSet::new`], shared within `scope` ([`WorkingSet::share`]).
     pub fn shared(scope: ShareScope) -> Result<WorkingSet, String> {
         let ws = WorkingSet::new();

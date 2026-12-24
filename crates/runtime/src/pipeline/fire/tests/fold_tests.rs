@@ -871,3 +871,67 @@ fn a_prompt_read_in_passes_ahead_of_each_other_seals_whole() {
     let keys = crate::store::kv::KvStore::fresh_page_keys(&whole, 16);
     assert_eq!(kv.cached_run(&keys).len(), 4, "keyed as one pass keys them");
 }
+
+/// A set maps in what its scope holds of a sequence with a clip in it, up to
+/// where another clip, or the same one heard otherwise, stands in its place;
+/// a scope that holds none of it, or a set that shares nothing, answers 0.
+#[tokio::test(flavor = "current_thread")]
+async fn a_set_holds_what_its_scope_heard_and_no_other_clip() {
+    use crate::policy::share::tenant_of;
+    use crate::store::kv::hash::Rows;
+    let model = crate::store::registry::register_model(16, &[64], &[4]);
+    let stores = crate::store::registry::get(model, 0);
+    stores.kv.lock().set_keeps(true);
+    let talk = |clip: u8, how: &[u8]| {
+        let name = heard_name("program", &[clip; 32], &[], how);
+        let mut rows = Rows::holding(&[5; 16], 0, &[]);
+        rows.extend(&Rows::of_run(20, 0, name, 0));
+        rows.extend(&Rows::holding(&[6; 30], 0, &[]));
+        rows
+    };
+    let heard = talk(1, b"encode");
+    let first = {
+        let ws = stores.kv.lock().create_working_set();
+        stores.kv.lock().share(ws, tenant_of("a")).unwrap();
+        written(&stores, ws, &[0; 66]);
+        let mut kv = stores.kv.lock();
+        kv.log_rows(ws, 0, &heard).unwrap();
+        assert_eq!(kv.fold(ws, 66, false).unwrap(), 4, "its whole pages seal");
+        ws
+    };
+    let mut ctx = super::lifecycle_tests::TestContext {
+        id: uuid::Uuid::new_v4(),
+        resources: wasmtime::component::ResourceTable::new(),
+    };
+    let mut held = async |tenant: Option<&str>, rows: &Rows| {
+        let id = stores.kv.lock().create_working_set();
+        if let Some(tenant) = tenant {
+            stores.kv.lock().share(id, tenant_of(tenant)).unwrap();
+        }
+        let ws = KvWorkingSet::new(model, 0, id, 16);
+        let cursor = CursorCell::default();
+        let at = uuid::Uuid::new_v4();
+        let answered = hold_prefix(&mut ctx, &ws, None, &cursor, at, rows).await;
+        let rows = answered.unwrap().unwrap();
+        assert_eq!(stores.kv.lock().folded(id).unwrap(), u64::from(rows));
+        assert_eq!(cursor.lock().unwrap().tail, Some(rows));
+        let again = hold_prefix(&mut ctx, &ws, None, &cursor, at, &talk(1, b"encode")).await;
+        assert_eq!(again.unwrap().is_err(), rows > 0, "asked of a fresh set");
+        rows
+    };
+    assert_eq!(held(Some("a"), &heard).await, 64);
+    assert_eq!(
+        held(Some("a"), &talk(2, b"encode")).await,
+        16,
+        "another clip"
+    );
+    assert_eq!(
+        held(Some("a"), &talk(1, b"louder")).await,
+        16,
+        "heard otherwise"
+    );
+    assert_eq!(held(Some("b"), &heard).await, 0, "another tenant's");
+    assert_eq!(held(None, &heard).await, 0, "a set that shares nothing");
+    let epoch = stores.kv.lock().current_epoch();
+    stores.kv.lock().release_working_set(first, epoch);
+}

@@ -91,6 +91,14 @@ impl ForwardPass {
         self.wit.rows()
     }
 
+    /// States that this pass's one lane is fed `clip`'s rows, from its row
+    /// `first` on, so that a set that shares keeps them for
+    /// [`WorkingSet::hold`]. `how` names all that shaped them but the clip
+    /// and the lane's switches: what it leaves out is read back wrong.
+    pub fn heard(&self, clip: &crate::media::Audio, first: u32, how: &[u8]) -> Result<(), String> {
+        self.wit.heard(0, clip, first, how)
+    }
+
     /// Binds `ch` to lane `lane`'s model input `name`, its committed cell read every submit.
     pub fn input(&self, lane: u32, name: &str, ch: &Channel) -> Result<(), String> {
         {
