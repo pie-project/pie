@@ -27,6 +27,11 @@ tokenizer = { path = "../../crates/tokenizer" }
 toml = "1.1"
 ztensor = { workspace = true }
 
+# The Metal load's own refusals, which need no device; the crate reads its
+# files through unix calls.
+[target.'cfg(unix)'.dependencies]
+backend-metal = { path = "../../crates/backend-metal" }
+
 [dev-dependencies]
 tempfile = "3"
 
