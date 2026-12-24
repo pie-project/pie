@@ -6,6 +6,7 @@
 # Read against, by its config and every tensor's name and shape:
 #   nano     nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16@bf77c317
 #   nano_4b  nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16@dfaf35de
+#   cascade3_30b  nvidia/Nemotron-Labs-Cascade-3-30B-A3B@382ac0c7
 #   super    nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16@2dc98e2a
 #   ultra    nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16@77df655d
 
