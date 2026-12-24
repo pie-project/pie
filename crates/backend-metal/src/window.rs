@@ -232,36 +232,26 @@ impl Windows {
                 poem_ir::RowAxis::Patches => patches.spans_into(&region.mask, &mut spans),
                 poem_ir::RowAxis::Voxels => voxels.spans_into(&region.mask, &mut spans),
             }
-            let patch = match patches.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
-            let voxel = match voxels.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
-            if spans.len() > 1 {
-                // Keep this refusal before the cut: input reservation bounds cut spans by it.
-                let bound = fallback::bound(compiled, axis, &region.mask);
-                if fallback::promised(compiled, axis, region) || spans.len() > bound as usize {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs: spans.len(),
-                        promised: fallback::promised(compiled, axis, region).then_some(bound),
-                    });
-                }
+            let patch = fallback::side_span(trace, patches, region, poem_ir::RowAxis::Patches)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
+            let voxel = fallback::side_span(trace, voxels, region, poem_ir::RowAxis::Voxels)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
+            // Keep this refusal before the cut: input reservation bounds cut spans by it.
+            if let Some(promised) = fallback::own_runs_refused(compiled, axis, region, spans.len())
+            {
+                return Err(Fault::Fragmented {
+                    region: at as u32,
+                    runs: spans.len(),
+                    promised,
+                });
             }
             if spans.is_empty() {
                 spans.push(MaskSpan::default());
