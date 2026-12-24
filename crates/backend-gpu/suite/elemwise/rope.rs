@@ -263,3 +263,88 @@ fn the_ropes_answer_the_reference() {
         );
     }
 }
+
+#[test]
+fn a_rotation_at_stated_frequencies_answers_the_reference() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let pos = gpu.up_i32(&POSITIONS);
+    let pt = Tensor::new(pos, ROWS as u32, 1, Dtype::I32);
+    let mscale = 1.25f32;
+    // By halves over a whole head, by halves over a narrower rotary, and
+    // interleaved; the last also as a window past the fire's first row.
+    for (head_dim, pairs, span, interleaved) in [
+        (64usize, 32usize, 32usize, false),
+        (128, 32, 32, false),
+        (64, 32, 0, true),
+    ] {
+        let width = HEADS * head_dim;
+        let n = ROWS * width;
+        let t = |buf: u32| Tensor::new(buf, ROWS as u32, width as u32, Dtype::Bf16);
+        let inv_freq: Vec<f32> = (0..pairs)
+            .map(|i| {
+                10_000f32.powf(-(i as f32) / pairs as f32) / if i > pairs / 2 { 8.0 } else { 1.0 }
+            })
+            .collect();
+        let qv = noise(head_dim as u64 + pairs as u64, n);
+        let (_, qr) = gpu.up(&qv);
+        let angle = |p: f64, k: usize| p * f64::from(inv_freq[k]);
+        let pair = |k: usize| {
+            if interleaved {
+                (2 * k, 2 * k + 1)
+            } else {
+                (k, k + span)
+            }
+        };
+        let want = turn(&qr, head_dim, pair, pairs, angle, f64::from(mscale));
+        let shape =
+            format!("head {head_dim}, {pairs} pairs, span {span}, interleaved {interleaved}");
+        let (q, _) = gpu.up(&qv);
+        gpu.run(|c| {
+            backend_gpu::kernels_slang::elemwise::rope::table(
+                c,
+                t(q),
+                pt,
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(pt),
+                0,
+                head_dim as u32,
+                span as u32,
+                interleaved,
+                None,
+                &inv_freq,
+                mscale,
+            )
+        });
+        close(&gpu.down(q, n), &want, &format!("rope table {shape}"));
+        if interleaved {
+            // Rows 1.. alone: row 0 stays as it was.
+            let (q, _) = gpu.up(&qv);
+            gpu.run(|c| {
+                backend_gpu::kernels_slang::elemwise::rope::table(
+                    c,
+                    t(q),
+                    pt,
+                    backend_gpu::kernels_slang::ssm::RowSpan { row0: 1, rows: 2 },
+                    1,
+                    head_dim as u32,
+                    0,
+                    true,
+                    None,
+                    &inv_freq,
+                    mscale,
+                )
+            });
+            let mut want = want.clone();
+            for (w, x) in want[..width].iter_mut().zip(&qr[..width]) {
+                *w = f64::from(*x);
+            }
+            close(
+                &gpu.down(q, n),
+                &want,
+                &format!("rope table {shape}, rows 1.."),
+            );
+        }
+    }
+}
