@@ -32,9 +32,9 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
-# The most frames a clip speaks, 12.5 a second: the release's
-# `generation_config.json` `max_new_tokens` (unsloth/csm-1b@39e8c756b's,
-# unverified vs sesame's).
+# The most frames a clip speaks, 12.5 a second: the 10 s its release's
+# examples ask for (SesameAILabs/csm@daed31e6 README.md:79, :123,
+# `max_audio_length_ms=10_000`, 80 ms a frame, generator.py:120).
 MAX_FRAMES = 125
 
 # Submodules: Llama-3.2 GQA stack for backbone & depth decoder. The bundled
