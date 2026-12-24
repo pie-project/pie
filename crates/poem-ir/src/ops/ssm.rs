@@ -9,8 +9,13 @@ pub enum ConvOut {
     /// SiLU activation (`x * sigmoid(x)`), standard for GDN / Mamba-2 / KDA.
     #[default]
     Silu,
-    /// Linear / no activation (LFM2 / Inkling short conv).
+    /// The conv with its input added back, `conv(x) + x` (Inkling's short
+    /// conv).
     Residual,
+    /// The conv alone, `conv(x)` (LFM3's short conv). Its input taken off
+    /// [`Self::Residual`]'s sum instead leaves that sum's rounding, which is
+    /// large beside a conv much smaller than its input.
+    Plain,
 }
 
 /// A gated delta rule's updates a row, where its op states none.
@@ -26,8 +31,7 @@ const fn one_update() -> u32 {
 #[op(group = "ssm")]
 pub enum Ssm {
     /// A depthwise causal conv over the last `conv_width` rows (the state
-    /// holds the earlier ones), followed by `epilogue` (SiLU by default, or
-    /// linear for LFM2 / Inkling short conv).
+    /// holds the earlier ones), followed by `epilogue` (SiLU by default).
     CausalConv1d {
         #[input]
         x: ValueId,

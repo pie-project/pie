@@ -1487,9 +1487,9 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual`),
-    /// each channel over its last `conv_width` rows, no activation, its input added back
-    /// (`conv(x) + x`, as every engine's); a row at position 0 starts from a cleared state.
+    /// A recurrent mixer: a short causal conv (`ssm.causal_conv1d` with `ConvOut::Residual` or
+    /// `ConvOut::Plain`), each channel over its last `conv_width` rows, no activation, its input
+    /// added back (`conv(x) + x`, as every engine's) or not; a row at position 0 starts from a cleared state.
     fn ssm(&mut self, op: &Ssm) -> Result<(), String> {
         match *op {
             Ssm::CausalConv1d {
@@ -1500,7 +1500,7 @@ impl Run<'_> {
                 coeff,
                 conv_width,
                 dilation: 1,
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
                 y,
             } => {
                 let Def::Cache(c) = self.trace.values[state.0 as usize].def else {
@@ -1555,7 +1555,10 @@ impl Run<'_> {
                         for j in 0..taps - 1 {
                             acc += tap(j) * lane.hist[j * ch + i];
                         }
-                        out.push(acc + xr[i]);
+                        out.push(match epilogue {
+                            poem_ir::ConvOut::Residual => acc + xr[i],
+                            _ => acc,
+                        });
                     }
                     lane.hist.drain(..ch.min(held));
                     lane.hist.extend_from_slice(&xr[..ch.min(held)]);

@@ -532,7 +532,8 @@ fn conv_coeff(
 
 /// A short causal conv with no activation (`ssm.short_conv`), one row a
 /// lane: each channel over the lane's last `conv_width - 1` rows and its
-/// own, the taps each row's own added where `coeff` states them.
+/// own, the taps each row's own added where `coeff` states them, and the row's
+/// own input added back where `adds_input`.
 #[allow(clippy::too_many_arguments)]
 pub fn short_conv(
     ctx: &Ctx<'_>,
@@ -541,6 +542,7 @@ pub fn short_conv(
     coeff: Option<Tensor>,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
@@ -573,6 +575,7 @@ pub fn short_conv(
             k,
             groups,
             state.segments.arg(),
+            i32::from(adds_input).arg(),
         ],
     )
 }
@@ -587,6 +590,7 @@ pub fn short_conv_chunked(
     coeff: Option<Tensor>,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: Tensor,
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
@@ -630,6 +634,7 @@ pub fn short_conv_chunked(
             k,
             groups,
             state.segments.arg(),
+            i32::from(adds_input).arg(),
         ],
     )
 }
