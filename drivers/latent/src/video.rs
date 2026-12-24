@@ -200,6 +200,25 @@ fn clip_sampling(
     Ok((steps, req.guidance.or(stated.guidance).unwrap_or(1.0)))
 }
 
+/// Whether a clip runs its negative beside its prompt: where the model is
+/// guided beside its unconditional (`cfg`) and its guidance, or an expert's,
+/// is past 1, as a picture's is and as Wan's release guides
+/// (diffusers v0.43.0 `pipelines/wan/pipeline_wan.py`:363-364); below 1 it
+/// runs its prompt alone, as at 1. A model whose release samples unguided
+/// refuses a guidance but 1.
+fn clip_cfg(
+    space: model::Guidance,
+    guidance: f32,
+    by_expert: &[f32],
+) -> std::result::Result<bool, ApiError> {
+    match space {
+        model::Guidance::Embedded => Ok(false),
+        model::Guidance::Cfg => Ok(guidance > 1.0 || by_expert.iter().any(|&g| g > 1.0)),
+        model::Guidance::Unguided if guidance == 1.0 => Ok(false),
+        model::Guidance::Unguided => Err(crate::unguided(guidance)),
+    }
+}
+
 /// The latent cells of a clip of `lt` latent frames of `latents` (`size`
 /// pixels a frame): a 400 on `size` past what a `u32` counts.
 fn clip_cells(
@@ -815,14 +834,7 @@ pub async fn generate(
         Some(_) => Vec::new(),
         None => crate::guidance_by_expert(&inferlet::model::meta_value()?)?,
     };
-    let cfg = match space.guidance {
-        model::Guidance::Embedded => false,
-        model::Guidance::Cfg => guidance != 1.0 || by_expert.iter().any(|&g| g != 1.0),
-        model::Guidance::Unguided if guidance == 1.0 => false,
-        model::Guidance::Unguided => {
-            return Err(crate::unguided(guidance).into());
-        }
-    };
+    let cfg = clip_cfg(space.guidance, guidance, &by_expert)?;
     if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
         return Err(refused.into());
     }
@@ -1288,6 +1300,14 @@ mod tests {
         assert_eq!(clip_sampling(&bare, stated).ok(), Some((8, 3.0)));
         assert_eq!(clip_size(&bare, crate::Sampling::default()), DEFAULT_SIZE);
         assert!(clip_sampling(&bare, crate::Sampling::default()).is_err());
+        // (a clip guided past 1 runs its negative beside it; at 0.5 its prompt
+        // alone, one pass, as at 1)
+        let cfg = model::Guidance::Cfg;
+        assert_eq!(clip_cfg(cfg, 0.5, &[]).ok(), Some(false));
+        assert_eq!(clip_cfg(cfg, 0.5, &[]).ok(), clip_cfg(cfg, 1.0, &[]).ok());
+        assert_eq!(clip_cfg(cfg, 1.5, &[]).ok(), Some(true));
+        assert_eq!(clip_cfg(cfg, 4.0, &[4.0, 3.0]).ok(), Some(true));
+        assert!(clip_cfg(model::Guidance::Unguided, 0.5, &[]).is_err());
         let plain = parse(&json!({"prompt": "an apple", "frames": 81})).unwrap();
         assert_eq!(
             (plain.width, plain.height, plain.sized),
