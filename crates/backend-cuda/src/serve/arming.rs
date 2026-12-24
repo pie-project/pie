@@ -187,6 +187,9 @@ pub(super) struct Arming {
     /// the finish fit accounts what the bodies took; only a device failure
     /// stops arming there.
     capped: bool,
+    /// The most bodies arming holds: [`record::MAX_BODIES`], or a test's
+    /// pin.
+    belt: usize,
     /// What the device's free memory fell by across each composition's
     /// capturing fire, less what the pool backed in that window, summed:
     /// what the captures took, and nothing the pool, serving, the runtime
@@ -1012,6 +1015,7 @@ impl Shell {
             unit_margin: self.pools.arming_margin_bytes(),
             from_record: self.bodies_from_record || self.rearming,
             capped: !(self.bodies_from_record && self.arming_at_load),
+            belt: self.bodies_belt(),
             took: Some(0),
             began: std::time::Instant::now(),
             profiled: self.budget.buckets.len(),
@@ -1138,10 +1142,9 @@ impl Shell {
             armed?;
         }
         // The compositions given back for the allowance, stated eager by
-        // name: each fired once, sealed, so nothing captures.
+        // name: each key learned where its fire is prepared, nothing fired.
         if !st.given_back.is_empty() {
             self.cache.seal_bodies();
-            self.cache.state_eager(true);
             for (bucket, target, treatment) in std::mem::take(&mut st.given_back) {
                 if st.never == 0 {
                     st.never_from = bucket;
@@ -1153,11 +1156,10 @@ impl Shell {
                 }
                 let (lanes, media) = target.lanes();
                 let owned = self.synthetic_lanes_with(&lanes, &media);
-                if let Err(why) = self.fire_synthetic(&owned).and(self.device.synchronize()) {
+                if let Err(why) = self.state_synthetic(&owned) {
                     st.refused = Some(format!("bucket {bucket}, {target}: {why}"));
                 }
             }
-            self.cache.state_eager(false);
         }
         self.arm_end(st)
     }
@@ -1211,6 +1213,15 @@ impl Shell {
         Ok(st.from_record || seats_body(shown, kept, st.largest.max(2 * average)))
     }
 
+    /// The most bodies arming holds ([`Arming::belt`]).
+    fn bodies_belt(&self) -> usize {
+        #[cfg(feature = "test-pins")]
+        if let Some(belt) = self.bodies_belt {
+            return belt;
+        }
+        record::MAX_BODIES
+    }
+
     fn arm_target(
         &mut self,
         st: &mut Arming,
@@ -1251,7 +1262,7 @@ impl Shell {
                     return Ok(());
                 }
                 let short = st.capped && allowance_spent(spent.census.bytes, self.bodies_mem);
-                if !short || spent.census.bodies >= record::MAX_BODIES {
+                if !short || spent.census.bodies >= st.belt {
                     break;
                 }
                 let worst = st
@@ -1293,7 +1304,7 @@ impl Shell {
         // captures where one runs out (the allowance or the headroom).
         let single = st.alone;
         let mine = !st.verify
-            && (spent.census.bodies >= record::MAX_BODIES
+            && (spent.census.bodies >= st.belt
                 || (!single
                     && ((st.capped && allowance_spent(spent.census.bytes, self.bodies_mem))
                         || headroom)));
@@ -1306,7 +1317,7 @@ impl Shell {
         if stop {
             if st.never == 0 {
                 st.never_from = bucket;
-                st.belted = spent.census.bodies >= record::MAX_BODIES;
+                st.belted = spent.census.bodies >= st.belt;
                 if headroom && !st.belted && spent.census.bytes < self.bodies_mem {
                     st.starved = Some(spare);
                 }
@@ -1314,17 +1325,14 @@ impl Shell {
             }
             st.never += 1;
             if !st.group {
-                // Fired once, sealed, so nothing captures: its key is stated
-                // eager by name at load, and its fires walk eagerly by that
-                // statement (`BodyTally::stated_eager`), not as a body
-                // missing (`sealed_declines`).
+                // Its key is stated eager by name at load, learned where its
+                // fire is prepared and fired no further, and its fires walk
+                // eagerly by that statement (`BodyTally::stated_eager`), not
+                // as a body missing (`sealed_declines`).
                 self.cache.seal_bodies();
-                self.cache.state_eager(true);
                 let (lanes, media) = target.lanes();
                 let owned = self.synthetic_lanes_with(&lanes, &media);
-                let fired = self.fire_synthetic(&owned).and(self.device.synchronize());
-                self.cache.state_eager(false);
-                if let Err(why) = fired {
+                if let Err(why) = self.state_synthetic(&owned) {
                     st.refused = Some(format!("bucket {bucket}, {target}: {why}"));
                 }
                 return Ok(());

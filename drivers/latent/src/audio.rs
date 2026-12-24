@@ -80,6 +80,7 @@ pub fn parse(body: &Value) -> std::result::Result<AudioRequest, ApiError> {
     let prompt = text("prompt")?
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
+    crate::one_asked(uint(body, "n")?, "a sound")?;
     let seconds = number(body, "seconds")?.unwrap_or(DEFAULT_SECONDS);
     if seconds <= 0.0 {
         return Err(invalid("`seconds` must be more than 0", "seconds"));
@@ -203,9 +204,15 @@ pub async fn generate(
 
     // The prompt's text rows, and its negative's under guidance.
     let pipe = Pipeline::new();
+    let negative = crate::negative(
+        req.negative_prompt.as_deref(),
+        space.guidance,
+        guidance,
+        cfg,
+    )?;
     let mut texts = vec![req.prompt.as_str()];
     if cfg {
-        texts.push(req.negative_prompt.as_deref().unwrap_or(""));
+        texts.push(negative);
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
     let denoised = sampler::denoise(
@@ -264,6 +271,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// One sound a request: `n` 1, or none, passes; more is refused by name.
+    #[test]
+    fn more_than_one_sound_a_request_is_refused_by_name() {
+        for n in [json!(null), json!(1)] {
+            assert!(parse(&json!({"prompt": "x", "n": n})).is_ok(), "{n}");
+        }
+        let why = parse(&json!({"prompt": "x", "n": 2})).unwrap_err();
+        assert_eq!(why.body["error"]["param"], "n");
+    }
 
     #[test]
     fn a_request_names_its_prompt_and_may_name_its_length() {

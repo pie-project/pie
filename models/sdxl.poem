@@ -97,7 +97,8 @@ def sdxl(c, kv = dtype.bf16):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
-                # (diffusers' `force_zeros_for_empty_prompt`)
+                # (diffusers' `force_zeros_for_empty_prompt`: zeros where a
+                # request names no negative; one it names is encoded)
                 "negative": "zeros",
             },
             # What its release's pipeline samples a plain request at: its

@@ -58,6 +58,34 @@ pub fn shortage(message: &str) -> bool {
             .any(|code| message.contains(&format!("[{code}] ")))
 }
 
+/// What a client is told of a host failure (`message`), whose whole text,
+/// the engine's and the guest's wrapping of it (lanes, instances, the
+/// channel it came through), goes to the log alone: a refusal of the
+/// request's own ([`requests_own`]) or the planner's shortage by its code
+/// ([`SHORTAGE_CODES`]) its own sentence, what follows the code; a pool's
+/// capacity refusal ([`exhausted`]) from the pool on; any other failure
+/// that it failed, in plain words. This is the one place a host's failure
+/// is cut to what its client reads.
+#[must_use]
+pub fn told(message: &str) -> String {
+    eprintln!("{message}");
+    let coded = requests_own(message)
+        .into_iter()
+        .chain(SHORTAGE_CODES)
+        .find_map(|code| {
+            let marker = format!("[{code}] ");
+            message.find(&marker).map(|at| at + marker.len())
+        });
+    if let Some(from) = coded {
+        return message[from..].to_string();
+    }
+    if let Some(at) = message.find(" exhausted: ") {
+        let from = message[..at].rfind(": ").map_or(0, |colon| colon + 2);
+        return message[from..].to_string();
+    }
+    "the server failed while answering this request; its log holds why".to_string()
+}
+
 /// The code the runtime (`planner::error::CONTEXT_EXCEEDED`) and a
 /// prefill's guest (`inferlet::step::prompt_fits`) lead the refusal of a
 /// prompt past the context with.
@@ -103,11 +131,12 @@ impl ApiError {
     /// for it just now ([`shortage`]), else a 500.
     pub fn openai_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        let said = told(&message);
         // The request's own to change: a 400 that names its code.
         if let Some(code) = requests_own(&message) {
             return Self::new(
                 400,
-                json!({"error": {"message": message, "type": "invalid_request_error", "param": null, "code": code}}),
+                json!({"error": {"message": said, "type": "invalid_request_error", "param": null, "code": code}}),
             );
         }
         let (status, kind) = if shortage(&message) {
@@ -117,7 +146,7 @@ impl ApiError {
         };
         Self::new(
             status,
-            json!({"error": {"message": message, "type": kind, "param": null, "code": null}}),
+            json!({"error": {"message": said, "type": kind, "param": null, "code": null}}),
         )
     }
 
@@ -134,11 +163,12 @@ impl ApiError {
     /// the host had no room ([`shortage`]), else a 500 `api_error`.
     pub fn anthropic_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        let said = told(&message);
         // The request's own to change: a 400, as Anthropic answers one.
         if requests_own(&message).is_some() {
             return Self::new(
                 400,
-                json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+                json!({"type": "error", "error": {"type": "invalid_request_error", "message": said}}),
             );
         }
         let (status, kind) = if shortage(&message) {
@@ -148,7 +178,7 @@ impl ApiError {
         };
         Self::new(
             status,
-            json!({"type": "error", "error": {"type": kind, "message": message}}),
+            json!({"type": "error", "error": {"type": kind, "message": said}}),
         )
     }
 
@@ -165,12 +195,13 @@ impl ApiError {
     /// where the host had no room ([`shortage`]), else a 500 `INTERNAL`.
     pub fn gemini_server(message: impl Into<String>) -> Self {
         let message = message.into();
+        let said = told(&message);
         if requests_own(&message).is_some() {
-            Self::gemini(400, "INVALID_ARGUMENT", message)
+            Self::gemini(400, "INVALID_ARGUMENT", said)
         } else if shortage(&message) {
-            Self::gemini(503, "UNAVAILABLE", message)
+            Self::gemini(503, "UNAVAILABLE", said)
         } else {
-            Self::gemini(500, "INTERNAL", message)
+            Self::gemini(500, "INTERNAL", said)
         }
     }
 }
@@ -265,7 +296,7 @@ mod tests {
     /// A picture or clip too large for this deployment (its voxels past
     /// what a fire of its class holds) comes back as the host wraps it, led
     /// by `[never_fits] ` inside: a 400 the client reads by machine, its
-    /// text kept, from the image and speech routes alike.
+    /// own sentence its text, from the image and speech routes alike.
     #[test]
     fn a_clip_past_what_a_fire_holds_is_a_400() {
         for message in [
@@ -279,9 +310,49 @@ mod tests {
             let refused = ApiError::openai_server(message);
             assert_eq!(refused.status, 400, "{message}");
             assert_eq!(refused.body["error"]["code"], "never_fits");
-            assert_eq!(refused.message(), message);
+            let own = message.split("[never_fits] ").nth(1).expect("its sentence");
+            assert_eq!(refused.message(), own);
             assert_eq!(ApiError::anthropic_server(message).status, 400, "{message}");
             assert_eq!(ApiError::gemini_server(message).status, 400, "{message}");
+        }
+    }
+
+    /// A refused lane's client reads its own sentence alone, by either way
+    /// a guest's failure leaves it (a channel's take, a frame's slot), on
+    /// every shape: no lane, no instance, no path of a build, nothing of the
+    /// channel it came through. A failure of the server's says that it
+    /// failed, in plain words; the whole text is the log's.
+    #[test]
+    fn a_client_reads_its_own_sentence_and_no_internals() {
+        let own = "token 200000, out of range for a vocabulary of 151936";
+        for message in [
+            format!(
+                "prefill drain: channel inferlet/src/step/mod.rs:598 take: channel is poisoned: \
+                 pipeline: forward failed: engine: lane 0 refused: instance 1: \
+                 [invalid_request] {own}"
+            ),
+            format!(
+                "pipeline: frame slot 0: pipeline: pipeline failed: pipeline: forward failed: \
+                 engine: lane 1 refused: instance 13: [invalid_request] {own}"
+            ),
+        ] {
+            for said in [
+                ApiError::openai_server(&message).message().to_string(),
+                ApiError::anthropic_server(&message).body["error"]["message"].to_string(),
+                ApiError::gemini_server(&message).body["error"]["message"].to_string(),
+            ] {
+                assert_eq!(said.trim_matches('"'), own, "{message}");
+            }
+        }
+        let failed = "prefill drain: channel /home/u/pie/crates/inferlet/src/step/mod.rs:598 \
+                      take: channel is poisoned: pipeline: forward failed: device lost";
+        for said in [
+            ApiError::openai_server(failed).body.to_string(),
+            ApiError::anthropic_server(failed).body.to_string(),
+            ApiError::gemini_server(failed).body.to_string(),
+        ] {
+            assert!(!said.contains('/') && !said.contains("poisoned"), "{said}");
+            assert!(said.contains("the server failed"), "{said}");
         }
     }
 
@@ -289,7 +360,7 @@ mod tests {
     fn a_request_past_the_context_is_a_400_in_every_shape() {
         let past = "pipeline: frame slot 0: [context_length_exceeded] past the 1000 tokens";
         let chat = ApiError::openai_server(past);
-        assert_eq!((chat.status, chat.message()), (400, past));
+        assert_eq!((chat.status, chat.message()), (400, "past the 1000 tokens"));
         assert_eq!(chat.body["error"]["type"], "invalid_request_error");
         assert_eq!(chat.body["error"]["code"], CONTEXT_CODE);
         assert_eq!(ApiError::anthropic_server(past).status, 400);
@@ -311,7 +382,8 @@ mod tests {
             let chat = ApiError::openai_server(message);
             assert_eq!(chat.status, 503, "{message}");
             assert_eq!(chat.body["error"]["type"], "overloaded_error");
-            assert_eq!(chat.message(), message);
+            let own = message.split("] ").nth(1).expect("its sentence");
+            assert_eq!(chat.message(), own);
             assert_eq!(ApiError::anthropic_server(message).status, 529, "{message}");
             assert_eq!(ApiError::gemini_server(message).status, 503, "{message}");
         }

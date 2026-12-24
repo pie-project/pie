@@ -346,6 +346,35 @@ impl Shell {
         owned: &[Synthetic],
         arm: crate::serve::Golden,
     ) -> Result<Vec<Vec<f32>>> {
+        self.golden_arm = arm;
+        let armed = self.synthetic_view(owned, |shell, seated, media, voxels| {
+            shell.fire_view(seated, media, voxels)
+        });
+        self.golden_arm = crate::serve::Golden::Off;
+        armed
+    }
+
+    /// States the composition a synthetic fire of `owned` makes eager by
+    /// name, firing nothing: its key is learned where the fire is prepared
+    /// (`Shell::state_view`), before anything reaches the device.
+    pub(super) fn state_synthetic(&mut self, owned: &[Synthetic]) -> Result<()> {
+        self.synthetic_view(owned, |shell, seated, media, voxels| {
+            shell.state_view(seated, media, voxels)
+        })
+    }
+
+    /// `then` over the lanes, media and voxels `owned` seats, as an arming
+    /// fire.
+    fn synthetic_view<R>(
+        &mut self,
+        owned: &[Synthetic],
+        then: impl FnOnce(
+            &mut Self,
+            &[Seated<'_>],
+            &[Media<'_>],
+            &[crate::voxels::Clips<'_>],
+        ) -> Result<R>,
+    ) -> Result<R> {
         let seated = Self::seated(owned);
 
         let media: Vec<Media<'_>> = owned
@@ -383,9 +412,7 @@ impl Shell {
             .collect();
 
         self.arming = true;
-        self.golden_arm = arm;
-        let armed = self.fire_view(&seated, &media, &voxels);
-        self.golden_arm = crate::serve::Golden::Off;
+        let armed = then(self, &seated, &media, &voxels);
         self.arming = false;
         armed
     }

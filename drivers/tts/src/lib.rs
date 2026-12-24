@@ -569,25 +569,14 @@ async fn speak_flow(
 }
 
 /// `ask` spoken by a backbone and depth decoder ([`depth`]), its audio
-/// answered whole: the speaker the voice names by number (by the route's
-/// map, else as asked), else the route's default, else the model's.
+/// answered whole, by the speaker its voice names ([`depth_speaker`]).
 async fn speak_depth(
     ask: &SpeechRequest,
     args: &Args,
     meta: &depth::Meta,
 ) -> Result<Response, ApiError> {
-    let voice = args.voices.get(&ask.voice).unwrap_or(&ask.voice);
-    let speaker = match voice.trim().parse::<u32>() {
-        Ok(n) => n,
-        Err(_) => match &args.default_voice {
-            Some(d) => d.trim().parse::<u32>().map_err(|_| {
-                ApiError::openai_server(format!(
-                    "the route's args: default_voice `{d}` is no speaker number"
-                ))
-            })?,
-            None => meta.default_speaker,
-        },
-    };
+    untold(ask)?;
+    let speaker = depth_speaker(&ask.voice, args, meta.default_speaker)?;
     if args.repetition_penalty.is_some() {
         return Err(ApiError::openai_server(
             "the route's args: repetition_penalty is not how this model draws its codes",
@@ -647,6 +636,59 @@ pub fn durations_voice(
     })
 }
 
+/// A model told no language speaks the text's: a request naming one (but
+/// `auto`, the model's to find) is refused by name.
+fn untold(ask: &SpeechRequest) -> Result<(), ApiError> {
+    match ask.language.as_deref() {
+        None => Ok(()),
+        Some(name) if name.eq_ignore_ascii_case("auto") => Ok(()),
+        Some(name) => Err(ApiError::openai(
+            format!("this model is told no language, `{name}` neither: it speaks the text's"),
+            Some("language"),
+        )),
+    }
+}
+
+/// The speaker number a depth decoder's request names: by the route's map,
+/// else as asked; one of OpenAI's voices, which a client names without
+/// knowing the model, the route's default (else the model's); any other
+/// name refused, naming the route's (the first few, and their count).
+fn depth_speaker(voice: &str, args: &Args, default_speaker: u32) -> Result<u32, ApiError> {
+    let number = |said: &str, what: &str| {
+        said.trim().parse::<u32>().map_err(|_| {
+            ApiError::openai_server(format!(
+                "the route's args: {what} `{said}` is no speaker number"
+            ))
+        })
+    };
+    if let Some(mapped) = args.voices.get(voice) {
+        return number(mapped, "voices");
+    }
+    if let Ok(n) = voice.trim().parse::<u32>() {
+        return Ok(n);
+    }
+    if OPENAI_VOICES.contains(&voice.to_ascii_lowercase().as_str()) {
+        return match &args.default_voice {
+            Some(d) => number(d, "default_voice"),
+            None => Ok(default_speaker),
+        };
+    }
+    const SHOWN: usize = 8;
+    let names: Vec<&str> = args.voices.keys().map(String::as_str).collect();
+    let listed = match names.len() {
+        0 => "a speaker number".to_string(),
+        n if n <= SHOWN => format!("a speaker number, or one of {}", names.join(", ")),
+        n => format!(
+            "a speaker number, or one of its {n} voices ({}, ...)",
+            names[..SHOWN].join(", ")
+        ),
+    };
+    Err(ApiError::openai(
+        format!("this model has no voice `{voice}`: name {listed}"),
+        Some("voice"),
+    ))
+}
+
 /// A talker or a flow model speaks at its own pace: a request for another
 /// speed is refused by name.
 fn unhurried(ask: &SpeechRequest) -> Result<(), ApiError> {
@@ -668,6 +710,7 @@ async fn speak_durations(
     args: &Args,
     meta: &durations::Meta,
 ) -> Result<Response, ApiError> {
+    untold(ask)?;
     let voice = durations_voice(&ask.voice, args, meta)?;
     durations::tokens(meta, &ask.input).map_err(|why| ApiError::openai(why, Some("input")))?;
     let seed = seed(ask);
@@ -691,12 +734,7 @@ async fn speak_referenced(
     args: &Args,
     voiced: &voiced::Voiced,
 ) -> Result<Response, ApiError> {
-    if ask.language.is_some() {
-        return Err(ApiError::openai(
-            "this model is told no language: it speaks the text's",
-            Some("language"),
-        ));
-    }
+    untold(ask)?;
     let mut by = voiced.meta.sampling.clone();
     by.steps = args.steps.unwrap_or(by.steps);
     by.guidance = args.cfg.unwrap_or(by.guidance);
@@ -856,6 +894,52 @@ fn past_positions(reckoned: usize, turn: usize, positions: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A depth decoder's voice is a speaker number, a name the route maps
+    /// to one, or one of OpenAI's (the default); any other name is refused,
+    /// naming the route's voices, the first few and their count.
+    #[test]
+    fn a_depth_voice_no_route_names_is_refused_naming_its_voices() {
+        let mut args = super::Args::default();
+        assert_eq!(super::depth_speaker("3", &args, 0), Ok(3));
+        assert_eq!(super::depth_speaker("Alloy", &args, 5), Ok(5));
+        let why = super::depth_speaker("maria", &args, 0).unwrap_err();
+        assert_eq!(why.status, 400);
+        assert!(
+            why.message().contains("a speaker number"),
+            "{}",
+            why.message()
+        );
+        args.voices = (0..12)
+            .map(|i| (format!("v{i:02}"), i.to_string()))
+            .collect();
+        assert_eq!(super::depth_speaker("v07", &args, 0), Ok(7));
+        let why = super::depth_speaker("maria", &args, 0)
+            .unwrap_err()
+            .message()
+            .to_string();
+        assert!(
+            why.contains("its 12 voices (v00, v01,") && !why.contains("v11"),
+            "{why}"
+        );
+    }
+
+    /// A model told no language refuses one a request names, but `auto`,
+    /// and passes none.
+    #[test]
+    fn a_language_a_model_is_not_told_is_refused_by_name() {
+        let ask = |language: &str| {
+            crate::request::parse(
+                format!(r#"{{"input": "hi", "voice": "alloy"{language}}}"#).as_bytes(),
+            )
+            .expect("a request")
+        };
+        assert!(super::untold(&ask("")).is_ok());
+        assert!(super::untold(&ask(r#", "language": null"#)).is_ok());
+        assert!(super::untold(&ask(r#", "language": "auto""#)).is_ok());
+        let why = super::untold(&ask(r#", "language": "fr""#)).unwrap_err();
+        assert_eq!(why.body["error"]["param"], "language");
+    }
+
     use super::*;
 
     #[test]

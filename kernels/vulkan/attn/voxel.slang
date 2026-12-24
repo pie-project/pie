@@ -8,7 +8,7 @@
 // strip with its own running max and sum, folded at the end. A lane holds
 // `PIE_C_MAX / 32` channels of its strip's accumulator; the answer lands a
 // pair of channels (one bf16 word) a lane, so `channels` is even and at most
-// `PIE_C_MAX`. A row no clip holds lands zero.
+// `PIE_C_MAX`. A row no clip holds is another lane's: unwritten.
 
 #define STRIPS 4
 #define LANES 32
@@ -80,9 +80,6 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 
     uint out_row = uint(row) * c;
     if (end <= begin) {
-        for (uint i = 2u * uint(tid); i < c; i += 2u * THREADS) {
-            y[(out_row + i) >> 1] = 0u;
-        }
         return;
     }
     for (uint i = uint(tid); i < c; i += THREADS) {

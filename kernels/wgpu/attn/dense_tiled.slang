@@ -7,7 +7,9 @@
 // `kv_seg(s)..kv_seg(s + 1)`; with `PIE_CUSTOM`, only where bit
 // `qo * kv_len + kv` (each within the segment) of `mask_bits`, from byte
 // `mask_indptr[s]`, is set. bf16 rows; a lane's quarter is an even number of
-// columns, so it lands whole words.
+// columns, so it lands whole words. A row of no segment is another lane's,
+// whose memory this may be: unwritten. A row whose segment has no keys
+// lands zero.
 
 #ifndef PIE_D
 #error "attn/dense_tiled.slang is compiled at a head width: -DPIE_D"
@@ -91,7 +93,6 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint qi = tid / uint(PIE_PARTS);
     uint part = tid % uint(PIE_PARTS);
     int row = int(group.y) * PIE_BQ + int(qi);
-    int total = segments[uint(params.num_segments)];
     uint kv_head = head / uint(params.num_q_heads / params.num_kv_heads);
     uint d0 = part * uint(PIE_DPT);
 
@@ -119,13 +120,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     GroupMemoryBarrierWithGroupSync();
     int2 span = spans[qi];
-#ifdef PIE_CUSTOM
     int seg = segs[qi];
-#endif
     int lo = workgroupUniformLoad(tile_lo);
     int hi = workgroupUniformLoad(tile_hi);
 
-    bool live = row < total && span.y > span.x;
+    bool live = span.y > span.x;
     uint q_row = (uint(max(row, 0)) * uint(params.num_q_heads) + head) * uint(PIE_D);
     float qv[PIE_DPT];
     float acc[PIE_DPT];
@@ -191,7 +190,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         }
     }
 
-    if (row >= total || row < 0) {
+    if (seg < 0) {
         return;
     }
     float inv = l > 0.0 ? 1.0 / l : 0.0;

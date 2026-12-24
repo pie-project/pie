@@ -803,14 +803,22 @@ pub enum ShardMutation {
     },
     /// Keeps the shard's share of `slots` in its snapshot store
     /// ([`SnapshotSlots`]): each unit's bytes under their content, linked
-    /// from the snapshot's own directory.
+    /// from the snapshot's own directory. A turn of it each time it is sent
+    /// ([`ApplyResult::SlotsPending`]), the same until it is kept.
     SaveSlots(SnapshotSlots),
     /// Writes the shard's kept share of a snapshot into `slots` (fresh
     /// logical ids, unit for unit as saved); `digest` is what its save
     /// answered ([`ApplyResult::SlotsSaved`]), checked before a byte lands.
+    /// A turn of it each time it is sent, as a save.
     LoadSlots {
         slots: SnapshotSlots,
         digest: [u8; 32],
+    },
+    /// The save or load `job` ([`SnapshotSlots::job`]) is asked for no
+    /// more, whether it ended: what it holds goes, and what a save cut
+    /// short wrote.
+    EndSlots {
+        job: u64,
     },
     /// Gives back the shard's share of a snapshot: its links, and each
     /// unit no other snapshot links.
@@ -893,6 +901,25 @@ pub enum ApplyResult {
         bytes: u64,
         fresh: u64,
     },
+    /// A turn of a snapshot's save or load is done and more is left: sent
+    /// again, it goes on. `waits`: for the shard's disk, not its device.
+    SlotsPending {
+        waits: bool,
+    },
+}
+
+/// What a shard answers of its share of a snapshot once kept
+/// ([`ApplyResult::SlotsSaved`]): its digest, the bytes it takes, and what of
+/// them was not on disk before.
+pub type ShareKept = ([u8; 32], u64, u64);
+
+/// What a turn of a snapshot's save or load came to, over every shard: the
+/// whole of it, or that it is to be asked again, `waits` where each shard
+/// not done waits for its disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotsTurn<T> {
+    Done(T),
+    Again { waits: bool },
 }
 
 /// A snapshot's slots as a shard keeps them (`ShardMutation::SaveSlots`).
@@ -906,6 +933,9 @@ pub enum ApplyResult {
 /// topology: shard `k` reads what shard `k` kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSlots {
+    /// The save or load these slots are of, its own until it ends
+    /// ([`ShardMutation::EndSlots`]).
+    pub job: u64,
     /// One path component: the space in each shard's store.
     pub space: String,
     pub snapshot: String,

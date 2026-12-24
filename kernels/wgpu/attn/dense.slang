@@ -9,7 +9,9 @@
 // `qo * kv_len + kv` of `mask_bits`, from byte `mask_indptr[s]`, is set. Four strips of 32 lanes walk the keys,
 // each keeping an online softmax; the strips fold at the end. Rows are
 // `PIE_ACT` (bf16, or f32); a lane lands two head columns. No subgroup
-// operation: the dot products reduce through workgroup memory.
+// operation: the dot products reduce through workgroup memory. A row of no
+// segment is another lane's, whose memory this may be: unwritten. A row
+// whose segment has no keys lands zero.
 
 #ifndef PIE_HEAD_DIM_MAX
 #error "attn/dense.slang is compiled at a head width bound: -DPIE_HEAD_DIM_MAX"
@@ -88,7 +90,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     if (tid == 0u) {
         int begin = -1;
         int end = -1;
-        int seg = 0;
+        int seg = -1;
         if (row >= segments[0] && row < segments[uint(params.num_segments)]) {
             int lo = 0;
             int hi = params.num_segments - 1;
@@ -118,9 +120,10 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // control flow, and the span bounds the key loop.
     int begin = workgroupUniformLoad(dense_begin);
     int end = workgroupUniformLoad(dense_end);
-#ifdef PIE_CUSTOM
     int segment = workgroupUniformLoad(dense_segment);
-#endif
+    if (segment < 0) {
+        return;
+    }
 
     uint out_row = (uint(row) * uint(params.num_q_heads) + uint(head)) * head_dim;
     if (end <= begin) {

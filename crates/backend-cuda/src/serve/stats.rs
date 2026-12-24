@@ -590,6 +590,37 @@ impl Shell {
             .copy_whole_slots(self.device.stream(), shape, pairs)
     }
 
+    /// Each slot `(shape, slot ref)` whole, once every fire and move before
+    /// has landed: a snapshot's share of this load. Named by ref though no
+    /// fire has been yet ([`Self::take_refs`]).
+    pub fn read_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+    ) -> crate::Result<Vec<Vec<u8>>> {
+        self.take_refs();
+        self.pools.read_slots(self.device.stream(), slots)
+    }
+
+    /// Writes `bytes[i]` over slot `slots[i]` whole, once every fire and
+    /// move before has landed. A record written so starts from the fold its
+    /// next fire states: what a fold left ahead of the runtime's count was
+    /// its slot's last occupant's.
+    pub fn write_slots(
+        &mut self,
+        slots: &[(engine::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> crate::Result<()> {
+        use crate::store::layout::{FIXED, RING};
+        self.take_refs();
+        for (_, slot) in slots
+            .iter()
+            .filter(|(shape, _)| [FIXED, RING].contains(shape))
+        {
+            self.rs_ahead.remove(slot);
+        }
+        self.pools.write_slots(self.device.stream(), slots, bytes)
+    }
+
     /// Copies whole slots of `shape` between tiers, on
     /// the stream behind the fires enqueued and ahead of the next.
     pub fn copy_tier_slots(
@@ -670,6 +701,21 @@ impl Shell {
     #[must_use]
     pub fn airborne_steps(&self) -> u64 {
         self.airborne.count()
+    }
+
+    /// The steps this shell has fired since load, arming's included.
+    #[cfg(feature = "test-pins")]
+    #[must_use]
+    pub fn steps_fired(&self) -> u64 {
+        self.airborne.entered()
+    }
+
+    /// The compositions arming stated eager by name, by key, in a stable
+    /// order.
+    #[cfg(feature = "test-pins")]
+    #[must_use]
+    pub fn stated_eager(&self) -> Vec<String> {
+        self.cache.stated_eager()
     }
 
     #[must_use]

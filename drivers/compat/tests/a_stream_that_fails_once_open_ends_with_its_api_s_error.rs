@@ -21,6 +21,7 @@ fn stream(protocol: &ChatProtocol, body: Value) -> ChatStream {
 #[test]
 fn a_stream_that_fails_once_open_ends_with_its_api_s_error() {
     let short = "pipeline: [starved] There wasn't enough memory to answer.";
+    let told = "There wasn't enough memory to answer.";
     let user = json!([{"role": "user", "content": "Go"}]);
 
     let chat = ChatProtocol::OpenAiChat;
@@ -32,7 +33,7 @@ fn a_stream_that_fails_once_open_ends_with_its_api_s_error() {
     assert_eq!(frames.len(), 1);
     assert_eq!(frames[0].event, None);
     assert_eq!(frames[0].data["error"]["type"], "overloaded_error");
-    assert_eq!(frames[0].data["error"]["message"], short);
+    assert_eq!(frames[0].data["error"]["message"], told);
 
     let messages = ChatProtocol::Anthropic;
     let mut s = stream(
@@ -54,7 +55,7 @@ fn a_stream_that_fails_once_open_ends_with_its_api_s_error() {
     assert_eq!(frames[0].event.as_deref(), Some("error"));
     assert_eq!(frames[0].data["type"], "error");
     assert_eq!(frames[0].data["code"], "overloaded_error");
-    assert_eq!(frames[0].data["message"], short);
+    assert_eq!(frames[0].data["message"], told);
     assert_eq!(frames[0].data["sequence_number"], opened);
 
     let failed = chat.server("pipeline: forward failed");
@@ -66,4 +67,40 @@ fn a_stream_that_fails_once_open_ends_with_its_api_s_error() {
         sse_error(&mut s, &failed)[0].data["error"]["type"],
         "server_error"
     );
+}
+
+/// A refused lane streamed ends with its own sentence alone, as a whole
+/// answer's error does: no path of a build, nothing of a channel.
+#[test]
+fn a_streamed_refusal_ends_with_the_request_s_own_sentence() {
+    let own = "token 200000, out of range for a vocabulary of 151936";
+    let refused = format!(
+        "prefill drain: channel /pie/crates/inferlet/src/step/mod.rs:598 take: channel is \
+         poisoned: pipeline: forward failed: engine: lane 0 refused: instance 1: \
+         [invalid_request] {own}"
+    );
+    let user = json!([{"role": "user", "content": "Go"}]);
+    for (protocol, body) in [
+        (
+            ChatProtocol::OpenAiChat,
+            json!({"model": "m", "messages": user, "stream": true}),
+        ),
+        (
+            ChatProtocol::Anthropic,
+            json!({"model": "m", "max_tokens": 8, "messages": user, "stream": true}),
+        ),
+        (
+            ChatProtocol::OpenAiResponses,
+            json!({"model": "m", "input": "Go", "stream": true}),
+        ),
+    ] {
+        let mut s = stream(&protocol, body);
+        let frames = sse_error(&mut s, &protocol.server(&refused));
+        let said = frames
+            .iter()
+            .map(|frame| frame.data.to_string())
+            .collect::<String>();
+        assert!(said.contains(own), "{said}");
+        assert!(!said.contains('/') && !said.contains("poisoned"), "{said}");
+    }
 }

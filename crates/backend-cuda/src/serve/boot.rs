@@ -159,6 +159,10 @@ pub struct Knobs {
     /// of [`crate::inputs::MASK_ALLOWANCE`].
     #[cfg(feature = "test-pins")]
     pub mask_allowance: Option<u64>,
+    /// A test's pinned count of the bodies arming holds, in place of
+    /// [`crate::record::MAX_BODIES`].
+    #[cfg(feature = "test-pins")]
+    pub bodies_belt: Option<usize>,
 }
 
 /// A test build's weight residency (feature `test-pins`): what the weight

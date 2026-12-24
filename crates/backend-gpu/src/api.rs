@@ -161,18 +161,6 @@ pub fn each_pass<'a>(
     }
 }
 
-/// The rows of `trace`'s widest token table, where it embeds any.
-fn token_rows(trace: &Trace) -> Option<u32> {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(poem_ir::Gather::Embed { vocab, .. }) => Some(*vocab),
-            _ => None,
-        })
-        .max()
-}
-
 /// A lane whose tokens (as its guest resolved them, or as stated) hold an
 /// id at or past `vocab` (an out-of-bounds row the device would read as row
 /// 0) faults by name: the lanes of the attachment it is of, or itself alone.
@@ -184,15 +172,8 @@ fn out_of_range_tokens<B: Serve>(
 ) {
     for (at, lane) in step.lanes.iter().enumerate() {
         let tokens = envelope.tokens[at].as_deref().unwrap_or(&lane.tokens);
-        let Some(&id) = tokens.iter().find(|&&id| id >= vocab) else {
+        let Some(what) = engine::ports::out_of_range(tokens, vocab) else {
             continue;
-        };
-        // A skip row (`engine::ports::SKIP_TOKEN`) is a contract id, not an
-        // out-of-range one; this engine does not carry skip rows yet.
-        let what = if id == engine::ports::SKIP_TOKEN {
-            "a skip row (token -1), which this engine does not carry yet".to_string()
-        } else {
-            format!("token {id}, out of range for a vocabulary of {vocab}")
         };
         let lane_at = u32::try_from(at).unwrap_or(u32::MAX);
         match step
@@ -1105,7 +1086,7 @@ where
         if ordinal > 0 {
             return Err(Error::unsupported(B::KIND, "device ordinal selection"));
         }
-        self.vocab = token_rows(&trace);
+        self.vocab = engine::ports::token_rows(&trace);
 
         let Checkpoint::Path(path) = checkpoint else {
             return Err(Error::Load(format!(

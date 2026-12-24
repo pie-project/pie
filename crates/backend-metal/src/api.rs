@@ -68,6 +68,9 @@ pub struct Metal {
     boot: DeviceBoot,
     contract_for: ContractFor,
     shell: Option<Shell>,
+    /// The rows of the loaded trace's widest token table: a lane stating
+    /// an id past it is refused by name ([`engine::ports::token_rows`]).
+    vocab: Option<u32>,
     caps: Option<Capabilities>,
     next_fire: u64,
     next_frame: u64,
@@ -144,6 +147,7 @@ impl Metal {
             boot,
             contract_for,
             shell: None,
+            vocab: None,
             caps: None,
             next_fire: 1,
             next_frame: 1,
@@ -290,6 +294,7 @@ fn fault(fault: Fault) -> Error {
         Fault::Adapterless { .. }
         | Fault::AdapterWord { .. }
         | Fault::GeometryLanes { .. }
+        | Fault::Untabled { .. }
         | Fault::OutputRows { .. } => Error::Invalid(fault.to_string()),
         Fault::AdapterSlots { .. } => Error::Exhausted {
             resource: "adapter slots",
@@ -1445,6 +1450,7 @@ impl Engine for Metal {
         );
         // Counted from ready on: what the load's own fires read is not.
         shell.take_weights_read();
+        self.vocab = engine::ports::token_rows(shell.trace());
         self.shell = Some(shell);
         self.caps = Some(caps.clone());
         Ok(Loaded {
@@ -1986,6 +1992,11 @@ impl Metal {
         submission: &Step,
         at: engine::StepDone,
     ) -> EngineResult<(FireTicket, PendingStep)> {
+        // A lane stating a token id past the vocabulary is refused by name
+        // before the step runs: the device would read another row.
+        if let Some(vocab) = self.vocab {
+            submission.refuse_out_of_range_tokens(vocab)?;
+        }
         let attached: Vec<Attached> = submission
             .attachments
             .iter()

@@ -32,6 +32,7 @@ mod a_class_s_scaled_cut_leaves_the_next_class_s_first_row_alone;
 mod a_closed_contexts_kept_memory_serves_the_next;
 #[cfg(feature = "cuda")]
 mod a_column_cut_over_i32_moves_the_exact_values;
+mod a_composition_given_back_is_stated_without_a_fire;
 mod a_conv_decoder_fires_over_a_voxel_input;
 #[cfg(feature = "cuda")]
 mod a_cut_leaving_an_empty_half_answers_the_host;
@@ -103,6 +104,7 @@ mod a_scalar_beside_a_channel_weight_answers_the_host;
 mod a_second_load_on_a_serving_thread_lays_its_own;
 mod a_segment_pool_answers_the_host_reference;
 mod a_shifted_body_admits_the_split_that_moved;
+mod a_slot_written_before_the_first_fire_lies_where_its_ref_says;
 mod a_small_ring_table_copies_what_a_large_one_does;
 #[cfg(feature = "cuda")]
 mod a_softmax_route_over_f32_scores_answers_the_host;

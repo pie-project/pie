@@ -5,7 +5,7 @@
 // Resampling over clip tables, a pair of output columns a lane and an output
 // row a grid row: each output row's voxel is read from `o_grid` and its
 // source from the input clip `grid` names at the same index; a row no clip
-// holds lands zero. `PIE_UPSAMPLE`: nearest by `(r1, r2, r3)`, the first
+// holds is another lane's: unwritten. `PIE_UPSAMPLE`: nearest by `(r1, r2, r3)`, the first
 // frame kept alone when `p3` (`(t - 1) * r1 + 1` frames). `PIE_SHUFFLE`:
 // channel blocks of `r1 r2 r3` spread into space and time, the first `p3`
 // frames trimmed. `PIE_UNSHUFFLE`: the inverse, space and time folded into
@@ -105,13 +105,13 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     Clip og;
     int fire_row = int(row) + int(params.y_base);
     int l = clip_of(o_grid, int(params.clips), fire_row, og);
-    float2 v = float2(0.0);
-    if (l >= 0) {
-        Clip ig = clip_at(grid, l);
-        ig.off -= int(params.x_base);
-        Voxel o = unravel(og, fire_row - og.off);
-        v = float2(sample(ig, o, col), both ? sample(ig, o, col + 1u) : 0.0);
+    if (l < 0) {
+        return;
     }
+    Clip ig = clip_at(grid, l);
+    ig.off -= int(params.x_base);
+    Voxel o = unravel(og, fire_row - og.off);
+    float2 v = float2(sample(ig, o, col), both ? sample(ig, o, col + 1u) : 0.0);
     pair_put(y, row * width + col, both, v);
 }
 
