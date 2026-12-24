@@ -125,6 +125,8 @@ fn encode(
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
+            // (its own rows, within the most it reads)
+            Some(model::RowCount::Most(n)) if len <= n => len,
             Some(
                 model::RowCount::Multiple(n)
                 | model::RowCount::MultipleUpTo(model::MultipleUpTo { multiple: n, .. }),
