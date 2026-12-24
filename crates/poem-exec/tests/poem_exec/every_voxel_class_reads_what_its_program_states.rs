@@ -294,9 +294,16 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         match class.need {
             Some(VoxelNeed::PerToken(..)) | None => {}
             Some(VoxelNeed::PerLane(n)) => {
-                if !stated.iter().any(|rows| {
-                    rows.and_then(poem_ir::RowCount::most)
-                        .is_some_and(|most| n % u64::from(most) == 0)
+                // (an exact count, that many times over its lanes)
+                if !class.read.iter().any(|&id| {
+                    let input = &trace.inputs[id as usize];
+                    let stated = match input.rows {
+                        Some(poem_ir::RowCount::Exact(rows)) => {
+                            Some(rows * input.lanes.unwrap_or(1))
+                        }
+                        rows => rows.and_then(poem_ir::RowCount::most),
+                    };
+                    stated.is_some_and(|most| n % u64::from(most) == 0)
                 }) {
                     found.push(format!(
                         "{name}: class {} reads {n} a lane, which none it reads states: {stated:?}",

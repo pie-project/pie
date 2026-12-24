@@ -134,6 +134,7 @@ fn on_device(device: &Context, head_dim: usize) {
                 ArgValue::ABSENT,
                 ArgValue::ABSENT,
                 0u32.arg(),
+                ArgValue::ABSENT,
             ],
         )
         .expect("the scalar kernel launches");
