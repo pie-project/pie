@@ -139,7 +139,11 @@ def denoiser(c):
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        # A text row's index lands in the fourth column, past the three kept:
+        # it reads (0, 0, 0) and turns by none, as its release hands its text
+        # rows ids of zeros (`text_ids = torch.zeros(L, 3)`, diffusers'
+        # pipeline_flux.py:387).
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
