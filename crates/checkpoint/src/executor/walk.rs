@@ -2018,6 +2018,7 @@ impl Walk<'_, '_> {
                     Some(QuantScheme::Mxfp4E2M1E8M0 | QuantScheme::Nvfp4E2M1E4M3),
                 ) => Elements::E2m1(bytes),
                 (TileMapKind::Scale, Some(QuantScheme::Int4B8)) => Elements::Int4B8(bytes),
+                (TileMapKind::Scale, Some(QuantScheme::Int8B128)) => Elements::Int8B128(bytes),
                 (TileMapKind::Scale, Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor)) => {
                     Elements::E4m3(bytes)
                 }

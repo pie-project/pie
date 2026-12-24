@@ -369,6 +369,8 @@ pub enum Elements<'a> {
     E2m1(&'a [u8]),
     /// Signed 4-bit codes offset by eight, two a byte, the low nibble first.
     Int4B8(&'a [u8]),
+    /// Signed 8-bit codes offset by 128, one a byte.
+    Int8B128(&'a [u8]),
     /// e4m3 codes, one a byte.
     E4m3(&'a [u8]),
     /// Unsigned codes of `bits` each, one little-endian bit stream.
@@ -393,7 +395,7 @@ impl<'a> Elements<'a> {
         match *self {
             Self::Plain { bytes, width, .. } => bytes.len() / width,
             Self::E2m1(bytes) | Self::Int4B8(bytes) => bytes.len() * 2,
-            Self::E4m3(bytes) => bytes.len(),
+            Self::Int8B128(bytes) | Self::E4m3(bytes) => bytes.len(),
             Self::Codes { bytes, bits } => bytes.len() * 8 / bits as usize,
         }
     }
@@ -424,6 +426,11 @@ impl<'a> Elements<'a> {
                 for byte in bytes {
                     each(f32::from((byte & 0xF) as i8 - 8));
                     each(f32::from((byte >> 4) as i8 - 8));
+                }
+            }
+            Self::Int8B128(bytes) => {
+                for &byte in bytes {
+                    each(f32::from(byte) - 128.0);
                 }
             }
             Self::E4m3(bytes) => {
@@ -484,9 +491,10 @@ mod tests {
 
     #[test]
     fn packed_codes_read_low_bits_first() {
-        // e2m1 and offset int4: the low nibble, then the high
+        // e2m1 and offset int4: the low nibble, then the high; offset int8
         assert_eq!(values(Elements::E2m1(&[0x91])), [0.5, -0.5]);
         assert_eq!(values(Elements::Int4B8(&[0x0F])), [7.0, -8.0]);
+        assert_eq!(values(Elements::Int8B128(&[0xFF, 0x00])), [127.0, -128.0]);
         // MLX's 2, 4 and 8-bit codes, and its 6-bit stream, four to three bytes
         assert_eq!(
             values(Elements::Codes {
