@@ -143,7 +143,9 @@ impl Share {
             for slot in unit {
                 out.write_all(slot).map_err(|e| io("writing a unit", e))?;
             }
-            out.sync_data().map_err(|e| io("writing a unit", e))?;
+            // Whole on the disk before its name is, so a unit found under its
+            // name is linked as it stands, whatever became of its save.
+            settle(&out).map_err(|e| io("writing a unit", e))?;
             std::fs::rename(&part, &file).map_err(|e| io("landing a unit", e))?;
             self.fresh += len;
         }
@@ -161,6 +163,16 @@ impl Share {
         self.store.parent().unwrap_or(&self.store)
     }
 
+    /// Makes the share outlast a power loss: its place in the snapshot's
+    /// directory and each directory that leads there (the shares', the
+    /// space's, the store's), then all that was settled before.
+    fn flush(&self) -> std::io::Result<()> {
+        for dir in self.dir.ancestors().skip(1).take(4) {
+            settle_dir(dir)?;
+        }
+        flush_dir(&self.dir)
+    }
+
     /// Puts the share in its place, unless its caller has gone (`held` is
     /// the writer's alone): checked under the store's lock, so a drop sent
     /// after the caller went finds the share or it never lands.
@@ -172,10 +184,15 @@ impl Share {
             return Err(cut_short());
         }
         (|| -> std::io::Result<()> {
-            std::fs::write(self.tmp.join(INDEX), &text)?;
-            std::fs::File::open(&self.tmp)?.sync_all()?;
+            let mut index = std::fs::File::create(self.tmp.join(INDEX))?;
+            index.write_all(&text)?;
+            settle(&index)?;
+            settle_dir(&self.tmp)?;
             let _ = drop_dir(&self.dir);
-            std::fs::rename(&self.tmp, &self.dir)
+            std::fs::rename(&self.tmp, &self.dir)?;
+            self.flush().inspect_err(|_| {
+                let _ = drop_dir(&self.dir);
+            })
         })()
         .map_err(|e| io("landing a share", e))?;
         Ok((digest, self.bytes, self.fresh))
@@ -192,6 +209,8 @@ pub(crate) struct Saving {
     kept: Option<ShareKept>,
     /// The units taken.
     pub(crate) taken: usize,
+    /// The least a piece past a turn's first took.
+    pub(crate) quickest: Option<std::time::Duration>,
 }
 
 impl Saving {
@@ -227,6 +246,7 @@ impl Saving {
             writer: Some(writer),
             kept: None,
             taken: 0,
+            quickest: None,
         })
     }
 
@@ -278,6 +298,8 @@ pub(crate) struct Loading {
     count: usize,
     /// The units handed out.
     pub(crate) taken: usize,
+    /// The least a piece past a turn's first took.
+    pub(crate) quickest: Option<std::time::Duration>,
 }
 
 impl Loading {
@@ -322,6 +344,7 @@ impl Loading {
             held,
             count,
             taken: 0,
+            quickest: None,
         })
     }
 
@@ -519,6 +542,45 @@ fn drop_dir(dir: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
+}
+
+/// Puts `file`'s bytes on the disk before anything written after them. On
+/// Apple a sync flushes the drive's whole cache, some ms each: here the drive
+/// only keeps the order, and one [`flush_dir`] makes all of it last.
+#[cfg_attr(target_vendor = "apple", allow(unsafe_code))]
+fn settle(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the call, and the command takes no argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } != -1 {
+            return Ok(());
+        }
+        // A file system with no barrier: the flush itself.
+    }
+    file.sync_data()
+}
+
+/// [`settle`] for a directory's entries.
+fn settle_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(target_vendor = "apple") {
+        settle(&std::fs::File::open(dir)?)
+    } else {
+        flush_dir(dir)
+    }
+}
+
+/// A directory's entries, on the disk for good, and on Apple whatever was
+/// settled before them.
+#[cfg(unix)]
+fn flush_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn flush_dir(_dir: &Path) -> std::io::Result<()> {
+    // No handle on a directory to sync.
+    Ok(())
 }
 
 #[cfg(unix)]

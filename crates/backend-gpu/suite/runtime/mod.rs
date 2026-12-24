@@ -1,12 +1,14 @@
 mod beam;
 mod bounded_measuring;
 mod churn;
+mod dense_selection;
 mod fold;
 mod guest_state;
 mod hosted;
 pub mod laid_lengths;
 mod lane_refusal;
 mod outputs;
+mod pooled_selection;
 mod port;
 mod scores;
 mod settle_key;

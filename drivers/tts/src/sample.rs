@@ -321,6 +321,50 @@ pub fn draw(logits: &[f32], by: Draw, unit: f64) -> u32 {
     argmax(&scaled)
 }
 
+/// A draw among a distribution's likeliest codes: at most `top_k` of them,
+/// and of those the ones whose own mass and all likelier codes' is within
+/// `top_p` of the whole distribution's (so the code that crosses it is
+/// dropped); always the likeliest.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Within {
+    /// The temperature of a draw; 0 takes the argmax.
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+}
+
+impl Within {
+    /// The code drawn off `logits`, `unit` a draw in [0, 1).
+    pub fn draw(self, logits: &[f32], unit: f64) -> u32 {
+        if self.temperature == 0.0 || logits.is_empty() {
+            return argmax(logits);
+        }
+        let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mass = |l: f32| (f64::from(l - top) / f64::from(self.temperature)).exp();
+        let total: f64 = logits.iter().map(|&l| mass(l)).sum();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let mut kept = 0.0;
+        let mut among = Vec::new();
+        for (rank, &code) in order.iter().take(self.top_k.max(1)).enumerate() {
+            let p = mass(logits[code]);
+            if rank > 0 && (kept + p) / total > f64::from(self.top_p) {
+                break;
+            }
+            kept += p;
+            among.push((code, p));
+        }
+        let mut at = unit * kept;
+        for &(code, p) in &among {
+            if at < p {
+                return code as u32;
+            }
+            at -= p;
+        }
+        order[0] as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +424,28 @@ mod tests {
             .map(|i| draw(&[1.0, 3.0, 2.0, 0.5], top, f64::from(i) / 100.0))
             .collect();
         assert_eq!(drawn.into_iter().collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn a_draw_within_a_share_drops_the_code_that_crosses_it() {
+        // Of the whole: 0.5, 0.3, 0.15, 0.05.
+        let logits = [0.3f32, 0.5, 0.05, 0.15].map(f32::ln);
+        let among = |top_k, top_p| {
+            let by = Within {
+                temperature: 1.0,
+                top_k,
+                top_p,
+            };
+            let drawn: std::collections::BTreeSet<u32> = (0..200)
+                .map(|i| by.draw(&logits, f64::from(i) / 200.0))
+                .collect();
+            drawn.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(among(4, 0.9), [0, 1]);
+        assert_eq!(among(4, 0.96), [0, 1, 3]);
+        assert_eq!(among(1, 1.0), [1]);
+        // The likeliest is kept though it crosses alone.
+        assert_eq!(among(4, 0.4), [1]);
     }
 
     #[test]

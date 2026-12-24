@@ -1,0 +1,171 @@
+# The decoder half of a neural codec as DAC's descendants lay it (the
+# Qwen3-TTS tokenizer's, Fish Audio's): a causal transformer over the
+# stream's frames, then a causal convolutional decoder up to the waveform
+# under Snake activations. A family composes them in its own readings and
+# reads each by `importers/lib/snake_codec.poem`.
+
+load("//lib/attn.poem", "attend")
+load("//lib/elemwise.poem", "copy", "residual_add", "snake")
+load("//lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
+load("//lib/norm.poem", "standardize")
+
+def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
+    """A convolution along a clip's frames that reads only the past, zeros
+    ahead of the first."""
+    per = 1 if depthwise else c_in
+    s = struct(
+        w = weight([c_out, per * taps], dtype.bf16),
+        bias = weight([c_out], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", dilation = dilation, depthwise = depthwise)
+        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)[0]
+
+    return module(s, forward)
+
+def snake_log(ch):
+    """BigVGAN's Snake, its two scales a channel held as their logs."""
+    s = struct(
+        alpha = weight([ch], dtype.f32),
+        beta = weight([ch], dtype.f32),
+    )
+
+    def forward(s, x):
+        return snake(x, s.alpha, s.beta)
+
+    return module(s, forward)
+
+def snake1d(ch):
+    """DAC's Snake (`dac.nn.layers.Snake1d`): `x + sin^2(alpha x) / alpha`."""
+    s = struct(alpha = weight([ch], dtype.f32))
+
+    def forward(s, x):
+        xf = x.cast(dtype.f32)
+        sn = (xf * s.alpha).sin()
+        return (xf + (sn * sn) / (s.alpha + 1e-9)).cast(x.dtype)
+
+    return module(s, forward)
+
+def stream_layer(c, dense):
+    """A layer of the causal transformer over a stream's frames, its keys those
+    of the last `c.window` rows; `c`: `hidden`, `heads`, `head_dim`,
+    `inter`, `window`, `theta`, `eps`. A release's layer scales are folded
+    into `o` and the MLP's `down`."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, dense, eps = c.eps),
+        q = linear(c.hidden, c.heads * hd, dense),
+        k = linear(c.hidden, c.heads * hd, dense),
+        v = linear(c.hidden, c.heads * hd, dense),
+        o = linear(c.heads * hd, c.hidden, dense),
+        mlp_norm = rmsnorm(c.hidden, dense, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter, dense),
+        kv = state([tokens, 2, c.heads, hd], dense),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = attend(q, arm, s.kv, c.heads, c.heads, hd, sm_scale, window = c.window)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def upsampler(dim, r, dense):
+    """`r` frames a frame, then a ConvNeXt block over them."""
+    s = struct(
+        w = linear(dim, r * dim, dense, bias = dense),
+        dw = causal_conv1d(dim, dim, 7, depthwise = True),
+        norm = layernorm(dim, dense, eps = 1e-6),
+        fc1 = linear(dim, 4 * dim, dense, bias = dense),
+        fc2 = linear(4 * dim, dim, dense),
+        # The bias negated, which the layer scale standardizes against.
+        fc2_bias = weight([dim], dense),
+        gamma = weight([dim], dense),
+    )
+
+    def forward(s, x, grid):
+        x = s.w(x)
+        x, grid = ops.conv.pixel_shuffle(x, grid, [r, 1, 1])
+        h = s.dw(x, grid)
+        h = s.norm(h)
+        h = ops.elemwise.gelu(s.fc1(h), False)
+        h = standardize(s.fc2(h), s.fc2_bias, s.gamma)
+        return (ops.elemwise.add(x, h), grid)
+
+    return module(s, forward)
+
+def snake_unit(c_out, dilation, dense, snake):
+    s = struct(
+        snake1 = snake(c_out),
+        conv1 = causal_conv1d(c_out, c_out, 7, dilation = dilation),
+        snake2 = snake(c_out),
+        conv2 = linear(c_out, c_out, dense, bias = dense),
+    )
+
+    def forward(s, x, grid):
+        h = s.snake1(copy(x))
+        h = s.conv1(h, grid)
+        h = s.snake2(h)
+        h = s.conv2(h)
+        return ops.elemwise.add(x, h)
+
+    return module(s, forward)
+
+def snake_block(c_in, r, dense, snake):
+    """`r` frames a frame at half the channels, then three dilated units."""
+    c_out = c_in // 2
+    s = struct(
+        snake = snake(c_in),
+        up = causal_conv1d(r * c_out, c_in, 2),
+        units = [snake_unit(c_out, d, dense, snake) for d in [1, 3, 9]],
+    )
+
+    def forward(s, x, grid):
+        x = s.snake(x)
+        x = s.up(x, grid)
+        x, grid = ops.conv.pixel_shuffle(x, grid, [r, 1, 1])
+        for unit in s.units:
+            x = unit(x, grid)
+        return (x, grid)
+
+    return module(s, forward)
+
+def snake_decoder(pre, width, up, rates, dense, snake, clip, bounded = False):
+    """A clip of the transformer's frames (`pre` wide), time along its frames,
+    up to the waveform: `up` a frame, then the channels halved from `width`
+    at each of `rates`. Each transposed conv is a causal conv into the
+    rate's phases, then shuffled out along time. `clip`: the most frames a
+    run of it holds; `bounded`: the release's last `tanh`."""
+    last = width // (1 << len(rates))
+    s = struct(
+        upsamplers = [upsampler(pre, r, dense) for r in up],
+        first = causal_conv1d(width, pre, 7),
+        blocks = [snake_block(width // (1 << i), r, dense, snake) for i, r in enumerate(rates)],
+        snake = snake(last),
+        # The audio and a zero channel beside it: a bf16 row lands in whole
+        # words on Vulkan.
+        last = causal_conv1d(2, last, 7),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("frames", dtype.bf16, "voxel", pre, rows = most(clip))
+        for u in s.upsamplers:
+            x, grid = u(x, grid)
+        x = s.first(x, grid)
+        for b in s.blocks:
+            x, grid = b(x, grid)
+        x = s.snake(x)
+        x = s.last(x, grid)
+        if bounded:
+            x = x.cast(dtype.f32).tanh()
+        output("audio", x, grid = grid)
+        return x
+
+    return module(s, forward)

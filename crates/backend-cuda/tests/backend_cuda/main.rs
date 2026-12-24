@@ -4,6 +4,8 @@ pub use common::POOL;
 
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_merge_arm_computed_over_every_row_keeps_to_its_own;
+mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
+mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
 #[cfg(feature = "cuda")]
 mod a_wide_residual_blend_runs_on_one_kernel;
 mod bound;
@@ -134,6 +136,8 @@ mod an_f16_layer_runs_as_torch_half_runs_it;
 mod an_f32_rmsnorm_answers_what_the_host_answers;
 #[cfg(feature = "cuda")]
 mod an_mla_absorb_answers_its_formula;
+#[cfg(feature = "cuda")]
+mod an_mla_prompt_replays_the_body_armed_for_its_bucket;
 mod an_mtp_head_s_fp8_experts_arm_over_their_readout_rows;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;

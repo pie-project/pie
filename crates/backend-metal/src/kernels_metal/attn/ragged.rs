@@ -374,6 +374,8 @@ pub fn fire(
                     rows.arg(),
                     m[2],
                     m[3],
+                    // (the ragged binds its rows whole: its indptrs count from 0)
+                    0i32.arg(),
                 ],
             )
         }
