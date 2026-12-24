@@ -22,6 +22,10 @@ const SLOTS: usize = 3;
 /// Each slot's window as held: `id + 1`, 0 for none yet.
 const BANK: [i32; SLOTS * 2] = [0, 8, 12, 5, 3, 9];
 
+/// The ids one window lands: the pool, the ids' and the outputs' buffers, the
+/// window's first row and its rows.
+type Fire<'a> = &'a dyn Fn(&mut Gpu, StatePool, u32, u32, u32, usize) -> Vec<u32>;
+
 /// One fire's lanes walked as one window, then as two (the second from
 /// row `cut`): the ids each lands and the bank after, as raw words.
 fn walks(
@@ -29,7 +33,7 @@ fn walks(
     ids: &[i32],
     slot_rows: &[u32],
     cut: usize,
-    fire: &dyn Fn(&mut Gpu, StatePool, u32, u32, u32, usize) -> Vec<u32>,
+    fire: Fire<'_>,
 ) -> [(Vec<u32>, Vec<u32>); 2] {
     let rows = ids.len();
     let slots = gpu.up_u32(slot_rows);
