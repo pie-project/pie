@@ -180,6 +180,15 @@ impl pie::inferlet::model::Host for ProcessCtx {
     async fn rs_state_size(&mut self) -> Result<u64> {
         Ok(model::model().rs_caps().state_size)
     }
+
+    async fn takes_rows_back(&mut self) -> Result<bool> {
+        let buffers = |stores: &crate::store::registry::Stores| {
+            let pool = stores.shared.as_ref();
+            pool.is_some_and(|pool| pool.lock().unwrap().takes_rows_back())
+        };
+        Ok(!model::model().rs_caps().has_state()
+            || crate::store::registry::all_for_model(0).iter().all(buffers))
+    }
 }
 
 /// The most rows one pass reads out of `output`: its layers for a lane's;

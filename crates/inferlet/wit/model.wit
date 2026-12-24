@@ -169,4 +169,10 @@ interface model {
     // Size in bytes of one folded recurrent state. 0 if the model keeps
     // none (attention only, windowed or not).
     rs-state-size: func() -> u64;
+
+    // Whether a pass of tokens can be taken back: the rows it wrote and did
+    // not fold, written over, leave no trace. False where a recurrent state
+    // (a short convolution's) takes in every row written: verify no guesses
+    // there. Says nothing of lanes that carry audio or image frames.
+    takes-rows-back: func() -> bool;
 }
