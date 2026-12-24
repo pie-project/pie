@@ -27,7 +27,9 @@ pub fn reads(op: &Operation) -> Option<Reader> {
     };
     match op {
         // A lane's mask is per-lane data, read in the arm its rows land in
-        // whether it states one or not: it never shapes the reading.
+        // whether it states one or not: it never shapes the reading. A bias
+        // (a relative one, Inkling 2's) and a log-sum-exp beside the output
+        // do not either: the attention reads its row's heads as a plain one.
         Attn::Paged {
             q,
             plan,
@@ -36,19 +38,6 @@ pub fn reads(op: &Operation) -> Option<Reader> {
             head_dim,
             kv_heads,
             selection: None,
-            bias: None,
-            ..
-        }
-        | Attn::Paged {
-            q,
-            plan,
-            cache,
-            window,
-            head_dim,
-            kv_heads,
-            selection: None,
-            bias: Some(_),
-            lse: None,
             ..
         }
         | Attn::Paged {
