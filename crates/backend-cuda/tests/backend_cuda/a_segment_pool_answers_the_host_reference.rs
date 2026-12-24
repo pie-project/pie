@@ -3,7 +3,8 @@
 //! `gather.segment_pool`'s kernel (`kernels/cuda/gather/rows.cu`, launched by
 //! `kernels/cuda/gather/gather.poem`) against the host reference: each lane's
 //! rows of a fire pooled to one f32 row, its first, its last or their mean,
-//! zeros for a lane of none, over bf16 and f32 rows.
+//! zeros for a lane of none, over bf16 and f32 rows, the seats packed out of
+//! order.
 
 use std::ffi::{CString, c_void};
 
@@ -27,10 +28,10 @@ fn upload(bytes: &[u8]) -> Buffer {
     buf
 }
 
-fn reference(x: &[f32], csr: &[i32], pooling: i32) -> Vec<f32> {
-    let mut out = vec![0f32; (csr.len() - 1) * WIDTH];
+fn reference(x: &[f32], seats: &[[i32; 2]], pooling: i32) -> Vec<f32> {
+    let mut out = vec![0f32; seats.len() * WIDTH];
     for (l, o) in out.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
-        let (lo, hi) = (csr[l] as usize, csr[l + 1] as usize);
+        let [lo, hi] = seats[l].map(|row| row as usize);
         if hi <= lo {
             continue;
         }
@@ -102,10 +103,12 @@ fn a_segment_pool_answers_the_host_reference() {
     };
 
     let rows: usize = LANES.iter().sum();
-    let mut csr = vec![0i32];
-    for n in LANES {
-        csr.push(csr.last().unwrap() + n as i32);
-    }
+    // The seats' rows packed last seat first.
+    let mut end = rows as i32;
+    let seats = LANES.map(|n| {
+        end -= n as i32;
+        [end, end + n as i32]
+    });
     // bf16-exact values, so the bf16 and f32 kernels pool the same numbers.
     let x: Vec<f32> = (0..rows * WIDTH)
         .map(|i| {
@@ -113,8 +116,8 @@ fn a_segment_pool_answers_the_host_reference() {
             f32::from_bits(u32::from(bf16_bits(v)) << 16)
         })
         .collect();
-    let d_csr = upload(
-        &csr.iter()
+    let d_bounds = upload(
+        &(seats.iter().flatten())
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<u8>>(),
     );
@@ -131,16 +134,16 @@ fn a_segment_pool_answers_the_host_reference() {
         let d_x = upload(&bytes);
         for pooling in 0..3i32 {
             let d_y = upload(&vec![0xffu8; lanes * WIDTH * 4]);
-            let (mut px, mut pc, mut py) = (d_x.ptr(), d_csr.ptr(), d_y.ptr());
-            let (mut width, mut x_rows, mut csr_rows, mut mode) =
-                (WIDTH as i32, rows as i32, csr.len() as i32, pooling);
+            let (mut px, mut pc, mut py) = (d_x.ptr(), d_bounds.ptr(), d_y.ptr());
+            let (mut width, mut x_rows, mut stated, mut mode) =
+                (WIDTH as i32, rows as i32, seats.len() as i32, pooling);
             let mut args: [*mut c_void; 7] = [
                 (&raw mut px).cast(),
                 (&raw mut pc).cast(),
                 (&raw mut py).cast(),
                 (&raw mut width).cast(),
                 (&raw mut x_rows).cast(),
-                (&raw mut csr_rows).cast(),
+                (&raw mut stated).cast(),
                 (&raw mut mode).cast(),
             ];
             let cfg = dr::CUlaunchConfig {
@@ -177,7 +180,7 @@ fn a_segment_pool_answers_the_host_reference() {
                 .iter()
                 .map(|w| f32::from_le_bytes(*w))
                 .collect();
-            let want = reference(&x, &csr, pooling);
+            let want = reference(&x, &seats, pooling);
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert!(
                     (g - w).abs() <= 1e-5,

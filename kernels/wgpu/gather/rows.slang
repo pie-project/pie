@@ -16,7 +16,7 @@
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
 // - `PIE_POOL`: bf16 rows averaged in blocks of `block` (a word a lane, two
 //   values).
-// - `PIE_SEGMENT_POOL`: one f32 row a lane of the rows `csr` bounds (fire
+// - `PIE_SEGMENT_POOL`: one f32 row a lane of its seat's `bounds` (fire
 //   rows of `x`, bound whole): their first (`pooling` 0), their last (1) or
 //   their mean (2), zeros for a lane of none; an element a lane (`x` bf16, or
 //   f32 under `PIE_F32`).
@@ -214,7 +214,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 #elif defined(PIE_SEGMENT_POOL)
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
-[[vk::binding(1)]] StructuredBuffer<int> csr;
+[[vk::binding(1)]] StructuredBuffer<int> bounds;
 [[vk::binding(2)]] RWStructuredBuffer<float> y;
 
 struct Params {
@@ -241,8 +241,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (c >= params.width || lane >= params.lanes) {
         return;
     }
-    int lo = clamp(csr[lane], 0, params.x_rows);
-    int hi = clamp(csr[lane + 1u], 0, params.x_rows);
+    int lo = clamp(bounds[2u * lane], 0, params.x_rows);
+    int hi = clamp(bounds[2u * lane + 1u], 0, params.x_rows);
     float v = 0.0;
     if (hi > lo) {
         int first = params.pooling == 1u ? hi - 1 : lo;

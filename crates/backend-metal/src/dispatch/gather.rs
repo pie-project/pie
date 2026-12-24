@@ -683,13 +683,22 @@ impl Run<'_> {
             }
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            Gather::SegmentPool { x, csr, pooling, y } => gather::segment_pool(
-                self.ctx(),
-                self.uncut(*x)?,
-                self.tensor(*csr)?,
-                pooling.code(),
-                self.tensor(*y)?,
-            ),
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                let Some(bounds) = self.lane_bounds(*csr)? else {
+                    return Err(crate::kernels_metal::Error::Backend {
+                        op: op.name(),
+                        detail: "it pools a selection's lanes, and its bounds are not those of one"
+                            .to_string(),
+                    });
+                };
+                gather::segment_pool(
+                    self.ctx(),
+                    self.uncut(*x)?,
+                    bounds,
+                    pooling.code(),
+                    self.tensor(*y)?,
+                )
+            }
             Gather::PackRows { x, perm, y } => {
                 if self.try_gather_primitive(
                     "gather.pack_rows",

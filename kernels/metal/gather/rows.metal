@@ -81,24 +81,25 @@ template <typename T>
 instantiate_row_scatter_live(bfloat16, bfloat)
 instantiate_row_scatter_live(float32, float)
 
-// Each lane's rows, the segments `csr` bounds, pooled to one f32 row: the
-// first (pooling 0), the last (1) or their mean (2); zeros for a lane of none.
+// Each lane's rows, those `bounds` states for its seat (`[first, end)`),
+// pooled to one f32 row: the first (pooling 0), the last (1) or their mean
+// (2); zeros for a lane of none.
 template <typename T>
 [[kernel]] void segment_pool(
     const device T* in            [[buffer(0)]],
-    const device int* csr         [[buffer(1)]],
+    const device int* bounds      [[buffer(1)]],
     device float* out             [[buffer(2)]],
     const constant int& width     [[buffer(3)]],
     const constant int& in_rows   [[buffer(4)]],
-    const constant int& csr_rows  [[buffer(5)]],
+    const constant int& seats     [[buffer(5)]],
     const constant int& pooling   [[buffer(6)]],
     uint2 tid                     [[thread_position_in_grid]]) {
   const int c = int(tid.x);
   const int lane = int(tid.y);
   int lo = 0, hi = 0;
-  if (lane + 1 < csr_rows) {
-    lo = clamp(csr[lane], 0, in_rows);
-    hi = clamp(csr[lane + 1], 0, in_rows);
+  if (lane < seats) {
+    lo = clamp(bounds[2 * lane], 0, in_rows);
+    hi = clamp(bounds[2 * lane + 1], 0, in_rows);
   }
   float v = 0.0f;
   if (hi > lo) {

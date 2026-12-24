@@ -647,10 +647,17 @@ impl<B: GpuApi> Run<'_, B> {
             // The bounds name the fire's rows (a selection's packing starts
             // at its first), whichever window pools them: `x` bound whole.
             Gather::SegmentPool { x, csr, pooling, y } => {
+                let Some(bounds) = self.lane_bounds(*csr) else {
+                    return Err(crate::kernels_slang::Error::Backend {
+                        op: op.name(),
+                        detail: "it pools a selection's lanes, and its bounds are not those of one"
+                            .to_string(),
+                    });
+                };
                 crate::kernels_slang::gather::rows::segment_pool(
                     self.ctx,
                     self.uncut(*x),
-                    self.tensor(*csr),
+                    bounds,
                     pooling.code(),
                     self.tensor(*y),
                 )

@@ -2302,6 +2302,23 @@ impl<'c> Run<'c> {
             })
     }
 
+    /// Each seat's packed rows (`poem_exec::fire::Packed::lane_bounds`) of the
+    /// selection whose packed segments `csr` bounds; `None` where `csr` is no
+    /// selection's lane bounds.
+    pub(crate) fn lane_bounds(&self, csr: ValueId) -> Option<Tensor> {
+        let at = csr.0 as usize;
+        match &self.values[at].def {
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::LaneIndptr { select },
+                ..
+            }) => Some(
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .lane_bounds,
+            ),
+            _ => None,
+        }
+    }
+
     fn guest(&self, at: usize, id: u32) -> Tensor {
         self.fire
             .inputs

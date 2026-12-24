@@ -779,12 +779,13 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
 }
 
-/// Each lane's rows of `x`, the segments `csr` bounds, pooled to one f32 row
-/// of `y` (`poem_ir::Pooling::code`); zeros for a lane of none.
+/// Each lane's rows of `x`, those `bounds` (`[lanes, 2]`) states for its seat,
+/// `[first, end)`, pooled to one f32 row of `y` (`poem_ir::Pooling::code`);
+/// zeros for a lane of none.
 pub fn segment_pool(
     ctx: &Ctx<'_>,
     x: Tensor,
-    csr: Tensor,
+    bounds: Tensor,
     pooling: u32,
     y: Tensor,
 ) -> Result<(), Error> {
@@ -793,13 +794,17 @@ pub fn segment_pool(
         Bf16 => "segment_pool_bfloat16",
         F32 => "segment_pool_float32",
     });
-    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+    if bounds.dtype != Dtype::I32
+        || bounds.width != 2
+        || y.dtype != Dtype::F32
+        || y.width != x.width
+    {
         return Err(refuse(
             OP,
             format!(
-                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
-                 {} columns of {:?}",
-                x.width, csr.dtype, y.width, y.dtype
+                "a pair of i32 bounds a lane pools {} columns to as many f32 ones, and these are \
+                 {} of {:?} and {} columns of {:?}",
+                x.width, bounds.width, bounds.dtype, y.width, y.dtype
             ),
         ));
     }
@@ -810,11 +815,11 @@ pub fn segment_pool(
         )),
         &[
             x.arg(),
-            csr.arg(),
+            bounds.arg(),
             y.arg_mut(),
             stated(OP, x.width)?.arg(),
             stated(OP, x.rows)?.arg(),
-            stated(OP, csr.rows)?.arg(),
+            stated(OP, bounds.rows)?.arg(),
             stated(OP, pooling)?.arg(),
         ],
     )

@@ -939,6 +939,13 @@ impl Run<'_> {
                 } else {
                     self.tensor(*x).rows
                 };
+                let Some(bounds) = self.lane_bounds(*csr) else {
+                    return Err(crate::kernels_cuda::Error::Backend {
+                        op: "gather.segment_pool",
+                        detail: "it pools a selection's lanes, and its bounds are not those of one"
+                            .to_string(),
+                    });
+                };
                 if self.try_gather_primitive(
                     "gather.segment_pool",
                     vec![Some(*x), Some(*csr)],
@@ -949,6 +956,7 @@ impl Run<'_> {
                         poem_ir::BoundAttr::U32(x_rows),
                     ],
                     crate::plugins::PrimitiveMeta {
+                        extra_ptr: bounds.ptr,
                         unwindowed: true,
                         ..Default::default()
                     },

@@ -1890,6 +1890,7 @@ impl Shell {
             .map(|packed| crate::inputs::PackingFire {
                 group_indptr: &packed.group_indptr,
                 lane_indptr: &packed.lane_indptr,
+                lane_bounds: &packed.lane_bounds,
                 permutation: &packed.permutation,
             })
             .collect();

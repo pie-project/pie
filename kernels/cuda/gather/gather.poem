@@ -818,11 +818,11 @@ def _segment_pool(call, dev):
         block = [_route_threads(width), 1, 1],
         args = [
             IN_WIDE("x") if wide_x else IN("x", offset = False),
-            IN("csr", offset = False),
+            EXTRA_PTR,  # each seat's rows of `x`, where `csr` bounds packed segments
             OUT("y", offset = False),
             width,
             x_rows,
-            csr_rows,
+            csr_rows - 1,
             pooling,
         ],
     )
