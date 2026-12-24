@@ -5,10 +5,10 @@
 # Llama-3 8B and CLIP-L text encoders, and the 16-channel causal 3D VAE. Its
 # readings: `text` (Llama), `clip`, `denoise`, `vae.decode`, `vae.encode` and
 # `schedule`, the flow schedule it samples under (the steps asked, at its
-# shift). Its DiT's and encoders' projections
-# are the group `proj` (the Llama attention's projections in none), held at
-# the deployment's precision; the VAE states its own dtypes. Read from a
-# diffusers pipeline.
+# shift). The double- and single-stream blocks' linears, their modulation
+# among them, are the group `blocks`; the refiner, the embedders, the final
+# layer and both encoders' projections the group `proj`; the VAE states its
+# own dtypes. Read from a diffusers pipeline.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
@@ -71,15 +71,15 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (video or text) of a HunyuanVideo double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 6 * dim, group = "blocks", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
-        ff_in = linear(dim, inter, group = "proj", bias = True),
-        ff_out = linear(inter, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
+        ff_in = linear(dim, inter, group = "blocks", bias = True),
+        ff_out = linear(inter, dim, group = "blocks", bias = True),
     )
 
     def forward(s, x, stemb, lanes, positions, apply_rope):
@@ -129,15 +129,15 @@ def single_block(c):
     eps = c.eps
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod = linear(dim, 3 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 3 * dim, group = "blocks", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, group = "proj", bias = True),
-        out_attn = linear(dim, dim, group = "proj", bias = True),
-        out_mlp = linear(c.inter, dim, group = "proj"),
+        mlp_in = linear(dim, c.inter, group = "blocks", bias = True),
+        out_attn = linear(dim, dim, group = "blocks", bias = True),
+        out_mlp = linear(c.inter, dim, group = "blocks"),
     )
 
     def forward(s, x, stemb, lanes, positions, attention):
@@ -253,7 +253,7 @@ def llama_layer(c, kv):
     kv_state = state([tokens, 2, c.te_kv_heads, c.te_head_dim], kv)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False),
+        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False, group = "proj"),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
         mlp = swiglu(hidden, c.te_inter, group = "proj"),
     )
@@ -409,12 +409,21 @@ def hunyuan_video(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    # Imported to a target, the blocks' linears are held at it and the
+    # rest wide: the set Tencent's own FP8 export quantizes (every Linear
+    # under `double_blocks` or `single_blocks`, weights only). Both text
+    # encoders stay wide, as the release ships them; quantized blocks seat the
+    # 13B on one 46 GB card without them.
+    def precisions(target):
+        return {"proj": compute(target)}
+
     # A prompt is Llama's rows in its format's template, the template's own
     # cut, and CLIP-L's pooled at its end of text over the prompt as given,
     # cut or padded to 77 (hyvideo/text_encoder/__init__.py:248-249, :174).
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = published(c, {
             # Its release cuts the templated prompt at 256 tokens past the
             # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
