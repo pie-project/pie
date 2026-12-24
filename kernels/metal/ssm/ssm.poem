@@ -385,7 +385,7 @@ kernel(
     ],
 )
 
-# P4. ssm.mamba2 (2-pass: mamba2_{step,chunked}_bfloat16 + grouped RMSNorm in-place)
+# P4. ssm.mamba2 (2-pass: mamba2_{step,chunked}_p{64,80}_bfloat16 + grouped RMSNorm in-place)
 def _metal_mamba2(call, dev):
     if call.dtype("xbc") != dtype.bf16 or call.dtype("dt") != dtype.bf16 or call.dtype("z") != dtype.bf16 or call.dtype("y") != dtype.bf16:
         return None
@@ -400,7 +400,10 @@ def _metal_mamba2(call, dev):
     rows = call.rows("xbc")
     if rows <= 0 or heads <= 0 or groups <= 0 or state_dim != 128 or heads % groups != 0:
         return None
-    inner = heads * 64
+    head_dim = call.cols("z") // heads
+    if head_dim not in [64, 80]:
+        return None
+    inner = heads * head_dim
     if call.cols("xbc") != inner + 2 * groups * state_dim or call.cols("dt") != heads or call.cols("z") != inner or call.cols("y") != inner:
         return None
     if call.rows("y") != rows or call.rows("norm") * call.cols("norm") != inner:
@@ -427,9 +430,9 @@ def _metal_mamba2(call, dev):
     if not chunked:
         scan_pass = launch(
             source = "mamba2.metal",
-            entry = "mamba2_step_bfloat16",
+            entry = "mamba2_step_p{}_bfloat16".format(head_dim),
             grid = [1, heads, rows],
-            block = [256, 1, 1],
+            block = [4 * head_dim, 1, 1],
             args = [
                 IN("xbc"),
                 IN("dt"),
@@ -450,9 +453,9 @@ def _metal_mamba2(call, dev):
         return None
     scan_pass = launch(
         source = "mamba2.metal",
-        entry = "mamba2_chunked_bfloat16",
+        entry = "mamba2_chunked_p{}_bfloat16".format(head_dim),
         grid = [1, heads, lanes],
-        block = [256, 1, 1],
+        block = [4 * head_dim, 1, 1],
         args = [
             IN("xbc"),
             RAGGED_INDPTR("xbc"),

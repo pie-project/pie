@@ -1332,7 +1332,7 @@ pub fn kda_committed(
 }
 
 /// Mamba-2's per-head weights: `A_log`, `dt_bias` and `D` (f32 `[heads]`),
-/// and the gated group norm's bf16 `[heads * 64]` weight and epsilon.
+/// and the gated group norm's bf16 `[heads * head_dim]` weight and epsilon.
 #[derive(Clone, Copy, Debug)]
 pub struct Mamba2 {
     pub a_log: Tensor,
@@ -1345,7 +1345,8 @@ pub struct Mamba2 {
 }
 
 impl Mamba2 {
-    /// Refuses all but 64-wide heads over a 128-wide state, as CUDA does.
+    /// The width of a head: 64 or 80 over a 128-wide state, all others
+    /// refused.
     fn check(
         &self,
         op: &'static str,
@@ -1354,9 +1355,11 @@ impl Mamba2 {
         z: Tensor,
         y: Tensor,
         state_dim: u32,
-    ) -> Result<(), Error> {
-        let inner = self.heads * 64;
+    ) -> Result<u32, Error> {
+        let head_dim = z.width.checked_div(self.heads).unwrap_or(0);
+        let inner = self.heads * head_dim;
         if state_dim != 128
+            || !matches!(head_dim, 64 | 80)
             || self.groups == 0
             || !self.heads.is_multiple_of(self.groups)
             || xbc.width != inner + 2 * self.groups * state_dim
@@ -1367,7 +1370,7 @@ impl Mamba2 {
             return Err(refuse(
                 op,
                 format!(
-                    "Mamba-2 runs 64-wide heads over a 128-wide state in whole groups; this \
+                    "Mamba-2 runs 64- or 80-wide heads over a 128-wide state in whole groups; this \
                      fire states {} heads in {} groups of a {}-wide state, a {}-wide xbc, \
                      {}-wide dt, a {}-wide z and a {}-wide output",
                     self.heads, self.groups, state_dim, xbc.width, dt.width, z.width, y.width
@@ -1387,7 +1390,7 @@ impl Mamba2 {
                 ));
             }
         }
-        Ok(())
+        Ok(head_dim)
     }
 
     /// The gated output's group norm, in place.
@@ -1418,11 +1421,20 @@ pub fn mamba2(
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.mamba2";
-    m.check(OP, xbc, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc, dt, z, y, state_dim)?;
     let rows = nonzero(OP, "rows", xbc.rows)?;
     ctx.fire(
-        Fire::at("ssm/mamba2.metal", "mamba2_step_bfloat16")
-            .apply(Grid::of([256, m.heads, rows], [256, 1, 1])),
+        Fire::at(
+            "ssm/mamba2.metal",
+            match head_dim {
+                64 => "mamba2_step_p64_bfloat16",
+                _ => "mamba2_step_p80_bfloat16",
+            },
+        )
+        .apply(Grid::of(
+            [4 * head_dim, m.heads, rows],
+            [4 * head_dim, 1, 1],
+        )),
         &[
             xbc.arg(),
             dt.arg(),
@@ -1456,12 +1468,21 @@ pub fn mamba2_chunked(
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.mamba2_chunked";
-    m.check(OP, xbc.data, dt, z, y, state_dim)?;
+    let head_dim = m.check(OP, xbc.data, dt, z, y, state_dim)?;
     let lanes = requests(OP, xbc)?;
     let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
     ctx.fire(
-        Fire::at("ssm/mamba2.metal", "mamba2_chunked_bfloat16")
-            .apply(Grid::of([256, m.heads, lanes], [256, 1, 1])),
+        Fire::at(
+            "ssm/mamba2.metal",
+            match head_dim {
+                64 => "mamba2_chunked_p64_bfloat16",
+                _ => "mamba2_chunked_p80_bfloat16",
+            },
+        )
+        .apply(Grid::of(
+            [4 * head_dim, m.heads, lanes],
+            [4 * head_dim, 1, 1],
+        )),
         &[
             xbc.data.arg(),
             xbc.indptr.arg(),
