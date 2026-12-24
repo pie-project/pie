@@ -400,8 +400,8 @@ impl fmt::Display for Fault {
                 what,
             } => write!(
                 f,
-                "{what}, in the `embed_tokens` port of the instance {instance} attached at \
-                 lane {lane}"
+                "the instance {instance} attached at lane {lane}, in its `embed_tokens` port: \
+                 {what}"
             ),
             Self::OutputRows {
                 lane,

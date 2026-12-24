@@ -5,6 +5,9 @@ use core::fmt;
 use eta_ir::registry::Stage;
 use eta_ir::validate::ValidateError;
 
+/// Where in a guest's source a value was made: its file relative to its
+/// crate (`inferlet/src/step/mod.rs`), never the path of the machine that
+/// built it, which a message carrying it would hand a client.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub file: &'static str,
@@ -15,12 +18,7 @@ pub struct Span {
 impl Span {
     #[track_caller]
     pub fn here() -> Span {
-        let l = core::panic::Location::caller();
-        Span {
-            file: l.file(),
-            line: l.line(),
-            col: l.column(),
-        }
+        Span::of(core::panic::Location::caller())
     }
     /// `file:line`.
     pub fn at(&self) -> String {
@@ -29,10 +27,65 @@ impl Span {
 
     pub fn of(l: &'static core::panic::Location<'static>) -> Span {
         Span {
-            file: l.file(),
+            file: crate_relative(l.file()),
             line: l.line(),
             col: l.column(),
         }
+    }
+}
+
+/// `file` (a caller's, as the compiler spells it: from the workspace it
+/// was built in, or absolute where its crate lies outside it) from its
+/// crate's directory on: the component before its last `src`, and what
+/// follows. A file under no `src` keeps its name alone.
+fn crate_relative(file: &'static str) -> &'static str {
+    let parts = |file: &'static str| file.rmatch_indices(['/', '\\']).map(|(at, _)| at);
+    let src = file
+        .match_indices("src")
+        .filter(|&(at, _)| {
+            (at == 0 || matches!(file.as_bytes()[at - 1], b'/' | b'\\'))
+                && matches!(file.as_bytes().get(at + 3), Some(b'/' | b'\\'))
+        })
+        .map(|(at, _)| at)
+        .last();
+    match src {
+        Some(at) => match parts(&file[..at.saturating_sub(1)]).next() {
+            Some(sep) => &file[sep + 1..],
+            None => file,
+        },
+        None => match parts(file).next() {
+            Some(sep) => &file[sep + 1..],
+            None => file,
+        },
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    /// A caller's file is named from its crate on, however it was built.
+    #[test]
+    fn a_span_names_its_file_from_its_crate_on() {
+        for (built, named) in [
+            (
+                "/Users/someone/work/pie/crates/inferlet/src/step/mod.rs",
+                "inferlet/src/step/mod.rs",
+            ),
+            (
+                "/pie/crates/inferlet/src/step/mod.rs",
+                "inferlet/src/step/mod.rs",
+            ),
+            ("crates/eta-dsl/src/channel.rs", "eta-dsl/src/channel.rs"),
+            ("src/lib.rs", "src/lib.rs"),
+            (
+                "C:\\w\\pie\\drivers\\latent\\src\\lib.rs",
+                "latent\\src\\lib.rs",
+            ),
+            ("/home/u/.cargo/registry/x-1.0/build.rs", "build.rs"),
+        ] {
+            assert_eq!(super::crate_relative(built), named, "{built}");
+        }
+        let here = super::Span::here();
+        assert_eq!(here.file, "eta-dsl/src/error.rs");
     }
 }
 

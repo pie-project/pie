@@ -3013,7 +3013,7 @@ mod refused_for_room_tests {
             shapes: None,
         }];
         let what = ::engine::ports::out_of_range(&[200_000], 151_936).expect("past the table");
-        let reason = format!("{what}, of instance 2");
+        let reason = format!("instance 2: {what}");
         let refused = [::engine::LaneFault {
             lane: 1,
             instance: Some(::engine::InstanceId(2)),
@@ -3045,7 +3045,7 @@ mod refused_for_room_tests {
         let why = format!("{why:#}");
         assert!(
             why.contains(&format!(
-                "engine: lane 1 refused: [{}] token 200000",
+                "engine: lane 1 refused: instance 2: [{}] token 200000",
                 ::engine::REQUEST_REFUSED
             )),
             "{why}"

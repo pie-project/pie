@@ -1675,7 +1675,7 @@ impl Step {
                 Some(attachment) => (
                     attachment.lane..attachment.lane + attachment.lanes.max(1),
                     Some(attachment.instance),
-                    format!("{what}, of instance {}", attachment.instance),
+                    format!("instance {}: {what}", attachment.instance),
                 ),
                 None => (at..at + 1, None, what),
             };
