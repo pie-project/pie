@@ -40,6 +40,7 @@ mod a_norm_reads_the_f32_planes_a_model_holds;
 mod a_padded_head_split_answers_the_host;
 mod a_picture_reads_on_to_its_ceiling;
 mod a_prompt_scan_lands_its_snapshots;
+mod a_q4_0_bank_s_routed_rows_answer_their_dots;
 mod a_refused_lane_is_refused_alone;
 mod a_relative_position_attention_answers_its_host_reference;
 mod a_resampled_plane_answers_its_host_reference;

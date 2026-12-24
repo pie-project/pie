@@ -869,6 +869,10 @@ fn routed_point(
         (true, 64, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_4"),
         (true, 64, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) => Ok("affine_qmv_routed_bfloat16_gs_64_b_4"),
+        (true, 32, 4) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_32_b_4"),
+        (true, 32, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_32_b_4"),
+        (true, 32, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_32_b_4"),
+        (true, 32, 4) => Ok("affine_qmv_routed_bfloat16_gs_32_b_4"),
         (true, 64, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_2"),
         (true, 64, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_2"),
@@ -891,7 +895,7 @@ fn routed_point(
             op,
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \
-                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}}, \
+                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/{{32,64}}/4, affine/64/8, \
                  mxfp4/32/4, nvfp4/16/4, mxfp8/32/8 and block FP8 only",
                 if affine { "affine" } else { "symmetric" }
             ),

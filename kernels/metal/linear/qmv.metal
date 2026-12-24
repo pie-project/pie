@@ -485,6 +485,7 @@ struct AffineQ {
 };
 
 template <typename T> using AffineU4 = AffineQ<T, 4>;
+template <typename T> using AffineU4_gs32 = AffineQ<T, 4, 32>;
 template <typename T> using AffineU8 = AffineQ<T, 8>;
 
 template <typename T> using AffineU2 = AffineQ<T, 2, 64>;
@@ -838,6 +839,8 @@ instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU4, bfloat16, bfloat, 64,
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU4_gs32, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU4_gs32, bfloat16, bfloat, 32, 4)
 
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed, AffineU2, bfloat16, bfloat, 64, 2)
@@ -861,6 +864,8 @@ instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU8, bfloat16, bflo
 
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU4_gs32, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU4_gs32, bfloat16, bfloat, 32, 4)
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_slots, AffineU2, bfloat16, bfloat, 64, 2)
 instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2_gs32, bfloat16, bfloat, 32, 2)
