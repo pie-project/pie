@@ -932,7 +932,7 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
 /// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
 /// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
 /// list.
-const ROWS_UNSTATED: [(&str, &str, &str); 8] = [
+const ROWS_UNSTATED: [(&str, &str, &str); 11] = [
     (
         "depth_anything2",
         "pixels",
@@ -972,6 +972,24 @@ const ROWS_UNSTATED: [(&str, &str, &str); 8] = [
         "ltx2",
         "latents",
         "not yet served: its family's own work states them",
+    ),
+    (
+        "flux3",
+        "latents",
+        "its release makes any multiple of 16 a side, and its denoiser's stated a lane seats less \
+         than the uniform fit's",
+    ),
+    (
+        "minimax_h3",
+        "latents",
+        "its release bounds no canvas a caller asks, and its 15 s clip at its default canvas is \
+         411264 latents, 102816 tokens of 2x2 patches, past the 65536 a fire takes",
+    ),
+    (
+        "minimax_h3",
+        "reference",
+        "its release bounds no canvas a caller asks, and its 15 s clip at its default canvas is \
+         411264 latents, 102816 tokens of 2x2 patches, past the 65536 a fire takes",
     ),
 ];
 
