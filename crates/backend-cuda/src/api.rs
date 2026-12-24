@@ -2649,7 +2649,8 @@ mod tests {
     use super::patch_ladder;
 
     /// A program's `embed_tokens` port stating an id past the token table
-    /// refuses every lane of its attachment by name, its instance named.
+    /// refuses every lane of its attachment by name, its instance named, the
+    /// request's own to change (its reason leads with its code).
     #[test]
     fn a_port_id_past_the_token_table_refuses_its_attachment() {
         let error = super::fault(crate::error::Fault::Untabled {
@@ -2667,9 +2668,11 @@ mod tests {
                 .all(|f| f.instance == Some(engine::InstanceId(7)))
         );
         assert!(
-            faults[0]
-                .reason
-                .contains("token 200000, out of range for a vocabulary of 151936")
+            faults[0].reason.starts_with(
+                "[invalid_request] token 200000, out of range for a vocabulary of 151936"
+            ),
+            "{}",
+            faults[0].reason
         );
     }
     use engine::load::Budgets as LoadBudgets;

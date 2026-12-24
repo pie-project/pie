@@ -400,8 +400,8 @@ impl fmt::Display for Fault {
                 what,
             } => write!(
                 f,
-                "the instance {instance} attached at lane {lane} is refused: its \
-                 `embed_tokens` port states {what}"
+                "{what}, in the `embed_tokens` port of the instance {instance} attached at \
+                 lane {lane}"
             ),
             Self::OutputRows {
                 lane,

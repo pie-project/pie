@@ -51,16 +51,20 @@ pub fn token_rows(trace: &poem_ir::Trace) -> Option<u32> {
 
 /// What the first id of `tokens` no row of a vocabulary of `vocab` answers
 /// is, where one is: a skip row ([`SKIP_TOKEN`]), which an engine names as
-/// not carried until it carries them, or an id out of range. A device
-/// gathering it would read another row (an embed kernel's first), a wrong
-/// answer with no error.
+/// not carried until it carries them, or an id out of range, the request's
+/// own to change (its reason leads with [`crate::REQUEST_REFUSED`]). A
+/// device gathering it would read another row (an embed kernel's first), a
+/// wrong answer with no error.
 #[must_use]
 pub fn out_of_range(tokens: &[u32], vocab: u32) -> Option<String> {
     let &id = tokens.iter().find(|&&id| id >= vocab)?;
     Some(if id == SKIP_TOKEN {
         "a skip row (token -1), which this engine does not carry yet".to_string()
     } else {
-        format!("token {id}, out of range for a vocabulary of {vocab}")
+        format!(
+            "[{}] token {id}, out of range for a vocabulary of {vocab}",
+            crate::REQUEST_REFUSED
+        )
     })
 }
 
