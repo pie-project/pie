@@ -11057,20 +11057,50 @@ impl<B: Serve> Shell<B> {
                 .filter(|&lanes| lanes < most)
                 .chain(std::iter::once(most.min(lanes_cap)))
                 .collect();
+            // Each such shape also behind a one-row lane of another class:
+            // the class's region then starts past an aligned row, and a
+            // window of a value bound there binds through its kernel's
+            // rebased twin. The kernels a class's lanes take follow its own
+            // rows and lanes, so a kernel only a wider fire of the class
+            // takes is walked behind another class too (its rows one fewer
+            // at the top rung, where the filler's row leaves no more, and
+            // its lanes one fewer at the lane cap). A twin is its kernel's,
+            // whatever row a window starts at, so a fire of three classes or
+            // of a lane between two others binds what these build; the scans
+            // of the buffering and snapshot shapes below bind their planes
+            // whole, and only a capturing class's own kernels go unwalked, a
+            // fire of them needing a twin refused by name.
+            let behind = classes.iter().copied().find(|&other| other != class);
             for &lanes in &class_counts {
                 let lanes = u64::from(lanes);
                 let mut rows = lanes.next_power_of_two();
                 while rows <= u64::from(top) {
-                    shapes.push(
-                        (0..lanes)
-                            .map(|at| {
-                                (
-                                    class,
-                                    u32::try_from(spread(rows, lanes, at)).unwrap_or(u32::MAX),
-                                )
-                            })
-                            .collect(),
-                    );
+                    let lay = |rows: u64, lanes: u64| {
+                        (0..lanes).map(move |at| {
+                            (
+                                class,
+                                u32::try_from(spread(rows, lanes, at)).unwrap_or(u32::MAX),
+                            )
+                        })
+                    };
+                    shapes.push(lay(rows, lanes).collect());
+                    // The filler's lane in place of one of the class's
+                    // where they fill the lane cap.
+                    let ahead = if lanes >= u64::from(lanes_cap) && lanes > 1 {
+                        lanes - 1
+                    } else {
+                        lanes
+                    };
+                    let fits = rows.min(u64::from(top) - 1);
+                    if let Some(filler) = behind
+                        && fits >= ahead
+                    {
+                        shapes.push(
+                            std::iter::once((filler, 1))
+                                .chain(lay(fits, ahead))
+                                .collect(),
+                        );
+                    }
                     rows = rows.saturating_mul(2);
                 }
             }
