@@ -21,6 +21,7 @@ members = [
     "naive-masked",
     "prefix-tree-kv-cache",
     "promptable-segmentation",
+    "robot-actions",
     "open-vocabulary-detection",
     "repetition-penalty",
     "dry-repetition-penalty",
