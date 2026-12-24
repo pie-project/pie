@@ -3,6 +3,7 @@ use dtype::Dtype;
 use crate::kernels_metal::Tuning;
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, refuse, stated};
 use crate::kernels_metal::error::Error;
+use crate::kernels_metal::linear::gemm::{BF16, Element, F16};
 use crate::kernels_metal::tensor::Tensor;
 
 const FILE: &str = "conv/conv3d.metal";
@@ -68,11 +69,12 @@ pub fn mma(tuning: &Tuning, c_in: u32, c_out: u32, depthwise: bool) -> bool {
     !tuning.tensor_ops() && !depthwise && c_in.is_multiple_of(8) && c_out.is_multiple_of(16)
 }
 
-fn mpp_fire(n: u32, k: u32) -> Fire {
+fn mpp_fire(n: u32, k: u32, element: Element) -> Fire {
+    let Element { suffix, name } = element;
     let symbol = crate::kernels_metal::linear::qmm::symbol;
-    let entry = symbol(&format!("conv3d_mpp_m{MPP_ROWS}_n{n}_k{k}"));
+    let entry = symbol(&format!("conv3d_mpp_m{MPP_ROWS}_n{n}_k{k}{suffix}"));
     let stamp = symbol(&format!(
-        "PIE_CONV3D_MPP_POINT(\"{entry}\",{MPP_ROWS},{n},{k})"
+        "PIE_CONV3D_MPP_POINT(\"{entry}\",{name},{MPP_ROWS},{n},{k})"
     ));
     Fire::at(MPP_FILE, entry).stamp(stamp)
 }
@@ -162,10 +164,10 @@ pub fn conv3d(
     if rows_out == 0 {
         return Ok(());
     }
-    let tile = mpp_tile(tuning, c_in, c_out, conv.depthwise).filter(|_| !half);
+    let tile = mpp_tile(tuning, c_in, c_out, conv.depthwise);
     let mma = mma(tuning, c_in, c_out, conv.depthwise) && !half;
     let (fire, channels, rows) = match tile {
-        Some((n, k)) => (mpp_fire(n, k), n, MPP_ROWS),
+        Some((n, k)) => (mpp_fire(n, k, if half { F16 } else { BF16 }), n, MPP_ROWS),
         None if mma => (Fire::at(MMA_FILE, "conv3d_mma"), MMA_TILE, MMA_TILE),
         None => (Fire::at(FILE, plain), SIMDS, 1),
     };
