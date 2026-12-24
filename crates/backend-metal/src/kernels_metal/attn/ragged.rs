@@ -1,6 +1,8 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated, unstamped,
+};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
@@ -93,7 +95,7 @@ fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
         Arm::Tiled => match head_dim {
             64 => Ok("64"),
             128 => Ok("128"),
-            other => Err(refuse(
+            other => Err(unstamped(
                 OP,
                 format!(
                     "no tiled point is stamped at head width {other}; the tile is stamped at \
@@ -111,7 +113,7 @@ fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
             33..=64 => Ok("64"),
             65..=128 => Ok("128"),
             129..=256 => Ok("256"),
-            other => Err(refuse(
+            other => Err(unstamped(
                 OP,
                 format!(
                     "no point is stamped at head width {other}; the scalar arm walks any \
