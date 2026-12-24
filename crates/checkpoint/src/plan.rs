@@ -33,6 +33,7 @@ pub const TILE_MAP_UNARY: u32 = 1 << 9;
 pub const TILE_MAP_GATHER: u32 = 1 << 10;
 pub const TILE_MAP_SUM: u32 = 1 << 11;
 pub const TILE_MAP_SPLIT: u32 = 1 << 12;
+pub const TILE_MAP_CODED: u32 = 1 << 13;
 
 pub fn compile(
     metadata: &crate::file::Metadata,
@@ -220,6 +221,9 @@ pub enum TileMapKind {
     /// The input's blocks (`TransformSpec::from`) landed as the codes of
     /// `TransformSpec::to` and, in the second output, their gains.
     Split,
+    /// A release's own codes, the first input with the planes beside it,
+    /// read out as values (`TransformSpec::coded`).
+    Coded,
 }
 
 impl TileMapKind {
@@ -237,6 +241,7 @@ impl TileMapKind {
             Self::Gather => TILE_MAP_GATHER,
             Self::Sum => TILE_MAP_SUM,
             Self::Split => TILE_MAP_SPLIT,
+            Self::Coded => TILE_MAP_CODED,
         }
     }
 }
@@ -271,6 +276,8 @@ pub struct TransformSpec {
     pub gather: Option<GatherSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sum: Option<Box<SumSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coded: Option<Box<CodedSpec>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +327,15 @@ pub enum StorageInstr {
         tensor: BufferId,
         name: String,
     },
+}
+
+/// How a release's codes are read, what each plane read holds, and what they
+/// land as.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodedSpec {
+    pub code: crate::codec::coded::Code,
+    pub planes: Vec<crate::contract::TensorType>,
+    pub to: Encoding,
 }
 
 /// A sum's operand shape and the axes it sums over (each kept at extent 1).

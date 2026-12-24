@@ -116,6 +116,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     | TileMapKind::Unary
                     | TileMapKind::Gather
                     | TileMapKind::Sum
+                    | TileMapKind::Coded
             ) || (*kind == TileMapKind::Encode
                 && matches!(
                     transform.to,
@@ -188,6 +189,14 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                      the values this load reads.",
                     transform.sum.as_ref().map(|s| &s.axes)
                 )));
+            }
+            if *kind == TileMapKind::Coded {
+                return Err(Error::Unsupported(
+                    "this load would read a release's own codes on the way in, and a serving \
+                     plan does not. Run `ztensor import` on the source checkpoint — they are \
+                     read there, once, and the artifact it writes holds their values."
+                        .to_string(),
+                ));
             }
             if *kind == TileMapKind::Unary {
                 return Err(Error::Unsupported(format!(

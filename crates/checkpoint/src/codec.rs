@@ -1,4 +1,5 @@
 pub mod cast;
+pub mod coded;
 pub mod e8m0;
 pub mod fp8;
 pub mod gguf_split;
@@ -10,6 +11,7 @@ pub mod nvfp4;
 pub mod ptq1_0;
 pub mod rows;
 pub mod tq1_0;
+pub mod trellis;
 
 use crate::error::Error;
 
