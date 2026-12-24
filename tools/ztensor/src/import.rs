@@ -1584,8 +1584,12 @@ fn identified(
     match runtime::catalog::identify_entry(&source.path, opened, metadata) {
         Ok(served) => {
             let name = served.name.clone();
+            // At the size it was told to be, which its name spells and its
+            // file's does not.
+            let args = served.program().program.args().clone();
+            let entry = served.origin_name().to_string();
             runtime::catalog::serve(served);
-            let arch = runtime::arch::Arch::new(&format!("{name}.poem"), poem::Args::new());
+            let arch = runtime::arch::Arch::new(&entry, args);
             Ok((name, arch))
         }
         Err(several @ Unidentified::Several { .. }) => bail!(
@@ -1707,7 +1711,12 @@ impl Widened {
 
 /// The command importing `checkpoint` as the entry `entry`.
 pub(crate) fn naming(checkpoint: &Path, entry: &str) -> String {
-    format!("ztensor import --arch {entry}.poem {checkpoint:?}")
+    let (stem, args) = entry.split_once('(').unwrap_or((entry, ""));
+    let args: String = (args.trim_end_matches(')').split(','))
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| format!(" -a {arg}"))
+        .collect();
+    format!("ztensor import --arch {stem}.poem{args} {checkpoint:?}")
 }
 
 pub fn parse_platform(word: &str) -> Result<Platform> {
@@ -2433,6 +2442,15 @@ impl TensorSink for Handoff<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_at_a_size_is_named_by_its_file_and_that_size() {
+        let named = naming(Path::new("x"), "lfm2_moe(size=1p2b)");
+        assert_eq!(
+            named,
+            "ztensor import --arch lfm2_moe.poem -a size=1p2b \"x\""
+        );
+    }
 
     #[test]
     fn import_every_case() {
