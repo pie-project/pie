@@ -40,6 +40,10 @@ pub struct ImportOptions {
     pub delete_source: bool,
     pub consume_source: bool,
     pub keep_source: bool,
+    /// The platform the user names the artifact for (`--platform`, or the
+    /// config's `[engine].type`): an artifact that does not load on it is
+    /// refused. None named, one that loads on any platform is kept.
+    pub platform: Option<Platform>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,7 +323,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) = staleness(&final_out, &source.origin, deployment, arch, &declared) {
+        if let Some(reason) = staleness(
+            &final_out,
+            &source.origin,
+            deployment,
+            arch,
+            &declared,
+            args.platform,
+        ) {
             eprintln!(
                 "{}: rebuilding {} ({reason})",
                 source.name,
@@ -332,6 +343,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
                 crate::ui::short_path(&final_out)
             );
             if args.delete_source {
+                if let Some(kept) = source_kept(
+                    &round_trips(deployment, arch, &final_out, args.platform)?,
+                    args.platform,
+                ) {
+                    return Ok(Outcome::noop(format!("{up_to_date}\n{kept}")));
+                }
                 eprintln!("{up_to_date}");
                 if args.dry_run {
                     report_would_delete(&metadata);
@@ -621,31 +638,50 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             return Err(err);
         }
     };
-    if let Err(why) = round_trips(deployment, arch, &staging_out) {
-        let removed = std::fs::remove_file(&staging_out).is_ok();
-        bail!(
-            "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
-            crate::ui::short_path(&final_out),
-            if removed {
-                " It has been removed."
-            } else {
-                " It could not be removed; delete it by hand."
-            },
-        );
-    }
+    let refused = match round_trips(deployment, arch, &staging_out, args.platform) {
+        Ok(refused) => refused,
+        Err(why) => {
+            let removed = std::fs::remove_file(&staging_out).is_ok();
+            bail!(
+                "{}: this import wrote an artifact {why:#}.{}",
+                crate::ui::short_path(&final_out),
+                if removed {
+                    " It has been removed."
+                } else {
+                    " It could not be removed; delete it by hand."
+                },
+            );
+        }
+    };
     std::fs::rename(&staging_out, &final_out)
         .with_context(|| format!("cannot move artifact into {}", final_out.display()))?;
     let out_file = final_out;
 
-    let did = format!(
+    // Each platform it does not load on is said after the rest, the last
+    // the user reads.
+    let mut did = format!(
         "imported {} — {} in {} → {}",
         source.name,
         crate::ui::bytes(written_bytes),
         crate::ui::duration(started.elapsed()),
         crate::ui::short_path(&out_file)
     );
-    if args.delete_source {
-        delete_source(&source.name, &metadata, &out_file)?;
+    let loads: Vec<String> = (PROVEN_ON.into_iter())
+        .chain(args.platform.filter(|named| !PROVEN_ON.contains(named)))
+        .filter(|platform| refused.iter().all(|(p, _)| p != platform))
+        .map(|platform| format!("{platform:?}"))
+        .collect();
+    for (platform, why) in &refused {
+        did.push_str(&format!(
+            "\nWARNING: {} does not load on {platform:?}: {why}. It loads on {}.",
+            crate::ui::short_path(&out_file),
+            loads.join(", ")
+        ));
+    }
+    match source_kept(&refused, args.platform) {
+        Some(kept) if args.delete_source => did.push_str(&format!("\n{kept}")),
+        _ if args.delete_source => delete_source(&source.name, &metadata, &out_file)?,
+        _ => {}
     }
     if let Some(consumed) = consumed {
         drop(consumed);
@@ -1343,20 +1379,29 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// The platforms whose load contract an import proves its artifact builds.
 const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vulkan];
 
-/// Whether the artifact at `artifact`, a program's target imported to
-/// `deployment`, serves as that target: the program `arch` is serving it
-/// as stored (`Deployment::of_canonical`) builds the load contract of each
-/// platform in [`PROVEN_ON`], and the artifact holds every plane each
-/// reads.
-fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) -> Result<()> {
+/// Each platform in [`PROVEN_ON`], and `named` where it is another, that
+/// the artifact at `artifact`, a program's target imported to `deployment`,
+/// does not serve on as that target, with why: on it the program `arch`
+/// serving it as stored (`Deployment::of_canonical`) builds no load
+/// contract, or the artifact lacks a plane the contract reads.
+fn refusals(
+    deployment: &str,
+    arch: &runtime::arch::Arch,
+    artifact: &Path,
+    named: Option<Platform>,
+) -> Result<Vec<(Platform, String)>> {
     let target = runtime::engine::load::deployment(deployment)?;
     let src = checkpoint::file::snapshot::open(artifact)
         .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
     let metadata = crate::import::checkpoint_metadata(artifact)?;
     let formats = poem_compiler::catalog::artifact_formats(&src).map_err(|why| anyhow!("{why}"))?;
-    for platform in PROVEN_ON {
+    let platforms = PROVEN_ON
+        .into_iter()
+        .chain(named.filter(|named| !PROVEN_ON.contains(named)));
+    let mut refused = Vec::new();
+    for platform in platforms {
         let program = arch.open().map_err(|why| anyhow!("{}", why.0))?;
-        let stored = runtime::catalog::Deployment::of_canonical(
+        let lands = runtime::catalog::Deployment::of_canonical(
             program,
             &target.name,
             &src,
@@ -1368,14 +1413,69 @@ fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) ->
             platform,
             &[],
         )
-        .map_err(|why| anyhow!("its entry does not serve it as stored: {}", why.0))?;
-        let contract = stored
-            .contract(&src, platform)
-            .map_err(|why| anyhow!("on {platform:?}, it does not land: {why}"))?;
-        checkpoint::plan::compile(&metadata, &contract, decode_target())
-            .map_err(|why| anyhow!("on {platform:?}, it does not hold what it reads: {why}"))?;
+        .map_err(|why| {
+            format!(
+                "the program does not serve these weights as they are stored ({})",
+                why.0
+            )
+        })
+        .and_then(|stored| {
+            stored
+                .contract(&src, platform)
+                .map_err(|why| format!("its weights do not lay out there ({why})"))
+        })
+        .and_then(|contract| {
+            checkpoint::plan::compile(&metadata, &contract, decode_target())
+                .map(|_| ())
+                .map_err(|why| {
+                    format!(
+                        "a weight is stored in a form that platform reads only converted, \
+                         and its load converts no such weight ({why})"
+                    )
+                })
+        });
+        if let Err(why) = lands {
+            refused.push((platform, why));
+        }
     }
-    Ok(())
+    Ok(refused)
+}
+
+/// Why `--delete-source` keeps the source, where it does: the artifact does
+/// not load on this machine's platform (`refused` holds it) and the user
+/// named none, so the source may be all this machine can serve.
+fn source_kept(refused: &[(Platform, String)], named: Option<Platform>) -> Option<String> {
+    let host = default_host_platform();
+    (named.is_none() && refused.iter().any(|(platform, _)| *platform == host)).then(|| {
+        format!(
+            "WARNING: the source is kept: the artifact does not load on this machine \
+             ({host:?}). Name the platform it is for (`--platform`) to delete the source."
+        )
+    })
+}
+
+/// Whether the artifact at `artifact` serves as `deployment`: it loads on
+/// some platform in [`PROVEN_ON`], and on `named` where the user names
+/// one. The platforms it does not load on are returned, each with why.
+fn round_trips(
+    deployment: &str,
+    arch: &runtime::arch::Arch,
+    artifact: &Path,
+    named: Option<Platform>,
+) -> Result<Vec<(Platform, String)>> {
+    let refused = refusals(deployment, arch, artifact, named)?;
+    if let Some((platform, why)) = named.and_then(|named| refused.iter().find(|(p, _)| *p == named))
+    {
+        bail!("that does not load on {platform:?}, the platform it is for: {why}");
+    }
+    let checked = PROVEN_ON.len() + usize::from(named.is_some_and(|n| !PROVEN_ON.contains(&n)));
+    if refused.len() == checked {
+        let each: Vec<String> = (refused.iter())
+            .map(|(platform, why)| format!("on {platform:?}, {why}"))
+            .collect();
+        bail!("no platform loads: {}", each.join("; "));
+    }
+    Ok(refused)
 }
 
 pub(crate) fn default_out_path(name: &str) -> PathBuf {
@@ -1823,6 +1923,7 @@ fn staleness(
     deployment: &str,
     arch: &runtime::arch::Arch,
     declared: &[poem::Weight],
+    named: Option<Platform>,
 ) -> Option<String> {
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
         Ok(attributes) => attributes,
@@ -1854,7 +1955,7 @@ fn staleness(
             weight.name, formats[&weight.name], weight.dtype
         ));
     }
-    round_trips(deployment, arch, artifact)
+    round_trips(deployment, arch, artifact, named)
         .err()
         .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
 }
@@ -3080,6 +3181,114 @@ def model():
             Some(&poem::Dtype::Bf16),
             "{formats:?}"
         );
+        runtime::catalog::clear_program();
+    }
+
+    /// `--delete-source` keeps the source where the artifact does not load
+    /// on this machine and the user named no platform it is for; naming one
+    /// is the user's word that the artifact is for another machine.
+    #[test]
+    fn a_source_is_kept_where_its_artifact_does_not_load_here_and_none_is_named() {
+        let here = vec![(default_host_platform(), "no kernel".to_string())];
+        let kept = source_kept(&here, None).expect("the source is kept");
+        assert!(kept.contains("the source is kept"), "{kept}");
+        assert_eq!(source_kept(&here, Some(default_host_platform())), None);
+        assert_eq!(source_kept(&here, Some(Platform::Vulkan)), None);
+        assert_eq!(source_kept(&[], None), None);
+    }
+
+    /// An artifact that loads on some platform but not on every one is
+    /// kept, each other platform warned of; one asked for a platform it
+    /// does not load on is refused and removed. A table held as e4m3 codes
+    /// under one scale is gathered as stored on CUDA, and on Metal only
+    /// once decoded, which no import does.
+    #[test]
+    fn an_artifact_kept_loads_on_some_platform_and_on_the_one_named() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = home.path().join("tiny_e4m3.poem");
+        std::fs::write(
+            &entry,
+            r#"
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    shards = ["embed.0.weight", "embed.1.weight"]
+    if not b.reads_weights:
+        b.reads_leaf(s.embed, shards, yields = dtype.e4m3tensor)
+    else:
+        codes = grouped(s.embed)
+        b.extend([
+            tensor(s.embed.name, concat(0, [src(n).transmute([32, 64], codes) for n in shards]), codes, shape = [64, 64]),
+            tensor(scales_name(s.embed.name), src("embed.weight_scale"), raw(dtype.f32), shape = [1], scaling = s.embed),
+        ])
+    b.read(s.head, "head.weight")
+
+def model():
+    return program(
+    struct(embed = embed(64, 64), head = linear(64, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let header = r#"{"embed.0.weight":{"dtype":"F8_E4M3","shape":[32,64],"data_offsets":[0,2048]},"embed.1.weight":{"dtype":"F8_E4M3","shape":[32,64],"data_offsets":[2048,4096]},"embed.weight_scale":{"dtype":"F32","shape":[1],"data_offsets":[4096,4100]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[4100,12292]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(std::iter::repeat_n(0u8, 12292));
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+        let import = |out: &Path, platform| {
+            run(
+                ImportOptions {
+                    source: snapshot.to_string_lossy().into_owned(),
+                    spec: Some(SpecTarget {
+                        arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                        importer: None,
+                    }),
+                    out: Some(out.to_path_buf()),
+                    force: true,
+                    platform,
+                    ..ImportOptions::default()
+                },
+                &mut NoopObserver,
+            )
+        };
+
+        let kept = home.path().join("kept.zt");
+        let said = match import(&kept, None).unwrap_or_else(|why| panic!("{why:#}")) {
+            Outcome::Did(said) => said,
+            other => panic!("it imports: {other:?}"),
+        };
+        assert!(kept.is_file(), "an artifact CUDA loads is kept");
+        let last = said.lines().last().unwrap_or_default();
+        assert!(
+            last.contains("does not load on Metal: a weight is stored in a form")
+                && last.ends_with("It loads on Cuda, Vulkan."),
+            "the platform it does not load on is said last: {said}"
+        );
+        let named = home.path().join("for_cuda.zt");
+        import(&named, Some(Platform::Cuda)).unwrap_or_else(|why| panic!("{why:#}"));
+        assert!(
+            named.is_file(),
+            "an artifact the named platform loads is kept"
+        );
+
+        let refused = home.path().join("for_metal.zt");
+        let why = import(&refused, Some(Platform::Metal))
+            .expect_err("an artifact the named platform does not load is refused");
+        let why = format!("{why:#}");
+        assert!(
+            why.contains("does not load on Metal, the platform it is for"),
+            "{why}"
+        );
+        assert!(why.contains("It has been removed."), "{why}");
+        assert!(!refused.exists(), "the refused artifact is removed");
         runtime::catalog::clear_program();
     }
 
