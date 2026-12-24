@@ -56,7 +56,7 @@ impl Run<'_> {
         state: ValueId,
         conv_width: u32,
         dilation: u32,
-        residual: bool,
+        epilogue: poem_ir::ConvOut,
         chunked: bool,
         lanes: u32,
         pool: &crate::kernels_cuda::RecurrentPool,
@@ -91,12 +91,13 @@ impl Run<'_> {
             vec![
                 poem_ir::BoundAttr::U32(conv_width),
                 poem_ir::BoundAttr::U32(dilation),
-                poem_ir::BoundAttr::Bool(residual),
+                poem_ir::BoundAttr::Bool(epilogue == poem_ir::ConvOut::Residual),
                 poem_ir::BoundAttr::Bool(chunked),
                 poem_ir::BoundAttr::U32(lanes),
                 poem_ir::BoundAttr::U32(xt.width),
                 poem_ir::BoundAttr::Bool(pool.write_state),
                 poem_ir::BoundAttr::Bool(vec8_ok),
+                poem_ir::BoundAttr::Bool(epilogue == poem_ir::ConvOut::Plain),
             ],
             crate::plugins::PrimitiveMeta {
                 state_cache: Some(state),
@@ -139,7 +140,7 @@ impl Run<'_> {
                         *state,
                         *conv_width,
                         *dilation,
-                        false,
+                        poem_ir::ConvOut::Silu,
                         false,
                         0,
                         &pool,
@@ -188,7 +189,7 @@ impl Run<'_> {
                             *state,
                             *conv_width,
                             *dilation,
-                            false,
+                            poem_ir::ConvOut::Silu,
                             true,
                             lanes,
                             &pool,
@@ -229,9 +230,10 @@ impl Run<'_> {
                 coeff: Some(coeff),
                 conv_width,
                 dilation: 1,
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
                 y,
             } => {
+                let adds_input = *epilogue == poem_ir::ConvOut::Residual;
                 if self.is_step_window() {
                     return crate::kernels_cuda::ssm::short_conv_own(
                         self.ctx(),
@@ -240,6 +242,7 @@ impl Run<'_> {
                         self.tensor(*coeff),
                         &one_token(self.recurrent_absolute(*state)),
                         *conv_width,
+                        adds_input,
                         &mut self.tensor(*y),
                     );
                 }
@@ -252,6 +255,7 @@ impl Run<'_> {
                     self.tensor(*coeff),
                     &self.recurrent_absolute(*state),
                     *conv_width,
+                    adds_input,
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
@@ -262,6 +266,7 @@ impl Run<'_> {
                     self.tensor(*coeff),
                     &tail,
                     *conv_width,
+                    adds_input,
                     &mut self.tensor(*y),
                 )
             }
@@ -273,9 +278,10 @@ impl Run<'_> {
                 coeff: None,
                 conv_width,
                 dilation: 1,
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
                 y,
             } => {
+                let adds_input = *epilogue == poem_ir::ConvOut::Residual;
                 if self.is_step_window() {
                     let pool = one_token(self.recurrent_absolute(*state));
                     if self.try_causal_conv1d_primitive(
@@ -285,7 +291,7 @@ impl Run<'_> {
                         *state,
                         *conv_width,
                         1,
-                        true,
+                        *epilogue,
                         false,
                         0,
                         &pool,
@@ -299,6 +305,7 @@ impl Run<'_> {
                         self.tensor(*weight),
                         &pool,
                         *conv_width,
+                        adds_input,
                         &mut self.tensor(*y),
                     );
                 }
@@ -320,7 +327,7 @@ impl Run<'_> {
                             *state,
                             *conv_width,
                             1,
-                            true,
+                            *epilogue,
                             true,
                             lanes,
                             &pool,
@@ -336,6 +343,7 @@ impl Run<'_> {
                     self.tensor(*weight),
                     &self.recurrent_absolute(*state),
                     *conv_width,
+                    adds_input,
                     &mut self.tensor(*y),
                 )?;
                 let Some(tail) = tail else { return Ok(()) };
@@ -345,6 +353,7 @@ impl Run<'_> {
                     self.tensor(*weight),
                     &tail,
                     *conv_width,
+                    adds_input,
                     &mut self.tensor(*y),
                 )
             }

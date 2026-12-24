@@ -1,6 +1,6 @@
 // wafer/ops/sconv.csl: ssm.short_conv at a unit's roots (kernels-cerebras kernel::ssm::short_conv):
 // a depthwise causal conv of each of a root's C channels over its last T rows, no activation:
-//   y[c] = w[c][T - 1] x[c] + sum_{j < T - 1} w[c][j] h_j[c]
+//   y[c] = w[c][T - 1] x[c] + sum_{j < T - 1} w[c][j] h_j[c]  (+ x[c] where ADDS_INPUT)
 // the earlier rows (h, the oldest first) a slot's history, the root's own. In a decode step
 // (DECODE) row t steps slot rowp[3 t + 1], cleared first at its position rowp[3 t + 2] == 0; in a
 // stream step its rows are one sequence's, slot 0, cleared at the step's start (init).
@@ -8,13 +8,14 @@
 // Interface: w ([C][T] the taps, the host's, through `w`), init() a step's start, row(x, y) each
 // row in order (counted from init).
 //
-// Params: C, T, SLOTS, ROWS, DECODE, w (the taps' array), rowp (a decode step's rows: lane slot,
-// state slot, position).
+// Params: C, T, SLOTS, ROWS, DECODE, ADDS_INPUT (the row's input added back to its conv), w (the
+// taps' array), rowp (a decode step's rows: lane slot, state slot, position).
 param C: u16;
 param T: u16;
 param SLOTS: u16 = 1;
 param ROWS: u16 = 1;
 param DECODE: bool = false;
+param ADDS_INPUT: bool = true;
 param w: [*]f32;
 param rowp: [*]u32;
 
@@ -53,6 +54,6 @@ fn row(x: [*]f32, y: [*]f32) void {
     j = 0;
     while (j + 1 < T - 1) : (j += 1) { hist[hb + j * C + c] = hist[hb + (j + 1) * C + c]; }
     hist[hb + (T - 2) * C + c] = x[c];
-    y[c] = acc + x[c];
+    y[c] = if (ADDS_INPUT) acc + x[c] else acc;
   }
 }
