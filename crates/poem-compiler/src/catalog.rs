@@ -271,6 +271,20 @@ impl Deployment {
                 .chain([None])
                 .collect(),
         };
+        // A weight whose object holds bare elements no weight computes in
+        // (`e4m3` codes, their scales another object) is laid out as no
+        // format this version reads.
+        if let Some((weight, stored)) = program
+            .artifact_precisions(formats, &[])
+            .into_iter()
+            .find(|(_, held)| poem::compute_dtype(held.dtype).is_none())
+        {
+            return Err(said(&format!(
+                "`{weight}` is stored as bare {} elements: this artifact lays its weights out \
+                 in a layout this version does not read. Import it again.",
+                word(stored.dtype)
+            )));
+        }
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
         let mut tried = Vec::new();
