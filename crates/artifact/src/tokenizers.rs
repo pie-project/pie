@@ -237,6 +237,7 @@ impl Place<'_> {
                     tokens: &tables.tokens,
                     token_types: &tables.token_types,
                     merges: &tables.merges,
+                    scores: &tables.scores,
                 }),
             )
             .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display())),
@@ -495,6 +496,7 @@ fn own_of(gguf: &Path) -> Result<Option<Tokenizer>> {
                 tokens: &tables.tokens,
                 token_types: &tables.token_types,
                 merges: &tables.merges,
+                scores: &tables.scores,
             })?
         }
     };
