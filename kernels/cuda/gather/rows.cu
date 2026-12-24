@@ -405,7 +405,9 @@ __global__ void pool_rows(
 
 
 // One f32 row a lane of `x`'s rows, the segments `csr` bounds: the first
-// (pooling 0), the last (1) or the mean (2); zeros for a lane of none.
+// (pooling 0), the last (1) or the mean (2); zeros for a lane of none. A
+// lane whose bounds fall outside `x`'s rows reads NaN, not a pool of what
+// is left of them: such bounds count rows `x` is not bound from.
 // Block = lane, threads stride the columns.
 template <class T>
 __global__ void segment_pool(
@@ -421,13 +423,17 @@ __global__ void segment_pool(
     float* o = y + static_cast<long long>(lane) * width;
     int lo = 0;
     int hi = 0;
+    bool outside = false;
     if (lane + 1 < csr_rows) {
-        lo = min(max(csr[lane], 0), x_rows);
-        hi = min(max(csr[lane + 1], 0), x_rows);
+        lo = csr[lane];
+        hi = csr[lane + 1];
+        outside = lo < 0 || hi < lo || hi > x_rows;
     }
     for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
         float v = 0.f;
-        if (hi > lo) {
+        if (outside) {
+            v = __int_as_float(0x7fc00000);
+        } else if (hi > lo) {
             if (pooling == 0) {
                 v = Elem<T>::to_f32(x[static_cast<long long>(lo) * width + c]);
             } else if (pooling == 1) {

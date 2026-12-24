@@ -7,6 +7,7 @@ mod hosted;
 pub mod laid_lengths;
 mod lane_refusal;
 mod outputs;
+mod pooled_selection;
 mod port;
 mod scores;
 mod settle_key;
