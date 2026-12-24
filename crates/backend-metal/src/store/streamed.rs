@@ -236,8 +236,8 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
 }
 
 fn affine_rows(dtype: poem_ir::Dtype) -> bool {
-    use poem_ir::Dtype::{U4g32, U4g64, U8g64};
-    matches!(dtype, U4g32 | U4g64 | U8g64)
+    use poem_ir::Dtype::{U4g32, U4g64, U8g32, U8g64};
+    matches!(dtype, U4g32 | U4g64 | U8g32 | U8g64)
 }
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
@@ -247,7 +247,13 @@ fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
     use poem_ir::Dtype;
     matches!(
         dtype,
-        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 | Dtype::U2g32 | Dtype::U2g128 | Dtype::Mxfp4
+        Dtype::U4g64
+            | Dtype::U8g64
+            | Dtype::U8g32
+            | Dtype::U2g64
+            | Dtype::U2g32
+            | Dtype::U2g128
+            | Dtype::Mxfp4
     )
 }
 

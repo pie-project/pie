@@ -953,6 +953,7 @@ fn pairings<'a>(
                 | Dtype::E4m3tensor
                 | Dtype::U4g64
                 | Dtype::U8g64
+                | Dtype::U8g32
                 | Dtype::U4g32
                 | Dtype::I4g32
                 | Dtype::I8g32
@@ -1233,7 +1234,7 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
                     rows.saturating_mul(width).div_ceil(4)
                 }
-                Dtype::U8g64 => rows.saturating_mul(width),
+                Dtype::U8g64 | Dtype::U8g32 => rows.saturating_mul(width),
                 // PTQ1_0 is block-interleaved: each 128-weight row-segment is a
                 // 28-byte block (`qs[24]` + `qh[2]` + inline fp16 scale), so a
                 // K-wide row is `ceil(K/128) * 28` bytes across a single plane.

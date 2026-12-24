@@ -57,6 +57,9 @@ pub struct Checked {
     pub reason: Option<String>,
     /// What a load may still refuse a ready model for.
     pub unchecked: Option<String>,
+    /// The stored formats of a `.zt` its platform's kernels do not read as they
+    /// are, and what each lands as there.
+    pub reads: Option<String>,
     /// The package whose model it is.
     pub package: Option<String>,
     /// The deployment an import builds (or the `.zt` artifact serves).
@@ -225,12 +228,35 @@ pub(crate) fn of_zt_file(
         Ok(served) => {
             let checked = Checked {
                 package: Some(entry),
+                reads: reads(path, platform),
                 ..checked
             };
             admitted(checked, &served, platform)
         }
         Err(e) => unsupported(checked, &format!("{e:#}")),
     }
+}
+
+/// [`Checked::reads`] of the artifact at `path`: `i8g32 as u8g32 (170
+/// weights)`, `i8g32 widened (4 weights)`.
+fn reads(path: &Path, platform: Platform) -> Option<String> {
+    let source = checkpoint::file::snapshot::open(path).ok()?;
+    let formats = poem_compiler::catalog::artifact_formats(&source).ok()?;
+    let mut told = std::collections::BTreeMap::<String, usize>::new();
+    for (name, stored) in formats {
+        let axes = source.tensor(&name).map_or(0, |t| t.shape().len());
+        let word = |dtype: poem_ir::Dtype| poem::star::precision_word(dtype.into());
+        let lands = match platform.reads_stored(stored, axes) {
+            Some(read) if read == stored => continue,
+            Some(read) => format!("{} as {}", word(stored), word(read)),
+            None => format!("{} widened", word(stored)),
+        };
+        *told.entry(lands).or_default() += 1;
+    }
+    let told: Vec<String> = (told.into_iter())
+        .map(|(lands, weights)| format!("{lands} ({weights} weights)"))
+        .collect();
+    (!told.is_empty()).then(|| told.join(", "))
 }
 
 /// The architecture `arch` serving the artifact at `path` imported to a
@@ -285,6 +311,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         verdict: Verdict::Unsupported,
         reason: None,
         unchecked: None,
+        reads: None,
         package: None,
         deployment: None,
         backend: None,

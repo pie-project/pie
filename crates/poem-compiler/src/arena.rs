@@ -1404,6 +1404,7 @@ pub fn elem_bytes(dtype: Dtype) -> Option<u64> {
         | Dtype::Mxfp4
         | Dtype::U4g64
         | Dtype::U8g64
+        | Dtype::U8g32
         | Dtype::U4g32
         | Dtype::I4g32
         | Dtype::I8g32
