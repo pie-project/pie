@@ -208,11 +208,20 @@ def denoiser(c):
             m_ss, m_gate = ops.gather.split_cols(rem, 2 * dim)
             return struct(attn_ss = a_ss, attn_gate = a_gate, mlp_ss = m_ss, mlp_gate = m_gate)
 
+        # Its release's pipeline hands the timestep over in the latents'
+        # dtype, bf16, over 1000, and its transformer multiplies it by 1000
+        # in bf16 again: bf16(bf16(bf16(t) / 1000) * 1000); the guidance in
+        # the transformer's dtype times 1000, bf16(bf16(g) * 1000)
+        # (diffusers' pipelines/flux2/pipeline_flux2.py:951, 965, 977 and
+        # pipeline_flux2_klein.py:841, 853; models/transformers/
+        # transformer_flux2.py:1284-1287).
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = ((t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         if s.g_embed != None:
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            gemb = s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0))
+            g = (g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
+            gemb = s.g_embed(sinusoid(g, 256, 10000.0, True, 1.0))
             temb = ops.elemwise.add(temb, gemb)
         stemb = ops.elemwise.silu(temb)
         mod_txt = adaln_double(s.mod_txt(stemb).on(text))

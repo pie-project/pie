@@ -214,7 +214,13 @@ def denoiser(c):
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
+        # Its release hands the sigma over in the latents' dtype, bf16, and
+        # its transformer multiplies it by 1000 in f32: f32(1000 *
+        # bf16(sigma)) (diffusers' pipelines/krea2/pipeline_krea2.py:644,
+        # models/transformers/transformer_krea2.py:273; krea-2's sampling.py:
+        # 125, mmdit.py:56, 67).
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = (t / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0
         temb = s.tmlp_2(ops.elemwise.gelu(s.tmlp_0(sinusoid(t, 256, 10000.0, True, 1.0)), True))
         tproj = s.tproj(ops.elemwise.gelu(temb, True))
 

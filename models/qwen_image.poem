@@ -132,7 +132,13 @@ def denoiser(c):
             )
             return merge([ops.gather.unpack_rows(o_txt, own.perm), ops.gather.unpack_rows(o_img, seen.perm)])
 
+        # Its release's pipeline hands the timestep over in the latents'
+        # dtype, bf16, over 1000 in bf16, and its transformer multiplies it
+        # by 1000 in f32: f32(1000 * bf16(bf16(t) / 1000)) (diffusers'
+        # pipelines/qwenimage21/pipeline_qwenimage21.py:782, 786; models/
+        # transformers/transformer_qwenimage21.py:152, 947).
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = (t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0
         stemb = ops.elemwise.silu(s.t_embed(sinusoid(t.on(~text), 256, 10000.0, True, 1.0)))
         # The text rows are modulated as at timestep 0, every step alike.
         stemb_0 = ops.elemwise.silu(s.t_embed(sinusoid(fill_like(t.on(text), 0.0), 256, 10000.0, True, 1.0)))

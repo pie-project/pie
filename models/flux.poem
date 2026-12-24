@@ -155,13 +155,21 @@ def denoiser(c):
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
+        # Its release's pipeline hands the timestep over in the latents'
+        # dtype, bf16, over 1000, and its transformer multiplies it by 1000
+        # in bf16 again: bf16(bf16(bf16(t) / 1000) * 1000); the guidance in
+        # the transformer's dtype times 1000, bf16(bf16(g) * 1000)
+        # (diffusers' pipelines/flux/pipeline_flux.py:848, 898, 903;
+        # models/transformers/transformer_flux.py:725-727).
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = ((t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0)))
+            g = (g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1.0)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_img = stemb.on(text), stemb.on(~text)
