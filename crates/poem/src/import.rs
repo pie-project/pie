@@ -756,7 +756,7 @@ pub fn own_contract(
         }
     }
     let mut contract = b.build()?;
-    offset_zero_points(&mut contract);
+    offset_zero_points(src, &mut contract);
     Ok(contract)
 }
 
@@ -1668,29 +1668,51 @@ fn offset_binary(stored: &Encoding, want: &Encoding) -> bool {
 }
 
 /// The zero points of each affine bank of `contract` read from offset-binary
-/// codes ([`offset_binary`]), which holds none: `−8` of each scale. Added once
-/// the banks are joined and their rows laid, so they follow the scales.
-pub fn offset_zero_points(contract: &mut ModelContract) {
+/// codes of `src` ([`offset_binary`]), which hold none: `−8` of each scale.
+/// Added once the banks are joined and their rows laid, so they follow the
+/// scales. Any other bank without zero points keeps none, for its load to
+/// refuse.
+pub fn offset_zero_points(src: &ztensor::Source, contract: &mut ModelContract) {
     let held: std::collections::BTreeSet<String> = (contract.tensors.iter())
         .filter_map(|t| t.zero_points.clone())
         .collect();
-    let mut tensors = Vec::with_capacity(contract.tensors.len());
-    for scales in contract.tensors.drain(..) {
-        let bank = (scales.scales.as_ref())
+    let mut zeros = Vec::new();
+    for scales in &contract.tensors {
+        let Some(bank) = (scales.scales.as_ref())
             .filter(|pairing| pairing.form == ScaleForm::Bf16AffineFactors)
             .map(|pairing| pairing.of.clone())
-            .filter(|bank| !held.contains(bank));
-        let zeros = bank.map(|bank| TensorContract {
+            .filter(|bank| !held.contains(bank))
+        else {
+            continue;
+        };
+        let stored = stored_as(src, contract, &bank);
+        let offset = |stored: &Encoding| matches!(stored, Encoding::Quant(spec) if spec.scheme == QuantScheme::Int4B8);
+        if stored.is_empty() || !stored.iter().all(offset) {
+            continue;
+        }
+        zeros.push(TensorContract {
             name: crate::biases_name(&bank),
             expr: Expr::out(scales.name.clone()).scale(-8.0),
             scales: None,
             zero_points: Some(bank),
             ..scales.clone()
         });
-        tensors.push(scales);
-        tensors.extend(zeros);
     }
-    contract.tensors = tensors;
+    contract.tensors.extend(zeros);
+}
+
+/// What `src` stores each tensor as that `name` of `contract` is read from,
+/// through the tensors it is made of.
+fn stored_as(src: &ztensor::Source, contract: &ModelContract, name: &str) -> Vec<Encoding> {
+    let (mut stored, mut names) = (Vec::new(), vec![name]);
+    while let Some(name) = names.pop() {
+        if let Some(read) = contract.tensors.iter().find(|t| t.name == name) {
+            names.extend(read.expr.outputs());
+            let sources = read.expr.sources().into_iter();
+            stored.extend(sources.filter_map(|source| stored_encoding(src, source).ok()));
+        }
+    }
+    stored
 }
 
 /// The encoding `w` is declared at, which names one stored plane: a weight
@@ -4907,19 +4929,21 @@ mod tests {
         assert_eq!(floats("wide"), want);
     }
 
-    /// Q4_K columns read 128 at a time in another order (a GGUF's tiled GDN
-    /// heads) land each group with its own factors; an order cutting a group
-    /// is refused.
+    /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled
+    /// GDN heads) land each group with its own factors; an order cutting a
+    /// group is refused.
     fn a_bank_s_columns_are_read_in_an_order_of_whole_groups() {
+        ordered_by_groups(QuantScheme::GgufQ4K, Dtype::U4g32, 3);
+    }
+
+    /// The same of `scheme`'s blocks landing at `dtype`, in `planes` planes.
+    fn ordered_by_groups(scheme: QuantScheme, dtype: Dtype, planes: usize) {
         use checkpoint::executor::{Execution, sink::MemorySink};
         let dir = tempfile::tempdir().expect("a scratch directory");
-        let src = blocks(
-            dir.path(),
-            &[("q", [ROWS as i64, 256], QuantScheme::GgufQ4K)],
-        );
+        let src = blocks(dir.path(), &[("q", [ROWS as i64, 256], scheme)]);
         let metadata = checkpoint::file::read::parse_metadata(&dir.path().join("blocks.zt"))
             .expect("the container's metadata reads");
-        let w = Weight::sym("w", [ROWS, 256], Dtype::U4g32);
+        let w = Weight::sym("w", [ROWS, 256], dtype);
         let landed = |expr: Expr| {
             let contract = ModelContract {
                 alignment: 64,
@@ -4939,12 +4963,12 @@ mod tests {
         let whole = landed(Expr::src("q")).expect("the bank as it is");
         let halves: Vec<i64> = (128..256).chain(0..128).collect();
         let turned = landed(Expr::src("q").gather(1, halves)).expect("whole groups");
-        for name in ["w", "w.scales", "w.biases"] {
-            let row = whole[name].len() / ROWS as usize;
-            let want: Vec<u8> = (whole[name].chunks(row))
+        for name in &["w", "w.scales", "w.biases"][..planes] {
+            let row = whole[*name].len() / ROWS as usize;
+            let want: Vec<u8> = (whole[*name].chunks(row))
                 .flat_map(|r| [&r[row / 2..], &r[..row / 2]].concat())
                 .collect();
-            assert_eq!(turned[name], want, "{name}");
+            assert_eq!(turned[*name], want, "{name}");
         }
         assert_ne!(whole["w"], turned["w"]);
         let cut: Vec<i64> = (16..256).chain(0..16).collect();
@@ -4976,6 +5000,12 @@ mod tests {
         };
         let told = requantized(&contract, &src).expect("told");
         assert_eq!(told, [("q6".into(), QuantScheme::GgufQ6K, Dtype::U8g64)]);
+        // A bank of its own zero points that lost them is given none.
+        let mut bare = contract;
+        bare.tensors.retain(|t| t.zero_points.is_none());
+        let left = bare.tensors.len();
+        offset_zero_points(&src, &mut bare);
+        assert_eq!(bare.tensors.len(), left);
     }
 
     fn a_bank_of_two_block_formats_is_refused_by_name() {
@@ -5451,6 +5481,7 @@ mod tests {
             let block = match scheme {
                 QuantScheme::GgufQ4K | QuantScheme::GgufQ4_0 => 144,
                 QuantScheme::GgufQ4_1 => 160,
+                QuantScheme::GgufQ8_0 => 272,
                 _ => 210,
             };
             let bytes: Vec<u8> = (0..(shape[0] * shape[1] / 256) as usize * block)
