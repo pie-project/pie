@@ -717,8 +717,7 @@ impl FireCtx<'_> {
         ));
         // A fire that runs the side streams carves the arena laid out for
         // them (`CompiledModel::arena_forked`); the rest the one in order.
-        let forks = !self.device.side_ctx().is_empty()
-            && record::forks(self.compiled, p.composition.bucket(), &p.key.islands);
+        let forks = !self.device.side_ctx().is_empty() && record::forks(self.compiled, &p.key);
         let (map, forked) = match &self.compiled.arena_forked {
             Some(forked) if forks => (forked, true),
             _ => (&self.compiled.arena, false),
@@ -1182,7 +1181,7 @@ impl FireCtx<'_> {
         );
         let walked = if records && crate::sizing::active() {
             let schedules = match forked {
-                Some(_) => record::walked_schedules(self.compiled, p.composition.bucket()),
+                Some(_) => record::walked_schedules(self.compiled, &p.key),
                 None => &[false],
             };
             schedules.iter().try_for_each(|&across| {
@@ -1218,9 +1217,7 @@ impl FireCtx<'_> {
                     stream: self.device.stream(),
                     // Side streams for the fires narrow enough to leave the
                     // card room for them (`compiler.dag_streams_until`).
-                    lanes: forked.filter(|_| {
-                        record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
-                    }),
+                    lanes: forked.filter(|_| record::forks(self.compiled, &p.key)),
                     conditionals,
                     ceilings,
                     key: &p.key,
