@@ -166,6 +166,7 @@ impl Shell {
             .chain(p.ring_work.refills.iter().copied())
             .collect();
         self.copy_ring_runs(&fills)?;
+        let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,
             tapping: tapping.as_ref(),
@@ -196,7 +197,7 @@ impl Shell {
             inputs: &mut self.inputs,
             facts: &self.facts,
             graphs: self.graphs,
-            pad: self.pad,
+            pad,
             arming: self.arming,
             arm_cold: self.arm_cold,
             size_bypass_packs: self.size_bypass_packs,
