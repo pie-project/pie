@@ -8,5 +8,7 @@ pub mod mp4;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
 pub mod still;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
 pub mod wav;
 pub mod y4m;

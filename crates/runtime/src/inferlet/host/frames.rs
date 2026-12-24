@@ -67,7 +67,7 @@ pub(crate) fn set_media_device(device: u32) {
     MEDIA_DEVICE.store(device, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Host-registered H.264 encoder hook (e.g. NVENC registered by the CUDA host),
+/// Host-registered H.264 encoder hook (NVENC by the CUDA host, VideoToolbox by the Metal one),
 /// keeping `runtime` decoupled from hardware encoder libraries.
 pub type H264Encoder = fn(&[u8], u32, u32, u32, f32, usize) -> Result<Vec<Vec<u8>>, String>;
 
@@ -387,9 +387,9 @@ impl Frames {
         let Some(encode) = H264_ENCODER.get() else {
             let _ = &mp4::mux_annexb;
             return Err(
-                "mp4-h264 needs the NVIDIA H.264 encoder (NVENC), and this runtime \
-                 was built without the CUDA shell. Encode `y4m` for an \
-                 uncompressed clip, or rebuild with `--features cuda`."
+                "mp4-h264 needs a CUDA server's encoder (NVENC) or a Metal server's \
+                 on macOS (VideoToolbox), and this server is neither. Encode `y4m` \
+                 for an uncompressed clip."
                     .to_string(),
             );
         };

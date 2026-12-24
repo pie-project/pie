@@ -514,6 +514,8 @@ fn open_local_engine(
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         EngineOptions::Metal(opts) => {
+            #[cfg(target_os = "macos")]
+            runtime::inferlet::register_h264_encoder(media::videotoolbox::encode_h264);
             let boot_doc = metal_boot_doc(
                 opts.diagnostics.as_deref(),
                 profiles_path,
