@@ -931,40 +931,63 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // each class reading one carries it at, and the token rows its patches
     // and the text riding beside them take. Each reading's own: the rows
     // are the most any class takes, not the sum. `None` where no input
-    // states a default, or the load derives no voxels.
-    let default_floor: Option<(u32, u32, Vec<u32>, Vec<VoxelClass>)> = (|| {
-        if !derive_voxels || boot.trace.inputs.iter().all(|i| i.default.is_none()) {
+    // states a default, or the load derives no voxels. Priced only where
+    // the fits laid without it do not seat the default (`price_floor`): a
+    // floor the room holds anyway costs the load nothing.
+    let states_floor = derive_voxels
+        && boot
+            .trace
+            .inputs
+            .iter()
+            .any(|input| input.default.is_some());
+    // (a group of ranks prices it from the first pass: a rank laying its fits
+    // again where another does not would leave the group's agreement on the
+    // top, a collective, waiting)
+    let price_floor =
+        std::cell::Cell::new(states_floor && (boot.world.size > 1 || boot.expert.size > 1));
+    // (the floor's rows and patches a lane, its rungs' bounds, and the
+    // classes it was read of: read once, at the first pass that prices it)
+    type DefaultFloor = (u32, u32, Vec<u32>, Vec<VoxelClass>);
+    let floor_of: std::cell::OnceCell<Option<DefaultFloor>> = std::cell::OnceCell::new();
+    let default_floor = || -> Option<&DefaultFloor> {
+        if !states_floor || !price_floor.get() {
             return None;
         }
-        let (classes, _, lengths, _, passes, text, bounds) = classes_at(asked_tokens).ok()?;
-        let (mut rows, mut patches) = (0u64, 0u64);
-        for class in &classes {
-            for input in (class.read.iter()).filter_map(|&id| boot.trace.inputs.get(id)) {
-                let Some(default) = input.default else {
-                    continue;
-                };
-                let default = u64::from(match input.rows {
-                    Some(poem_ir::RowCount::Tiled { tile, .. }) => default.min(tile),
-                    _ => default,
-                });
-                let (n, d) = class.growth;
-                rows = rows.max((default * u64::from(n)).div_ceil(u64::from(d.max(1))));
-                if let Some(poem_exec::feeds::VoxelNeed::PerToken(n, d)) = class.need {
-                    patches = patches.max((default * u64::from(d)).div_ceil(u64::from(n.max(1))));
+        floor_of
+            .get_or_init(|| {
+                let (classes, _, lengths, _, passes, text, bounds) =
+                    classes_at(asked_tokens).ok()?;
+                let (mut rows, mut patches) = (0u64, 0u64);
+                for class in &classes {
+                    for input in (class.read.iter()).filter_map(|&id| boot.trace.inputs.get(id)) {
+                        let Some(default) = input.default else {
+                            continue;
+                        };
+                        let default = u64::from(match input.rows {
+                            Some(poem_ir::RowCount::Tiled { tile, .. }) => default.min(tile),
+                            _ => default,
+                        });
+                        let (n, d) = class.growth;
+                        rows = rows.max((default * u64::from(n)).div_ceil(u64::from(d.max(1))));
+                        if let Some(poem_exec::feeds::VoxelNeed::PerToken(n, d)) = class.need {
+                            patches =
+                                patches.max((default * u64::from(d)).div_ceil(u64::from(n.max(1))));
+                        }
+                    }
                 }
-            }
-        }
-        let text = match patches {
-            0 => 0,
-            _ => lane_text(texts(&lengths).as_deref(), &passes, text, boot.context),
-        };
-        Some((
-            u32::try_from(rows).unwrap_or(u32::MAX),
-            u32::try_from(patches + text).unwrap_or(u32::MAX),
-            bounds,
-            classes,
-        ))
-    })();
+                let text = match patches {
+                    0 => 0,
+                    _ => lane_text(texts(&lengths).as_deref(), &passes, text, boot.context),
+                };
+                Some((
+                    u32::try_from(rows).unwrap_or(u32::MAX),
+                    u32::try_from(patches + text).unwrap_or(u32::MAX),
+                    bounds,
+                    classes,
+                ))
+            })
+            .as_ref()
+    };
     // A voxel load whose tokens a fire may cut (one keeping a kv or state
     // cache, its prompt fired over as many fires as it takes) gains little
     // from a top past what its lanes prefill together, and every row of it
@@ -996,7 +1019,8 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             });
             // (and each rung's lay at the default size's floor, side by side as
             // its plans are: [`default_floor`])
-            let floor_at = (default_floor.as_ref()).and_then(|(rows, _, bounds, classes)| {
+            let default_floor = default_floor();
+            let floor_at = default_floor.and_then(|(rows, _, bounds, classes)| {
                 let ladder = voxels.as_ref()?;
                 Some(bounded(ladder.clone().at(*rows), bounds, classes))
             });
@@ -1016,7 +1040,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 let plan = plan.map_err(|why| crate::top::no_plan(&why));
                 let sequence =
                     crate::store::least_sequence_bytes(&boot.trace, paging.windowed(window, rung))?;
-                let held = (default_floor.as_ref()).and_then(|(_, tokens, ..)| {
+                let held = default_floor.and_then(|(_, tokens, ..)| {
                     let (span, _) = plan.ok().filter(|_| rung >= *tokens)?;
                     let (bytes, _, seat, _) = floor_lays.get(at).cloned().flatten()?;
                     Some(
@@ -1318,7 +1342,10 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
         own_top
     };
-    let net_top = derive_voxels.then(|| top_of(true, false));
+    // (each pass of the fits timed from its first lay: [`Passes`])
+    let mut laid_at = std::time::Instant::now();
+    let net_top_of = || derive_voxels.then(|| top_of(true, false));
+    let net_top = net_top_of();
     let mut own_top = at_run(
         match tried {
             Some(top) if cut => top,
@@ -1326,22 +1353,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         },
         cut,
     );
+    let mut passes = Passes::new(cut, price_floor.get());
     let mut cut = cut;
-    let net_top = match net_top {
-        Some(top) => {
-            let (tokens, weighed, after_weights, banks, room_line) = top?;
-            Some((agree(tokens)?, weighed, after_weights, banks, room_line))
-        }
-        None => None,
+    let agreed = |net_top: Option<Result<_>>| -> Result<_> {
+        Ok(match net_top {
+            Some(top) => {
+                let (tokens, weighed, after_weights, banks, room_line) = top?;
+                Some((agree(tokens)?, weighed, after_weights, banks, room_line))
+            }
+            None => None,
+        })
     };
+    let mut net_top = agreed(net_top)?;
     // The token rule's top is a candidate, not a decision: where the stated
     // fit at it is not taken (the uniform fit serves more, or it refuses
     // the card), the stated fit at the widest rung the room holds is fitted
     // and compared as a load keeping no cache is; only that losing serves
     // the uniform fit.
     // (the stated fit at the token rule's top missing its default size, while
-    // the widest rung is fitted: [`after_pass`])
-    let mut first = None;
+    // the widest rung is fitted, and the floor priced where the fits laid
+    // without it do not seat it: [`Passes`])
     let (tokens, voxels, slots, seated, net_taken, text, weighed, banks) = loop {
         let pass = (|| -> Result<Pass<_>> {
             // (the stated fit refusing where the uniform fit fits: why, said with it)
@@ -2417,6 +2448,12 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 }
                 (Err(fault), _) => return Err(fault),
             };
+            // (the uniform fit taken carries its own estimate and banks: a fit
+            // held past a later pass is served with what it was laid with)
+            let (weighed, banks) = match &net_top {
+                Some((_, weighed, _, banks, _)) if net_taken => (weighed.clone(), *banks),
+                _ => (weighed, banks),
+            };
             // (a stated fit missing its default size at the token rule's top is
             // fitted again at the widest rung, as one serving less is)
             if refits_at_widest(cut, net_taken, stated_short) {
@@ -2430,7 +2467,6 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                         tokens, voxels, slots, seated, net_taken, text, weighed, banks,
                     ),
                     floors: taken_floors,
-                    keep: stated_short && !net_taken,
                 });
             }
             if !net_taken && derive_voxels && !boot.trace.caches.is_empty() {
@@ -2452,22 +2488,29 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
             })
         })();
         let run = anchor_run.load(std::sync::atomic::Ordering::Relaxed);
-        match after_pass(first.take(), pass, run)? {
-            Next::Serve { fit, run } => {
+        let took = laid_at.elapsed();
+        match passes.after(pass, run, took, states_floor)? {
+            Then::Serve { fit, run } => {
                 anchor_run.store(run, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("{}", passes.said(states_floor));
                 break fit;
             }
-            Next::Refit(kept) => {
-                first = kept;
-                cut = false;
-                own_top = at_run(top_of(false, false), false);
+            Then::Again { reprice } => {
+                laid_at = std::time::Instant::now();
+                cut = passes.cut;
+                if reprice {
+                    tracing::info!(
+                        "the fits laid without this program's default size do not seat it: \
+                         each rung is priced with it beside it, and the fits are laid again"
+                    );
+                    price_floor.set(true);
+                    net_top = agreed(net_top_of())?;
+                }
+                own_top = at_run(top_of(false, cut), cut);
             }
         }
     };
-    let (mut weighed, banks) = match net_top {
-        Some((_, weighed, _, banks, _)) if net_taken => (weighed, banks),
-        _ => (weighed, banks),
-    };
+    let mut weighed = weighed;
     if let Some(weighed) = weighed.as_mut() {
         weighed.fire_top = weighed.fire_top.min(tokens);
     }
@@ -4356,7 +4399,7 @@ fn takes_token_top(top: u32, floor: u32, inputs: &[poem_ir::GuestInput]) -> bool
 /// the floors it seats of its program's default size and what it misses
 /// of them (`short`, said where it is served); or a stated fit at the token
 /// rule's top fitted again at the widest rung ([`refits_at_widest`]),
-/// kept for it where it is short of its default (`keep`).
+/// the fit it took held meanwhile.
 enum Pass<T> {
     Done {
         fit: T,
@@ -4366,12 +4409,11 @@ enum Pass<T> {
     Refit {
         fit: T,
         floors: Vec<net::Floor>,
-        keep: bool,
     },
 }
 
-/// A stated fit at the token rule's top short of its default, held while
-/// the widest rung is fitted: its floors, and the anchor run it was
+/// The fit a pass at the token rule's top took, stated or uniform, held
+/// while the widest rung is fitted: its floors, and the anchor run it was
 /// priced at.
 struct Kept<T> {
     fit: T,
@@ -4387,10 +4429,11 @@ enum Next<T> {
 }
 
 /// What follows the load's pass `pass`, fitted at the anchor run `run`,
-/// holding the fit `first` the pass before it refitted: that fit is served
-/// at its own run where the pass seats no more of the default
-/// ([`keeps_first`]) or refuses the card (it starts; the refit does not), as
-/// any other fault still refuses the load.
+/// holding the fit `first` a pass before it refitted (the one seating more
+/// of the default where two did, by [`net::by_floor`]): that fit is served
+/// at its own run where the pass seats less of the default, or no more of
+/// it while both miss it ([`keeps_first`]), or refuses the card (it starts;
+/// the refit does not), as any other fault still refuses the load.
 fn after_pass<T>(first: Option<Kept<T>>, pass: Result<Pass<T>>, run: u64) -> Result<Next<T>> {
     let short_said = |short: &Option<String>| {
         if let Some(short) = short {
@@ -4401,10 +4444,7 @@ fn after_pass<T>(first: Option<Kept<T>>, pass: Result<Pass<T>>, run: u64) -> Res
         }
     };
     let served = |kept: Kept<T>, why: &str| {
-        tracing::warn!(
-            "the stated fit at the widest rung {why}: the stated fit at the token rule's top is \
-             served"
-        );
+        tracing::warn!("the fit laid again {why}: the fit laid before it is served");
         short_said(&net::floor_short(&kept.floors));
         Next::Serve {
             fit: kept.fit,
@@ -4412,8 +4452,8 @@ fn after_pass<T>(first: Option<Kept<T>>, pass: Result<Pass<T>>, run: u64) -> Res
         }
     };
     match (pass, first) {
-        (Ok(Pass::Refit { fit, floors, keep }), _) => {
-            Ok(Next::Refit(keep.then_some(Kept { fit, floors, run })))
+        (Ok(Pass::Refit { fit, floors }), first) => {
+            Ok(Next::Refit(Some(held(first, Kept { fit, floors, run }))))
         }
         (Ok(Pass::Done { floors, .. }), Some(kept)) if keeps_first(&floors, &kept.floors) => {
             Ok(served(kept, "seats no more of this program's default size"))
@@ -4429,12 +4469,168 @@ fn after_pass<T>(first: Option<Kept<T>>, pass: Result<Pass<T>>, run: u64) -> Res
     }
 }
 
-/// Whether the stated fit at the token rule's top, short of its program's
-/// default size (`kept`), is served over the fit taken after it at the
-/// widest rung (`taken`): where that seats no more of the default, the
-/// token rule's top is not given up for nothing.
+/// Of the fit held (`first`) and one a later pass took (`later`), the one
+/// held on: the first where it seats more of the default ([`net::by_floor`]),
+/// else the later.
+fn held<T>(first: Option<Kept<T>>, later: Kept<T>) -> Kept<T> {
+    match first {
+        Some(first)
+            if matches!(
+                net::by_floor(&later.floors, &first.floors),
+                net::ByFloor::Uniform { .. }
+            ) =>
+        {
+            first
+        }
+        _ => later,
+    }
+}
+
+/// The passes the load's fits are laid in, and what follows each: at
+/// most three. The first lays both fits without the default size's floor,
+/// at the token rule's top where the load asks it (`cut`); a stated fit
+/// there not taken is laid again at the widest rung ([`after_pass`]). Where
+/// the fit a pass takes misses its default, and no fit held seats it, both
+/// are laid again with each rung priced with it (`priced`), from the token
+/// rule's top, once, the fit that missed it held: the priced passes end at
+/// the widest rung, and none past it. A fit held is served where the passes
+/// after it refuse the card, or seat no more of the default.
+struct Passes<T> {
+    cut_asked: bool,
+    cut: bool,
+    priced: bool,
+    first: Option<Kept<T>>,
+    /// Each pass laid: whether priced, what it took, and why another
+    /// followed it, where one did.
+    laid: Vec<(bool, std::time::Duration, Option<String>)>,
+}
+
+/// What follows a pass: the fit served at the anchor run it was priced
+/// at, or another pass (`reprice`: both fits again, the floor priced; else
+/// the stated fit alone at the widest rung).
+enum Then<T> {
+    Serve { fit: T, run: u64 },
+    Again { reprice: bool },
+}
+
+impl<T> Passes<T> {
+    fn new(cut: bool, priced: bool) -> Self {
+        Self {
+            cut_asked: cut,
+            cut,
+            priced,
+            first: None,
+            laid: Vec::new(),
+        }
+    }
+
+    /// What follows the pass `pass`, laid at the anchor run `run` in
+    /// `took`, of a load whose program states a default (`states_floor`).
+    fn after(
+        &mut self,
+        pass: Result<Pass<T>>,
+        run: u64,
+        took: std::time::Duration,
+        states_floor: bool,
+    ) -> Result<Then<T>> {
+        let short = match &pass {
+            Ok(Pass::Done { floors, .. } | Pass::Refit { floors, .. }) => net::floor_short(floors),
+            Err(_) => None,
+        };
+        self.laid.push((self.priced, took, None));
+        // (a fit held that seats the default already, where only the one
+        // at the widest rung misses it, is served without pricing again)
+        let first_seats =
+            (self.first.as_ref()).is_some_and(|first| net::floor_short(&first.floors).is_none());
+        if states_floor && !self.priced && short.is_some() && !first_seats {
+            // (the fit that led to it is held through the priced passes: one
+            // that starts is served where they refuse, or seat no more)
+            if let Ok(Pass::Done { fit, floors, .. } | Pass::Refit { fit, floors }) = pass {
+                self.first = Some(held(self.first.take(), Kept { fit, floors, run }));
+            }
+            if let Some(last) = self.laid.last_mut() {
+                last.2 = short.map(|short| {
+                    format!(
+                        "the program's default size did not fit beside the fits as laid ({short})"
+                    )
+                });
+            }
+            self.priced = true;
+            self.cut = self.cut_asked;
+            return Ok(Then::Again { reprice: true });
+        }
+        Ok(match after_pass(self.first.take(), pass, run)? {
+            Next::Serve { fit, run } => Then::Serve { fit, run },
+            Next::Refit(kept) => {
+                if let Some(last) = self.laid.last_mut() {
+                    last.2 = Some(String::from(
+                        "the stated fit at the token rule's top was not taken, so the widest rung \
+                         the room holds was fitted",
+                    ));
+                }
+                self.first = kept;
+                self.cut = false;
+                Then::Again { reprice: false }
+            }
+        })
+    }
+
+    /// The passes laid and what each took: one line for one pass, and
+    /// for more, why each after the first was laid.
+    fn said(&self, states_floor: bool) -> String {
+        let secs = |took: &std::time::Duration| took.as_secs_f64();
+        let all: std::time::Duration = self.laid.iter().map(|(_, took, _)| *took).sum();
+        // (a load whose fits seat its default unpriced compared its uniform
+        // fit unpriced too: where it seats less than priced, the choice may
+        // be another than a load pricing it from the first)
+        let unpriced = if states_floor && !self.priced {
+            "; laid without this program's default size beside them, which the fit taken \
+             seats, so the uniform fit was compared as laid so"
+        } else {
+            ""
+        };
+        if self.laid.len() <= 1 {
+            return format!(
+                "the fits were laid in one pass, {:.1} s{unpriced}",
+                secs(&all)
+            );
+        }
+        let each: Vec<String> = (self.laid.iter())
+            .map(|(priced, took, then)| {
+                format!(
+                    "{} {:.1} s{}",
+                    if *priced {
+                        "priced with the default size"
+                    } else {
+                        "laid"
+                    },
+                    secs(took),
+                    then.as_ref()
+                        .map(|then| format!(", then again: {then}"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        format!(
+            "the fits were laid in {} passes, {:.1} s in all: {}{unpriced}",
+            self.laid.len(),
+            secs(&all),
+            each.join("; ")
+        )
+    }
+}
+
+/// Whether the fit held from the token rule's top (`kept`) is served over
+/// the fit taken after it at the widest rung (`taken`): where that seats
+/// less of the default, or no more while both miss it, the token rule's
+/// top is not given up for nothing. Where both seat it, or neither states
+/// one, the pass's own choice stands.
 fn keeps_first(taken: &[net::Floor], kept: &[net::Floor]) -> bool {
-    !matches!(net::by_floor(taken, kept), net::ByFloor::Stated { .. })
+    match net::by_floor(taken, kept) {
+        net::ByFloor::Uniform { .. } => true,
+        net::ByFloor::Either => net::floor_short(kept).is_some(),
+        net::ByFloor::Stated { .. } => false,
+    }
 }
 
 /// Whether the fits' floors (`by_floor`) choose between two fits that
@@ -6022,20 +6218,107 @@ mod main_seat_tests {
         let faulted: crate::Result<Pass<&str>> = Err(crate::Fault::Runtimeless);
         assert!(after_pass(kept(), faulted, 8 << 20).is_err());
         // (a refit held for a short first fit; one not short holds none)
-        let refit = |keep: bool| {
+        let refit = |fit: &'static str, seated: u64| {
             Ok(Pass::Refit {
-                fit: "token top",
-                floors: vec![floor(1024)],
-                keep,
+                fit,
+                floors: vec![floor(seated)],
             })
         };
-        assert!(
-            matches!(after_pass(None, refit(true), 64 << 20), Ok(Next::Refit(Some(Kept { run, .. }))) if run == 64 << 20)
+        // (a refit holds the fit it took, stated or uniform, at its run; of
+        // two, the one seating more of the default, the later where even)
+        let held = |next: crate::Result<Next<&'static str>>| match next {
+            Ok(Next::Refit(Some(Kept { fit, run, .. }))) => Some((fit, run >> 20)),
+            _ => None,
+        };
+        assert_eq!(
+            held(after_pass(None, refit("uniform", 4096), 64 << 20)),
+            Some(("uniform", 64))
         );
-        assert!(matches!(
-            after_pass(None, refit(false), 64 << 20),
-            Ok(Next::Refit(None))
-        ));
+        assert_eq!(
+            held(after_pass(kept(), refit("later", 512), 8 << 20)),
+            Some(("token top", 64))
+        );
+        assert_eq!(
+            held(after_pass(kept(), refit("later", 1024), 8 << 20)),
+            Some(("later", 8))
+        );
+        assert_eq!(
+            held(after_pass(kept(), refit("later", 2048), 8 << 20)),
+            Some(("later", 8))
+        );
+        // (both seating the default, or neither stating one: the pass's own
+        // choice stands, as before the floor)
+        assert!(!super::keeps_first(&[floor(4096)], &[floor(4096)]));
+        assert!(!super::keeps_first(&[], &[]));
+    }
+
+    /// A load's fits are laid in three passes at most, whatever each pass
+    /// ends in: unpriced at the token rule's top, then at the widest rung
+    /// (where the fit held there seats the default) or priced at both (where
+    /// it misses it); none circles. Once a pass has ended in a fit, no way
+    /// ends in the card refused: that fit starts.
+    #[test]
+    fn the_fits_are_laid_in_three_passes_at_most() {
+        use super::{Pass, Passes, Then};
+        let floor = |seated: u64| super::net::Floor {
+            input: "latents".into(),
+            default: 4096,
+            seated,
+        };
+        // Each pass ends in one of these, as the fit laid at it may: done
+        // or refitted (a refit only at the token rule's top), short of the
+        // default or not, or refusing the card.
+        let ends = |cut: bool| -> Vec<u8> {
+            if cut {
+                vec![0, 1, 2, 3, 4]
+            } else {
+                vec![0, 1, 4]
+            }
+        };
+        let pass = |end: u8| -> crate::Result<Pass<u32>> {
+            match end {
+                0 | 1 => Ok(Pass::Done {
+                    fit: 0,
+                    floors: vec![floor(if end == 0 { 4096 } else { 8 })],
+                    short: None,
+                }),
+                2 | 3 => Ok(Pass::Refit {
+                    fit: 0,
+                    floors: vec![floor(if end == 2 { 4096 } else { 8 })],
+                }),
+                _ => Err(crate::Fault::Card("short".into())),
+            }
+        };
+        let mut most = 0;
+        let mut ways: Vec<(Vec<u8>, bool)> = vec![(Vec::new(), true)];
+        while let Some((path, cut)) = ways.pop() {
+            for end in ends(cut) {
+                let mut walked = path.clone();
+                walked.push(end);
+                // (the passes before it walked again, then this one)
+                let mut passes = Passes::new(true, false);
+                let mut then = None;
+                for &e in &walked {
+                    then = Some(passes.after(pass(e), 0, std::time::Duration::ZERO, true));
+                }
+                assert!(
+                    passes.laid.len() <= 3,
+                    "{walked:?} laid {}",
+                    passes.laid.len()
+                );
+                // (a fit some pass before the last ended in starts)
+                let fitted = walked[..walked.len() - 1].iter().any(|&e| e < 4);
+                assert!(
+                    !(fitted && matches!(then, Some(Err(_)))),
+                    "{walked:?} refuses the card after a fit"
+                );
+                most = most.max(passes.laid.len());
+                if let Some(Ok(Then::Again { .. })) = then {
+                    ways.push((walked, passes.cut));
+                }
+            }
+        }
+        assert_eq!(most, 3);
         let input = |rows| poem_ir::GuestInput {
             name: String::new(),
             rows: Some(rows),
