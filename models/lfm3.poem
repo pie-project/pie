@@ -57,11 +57,8 @@ def short_conv(c):
     def forward(s, x, inputs):
         b, gate, v = ops.gather.split_cols(s.in_proj(x), [h, h, h])
         bx = _mul(b, v)
-        # The short conv's linear epilogue lands `conv(bx) + bx`; LFM's conv
-        # adds no residual, so the input comes back off in f32.
-        both = ops.ssm.causal_conv1d(bx, s.conv, inputs.state(s.state), kw, residual = True)
-        conv = both.cast(dtype.f32) - bx.cast(dtype.f32)
-        return s.out_proj((gate.cast(dtype.f32) * conv).cast(x.dtype))
+        conv = ops.ssm.causal_conv1d(bx, s.conv, inputs.state(s.state), kw, plain = True)
+        return s.out_proj(_mul(gate, conv))
 
     return module(s, forward)
 

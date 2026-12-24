@@ -33,7 +33,10 @@ impl Carries {
 
 /// Whether `nodes` can run over a gathered copy of their lanes' rows: every
 /// operand a kv row, a per-lane page geometry, a struct, a constant, or a
-/// tensor of token rows the copy carries (`carries`).
+/// tensor of token rows the copy carries (`carries`), and no node looking a
+/// row's request up by its lane in the fire
+/// ([`poem_ir::Operation::reads_fire_lanes`]): a copy numbers its seats
+/// itself.
 #[must_use]
 pub fn carried(trace: &Trace, nodes: Range<u32>, carries: Carries) -> bool {
     let (mut ins, mut outs) = (Vec::new(), Vec::new());
@@ -41,6 +44,9 @@ pub fn carried(trace: &Trace, nodes: Range<u32>, carries: Carries) -> bool {
         let Some(node) = trace.nodes.get(node as usize) else {
             return false;
         };
+        if node.op.reads_fire_lanes() {
+            return false;
+        }
         node.op.inputs(&mut ins);
         node.op.outputs(&mut outs);
     }

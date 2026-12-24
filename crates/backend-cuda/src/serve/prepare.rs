@@ -1164,17 +1164,7 @@ impl Shell {
                     what: "this load seats no voxel axis",
                 });
             };
-            // A clip's conv caches are State rows, read as every recurrent
-            // row is: through the fire's lane table, which names each
-            // lane's record. A clip names its lane.
-            let lane_of: Vec<u32> = (0..lanes.len() as u32).collect();
-            crate::voxels::Tables::of(
-                &store.seat(),
-                composition.lanes(),
-                &shots_of,
-                &lane_of,
-                &fed,
-            )?
+            crate::voxels::Tables::of(&store.seat(), composition.lanes(), &shots_of, &fed)?
         };
 
         // The patch rows the fire launches over, the padded ones inert.
@@ -2820,6 +2810,7 @@ impl Shell {
             .map(|packed| crate::inputs::PackingFire {
                 group_indptr: &packed.group_indptr,
                 lane_indptr: &packed.lane_indptr,
+                lane_bounds: &packed.lane_bounds,
                 permutation: &packed.permutation,
             })
             .collect();

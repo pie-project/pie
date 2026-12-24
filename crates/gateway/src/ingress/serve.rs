@@ -144,6 +144,16 @@ fn forwarded(headers: &HeaderMap) -> Vec<(String, String)> {
     out
 }
 
+/// The most bytes of a failed answer's body its log line carries.
+const LOGGED_BYTES: usize = 2 * 1024;
+
+/// Logs a request that failed by the server's own fault, which its client
+/// alone would see otherwise.
+fn log_fault(path: &str, status: u16, why: &[u8]) {
+    let why = String::from_utf8_lossy(&why[..why.len().min(LOGGED_BYTES)]);
+    tracing::error!(path, status, %why, "a request failed");
+}
+
 /// A response of the gateway's own: `status`, with `message` as text.
 fn said(status: StatusCode, message: impl Into<String>) -> Response {
     let mut message = message.into();
@@ -242,6 +252,10 @@ pub async fn relay(
         Err(e) => return said(StatusCode::SERVICE_UNAVAILABLE, format!("admission: {e}")),
     };
     // The head decides the response.
+    let failed = |why: String| {
+        log_fault(uri.path(), StatusCode::BAD_GATEWAY.as_u16(), why.as_bytes());
+        said(StatusCode::BAD_GATEWAY, why)
+    };
     loop {
         match rx.recv().await {
             Some(Tokens::Chunk(ServerMessage::ServeHead {
@@ -251,25 +265,21 @@ pub async fn relay(
                 // request with its head out never runs again: the held copy
                 // has no reader left.
                 drop(lease);
-                return streamed(status, &headers, handle, rx);
+                return streamed(uri.path(), status, &headers, handle, rx);
             }
             Some(Tokens::Chunk(ServerMessage::Response {
                 ok: false, result, ..
-            })) => return said(StatusCode::BAD_GATEWAY, result),
+            })) => return failed(result),
             Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {
-                let status = if rx.lost() {
-                    StatusCode::SERVICE_UNAVAILABLE
+                return if rx.lost() {
+                    said(StatusCode::SERVICE_UNAVAILABLE, reason)
                 } else {
-                    StatusCode::BAD_GATEWAY
+                    failed(reason)
                 };
-                return said(status, reason);
             }
             Some(Tokens::Chunk(_)) => {}
             Some(Tokens::Eos) => {
-                return said(
-                    StatusCode::BAD_GATEWAY,
-                    "the driver ended without answering",
-                );
+                return failed("the driver ended without answering".to_string());
             }
             None => {
                 return said(
@@ -283,19 +293,26 @@ pub async fn relay(
 
 /// The response whose head is `status` and `headers`, its body the chunks
 /// `rx` brings. The turn lives as long as the body does: a client that goes
-/// away drops it, which cancels the turn.
+/// away drops it, which cancels the turn. A 500's first chunk, the driver's
+/// word for what failed, is logged.
 fn streamed(
+    path: &str,
     status: u16,
     headers: &[(String, String)],
     held: SessionHandle,
     rx: TokenRx,
 ) -> Response {
-    let body = futures::stream::unfold(Some((rx, held)), |state| async move {
-        let (mut rx, held) = state?;
+    let fault = (status == 500).then(|| path.to_string());
+    let body = futures::stream::unfold(Some((rx, held, fault)), |state| async move {
+        let (mut rx, held, mut fault) = state?;
         loop {
             match rx.recv().await {
                 Some(Tokens::Chunk(ServerMessage::ServeChunk { data, .. })) => {
-                    return Some((Ok::<_, std::io::Error>(Bytes::from(data)), Some((rx, held))));
+                    if let Some(path) = fault.take() {
+                        log_fault(&path, 500, &data);
+                    }
+                    let next = Some((rx, held, fault));
+                    return Some((Ok::<_, std::io::Error>(Bytes::from(data)), next));
                 }
                 Some(Tokens::Chunk(ServerMessage::ServeEnd { .. })) => return None,
                 Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {

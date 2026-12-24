@@ -1323,6 +1323,25 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // Pages below the device come back up first; the run stays held
         // until it is mapped in just below.
         let promoted = match &pass_slots {
+            Some(slots)
+                if !matches!(attach, Attach::No) && crate::store::vm::tracker(engine).is_some() =>
+            {
+                super::promote::take_up(
+                    ctx,
+                    &stores,
+                    &ws,
+                    &full,
+                    slots,
+                    attach,
+                    folds,
+                    quorum_pipeline_id,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "kv supply: taking up sealed pages");
+                    None
+                })
+            }
             Some(slots) if !matches!(attach, Attach::No) => promote(
                 ctx,
                 &stores,

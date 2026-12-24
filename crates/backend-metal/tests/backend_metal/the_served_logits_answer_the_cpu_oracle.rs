@@ -54,7 +54,7 @@ fn argmax(v: &[f32]) -> usize {
 }
 
 /// The seeded planes as the floats they hold.
-fn floats(trace: &poem_ir::Trace) -> HashMap<String, Vec<f32>> {
+pub(super) fn floats(trace: &poem_ir::Trace) -> HashMap<String, Vec<f32>> {
     seeded(trace)
         .into_iter()
         .filter_map(|(name, _, leaf, bytes)| {

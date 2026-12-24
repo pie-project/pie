@@ -35,6 +35,7 @@ struct SeatAt {
 struct PackingAt {
     group_indptr: u64,
     lane_indptr: u64,
+    lane_bounds: u64,
     permutation: u64,
 }
 
@@ -252,6 +253,7 @@ pub struct VoxelHandles {
 pub struct PackingHandles {
     pub group_indptr: Tensor,
     pub lane_indptr: Tensor,
+    pub lane_bounds: Tensor,
     pub permutation: Tensor,
 }
 
@@ -311,6 +313,7 @@ pub struct Fire<'a> {
 pub struct PackingFire<'a> {
     pub group_indptr: &'a [i32],
     pub lane_indptr: &'a [i32],
+    pub lane_bounds: &'a [[i32; 2]],
     pub permutation: &'a [i32],
 }
 
@@ -1014,6 +1017,7 @@ impl Inputs {
             .map(|_| PackingAt {
                 group_indptr: take((lanes + 1) * 4, Scales::lanes_and(4, 4)),
                 lane_indptr: take((lanes + 1) * 4, Scales::lanes_and(4, 4)),
+                lane_bounds: take(lanes * 8, Scales::lanes(8)),
                 permutation: take(rows * 4, Scales::rows(4)),
             })
             .collect();
@@ -1264,10 +1268,11 @@ impl Inputs {
         for PackingAt {
             group_indptr,
             lane_indptr,
+            lane_bounds,
             permutation,
         } in packings
         {
-            for field in [group_indptr, lane_indptr, permutation] {
+            for field in [group_indptr, lane_indptr, lane_bounds, permutation] {
                 at(field);
             }
         }
@@ -1355,8 +1360,12 @@ impl Inputs {
         }
     }
 
+    /// A fire's group masks, each group's bits at an offset of its own: a
+    /// table of `lanes` groups at most, as the group bounds beside it, one
+    /// past the fire's last group empty as theirs is.
     pub fn stage_group_masks(
         &mut self,
+        lanes: u32,
         handles: &crate::device::Handles,
         masks: &[(
             poem_ir::Selection,
@@ -1369,9 +1378,11 @@ impl Inputs {
         }
         let mut image: Vec<u8> = Vec::new();
         let mut placed = Vec::with_capacity(masks.len());
+        let mut scratch: Vec<i32> = Vec::new();
         for (_, _, mask) in masks {
             let indptr = image.len() as u64;
-            image.extend_from_slice(bytes_of(&mask.indptr));
+            csr(&mut scratch, &mask.indptr, lanes + 1);
+            image.extend_from_slice(bytes_of(&scratch));
             image.resize((image.len() as u64).next_multiple_of(ALIGN) as usize, 0);
             let bits = image.len() as u64;
             image.extend_from_slice(&mask.bits);
@@ -1402,12 +1413,7 @@ impl Inputs {
                         1,
                         Dtype::U8,
                     ),
-                    indptr: i32s(
-                        handles,
-                        buffer,
-                        self.store.at(base + indptr),
-                        u32::try_from(mask.indptr.len()).unwrap_or(u32::MAX),
-                    )?,
+                    indptr: i32s(handles, buffer, self.store.at(base + indptr), lanes + 1)?,
                 })
             })
             .collect()
@@ -1870,6 +1876,11 @@ impl Inputs {
                     u64::from(lanes) + 1,
                 ),
                 (
+                    "lane bounds by seat",
+                    staged.lane_bounds.len() as u64,
+                    u64::from(lanes),
+                ),
+                (
                     "packed row permutation",
                     staged.permutation.len() as u64,
                     u64::from(rows),
@@ -1887,6 +1898,10 @@ impl Inputs {
             self.store.write(at.group_indptr, bytes_of(&scratch))?;
             csr(&mut scratch, staged.lane_indptr, lanes + 1);
             self.store.write(at.lane_indptr, bytes_of(&scratch))?;
+            scratch.clear();
+            scratch.extend_from_slice(staged.lane_bounds.as_flattened());
+            scratch.resize(lanes as usize * 2, 0);
+            self.store.write(at.lane_bounds, bytes_of(&scratch))?;
             rows_table(&mut scratch, staged.permutation, rows);
             self.store.write(at.permutation, bytes_of(&scratch))?;
             packings.push(PackingHandles {
@@ -1902,6 +1917,16 @@ impl Inputs {
                     self.store.at(at.lane_indptr),
                     lanes + 1,
                 )?,
+                lane_bounds: Tensor::new(
+                    handles.bind(
+                        self.store.view(),
+                        self.store.at(at.lane_bounds),
+                        u64::from(lanes) * 8,
+                    )?,
+                    lanes,
+                    2,
+                    Dtype::I32,
+                ),
                 permutation: i32s(
                     handles,
                     self.store.view(),

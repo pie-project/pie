@@ -34,3 +34,41 @@ template <typename T>
       const constant uint&, const constant uint&, uint2);
 
 instantiate_split_qkv(bf16, bfloat)
+
+// `split_qkv` from heads narrower than the cut's: `q_heads` queries, then
+// `kv_heads` keys, each `qk_width` columns wide in the packed row, then as
+// many values `v_width` wide, each landing `d` wide and zero past its width.
+[[kernel]] void split_qkv_padded_bf16(
+    const device bfloat* packed [[buffer(0)]],
+    device bfloat* q            [[buffer(1)]],
+    device bfloat* k            [[buffer(2)]],
+    device bfloat* v            [[buffer(3)]],
+    const constant uint& q_heads  [[buffer(4)]],
+    const constant uint& kv_heads [[buffer(5)]],
+    const constant uint& qk_width [[buffer(6)]],
+    const constant uint& v_width  [[buffer(7)]],
+    const constant uint& d        [[buffer(8)]],
+    uint2 tid [[thread_position_in_grid]]) {
+  const uint keys = (q_heads + kv_heads) * qk_width;
+  const size_t src = size_t(tid.y) * size_t(keys + kv_heads * v_width);
+  const uint c = tid.x % d;
+  uint h = tid.x / d;
+  device bfloat* out = q;
+  uint of = q_heads;
+  uint base = 0;
+  uint width = qk_width;
+  if (h >= q_heads) {
+    h -= q_heads;
+    out = k;
+    of = kv_heads;
+    base = q_heads * qk_width;
+    if (h >= kv_heads) {
+      h -= kv_heads;
+      out = v;
+      base = keys;
+      width = v_width;
+    }
+  }
+  out[size_t(tid.y) * size_t(of * d) + size_t(h * d + c)] =
+      c < width ? packed[src + size_t(base + h * width + c)] : bfloat(0);
+}

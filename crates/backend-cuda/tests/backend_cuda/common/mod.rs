@@ -9,7 +9,7 @@ mod boot;
 /// Only the joined projection (a `cuda` test) draws its planes so here.
 #[cfg(feature = "cuda")]
 mod drawn;
-#[cfg(feature = "cuda")]
+#[cfg(feature = "device")]
 pub mod miniature;
 #[path = "../../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;

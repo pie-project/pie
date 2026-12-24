@@ -128,6 +128,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "depth"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dflash-speculative-bench"
 version = "0.1.0"
 dependencies = [
@@ -180,10 +189,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "features"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "forecast"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "futures"
@@ -330,6 +357,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-classification"
+version = "0.1.0"
+dependencies = [
+ "compat",
+ "inferlet",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -406,6 +443,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "mel-vocoder"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -550,6 +596,15 @@ dependencies = [
  "compat",
  "inferlet",
  "serde",
+]
+
+[[package]]
+name = "robot-actions"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -36,21 +36,16 @@ pub enum RaggedMask {
     },
 }
 
-impl RaggedMask {
-    const fn suffix(&self) -> &'static str {
-        match self {
-            Self::Segments => "none",
-            Self::RelativeBias { .. } => "bias",
-            Self::Custom { .. } => "custom",
-        }
-    }
+/// The name and the code (`attn/ragged_span.h`) of a lane's own mask.
+const CUSTOM: (&str, u32) = ("custom", 2);
 
-    /// Its code in `attn/ragged_span.h`.
-    const fn code(&self) -> u32 {
+impl RaggedMask {
+    /// Its name in an entry, and its code in `attn/ragged_span.h`.
+    const fn point(&self) -> (&'static str, u32) {
         match self {
-            Self::Segments => 0,
-            Self::RelativeBias { .. } => 1,
-            Self::Custom { .. } => 2,
+            Self::Segments => ("none", 0),
+            Self::RelativeBias { .. } => ("bias", 1),
+            Self::Custom { .. } => CUSTOM,
         }
     }
 }
@@ -253,6 +248,46 @@ fn mask_args(
     }
 }
 
+fn arm(tuning: &Tuning, head_dim: u32) -> Arm {
+    if let Some(split) = nax_split(tuning, head_dim) {
+        Arm::Nax(split)
+    } else if stamp(Arm::Tiled, head_dim).is_ok() {
+        Arm::Tiled
+    } else {
+        Arm::Scalar
+    }
+}
+
+fn kernel(arm: Arm, head_dim: u32, (suffix, code): (&str, u32)) -> Result<Fire, Error> {
+    let width = stamp(arm, head_dim)?;
+    Ok(match arm {
+        Arm::Nax(split) => {
+            let symbol = crate::kernels_metal::linear::qmm::symbol;
+            let entry = symbol(&format!("ragged_nax_d{head_dim}_{suffix}"));
+            Fire::at(NAX_FILE, entry).stamp(symbol(&format!(
+                "PIE_RAGGED_NAX_POINT(\"{entry}\",{head_dim},{split},{code})"
+            )))
+        }
+        Arm::Tiled => Fire::at(
+            FILE,
+            leaked(format!("ragged_mma_bfloat16_d_{width}_{suffix}")),
+        ),
+        Arm::Scalar => Fire::at(
+            FILE,
+            leaked(format!("ragged_scalar_bfloat16_d_{width}_{suffix}")),
+        ),
+    })
+}
+
+/// The kernel [`forward`] takes at `head_dim` where a lane states its mask.
+///
+/// # Errors
+///
+/// A head width no kernel is stamped at.
+pub fn masked_kernel(tuning: &Tuning, head_dim: u32) -> Result<Fire, Error> {
+    kernel(arm(tuning, head_dim), head_dim, CUSTOM)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward(
     ctx: &Ctx<'_>,
@@ -268,15 +303,19 @@ pub fn forward(
     mask: &RaggedMask,
     o: Tensor,
 ) -> Result<(), Error> {
-    let arm = if let Some(split) = nax_split(tuning, head_dim) {
-        Arm::Nax(split)
-    } else if stamp(Arm::Tiled, head_dim).is_ok() {
-        Arm::Tiled
-    } else {
-        Arm::Scalar
-    };
     fire(
-        ctx, arm, q, k, v, q_indptr, kv_indptr, head_dim, kv_heads, sm_scale, mask, o,
+        ctx,
+        arm(tuning, head_dim),
+        q,
+        k,
+        v,
+        q_indptr,
+        kv_indptr,
+        head_dim,
+        kv_heads,
+        sm_scale,
+        mask,
+        o,
     )
 }
 
@@ -296,7 +335,7 @@ pub fn fire(
     o: Tensor,
 ) -> Result<(), Error> {
     let s = shape(q, k, v, q_indptr, kv_indptr, head_dim, kv_heads, o)?;
-    let width = stamp(arm, head_dim)?;
+    let kernel = kernel(arm, head_dim, mask.point())?;
     let m = mask_args(ctx, mask, s.q_heads, s.segments)?;
     let segments = i32::try_from(s.segments)
         .map_err(|_| refuse(OP, format!("{} segments do not fit an int", s.segments)))?;
@@ -304,12 +343,6 @@ pub fn fire(
 
     match arm {
         Arm::Nax(split) => {
-            let symbol = crate::kernels_metal::linear::qmm::symbol;
-            let entry = symbol(&format!("ragged_nax_d{head_dim}_{}", mask.suffix()));
-            let point = symbol(&format!(
-                "PIE_RAGGED_NAX_POINT(\"{entry}\",{head_dim},{split},{})",
-                mask.code()
-            ));
             // The heads a threadgroup's four simdgroups hold together.
             let heads = (1..=4 / split)
                 .rev()
@@ -323,7 +356,7 @@ pub fn fire(
             })?;
             let rows = i32::try_from(s.rows).expect("a checked row count");
             ctx.fire(
-                Fire::at(NAX_FILE, entry).stamp(point).apply(Grid::of(
+                kernel.apply(Grid::of(
                     [lanes, s.rows.div_ceil(NAX_ROWS), 1],
                     [32 * split * heads, 1, 1],
                 )),
@@ -346,7 +379,6 @@ pub fn fire(
             )
         }
         Arm::Tiled => {
-            let entry = leaked(format!("ragged_mma_bfloat16_d_{width}_{}", mask.suffix()));
             let lanes = s.q_heads.checked_mul(MMA_THREADS).ok_or_else(|| {
                 refuse(
                     OP,
@@ -355,7 +387,7 @@ pub fn fire(
             })?;
             let rows = i32::try_from(s.rows).expect("a checked row count");
             ctx.fire(
-                Fire::at(FILE, entry).apply(Grid::of(
+                kernel.apply(Grid::of(
                     [lanes, s.rows.div_ceil(MMA_TILE).max(1), 1],
                     [MMA_THREADS, 1, 1],
                 )),
@@ -380,10 +412,6 @@ pub fn fire(
             )
         }
         Arm::Scalar => {
-            let entry = leaked(format!(
-                "ragged_scalar_bfloat16_d_{width}_{}",
-                mask.suffix()
-            ));
             let lanes = s.q_heads.checked_mul(SCALAR_THREADS).ok_or_else(|| {
                 refuse(
                     OP,
@@ -393,7 +421,7 @@ pub fn fire(
             let q_heads = i32::try_from(s.q_heads).expect("a checked head count");
             let head_dim = i32::try_from(head_dim).expect("a checked head width");
             ctx.fire(
-                Fire::at(FILE, entry).apply(Grid::of([lanes, s.rows, 1], [SCALAR_THREADS, 1, 1])),
+                kernel.apply(Grid::of([lanes, s.rows, 1], [SCALAR_THREADS, 1, 1])),
                 &[
                     q.arg(),
                     k.arg(),

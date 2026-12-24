@@ -99,6 +99,9 @@ struct VmState {
     idle_unpinned_record: IdleBitSet,
     idle_unpinned_rsbuf: IdleBitSet,
     idle_unpinned_wbuf: IdleBitSet,
+    /// Idle ids their retention lets on the host, still to be stated so
+    /// ([`VmTracker::note_movable`]).
+    movable: HashSet<(PageKind, u32)>,
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
@@ -112,6 +115,11 @@ struct VmState {
 }
 
 impl VmState {
+    /// Whether anything waits for a flush.
+    fn pending(&self) -> bool {
+        !self.ops.is_empty() || !self.movable.is_empty()
+    }
+
     #[inline]
     fn idle_set_mut(&mut self, kind: PageKind) -> &mut IdleBitSet {
         match kind {
@@ -520,6 +528,11 @@ impl VmTracker {
         for &id in ids {
             set.remove(id);
         }
+        if !s.movable.is_empty() {
+            for &id in ids {
+                s.movable.remove(&(kind, id));
+            }
+        }
         if kind == PageKind::Kv && s.idle_unpinned_kv.is_empty() {
             self.has_idle_unpinned.store(false, Ordering::Release);
         }
@@ -560,6 +573,22 @@ impl VmTracker {
             }),
         }
         self.has_pending.store(true, Ordering::Release);
+    }
+
+    /// States the idle ones of `ids` as cache that may lie on the host
+    /// ([`UnpinMode::Movable`]), at the next flush. Kept apart from the
+    /// ordered ops: an id taken up again before then is in use, and is not
+    /// stated ([`Self::remove_idle`]).
+    pub fn note_movable(&self, kind: PageKind, ids: &[u32]) {
+        let mut s = self.state.lock().unwrap();
+        for &id in ids {
+            if s.idle_set_mut(kind).contains(id) {
+                s.movable.insert((kind, id));
+            }
+        }
+        if !s.movable.is_empty() {
+            self.has_pending.store(true, Ordering::Release);
+        }
     }
 
     pub fn note_unpin(&self, kind: PageKind, ids: &[u32], mode: UnpinMode) {
@@ -679,7 +708,7 @@ impl VmTracker {
             self.remove_idle(&mut s, kind, &cancelled_vec);
             unpinned_ids.retain(|&p| !cancelled.contains(p));
         }
-        self.has_pending.store(!s.ops.is_empty(), Ordering::Release);
+        self.has_pending.store(s.pending(), Ordering::Release);
         if unpinned_ids.is_empty() {
             Vec::new()
         } else {
@@ -712,9 +741,7 @@ impl VmTracker {
             s.ops.retain(
                 |op| !matches!(op, ShardMutation::AllocPages { pages, .. } if pages.is_empty()),
             );
-            if s.ops.is_empty() {
-                self.has_pending.store(false, Ordering::Release);
-            }
+            self.has_pending.store(s.pending(), Ordering::Release);
             rem.into_iter().collect()
         };
         if !remaining.is_empty() {
@@ -879,6 +906,22 @@ impl VmTracker {
                 }
             }
 
+            // What is still idle of the cache that may move down, behind
+            // the unpins that left it so.
+            let mut movable: Vec<(PageKind, u32)> = std::mem::take(&mut s.movable)
+                .into_iter()
+                .filter(|&(kind, id)| s.idle_set_mut(kind).contains(id))
+                .collect();
+            movable.sort_unstable();
+            let mut ops = ops;
+            for of in movable.chunk_by(|a, b| a.0 == b.0) {
+                ops.push(ShardMutation::UnpinPages {
+                    kind: of[0].0,
+                    pages: of.iter().map(|&(_, id)| id).collect(),
+                    mode: UnpinMode::Movable,
+                });
+            }
+
             let prev_gen = self.last_budget_gen.load(Ordering::Acquire);
             let prev_applied = s.last_applied_budget;
             let mut budget_mut = None;
@@ -1040,6 +1083,21 @@ impl VmTracker {
             // Roll back unsent ops, unpinned tracking, and budget state so retries
             // never lose earlier AllocPages/UnpinPages/FreePages or budget updates.
             let mut s = self.state.lock().unwrap();
+            // What was stated movable is stated again as it stands then.
+            saved_ops.retain(|op| match op {
+                ShardMutation::UnpinPages {
+                    kind,
+                    pages,
+                    mode: UnpinMode::Movable,
+                } => {
+                    s.movable.extend(pages.iter().map(|&id| (*kind, id)));
+                    false
+                }
+                _ => true,
+            });
+            if !s.movable.is_empty() {
+                self.has_pending.store(true, Ordering::Release);
+            }
             if !saved_ops.is_empty() {
                 let mut restored = saved_ops;
                 restored.append(&mut s.ops);
@@ -1105,7 +1163,8 @@ impl VmTracker {
         }
         let mut ops = {
             let mut s = self.state.lock().unwrap();
-            self.has_pending.store(false, Ordering::Release);
+            self.has_pending
+                .store(!s.movable.is_empty(), Ordering::Release);
             std::mem::take(&mut s.ops)
         };
         cancel_freed_allocs(&mut ops);
@@ -1143,7 +1202,7 @@ impl VmTracker {
             cancel_freed_allocs(&mut ops);
             let (reclaim, rest) = split_independent_reclaim(ops);
             s.ops = rest;
-            self.has_pending.store(!s.ops.is_empty(), Ordering::Release);
+            self.has_pending.store(s.pending(), Ordering::Release);
             reclaim
         };
         let count = reclaim.len();
@@ -1535,6 +1594,179 @@ pub(crate) mod tests {
             !ask.due(began + std::time::Duration::from_secs(7300)),
             "unanswered"
         );
+    }
+
+    /// The pages the shard was told may lie on the host.
+    fn stated_movable(seen: &Mutex<Vec<ShardMutation>>) -> Vec<u32> {
+        (std::mem::take(&mut *seen.lock().unwrap()).into_iter())
+            .flat_map(|op| match op {
+                ShardMutation::UnpinPages {
+                    pages,
+                    mode: UnpinMode::Movable,
+                    ..
+                } => pages,
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn fire_over(pages: &[u32]) -> FrameSubmission {
+        let mut lane = Lane::default();
+        lane.tables
+            .push((::engine::chunk::ShapeId(0), pages.to_vec()));
+        FrameSubmission {
+            steps: vec![Step {
+                lanes: vec![lane],
+                ..Step::default()
+            }],
+        }
+    }
+
+    /// A page is stated movable while it is idle and no longer: one a fire
+    /// takes up again before the statement leaves is not unpinned under it,
+    /// nor is one taken up between a refused flush and the next.
+    #[test]
+    fn a_page_taken_up_again_is_not_stated_movable() {
+        let kind = PageKind::Kv;
+        let tracker = VmTracker::new(64);
+        let (mut engine, reject, seen) = open_mock_vm_group(false);
+        let pages = [1, 2, 3, 4];
+        tracker.note_alloc(kind, &pages);
+        tracker.note_movable(kind, &pages);
+        tracker.note_unpin(kind, &pages, UnpinMode::Droppable);
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[9]))
+            .unwrap();
+        assert!(stated_movable(&seen).is_empty(), "none was idle when noted");
+
+        tracker.note_movable(kind, &pages);
+        // A lookup adopts page 2, and a fire reads page 1 in a flush refused.
+        let pins = tracker.try_repin_local_or_build_ops(kind, &[2]);
+        tracker.apply_vm_pins(&mut engine, pins).unwrap();
+        reject.store(true, Ordering::Release);
+        tracker.note_alloc(kind, &[50]);
+        assert!(
+            tracker
+                .flush_before_fire(&mut engine, &fire_over(&[1, 50]))
+                .is_err()
+        );
+        seen.lock().unwrap().clear();
+        reject.store(false, Ordering::Release);
+        // Page 3 is taken up before the retry.
+        let pins = tracker.try_repin_local_or_build_ops(kind, &[3]);
+        tracker.apply_vm_pins(&mut engine, pins).unwrap();
+        assert!(stated_movable(&seen).is_empty());
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[1, 50]))
+            .unwrap();
+        assert_eq!(stated_movable(&seen), vec![4]);
+    }
+
+    /// Every owner's tiers.
+    struct Row(u8);
+
+    impl crate::policy::retention::Keys for Row {
+        fn key_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> i64 {
+            0
+        }
+        fn cache_tiers_at(&self, _: Option<crate::planner::ProcessId>, _: u64) -> u8 {
+            self.0
+        }
+    }
+
+    /// A page of `token`s sealed and kept by a set since let go: its id and
+    /// its key.
+    fn one_kept_page(
+        store: &mut KvStore,
+        token: u32,
+    ) -> (u32, Vec<crate::store::kv::hash::Hash256>) {
+        let ws = store.create_shared_working_set();
+        store.reserve(ws, 1).unwrap();
+        let mut granted = store.reserve_device_pages(1).unwrap();
+        let prepared = store
+            .prepare_write_reserved(ws, &[0], &mut granted)
+            .unwrap();
+        let page = prepared.targets()[0].dst().0;
+        let commit = PageCommit {
+            token_hashes: Vec::new(),
+            page_hash: None,
+        };
+        let seq = store.publish_prepared(prepared, &[commit]).unwrap();
+        store.settle(seq);
+        let slots = store.slot_hashes(ws, 0, &[token; 16], 16).unwrap().unwrap();
+        let keys = store.page_keys(ws, 0, &slots, 16).unwrap().unwrap();
+        store.seal_rows(ws, 0, &slots, 16).unwrap();
+        store.keep_checkpoint(ws, 1, None);
+        store.release_working_set(ws, seq);
+        (page, keys)
+    }
+
+    /// Idle cache its row lets on the host gives back its device room when
+    /// the runtime is short, and is still found: a hit takes room for it
+    /// first, and only as much as was granted. One the shard dropped is
+    /// found no more, and frees no room twice. Under a row of the device
+    /// alone it goes, as before.
+    #[test]
+    fn idle_cache_set_aside_gives_its_room_and_is_found_again() {
+        use crate::policy::retention::{DEVICE, HOST};
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut store = KvStore::new(4, [7u8; 32]);
+        store.attach_vm_tracker(Arc::clone(&tracker));
+        let (_, first) = one_kept_page(&mut store, 100);
+        let (second_page, second) = one_kept_page(&mut store, 200);
+        assert_eq!(store.available_pages(), 2);
+
+        assert_eq!(store.reclaim_cache(2, Row(DEVICE | HOST)), 2);
+        assert_eq!(store.available_pages(), 4, "their room went back");
+        assert_eq!(store.reclaim_cache(1, Row(DEVICE | HOST)), 0);
+        assert!(store.cached_run(&first).is_empty(), "no hit maps it yet");
+        let run = store.cached_run_any_tier(&first);
+        assert_eq!((run.len(), store.below_device(&run)), (1, 1));
+
+        assert!(store.take_up(&run, &mut Vec::new()).unwrap().is_none());
+        let mut granted = store.reserve_device_pages(1).unwrap();
+        let pin = store.take_up(&run, &mut granted).unwrap().unwrap();
+        assert!(granted.is_empty());
+        assert_eq!(store.available_pages(), 3);
+        let run = store.cached_run(&first);
+        let (held, pins) = store.hold_run(&run).unwrap();
+        assert_eq!(pins.len(), 1, "pinned on the shard before it is mapped");
+        store.put_down(held);
+        assert_eq!(store.reclaim_cache(1, Row(DEVICE | HOST)), 0, "held");
+        store.put_down(pin);
+
+        store.on_vm_evicted_pages(&[second_page]);
+        assert!(store.cached_run_any_tier(&second).is_empty());
+        assert_eq!(store.available_pages(), 3);
+
+        assert_eq!(store.reclaim_cache(1, Row(DEVICE)), 1);
+        assert!(store.cached_run_any_tier(&first).is_empty());
+        assert_eq!(store.available_pages(), 4);
+    }
+
+    /// Whether idle cache may lie on the host is its row's to say: under
+    /// `[device]` nothing is stated and it is dropped for room as before;
+    /// a row that lets it there is acted on though it comes after the set
+    /// was let go.
+    #[test]
+    fn a_device_only_row_leaves_idle_cache_droppable() {
+        use crate::policy::retention::{DEVICE, HOST};
+        let tracker = Arc::new(VmTracker::new(64));
+        let mut store = KvStore::new(16, [7u8; 32]);
+        store.attach_vm_tracker(Arc::clone(&tracker));
+        let (page, _) = one_kept_page(&mut store, 100);
+
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        store.restate_movable(&Row(DEVICE));
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[60]))
+            .unwrap();
+        assert!(stated_movable(&seen).is_empty());
+        store.restate_movable(&Row(DEVICE | HOST));
+        tracker
+            .flush_before_fire(&mut engine, &fire_over(&[60]))
+            .unwrap();
+        assert_eq!(stated_movable(&seen), vec![page]);
     }
 
     #[test]

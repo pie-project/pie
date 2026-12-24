@@ -5,13 +5,15 @@
 # encoders, and the 16-channel AutoencoderKL VAE. Its readings: `text` (T5),
 # `clip`, `denoise`, `vae.decode`, `vae.encode` and `schedule`, the flow
 # schedule it samples under (its `c.steps` sigmas at its shift, resampled to
-# the steps asked). Its DiT's and encoders' projections and tables are the
-# group `proj`, held at the deployment's precision; the VAE states its own
-# dtypes. Read from a diffusers pipeline or BFL's (ComfyUI's) single file.
+# the steps asked). Its blocks' attention and MLP linears are the group
+# `blocks`, their modulation `modulation`, the rest of its DiT's and its
+# encoders' projections and tables `proj`; the VAE states its own dtypes.
+# Read from a diffusers pipeline or BFL's (ComfyUI's) single file.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
@@ -34,15 +36,15 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (image or text) of a FLUX.1 double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 6 * dim, group = "modulation", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
-        ff_in = linear(dim, inter, group = "proj", bias = True),
-        ff_out = linear(inter, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
+        ff_in = linear(dim, inter, group = "blocks", bias = True),
+        ff_out = linear(inter, dim, group = "blocks", bias = True),
     )
 
     def forward(s, x, stemb, lanes, positions):
@@ -90,15 +92,15 @@ def single_block(c):
     eps = c.eps
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod = linear(dim, 3 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 3 * dim, group = "modulation", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, group = "proj", bias = True),
-        out_attn = linear(dim, dim, group = "proj", bias = True),
-        out_mlp = linear(c.inter, dim, group = "proj"),
+        mlp_in = linear(dim, c.inter, group = "blocks", bias = True),
+        out_attn = linear(dim, dim, group = "blocks", bias = True),
+        out_mlp = linear(c.inter, dim, group = "blocks"),
     )
 
     def forward(s, x, stemb, lanes, positions, attention):
@@ -137,7 +139,11 @@ def denoiser(c):
         txt_in, img_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 2), 3)
+        # A text row's index lands in the fourth column, past the three kept:
+        # it reads (0, 0, 0) and turns by none, as its release hands its text
+        # rows ids of zeros (`text_ids = torch.zeros(L, 3)`, diffusers'
+        # pipeline_flux.py:387).
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -155,13 +161,21 @@ def denoiser(c):
             )
             return ops.gather.unpack_rows(o, joint.perm)
 
+        # Its release's pipeline hands the timestep over in the latents'
+        # dtype, bf16, over 1000, and its transformer multiplies it by 1000
+        # in bf16 again: bf16(bf16(bf16(t) / 1000) * 1000); the guidance in
+        # the transformer's dtype times 1000, bf16(bf16(g) * 1000)
+        # (diffusers' pipelines/flux/pipeline_flux.py:848, 898, 903;
+        # models/transformers/transformer_flux.py:725-727).
         t = arm.input("timestep", dtype.f32, "lane", 1)
+        t = ((t.cast(dtype.bf16).cast(dtype.f32) / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0)))
+            g = (g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1.0)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_img = stemb.on(text), stemb.on(~text)
@@ -226,11 +240,22 @@ def flux(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    # Imported to a target, the double- and single-stream blocks' attention
+    # and MLP linears are held at it, their modulation at 8 bits under a
+    # narrower target; the embedders, the final layer, both text encoders and
+    # the VAE stay wide. BFL's own FP8 and NVFP4 exports of [dev] are gated
+    # and unread here: the set is FLUX.2's exports' (its blocks laid as
+    # these), the modulation, which there is shared and wide, held at 8 bits
+    # as for P-Image, ours.
+    def precisions(target):
+        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
+
     # A prompt is T5's rows, cut or padded to the release's length, and
     # CLIP-L's pooled at its end of text: each read in its own tokenizer.
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = published(c, {
             # The largest picture it serves, in pixels, and the documentation
             # that states it.

@@ -119,10 +119,11 @@ pub fn streams(
     Ok(streams)
 }
 
-/// What each of `texts` makes of the streams' inputs, by name: as the model
-/// states (`conditions`), else its `text` reading's rows as `context` (and
-/// their count as `length`) where a stream reads `context`; nothing where
-/// none does.
+/// What each of `texts` makes of the streams' inputs, by name: what the
+/// model states (`conditions`), each encoding reading the prompt as given;
+/// and, where a stream reads `context` and no condition makes it, its
+/// `text` reading's rows over the prompt in its format's `template` as
+/// `context` (and their count as `length`). Nothing where neither does.
 pub fn prompted(
     pipe: &Pipeline,
     streams: &[Stream],
@@ -131,26 +132,24 @@ pub fn prompted(
     trace: &mut Option<Trace>,
 ) -> std::result::Result<Vec<BTreeMap<String, Channel>>, Failed> {
     let stated = model::conditions()?;
-    if !stated.is_empty() {
-        let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
-        return Ok(conditioned(pipe, &stated, &inputs, template, texts, trace)?);
-    }
-    let Some(context) = streams
-        .iter()
-        .find_map(|s| s.decl.inputs.iter().find(|i| i.name == "context"))
+    let inputs: Vec<&model::InputDecl> = streams.iter().flat_map(|s| &s.decl.inputs).collect();
+    let mut made = if stated.is_empty() {
+        texts.iter().map(|_| BTreeMap::new()).collect()
+    } else {
+        conditioned(pipe, &stated, &inputs, texts, trace)?
+    };
+    let Some(context) = (inputs.iter().copied())
+        .find(|i| i.name == "context")
+        .filter(|_| !stated.iter().any(|c| c.input == "context"))
     else {
-        return Ok(texts.iter().map(|_| BTreeMap::new()).collect());
+        return Ok(made);
     };
-    let read = |prompt: &str| {
-        let roles = (model::role("bos"), model::role("eos"));
-        template.tokens(prompt, roles, inferlet::pieces::encode_marked)
-    };
-    let suffix = template.suffix(model::role("eos"), inferlet::pieces::encode_marked)?;
-    Ok(
-        (encode(pipe, context, texts, read, &suffix, template.drop, trace)?.into_iter())
-            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
-            .collect(),
-    )
+    let encoded = encode(pipe, context, template, texts, trace)?;
+    for (inputs, (ctx, len)) in made.iter_mut().zip(encoded) {
+        inputs.insert("context".into(), ctx);
+        inputs.insert("length".into(), len);
+    }
+    Ok(made)
 }
 
 /// A lane input of `denoise` that nothing this driver makes binds: no

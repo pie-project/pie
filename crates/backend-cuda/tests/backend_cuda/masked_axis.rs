@@ -75,7 +75,7 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     );
 }
 
-const MASKLESS_RIG: &str = "glm5(size=a12b)-bf16-kv-bf16";
+const MASKLESS_RIG: &str = "glm5-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
     // The programs, by their entries: a row's own ([`program`]).

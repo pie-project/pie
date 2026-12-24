@@ -24,14 +24,18 @@
 //! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
 //! prompt's inputs go, where its latent space says `negative = "zeros"`).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
-//! in pixels. With `trace: true` the reply carries what was handed the
-//! host ([`Trace`]), recorded as text-to-media records it.
+//! in pixels. A stream whose rows beside a picture the model's latent
+//! states (`stream_rows`), reading a latent of its own in rows, is denoised
+//! beside the picture, as many rows as stated. With `trace: true` the reply
+//! carries what was handed the host ([`Trace`]), recorded as
+//! text-to-media records it.
 
 use std::collections::BTreeMap;
 
 use compat::{ApiError, Incoming, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
+use inferlet::model::InputAxis;
 
 use compat::formats::latent as template;
 
@@ -51,20 +55,67 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
+/// A decode pass's `pictures` (tiles of one, or the whole), a group each:
+/// the picture's lane, then a lane for each stream of the rows its decode
+/// appends beside it (`appended`, [`video::decode_streams`]), of its ids
+/// `0..n`, the program embedding them. The lanes a picture takes, `1 +`
+/// the streams'; picture `k`'s first is `k` times that.
+fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -> Result<u32> {
+    let per = 1 + appended.len() as u32;
+    let (mut ids, mut indptr) = (Vec::new(), vec![0u32]);
+    for k in 0..pictures {
+        let first = k * per;
+        on(pass, first, "vae.decode", "latents")?;
+        if appended.is_empty() {
+            continue;
+        }
+        pass.group(first, k)?;
+        indptr.push(indptr[indptr.len() - 1]);
+        for (i, (name, n)) in appended.iter().enumerate() {
+            let at = first + 1 + i as u32;
+            on(pass, at, "vae.decode", name)?;
+            pass.group(at, k)?;
+            ids.extend(0..*n as i32);
+            indptr.push(indptr[indptr.len() - 1] + n);
+        }
+    }
+    if !appended.is_empty() {
+        pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
+    }
+    Ok(per)
+}
+
+/// A decode pass's state, where a lane of it holds any: a set a lane.
+fn decode_state(pass: &ForwardPass, lanes: u32, stateful: bool) -> Result<Vec<WorkingSet>> {
+    if !stateful {
+        return Ok(Vec::new());
+    }
+    let sets: Vec<WorkingSet> = (0..lanes).map(|_| WorkingSet::new()).collect();
+    pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+    Ok(sets)
+}
+
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
-/// their count: one text pass, a lane and group a prompt. The first `drop`
-/// rows of each, its template's own, are left out. Where the model states
+/// their count: one text pass, a lane and group a prompt, each read in
+/// `template` by the tokenizer the model states its `text` reading reads
+/// by ([`model::text_tokenizer`]). The first `template.drop` rows of each,
+/// the template's own, are left out. Where the model states
 /// its text padding ([`model::TextPad`]), each prompt is read padded, no row
 /// attending a pad, and its pads' rows are the prompt's too.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
+    template: &PromptTemplate,
     prompts: &[&str],
-    read: impl Fn(&str) -> Result<Vec<u32>>,
-    suffix: &[u32],
-    drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
+    let tok = model::text_tokenizer()?;
+    let marked = |run: &[(inferlet::pieces::Mark, &str)]| {
+        Ok::<_, String>(inferlet::pieces::encode_marked_by(&tok, run))
+    };
+    let read = |prompt: &str| template.tokens(prompt, (tok.role("bos"), tok.role("eos")), marked);
+    let suffix = &template.suffix(tok.role("eos"), marked)?;
+    let drop = template.drop;
     let text =
         model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
     let width = text
@@ -93,7 +144,7 @@ fn encode(
             Some(model::TextCut {
                 tokens,
                 span: model::CutSpan::End,
-            }) => cut(read(prompt)?, tokens, model::role("eos")),
+            }) => cut(read(prompt)?, tokens, tok.role("eos")),
             Some(model::TextCut {
                 tokens,
                 span: model::CutSpan::Prompt,
@@ -102,10 +153,10 @@ fn encode(
         };
         let own = ids.len() as u32;
         if let Some(pad) = pad {
-            ids.resize(
-                pad.rows(own, max) as usize,
-                inferlet::tokenizer::role("pad")?,
-            );
+            let pad_id = tok
+                .role("pad")
+                .ok_or("the `text` reading's tokenizer gives no token the role `pad`")?;
+            ids.resize(pad.rows(own, max) as usize, pad_id);
         }
         owns.push(own);
         if let Some(trace) = trace {
@@ -118,6 +169,8 @@ fn encode(
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
+            // (its own rows, within the most it reads)
+            Some(model::RowCount::Most(n)) if len <= n => len,
             Some(
                 model::RowCount::Multiple(n)
                 | model::RowCount::MultipleUpTo(model::MultipleUpTo { multiple: n, .. }),
@@ -370,6 +423,17 @@ fn most_below(
         }
     }
     Ok(Some(lo))
+}
+
+/// The rows `stream`'s latent takes beside a picture, as the model's latent
+/// states them (`stream_rows`).
+fn rows_beside_a_picture(meta: &serde_json::Value, stream: &str) -> Option<u32> {
+    let rows = meta
+        .get("latent")?
+        .get("stream_rows")?
+        .get(stream)?
+        .as_u64()?;
+    u32::try_from(rows).ok()
 }
 
 /// The largest picture `meta` states (`largest`: its `pixels`, `source`, and
@@ -1003,6 +1067,27 @@ async fn generate(
             given: Vec::new(),
         },
     ];
+    // A stream whose rows beside a picture the model's latent states
+    // (`latent.stream_rows`) and which denoises rows of its own is a sample
+    // of that many rows, denoised beside the picture, its noise drawn after
+    // the picture's.
+    for beside in sampler::streams(|name, decl| {
+        if name == "latents" {
+            return Ok(None);
+        }
+        let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
+            .map(|i| (i.name.as_str(), i.axis, i.width))
+            .collect();
+        let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
+        let rows = rows_beside_a_picture(&meta, name);
+        let beside = ("a picture", "latent.stream_rows");
+        let sample = video::sample_of(name, &inputs, &outputs, [1, lh, lw], rows, beside)?;
+        Ok(sample.filter(|s| matches!(s.shape, sampler::Shape::Rows(_))))
+    })? {
+        if beside.sample.is_some() {
+            streams.push(beside);
+        }
+    }
 
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
@@ -1084,7 +1169,9 @@ async fn generate(
     readings.dedup();
     let shape = |streams: &mut [sampler::Stream], lat: [u32; 4]| {
         for sample in streams.iter_mut().filter_map(|s| s.sample.as_mut()) {
-            sample.shape = sampler::Shape::Clip(lat);
+            if let sampler::Shape::Clip(_) = sample.shape {
+                sample.shape = sampler::Shape::Clip(lat);
+            }
         }
     };
     let mut check = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
@@ -1149,11 +1236,11 @@ async fn generate(
     }
     // One seating less than a tile draws only what it decodes whole
     // ([`decode_refusal`], a size's check above).
-    let tiled = tiling.filter(|_| one_fire.is_some_and(|most| n > most));
+    // A tiling that is its decoder's own way of working reads every picture
+    // so, at its release's tile.
+    let tiled = tiling.filter(|t| t.always || one_fire.is_some_and(|most| n > most));
     // Its tile is the largest one fire seats, the release's at least.
-    let tiled = tiled
-        .zip(one_fire)
-        .map(|(tiling, most)| tiling.seated(most, lh, lw));
+    let tiled = tiled.map(|tiling| one_fire.map_or(tiling, |most| tiling.seated(most, lh, lw)));
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1185,6 +1272,15 @@ async fn generate(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
+    // The rows the decode appends that the program embeds by id, a lane a
+    // stream beside the picture's in its group.
+    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
+        lane("vae.decode", name).is_ok()
+    })?;
+    let mut stateful = vae.state;
+    for (name, _) in &appended {
+        stateful |= lane("vae.decode", name)?.state;
+    }
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
@@ -1193,7 +1289,7 @@ async fn generate(
                 &tiling,
                 x,
                 [lh, lw, c],
-                vae.state,
+                (&appended, stateful, one_fire),
                 colours,
                 &mut trace,
             )
@@ -1202,15 +1298,12 @@ async fn generate(
             if let Some((left, top, w, h)) = window {
                 picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
             }
-            pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+            pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
-        let ws = WorkingSet::new();
         let pass = ForwardPass::new();
-        on(&pass, 0, "vae.decode", "latents")?;
-        if vae.state {
-            pass.state(&[&ws], StateGeometry::default())?;
-        }
+        let lanes = decode_lanes(&pass, &appended, 1)?;
+        let _sets = decode_state(&pass, lanes, stateful)?;
         let frame = Channel::new([lh, lw, c], dtype::f32).queued();
         pass.input(0, "latents", &frame)?;
         pass.prologue(move || {
@@ -1242,7 +1335,7 @@ async fn generate(
             picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
         }
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
-        pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+        pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
     }
     pipe.close();
     let size = window.map_or((width, height), |(_, _, w, h)| (w, h));
@@ -1251,14 +1344,16 @@ async fn generate(
 
 /// A picture's latent `x` (`[height, width, channels]` latents) decoded a
 /// tile at a time as the model's meta states its release tiles it
-/// ([`tile`]): each tile a fire of `vae.decode`, read back and blended
-/// into its neighbours, the picture made of the blend.
+/// ([`tile`]): a row of tiles as many a fire of `vae.decode` as the load
+/// seats it (`one_fire`, latents), each beside the rows its decode appends
+/// (`appended`) in its own group, read back and blended into its
+/// neighbours, the picture made of the blend.
 async fn decode_tiled(
     pipe: &Pipeline,
     tiling: &tile::Tiling,
     x: Channel,
     [lh, lw, c]: [u32; 3],
-    stateful: bool,
+    (appended, stateful, one_fire): (&[(String, u32)], bool, Option<u32>),
     colours: u32,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<inferlet::frames::Frames, Failed> {
@@ -1271,55 +1366,77 @@ async fn decode_tiled(
         colours: 3,
         values: vec![0.0; (height * width * 3) as usize],
     };
+    // As many tiles a fire as it seats, beside the rows each appends.
+    let beside: u32 = appended.iter().map(|(_, n)| n).sum();
     let mut above: Option<Vec<tile::Pixels>> = None;
     for row in tiling.tiles(lh, lw) {
         let mut decoded = Vec::with_capacity(row.len());
-        for t in &row {
-            let ws = WorkingSet::new();
+        let each = row.first().map_or(1, |t| t.height * t.width + beside);
+        let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+        for chunk in row.chunks(fits as usize) {
             let pass = ForwardPass::new();
-            on(&pass, 0, "vae.decode", "latents")?;
-            if stateful {
-                pass.state(&[&ws], StateGeometry::default())?;
-            }
-            let (th, tw) = (t.height, t.width);
-            // The tile's cells, by index: a seed the prologue reads.
-            let cells = Channel::from(
-                (t.top..t.top + th)
-                    .flat_map(|y| (t.left..t.left + tw).map(move |x| y * lw + x))
-                    .collect::<Vec<u32>>(),
-            );
-            let part = Channel::new([th, tw, c], dtype::f32).queued();
-            pass.input(0, "latents", &part)?;
-            pass.prologue(move || {
-                part.put(reshape(
-                    gather(reshape(x.read(), [lh * lw, c]), cells.read()),
-                    [th, tw, c],
+            let per = decode_lanes(&pass, appended, chunk.len() as u32)?;
+            let _sets = decode_state(&pass, per * chunk.len() as u32, stateful)?;
+            let mut parts = Vec::with_capacity(chunk.len());
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (k, t) in chunk.iter().enumerate() {
+                let (th, tw) = (t.height, t.width);
+                // The tile's cells, by index: a seed the prologue reads.
+                let cells = Channel::from(
+                    (t.top..t.top + th)
+                        .flat_map(|y| (t.left..t.left + tw).map(move |x| y * lw + x))
+                        .collect::<Vec<u32>>(),
+                );
+                let part = Channel::new([th, tw, c], dtype::f32).queued();
+                pass.input(k as u32 * per, "latents", &part)?;
+                parts.push((part, cells, [th, tw]));
+                outs.push((
+                    k as u32 * per,
+                    th * sc * tw * sc,
+                    Channel::new([th * sc * tw * sc, 3], dtype::f32),
                 ));
+            }
+            let seeds = parts.clone();
+            pass.prologue(move || {
+                for (part, cells, [th, tw]) in &seeds {
+                    part.put(reshape(
+                        gather(reshape(x.read(), [lh * lw, c]), cells.read()),
+                        [*th, *tw, c],
+                    ));
+                }
             });
-            let rows = th * sc * tw * sc;
-            let pixels = Channel::new([rows, 3], dtype::f32);
+            let reads = outs.clone();
+            let taken: Vec<Channel> = parts.iter().map(|(part, _, _)| *part).collect();
             pass.epilogue(move || {
-                part.take();
-                let read = intrinsics::output_rows(0, "pixels", rows);
-                pixels.put(if colours == 3 {
-                    read
-                } else {
-                    transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
-                });
+                for part in &taken {
+                    part.take();
+                }
+                for (lane, rows, pixels) in &reads {
+                    let read = intrinsics::output_rows(*lane, "pixels", *rows);
+                    pixels.put(if colours == 3 {
+                        read
+                    } else {
+                        transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+                    });
+                }
             });
             pass.submit(pipe)?;
             if let Some(trace) = trace {
                 trace.passes.push("vae.decode".into());
             }
-            decoded.push(tile::Pixels {
-                frames: 1,
-                height: (th * sc) as usize,
-                width: (tw * sc) as usize,
-                colours: 3,
-                values: pixels.take_host::<Vec<f32>>().await?,
-            });
-            pixels.release();
-            cells.release();
+            for ((_, rows, pixels), (_, cells, [th, tw])) in outs.into_iter().zip(parts) {
+                let values = pixels.take_host::<Vec<f32>>().await?;
+                debug_assert_eq!(values.len(), (rows * 3) as usize);
+                decoded.push(tile::Pixels {
+                    frames: 1,
+                    height: (th * sc) as usize,
+                    width: (tw * sc) as usize,
+                    colours: 3,
+                    values,
+                });
+                pixels.release();
+                cells.release();
+            }
         }
         above = Some(tile::blend_row(
             tiling,
@@ -1340,6 +1457,19 @@ async fn decode_tiled(
 
 #[cfg(test)]
 mod tests {
+    /// A stream beside a picture takes the rows the model's latent states
+    /// for it, and none where it states none.
+    #[test]
+    fn a_stream_beside_a_picture_takes_the_rows_its_latent_states() {
+        let meta = serde_json::json!({"latent": {"stream_rows": {"audio": 4}}});
+        assert_eq!(super::rows_beside_a_picture(&meta, "audio"), Some(4));
+        assert_eq!(super::rows_beside_a_picture(&meta, "reference"), None);
+        assert_eq!(
+            super::rows_beside_a_picture(&serde_json::json!({}), "audio"),
+            None
+        );
+    }
+
     /// The keys nothing reads are one log line, each quoted and cut, the
     /// first few named with their count.
     #[test]
@@ -1604,12 +1734,7 @@ mod tests {
     #[test]
     fn a_decode_seating_less_than_a_tile_draws_only_what_it_decodes_whole() {
         // qwen's tile: 16 latents a side (256), at 16 pixels a latent.
-        let qwen = tile::Tiling {
-            tile: 16,
-            stride: 12,
-            blend: 64,
-            scale: 16,
-        };
+        let qwen = tile::Tiling::strided(16, 12, 64, 16);
         let check = |seat: u32| {
             size_refusal(
                 SizeStep { sc: 16, grid: 1 },

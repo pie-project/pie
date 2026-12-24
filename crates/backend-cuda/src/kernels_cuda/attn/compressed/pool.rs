@@ -73,6 +73,7 @@ fn boundary_tables(op: &'static str, boundary_pos: &Tensor, boundary_req: &Tenso
 pub fn boundary_decode(
     ctx: &Ctx,
     positions: Tensor,
+    req_of_token: Tensor,
     row_valid: Tensor,
     ratio: u32,
     boundary_pos: &mut Tensor,
@@ -93,6 +94,7 @@ pub fn boundary_decode(
         .apply(Launch::flat(boundary_pos.rows, META_BLOCK)),
         &[
             positions.arg(),
+            req_of_token.arg(),
             boundary_pos.arg(),
             boundary_req.arg(),
             boundary_rope.arg(),
@@ -107,6 +109,7 @@ pub fn boundary_decode(
 pub fn boundary_prefill(
     ctx: &Ctx,
     positions: RaggedTensor,
+    req_of_token: Tensor,
     row_valid: Tensor,
     ratio: u32,
     boundary_pos: &mut Tensor,
@@ -128,6 +131,7 @@ pub fn boundary_prefill(
         .apply(Launch::flat(boundary_pos.rows, META_BLOCK)),
         &[
             positions.data.arg(),
+            req_of_token.arg(),
             positions.indptr.arg(),
             boundary_pos.arg(),
             boundary_req.arg(),

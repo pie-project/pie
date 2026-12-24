@@ -5,8 +5,9 @@
 # reads its text context zero-padded to 512 rows. Its readings: `text`,
 # `vae.decode`, `vae.encode`, `denoise` and `schedule`, the flow schedule
 # it samples under (UniPC's flow sigmas, at a static shift of `c.shift`).
-# Its DiT's and text encoder's projections and table are the group `proj`, held at the
-# deployment's precision; the VAE computes in bf16. Read from a diffusers
+# Its blocks' attention projections and feed-forwards are the group `blocks`,
+# the rest of its DiT's and its text encoder's projections and table the group
+# `proj`; the VAE computes in bf16. Read from a diffusers
 # pipeline (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
@@ -37,12 +38,12 @@ def self_attention(dim, head_dim, rope_dims, sm_scale):
     eps = 1e-6
     thetas = [10000.0] * 4
     s = struct(
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         norm_q = rmsnorm(dim, eps = eps),
         norm_k = rmsnorm(dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
     )
 
     def forward(s, h, vg):
@@ -67,12 +68,12 @@ def cross_attention(dim, head_dim, sm_scale):
     """Multi-head cross-attention from video latents to text context."""
     eps = 1e-6
     s = struct(
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         norm_q = rmsnorm(dim, eps = eps),
         norm_k = rmsnorm(dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
     )
 
     def forward(s, h, ctx, vg, cg):
@@ -96,8 +97,8 @@ def cross_attention(dim, head_dim, sm_scale):
 def ffn(dim, inter):
     """Approximate-GELU feed-forward network."""
     s = struct(
-        up = linear(dim, inter, group = "proj", bias = True),
-        down = linear(inter, dim, group = "proj", bias = True),
+        up = linear(dim, inter, group = "blocks", bias = True),
+        down = linear(inter, dim, group = "blocks", bias = True),
     )
 
     def forward(s, h):
@@ -540,9 +541,19 @@ def wan2(c):
             "blend": c.vae_tile_blend,
             "source": c.vae_tile_source,
         }
+    # Imported to a target, the blocks' self- and cross-attention projections
+    # and feed-forwards are held at it; the patch, timestep, caption and
+    # output projections, the modulation tables, the UMT5 text encoder and
+    # the VAE stay wide. Wan publishes no quantized export of its own: the set
+    # is ours, the usual one. Quantized blocks seat either size on a 46 GB
+    # card with the encoder wide.
+    def precisions(target):
+        return {"proj": compute(target)}
+
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = published(c, {
             # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
             # pipelines/wan/pipeline_wan.py:404, :173-181), masks its pads in

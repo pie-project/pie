@@ -1,10 +1,11 @@
-// A short causal conv with no activation (`ssm.short_conv`, Inkling's):
-// `causal_conv1d`'s state and its walk over a lane's rows, the conv's sum
-// landed with the row's own input added back (`conv(x) + x`, every engine's). Where `groups` is nonzero each row carries
-// taps of its own (`coeff`, f32, `groups` runs of `conv_width` a row, laid as
-// the weight's: the last tap the row's own input), each run added to the
-// weight's taps of one of `groups` equal runs of channels (Inkling 2's
-// dynamic conv on its full-attention layers' keys and values).
+// A short causal conv with no activation (`ssm.short_conv`, Inkling's and
+// LFM3's): `causal_conv1d`'s state and its walk over a lane's rows, the conv's
+// sum landed with the row's own input added back (`conv(x) + x`) where
+// `adds_input`, else alone. Where `groups` is nonzero each row carries taps of
+// its own (`coeff`, f32, `groups` runs of `conv_width` a row, laid as the
+// weight's: the last tap the row's own input), each run added to the weight's
+// taps of one of `groups` equal runs of channels (Inkling 2's dynamic conv on
+// its full-attention layers' keys and values).
 #include <metal_stdlib>
 using namespace metal;
 
@@ -42,6 +43,7 @@ template <typename T, typename K>
     const device K* coeff          [[buffer(8)]],
     const constant int& groups     [[buffer(9)]],
     const device ulong* map        [[buffer(10)]],
+    const constant int& adds_input [[buffer(11)]],
     uint2 pos [[thread_position_in_grid]]) {
   const int c = int(pos.x);
   const int r = int(pos.y);
@@ -61,7 +63,7 @@ template <typename T, typename K>
            short_conv_tap(weight, coeff, groups, channels, conv_width, r, c, k);
   }
   acc += fresh * short_conv_tap(weight, coeff, groups, channels, conv_width, r, c, conv_width - 1);
-  y[size_t(r) * chans + size_t(c)] = T(acc + fresh);
+  y[size_t(r) * chans + size_t(c)] = T(adds_input != 0 ? acc + fresh : acc);
 
   for (size_t k = 0; k + 1 < hist; ++k) {
     state_out[k * pitch + pcol] = state_in[(k + 1) * pitch + pcol];
@@ -88,6 +90,7 @@ template <typename T, typename K>
     const device K* coeff          [[buffer(12)]],
     const constant int& groups     [[buffer(13)]],
     const device ulong* map        [[buffer(14)]],
+    const constant int& adds_input [[buffer(15)]],
     uint3 pos [[thread_position_in_grid]]) {
   const int c = int(pos.x);
   const int r = int(pos.y);
@@ -122,7 +125,8 @@ template <typename T, typename K>
                                   : float(x[size_t(begin + src) * chans + col]);
       acc += tap * short_conv_tap(weight, coeff, groups, channels, width, begin + t, c, k);
     }
-    y[size_t(begin + t) * chans + col] = T(acc + float(x[size_t(begin + t) * chans + col]));
+    const float own = adds_input != 0 ? float(x[size_t(begin + t) * chans + col]) : 0.0f;
+    y[size_t(begin + t) * chans + col] = T(acc + own);
   }
   if (first != 0) {
     return;
@@ -156,14 +160,15 @@ template <typename T, typename K>
   short_conv<itype, ktype>(                                                        \
       const device itype*, const device itype*, const device float*, device float*, \
       const device uint*, device itype*, const constant int&, const constant int&,  \
-      const device ktype*, const constant int&, const device ulong*, uint2);        \
+      const device ktype*, const constant int&, const device ulong*,                \
+      const constant int&, uint2);                                                  \
   template [[host_name("short_conv_chunked_" #name #kname)]] [[kernel]] void       \
   short_conv_chunked<itype, ktype>(                                                \
       const device itype*, const device int*, const device itype*,                  \
       const device float*, device float*, const device uint*, device itype*,        \
       const constant int&, const constant int&, const constant int&,                \
       const device int*, const constant int&, const device ktype*,                  \
-      const constant int&, const device ulong*, uint3);
+      const constant int&, const device ulong*, const constant int&, uint3);
 
 // The row's own taps in the rows' dtype, or in f32.
 instantiate_short_conv(bfloat16, bfloat, , bfloat)

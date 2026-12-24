@@ -557,11 +557,45 @@ def vggt(c, layers = None):
     def precisions(target):
         return {"dense": compute(target)}
 
+    # How one picture is read, as the release's `pad` preprocessing does:
+    # aspect kept, its longer side the frame's, padded square with white,
+    # its pixels in [0, 1] (the program normalizes them). It is its scene's
+    # first frame, its special tokens' rows before its patches'.
+    head = lambda reading, output, columns: {
+        "reading": reading,
+        "input": "pyramid",
+        "output": output,
+        "columns": columns + ["confidence"],
+    }
+    meta = {
+        "frame": [c.img_size, c.img_size],
+        "depth": {
+            "resize": {"side": c.img_size, "multiple": c.patch_size, "by": "longest"},
+            "pad": 1.0,
+            "filter": "bicubic",
+            "patch": c.patch_size,
+            "mean": [0.0, 0.0, 0.0],
+            "std": [1.0, 1.0, 1.0],
+            "still": {"reading": "patch", "input": "pixels", "output": "patches"},
+            "encode": {
+                "reading": "encode",
+                "input": "patches",
+                "output": "features",
+                "lead": 1 + c.registers,
+                "given": {"frame_kind": 0},
+            },
+            "heads": {
+                "depth": dict(head("depth", "depth", ["depth"]), nearer = "less"),
+                "points": head("point", "points", ["x", "y", "z"]),
+            },
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = {"frame": [c.img_size, c.img_size]},
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

@@ -364,6 +364,19 @@ fn conv_extents(
 enum ConvOut {
     Silu,
     Residual,
+    /// The conv alone, its input not added back (`poem_ir::ConvOut::Plain`).
+    Plain,
+}
+
+impl ConvOut {
+    /// A short conv's epilogue: its input added back, or the conv alone.
+    const fn short(adds_input: bool) -> Self {
+        if adds_input {
+            Self::Residual
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 impl ConvOut {
@@ -371,6 +384,7 @@ impl ConvOut {
         match self {
             ConvOut::Silu => "<::pie::bf16>",
             ConvOut::Residual => "<::pie::bf16, false, true>",
+            ConvOut::Plain => "<::pie::bf16, false, false>",
         }
     }
 
@@ -379,6 +393,7 @@ impl ConvOut {
         match self {
             ConvOut::Silu => format!("<::pie::bf16, {taps}>"),
             ConvOut::Residual => format!("<::pie::bf16, {taps}, false, true>"),
+            ConvOut::Plain => format!("<::pie::bf16, {taps}, false, false>"),
         }
     }
 }
@@ -415,6 +430,7 @@ pub fn short_conv(
     weight: Tensor,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
@@ -428,7 +444,7 @@ pub fn short_conv(
         conv_width,
         1,
         y,
-        ConvOut::Residual,
+        ConvOut::short(adds_input),
     )
 }
 
@@ -635,6 +651,7 @@ fn own_taps(op: &'static str, coeff: Tensor, x: Tensor, conv_width: u32) -> Resu
 
 /// [`short_conv`] with each row's own taps added to the weight's (Inkling 2's
 /// dynamic conv): a row a lane.
+#[allow(clippy::too_many_arguments)]
 pub fn short_conv_own(
     ctx: &Ctx,
     x: Tensor,
@@ -642,6 +659,7 @@ pub fn short_conv_own(
     coeff: Tensor,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv";
@@ -662,7 +680,7 @@ pub fn short_conv_own(
         OP,
         Fire::at(kernel(
             CONV_FILE,
-            "::pie::attn::ssm_short_conv_own_update<::pie::bf16>",
+            &format!("::pie::attn::ssm_short_conv_own_update<::pie::bf16, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [channels.div_ceil(CONV_UPDATE_BLOCK), n, 1],
@@ -687,6 +705,7 @@ pub fn short_conv_own(
 
 /// [`short_conv_own`] over a ragged prefill: the rows convolve with their
 /// own taps, and the window is committed after as the plain conv's is.
+#[allow(clippy::too_many_arguments)]
 pub fn short_conv_own_chunked(
     ctx: &Ctx,
     x: RaggedTensor,
@@ -694,6 +713,7 @@ pub fn short_conv_own_chunked(
     coeff: Tensor,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv_chunked";
@@ -716,7 +736,7 @@ pub fn short_conv_own_chunked(
         OP,
         Fire::at(kernel(
             CONV_FILE,
-            "::pie::attn::ssm_short_conv_own_chunked<::pie::bf16>",
+            &format!("::pie::attn::ssm_short_conv_own_chunked<::pie::bf16, {adds_input}>"),
         ))
         .apply(Launch::grid(
             [
@@ -778,6 +798,7 @@ pub fn short_conv_chunked(
     weight: Tensor,
     state: &RecurrentPool,
     conv_width: u32,
+    adds_input: bool,
     y: &mut Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.short_conv_chunked";
@@ -791,7 +812,7 @@ pub fn short_conv_chunked(
         conv_width,
         1,
         y,
-        ConvOut::Residual,
+        ConvOut::short(adds_input),
     )
 }
 

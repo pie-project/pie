@@ -34,10 +34,11 @@ use core::fmt::Write as _;
 use eta_ir::Dtype;
 use eta_ir::op::tags;
 
+use super::intrinsics::reads_bound_plane;
 use super::streamed::{bits_of, direct_wide, msl_type, wire_dtype};
 use crate::codegen::alias::AliasTable;
 use crate::codegen::fault::FUSED_GEOMETRY_MISMATCH;
-use crate::codegen::op_view::{OpView, reads_readout_plane, result_bases};
+use crate::codegen::op_view::{OpView, result_bases};
 use crate::codegen::rows::{Along, is_elementwise, per_row, plane_of, same_plane, single};
 use crate::codegen::slots::Slots;
 use crate::plan::{CompiledStage, LibraryOp, RegionKind, SymbolicType};
@@ -250,7 +251,7 @@ impl Rows {
                 // row the lane's readout table names, as the gather into
                 // scratch reads them.
                 text.push_str(
-                    "  return float(e.logits[ulong(e.row_indices[e.row_base + row]) + col]);\n}\n",
+                    "  return e.logits.at(ulong(e.row_indices[e.row_base + row]) + col);\n}\n",
                 );
                 continue;
             }
@@ -379,7 +380,7 @@ fn computes_in_place(
             .all(|&arg| same_plane(types, arg, value) || single(types, arg))
     };
     match op.tag {
-        tags::OUTPUT => ty.dtype == Dtype::F32 && reads_readout_plane(stage, op, value),
+        tags::OUTPUT => ty.dtype == Dtype::F32 && reads_bound_plane(stage, op, value),
         tag if is_elementwise(tag) => operands_fit(),
         tags::RESHAPE => op
             .args

@@ -79,8 +79,21 @@ fn step_kernel_on() -> bool {
 enum ConvOut {
     /// `silu(conv)`: Qwen3.5's `causal_conv1d`.
     Silu,
-    /// `conv + x`: the short conv.
+    /// `conv + x`: the short conv with its input added back.
     Residual,
+    /// `conv`: the short conv alone.
+    Plain,
+}
+
+impl ConvOut {
+    /// A short conv's epilogue: its input added back, or the conv alone.
+    const fn short(adds_input: bool) -> Self {
+        if adds_input {
+            Self::Residual
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 /// The depthwise causal conv over lanes. `x` `[T, C]` and `past`
@@ -192,6 +205,7 @@ fn conv_lanes(
             let x = f.convert(x, Elem::F32);
             f.add(acc, x)?
         }
+        ConvOut::Plain => acc,
     };
 
     let next = kept_rows(f, table, lanes, hist, base)?;
@@ -276,6 +290,7 @@ fn conv_fixed(
                 let xr = f.convert(xs.unwrap_or(taps_v[taps_v.len() - 1]), Elem::F32);
                 f.add(acc, xr)?
             }
+            ConvOut::Plain => acc,
         };
         Ok(f.convert(y, land))
     };
@@ -408,6 +423,7 @@ fn conv_step(
     let y = match out {
         ConvOut::Silu => f.silu(acc)?,
         ConvOut::Residual => f.add(acc, x)?,
+        ConvOut::Plain => acc,
     };
     Ok((y, next))
 }
@@ -488,6 +504,7 @@ fn conv(
         let yv = match out {
             ConvOut::Silu => f.silu(acc)?,
             ConvOut::Residual => f.add(acc, xv)?,
+            ConvOut::Plain => acc,
         };
         return Ok((yv, slab));
     }
@@ -620,7 +637,7 @@ pub fn causal_conv1d_committed(
     )
 }
 
-/// `y = conv(state ++ x) + x`, one row per lane.
+/// `y = conv(state ++ x) + x` (or the conv alone, where not `adds_input`), one row per lane.
 /// Reference: kernels-cuda `ssm::conv1d::short_conv` (`ConvOut::Residual`).
 pub fn short_conv(
     f: &mut Func,
@@ -629,6 +646,7 @@ pub fn short_conv(
     conv_state: Operand,
     slots: Operand,
     conv_width: u32,
+    adds_input: bool,
     y: Landing,
 ) -> Result<(Val, Val), Error> {
     conv(
@@ -642,7 +660,7 @@ pub fn short_conv(
         conv_width,
         1,
         y,
-        ConvOut::Residual,
+        ConvOut::short(adds_input),
     )
 }
 
@@ -655,6 +673,7 @@ pub fn short_conv_chunked(
     conv_state: Operand,
     slots: Operand,
     conv_width: u32,
+    adds_input: bool,
     y: Landing,
 ) -> Result<(Val, Val), Error> {
     conv(
@@ -671,7 +690,7 @@ pub fn short_conv_chunked(
         conv_width,
         1,
         y,
-        ConvOut::Residual,
+        ConvOut::short(adds_input),
     )
 }
 

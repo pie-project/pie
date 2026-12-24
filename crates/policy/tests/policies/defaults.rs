@@ -19,7 +19,8 @@ fn writes_only(rig: &Rig, plane: &[&str]) {
 /// Under a worker `policy`: past two lanes to the end a start waits, and a
 /// lane that ends lets the one of `late`'s hints and tenant start before
 /// the older `early`'s (`first` says which goes first); what an exited
-/// process left is on the device alone, its tail before its prompt.
+/// process left is on the device, its tail alone and gone before its prompt,
+/// which the host may take.
 pub fn hold_on_a_worker(policy: &str, early: &[(&str, i64)], late: &[(&str, i64)], first: &str) {
     let mut rig = Rig::new(policy);
     writes_only(
@@ -58,11 +59,12 @@ pub fn hold_on_a_worker(policy: &str, early: &[(&str, i64)], late: &[(&str, i64)
     assert_eq!(
         rig.tiers.rows.get(&whole("a")),
         Some(&1),
-        "the device alone"
+        "its tail on the device alone"
     );
     assert_eq!(rig.priority.rows.get(&whole("a")), Some(&-1), "its tail");
     let prompt = ("a".to_string(), Some(100));
     assert_eq!(rig.priority.rows.get(&prompt), Some(&0), "its prompt");
+    assert_eq!(rig.tiers.rows.get(&prompt), Some(&3), "or on the host");
 }
 
 /// Under a cluster `policy`: every pool keeps copies and every worker that

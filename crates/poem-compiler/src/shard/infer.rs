@@ -1133,7 +1133,7 @@ impl<'r, 't> Walk<'r, 't> {
             || matches!(
                 op,
                 Operation::Ssm(poem_ir::Ssm::CausalConv1d {
-                    epilogue: poem_ir::ConvOut::Residual,
+                    epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
                     ..
                 })
             );

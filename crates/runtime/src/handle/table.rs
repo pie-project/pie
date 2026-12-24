@@ -325,7 +325,7 @@ impl Table {
                     .ok_or_else(|| HandleError::invalid(format!("no image format `{format}`")))?;
                 let frames = frames.clone();
                 Ok((
-                    Box::new(move || frames.encode(format)),
+                    Box::new(move || frames.encode(format, None)),
                     format!("{name}.{}", image_extension(format)),
                 ))
             }

@@ -307,10 +307,23 @@ def smolvla(c, layers = None):
         # release's `tokenizer_max_length` 48, and the state's row) and its
         # chunk of `chunk_size` actions past it fill the prefix's set, and
         # the memory (the prefix's crossed keys and values) one of its own.
-        # The release fixes no count of pictures, and no route serves its
-        # `action` reading yet; its positions are rotary, and its config
-        # names its backbone (`vlm_model_name`) and states no length.
-        meta = {"context": 4096},
+        # The release fixes no count of pictures; its positions are rotary,
+        # and its config names its backbone (`vlm_model_name`) and states no
+        # length.
+        #
+        # `policy` is what a guest runs it by (`examples/robot-actions`): an
+        # action reads those before it.
+        meta = {
+            "context": 4096,
+            "policy": {
+                "chunk": c.chunk_size,
+                "steps": c.steps,
+                "task_tokens": c.task_tokens,
+                "picture_side": c.vision.image_size,
+                "picture_centered": False,
+                "whole_chunk": False,
+            },
+        },
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -330,6 +343,7 @@ SIZES = {
         action_dim = 32,
         state_dim = 32,
         chunk_size = 50,
+        task_tokens = 48,
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,

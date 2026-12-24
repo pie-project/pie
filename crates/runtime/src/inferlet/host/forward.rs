@@ -2566,7 +2566,7 @@ mod tests {
                 fires: Some(fires.clone()),
             })?;
             {
-                let mut take = Box::pin(materialize_channel_blocking(
+                let mut take = std::pin::pin!(materialize_channel_blocking(
                     &mut context,
                     channel,
                     ChannelReadMode::Take,

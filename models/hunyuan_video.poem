@@ -4,18 +4,18 @@
 # refiner, double-stream then single-stream MMDiT blocks with 3-axis RoPE,
 # Llama-3 8B and CLIP-L text encoders, and the 16-channel causal 3D VAE. Its
 # readings: `text` (Llama), `clip`, `denoise`, `vae.decode`, `vae.encode` and
-# `schedule`, the flow schedule it samples under (its `c.steps` sigmas at its
-# shift, resampled to the steps asked). Its DiT's and encoders' projections
-# are the group `proj` (the Llama attention's projections in none), held at
-# the deployment's precision; the VAE states its own dtypes. Read from a
-# diffusers pipeline.
+# `schedule`, the flow schedule it samples under (the steps asked, at its
+# shift). The double- and single-stream blocks' linears, their modulation
+# among them, are the group `blocks`; the refiner, the embedders, the final
+# layer and both encoders' projections the group `proj`; the VAE states its
+# own dtypes. Read from a diffusers pipeline.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
-load("./lib/text_encoders.poem", "clip_encoder")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "published", "sized")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 
@@ -71,15 +71,15 @@ def stream_side(dim, head_dim, inter, rope_dims, rope_theta, eps):
     """One stream (video or text) of a HunyuanVideo double-stream MMDiT block."""
     thetas = [rope_theta] * 4
     s = struct(
-        mod = linear(dim, 6 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 6 * dim, group = "blocks", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
-        ff_in = linear(dim, inter, group = "proj", bias = True),
-        ff_out = linear(inter, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
+        ff_in = linear(dim, inter, group = "blocks", bias = True),
+        ff_out = linear(inter, dim, group = "blocks", bias = True),
     )
 
     def forward(s, x, stemb, lanes, positions, apply_rope):
@@ -129,15 +129,15 @@ def single_block(c):
     eps = c.eps
     thetas = [c.rope_theta] * 4
     s = struct(
-        mod = linear(dim, 3 * dim, group = "proj", bias = True),
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        mod = linear(dim, 3 * dim, group = "blocks", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(hd, eps = eps),
         k_norm = rmsnorm_head(hd, eps = eps),
-        mlp_in = linear(dim, c.inter, group = "proj", bias = True),
-        out_attn = linear(dim, dim, group = "proj", bias = True),
-        out_mlp = linear(c.inter, dim, group = "proj"),
+        mlp_in = linear(dim, c.inter, group = "blocks", bias = True),
+        out_attn = linear(dim, dim, group = "blocks", bias = True),
+        out_mlp = linear(c.inter, dim, group = "blocks"),
     )
 
     def forward(s, x, stemb, lanes, positions, attention):
@@ -179,7 +179,11 @@ def denoiser(c):
         txt_in, vid_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
+        # A text row's index lands in the fourth column, past the three kept:
+        # it reads (0, 0, 0) and turns by none, as its release rotates the
+        # picture's rows alone (`query[:, :-text]`, diffusers'
+        # transformer_hunyuan_video.py:84-105).
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
@@ -204,17 +208,32 @@ def denoiser(c):
         pooled = arm.input("pooled", dtype.bf16, "lane", c.pooled_in)
         temb = ops.elemwise.add(temb, s.vec_embed(pooled))
         if s.g_embed != None:
+            # Its release hands the guidance over in the transformer's
+            # dtype times 1000, a product of that dtype: bf16(bf16(g) * 1000),
+            # 6016 at its 6.0 (hyvideo/diffusion/pipelines/
+            # pipeline_hunyuan_video.py:976-985).
             g = arm.input("guidance", dtype.f32, "lane", 1)
-            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True, 1000.0)))
+            g = ((g.cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16)).cast(dtype.f32)
+            temb = ops.elemwise.add(temb, s.g_embed(sinusoid(g, 256, 10000.0, True)))
         stemb = ops.elemwise.silu(temb)
 
         stemb_txt, stemb_vid = stemb.on(text), stemb.on(~text)
         lanes_txt, lanes_vid = lanes.on(text), lanes.on(~text)
         pos_vid = positions.on(~text)
 
-        pooled_txt = txt_in.input("pooled_text", dtype.bf16, "lane", c.text_dim)
+        # The refiner's pooled text: the mean of a prompt's own rows, before
+        # their projection, its pads masked (Tencent-Hunyuan/HunyuanVideo@4eda9cb4
+        # hyvideo/modules/token_refiner.py:222-229): here the rows of its
+        # lane, read unpadded.
+        # (at most the 256 rows its release reads past its template's 95)
+        context = txt_in.input("context", dtype.bf16, "row", c.text_dim, rows = most(256))
+        pooled_txt = ops.gather.segment_pool(
+            ops.gather.pack_rows(context, txt_in.row_permutation()),
+            txt_in.lane_indptr(),
+            "mean",
+        ).cast(dtype.bf16)
         ref_c = ops.elemwise.silu(ops.elemwise.add(s.ref_t_embed(t_sin.on(text)), s.ref_vec_embed(pooled_txt)))
-        txt = s.context_proj(txt_in.input("context", dtype.bf16, "row", c.text_dim))
+        txt = s.context_proj(context)
         for rb in s.refiner:
             txt = rb(txt, ref_c, lanes_txt, txt_g)
 
@@ -243,7 +262,7 @@ def llama_layer(c, kv):
     kv_state = state([tokens, 2, c.te_kv_heads, c.te_head_dim], kv)
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False),
+        attn = attention(hidden, c.te_q_heads, c.te_kv_heads, c.te_head_dim, None, kv_state, c.te_theta, eps = c.te_eps, scores = False, group = "proj"),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
         mlp = swiglu(hidden, c.te_inter, group = "proj"),
     )
@@ -255,21 +274,24 @@ def llama_layer(c, kv):
     return module(s, forward)
 
 def llama_encoder(c, kv):
-    """Llama-3 8B text encoder emitting hidden states."""
+    """Llama-3 8B text encoder emitting the hidden states its release reads:
+    those `te_skip` layers before its last, without its final norm
+    (hyvideo/text_encoder/__init__.py:311-316 over `hidden_states[-3]`,
+    hyvideo/config.py:125-135: skip 2, no `--apply-final-norm`). The
+    layers past them, and its final norm, are not run."""
     s = struct(
         embed = embed(c.te_vocab, c.te_hidden, dtype.bf16),
-        layers = [llama_layer(c, kv) for _ in range(c.te_layers)],
-        final_norm = rmsnorm(c.te_hidden, eps = c.te_eps),
+        layers = [llama_layer(c, kv) for _ in range(c.te_layers - c.te_skip)],
     )
 
     def forward(s, arm):
         positions = arm.positions()
-        y = s.embed(arm.tokens())
+        # (one prompt a pass, at most the 351 tokens its release cuts at)
+        y = s.embed(arm.tokens(lanes = 1, most = 351))
         for layer in s.layers:
             y = layer(y, arm, positions)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
+        output("hidden", y)
+        return y
 
     return module(s, forward)
 
@@ -355,15 +377,6 @@ def vae(c):
 
     return module(s, forward)
 
-def flow_pinned(c):
-    """The `c.steps` sigmas of the flow at shift `c.shift`."""
-    n = max(c.steps, 1)
-    pinned = []
-    for i in range(n):
-        sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
-    return pinned
-
 def hunyuan_video(c, kv = dtype.bf16):
     """The HunyuanVideo model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
@@ -382,6 +395,8 @@ def hunyuan_video(c, kv = dtype.bf16):
             c.clip_eps,
             kv,
             embed_dtype = dtype.bf16,
+            # (its prompt cut or padded to its 77 positions)
+            most = c.clip_max_pos,
         ),
         vae = vae(c),
         tokenizer = LLAMA3_TOKENIZER,
@@ -393,23 +408,39 @@ def hunyuan_video(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
+        # Its release's scheduler: `linspace(1, 0, n + 1)` at the steps asked,
+        # shifted by `c.shift` (hyvideo/diffusion/schedulers/
+        # scheduling_flow_match_discrete.py:144-145, :185-186; its
+        # `--flow-shift` 7, hyvideo/config.py:187-190).
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    # Imported to a target, the blocks' linears are held at it and the
+    # rest wide: the set Tencent's own FP8 export quantizes (every Linear
+    # under `double_blocks` or `single_blocks`, weights only). Both text
+    # encoders stay wide, as the release ships them; quantized blocks seat the
+    # 13B on one 46 GB card without them.
+    def precisions(target):
+        return {"proj": compute(target)}
+
+    # A prompt is Llama's rows in its format's template, the template's own
+    # cut, and CLIP-L's pooled at its end of text over the prompt as given,
+    # cut or padded to 77 (hyvideo/text_encoder/__init__.py:248-249, :174).
     return program(
         s,
         forward,
-        meta = {
+        precisions = precisions,
+        meta = published(c, {
             # Its release cuts the templated prompt at 256 tokens past the
             # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
             # pipeline_hunyuan_video.py:80, :206, :231-241) and pads it out,
             # but masks the pads in its encoder (:247) and as keys in the
             # denoiser's attention (transformer_hunyuan_video.py:1054-1062):
             # read as unpadded.
-            "text": {"max_tokens": 351, "cut": "end", "pad": "none"},
+            "text": {"tokenizer": "tokenizer", "max_tokens": 351, "cut": "end", "pad": "none"},
             # The largest clip it serves, a frame's pixels and its frames,
             # and the documentation that states it.
             # (`enforced`: its release's code refuses a larger one; else it is
@@ -427,7 +458,14 @@ def hunyuan_video(c, kv = dtype.bf16):
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "embedded" if c.guidance_embeds else "cfg",
             },
-        },
+            # Its release's defaults: its steps and its embedded guidance
+            # (hyvideo/config.py:266-269, :343-346); its unembedded
+            # `cfg_scale` is 1, no negative (:340).
+            "sampling": {"steps": c.steps, "guidance": 6.0},
+            "conditions": [
+                {"input": "pooled", "blocks": [[encoding("clip", "tokenizer_2", c.clip_max_pos, rows = "end")]]},
+            ],
+        }),
     )
 
 def latents_read(c):
@@ -475,6 +513,8 @@ SIZES = {
         te_head_dim = 128,
         te_inter = 14336,
         te_layers = 32,
+        # (its release reads the hidden states two layers before the last)
+        te_skip = 2,
         te_theta = 500000.0,
         te_eps = 1e-5,
         clip_vocab = 49408,
@@ -492,11 +532,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"13b": "hunyuan_video"}
+
 def config(size = "13b", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("HunyuanVideo", SIZES, size, overrides = overrides)
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "13b", kv_dtype = None, **overrides):
     """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows

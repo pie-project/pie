@@ -198,25 +198,34 @@ pub struct Pictures {
 }
 
 /// The model's `reference` lane of `denoise`, refused by name where it
-/// states none.
+/// states none, or where its meta states it refuses a picture to edit
+/// (`reference.refused`, the model's own words): before any picture is
+/// fetched or decoded.
 pub fn lane_of_model() -> std::result::Result<model::LaneDecl, ApiError> {
     let stated = model::switch("stream").is_some_and(|s| s.values.iter().any(|v| v == STREAM));
-    let refused = || {
-        ApiError::openai(
-            format!(
-                "this model reads no reference pictures: its `denoise` states no `{STREAM}` stream"
-            ),
-            Some("image"),
-        )
-    };
-    let decl = stated
-        .then(|| lane("denoise", STREAM).ok())
-        .flatten()
-        .ok_or_else(refused)?;
-    if !decl.inputs.iter().any(|i| i.name == "latents") {
-        return Err(refused());
+    let decl = stated.then(|| lane("denoise", STREAM).ok()).flatten();
+    let meta = inferlet::model::meta_value().map_err(ApiError::openai_server)?;
+    let inputs: Option<Vec<&str>> =
+        (decl.as_ref()).map(|d| d.inputs.iter().map(|i| i.name.as_str()).collect());
+    if let Some(why) = refusal_of(meta.get(STREAM), inputs.as_deref()) {
+        return Err(ApiError::openai(why, Some("image")));
     }
-    Ok(decl)
+    decl.ok_or_else(|| ApiError::openai_server("a reference lane its refusal let through"))
+}
+
+/// Why a model refuses a picture to edit, if it does: its meta's words
+/// (`reference.refused`), else where it states no `reference` stream
+/// (`inputs`, its lane's inputs) or one binding no `latents`.
+fn refusal_of(meta: Option<&Value>, inputs: Option<&[&str]>) -> Option<String> {
+    if let Some(why) = meta.and_then(|m| m.get("refused")).and_then(Value::as_str) {
+        return Some(why.to_owned());
+    }
+    match inputs {
+        Some(inputs) if inputs.contains(&"latents") => None,
+        _ => Some(format!(
+            "this model reads no reference pictures: its `denoise` states no `{STREAM}` stream"
+        )),
+    }
 }
 
 /// The request's pictures, decoded (a clip's first frame) and laid out as
@@ -354,11 +363,11 @@ pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Ch
     }
     let all = Channel::seeded([1, height * width * 3], dtype::f32);
     all.set_frames(picture)?;
-    if let (Some(tiling), Some(most)) = (tiling, one_fire)
-        && height * width > most
+    if let Some(tiling) = tiling
+        && (tiling.always || one_fire.is_some_and(|most| height * width > most))
     {
         // Its tile is the largest one fire seats, the release's at least.
-        let tiling = tiling.seated(most / (sc * sc), lh, lw);
+        let tiling = one_fire.map_or(tiling, |most| tiling.seated(most / (sc * sc), lh, lw));
         return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
     }
     let pass = ForwardPass::new();
@@ -461,6 +470,26 @@ async fn encode_tiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_to_edit_is_refused_in_the_words_its_model_states() {
+        let says = serde_json::json!({"refused": "editing is not here yet"});
+        assert_eq!(
+            refusal_of(Some(&says), Some(&["latents", "reference"])).as_deref(),
+            Some("editing is not here yet")
+        );
+        let lays_out = serde_json::json!({"max_pixels": 1048576});
+        assert_eq!(
+            refusal_of(Some(&lays_out), Some(&["latents", "reference"])),
+            None
+        );
+        assert_eq!(refusal_of(None, Some(&["latents"])), None);
+        // a stream binding no latents, or none, is refused as no reference
+        for inputs in [Some(&["reference"][..]), None] {
+            let why = refusal_of(None, inputs).expect("refused");
+            assert!(why.contains("reads no reference pictures"), "{why}");
+        }
+    }
 
     #[test]
     fn a_picture_is_shrunk_under_the_stated_pixels_and_its_centre_cut_to_the_multiple() {

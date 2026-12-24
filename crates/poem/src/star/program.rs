@@ -1426,6 +1426,7 @@ impl Program {
             traced.facts.image_block = image.as_ref().map(|image| image.block);
             traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
+            traced.facts.fire_rows = crate::meta::fire_rows(&self.meta());
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
                     decl.def,
@@ -1588,6 +1589,7 @@ impl Program {
             detail,
         };
         let failed = |e: anyhow::Error| illegible(format!("{e:#}"));
+        crate::import::forget_consulted();
         /// What an import reads while it runs, cleared after.
         struct Reading;
         impl Drop for Reading {
@@ -1681,7 +1683,7 @@ impl Program {
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
-                formats::yields_kept(&reads).map_err(&illegible)?;
+                formats::yields_kept(&reads).map_err(illegible)?;
                 for read in reads {
                     read.onto(&mut built)?;
                 }
@@ -1768,6 +1770,7 @@ impl Program {
                             formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
                             crate::import::layout::forget_scaled();
+                            crate::import::forget_consulted();
                             let b = heap.alloc(formats::ReadsHandle);
                             let named_by = |e: crate::import::Error| match e {
                                 crate::import::Error::Illegible { detail, .. } => {
@@ -1800,11 +1803,11 @@ impl Program {
                 .collect();
             crate::import::format::read_one(&self.entry, src, formats_read)
         })?;
-        extents_agree(&contract, src).map_err(&illegible)?;
+        extents_agree(&contract, src).map_err(illegible)?;
         for join in &lowering.joins {
-            crate::import::join_read(src, &mut contract, join).map_err(&illegible)?;
+            crate::import::join_read(src, &mut contract, join).map_err(illegible)?;
         }
-        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(&illegible)?;
+        crate::import::interleave_rows(&mut contract, &lowering.interleaved).map_err(illegible)?;
         if let Some(read) = &lowering.read {
             crate::import::prune(&mut contract, read);
         }
@@ -2372,6 +2375,12 @@ impl Program {
                 .cloned()
                 .collect(),
         })
+    }
+
+    /// Whether the model states the dtype each group of weights is
+    /// imported to at a target (`precisions(target)`).
+    pub fn states_precisions(&self) -> bool {
+        !self.frozen_model().precisions.to_value().is_none()
     }
 
     /// The first weight `knobs`' target holds that contracts over no whole

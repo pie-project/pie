@@ -141,7 +141,9 @@ impl Seq2seq {
         // The encoder's rows fill a set of their own, the decoder's tokens
         // another: a text past one is refused, an answer that fills one ends.
         inferlet::step::prompt_fits(ids.len())?;
-        let max_tokens = max_tokens.min(inferlet::step::answer_room(self.start.len())?);
+        let max_tokens = max_tokens
+            .min(inferlet::step::answer_room(self.start.len())?)
+            .min(self.attending.room(ids.len(), self.start.len())?);
         let n = ids.len() as u32;
         let pipe = Pipeline::new();
         let pass = ForwardPass::new();

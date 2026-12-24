@@ -16,7 +16,7 @@ struct M3LaneRecord {
   ulong sample_output_channel_mask;
   ulong row_valid;
   uint row_valid_offset;
-  uint reserved0;
+  uint logits_f32;
   ulong attn_score_base;
   uint attn_score_row_stride;
   uint reserved1;

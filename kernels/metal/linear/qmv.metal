@@ -575,6 +575,31 @@ struct Mxfp8 {
   }
 };
 
+// Block FP8: e4m3 codes a byte each under one f32 factor a tile of 128 rows
+// by 128 codes, an expert's rows tiled from its first.
+template <typename T>
+struct TileFp8 {
+  typedef float scale_t;
+  PIE_CONST int bits = 8;
+  PIE_CONST int group_size = 128;
+  PIE_CONST bool zero_point = false;
+  PIE_CONST bool row_gain = false;
+  static METAL_FUNC float scale_of(scale_t s) { return s; }
+  template <typename U, int VPT>
+  static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
+    return Mxfp8<T>::template prepare<U, VPT>(x, x_thread);
+  }
+  template <typename U, int VPT, bool C = false>
+  static METAL_FUNC U dot(typename SlotRead<C, uint8_t>::type w, const thread U* x_thread,
+                          U scale, U a, U b) {
+    return Mxfp8<T>::template dot<U, VPT, C>(w, x_thread, scale, a, b);
+  }
+};
+
+// The rows of a weight one row of its scales covers.
+template <typename Codec> struct ScaleRows { PIE_CONST int value = 1; };
+template <typename T> struct ScaleRows<TileFp8<T>> { PIE_CONST int value = 128; };
+
 // Whether a routed select keeps the weight cache's use record (counts each
 // route against its expert, `hits`): stated true only for a select that
 // reads its bank through the cache's slots. A bank read in place keeps no
@@ -645,6 +670,9 @@ METAL_FUNC void qmv_codec_impl(
 
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
   const int in_vec_size_g = in_vec_size / group_size;
+  // A simdgroup's rows lie in one tile of scales.
+  constexpr int scale_rows = ScaleRows<Codec>::value;
+  const int scale_step = scale_rows > 1 ? 0 : in_vec_size_g;
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
 
@@ -680,9 +708,14 @@ METAL_FUNC void qmv_codec_impl(
     ws = (WP)slot_plane<C>(
         (CP)ws, codes_at, pieces, piece_rows,
         rows * ulong(in_vec_size_w), ulong(in_vec_size_w), e, uint(out_row));
-    scs = (SP)slot_plane<C>(
-        (CP)scs, scales_at, pieces, piece_rows, rows * scale_row,
-        scale_row, e, uint(out_row));
+    if (scale_rows > 1) {
+      // A bank read in place: tiled scales have no piece table.
+      scs += ulong(e) * ((rows + scale_rows - 1) / scale_rows) * ulong(in_vec_size_g);
+    } else {
+      scs = (SP)slot_plane<C>(
+          (CP)scs, scales_at, pieces, piece_rows, rows * scale_row,
+          scale_row, e, uint(out_row));
+    }
     if (Codec::zero_point) {
       const ulong bias_row = ulong(in_vec_size_g) * sizeof(T);
       bis = (TP)slot_plane<C>(
@@ -697,7 +730,7 @@ METAL_FUNC void qmv_codec_impl(
   }
 
   WP ws_row = ws + int64_t(out_row) * in_vec_size_w;
-  SP sc_row = scs + int64_t(out_row) * in_vec_size_g;
+  SP sc_row = scs + int64_t(out_row / scale_rows) * in_vec_size_g;
   TP bi_row = Codec::zero_point ? bis + int64_t(out_row) * in_vec_size_g : bis;
 
   const device T* x_row = x + int64_t(row) * x_row_stride + int64_t(slot) * x_slot_stride;
@@ -711,7 +744,7 @@ METAL_FUNC void qmv_codec_impl(
       const int g = base / group_size;
       for (int row = 0; row < results_per_simdgroup; row++) {
         WP wr = wl + row * in_vec_size_w;
-        U s = Codec::scale_of(sc_row[row * in_vec_size_g + g]);
+        U s = Codec::scale_of(sc_row[row * scale_step + g]);
         U b = Codec::zero_point ? U(bi_row[row * in_vec_size_g + g]) : U(0);
         result[row] += Codec::template dot<U, values_per_thread, C>(wr, x_thread, s, b, sum);
       }
@@ -818,6 +851,7 @@ instantiate_qmv_codec(mxfp4_qmv_routed, qmv_routed, Mxfp4, bfloat16, bfloat, 32,
 
 instantiate_qmv_codec(nvfp4_qmv_routed, qmv_routed, Nvfp4, bfloat16, bfloat, 16, 4)
 instantiate_qmv_codec(mxfp8_qmv_routed, qmv_routed_p2, Mxfp8, bfloat16, bfloat, 32, 8)
+instantiate_qmv_codec(tile_fp8_qmv_routed, qmv_routed_p2, TileFp8, bfloat16, bfloat, 128, 8)
 
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU8, bfloat16, bfloat, 64, 8)
 

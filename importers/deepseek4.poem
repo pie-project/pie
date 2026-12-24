@@ -1,11 +1,10 @@
-# How a release of DeepSeek-V4 (V4-Flash, V4-Pro, V4.1-Flash and the small
-# V4 base) is read onto the program `models/deepseek4.poem` makes:
+# How a release of DeepSeek-V4 (V4-Flash, V4-Pro and V4.1-Flash) is read
+# onto the program `models/deepseek4.poem` makes:
 # DeepSeek's release (`embed.weight`, per-expert `w1`/`w2`/`w3`, MXFP4 codes
 # beside `.scale` exponents), MLX's stacked conversion, or an artifact a
 # draft head is overlaid onto (`pie model import --aux`, its planes under
-# `aux.`); the base from transformers' deepseek-v3 names. A GGUF is refused
-# by name. Each weight is read under its canonical name, the path of its
-# field in the model's state.
+# `aux.`). A GGUF is refused by name. Each weight is read under its canonical
+# name, the path of its field in the model's state.
 
 load("../models/deepseek4.poem", "config")
 load("./lib/codec.poem", "cuts_experts", "mxfp4_widened", "read_cut", "read_expr", "read_ids", "read_tensor", landed = "land", "notes_leaf", "told")
@@ -460,63 +459,11 @@ def v41_checkpoints(b, s, cut):
         unsupported_gguf(),
     ]
 
-# The small V4 base: transformers' deepseek-v3 names.
-
-def stacked(w, names):
-    """The bank `w` as its experts' planes `names`, each a row of it."""
-    return lambda: concat(0, [src(name).transmute([1, w.shape[1], w.shape[2]], encoding(w.dtype)) for name in names])
-
-def huggingface(b, s, cut):
-    rd = reader(b, cut = cut)
-    rd.read(s.embed, "model.embed_tokens.weight")
-    rd.read(s.final_norm.w, "model.norm.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda tail: "model.layers.{}.{}".format(l, tail)
-        at = w.attn
-        rd.read(w.attn_mix.scale, n("hc_attn_scale"))
-        rd.read(w.attn_mix.base, n("hc_attn_base"))
-        rd.read(w.mlp_mix.scale, n("hc_mlp_scale"))
-        rd.read(w.mlp_mix.base, n("hc_mlp_base"))
-        rd.read(at.q_down, n("self_attn.q_a_proj.weight"))
-        rd.read(at.q_norm.w, n("self_attn.q_a_layernorm.weight"))
-        rd.read(at.q_up, n("self_attn.q_b_proj.weight"))
-        rd.read(at.kv_down, n("self_attn.kv_a_proj_with_mqa.weight"))
-        rd.read(at.kv_norm.w, n("self_attn.kv_a_layernorm.weight"))
-        rd.read(at.o_down, n("self_attn.o_a_proj.weight"))
-        rd.read(at.o_up, n("self_attn.o_b_proj.weight"))
-        rd.read(at.sink, n("self_attn.sinks"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            rd.read(f.gate, n("mlp.gate_proj.weight"))
-            rd.read(f.up, n("mlp.up_proj.weight"))
-            rd.read(f.down, n("mlp.down_proj.weight"))
-            continue
-        num_experts = f.down.shape[0]
-        rd.first(f.router, n("mlp.gate.weight"))
-        rd.first(f.bias, n("mlp.gate.e_score_correction_bias"))
-        for leg, half in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            names = [n("mlp.experts.{}.{}.weight".format(e, half)) for e in range(num_experts)]
-            rd.expr(leg, names, stacked(leg, names))
-
-def base_checkpoints(b, s, cut):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.hc_attn_base"),
-            extra = lambda b, s: huggingface(b, s, cut),
-        ),
-        unsupported_gguf(),
-    ]
-
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions, `config(**m.args).variant` which of the family's)."""
     variant = config(**m.args).variant
     cut = cuts_experts(m)
-    if variant == "v4_base":
-        return base_checkpoints(b, s, cut)
     if variant == "v41":
         return v41_checkpoints(b, s, cut)
     return flash_checkpoints(b, s, cut)

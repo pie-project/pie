@@ -590,6 +590,8 @@ def _metal_moe_route(call, dev):
                     top_k,
                     renormalize,
                     scaling,
+                    0,
+                    0,
                 ],
             )
         if dt != dtype.bf16:

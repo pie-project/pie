@@ -184,7 +184,7 @@ async fn main(input: Input) -> Result<Output> {
     let size = SIDE;
     let rgb = picture
         .resize(size, size, Filter::Bilinear)
-        .and_then(|f| f.encode(ImageFormat::RawRgb8))
+        .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
         .map_err(|e| format!("image: {e}"))?
         .bytes();
     let pixels: Vec<f32> = rgb
@@ -354,7 +354,7 @@ async fn main(input: Input) -> Result<Output> {
             .collect();
         let area = fitted.iter().filter(|&&v| v > 0.0).count() as u64;
         let png = Frames::from_rgb8(&rgb, pw, ph, 1, 0.0)
-            .and_then(|f| f.encode(ImageFormat::Png))
+            .and_then(|f| f.encode(ImageFormat::Png, None))
             .map_err(|e| format!("mask: {e}"))?;
         let file = format!("{}_{i}.png", input.out);
         inferlet::session::send_file(&png, Some(&file));

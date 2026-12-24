@@ -170,12 +170,13 @@ def bart(c, layers = None):
     # then `<s>`, its `forced_bos_token_id`. The context it serves: the
     # encoder's rows (the memory) and the decoder's tokens each fill a set
     # of their own, and each is at most the `max_pos` its position table
-    # indexes.
+    # indexes. A decode fire holds the whole memory beside its tokens, the
+    # two it opens on at most.
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = {"decoder_start": [2, 0], "context": c.max_pos},
+        meta = {"decoder_start": [2, 0], "context": c.max_pos, "fire_rows": c.max_pos + 2},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

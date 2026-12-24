@@ -25,7 +25,7 @@
 
 use std::fmt;
 
-use poem_ir::Trace;
+use poem_ir::{Facts, Trace};
 
 /// One rung offered: fires of at most `tokens` tokens across at most
 /// `lanes` lanes, whose activation span takes `span_bytes`. `infeasible`
@@ -720,12 +720,24 @@ fn share(span: u64, live: u64) -> f64 {
     span as f64 / live as f64
 }
 
-/// The fire top a load holds: `top` rows, or where the model reads a still
-/// of `span` token rows in one fire (`Facts::picture_rows`) past it, the
-/// narrowest feasible rung that holds the still. Refused, naming the
-/// still's rows, where no rung does.
-pub fn holding(rungs: &[RungFacts], top: u32, span: Option<u32>) -> Result<u32, String> {
-    let Some(span) = span.filter(|&span| span > top) else {
+/// The fire top a load holds: `top` rows, or where the model states a fire
+/// its guests cannot cut (`Facts::fire_rows`) past it, the narrowest feasible
+/// rung that holds it, the widest where none does (a guest refuses what is
+/// past it). Where the model reads a still of more token rows in one fire
+/// (`Facts::picture_rows`), the narrowest feasible rung that holds the still:
+/// refused, naming the still's rows, where no rung does.
+pub fn holding(rungs: &[RungFacts], top: u32, facts: &Facts) -> Result<u32, String> {
+    let feasible = || rungs.iter().filter(|r| r.infeasible.is_none());
+    let top = match facts.fire_rows.filter(|&rows| rows > top) {
+        Some(rows) => feasible()
+            .map(|r| r.tokens)
+            .filter(|&tokens| tokens >= rows)
+            .min()
+            .or_else(|| feasible().map(|r| r.tokens).max())
+            .map_or(top, |held| held.max(top)),
+        None => top,
+    };
+    let Some(span) = facts.picture_rows.filter(|&span| span > top) else {
         return Ok(top);
     };
     rungs
@@ -747,13 +759,10 @@ pub fn holding(rungs: &[RungFacts], top: u32, span: Option<u32>) -> Result<u32, 
         })
 }
 
-/// [`holding`] of a chosen rung: `pick`, or the rung that holds the still.
-pub fn holding_top(
-    rungs: &[RungFacts],
-    pick: TopRung,
-    span: Option<u32>,
-) -> Result<TopRung, String> {
-    let tokens = holding(rungs, pick.tokens, span)?;
+/// [`holding`] of a chosen rung: `pick`, or the rung that holds the model's
+/// widest fire.
+pub fn holding_top(rungs: &[RungFacts], pick: TopRung, facts: &Facts) -> Result<TopRung, String> {
+    let tokens = holding(rungs, pick.tokens, facts)?;
     Ok(rungs
         .iter()
         .find(|r| r.tokens == tokens && tokens != pick.tokens)
@@ -872,11 +881,27 @@ mod tests {
     #[test]
     fn a_top_holds_the_model_s_largest_still() {
         let mut rungs = vec![rung(256, 1), rung(512, 2), rung(1024, 4)];
-        assert_eq!(holding(&rungs, 256, None), Ok(256));
-        assert_eq!(holding(&rungs, 256, Some(273)), Ok(512));
-        assert_eq!(holding(&rungs, 1024, Some(273)), Ok(1024));
+        let still = |picture_rows| Facts {
+            picture_rows,
+            ..Facts::default()
+        };
+        assert_eq!(holding(&rungs, 256, &still(None)), Ok(256));
+        assert_eq!(holding(&rungs, 256, &still(Some(273))), Ok(512));
+        assert_eq!(holding(&rungs, 1024, &still(Some(273))), Ok(1024));
         rungs[1].infeasible = Some("no room");
         rungs[2].infeasible = Some("no room");
-        assert!(holding(&rungs, 256, Some(273)).is_err_and(|why| why.contains("273")));
+        assert!(holding(&rungs, 256, &still(Some(273))).is_err_and(|why| why.contains("273")));
+    }
+
+    #[test]
+    fn a_top_holds_the_model_s_uncut_fire_or_the_most_the_load_has_room_for() {
+        let mut rungs = vec![rung(512, 2), rung(1024, 4), rung(1026, 5)];
+        let facts = Facts {
+            fire_rows: Some(1026),
+            ..Facts::default()
+        };
+        assert_eq!(holding(&rungs, 512, &facts), Ok(1026));
+        rungs[2].infeasible = Some("no room");
+        assert_eq!(holding(&rungs, 512, &facts), Ok(1024));
     }
 }

@@ -12,6 +12,10 @@ pub const PEER_MAX_FRAME_BYTES: usize = 1 << 30;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub worker: WorkerId,
+    /// The version it was built as: another may compute a page of the same
+    /// tokens otherwise, so its pages are not taken.
+    #[serde(default)]
+    pub build: String,
     /// None: a pool that loads no model.
     pub identity: Option<ModelIdentity>,
     pub class: Option<NumericsClass>,

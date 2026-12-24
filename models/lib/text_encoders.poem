@@ -61,14 +61,17 @@ def clip_encoder(
         quick = True,
         with_proj = False,
         embed_dtype = None,
-        readout = "hidden"):
+        readout = "hidden",
+        most = None):
     """CLIP text encoder (`clip_layer`). Its token table is of the group
     `proj`, or held at `embed_dtype` where given; `with_proj` adds the
     unbiased `text_proj`. What it outputs, as `readout` names:
     `"hidden"`, the final norm's rows; `"joined"`, the penultimate layer's
     rows beside the final rows projected, as `hidden`; `"split"`, the
     penultimate layer's rows as `penultimate` and the final rows projected as
-    `projected`. A one-layer encoder has no penultimate rows."""
+    `projected`. A one-layer encoder has no penultimate rows. `most`, where
+    given, states the length of its pass (the prompt it is handed, cut or
+    padded, at most its position table)."""
     s = struct(
         embed = embed(vocab, hidden, embed_dtype) if embed_dtype != None else embed(vocab, hidden, group = "proj"),
         pos_embed = weight([max_pos, hidden], dtype.bf16),
@@ -80,7 +83,7 @@ def clip_encoder(
     def forward(s, arm):
         plan = ops.attn.plan(arm, heads, heads, head_dim, None)
         pos = ops.gather.embed(arm.positions(), s.pos_embed, max_pos)
-        y = residual_add(pos, s.embed(arm.tokens(lanes = 1)))
+        y = residual_add(pos, s.embed(arm.tokens(lanes = 1, most = most)))
         penult = None
         for i, layer in enumerate(s.layers):
             y = layer(y, arm, plan)

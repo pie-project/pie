@@ -5,6 +5,8 @@ constexpr constant int kRopeInterleaved = 0;
 constexpr constant int kRopeNeox = 1;
 constexpr constant int kRopeSplit = 2;
 constexpr constant int kRopeSplitLadder = 3;
+// interleaved pairs, channel `k` of a block at the angle `k mod block/2`
+constexpr constant int kRopeInterleavedTiled = 4;
 
 inline float theta_pow(float base, float e) {
   return precise::exp(e * precise::log(base));
@@ -93,6 +95,24 @@ template <typename T>
 
     if (axis >= axes) return;
     const uint within = angle - first_angle;
+
+    if (form == kRopeInterleavedTiled) {
+      const uint half_block = dims[axis] / 2;
+      const uint k = 2 * within;
+      const float2 e = float2(k % half_block, (k + 1) % half_block);
+      const float2 turned = pos[axis] *
+          float2(theta_pow(thetas[axis], -2.0f * e.x / float(dims[axis])),
+                 theta_pow(thetas[axis], -2.0f * e.y / float(dims[axis])));
+      const float2 s = precise::sin(turned);
+      const float2 c = precise::cos(turned);
+      lo = first_channel + k;
+      const float a = float(xh[lo]);
+      const float b = float(xh[lo + 1]);
+      oh[lo] = static_cast<T>(a * c.x - b * s.x);
+      oh[lo + 1] = static_cast<T>(b * c.y + a * s.y);
+      return;
+    }
+
     const float freq =
         theta_pow(thetas[axis], -2.0f * float(within) / float(dims[axis]));
     const float a = pos[axis] * freq;

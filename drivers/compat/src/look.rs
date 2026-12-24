@@ -1,6 +1,4 @@
-//! How the model reads a picture: the reading that takes its pixels, found
-//! by its lane's shape, and the size the pixels are read at, as the model's
-//! `meta` states it (`image`):
+//! How a model's pictures are sized, as its `meta` states it (`image`):
 //!
 //! ```json
 //! {"image": {"resize": {"height": 224, "width": 224}, "filter": "bilinear"}}
@@ -19,84 +17,11 @@
 //! and right to whole patches: a stem whose kernel is its stride, with no
 //! padding, never reads the pixels past its last whole patch (siglip at
 //! 384, 14 a patch, reads 378), so the model is handed those it reads.
-//!
-//! The reading that sees a picture takes its pixels alone and writes its
-//! `embeddings` ([`Reading::sees`]); the rows it makes of them, a
-//! `patch`-pixel square each and `plus` rows of its own past them (a class
-//! token's, registers), are its to make.
-//!
-//! Pictures go to the device in groups, as texts do; `patch` and `plus`,
-//! where `image` states them, count a picture's rows for its group
-//! (unstated, a picture is a fire's own).
+//! `plus` is the rows the model makes past a picture's patches (a class
+//! token's, registers), which count its rows beside them.
 
 use inferlet::media;
-use inferlet::model::{self, InputAxis, LaneDecl};
 use serde_json::Value;
-
-/// One reading of the model: the switch that selects it (none for a model
-/// of one path) and its lane.
-pub struct Reading {
-    pub switch: Option<(String, String)>,
-    pub lane: LaneDecl,
-}
-
-impl Reading {
-    /// Every reading the model binds, one a value of each switch it states;
-    /// its one lane where it states none.
-    pub fn all() -> Vec<Reading> {
-        let switches = model::switches();
-        if switches.is_empty() {
-            return model::lane_of(&[])
-                .map(|lane| Reading { switch: None, lane })
-                .into_iter()
-                .collect();
-        }
-        switches
-            .iter()
-            .flat_map(|decl| {
-                decl.values.iter().filter_map(|value| {
-                    model::lane_of(&[(decl.name.as_str(), value.as_str())])
-                        .ok()
-                        .map(|lane| Reading {
-                            switch: Some((decl.name.clone(), value.clone())),
-                            lane,
-                        })
-                })
-            })
-            .collect()
-    }
-
-    /// Its `embeddings` output's width, where it writes one.
-    pub fn width(&self) -> Option<u32> {
-        self.lane
-            .outputs
-            .iter()
-            .find(|o| o.name == "embeddings")
-            .map(|o| o.width)
-    }
-
-    /// Whether it reads tokens.
-    pub fn embeds(&self) -> bool {
-        self.lane.embeds
-    }
-
-    /// The input it reads a picture's pixels by: its one input, of three
-    /// channels on the voxel axis.
-    pub fn pixels(&self) -> Option<&str> {
-        match self.lane.inputs.as_slice() {
-            [input] if input.axis == InputAxis::Voxel && input.width == 3 => {
-                Some(input.name.as_str())
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether it sees a picture: it takes the pixels and writes
-    /// `embeddings`.
-    pub fn sees(&self) -> bool {
-        self.pixels().is_some() && self.width().is_some()
-    }
-}
 
 /// The size a picture is resampled to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

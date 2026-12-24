@@ -344,9 +344,9 @@ __global__ void ssm_conv1d_state_commit(const bf16* __restrict__ x, StateRows ro
 // full-attention layers' keys and values): `own` holds `groups` runs of `K`
 // taps a row, each run added to the weight's taps of one of `groups` equal
 // runs of channels; the sum lands with the row's input added back
-// (`conv(x) + x`). `ssm_conv1d_chunked`'s walk at dilation 1; its window is
+// (`conv(x) + x`) where RESIDUAL, else alone. `ssm_conv1d_chunked`'s walk at dilation 1; its window is
 // committed after by `ssm_conv1d_state_commit`, as that kernel's is.
-template <class T>
+template <class T, bool RESIDUAL = true>
 __global__ void ssm_short_conv_own_chunked(const T* __restrict__ x, const T* __restrict__ weight,
                                            const T* __restrict__ own, int groups, T* __restrict__ y,
                                            StateRows rows, const u32* __restrict__ indptr, int C, int K,
@@ -391,14 +391,14 @@ __global__ void ssm_short_conv_own_chunked(const T* __restrict__ x, const T* __r
                 acc += (to_f32(weight[c * K + k]) + to_f32(taps[k])) * xv;
             }
             const float xn = to_f32(xr[static_cast<long long>(t) * C + c]);
-            yr[static_cast<long long>(t) * C + c] = from_f32<T>(acc + xn);
+            yr[static_cast<long long>(t) * C + c] = from_f32<T>(RESIDUAL ? acc + xn : acc);
         }
     }
 }
 
 // `ssm_conv1d_update` (a row a lane, dilation 1) with each row's own taps,
 // as above.
-template <class T>
+template <class T, bool RESIDUAL = true>
 __global__ void ssm_short_conv_own_update(const T* __restrict__ x, const T* __restrict__ weight,
                                           const T* __restrict__ own, int groups, StateRows rows,
                                           T* __restrict__ y, int R, int C, int K, bool write_state,
@@ -421,7 +421,7 @@ __global__ void ssm_short_conv_own_update(const T* __restrict__ x, const T* __re
         const float xv = k < K - 1 ? to_f32(state[(k + 1) * cs + ci]) : xn;
         acc += (to_f32(weight[c * K + k]) + to_f32(taps[k])) * xv;
     }
-    y[row * C + c] = from_f32<T>(acc + xn);
+    y[row * C + c] = from_f32<T>(RESIDUAL ? acc + xn : acc);
     if (!folds(write_state, mask, rl)) return;
     for (int k = 0; k < K - 1; ++k) state[k * cs + ci] = state[(k + 1) * cs + ci];
     state[(K - 1) * cs + ci] = from_f32<T>(xn);

@@ -3451,6 +3451,7 @@ fn scan<B: Serve>(
             conv_state,
             s.conv_width,
             1,
+            poem_ir::ConvOut::Silu,
             qkv,
             0,
         )

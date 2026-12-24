@@ -118,7 +118,7 @@ kernel(
     ],
 )
 
-# 2. ssm.causal_conv1d (ConvOut::Silu and ConvOut::Residual, decode + chunked)
+# 2. ssm.causal_conv1d (ConvOut::Silu, Residual and Plain, decode + chunked)
 def _causal_conv1d(call, dev):
     if call.dtype("y") != dtype.bf16 or call.dtype("weight") != dtype.bf16:
         return None
@@ -127,6 +127,8 @@ def _causal_conv1d(call, dev):
     conv_width = call.attr("conv_width", 0)
     dilation = call.attr("dilation", 1)
     residual = call.attr("residual", False)
+    # The conv alone, no SiLU and its input not added back (`ConvOut::Plain`).
+    plain = call.attr("plain", False)
     chunked = call.attr("chunked", False)
     write_state = call.attr("write_state", True)
     vec8_ok = call.attr("vec8_ok", False)
@@ -134,9 +136,9 @@ def _causal_conv1d(call, dev):
         return None
     if call.rows("y") != rows or call.cols("y") != channels:
         return None
-    if residual and (call.has("bias") or dilation != 1):
+    if (residual or plain) and (call.has("bias") or dilation != 1):
         return None
-    targs = "<::pie::bf16, false, true>" if residual else "<::pie::bf16>"
+    targs = "<::pie::bf16, false, true>" if residual else "<::pie::bf16, false, false>" if plain else "<::pie::bf16>"
     bias_arg = IN("bias", offset = False) if call.has("bias") else NULL_PTR
     ws_int = 1 if write_state else 0
 
@@ -277,6 +279,7 @@ kernel(
         "atoms",
         "write_state",
         "vec8_ok",
+        "plain",
     ],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _causal_conv1d),

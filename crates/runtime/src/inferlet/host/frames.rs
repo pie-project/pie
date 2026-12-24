@@ -340,7 +340,16 @@ impl Frames {
         })
     }
 
-    pub fn encode(&self, format: ImageFormat) -> Result<Vec<u8>, String> {
+    /// The pictures encoded into `format`, `sound` the clip's sound track:
+    /// only an mp4 carries one, and any other format beside a sound is
+    /// refused by name rather than encoded silent.
+    pub fn encode(&self, format: ImageFormat, sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
+        if sound.is_some() && format != ImageFormat::Mp4H264 {
+            return Err(format!(
+                "{} carries no sound track; a sound rides only in mp4-h264",
+                image_extension(format)
+            ));
+        }
         let rgb = self.rgb8()?;
         let still_only = |what: &str| {
             format!(
@@ -370,11 +379,11 @@ impl Frames {
             }
             ImageFormat::RawRgb8 => Ok(rgb.to_vec()),
             ImageFormat::Y4m => y4m::encode(rgb, self.width, self.height, self.count, self.fps),
-            ImageFormat::Mp4H264 => self.mp4_h264(rgb),
+            ImageFormat::Mp4H264 => self.mp4_h264(rgb, sound),
         }
     }
 
-    fn mp4_h264(&self, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    fn mp4_h264(&self, rgb: &[u8], sound: Option<&Pcm>) -> Result<Vec<u8>, String> {
         let Some(encode) = H264_ENCODER.get() else {
             let _ = &mp4::mux_annexb;
             return Err(
@@ -392,7 +401,12 @@ impl Frames {
             self.fps,
             nvenc_device(),
         )?;
-        mp4::mux_annexb(self.width, self.height, self.fps, &pictures)
+        let sound = sound.map(|pcm| mp4::Sound {
+            samples: &pcm.samples,
+            rate: pcm.rate,
+            channels: pcm.channels,
+        });
+        mp4::mux_annexb(self.width, self.height, self.fps, &pictures, sound.as_ref())
     }
 }
 
@@ -680,8 +694,14 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         &mut self,
         this: Resource<Frames>,
         format: ImageFormat,
+        sound: Option<Resource<Pcm>>,
     ) -> Result<Result<Resource<Blob>, String>> {
-        match self.ctx().table.get(&this)?.encode(format) {
+        let table = &self.ctx().table;
+        let sound = match &sound {
+            Some(pcm) => Some(table.get(pcm)?),
+            None => None,
+        };
+        match table.get(&this)?.encode(format, sound) {
             Ok(bytes) => {
                 let blob = Blob::new(bytes, image_content_type(format));
                 Ok(Ok(self.ctx().table.push(blob)?))

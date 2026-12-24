@@ -163,7 +163,6 @@ const SILENT: &[&str] = &[
     "kandinsky_sr",
     "ltx2",
     "minimax_h3",
-    "p_image",
     "vjepa2",
     "vocos",
 ];

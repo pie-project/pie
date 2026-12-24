@@ -309,7 +309,7 @@ pub fn group_first(x: &Value, csr: &Value, groups: &Value, lanes: &Value) -> Val
 
 /// One row a lane of `x`'s token rows, the segments `csr` (the lanes' row
 /// indptr, `x` packed by its selection) bounds, pooled as `pooling` says:
-/// `[lanes, x.width]` f32, zeros for a lane of no rows.
+/// `[lanes, x.width]` f32 in seat order, zeros for a lane of no rows.
 pub fn segment_pool(x: &Value, csr: &Value, pooling: Pooling) -> Value {
     assert!(
         csr.rows() == Dim::LanesPlus(1) && csr.dtype() == Dtype::I32,

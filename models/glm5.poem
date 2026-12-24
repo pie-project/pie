@@ -1,8 +1,8 @@
 # GLM-5 and GLM-5.3 as a program: `glm5(c)` is the model of dimensions `c`,
 # each size's in `SIZES`. A mixture of experts behind multi-head latent
-# attention, its keys chosen per query by a lightning indexer (on every
-# layer, or on one in `c.index_freq` from `c.index_offset`, the layers
-# between reusing the last selection); GLM-5.3's MTP draft head, the part
+# attention, its keys chosen per query by a lightning indexer (on one layer in
+# `c.index_freq` from `c.index_offset`, the layers between reusing the last
+# selection); GLM-5.3's MTP draft head, the part
 # `mtp`, where `c.drafters` names it.
 #
 # Its projections state no dtype: the deployment's precisions hold them,
@@ -31,12 +31,11 @@ def indexer(c, keys):
     Called with `q_a = None` to land keys ahead of the query path, then with
     `q_a` and `cached` to score and pick top-k."""
     index_width = c.index_heads * c.index_head_dim
-    index_in = c.q_lora_rank if c.index_weights_from == "q_a" else c.hidden
     rope_dim = c.qk_rope_head_dim
     s = struct(
         q_proj = linear(c.q_lora_rank, index_width, group = "proj"),
         k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
-        weights_proj = linear(index_in, c.index_heads, dtype.bf16),
+        weights_proj = linear(c.hidden, c.index_heads, dtype.bf16),
         k_norm = layernorm(c.index_head_dim, dtype.bf16, eps = c.index_norm_eps),
         keys = keys,
     )
@@ -48,7 +47,7 @@ def indexer(c, keys):
             ops.attn.index_kv_append(k, cached_keys, inputs.write_page(s.keys), inputs.write_offset(s.keys))
             return cached_keys
         q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, c.theta)
-        scores = s.weights_proj(q_a if c.index_weights_from == "q_a" else x)
+        scores = s.weights_proj(x)
         return ops.attn.index_topk(q, scores, cached, c.index_heads, c.index_head_dim, c.index_top_k, 1)
 
     return module(s, forward)
@@ -102,17 +101,11 @@ def attention(c, kv, ix = None, adapted = False):
 
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
         kv_c = s.kv_a_norm(kv_c_raw)
-        if c.interleaved:
-            k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
-        else:
-            k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        k_pe = ops.elemwise.rope(k_pe_raw, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
         ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
 
         q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.heads, c.qk_nope_head_dim, rope_dim)
-        if c.interleaved:
-            q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
-        else:
-            q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.partial(rope_dim))
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, c.theta, rotary.last(rope_dim, interleaved = True))
 
         # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
@@ -199,7 +192,7 @@ def glm5(c, experts = None):
             for l in range(c.layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", GLM5_TOKENIZER),
+        tokenizer = GLM5_TOKENIZER,
     )
     if drafts:
         fields["mtp"] = mtp_drafter(c, experts)
@@ -252,7 +245,6 @@ SIZES = {
         qk_rope_head_dim = 64,
         v_head_dim = 256,
         theta = 8000000.0,
-        interleaved = True,
         index_heads = 32,
         index_head_dim = 128,
         index_top_k = 2048,
@@ -260,7 +252,6 @@ SIZES = {
         # read the selection of the last that ranked.
         index_freq = 4,
         index_offset = 3,
-        index_weights_from = "hidden",
         index_norm_eps = 1e-6,
         dense_inter = 12288,
         experts = 256,
@@ -272,42 +263,6 @@ SIZES = {
         norm_weights = True,
         norm_eps = 1e-5,
         drafters = ["mtp"],
-    ),
-    # GLM-5-A12B: 46 MLA layers, three dense, then 128 routed experts; every
-    # layer ranks its keys, its indexers' head weights reading the query latent.
-    "a12b": struct(
-        layers = 46,
-        vocab = 151552,
-        hidden = 4096,
-        dense_layers = 3,
-        heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 10000.0,
-        interleaved = False,
-        index_heads = 64,
-        index_head_dim = 128,
-        index_top_k = 2048,
-        index_freq = 1,
-        index_offset = 0,
-        index_weights_from = "q_a",
-        index_norm_eps = 1e-5,
-        dense_inter = 10944,
-        experts = 128,
-        top_k = 8,
-        moe_inter = 1408,
-        shared_inter = 1408,
-        scaling = 2.5,
-        router_bias = False,
-        norm_weights = True,
-        norm_eps = 1e-5,
-        # Not stated: the release's file could not be read (its repository answers
-        # 401), and neither GLM-4.5's nor GLM-5's holds the ChatML markers a
-        # chat stops at.
-        tokenizer = None,
     ),
 }
 

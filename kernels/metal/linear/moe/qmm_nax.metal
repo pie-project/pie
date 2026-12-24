@@ -13,7 +13,8 @@ using namespace metal;
 // simdgroups multiply the other (an affine code times its group's scale plus its zero point,
 // rounded once; an E2M1 code times its block's power of two, exact; an NVFP4 E2M1 code times
 // its e4m3 scale, exact, then its row's tensor scale, rounded once; an MXFP8 E4M3 code times
-// its block's power of two): one barrier a step. A simdgroup holds its operands in registers
+// its block's power of two; a block FP8 code times its 128x128 tile's f32 factor, rounded
+// once): one barrier a step. A simdgroup holds its operands in registers
 // (`nax_frag.h`): its rows' activations go device to registers a step ahead, each 16-column
 // fragment of the stage is read once a 16-deep step, and four 16x16 sums stay in registers
 // across the whole of K. Nothing is folded a group at a time, so the matmul needs no input
@@ -26,7 +27,8 @@ inline float nax_mxfp4_scale(uchar code) {
 }
 
 // The format of a bank's codes: `FMT`.
-constant constexpr int NAX_AFFINE = 0, NAX_MXFP4 = 1, NAX_NVFP4 = 2, NAX_MXFP8 = 3;
+constant constexpr int NAX_AFFINE = 0, NAX_MXFP4 = 1, NAX_NVFP4 = 2, NAX_MXFP8 = 3,
+                       NAX_TILE_FP8 = 4;
 
 // A tile's rows, its slice's columns (`kernels_metal::linear::moe::NAX_COLUMNS`) and a step's
 // depth: a 64-wide affine group, two 32-code runs of the block formats.
@@ -50,19 +52,26 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
     return;
   const uint row = row_tile * BM;
   const ulong column = ulong(column_tile) * RN_BN;
-  constexpr bool BYTES = FMT == NAX_MXFP8;
+  constexpr bool BYTES = FMT == NAX_MXFP8 || FMT == NAX_TILE_FP8;
   const ulong code_row = BYTES ? ulong(width) : ulong(width / 2);
-  // A scale a 64-wide group (bfloat), a 32-wide block (one E8M0 byte) or a 16-wide one (one
-  // E4M3 byte).
+  // A scale a 64-wide group (bfloat), a 32-wide block (one E8M0 byte), a 16-wide one (one
+  // E4M3 byte) or a 128-wide tile (an f32).
   const ulong scale_row = FMT == NAX_AFFINE  ? ulong(width / 64) * sizeof(bfloat)
                           : FMT == NAX_NVFP4 ? ulong(width / 16)
+                          : FMT == NAX_TILE_FP8 ? ulong(width / 128) * sizeof(float)
                                              : ulong(width / 32);
   codes = (const device uchar *)expert_plane((const device char *)codes, codes_at, pieces,
                                              piece_rows, ulong(columns) * code_row, code_row,
                                              uint(expert), uint(column));
-  scales = (const device uchar *)expert_plane((const device char *)scales, scales_at, pieces,
-                                              piece_rows, ulong(columns) * scale_row, scale_row,
-                                              uint(expert), uint(column));
+  if constexpr (FMT == NAX_TILE_FP8) {
+    // A bank read in place, its factors a row a 128 columns: no piece table. A 64-column
+    // slice lies in one tile.
+    scales += (ulong(expert) * ulong((columns + 127) / 128) + column / 128) * scale_row;
+  } else {
+    scales = (const device uchar *)expert_plane((const device char *)scales, scales_at, pieces,
+                                                piece_rows, ulong(columns) * scale_row,
+                                                scale_row, uint(expert), uint(column));
+  }
   if constexpr (FMT == NAX_AFFINE)
     zeros = (const device bfloat *)expert_plane((const device char *)zeros, biases_at, pieces,
                                                 piece_rows, ulong(columns) * scale_row,
@@ -85,7 +94,8 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
   const uint bi = tid >> 1, bj = (tid & 1) * 32;
   const ulong weight_row = column + bi;
   const device uchar *run_codes = codes + weight_row * code_row + (BYTES ? bj : bj / 2);
-  const device uchar *run_scales = scales + weight_row * scale_row;
+  const device uchar *run_scales =
+      FMT == NAX_TILE_FP8 ? scales : scales + weight_row * scale_row;
   // An NVFP4 row's tensor scale, the same at every step.
   const float gain = FMT == NAX_NVFP4 ? gains[weight_row] : 0.0f;
   uint4 words[BYTES ? 2 : 1];
@@ -105,6 +115,8 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
       scale = nax_mxfp4_scale(run_scales[at / 32]);                                                \
     } else if constexpr (FMT == NAX_MXFP8) {                                                       \
       scale = fp_e8m0(run_scales[at / 32]);                                                        \
+    } else if constexpr (FMT == NAX_TILE_FP8) {                                                    \
+      scale = reinterpret_cast<const device float *>(run_scales)[at / 128];                        \
     } else if constexpr (FMT == NAX_NVFP4) {                                                       \
       /* The run's two 16-code blocks' scales, adjacent bytes at an even offset. */                \
       const ushort pair = *reinterpret_cast<const device ushort *>(run_scales + at / 16);          \
@@ -122,7 +134,7 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
     threadgroup bfloat4 *to =                                                                      \
         reinterpret_cast<threadgroup bfloat4 *>((stage) + bi * RN_LD + bj);                        \
     if constexpr (BYTES) {                                                                         \
-      /* Four E4M3 codes a word, each times its block's power of two. */                           \
+      /* Four E4M3 codes a word, each times its block's scale. */                                  \
       _Pragma("clang loop unroll(full)") for (int w = 0; w < 8; ++w) to[w] =                       \
           bfloat4(fp_e4m3x4(words[w / 4][w % 4]) * scale);                                         \
     } else {                                                                                       \

@@ -30,6 +30,10 @@ pub struct ImportOptions {
     /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
+    /// The target the program's weights are imported to (`--precision`):
+    /// each group at the dtype the model's `precisions(target)` states, else
+    /// at it. None named, each weight as the release stores it.
+    pub precision: Option<poem::Dtype>,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
     pub force: bool,
@@ -134,6 +138,45 @@ fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<S
     Ok(stem)
 }
 
+/// [`serve_spec_as_stored`], its weights imported to `target` instead
+/// (`Deployment::of_program_at`): refused, naming the targets the model
+/// takes, before a weight is read. A weight the release stores quantized is
+/// kept as stored, and said so.
+fn serve_spec_at(
+    spec: &SpecTarget,
+    opened: &ztensor::Source,
+    target: poem::Dtype,
+) -> Result<String> {
+    let program = spec
+        .arch
+        .open_with_importer(spec.importer.as_deref())
+        .map_err(|why| anyhow!("--arch {}", why.0))?;
+    let stem = entry_stem(program.entry());
+    let (deployment, kept) =
+        runtime::catalog::Deployment::of_program_at(program, &stem, opened, target)
+            .map_err(|why| anyhow!("--precision {}: {}", poem::star::word(target), why.0))?;
+    if !kept.is_empty() {
+        let mut at: BTreeMap<String, usize> = BTreeMap::new();
+        for precision in kept.values() {
+            *at.entry(poem::star::precision_word(*precision))
+                .or_default() += 1;
+        }
+        let at: Vec<String> = at
+            .iter()
+            .map(|(word, n)| format!("{n} at {word}"))
+            .collect();
+        eprintln!(
+            "convert: --precision {}: the release stores {} weight(s) quantized ({}), kept as \
+             stored, not quantized again",
+            poem::star::word(target),
+            kept.len(),
+            at.join(", ")
+        );
+    }
+    runtime::catalog::serve(deployment);
+    Ok(stem)
+}
+
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
     // The deployment imported to and the architecture `--arch` and `-a`
     // name, what the import's own check serves the artifact by again.
@@ -219,7 +262,16 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     let metadata = metadata;
     if let Some(spec) = as_stored {
-        named = Some((serve_spec_as_stored(&spec, &opened)?, spec.arch));
+        let stem = match args.precision {
+            Some(target) => serve_spec_at(&spec, &opened, target)?,
+            None => serve_spec_as_stored(&spec, &opened)?,
+        };
+        named = Some((stem, spec.arch));
+    } else if let Some(target) = args.precision {
+        bail!(
+            "--precision {}: a target is the program's to lay out, so `--arch` names it",
+            poem::star::word(target)
+        );
     }
     let (deployment, arch) = match named {
         Some(named) => named,
@@ -233,6 +285,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let contract = serves
         .canonical_contract(&opened)
         .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
+    let consulted = poem::import::consulted();
     let declared = serves
         .declared_weights()
         .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
@@ -266,7 +319,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) = staleness(&final_out, &source.origin, deployment, arch) {
+        if let Some(reason) = staleness(&final_out, &source.origin, deployment, arch, &declared) {
             eprintln!(
                 "{}: rebuilding {} ({reason})",
                 source.name,
@@ -297,15 +350,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let landing = checkpoint::plan::compile(&metadata, &contract, decode_target())
         .map_err(|err| anyhow!("{deployment}: the contract does not fit this checkpoint: {err}"))?;
     let split = split_contract(&contract, &landing, &metadata)?;
-    let read: BTreeSet<&str> = contract
-        .tensors
-        .iter()
-        .flat_map(|tensor| tensor.expr.sources())
-        .collect();
-    let unread = metadata
-        .weights()
-        .filter(|tensor| !read.contains(tensor.name.as_str()))
-        .count();
+    let read = read_of(&contract, &consulted);
+    let left_out = Unread::of(&metadata, &read, &source.path);
+    let unread = left_out.count();
     eprintln!(
         "convert: {deployment} lands {} plane(s): {} copied through, {} transformed here; \
          {unread} source tensor(s) no plane reads are left out",
@@ -448,6 +495,17 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         let decoded = plan
             .as_ref()
             .map_or(0, checkpoint::plan::LoadPlan::published_bytes);
+        // What it lands each weight at, its planes' bytes by its dtype, and
+        // the artifact's size.
+        let weights: Vec<(&str, poem::Dtype)> = (declared.iter())
+            .map(|w| (w.name.as_str(), w.dtype))
+            .collect();
+        let at = landed_at(&weights, &contract, &landing);
+        eprintln!(
+            "dry run: would land its weights {}: {} in all",
+            at.join(", "),
+            crate::ui::bytes(decoded + copy_bytes)
+        );
         eprintln!(
             "dry run: would decode {} (reading {}) and copy {} through",
             crate::ui::bytes(decoded),
@@ -464,6 +522,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
                 consume,
             )
         );
+        left_out.say();
         return Ok(Outcome::noop(format!(
             "dry run: would write {} as `{deployment}`",
             crate::ui::short_path(&final_out)
@@ -598,7 +657,169 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             crate::ui::bytes(source_bytes(&metadata))
         );
     }
+    left_out.say();
     Ok(Outcome::did(did))
+}
+
+/// What the import of `contract` reads of the source: its planes'
+/// expressions', its banks' too, the block factors a cast of a release's
+/// FP8 plane is scaled by, which only the contract's `factors` name, and
+/// the tensors it `consulted` the values of to decide how it reads others.
+fn read_of<'a>(contract: &'a ModelContract, consulted: &'a BTreeSet<String>) -> BTreeSet<&'a str> {
+    (contract.tensors.iter())
+        .chain(contract.groups.iter().flat_map(|group| &group.tensors))
+        .flat_map(|tensor| tensor.expr.sources())
+        .chain(contract.factors.values().map(String::as_str))
+        .chain(consulted.iter().map(String::as_str))
+        .collect()
+}
+
+/// Each dtype the weights land at: how many weights, and the bytes of the
+/// planes they own (a plane's shape where the contract states none, from
+/// the plan it lands by). A dtype one of whose planes has no size known
+/// states no bytes.
+fn landed_at(
+    weights: &[(&str, poem::Dtype)],
+    contract: &ModelContract,
+    landing: &LoadPlan,
+) -> Vec<String> {
+    let dtype_of: BTreeMap<&str, poem::Dtype> = weights.iter().copied().collect();
+    let landed: BTreeMap<&str, &TensorDecl> = (landing.tensors.iter())
+        .map(|tensor| (tensor.name.as_str(), tensor))
+        .collect();
+    let mut at: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
+    for (_, dtype) in weights {
+        at.entry(poem::star::word(*dtype)).or_insert((0, Some(0))).0 += 1;
+    }
+    for plane in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
+        let mut owner = Some(plane.name.as_str());
+        let dtype = loop {
+            match owner {
+                Some(name) if dtype_of.contains_key(name) => break dtype_of.get(name),
+                Some(name) => owner = name.rsplit_once('.').map(|(head, _)| head),
+                None => break None,
+            }
+        };
+        let Some(dtype) = dtype else { continue };
+        let bytes = match plane.shape.as_deref() {
+            Some(shape) => checkpoint::types::encoding_nbytes(shape, &plane.encoding),
+            None => (landed.get(plane.name.as_str())).and_then(|tensor| {
+                checkpoint::types::encoding_nbytes(&tensor.shape, &tensor.encoding)
+            }),
+        };
+        let sum = &mut at.entry(poem::star::word(*dtype)).or_insert((0, Some(0))).1;
+        *sum = sum.zip(bytes).map(|(sum, bytes)| sum + bytes);
+    }
+    (at.iter())
+        .map(|(word, (n, bytes))| match bytes {
+            Some(bytes) => format!("{n} at {word} ({})", crate::ui::bytes(*bytes)),
+            None => format!("{n} at {word} (its size unknown)"),
+        })
+        .collect()
+}
+
+/// The source's tensors no plane reads: by the shape of their names (each
+/// all-digit segment `*`) where the part of the release they lie in (a
+/// component's directory, else a file's name, its shard numbers `*`) holds
+/// a tensor a plane reads, else by that part, which the model takes nothing
+/// of.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Unread {
+    named: BTreeMap<String, usize>,
+    parts: BTreeMap<String, usize>,
+}
+
+impl Unread {
+    /// The shapes of names a line spells out before it counts the rest.
+    const NAMED: usize = 20;
+
+    fn of(metadata: &Metadata, read: &BTreeSet<&str>, base: &Path) -> Unread {
+        let part_of = |tensor: &RawTensor| {
+            let path = (metadata.files.iter())
+                .find(|file| file.id == tensor.file_id)
+                .map_or("", |file| file.path.as_str());
+            let relative = Path::new(path)
+                .strip_prefix(base)
+                .unwrap_or(Path::new(path));
+            match relative.parent().and_then(|dir| dir.components().next()) {
+                Some(dir) => format!("{}/", dir.as_os_str().to_string_lossy()),
+                None => (relative
+                    .to_string_lossy()
+                    .split(|c: char| c.is_ascii_digit()))
+                .filter(|piece| !piece.is_empty())
+                .collect::<Vec<_>>()
+                .join("*"),
+            }
+        };
+        let taken: BTreeSet<String> = (metadata.weights())
+            .filter(|tensor| read.contains(tensor.name.as_str()))
+            .map(part_of)
+            .collect();
+        let mut unread = Unread::default();
+        for tensor in (metadata.weights()).filter(|tensor| !read.contains(tensor.name.as_str())) {
+            let part = part_of(tensor);
+            let (at, key) = if taken.contains(&part) {
+                let shape: Vec<&str> = (tensor.name.split('.'))
+                    .map(
+                        |segment| match segment.bytes().all(|b| b.is_ascii_digit()) {
+                            true if !segment.is_empty() => "*",
+                            _ => segment,
+                        },
+                    )
+                    .collect();
+                (&mut unread.named, shape.join("."))
+            } else {
+                (&mut unread.parts, part)
+            };
+            *at.entry(key).or_default() += 1;
+        }
+        unread
+    }
+
+    fn count(&self) -> usize {
+        self.named.values().chain(self.parts.values()).sum()
+    }
+
+    fn sentence(&self) -> Option<String> {
+        if self.count() == 0 {
+            return None;
+        }
+        let mut said = Vec::new();
+        let counted = |(name, n): (&String, &usize)| match n {
+            1 => name.clone(),
+            n => format!("{name} ({n})"),
+        };
+        if !self.named.is_empty() {
+            let mut names = (self.named.iter().take(Self::NAMED))
+                .map(counted)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if self.named.len() > Self::NAMED {
+                names.push_str(&format!(" and {} more", self.named.len() - Self::NAMED));
+            }
+            said.push(names);
+        }
+        if !self.parts.is_empty() {
+            let parts: Vec<String> = (self.parts.iter())
+                .map(|(part, n)| format!("{part} ({n})"))
+                .collect();
+            said.push(format!(
+                "of parts the model takes nothing from, {}",
+                parts.join(", ")
+            ));
+        }
+        Some(format!(
+            "convert: WARNING - {} source tensor(s) no plane reads were left out: {}",
+            self.count(),
+            said.join("; ")
+        ))
+    }
+
+    fn say(&self) {
+        if let Some(sentence) = self.sentence() {
+            eprintln!("{sentence}");
+        }
+    }
 }
 
 struct Overlay {
@@ -1601,6 +1822,7 @@ fn staleness(
     source: &str,
     deployment: &str,
     arch: &runtime::arch::Arch,
+    declared: &[poem::Weight],
 ) -> Option<String> {
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
         Ok(attributes) => attributes,
@@ -1612,6 +1834,25 @@ fn staleness(
             return Some(format!("the source changed: {recorded} → {source}"));
         }
         Some(_) => {}
+    }
+    // Each weight at the dtype this import lands it at (`--precision`'s, or
+    // as stored): an artifact holding one at another is imported again.
+    let formats = checkpoint::file::snapshot::open(artifact)
+        .map_err(|e| format!("{e}"))
+        .and_then(|src| poem_compiler::catalog::artifact_formats(&src));
+    let formats = match formats {
+        Ok(formats) => formats,
+        Err(why) => return Some(format!("cannot read its formats: {why}")),
+    };
+    if let Some(weight) = declared.iter().find(|w| {
+        formats
+            .get(&w.name)
+            .is_some_and(|stored| *stored != w.dtype)
+    }) {
+        return Some(format!(
+            "`{}` is stored {:?}, and this import lands it at {:?}",
+            weight.name, formats[&weight.name], weight.dtype
+        ));
     }
     round_trips(deployment, arch, artifact)
         .err()
@@ -2066,6 +2307,145 @@ mod tests {
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
         codes_landing_as_wider_floats_are_counted_with_what_they_add();
+        a_tensor_no_plane_reads_is_named_and_a_part_read_of_nothing_counted();
+        the_block_factors_a_cast_is_scaled_by_are_read();
+        a_plane_the_contract_states_no_shape_of_is_sized_by_its_plan();
+    }
+
+    /// A release's FP8 plane read through a cast reads the block factors
+    /// the contract's `factors` name beside it, which no expression names;
+    /// a tensor the import consulted the values of is read too.
+    fn the_block_factors_a_cast_is_scaled_by_are_read() {
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let mut contract = ModelContract {
+            alignment: 64,
+            tensors: vec![TensorContract::new(
+                "kv_b",
+                Expr::src("kv_b.weight".to_string()).cast(bf16.clone()),
+                vec![8, 8],
+                bf16,
+            )],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        contract.factors.insert(
+            "kv_b.weight".to_string(),
+            "kv_b.weight_scale_inv".to_string(),
+        );
+        assert_eq!(
+            read_of(&contract, &BTreeSet::new()),
+            ["kv_b.weight", "kv_b.weight_scale_inv"].into()
+        );
+        let consulted = ["blocks.0.mlp.up_proj.g_idx".to_string()].into();
+        assert!(read_of(&contract, &consulted).contains("blocks.0.mlp.up_proj.g_idx"));
+    }
+
+    /// A plane the contract states no shape of is sized by the plan it
+    /// lands by; one neither sizes leaves its dtype no sum.
+    fn a_plane_the_contract_states_no_shape_of_is_sized_by_its_plan() {
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let mut shapeless =
+            TensorContract::new("b", Expr::src("b".to_string()), vec![8], bf16.clone());
+        shapeless.shape = None;
+        let mut lost = TensorContract::new("c", Expr::src("c".to_string()), vec![8], bf16.clone());
+        lost.shape = None;
+        let contract = ModelContract {
+            alignment: 64,
+            tensors: vec![
+                TensorContract::new("a", Expr::src("a".to_string()), vec![4], bf16.clone()),
+                shapeless,
+                lost,
+            ],
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        let mut landing = LoadPlan::empty(decode_target());
+        landing.tensors.push(TensorDecl {
+            id: TensorId(0),
+            name: "b".to_string(),
+            shape: vec![8],
+            encoding: bf16,
+            alignment: 64,
+            visibility: Visibility::Public,
+        });
+        let weights = [("a", poem::Dtype::Bf16), ("b", poem::Dtype::Bf16)];
+        assert_eq!(
+            landed_at(&weights, &contract, &landing),
+            ["2 at bf16 (24B)"]
+        );
+        let weights = [
+            ("a", poem::Dtype::Bf16),
+            ("b", poem::Dtype::Bf16),
+            ("c", poem::Dtype::U8g64),
+        ];
+        assert_eq!(
+            landed_at(&weights, &contract, &landing),
+            ["2 at bf16 (24B)", "1 at u8g64 (its size unknown)"]
+        );
+    }
+
+    /// A tensor no plane reads beside ones that are, two layers' buffers of
+    /// one shape of name, a second shard of a component read in its first,
+    /// and a component read of nothing: the line names the tensor and the
+    /// shapes, the shard's tensor among them, and counts the component by
+    /// its directory.
+    fn a_tensor_no_plane_reads_is_named_and_a_part_read_of_nothing_counted() {
+        let base = Path::new("/release");
+        let file = |id, path: &str| checkpoint::file::File {
+            id: FileId(id),
+            path: path.to_string(),
+            size_bytes: 0,
+            format: CheckpointFormat::Safetensors,
+        };
+        let tensor = |id, name: &str, file| RawTensor {
+            id: TensorId(id),
+            name: name.to_string(),
+            file_id: FileId(file),
+            file_offset: 0,
+            span_bytes: 0,
+            shape: vec![4],
+            encoding: Encoding::Raw(DType::Bf16),
+            profile: None,
+            factors: None,
+        };
+        let metadata = Metadata {
+            files: vec![
+                file(0, "/release/model-00001-of-00002.safetensors"),
+                file(1, "/release/model-00002-of-00002.safetensors"),
+                file(
+                    2,
+                    "/release/transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+                ),
+                file(
+                    3,
+                    "/release/transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+                ),
+                file(4, "/release/vae/diffusion_pytorch_model.safetensors"),
+            ],
+            tensors: vec![
+                tensor(0, "decoder.norm.weight", 0),
+                tensor(1, "decoder.register_tokens", 1),
+                tensor(2, "layers.0.rotary_emb.inv_freq", 0),
+                tensor(3, "layers.1.rotary_emb.inv_freq", 1),
+                tensor(4, "blocks.0.proj.weight", 2),
+                tensor(5, "blocks.1.gate", 3),
+                tensor(6, "vae.conv_in.weight", 4),
+                tensor(7, "vae.conv_out.weight", 4),
+            ],
+        };
+        let read: BTreeSet<&str> = ["decoder.norm.weight", "blocks.0.proj.weight"].into();
+        let unread = Unread::of(&metadata, &read, base);
+        assert_eq!(unread.count(), 6);
+        assert_eq!(
+            unread.sentence().as_deref(),
+            Some(
+                "convert: WARNING - 6 source tensor(s) no plane reads were left out: \
+                 blocks.*.gate, decoder.register_tokens, layers.*.rotary_emb.inv_freq (2); \
+                 of parts the model takes nothing from, vae/ (2)"
+            )
+        );
+        let all: BTreeSet<&str> = metadata.weights().map(|t| t.name.as_str()).collect();
+        assert_eq!(Unread::of(&metadata, &all, base).sentence(), None);
     }
 
     /// Six-bit codes decoded to bf16 through a plane between; a plane kept as
@@ -2770,6 +3150,153 @@ def model():
             runtime::catalog::clear_program();
         }
         a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home.path());
+    }
+
+    /// `--precision` imports each group at the dtype the model's
+    /// `precisions(target)` states, else at the target: a release's bf16
+    /// projection lands as u4g64 planes, its table and head wide. A target
+    /// a weight cannot be held at is refused by the weight's name before an
+    /// artifact is written, with the targets the model takes; a weight the
+    /// release stores quantized is kept as stored.
+    #[test]
+    fn an_import_at_a_precision_lays_each_group_as_the_model_states() {
+        use poem::Dtype;
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let home = home.path();
+        tiny_lm(home);
+        let entry = |k: u64| {
+            let entry = home.join(format!("held_{k}.poem"));
+            std::fs::write(
+                &entry,
+                format!(
+                    r#"
+load("./lib/checkpoints.poem", "read_weight", "told")
+
+def forward(s, inputs):
+    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
+
+def read(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.proj, "proj.weight", quantized = "read")
+    read_weight(b, s.head, "head.weight")
+
+def checkpoints(b, s):
+    return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
+
+def model():
+    def precisions(target):
+        return {{"table": compute(target), "head": compute(target)}}
+
+    return program(
+    struct(embed = embed(64, {k}, group = "table"), proj = linear({k}, 128, group = "proj"), head = linear(128, 64, group = "head"), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+    precisions = precisions,
+)
+"#
+                ),
+            )
+            .expect("entry");
+            entry
+        };
+        type Plane = (&'static str, &'static str, Vec<u64>, u64);
+        let release = |name: &str, planes: &[Plane]| {
+            let dir = home.join(name);
+            std::fs::create_dir_all(&dir).expect("snapshot");
+            let mut header = Vec::new();
+            let mut at = 0;
+            for (name, dtype, shape, width) in planes {
+                let end = at + shape.iter().product::<u64>() * width;
+                header.push(format!(
+                    r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{at},{end}]}}"#
+                ));
+                at = end;
+            }
+            let header = format!("{{{}}}", header.join(","));
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(header.as_bytes());
+            file.extend(std::iter::repeat_n(0u8, at as usize));
+            std::fs::write(dir.join("model.safetensors"), file).expect("weights");
+            dir
+        };
+        let wide = |k: u64| -> Vec<Plane> {
+            vec![
+                ("embed.weight", "BF16", vec![64, k], 2),
+                ("proj.weight", "BF16", vec![128, k], 2),
+                ("head.weight", "BF16", vec![64, 128], 2),
+            ]
+        };
+        let import = |entry: &Path, dir: &Path, out: &Path| {
+            run(
+                ImportOptions {
+                    source: dir.to_string_lossy().into_owned(),
+                    spec: Some(SpecTarget {
+                        arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                        importer: None,
+                    }),
+                    precision: Some(Dtype::U4g64),
+                    out: Some(out.to_path_buf()),
+                    force: true,
+                    ..ImportOptions::default()
+                },
+                &mut NoopObserver,
+            )
+        };
+        let formats = |artifact: &Path| {
+            let src = checkpoint::file::snapshot::open(artifact).expect("open");
+            poem_compiler::catalog::artifact_formats(&src).expect("formats")
+        };
+
+        // The projection at u4g64, its codes and each group's scale and
+        // offset; the table and the head at bf16, as the model states.
+        let artifact = home.join("held.zt");
+        import(&entry(256), &release("wide", &wide(256)), &artifact)
+            .unwrap_or_else(|why| panic!("{why:#}"));
+        let stated = formats(&artifact);
+        assert_eq!(stated["proj"], Dtype::U4g64, "{stated:?}");
+        assert_eq!(stated["embed"], Dtype::Bf16, "{stated:?}");
+        assert_eq!(stated["head"], Dtype::Bf16, "{stated:?}");
+        let metadata = parse_metadata(&artifact).expect("metadata");
+        let bytes = |name: &str| metadata.tensor_by_name(name).map(|t| t.span_bytes);
+        assert_eq!(bytes("proj"), Some(128 * 256 / 2));
+        assert_eq!(bytes("embed"), Some(64 * 256 * 2));
+        let factors: u64 = metadata
+            .weights()
+            .filter(|t| t.name.starts_with("proj."))
+            .map(|t| t.span_bytes)
+            .sum();
+        assert_eq!(factors, 2 * 128 * (256 / 64) * 2);
+
+        // A projection contracting over 96 is no whole number of u4g64's
+        // groups: refused by its name, with what the model takes, and no
+        // artifact written.
+        let refused = home.join("refused.zt");
+        let why = import(&entry(96), &release("narrow", &wide(96)), &refused)
+            .expect_err("a contraction of 96 is no whole number of 64-code groups");
+        let why = format!("{why:#}");
+        for named in [
+            "--precision u4g64",
+            "`proj` contracts over 96",
+            "it takes",
+            "u4g32",
+        ] {
+            assert!(why.contains(named), "{named}: {why}");
+        }
+        assert!(!refused.exists());
+
+        // A release's block FP8 projection is kept as it is stored.
+        let mut fp8 = wide(256);
+        fp8[1] = ("proj.weight", "F8_E4M3", vec![128, 256], 1);
+        fp8.push(("proj.weight_scale_inv", "F32", vec![1, 2], 4));
+        let kept = home.join("kept.zt");
+        import(&entry(256), &release("fp8", &fp8), &kept).unwrap_or_else(|why| panic!("{why:#}"));
+        let stated = formats(&kept);
+        assert_eq!(stated["proj"], Dtype::E4m3tile128, "{stated:?}");
+        assert_eq!(stated["head"], Dtype::Bf16, "{stated:?}");
+        runtime::catalog::clear_program();
     }
 
     /// The artifact of a checkpoint holding one projection in each format

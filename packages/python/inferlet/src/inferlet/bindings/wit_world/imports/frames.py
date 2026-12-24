@@ -287,13 +287,20 @@ class Frames:
         stated no rate.
         """
         raise NotImplementedError
-    def encode(self, format: ImageFormat) -> blob.Blob:
+    def encode(self, format: ImageFormat, sound: Optional['Pcm']) -> blob.Blob:
         """
         Encode into `format`, as a host-resident blob whose content type is
         the format's.
         
-        Errors: a still format against a multi-frame handle, `mp4-h264`
-        without an NVIDIA encoder, or an encoder failure — each by name.
+        `sound` is the clip's sound track, muxed beside the pictures: it
+        starts with the first frame and is cut, or padded with silence, to
+        last what the frames last, to the sample. Only `mp4-h264` carries
+        one (16-bit PCM today); a sound beside any other format is refused
+        by name rather than dropped.
+        
+        Errors: a still format against a multi-frame handle, a sound beside
+        a format that carries none, `mp4-h264` without an NVIDIA encoder,
+        or an encoder failure — each by name.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

@@ -184,6 +184,12 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
         Ok(heap.alloc(AllocStruct(fields)))
     }
 
+    /// The bits each element of a bank stored as `dtype` is coded in (`4`
+    /// for `u4g64` or `nvfp4`, `16` for `bf16`), its scales not counted.
+    fn bits<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<i32> {
+        Ok(precision(dtype)?.dtype.bits() as i32)
+    }
+
     /// The dtype a bank stored as `dtype` computes in.
     fn compute<'v>(#[starlark(require = pos)] dtype: Value<'v>) -> anyhow::Result<DtypeValue> {
         let stated = precision(dtype)?;

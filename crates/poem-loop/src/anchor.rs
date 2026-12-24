@@ -535,9 +535,7 @@ impl Pointwise {
                 .ok_or(AnchorError::Span { space, op })?;
             mates.push((op, columns));
         }
-        let first = peers
-            .first()
-            .map_or_else(|| region.ops.len() as u32, |(op, _)| *op);
+        let first = peers.first().map_or(region.ops.len() as u32, |(op, _)| *op);
         (1..=n.min(MAX_SPAN))
             .filter(|g| n.is_multiple_of(*g) && g.is_multiple_of(heads))
             .find(|&g| {

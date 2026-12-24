@@ -1,7 +1,6 @@
 #![cfg(target_vendor = "apple")]
-//! The short conv (`ssm.short_conv`, no activation, its input added back)
-//! answers a running
-//! reference: each lane's rows convolved from its carried state as a decode
+//! The short conv (`ssm.short_conv`, no activation, its input added back or
+//! the conv alone) answers a running reference: each lane's rows convolved from its carried state as a decode
 //! runs them, a prompt's rows at once and a step's one, with and without each
 //! row's own taps (Inkling 2's dynamic conv, a run of taps for each of
 //! `groups` runs of channels), and the state each lane carries out.
@@ -33,7 +32,7 @@ fn bf_bytes(v: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-/// Each lane's rows from its carried state, the taps a row's own added per
+/// Each lane's conv from its carried state, the taps a row's own added per
 /// group where given; and the state each lane carries out.
 fn reference(
     x: &[f32],
@@ -62,7 +61,7 @@ fn reference(
                     }
                     acc += window[k] * w;
                 }
-                y[row * channels + c] = acc + x[row * channels + c];
+                y[row * channels + c] = acc;
             }
             for (s, v) in window.iter().enumerate() {
                 out[slab + s * channels + c] = *v;
@@ -86,19 +85,24 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         buffer.write(0, bytes).expect("upload");
         buffer
     };
-    for (channels, spans, groups, step) in [
-        (2304usize, vec![5usize], 0usize, false),
-        (1024, vec![3, 20, 1], 8, false),
-        (2304, vec![1, 1, 1], 0, true),
-        (1024, vec![1, 1], 8, true),
+    for (channels, spans, groups, step, adds_input) in [
+        (2304usize, vec![5usize], 0usize, false, true),
+        (1024, vec![3, 20, 1], 8, false, true),
+        (2304, vec![1, 1, 1], 0, true, true),
+        (1024, vec![1, 1], 8, true, true),
+        (2048, vec![3, 20, 1], 0, false, false),
+        (2048, vec![1, 1, 1], 0, true, false),
     ] {
+        // A conv landed alone is about a tenth of its input here, as LFM3's
+        // are: `conv(x) + x` less `x` keeps too few of its bits.
+        let taps = if adds_input { 0.6 } else { 0.06 };
         let rows: usize = spans.iter().sum();
         let lanes = spans.len();
         let x: Vec<f32> = (0..rows * channels)
             .map(|at| bf(unit(at as u64) * 2.0))
             .collect();
         let weight: Vec<f32> = (0..channels * WIDTH)
-            .map(|at| bf(unit(at as u64 ^ 0x77) * 0.6))
+            .map(|at| bf(unit(at as u64 ^ 0x77) * taps))
             .collect();
         let own: Vec<f32> = (0..rows * groups.max(1) * WIDTH)
             .map(|at| bf(unit(at as u64 ^ 0x99) * 0.4))
@@ -107,7 +111,7 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
             .map(|at| unit(at as u64 ^ 0x5151))
             .collect();
         let coeff = (groups > 0).then_some((own.as_slice(), groups));
-        let (want_y, want_state) = reference(&x, &weight, coeff, &state, &spans, channels);
+        let (conv, want_state) = reference(&x, &weight, coeff, &state, &spans, channels);
 
         let mut indptr = vec![0i32];
         let mut slots: Vec<u32> = Vec::new();
@@ -169,7 +173,8 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         let frame = device.frame().expect("frame");
         let sink = Sink::new(&device, &frame, &pipelines, &handles);
         if step {
-            ssm::short_conv(&sink, x_t, w_t, k_t, &pool, WIDTH as u32, y_t).expect("conv");
+            ssm::short_conv(&sink, x_t, w_t, k_t, &pool, WIDTH as u32, adds_input, y_t)
+                .expect("conv");
         } else {
             ssm::short_conv_chunked(
                 &sink,
@@ -181,6 +186,7 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
                 k_t,
                 &pool,
                 WIDTH as u32,
+                adds_input,
                 y_t,
                 None,
             )
@@ -192,12 +198,20 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
             got[y_bytes as usize..].iter().all(|&b| b == 0xa5),
             "write beyond the output"
         );
-        for (at, want) in want_y.iter().enumerate() {
+        let near = |a: f32, want: f32| {
+            (a - want).abs() <= 0.008 * want.abs() + if adds_input { 1e-3 } else { 1e-6 }
+        };
+        assert!(
+            adds_input || conv.iter().zip(&x).any(|(c, x)| !near(bf(c + x) - x, *c)),
+            "the sum less the input would pass too"
+        );
+        for (at, (conv, x)) in conv.iter().zip(&x).enumerate() {
+            let want = if adds_input { conv + x } else { *conv };
             let actual =
                 f32::from_bits(u32::from(u16::from_le_bytes([got[2 * at], got[2 * at + 1]])) << 16);
             assert!(
-                (actual - want).abs() <= 0.008 * want.abs() + 1e-3,
-                "{channels} channels, {spans:?}, groups {groups}, step {step}: row {} channel {}: {actual} vs {want}",
+                near(actual, want),
+                "{channels} channels, {spans:?}, groups {groups}, step {step}, adds input {adds_input}: row {} channel {}: {actual} vs {want}",
                 at / channels,
                 at % channels
             );

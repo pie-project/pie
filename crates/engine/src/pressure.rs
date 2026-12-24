@@ -353,7 +353,7 @@ pub fn macos_available_beside(level: u32, own: u64, total: u64) -> Option<f64> {
 /// total`; `None` with no total or more available than the total.
 #[must_use]
 pub fn windows_available(available: u64, total: u64) -> Option<f64> {
-    (total > 0 && available <= total).then(|| 1.0 - available as f64 / total as f64)
+    (total > 0 && available <= total).then_some(1.0 - available as f64 / total as f64)
 }
 
 #[cfg(windows)]

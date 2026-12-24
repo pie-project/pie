@@ -144,10 +144,16 @@ impl pie::inferlet::session::Host for ProcessCtx {
         &mut self,
         f: Resource<Frames>,
         format: ImageFormat,
+        sound: Option<Resource<Pcm>>,
         name: String,
     ) -> Result<Result<(), String>> {
         crate::inferlet::process::gate::residency_gate(self).await?;
-        let encoded = match self.ctx().table.get(&f)?.encode(format) {
+        let table = &self.ctx().table;
+        let sound = match &sound {
+            Some(pcm) => Some(table.get(pcm)?),
+            None => None,
+        };
+        let encoded = match table.get(&f)?.encode(format, sound) {
             Ok(bytes) => bytes,
             Err(e) => return Ok(Err(e)),
         };

@@ -1,5 +1,5 @@
 //! What every built-in worker policy does beside its own rows, where
-//! nothing else says so: the device-only cache ([`IdleCache`]) and the
+//! nothing else says so: the rows of idle cache ([`IdleCache`]) and the
 //! holds of seat-to-end ([`SeatToEnd`]). Neither sets the alarm: each says
 //! when it wants the next look, and a policy sets the earliest ([`wake`]).
 
@@ -15,8 +15,12 @@ pub fn wake(marks: impl IntoIterator<Item = Option<Mark>>) {
     }
 }
 
-/// The rows of the cache a process leaves when it exits: on the device and
-/// nowhere else, its decoded tail before its prompt.
+/// The rows of the cache a process leaves when it exits: its prompt on the
+/// device or, once that wants the room, on the host; its decoded tail on the
+/// device and nowhere else, and out of it before the prompt. A prompt that
+/// comes back from the host (a conversation's next turn, a shared preamble)
+/// costs a copy where it would cost a prefill, and the host's room is
+/// otherwise idle; a tail is seldom read again.
 #[derive(Default)]
 pub struct IdleCache {
     /// Processes that exited and may yet be retained: their prompt tokens,
@@ -46,12 +50,15 @@ impl IdleCache {
 
     /// The rows of `set`, whose first `prompt` tokens were its prompt.
     pub fn write(set: &WorkingSetId, prompt: Option<u32>) {
-        let mut keys = vec![(Prefix::all(set.as_str()), -1)];
+        let all = Prefix::all(set.as_str());
+        let mut keys = vec![(all.clone(), -1)];
+        retention::tiers::set(&all, &[Tier::Device]).ok();
         if let Some(prompt) = prompt.filter(|&p| p > 0) {
-            keys.push((Prefix::upto(set.as_str(), prompt), 0));
+            let prompt = Prefix::upto(set.as_str(), prompt);
+            retention::tiers::set(&prompt, &[Tier::Device, Tier::Host]).ok();
+            keys.push((prompt, 0));
         }
         retention::priority::set_list(&keys).ok();
-        retention::tiers::set(&Prefix::all(set.as_str()), &[Tier::Device]).ok();
     }
 
     /// Whether `process` exited and may yet be retained.

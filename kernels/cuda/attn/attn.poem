@@ -2191,7 +2191,7 @@ kernel(
     ],
 )
 
-# 9. attn.pool_boundary (`compressed/pool.cu` — decode & prefill)
+# 9. attn.pool_boundary (`compressed/pool.cu` — decode & prefill; `EXTRA_PTR` the fire's `request_of_token`, cut as `positions`)
 def _pool_boundary(call, dev):
     if call.dtype("boundary_pos") != dtype.i32 or call.dtype("boundary_req") != dtype.i32 or call.dtype("boundary_rope") != dtype.i32:
         return None
@@ -2207,6 +2207,7 @@ def _pool_boundary(call, dev):
             block = [128, 1, 1],
             args = [
                 IN("positions", offset = False),
+                EXTRA_PTR,
                 OUT("boundary_pos", offset = False),
                 OUT("boundary_req", offset = False),
                 OUT("boundary_rope", offset = False),
@@ -2225,6 +2226,7 @@ def _pool_boundary(call, dev):
         block = [128, 1, 1],
         args = [
             IN("positions", offset = False),
+            EXTRA_PTR,
             RAGGED_INDPTR(""),
             OUT("boundary_pos", offset = False),
             OUT("boundary_req", offset = False),

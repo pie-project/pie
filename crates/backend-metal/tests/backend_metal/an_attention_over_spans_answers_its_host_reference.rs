@@ -202,6 +202,7 @@ fn an_attention_over_spans_answers_its_host_reference() {
         (512usize, VoxelSegment::Clip),
         (384, VoxelSegment::Frames(1)),
         (96, VoxelSegment::Clip),
+        (1152, VoxelSegment::Clip),
     ] {
         let (q, k, v) = (
             vals(rows * channels, 3),
@@ -247,7 +248,8 @@ fn an_attention_over_spans_answers_its_host_reference() {
             frame.commit().unwrap();
             let fired = backend_metal::encode::record_fired(false);
             let file = ["attn/voxel.metal", "attn/ragged_mpp.metal"];
-            assert_eq!(fired, [file[usize::from(tuning.tensor_ops())]]);
+            let split = ragged::nax_split(tuning, channels as u32);
+            assert_eq!(fired, [file[usize::from(split.is_some())]]);
             let raw = handles
                 .read(handles.bind(&out, 0, out.bytes()).unwrap(), out.bytes())
                 .unwrap();

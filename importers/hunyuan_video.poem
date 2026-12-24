@@ -102,7 +102,6 @@ def checkpoints_of(c):
             reads.read(w.mlp.gate, lp + "mlp.gate_proj.weight")
             reads.read(w.mlp.up, lp + "mlp.up_proj.weight")
             reads.read(w.mlp.down, lp + "mlp.down_proj.weight")
-        reads.read(te.final_norm.w, mp + "norm.weight")
 
     def read_clip(reads, clip, p):
         reads.read(clip.embed, p + "text_model.embeddings.token_embedding.weight")

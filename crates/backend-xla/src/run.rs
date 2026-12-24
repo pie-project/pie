@@ -67,6 +67,8 @@ pub struct PatchBindings {
 pub struct PackingBindings {
     pub group_indptr: Tensor,
     pub lane_indptr: Tensor,
+    /// `poem_exec::fire::Packed::lane_bounds`, a pair a seat.
+    pub lane_bounds: Tensor,
     pub permutation: Tensor,
 }
 
@@ -968,6 +970,24 @@ impl<'c> Run<'c> {
                 "value {at} is a cache row; it resolves to a pool through `Run::pool`, \
                  never to a tensor"
             ),
+        }
+    }
+
+    /// Each seat's packed rows (`poem_exec::fire::Packed::lane_bounds`) of the
+    /// selection whose packed segments `csr` bounds; `None` where `csr` is no
+    /// selection's lane bounds.
+    pub(crate) fn lane_bounds(&self, csr: ValueId) -> Option<Tensor> {
+        match &self.values[csr.0 as usize].def {
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::LaneIndptr { select },
+                ..
+            }) => {
+                let key = poem_exec::fire::PackingKey::of(*select);
+                (self.fire.dit.packings.iter())
+                    .find(|(have, _)| *have == key)
+                    .map(|(_, tables)| tables.lane_bounds)
+            }
+            _ => None,
         }
     }
 

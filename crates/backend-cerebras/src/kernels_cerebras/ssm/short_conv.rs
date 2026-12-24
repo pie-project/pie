@@ -48,21 +48,33 @@ impl Kernel for ShortConv {
     }
 }
 
-/// The node's conv: (input, taps, taps a channel, output).
+/// The node's conv: (input, taps, taps a channel, output, whether its input is added back).
 fn conv(
     trace: &Trace,
     n: u32,
-) -> Option<(poem_ir::ValueId, poem_ir::ValueId, u32, poem_ir::ValueId)> {
+) -> Option<(
+    poem_ir::ValueId,
+    poem_ir::ValueId,
+    u32,
+    poem_ir::ValueId,
+    bool,
+)> {
     match &trace.nodes.get(n as usize)?.op {
         Operation::Ssm(Ssm::CausalConv1d {
             x,
             weight,
             conv_width,
-            epilogue: poem_ir::ConvOut::Residual,
+            epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
             y,
             coeff: None,
             ..
-        }) => Some((*x, *weight, *conv_width, *y)),
+        }) => Some((
+            *x,
+            *weight,
+            *conv_width,
+            *y,
+            *epilogue == poem_ir::ConvOut::Residual,
+        )),
         _ => None,
     }
 }
@@ -71,7 +83,7 @@ impl UnitKernel for ShortConv {
     /// A row's conv at the roots its input is at: a region step of one node.
     fn lower(&self, cx: &mut Lowering, at: u32) -> R<bool> {
         let r = cx.r;
-        let Some((x, _, taps, y)) = conv(r.trace, at) else {
+        let Some((x, _, taps, y, _)) = conv(r.trace, at) else {
             return Ok(false);
         };
         if taps < 2 {
@@ -120,7 +132,8 @@ impl RootKernel for ShortConv {
         rows: u32,
         decode: bool,
     ) -> R<Printed> {
-        let (_, _, taps, y) = conv(trace, chain.nodes[0]).ok_or("a short conv of no conv")?;
+        let (_, _, taps, y, adds_input) =
+            conv(trace, chain.nodes[0]).ok_or("a short conv of no conv")?;
         if place.params != [ParamAt::Row] {
             return Err("ssm.short_conv: its input is no row".into());
         }
@@ -148,7 +161,7 @@ impl RootKernel for ShortConv {
              var out0: [C]f32 align(16) = @zeros([C]f32);\n\
              const OUT0 = @get_dsd(mem1d_dsd, .{{ .tensor_access = |i|{{C}} -> out0[i] }});\n\
              var w = @zeros([C * {taps}]f32);\n\
-             const sc = @import_module(\"ops/sconv.csl\", .{{ .C = C, .T = {taps}, .SLOTS = {slots}, .ROWS = {rows}, .DECODE = {decode}, .w = &w, .rowp = rowp }});",
+             const sc = @import_module(\"ops/sconv.csl\", .{{ .C = C, .T = {taps}, .SLOTS = {slots}, .ROWS = {rows}, .DECODE = {decode}, .ADDS_INPUT = {adds_input}, .w = &w, .rowp = rowp }});",
             place.roots
         );
         if round {
@@ -179,7 +192,7 @@ impl RootKernel for ShortConv {
 
     /// Its taps: the chunk's channels', each a row of the taps (`[C][T]`, flat).
     fn arrays(&self, trace: &Trace, chain: &Chain, r: u32, c: u32) -> Vec<RootArray> {
-        let Some((_, weight, taps, _)) = conv(trace, chain.nodes[0]) else {
+        let Some((_, weight, taps, _, _)) = conv(trace, chain.nodes[0]) else {
             return Vec::new();
         };
         let width = chain.region.width;

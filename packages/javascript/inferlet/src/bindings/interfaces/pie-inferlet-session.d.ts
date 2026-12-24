@@ -52,13 +52,15 @@ export function give(name: string, h: Handle): void;
  * heap. A 121-frame clip is tens of megabytes; a guest that only wants
  * the client to have it should never hold it.
  * 
+ * `sound` is the clip's sound track, as `frames.encode` takes it.
+ * 
  * `name` is a suggested file name, carried beside the bytes to the
  * client (`pie run -o DIR` writes it there under this name). It is a
  * suggestion, not a path: the client sanitises it.
  *
  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
-export function sendFrames(f: Frames, format: ImageFormat, name: string): void;
+export function sendFrames(f: Frames, format: ImageFormat, sound: Pcm | undefined, name: string): void;
 /**
  * `send-frames` for audio. Same statute: the samples are encoded
  * host-side and streamed out, never materialized in linear memory.

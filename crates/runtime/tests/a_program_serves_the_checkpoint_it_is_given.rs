@@ -231,6 +231,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
                 .collect(),
             ),
             config: Vec::new(),
+            weights: None,
         },
     )
     .unwrap_or_else(|e| panic!("a program's deployment registers: {e:#}"));

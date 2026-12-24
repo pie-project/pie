@@ -118,3 +118,4 @@ template <typename T, int C_MAX, int SIMDS>
 instantiate_voxel_attention(bfloat16, bfloat, 256)
 instantiate_voxel_attention(bfloat16, bfloat, 512)
 instantiate_voxel_attention(bfloat16, bfloat, 1024)
+instantiate_voxel_attention(bfloat16, bfloat, 1152)

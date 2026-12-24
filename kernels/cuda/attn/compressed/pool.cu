@@ -66,6 +66,7 @@ __global__ void pool_gather(
 template <class T = i32>
 __global__ void pool_boundary_decode(
     const i32* __restrict__ positions,
+    const i32* __restrict__ req_of_token,
     i32* __restrict__ out_pos,
     i32* __restrict__ out_req,
     i32* __restrict__ out_rope,
@@ -76,16 +77,20 @@ __global__ void pool_boundary_decode(
     if (t >= n) return;
     const int p = positions[t];
 
-    const bool valid = (row_valid == nullptr) || (row_valid[t] != 0);
+    // A row's request is its lane in the fire, as the fire's table names
+    // it; a padded row (`row_valid` 0) closes nothing.
+    const int req = req_of_token[t];
+    const bool valid = req >= 0 && ((row_valid == nullptr) || (row_valid[t] != 0));
     const bool is_boundary = valid && (((p + 1) % ratio) == 0);
     out_pos[t] = is_boundary ? p : -1;
-    out_req[t] = t;
+    out_req[t] = req;
     out_rope[t] = is_boundary ? (p / ratio) * ratio : 0;
 }
 
 template <class T = i32>
 __global__ void pool_boundary_prefill(
     const i32* __restrict__ positions,
+    const i32* __restrict__ req_of_token,
     const u32* __restrict__ qo_indptr,
     i32* __restrict__ out_pos,
     i32* __restrict__ out_req,
@@ -110,22 +115,15 @@ __global__ void pool_boundary_prefill(
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     const int p = positions[t];
-    const bool owned = live > 0 && t < static_cast<int>(qo_indptr[live]);
+    // A row's request is its lane in the fire, as the fire's table names
+    // it, wherever the window starts; the window's indptr says only which
+    // rows a live lane owns.
+    const int req = req_of_token[t];
+    const bool owned = live > 0 && t < static_cast<int>(qo_indptr[live]) && req >= 0;
     const bool valid = owned && ((row_valid == nullptr) || (row_valid[t] != 0));
     const bool is_boundary = valid && (((p + 1) % ratio) == 0);
     out_pos[t] = is_boundary ? p : -1;
-
-    int lo = 0;
-    int hi = max(live, 1);
-    while (lo + 1 < hi) {
-        const int mid = lo + (hi - lo) / 2;
-        if (static_cast<int>(qo_indptr[mid]) <= t) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    out_req[t] = lo;
+    out_req[t] = req;
     out_rope[t] = is_boundary ? (p / ratio) * ratio : 0;
 }
 

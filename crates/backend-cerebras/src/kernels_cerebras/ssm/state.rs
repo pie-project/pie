@@ -73,7 +73,7 @@ impl UnitKernel for State {
         if matches!(
             &cx.r.trace.nodes[at as usize].op,
             Operation::Ssm(Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
                 ..
             })
         ) {

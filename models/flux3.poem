@@ -154,11 +154,16 @@ def denoiser(c):
 
         # The image at the step's timestep, the text and references at 0; a
         # flow map adds the timestep the step lands on to every mode's.
-        t = arm.input("timestep", dtype.f32, "lane", 1)
+        # Its release fills its bf16 timesteps with the sigma and multiplies
+        # them by 1000 in bf16, the timestep landed on alike:
+        # bf16(bf16(sigma) * 1000) (flux3/pipeline.py:118; sampling.py:20,
+        # 33-35; dit.py:37, 183).
+        bf16_milli = lambda x: ((x / 1000.0).cast(dtype.bf16).cast(dtype.f32) * 1000.0).cast(dtype.bf16).cast(dtype.f32)
+        t = bf16_milli(arm.input("timestep", dtype.f32, "lane", 1))
         t = merge([t.on(image), fill_like(t.on(~image), 0.0)])
         temb = s.t_embed(sinusoid(t, 256, 10000.0, True, 1.0))
         if s.t_target_embed != None:
-            lands = arm.input("target_timestep", dtype.f32, "lane", 1)
+            lands = bf16_milli(arm.input("target_timestep", dtype.f32, "lane", 1))
             temb = ops.elemwise.add(temb, s.t_target_embed(sinusoid(lands, 256, 10000.0, True, 1.0)))
         stemb = ops.elemwise.silu(temb)
 

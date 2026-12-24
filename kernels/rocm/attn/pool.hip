@@ -31,33 +31,40 @@ __device__ __forceinline__ long long pool_row(const i32* __restrict__ page_indic
 // --------------------------------------------------------- boundaries --
 
 // Token t closes a block when (p + 1) % ratio == 0: its boundary position
-// is p (−1 otherwise), its request t (one token a request in decode), its
-// entry's rope position the block's first token.
-template <class T = i32>
-__global__ void pool_boundary_decode(const i32* __restrict__ positions, i32* __restrict__ out_pos,
-                                     i32* __restrict__ out_req, i32* __restrict__ out_rope, int n, int ratio,
-                                     const u8* __restrict__ row_valid) {
+// is p (−1 otherwise), its request its lane in the fire as the fire's table
+// names it (`req_of_token`), wherever the window starts, its entry's rope
+// position the block's first token. A padded row (`row_valid` 0) closes
+// nothing.
+__device__ __forceinline__ void boundary_row(const i32* __restrict__ positions,
+                                             const i32* __restrict__ req_of_token, i32* __restrict__ out_pos,
+                                             i32* __restrict__ out_req, i32* __restrict__ out_rope, int n,
+                                             int ratio, const u8* __restrict__ row_valid) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     const int p = positions[t];
-    const bool boundary = (row_valid == nullptr || row_valid[t] != 0) && (p + 1) % ratio == 0;
+    const int req = req_of_token[t];
+    const bool boundary = req >= 0 && (row_valid == nullptr || row_valid[t] != 0) && (p + 1) % ratio == 0;
     out_pos[t] = boundary ? p : -1;
-    out_req[t] = t;
+    out_req[t] = req;
     out_rope[t] = boundary ? (p / ratio) * ratio : 0;
 }
 
 template <class T = i32>
-__global__ void pool_boundary_prefill(const i32* __restrict__ positions, const i32* __restrict__ qo_indptr,
+__global__ void pool_boundary_decode(const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
+                                     i32* __restrict__ out_pos, i32* __restrict__ out_req,
+                                     i32* __restrict__ out_rope, int n, int ratio,
+                                     const u8* __restrict__ row_valid) {
+    boundary_row(positions, req_of_token, out_pos, out_req, out_rope, n, ratio, row_valid);
+}
+
+// A prefill's rows as a decode's: no row's request is searched for in the
+// window's indptr.
+template <class T = i32>
+__global__ void pool_boundary_prefill(const i32* __restrict__ positions, const i32* __restrict__ req_of_token,
                                       i32* __restrict__ out_pos, i32* __restrict__ out_req,
-                                      i32* __restrict__ out_rope, int n, int num_requests, int ratio,
+                                      i32* __restrict__ out_rope, int n, int ratio,
                                       const u8* __restrict__ row_valid) {
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n) return;
-    const int p = positions[t];
-    const bool boundary = (row_valid == nullptr || row_valid[t] != 0) && (p + 1) % ratio == 0;
-    out_pos[t] = boundary ? p : -1;
-    out_req[t] = request_of(qo_indptr, num_requests, t);
-    out_rope[t] = boundary ? (p / ratio) * ratio : 0;
+    boundary_row(positions, req_of_token, out_pos, out_req, out_rope, n, ratio, row_valid);
 }
 
 // ------------------------------------------------------------- state --

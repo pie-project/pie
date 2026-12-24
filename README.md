@@ -55,6 +55,9 @@ ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
 pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt --driver chatml.wasm
 ```
 
+`--precision u4g64` imports its weights at 4 bits, each group as the model's
+`precisions(target)` states; the artifact is served as it is.
+
 ## Write an inferlet
 
 Greedy completion, one forward pass per token

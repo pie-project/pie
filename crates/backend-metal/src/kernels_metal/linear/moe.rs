@@ -1,5 +1,6 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
+use poem_ir::RouteGroups;
 
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
@@ -8,6 +9,7 @@ use crate::kernels_metal::tensor::{Bank, BankFormat, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
 
+const ROUTER_MAX_GROUPS: u32 = 64;
 const ROUTER_MAX_TOP_K: u32 = 32;
 
 const SELECT_GROUP: u32 = 128;
@@ -160,7 +162,10 @@ pub fn topk_softmax(
     weights: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "linear.moe_route";
-    let entry = dtype_dispatch!(OP, logits.dtype, { Bf16 => "router_topk_f32w_bfloat16" });
+    let entry = dtype_dispatch!(OP, logits.dtype, {
+        Bf16 => "router_topk_f32w_bfloat16",
+        F32 => "router_topk_f32w_float32",
+    });
     debug_assert_eq!(
         logits.width, experts,
         "the router's row is the expert count the statement states"
@@ -249,6 +254,8 @@ pub fn topk_sigmoid(
     )
 }
 
+/// Sigmoid top-k picked by the score plus `bias`, from the best groups of
+/// experts alone where `groups` limits it.
 #[allow(clippy::too_many_arguments)]
 pub fn topk_sigmoid_biased(
     ctx: &Ctx<'_>,
@@ -258,6 +265,7 @@ pub fn topk_sigmoid_biased(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<RouteGroups>,
     routes: Tensor,
     weights: Tensor,
 ) -> Result<(), Error> {
@@ -271,6 +279,24 @@ pub fn topk_sigmoid_biased(
         Dtype::F32,
         "`{OP}` reads an f32 correction bias"
     );
+    if let Some(g) = groups {
+        let size = experts.checked_div(g.count).unwrap_or(0);
+        if g.count > ROUTER_MAX_GROUPS
+            || size < 2
+            || size * g.count != experts
+            || g.kept.saturating_mul(size) < top_k
+        {
+            return Err(refuse(
+                OP,
+                format!(
+                    "{top_k} of {experts} experts from {} of {} groups: this router reads up to \
+                     {ROUTER_MAX_GROUPS} equal groups of two experts or more, those kept holding \
+                     the fan-out",
+                    g.kept, g.count
+                ),
+            ));
+        }
+    }
     let grid = ranked(OP, logits, experts, top_k, routes, weights)?;
     ctx.fire(
         Fire::at("linear/moe/route.metal", entry).apply(grid),
@@ -283,6 +309,8 @@ pub fn topk_sigmoid_biased(
             top_k.arg(),
             u32::from(renormalize).arg(),
             scaling.arg(),
+            groups.map_or(0, |g| g.count).arg(),
+            groups.map_or(0, |g| g.kept).arg(),
         ],
     )
 }
@@ -801,7 +829,7 @@ fn routed_point(
     biased: bool,
     slots: bool,
 ) -> Result<&'static str, Error> {
-    // NVFP4 and MXFP8 banks are read in place (no weight cache streams
+    // NVFP4, MXFP8 and block FP8 banks are read in place (no weight cache streams
     // them) and carry no expert bias.
     match bank.format() {
         Some(BankFormat::Nvfp4) if !biased && !slots => {
@@ -810,7 +838,10 @@ fn routed_point(
         Some(BankFormat::Mxfp8) if !biased && !slots => {
             return Ok("mxfp8_qmv_routed_bfloat16_gs_32_b_8");
         }
-        Some(format @ (BankFormat::Nvfp4 | BankFormat::Mxfp8)) => {
+        Some(BankFormat::TileFp8) if !biased && !slots => {
+            return Ok("tile_fp8_qmv_routed_bfloat16_gs_128_b_8");
+        }
+        Some(format @ (BankFormat::Nvfp4 | BankFormat::Mxfp8 | BankFormat::TileFp8)) => {
             return Err(refuse(
                 op,
                 format!(
@@ -861,7 +892,7 @@ fn routed_point(
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \
                  instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}}, \
-                 mxfp4/32/4, nvfp4/16/4 and mxfp8/32/8 only",
+                 mxfp4/32/4, nvfp4/16/4, mxfp8/32/8 and block FP8 only",
                 if affine { "affine" } else { "symmetric" }
             ),
         )),
@@ -913,7 +944,7 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
                 op,
                 format!(
                     "the bank's {:?} scales a {}-code group at {} bits name no format a routed \
-                     kernel reads (affine, MXFP4, NVFP4 or MXFP8)",
+                     kernel reads (affine, MXFP4, NVFP4, MXFP8 or block FP8)",
                     bank.scales.dtype, bank.group, bank.bits
                 ),
             ));
@@ -1065,7 +1096,7 @@ fn mpp_point(
     fits.then_some((m, n, simdgroups))
 }
 
-/// The MPP point of a routed block-format (MXFP4, NVFP4 or MXFP8) matmul, as `(format, row
+/// The MPP point of a routed block-format (MXFP4, NVFP4, MXFP8 or block FP8) matmul, as `(format, row
 /// tile, column tile, simdgroups)`, `format` the kernel's `FMT`: the codes are decoded into
 /// threadgroup bfloat a 64-wide slice at a time, so a row tile is the sorted tile, inside one
 /// expert's rows. A 16-row tile takes it too: over a decode wave of distinct prompts on
@@ -1083,6 +1114,7 @@ fn block_mpp_point(
         BankFormat::Mxfp4 => 1,
         BankFormat::Nvfp4 => 2,
         BankFormat::Mxfp8 => 3,
+        BankFormat::TileFp8 => 4,
     };
     // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row (of
     // codes, or of their bytes).
@@ -1103,7 +1135,7 @@ const NAX_COLUMNS: u32 = 64;
 
 /// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
 /// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
-/// bank, of an NVFP4 bank or of an MXFP8 one, either with or without an expert bias.
+/// bank, of an NVFP4, an MXFP8 or a block FP8 one, either with or without an expert bias.
 fn nax_point(
     x: Tensor,
     bank: Bank,
@@ -1122,7 +1154,7 @@ fn nax_point(
         && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
     let block = matches!(
         bank.format(),
-        Some(BankFormat::Mxfp4 | BankFormat::Nvfp4 | BankFormat::Mxfp8)
+        Some(BankFormat::Mxfp4 | BankFormat::Nvfp4 | BankFormat::Mxfp8 | BankFormat::TileFp8)
     );
     let fits = tuning.moe_nax()
         && whole
@@ -1387,6 +1419,7 @@ pub fn matmul_select_batched(
             Some(BankFormat::Mxfp4) => 1,
             Some(BankFormat::Nvfp4) => 2,
             Some(BankFormat::Mxfp8) => 3,
+            Some(BankFormat::TileFp8) => 4,
             None => unreachable!("`nax_point` takes a bank of a format the kernel reads"),
         };
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(

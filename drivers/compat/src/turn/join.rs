@@ -58,7 +58,7 @@ mod tests {
                 n * 10
             }
         };
-        let mut all = Box::pin(join_all([work(1), work(2), work(3)]));
+        let mut all = std::pin::pin!(join_all([work(1), work(2), work(3)]));
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(all.as_mut().poll(&mut cx), Poll::Pending);
         assert_eq!(all.as_mut().poll(&mut cx), Poll::Ready(vec![10, 20, 30]));

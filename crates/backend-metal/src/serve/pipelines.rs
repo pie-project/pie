@@ -290,10 +290,13 @@ impl Shell {
     pub fn warm_pipelines_over(&mut self, steps: &engine::StepShapes) -> Result<(u32, u64)> {
         use engine::frame::Shell as FrameShell;
         let before = self.pipelines.compiled();
-        // One lane on seat 0: a fire's matmul tiles follow its rows, its
-        // attention one row a lane (a one-row lane reaches the decode form),
-        // its lm_head the rows it reads out; no key turns on how many lanes
-        // or seats carry them, so the walk backs one seat run.
+        // As few lanes as hold a fire's rows, from seat 0: a fire's matmul
+        // tiles follow its rows, its attention one row a lane (a one-row
+        // lane reaches the decode form), its lm_head the rows it reads out.
+        // A lane holds the context at most, so a fire wider than it is
+        // several lanes'. What a program computes once a lane (a pooled
+        // row, its norm) follows the lanes alone: each lane count is walked
+        // beside the shapes, two rows a lane.
         let context = self.paging().context().max(1);
         let standing = self.rung;
         self.warming = true;
@@ -451,9 +454,11 @@ impl Shell {
             }
         };
         // What the walk fires, each once: (rung, prompt rows, rows read
-        // out, form, verb), a prompt of one row the decode forms.
+        // out, the fewest lanes, form, verb), a prompt of one row the decode
+        // forms.
         #[allow(clippy::type_complexity)]
         let mut fired: std::collections::HashSet<(
+            u32,
             u32,
             u32,
             u32,
@@ -461,7 +466,7 @@ impl Shell {
             usize,
         )> = std::collections::HashSet::new();
         #[allow(clippy::type_complexity)]
-        let mut plan: Vec<(u32, u32, u32, (bool, bool, usize), usize)> = Vec::new();
+        let mut plan: Vec<(u32, u32, u32, u32, (bool, bool, usize), usize)> = Vec::new();
         for shape in &steps.shapes {
             // The arena's rung the shape runs at: its own, or the
             // narrowest past it (a lattice's last rung is one fire's tokens).
@@ -475,7 +480,10 @@ impl Shell {
                 self.ane.is_none() || rung < 32 || rung.is_multiple_of(32),
                 "a rung of {rung} rows leaves a split's tail no whole tile"
             );
-            let top = rung.min(self.budgets.tokens.max_tokens).min(context).max(1);
+            let top = rung
+                .min(self.budgets.tokens.max_tokens)
+                .min(context.saturating_mul(self.budgets.tokens.max_lanes.max(1)))
+                .max(1);
             let mut fires: Vec<(u32, u32)> = Vec::new();
             // A step's rows: one (the decode forms), and as a prompt each
             // band start inside its rows, each unrolled few-rows matmul's top
@@ -512,11 +520,37 @@ impl Shell {
                         continue;
                     }
                     for verb in verbs_of(shape.treatment) {
-                        let key = (rung, rows, reads, form, verb);
+                        let key = (rung, rows, reads, 1, form, verb);
                         if fired.insert(key) {
                             plan.push(key);
                         }
                     }
+                }
+            }
+        }
+        let seats = engine::shapes::Span {
+            lo: 2,
+            hi: self
+                .budgets
+                .tokens
+                .max_lanes
+                .min(self.budgets.tokens.max_tokens / 2),
+        };
+        let treatments: std::collections::BTreeSet<usize> = steps
+            .shapes
+            .iter()
+            .flat_map(|shape| verbs_of(shape.treatment))
+            .collect();
+        for lanes in inside(seats, &[2, 4, 8]) {
+            let Some(rung) = rungs.iter().copied().find(|&r| r >= 2 * lanes) else {
+                continue;
+            };
+            for &form in &forms {
+                if form.1 && !octaves.contains(&rung) || self.fed(word(2, form)) {
+                    continue;
+                }
+                for &verb in &treatments {
+                    plan.push((rung, 2 * lanes, lanes, lanes, form, verb));
                 }
             }
         }
@@ -565,11 +599,18 @@ impl Shell {
         let mut shapes = Vec::new();
         let walked = (|| -> Result<u32> {
             let mut fires = 0u32;
-            for (rung, rows, reads, form, verb) in plan {
+            for (rung, rows, reads, lanes, form, verb) in plan {
                 let (drafts, _, _) = form;
                 let (verb, held) = (&verbs[verb].0, verbs[verb].1);
-                let rows = rows.min(context.saturating_sub(held)).max(1);
+                let most = context.saturating_sub(held).max(1);
+                let rows = rows
+                    .min(most.saturating_mul(self.budgets.tokens.max_lanes.max(1)))
+                    .max(1);
                 let reads = reads.min(rows).min(readouts).max(1);
+                let lanes = rows.div_ceil(most).max(lanes);
+                // Lane `at`'s part of `total` rows, spread evenly: never more
+                // rows read out than the lane holds.
+                let part = |total: u32, at: u32| total / lanes + u32::from(at < total % lanes);
                 // A draft head takes a token and its trunk logits at each
                 // position. The speculative pass reads every row.
                 if drafts && reads != rows {
@@ -579,22 +620,33 @@ impl Shell {
                     self.set_rung(self.rung, rung)?;
                 }
                 let tokens = vec![0u32; rows as usize];
-                let tail: Vec<u32> = (rows - reads..rows).collect();
-                let lane = [Seated {
-                    replay_stated: None,
-                    held: Some(held),
-                    rs: verb,
-                    refs: true,
-                    pages: &kv_pages,
-                    record: (!record.is_empty()).then_some(&record[..]),
-                    windows: &windows,
-                    readout: (reads > 1).then_some(&tail[..]),
-                    ..Seated::of(Lane {
-                        slot: 0,
-                        word: word(rows, form),
-                        tokens: &tokens,
+                let tails: Vec<Vec<u32>> = (0..lanes)
+                    .map(|at| {
+                        let held = part(rows, at);
+                        (held - part(reads, at).max(1)..held).collect()
                     })
-                }];
+                    .collect();
+                let lane: Vec<Seated<'_>> = (0..lanes)
+                    .zip(&tails)
+                    .map(|(at, tail)| {
+                        let rows = part(rows, at);
+                        Seated {
+                            replay_stated: None,
+                            held: Some(held),
+                            rs: verb,
+                            refs: true,
+                            pages: &kv_pages,
+                            record: (!record.is_empty()).then_some(&record[..]),
+                            windows: &windows,
+                            readout: (tail.len() > 1).then_some(&tail[..]),
+                            ..Seated::of(Lane {
+                                slot: at,
+                                word: word(rows, form),
+                                tokens: &tokens[..rows as usize],
+                            })
+                        }
+                    })
+                    .collect();
                 // Each dropped fire's command buffer goes back with its own
                 // pool: left to the thread's, a walk of more fires than the
                 // queue holds command buffers blocks making the next one.
@@ -618,7 +670,6 @@ impl Shell {
                     }
                     Ok(())
                 });
-                self.frozen_ahead.clear();
                 // A dry fire is never enqueued, which rewinds a fire's
                 // handles: the next binds its own from where the load
                 // sealed them, so the walk holds one fire's handles, not
@@ -699,7 +750,6 @@ impl Shell {
                     }
                     Ok(())
                 });
-                self.frozen_ahead.clear();
                 // A dry fire is never enqueued, which rewinds a fire's
                 // handles: the next binds its own from where the load
                 // sealed them, so the walk holds one fire's handles, not
@@ -711,7 +761,6 @@ impl Shell {
             Ok(fires)
         })();
         self.warming = false;
-        self.frozen_ahead.clear();
         let pictured = crate::kernels_metal::linear::gemm::record_shapes(false);
         let covered = crate::kernels_metal::linear::qmm::cover_rows(false);
         tracing::debug!(
@@ -725,6 +774,19 @@ impl Shell {
             self.set_rung(self.rung, standing)?;
         } else {
             self.rehost(self.arena.current());
+        }
+        // The walk's lanes state no attention mask; a request's may.
+        for node in &self.trace.nodes {
+            if let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+                head_dim,
+                mask: poem_ir::RaggedMask::Stated,
+                ..
+            }) = &node.op
+            {
+                let fire =
+                    crate::kernels_metal::attn::ragged::masked_kernel(&self.tuning, *head_dim)?;
+                self.pipelines.warm(&self.device, fire)?;
+            }
         }
         // Build the plain kernels the image fires' shapes route to at every row count.
         for &(columns, contraction, out, most) in &pictured {

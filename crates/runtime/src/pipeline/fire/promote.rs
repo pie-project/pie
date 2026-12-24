@@ -583,6 +583,95 @@ pub(super) fn supply(
     }
 }
 
+/// Takes room for what a keyed pass is about to map in and was set aside
+/// without any, on an engine whose shards keep their own tiers: asked of the
+/// planner as any fire's is, nothing held while it waits. The run is held
+/// from then until it is mapped ([`hold_cached`] pins it on the shard).
+/// `None` where nothing of it is set aside.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn take_up<C: FireContext>(
+    ctx: &mut C,
+    stores: &crate::store::registry::Stores,
+    ws: &KvWorkingSet,
+    full: &crate::engine::FireRequest,
+    slots: &[crate::store::kv::hash::Hash256],
+    attach: Attach,
+    folds: u64,
+    pipeline_id: uuid::Uuid,
+) -> Result<Option<Promoted>, String> {
+    let held = u64::from(full.lanes[0].kv.held);
+    if slots.is_empty() || (held != 0 && matches!(attach, Attach::Checkpoint(_))) {
+        return Ok(None);
+    }
+    let page = u64::from(stores.kv_page_size.max(1));
+    let limit = (held + slots.len() as u64 - 1) / page;
+    let keys = if held == 0 {
+        crate::store::kv::KvStore::fresh_page_keys(slots, stores.kv_page_size)
+    } else {
+        let keys = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+            kv.page_keys(ws.id, held, slots, stores.kv_page_size)
+        });
+        match keys.map_err(|error| error.to_string())? {
+            Some(keys) => keys,
+            None => return Ok(None),
+        }
+    };
+    let locked = |f: &mut dyn FnMut(&mut crate::store::kv::KvStore)| {
+        crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| f(kv));
+    };
+    let (mut run, mut below) = (Vec::new(), 0);
+    locked(&mut |kv| {
+        run = kv.cached_run_any_tier(&keys);
+        run.truncate(limit as usize);
+        below = kv.below_device(&run);
+    });
+    // A hybrid resumes from a checkpoint alone, and maps no page past it.
+    let mut rs = Default::default();
+    if matches!(attach, Attach::Checkpoint(_)) {
+        let store = stores.rs.lock().unwrap();
+        let reach = run.len().min((folds / page) as usize);
+        let at = (1..=reach)
+            .rev()
+            .find(|&pages| store.keeps_checkpoint(&keys[pages - 1]));
+        run.truncate(at.unwrap_or(0));
+        rs = at.map_or_else(Default::default, |at| store.aside_units(&keys[at - 1]));
+        drop(store);
+        locked(&mut |kv| below = kv.below_device(&run));
+    }
+    let demand = crate::planner::Demand {
+        kv_pages: u32::try_from(below).unwrap_or(u32::MAX),
+        rs,
+    };
+    if run.is_empty() || demand.is_zero() {
+        return Ok(None);
+    }
+    let granted = acquire_grant(ctx, pipeline_id, demand, || Ok(vec![demand])).await?;
+    let Some(mut grant) = granted else {
+        return Ok(None);
+    };
+    let Ok(lease) = ws.fire_lease() else {
+        return Ok(None);
+    };
+    let mut taken = Ok(None);
+    locked(&mut |kv| taken = kv.take_up(&run, grant.lend_kv()));
+    let Some(pin) = taken.map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    let promoted = Promoted {
+        pages: below as u64,
+        stores: stores.clone(),
+        pin: Some(pin),
+        _lease: lease,
+    };
+    if matches!(attach, Attach::Checkpoint(_)) {
+        let mut store = stores.rs.lock().unwrap();
+        if !store.take_up(&keys[run.len() - 1], grant.lend_rs()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(promoted))
+}
+
 /// Runs under a fire lease, so its own process is not suspended under it; the
 /// run stays held until mapped in.
 pub(super) async fn promote<C: FireContext>(
@@ -743,7 +832,7 @@ impl Drop for Promoted {
     fn drop(&mut self) {
         if let Some(pin) = self.pin.take() {
             crate::store::registry::with_kv_lock(&self.stores.kv, "host-other", |kv| {
-                kv.release_reader(pin);
+                kv.put_down(pin);
             });
         }
     }

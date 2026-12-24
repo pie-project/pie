@@ -199,7 +199,15 @@ pub(crate) static OPS: &[Op] = &[
     Op {
         module: "ssm",
         name: "causal_conv1d",
-        params: &["x", "weight", "state", "conv_width", "bias", "residual"],
+        params: &[
+            "x",
+            "weight",
+            "state",
+            "conv_width",
+            "bias",
+            "residual",
+            "plain",
+        ],
         call: |a, heap| {
             let x: Value = a.next()?;
             let weight: Weight = a.next()?;
@@ -207,14 +215,19 @@ pub(crate) static OPS: &[Op] = &[
             let conv_width: u32 = a.next()?;
             let bias: Option<Weight> = a.next()?;
             let residual: Option<bool> = a.next()?;
-            let epilogue = if residual.unwrap_or(false) {
-                poem_ir::ConvOut::Residual
-            } else {
-                poem_ir::ConvOut::Silu
-            };
+            let plain: Option<bool> = a.next()?;
             result(
                 heap,
                 dsl("ssm.causal_conv1d", || {
+                    let epilogue = match (residual.unwrap_or(false), plain.unwrap_or(false)) {
+                        (false, false) => poem_ir::ConvOut::Silu,
+                        (true, false) => poem_ir::ConvOut::Residual,
+                        (false, true) => poem_ir::ConvOut::Plain,
+                        (true, true) => panic!(
+                            "a conv lands with its input added back (`residual`) or alone \
+                             (`plain`), not both"
+                        ),
+                    };
                     ops::ssm::causal_conv1d_epilogue(
                         &x,
                         &weight,

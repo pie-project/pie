@@ -197,6 +197,17 @@ def wav2vec2(c):
     }
     if c.has_ctc_head:
         meta["ctc"] = {"blank": c.blank, "spell": c.spell}
+    elif c.rel_buckets == 0:
+        # Its answer is its encoder's: a row of `hidden` a frame of the stem's.
+        # Not stated of a bucketed bias: the release gates that by each query,
+        # which this program does not, so its rows are not the release's.
+        meta["features"] = {
+            "medium": "sound",
+            "steps": [
+                {"reading": "audio.conv", "input": "audio", "output": "features"},
+                {"reading": "encode", "input": "features", "output": "hidden"},
+            ],
+        }
     return program(s, forward, precisions = precisions, meta = meta)
 
 # The character vocabulary (`vocab.json`) of the English CTC heads, by id:

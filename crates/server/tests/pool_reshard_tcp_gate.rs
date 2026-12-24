@@ -150,6 +150,7 @@ async fn hybrid_pd_recurrent_and_windowed_boundary_snapshot_attaches_over_peer_l
         async fn hello(self, _: tarpc::context::Context, _: Hello) -> Result<Hello, String> {
             Ok(Hello {
                 worker: WorkerId(10),
+                build: String::new(),
                 class: None,
                 format: None,
                 identity: None,

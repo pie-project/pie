@@ -27,7 +27,8 @@ pub struct LaneRecord {
     pub sample_output_channel_mask: u64,
     pub row_valid: u64,
     pub row_valid_offset: u32,
-    pub reserved0: u32,
+    /// 1 where the readout plane at `logits_base` is f32 (0: bf16).
+    pub logits_f32: u32,
     pub attn_score_base: u64,
     pub attn_score_row_stride: u32,
     pub reserved1: u32,

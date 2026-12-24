@@ -2,10 +2,11 @@
 //! reference: the decode step, the chunked walk (an empty request among
 //! them) and the committed window (replayed rows, a partial commit, a lane
 //! with no slot), at dilations 1 and 2. Both the SiLU'd rows and the rolled
-//! history are compared.
+//! history are compared; at dilation 1 the step and the walk land a short
+//! conv too, its input added back and alone.
 
 use backend_gpu::kernels_slang::Tensor;
-use poem_ir::Dtype;
+use poem_ir::{ConvOut, Dtype};
 
 use crate::gpu::{CSR_AT, Gpu, Out, csr_at, landed, lane_cuts, noise, row_cuts};
 
@@ -17,9 +18,17 @@ fn silu(z: f64) -> f64 {
     z / (1.0 + (-z).exp())
 }
 
-/// Rows `xs` convolved over the history `past` (`hist` rows of `C`): the
-/// outputs, and the history as of row `keep` (unchanged when `keep == 0`).
-fn walk(past: &[f64], xs: &[f64], w: &[f64], dil: usize, keep: usize) -> (Vec<f64>, Vec<f64>) {
+/// Rows `xs` convolved over the history `past` (`hist` rows of `C`), each
+/// landed by `out`: the outputs, and the history as of row `keep` (unchanged
+/// when `keep == 0`).
+fn walk(
+    past: &[f64],
+    xs: &[f64],
+    w: &[f64],
+    dil: usize,
+    keep: usize,
+    out: ConvOut,
+) -> (Vec<f64>, Vec<f64>) {
     let hist = (W - 1) * dil + 1;
     let span = xs.len() / C;
     let tap = |src: isize, c: usize| {
@@ -35,7 +44,11 @@ fn walk(past: &[f64], xs: &[f64], w: &[f64], dil: usize, keep: usize) -> (Vec<f6
             let acc: f64 = (0..W)
                 .map(|k| tap(t as isize - ((W - 1 - k) * dil) as isize, c) * w[c * W + k])
                 .sum();
-            y[t * C + c] = silu(acc);
+            y[t * C + c] = match out {
+                ConvOut::Silu => silu(acc),
+                ConvOut::Residual => acc + xs[t * C + c],
+                ConvOut::Plain => acc,
+            };
         }
     }
     let mut kept = past.to_vec();
@@ -80,105 +93,125 @@ fn the_conv1d_answers_the_reference() {
             }
         };
 
-        // The decode step: two rows on slots 2 and 0.
-        let slot_of = [2u32, 0];
-        let (xb, xr) = gpu.up(&noise(10 + dil as u64, 2 * C));
-        let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
-        let sb = gpu.up_u32(&slot_of);
-        let mut want_y = vec![0.0; 2 * C];
-        let mut want_s = bank64.clone();
-        for (r, &s) in slot_of.iter().enumerate() {
-            let s = s as usize;
-            let (y, kept) = walk(&bank64[s * slab..][..slab], &xr[r * C..][..C], &wr, dil, 1);
-            want_y[r * C..][..C].copy_from_slice(&y);
-            want_s[s * slab..][..slab].copy_from_slice(&kept);
-        }
-        let x = t(xb, 2, C, Dtype::Bf16);
-        for spans in row_cuts(2) {
-            landed(
-                &mut gpu,
-                &format!("conv1d step, dilation {dil}, {} window(s)", spans.len()),
-                &fresh(2),
-                &[want_y.clone(), want_s.clone()],
-                &|g, o| {
-                    g.run(|c| {
-                        for &span in &spans {
-                            backend_gpu::kernels_slang::ssm::conv1d::conv1d(
-                                c,
-                                x,
-                                wt,
-                                &pool(o[1].0, sb, 2),
-                                W as u32,
-                                dil as u32,
-                                t(o[0].0, 2, C, Dtype::Bf16),
-                                span,
-                            )?;
-                        }
-                        Ok(())
-                    })
-                },
-            );
-        }
-
-        // The chunked walk: requests of 3, 0 and 4 rows on slots 1 and 2.
-        let indptr = [0i32, 3, 3, 7];
-        let rows = 7;
-        let slot_rows = [1u32, 1, 1, 2, 2, 2, 2];
-        let (xb, xr) = gpu.up(&noise(20 + dil as u64, rows * C));
-        let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
-        let sb = gpu.up_u32(&slot_rows);
-        let mut want_y = vec![0.0; rows * C];
-        let mut want_s = bank64.clone();
-        for r in 0..3 {
-            let (b, e) = (indptr[r] as usize, indptr[r + 1] as usize);
-            if e == b {
-                continue;
+        let outs: &[ConvOut] = if dil == 1 {
+            &[ConvOut::Silu, ConvOut::Residual, ConvOut::Plain]
+        } else {
+            &[ConvOut::Silu]
+        };
+        for &out in outs {
+            // The decode step: two rows on slots 2 and 0.
+            let slot_of = [2u32, 0];
+            let (xb, xr) = gpu.up(&noise(10 + dil as u64, 2 * C));
+            let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+            let sb = gpu.up_u32(&slot_of);
+            let mut want_y = vec![0.0; 2 * C];
+            let mut want_s = bank64.clone();
+            for (r, &s) in slot_of.iter().enumerate() {
+                let s = s as usize;
+                let (y, kept) = walk(
+                    &bank64[s * slab..][..slab],
+                    &xr[r * C..][..C],
+                    &wr,
+                    dil,
+                    1,
+                    out,
+                );
+                want_y[r * C..][..C].copy_from_slice(&y);
+                want_s[s * slab..][..slab].copy_from_slice(&kept);
             }
-            let s = slot_rows[b] as usize;
-            let (y, kept) = walk(
-                &bank64[s * slab..][..slab],
-                &xr[b * C..e * C],
-                &wr,
-                dil,
-                e - b,
-            );
-            want_y[b * C..e * C].copy_from_slice(&y);
-            want_s[s * slab..][..slab].copy_from_slice(&kept);
-        }
-        let x = t(xb, rows, C, Dtype::Bf16);
-        for at in CSR_AT {
-            for cuts in lane_cuts(&indptr) {
-                let windows: Vec<_> = cuts
-                    .iter()
-                    .map(|(row0, csr)| (*row0, csr_at(&mut gpu, csr, at)))
-                    .collect();
+            let x = t(xb, 2, C, Dtype::Bf16);
+            for spans in row_cuts(2) {
                 landed(
                     &mut gpu,
                     &format!(
-                        "conv1d chunked, dilation {dil}, csr at {at}, {} window(s)",
-                        windows.len()
+                        "conv1d step {out:?}, dilation {dil}, {} window(s)",
+                        spans.len()
                     ),
-                    &fresh(rows),
+                    &fresh(2),
                     &[want_y.clone(), want_s.clone()],
                     &|g, o| {
                         g.run(|c| {
-                            for &(row0, csr) in &windows {
-                                backend_gpu::kernels_slang::ssm::conv1d::conv1d_chunked(
+                            for &span in &spans {
+                                backend_gpu::kernels_slang::ssm::conv1d::conv1d(
                                     c,
                                     x,
-                                    csr,
                                     wt,
-                                    &pool(o[1].0, sb, rows),
+                                    &pool(o[1].0, sb, 2),
                                     W as u32,
                                     dil as u32,
-                                    t(o[0].0, rows, C, Dtype::Bf16),
-                                    row0,
+                                    out,
+                                    t(o[0].0, 2, C, Dtype::Bf16),
+                                    span,
                                 )?;
                             }
                             Ok(())
                         })
                     },
                 );
+            }
+
+            // The chunked walk: requests of 3, 0 and 4 rows on slots 1 and 2.
+            let indptr = [0i32, 3, 3, 7];
+            let rows = 7;
+            let slot_rows = [1u32, 1, 1, 2, 2, 2, 2];
+            let (xb, xr) = gpu.up(&noise(20 + dil as u64, rows * C));
+            let xr: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
+            let sb = gpu.up_u32(&slot_rows);
+            let mut want_y = vec![0.0; rows * C];
+            let mut want_s = bank64.clone();
+            for r in 0..3 {
+                let (b, e) = (indptr[r] as usize, indptr[r + 1] as usize);
+                if e == b {
+                    continue;
+                }
+                let s = slot_rows[b] as usize;
+                let (y, kept) = walk(
+                    &bank64[s * slab..][..slab],
+                    &xr[b * C..e * C],
+                    &wr,
+                    dil,
+                    e - b,
+                    out,
+                );
+                want_y[b * C..e * C].copy_from_slice(&y);
+                want_s[s * slab..][..slab].copy_from_slice(&kept);
+            }
+            let x = t(xb, rows, C, Dtype::Bf16);
+            for at in CSR_AT {
+                for cuts in lane_cuts(&indptr) {
+                    let windows: Vec<_> = cuts
+                        .iter()
+                        .map(|(row0, csr)| (*row0, csr_at(&mut gpu, csr, at)))
+                        .collect();
+                    landed(
+                        &mut gpu,
+                        &format!(
+                            "conv1d chunked {out:?}, dilation {dil}, csr at {at}, {} window(s)",
+                            windows.len()
+                        ),
+                        &fresh(rows),
+                        &[want_y.clone(), want_s.clone()],
+                        &|g, o| {
+                            g.run(|c| {
+                                for &(row0, csr) in &windows {
+                                    backend_gpu::kernels_slang::ssm::conv1d::conv1d_chunked(
+                                        c,
+                                        x,
+                                        csr,
+                                        wt,
+                                        &pool(o[1].0, sb, rows),
+                                        W as u32,
+                                        dil as u32,
+                                        out,
+                                        t(o[0].0, rows, C, Dtype::Bf16),
+                                        row0,
+                                    )?;
+                                }
+                                Ok(())
+                            })
+                        },
+                    );
+                }
             }
         }
 
@@ -209,6 +242,7 @@ fn the_conv1d_answers_the_reference() {
                     &wr,
                     dil,
                     keep,
+                    ConvOut::Silu,
                 );
                 want_y[begin * C..(begin + span) * C].copy_from_slice(&y);
                 want_s[s * slab..][..slab].copy_from_slice(&kept);

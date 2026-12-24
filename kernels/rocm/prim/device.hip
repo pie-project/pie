@@ -153,6 +153,11 @@ struct Window {
     __device__ __forceinline__ long long plane(long long row, int per = 1) const {
         return w == nullptr ? row : row + static_cast<long long>(w[1]) * per;
     }
+    // The fire's lane the launch's lane `lane` is: a staged launch's
+    // lanes stand `w[3]` lanes in.
+    __device__ __forceinline__ int lane(int lane) const {
+        return w == nullptr ? lane : lane + static_cast<int>(w[3]);
+    }
     // The launch's live lane count, capped at `stated`.
     __device__ __forceinline__ int lanes(int stated) const {
         return w == nullptr ? stated : min(stated, static_cast<int>(w[2]));

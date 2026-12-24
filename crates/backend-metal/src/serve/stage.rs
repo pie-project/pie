@@ -1890,6 +1890,7 @@ impl Shell {
             .map(|packed| crate::inputs::PackingFire {
                 group_indptr: &packed.group_indptr,
                 lane_indptr: &packed.lane_indptr,
+                lane_bounds: &packed.lane_bounds,
                 permutation: &packed.permutation,
             })
             .collect();
@@ -2020,8 +2021,11 @@ impl Shell {
             let reader = inputs.beam_fault_reader(beam_records.lanes)?;
             (staged, Some((reader, beam_faults)))
         };
-        let group_masks = self.inputs[self.arena.current()][arm]
-            .stage_group_masks(&self.handles, &group_masks)?;
+        let group_masks = self.inputs[self.arena.current()][arm].stage_group_masks(
+            lane_count,
+            &self.handles,
+            &group_masks,
+        )?;
 
         let fire = FireRows {
             tokens: u64::from(rows),
@@ -4026,7 +4030,8 @@ impl Shell {
             let to = n.map_or(*folded, |n| {
                 folded.saturating_add(n).min(first.saturating_add(row.rows))
             });
-            if beam_fold_to.is_none() && to > *folded {
+            // A walked fire freezes nothing: its lanes name one record.
+            if beam_fold_to.is_none() && to > *folded && !self.warming {
                 self.frozen_ahead.insert(key, to);
             }
         }

@@ -14,7 +14,7 @@ use dtype::Dtype;
 
 use crate::lower::stablehlo::check::elem_of;
 use crate::lower::stablehlo::error::{Error, refuse};
-use crate::lower::stablehlo::hlo::{Cmp, Elem, Func, Val};
+use crate::lower::stablehlo::hlo::{Cmp, Combine, Elem, Fold, Func, Val};
 use crate::lower::stablehlo::tensor::{Bank, Landing, Operand, Stored};
 
 /// The index a best-of reduction carries for "nothing picked yet".
@@ -978,6 +978,79 @@ pub fn pool_rows(f: &mut Func, x: Operand, side: u32, y: Landing) -> Result<Val,
     let s = f.reduce(v, &[1], crate::lower::stablehlo::hlo::Fold::Sum)?;
     let s = f.scale(s, f64::from(1.0 / block as f32))?;
     Ok(s)
+}
+
+/// One f32 row a lane of `x`'s rows, those the i32 `bounds` (`[lanes, 2]`)
+/// states for its seat, `[first, end)`: the first, the last or their mean;
+/// zeros for a lane of none.
+pub fn segment_pool(
+    f: &mut Func,
+    x: Operand,
+    bounds: Operand,
+    pooling: poem_ir::Pooling,
+    y: Landing,
+) -> Result<Val, Error> {
+    const OP: &str = "gather.segment_pool";
+    if bounds.width != 2 || y.width != x.width || y.rows > bounds.rows || x.rows == 0 {
+        return Err(refuse(
+            OP,
+            format!(
+                "a pair of bounds a lane and as many columns as the rows it pools, and these are \
+                 {}x{} bounds, {}x{} rows and {}x{} pooled",
+                bounds.rows, bounds.width, x.rows, x.width, y.rows, y.width
+            ),
+        ));
+    }
+    let (lanes, rows, width) = (i64::from(y.rows), i64::from(x.rows), i64::from(x.width));
+    let v = x.f32(f);
+    let zero = f.const_i(Elem::I32, 0, &[lanes]);
+    let end = f.const_i(Elem::I32, rows, &[lanes]);
+    let pair = f.reshape(bounds.val, &[i64::from(bounds.rows), 2])?;
+    let pair = f.convert(pair, Elem::I32);
+    let edge = |f: &mut Func, col: i64| -> Result<Val, Error> {
+        let at = f.slice(pair, &[0, col], &[lanes, col + 1], &[1, 1])?;
+        let at = f.reshape(at, &[lanes])?;
+        Ok(f.clamp(zero, at, end)?)
+    };
+    let (lo, hi) = (edge(f, 0)?, edge(f, 1)?);
+    let held = f.compare(Cmp::Gt, hi, lo)?;
+    let one = f.const_i(Elem::I32, 1, &[lanes]);
+    let pooled = match pooling {
+        poem_ir::Pooling::First | poem_ir::Pooling::Last => {
+            let at = if pooling == poem_ir::Pooling::First {
+                lo
+            } else {
+                f.sub(hi, one)?
+            };
+            let at = f.select(held, at, zero)?;
+            f.take_rows(v, at)?
+        }
+        poem_ir::Pooling::Mean => {
+            // Each row's seat, and none (-1, a row the scatter drops) for a
+            // row no seat holds.
+            let grid = [lanes, rows];
+            let row = f.iota(Elem::I32, &grid, 1);
+            let seat = f.iota(Elem::I32, &grid, 0);
+            let from = f.broadcast(lo, &grid, &[0])?;
+            let to = f.broadcast(hi, &grid, &[0])?;
+            let from = f.compare(Cmp::Ge, row, from)?;
+            let to = f.compare(Cmp::Lt, row, to)?;
+            let holds = f.and(from, to)?;
+            let none = f.const_i(Elem::I32, -1, &grid);
+            let seat = f.select(holds, seat, none)?;
+            let seat = f.reduce(seat, &[0], Fold::Max)?;
+            let sums = f.const_f(Elem::F32, 0.0, &[lanes, width]);
+            let sums = f.put_rows(sums, seat, v, Combine::Add)?;
+            let count = f.sub(hi, lo)?;
+            let count = f.max(count, one)?;
+            let count = f.convert(count, Elem::F32);
+            let count = f.broadcast(count, &[lanes, width], &[0])?;
+            f.div(sums, count)?
+        }
+    };
+    let held = f.broadcast(held, &[lanes, width], &[0])?;
+    let none = f.const_f(Elem::F32, 0.0, &[lanes, width]);
+    Ok(f.select(held, pooled, none)?)
 }
 
 /// `y[o] = x[o * side²] ‖ … ‖ x[(o + 1) * side² - 1]`.

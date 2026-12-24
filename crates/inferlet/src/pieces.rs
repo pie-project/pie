@@ -27,6 +27,11 @@ pub enum Mark {
 ///
 /// A model of no tokenizer or of several.
 pub fn encode_marked(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
+    Ok(encode_marked_by(&crate::tokenizer::only()?, run))
+}
+
+/// `run` as the tokenizer `tok` spells it, its control text marking.
+pub fn encode_marked_by(tok: &crate::tokenizer::Tokenizer, run: &[(Mark, &str)]) -> Vec<u32> {
     use crate::pie::inferlet::tokenizer as wit;
     let run: Vec<wit::Piece> = run
         .iter()
@@ -38,7 +43,7 @@ pub fn encode_marked(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
             text: text.to_string(),
         })
         .collect();
-    Ok(crate::tokenizer::only()?.encode_marked(&run))
+    tok.encode_marked(&run)
 }
 
 /// An assistant's `text` as the pieces it was written by: a thinking block

@@ -145,6 +145,57 @@ fn embeds_and_select_answer_the_host() {
     assert_close(&b.read_f32(vy), &want, 0.0, 0.0);
 }
 
+/// Each seat's rows pooled wherever the packing laid them: the seats' rows
+/// last seat first past two rows of another stream, a lane of none among
+/// them and a padding seat after.
+#[test]
+fn a_seat_s_rows_pool_to_its_first_last_or_mean() {
+    let width = 5usize;
+    let x = data(9 * width, 3);
+    let seats = [[6i32, 9], [6, 6], [5, 6], [2, 5], [0, 0]];
+    let mut b = Bench::new();
+    let t = b.bf16(9, width as u32, &x);
+    let bounds = b.i32(5, 2, seats.as_flattened());
+    let poolings = [
+        poem_ir::Pooling::First,
+        poem_ir::Pooling::Last,
+        poem_ir::Pooling::Mean,
+    ];
+    let ys = poolings.map(|_| b.zeros(Dtype::F32, 5, width as u32));
+    if !b
+        .run(|ctx| {
+            for (pooling, o_y) in poolings.into_iter().zip(ys) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let x_v = l.read(t)?;
+                    let bounds_v = l.read(bounds)?;
+                    let v = gather::segment_pool(l.f(), x_v, bounds_v, pooling, o_y.landing())?;
+                    l.land(o_y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (pooling, y) in poolings.into_iter().zip(ys) {
+        let mut want = vec![0.0f32; 5 * width];
+        for (seat, [lo, hi]) in seats.into_iter().enumerate() {
+            let rows: Vec<i32> = match pooling {
+                _ if lo == hi => continue,
+                poem_ir::Pooling::First => vec![lo],
+                poem_ir::Pooling::Last => vec![hi - 1],
+                poem_ir::Pooling::Mean => (lo..hi).collect(),
+            };
+            for c in 0..width {
+                let sum: f32 = rows.iter().map(|&r| x[r as usize * width + c]).sum();
+                want[seat * width + c] = sum / rows.len() as f32;
+            }
+        }
+        assert_close(&b.read_f32(y), &want, 1e-6, 1e-6);
+    }
+}
+
 #[test]
 fn row_moves_gather_scatter_and_permute() {
     let width = 5usize;

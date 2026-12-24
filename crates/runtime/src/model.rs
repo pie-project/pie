@@ -16,6 +16,9 @@ static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 pub struct ModelMetadata {
     pub tokenizer: Option<Vec<(String, Vec<u8>)>>,
     pub config: Vec<u8>,
+    /// What names the artifact's weights by content; `None` where its
+    /// objects carry no digest.
+    pub weights: Option<[u8; 32]>,
 }
 
 /// The deployment `model_id` names: the program served.
@@ -209,7 +212,7 @@ fn packaged(
 }
 
 /// What the model is, apart from how this worker serves it. `weights` is the
-/// package's model id until artifacts carry a digest of their source weights;
+/// artifact's digest, or the package's model id where it carries none;
 /// `tokenizer` is what tells a release's, the objects an artifact carries
 /// telling its own.
 fn identity_of(
@@ -235,7 +238,10 @@ fn identity_of(
     }
     state::ModelIdentity {
         model: deployment.model.id.clone(),
-        weights: deployment.model.id.clone(),
+        weights: match metadata.weights {
+            Some(digest) => blake3::Hash::from(digest).to_hex().to_string(),
+            None => deployment.model.id.clone(),
+        },
         tokenizer: hasher.finalize().to_hex().to_string(),
     }
 }

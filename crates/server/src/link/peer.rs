@@ -27,6 +27,7 @@ pub fn hello(worker: WorkerId, engine: &str) -> Hello {
     let page_tokens = runtime::offload::prefill::page_tokens();
     Hello {
         worker,
+        build: env!("CARGO_PKG_VERSION").to_string(),
         class: identity.as_ref().map(|_| state::NumericsClass {
             engine: engine.to_string(),
             weights: untensored(runtime::model::model().name()),
@@ -253,7 +254,8 @@ fn with_live_cover_fingerprint(mut hello: Hello) -> Hello {
 }
 
 impl Peer for PeerServer {
-    async fn hello(self, _: tarpc::context::Context, _: Hello) -> Result<Hello, String> {
+    async fn hello(self, _: tarpc::context::Context, caller: Hello) -> Result<Hello, String> {
+        same_build(&caller, &self.hello)?;
         Ok(with_live_cover_fingerprint((*self.hello).clone()))
     }
 
@@ -458,8 +460,20 @@ impl runtime::offload::prefill::PrefillPeer for Dialed {
     }
 }
 
-/// A link to the peer at `addr`, greeted: one of this worker's model, class
-/// and page.
+/// Whether `theirs` was built as `ours` was. Pages move between workers of
+/// one build only, as shards join a leader of theirs only.
+fn same_build(theirs: &Hello, ours: &Hello) -> Result<(), String> {
+    if theirs.build == ours.build {
+        return Ok(());
+    }
+    Err(format!(
+        "is built as {:?} and this worker as {:?}; pages move only between workers of one build",
+        theirs.build, ours.build
+    ))
+}
+
+/// A link to the peer at `addr`, greeted: one of this worker's build, model,
+/// class and page.
 async fn greet(addr: &str, ours: &Hello, listen: Option<String>) -> Result<Dialed> {
     let client = connect(addr).await?;
     let theirs = client
@@ -467,6 +481,7 @@ async fn greet(addr: &str, ours: &Hello, listen: Option<String>) -> Result<Diale
         .await
         .context("greeting the peer")?
         .map_err(|why| anyhow::anyhow!("the peer refused the greeting: {why}"))?;
+    same_build(&theirs, ours).map_err(|why| anyhow::anyhow!("the peer at {addr} {why}"))?;
     if theirs.identity.is_none() || theirs.identity != ours.identity {
         bail!("the peer at {addr} serves another model");
     }
@@ -743,6 +758,7 @@ mod tests {
     async fn serve_ephemeral_port_zero_binds_bulk_above_bound_port() {
         let hello = Hello {
             worker: WorkerId(1),
+            build: String::new(),
             class: None,
             format: None,
             identity: None,
@@ -753,5 +769,16 @@ mod tests {
             .await
             .expect("ephemeral peer listener must derive bulk port from bound port");
         assert!(bound.port() > 0);
+    }
+
+    #[test]
+    fn a_peer_of_another_build_is_refused() {
+        let ours = hello(WorkerId(1), "cuda");
+        assert!(same_build(&hello(WorkerId(2), "cuda"), &ours).is_ok());
+        let earlier = Hello {
+            build: String::new(),
+            ..ours.clone()
+        };
+        assert!(same_build(&earlier, &ours).is_err());
     }
 }

@@ -173,7 +173,7 @@ pub fn root_of(trace: &poem_ir::Trace, chain: &Chain) -> Option<&'static dyn Roo
     if matches!(
         op,
         poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d {
-            epilogue: poem_ir::ConvOut::Residual,
+            epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
             ..
         })
     ) {
@@ -189,7 +189,7 @@ pub fn claims(op: &poem_ir::Operation) -> Option<poem_compiler::spatial::layer::
     if matches!(
         op,
         poem_ir::Operation::Ssm(poem_ir::Ssm::CausalConv1d {
-            epilogue: poem_ir::ConvOut::Residual,
+            epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
             ..
         })
     ) {

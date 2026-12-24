@@ -406,10 +406,20 @@ impl Run<'_> {
             Gather::SplitQkvPadded { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
-            // No lowering pools a lane's rows yet: refused by name, not read
-            // as some other row.
-            Gather::SegmentPool { .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                let Some(bounds) = self.lane_bounds(*csr) else {
+                    return Err(crate::lower::stablehlo::error::refuse(
+                        op.name(),
+                        "it pools a selection's lanes, and its bounds are not those of one",
+                    ));
+                };
+                crate::lower::lower(self.ctx(), |l| {
+                    let x_v = l.read(self.uncut(*x))?;
+                    let bounds_v = l.read(bounds)?;
+                    let o_y = self.tensor(*y);
+                    let v = gather::segment_pool(l.f(), x_v, bounds_v, *pooling, o_y.landing())?;
+                    l.land(o_y, v)
+                })
             }
             Gather::GridTaps {
                 positions,

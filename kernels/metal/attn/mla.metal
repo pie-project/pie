@@ -155,6 +155,10 @@ constant constexpr int kMlaSplit = 8;
   o[(size_t(t) * heads + h) * size_t(v_dim) + j] = bfloat(acc);
 }
 
+// A query's reading split over `SPLIT` simdgroups, its latent up to `PER`
+// lanes' strips wide: the split halves where the strips double, so the
+// partial sums stay within a threadgroup's memory.
+template <int PER = kMaxCkvPer, int SPLIT = kMlaSplit>
 inline void mla_naive_paged_body(
     const device bfloat* q_nope,
     const device bfloat* q_pe,
@@ -179,7 +183,8 @@ inline void mla_naive_paged_body(
     threadgroup float* part_m,
     threadgroup float* part_l,
     threadgroup float* part_acc,
-    device float* lse = nullptr) {
+    device float* lse = nullptr,
+    int window = 0) {
   const int h   = int(gid.x);
   const int row = int(gid.y);
   const int per  = ckv / 32;
@@ -195,17 +200,19 @@ inline void mla_naive_paged_body(
 
   const device bfloat* qn = q_nope + (size_t(row) * heads + h) * size_t(ckv);
   const device bfloat* qp = q_pe   + (size_t(row) * heads + h) * size_t(kpe);
-  float qn_r[kMaxCkvPer];
+  float qn_r[PER];
   float qp_r[kMaxKpePer];
   for (int i = 0; i < per; ++i)  qn_r[i] = float(qn[lane + i * 32]);
   for (int i = 0; i < pper; ++i) qp_r[i] = float(qp[lane + i * 32]);
 
-  float acc[kMaxCkvPer];
+  float acc[PER];
   for (int i = 0; i < per; ++i) acc[i] = 0.0f;
   float m = -3.0e38f, lsum = 0.0f;
 
+  // A window's tokens end at the query's own; none (0) reads every row.
+  const int j_first = (srow == nullptr && window > 0) ? max(j_end - window, 0) : 0;
   const int steps = (srow != nullptr) ? top_k : j_end;
-  for (int n = int(sg); n < steps; n += kMlaSplit) {
+  for (int n = j_first + int(sg); n < steps; n += SPLIT) {
     int j = n;
     if (srow != nullptr) {
       j = srow[n];
@@ -222,7 +229,7 @@ inline void mla_naive_paged_body(
                                           kvl.v_page / sizeof(bfloat), sizeof(bfloat)) +
                                  in_page * size_t(kpe);
 
-    float kv[kMaxCkvPer];
+    float kv[PER];
     float pd = 0.0f;
     for (int i = 0; i < per; ++i) {
       kv[i] = float(ckv_j[lane + i * 32]);
@@ -245,19 +252,19 @@ inline void mla_naive_paged_body(
     part_m[sg] = m;
     part_l[sg] = lsum;
   }
-  for (int i = 0; i < per; ++i) part_acc[sg * (kMaxCkvPer * 32) + lane + i * 32] = acc[i];
+  for (int i = 0; i < per; ++i) part_acc[sg * (PER * 32) + lane + i * 32] = acc[i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
 
   float M = part_m[0];
-  for (int s = 1; s < kMlaSplit; ++s) M = max(M, part_m[s]);
+  for (int s = 1; s < SPLIT; ++s) M = max(M, part_m[s]);
   float L = 0.0f;
-  float out[kMaxCkvPer];
+  float out[PER];
   for (int i = 0; i < per; ++i) out[i] = 0.0f;
-  for (int s = 0; s < kMlaSplit; ++s) {
+  for (int s = 0; s < SPLIT; ++s) {
     const float w = fast::exp(part_m[s] - M);
     L += part_l[s] * w;
-    for (int i = 0; i < per; ++i) out[i] += part_acc[s * (kMaxCkvPer * 32) + lane + i * 32] * w;
+    for (int i = 0; i < per; ++i) out[i] += part_acc[s * (PER * 32) + lane + i * 32] * w;
   }
   const float inv = (L > 0.0f) ? (1.0f / L) : 0.0f;
   device bfloat* orow = o + (size_t(row) * heads + h) * size_t(ckv);
@@ -269,7 +276,8 @@ inline void mla_naive_paged_body(
   }
 }
 
-[[kernel]] void mla_naive_paged_bfloat16(
+template <int PER, int SPLIT>
+[[kernel]] void mla_naive_paged(
     const device bfloat* q_nope     [[buffer(0)]],
     const device bfloat* q_pe       [[buffer(1)]],
     const device bfloat* ckv_pages  [[buffer(2)]],
@@ -288,18 +296,33 @@ inline void mla_naive_paged_body(
     const constant ulong& v_page_stride [[buffer(15)]],
     const constant ulong& k_offset [[buffer(16)]],
     const constant ulong& v_offset [[buffer(17)]],
+    const constant int& window     [[buffer(18)]],
     uint2 gid   [[threadgroup_position_in_grid]],
     uint lane   [[thread_index_in_simdgroup]],
     uint sg     [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float part_m[kMlaSplit];
-  threadgroup float part_l[kMlaSplit];
-  threadgroup float part_acc[kMlaSplit * kMaxCkvPer * 32];
-  mla_naive_paged_body(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids,
+  threadgroup float part_m[SPLIT];
+  threadgroup float part_l[SPLIT];
+  threadgroup float part_acc[SPLIT * PER * 32];
+  mla_naive_paged_body<PER, SPLIT>(q_nope, q_pe, ckv_pages, kpe_pages, o, position_ids,
                        req_of_token, kv_page_indices, kv_page_indptr,
                        (const device int*)nullptr, 0, page_size, PIE_KV_LAYOUT_ARGS, heads, ckv,
                        kpe, sm_scale, gid, lane, sg,
-                       part_m, part_l, part_acc);
+                       part_m, part_l, part_acc, nullptr, window);
 }
+
+#define instantiate_mla_naive_paged(name, per, split)                        \
+  template [[host_name(#name)]]                                              \
+  [[kernel]] void mla_naive_paged<per, split>(                               \
+      const device bfloat*, const device bfloat*, const device bfloat*,      \
+      const device bfloat*, device bfloat*, const device int*,               \
+      const device int*, const device uint*, const device uint*,             \
+      const constant int&, const constant int&, const constant int&,         \
+      const constant int&, const constant float&, const constant ulong&,     \
+      const constant ulong&, const constant ulong&, const constant ulong&,   \
+      const constant int&, uint2, uint, uint);
+
+instantiate_mla_naive_paged(mla_naive_paged_bfloat16, kMaxCkvPer, kMlaSplit)
+instantiate_mla_naive_paged(mla_naive_paged_wide_bfloat16, 2 * kMaxCkvPer, kMlaSplit / 2)
 
 [[kernel]] void mla_naive_paged_selected_bfloat16(
     const device bfloat* q_nope     [[buffer(0)]],

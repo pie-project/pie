@@ -2648,14 +2648,24 @@ impl Walk<'_, '_> {
             .index
             .source(self.plan, metadata_source)
             .ok_or_else(|| invalid("FP8 Encode scale tensor is not in the plan"))?;
-        let (&[true_rows, true_cols], &[scale_rows, scale_cols]) =
+        // A bank's leading axes count planes laid one under another, each
+        // under factors of its own.
+        let ([lead @ .., true_rows, true_cols], [over @ .., scale_rows, scale_cols]) =
             (weight.shape.as_slice(), scale.shape.as_slice())
         else {
             return Err(invalid(format!(
-                "FP8 Encode weight and scale must be 2-D, got {:?} and {:?}",
+                "FP8 weight and scale must be 2-D or a bank of it, got {:?} and {:?}",
                 weight.shape, scale.shape
             )));
         };
+        if lead != over {
+            return Err(invalid(format!(
+                "FP8 bank {:?} and its scales {:?} count different planes",
+                weight.shape, scale.shape
+            )));
+        }
+        let planes = lead.iter().product::<i64>();
+        let (true_rows, scale_rows) = (planes * true_rows, planes * scale_rows);
         // f32 factors, or e8m0 exponents (a factor of 2^(e - 127) each)
         let factor_bytes = match scale.encoding {
             Encoding::Raw(DType::F32) => 4,
@@ -2667,12 +2677,19 @@ impl Walk<'_, '_> {
                 )));
             }
         };
-        let (true_rows, true_cols) = (checked_usize_i64(true_rows)?, checked_usize_i64(true_cols)?);
+        let (true_rows, true_cols) = (
+            checked_usize_i64(true_rows)?,
+            checked_usize_i64(*true_cols)?,
+        );
         let (scale_rows, scale_cols) = (
             checked_usize_i64(scale_rows)?,
-            checked_usize_i64(scale_cols)?,
+            checked_usize_i64(*scale_cols)?,
         );
-        let chunks = usize::try_from(transform.fp8_chunks).unwrap_or(usize::MAX);
+        let stated = usize::try_from(transform.fp8_chunks).unwrap_or(usize::MAX);
+        let chunks = match checked_usize_i64(planes)? {
+            1 => stated,
+            planes => planes.saturating_mul(stated.max(1)),
+        };
         let grid = fp8_block_grid([true_rows, true_cols], [scale_rows, scale_cols], chunks)
             .map_err(|why| invalid(format!("FP8 source '{}' {why}", weight.name)))?;
 
