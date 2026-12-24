@@ -77,9 +77,13 @@ pub struct Ear {
 /// A clip as its model hears it, and the rows it is heard as.
 pub struct Clip {
     ear: Rc<Ear>,
-    audio: Audio,
-    rows: usize,
+    pub audio: Audio,
+    pub rows: usize,
 }
+
+/// What shapes a clip's rows but the clip and the lane they are read on: how
+/// [`Clip::hear`] makes them.
+pub const HOW: &[u8] = b"audio.conv, audio.encode";
 
 impl Ear {
     /// The bound model's; none where it hears no clip in a chat.
@@ -174,6 +178,7 @@ impl Clip {
             let hidden = Channel::new([n, width], dtype::f32);
             let pass = encode.pass()?;
             pass.release_on_drop();
+            encode.stand_in(&pass, n)?;
             pass.input(0, &rows.name, &x)?;
             pass.state(&[&ws], StateGeometry::folding())?;
             pass.epilogue(move || hidden.put(intrinsics::output_rows(0, "hidden", n)));
