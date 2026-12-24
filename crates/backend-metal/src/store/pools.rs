@@ -3431,6 +3431,7 @@ fn stated(refs: &[u32], pieces: u32) -> Result<&[u32]> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "beside what it tests")]
 mod record_tests {
     /// The null record names no slot; a record of no refs is no null record.
     #[test]
