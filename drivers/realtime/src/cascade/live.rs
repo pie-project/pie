@@ -61,7 +61,9 @@ struct Live<'a> {
     due: VecDeque<u64>,
     last: u64,
     heard: u64,
-    chunk: u64,
+    /// The detector's rate, and a chunk's seconds.
+    rate: u32,
+    chunk: f64,
 }
 
 /// Holds the conversation until the client leaves.
@@ -76,14 +78,16 @@ pub async fn run(
     let (step, _) = detector.chunk();
     let rate = detector.ear.rate;
     let chunk = step as f64 / f64::from(rate);
-    let talk = Talk::new(wire.name().to_string(), (legs.rate, legs.rate), chunk);
+    let set = legs.set.clone();
+    let talk = Talk::new(wire.name().to_string(), set.input, set.output, chunk);
     let mut live = Live {
         wire,
         legs,
-        set: legs.set.clone(),
+        set: Set::new(legs.rate),
         talk,
         ear,
-        to: Resampler::new(legs.rate, rate, Filter::SHARP),
+        to: Resampler::new(set.input.rate(), rate, Filter::SHARP),
+        rate,
         playing: false,
         tells: tells.clone(),
         tasks: FuturesUnordered::new(),
@@ -91,7 +95,7 @@ pub async fn run(
         due: VecDeque::new(),
         last: 0,
         heard: 0,
-        chunk: (chunk * f64::from(legs.rate)) as u64,
+        chunk,
     };
     live.tasks.push(Box::pin(async move {
         let chunk = |chunk| _ = tells.unbounded_send(Came::Chunk(chunk));
@@ -99,7 +103,7 @@ pub async fn run(
             _ = tells.unbounded_send(Came::Deaf(why));
         }
     }));
-    live.set(live.set.clone());
+    live.set(set);
     let session = live.told();
     (live.wire)
         .send("session.created", json!({"session": session}))
@@ -137,12 +141,16 @@ pub async fn run(
 impl Live<'_> {
     fn told(&self) -> Value {
         let id = self.wire.id("sess", 1);
-        self.set.told(&id, &self.legs.model, self.legs.rate)
+        self.set.told(&id, &self.legs.model)
     }
 
     fn set(&mut self, set: Set) {
         self.talk.instructions.clone_from(&set.instructions);
         self.talk.voice.clone_from(&set.voice);
+        if (set.input, set.output) != (self.set.input, self.set.output) {
+            self.talk.format(set.input, set.output);
+            self.to = Resampler::new(set.input.rate(), self.rate, Filter::SHARP);
+        }
         self.set = set;
     }
 
@@ -167,32 +175,42 @@ impl Live<'_> {
         self.last > inferlet::monotonic_now_ns() + AHEAD
     }
 
+    /// The client's `samples`, come at `at`.
+    fn audio(&mut self, samples: &[f32], at: u64) {
+        let rate = f64::from(self.set.input.rate());
+        let chunk = (self.chunk * rate) as u64;
+        self.heard += samples.len() as u64;
+        while self.heard >= chunk {
+            self.heard -= chunk;
+            self.last = (self.last + (self.chunk * 1e9) as u64).max(at);
+            self.due.push_back(self.last);
+        }
+        _ = self.ear.unbounded_send(Ear::Audio(self.to.push(samples)));
+        self.talk.hear(samples);
+    }
+
     async fn asked(&mut self, event: Event, at: u64) {
         let refused = match event.ask {
-            Ask::Audio(samples) => {
-                self.heard += samples.len() as u64;
-                while self.heard >= self.chunk {
-                    self.heard -= self.chunk;
-                    // A client that sends ahead of time is not waited for.
-                    let long = self.chunk * 1_000_000_000 / u64::from(self.legs.rate);
-                    self.last = (self.last + long).max(at);
-                    self.due.push_back(self.last);
-                }
-                _ = self.ear.unbounded_send(Ear::Audio(self.to.push(&samples)));
-                self.talk.hear(&samples);
-                None
-            }
-            Ask::Update(update) => match self.set.updated(&update, self.legs.rate) {
-                Ok(set) => {
-                    self.set(set);
-                    let session = self.told();
-                    (self.wire)
-                        .send("session.updated", json!({"session": session}))
-                        .await;
+            Ask::Audio(bytes) => match self.set.input.read(&bytes) {
+                Ok(samples) => {
+                    self.audio(&samples, at);
                     None
                 }
                 Err(why) => Some(why),
             },
+            Ask::Update(update) => {
+                match (self.set).updated(&update, self.legs.rate, self.talk.begun()) {
+                    Ok(set) => {
+                        self.set(set);
+                        let session = self.told();
+                        (self.wire)
+                            .send("session.updated", json!({"session": session}))
+                            .await;
+                        None
+                    }
+                    Err(why) => Some(why),
+                }
+            }
             // What was heard is heard: the turns are told from it as it came.
             Ask::Clear => {
                 (self.wire)
@@ -245,7 +263,7 @@ impl Live<'_> {
                 }
                 Do::Speak { clip, text } => {
                     let (tells, speech) = (self.tells.clone(), self.legs.speech);
-                    let (voice, rate) = (self.set.voice.clone(), self.legs.rate);
+                    let (voice, rate) = (self.set.voice.clone(), self.set.output.rate());
                     self.start(clip, async move {
                         let tell = |v| _ = tells.unbounded_send(Came::Voiced(clip, v));
                         speech.speak(&text, voice.as_deref(), rate, tell).await;

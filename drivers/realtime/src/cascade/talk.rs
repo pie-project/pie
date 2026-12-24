@@ -9,7 +9,7 @@
 use super::playout::{Out, Playout};
 use super::turns::Turn;
 use super::words::{Sentences, Spoken, heard, join};
-use crate::wire::to_pcm16;
+use crate::wire::Format;
 use compat::image::to_base64;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -147,6 +147,7 @@ pub struct Talk {
     /// The seconds of a detector's chunk.
     chunk: f64,
     out: Playout<Said>,
+    output: Format,
     history: Vec<Entry>,
     reply: Option<Reply>,
     draft: Option<Reply>,
@@ -163,22 +164,23 @@ pub struct Talk {
 }
 
 impl Talk {
-    /// A conversation named `name`, the client's audio at `rates.0` and its
-    /// own at `rates.1`, turns told in chunks of `chunk` seconds.
+    /// A conversation named `name`, the client's audio in `input` and its own
+    /// in `output`, turns told in chunks of `chunk` seconds.
     #[must_use]
-    pub fn new(name: String, rates: (u32, u32), chunk: f64) -> Talk {
+    pub fn new(name: String, input: Format, output: Format, chunk: f64) -> Talk {
         Talk {
             name,
             instructions: String::new(),
             tools: Vec::new(),
             voice: None,
             caller: Caller {
-                rate: rates.0,
+                rate: input.rate(),
                 first: 0,
                 samples: VecDeque::new(),
             },
             chunk,
-            out: Playout::new(rates.1),
+            out: Playout::new(output.rate()),
+            output,
             history: Vec::new(),
             reply: None,
             draft: None,
@@ -190,6 +192,13 @@ impl Talk {
             ids: 0,
             does: Vec::new(),
         }
+    }
+
+    /// Changes the formats, no audio having come or gone.
+    pub fn format(&mut self, input: Format, output: Format) {
+        self.caller.rate = input.rate();
+        self.out = Playout::new(output.rate());
+        self.output = output;
     }
 
     /// What is to be done since it was last asked.
@@ -639,7 +648,7 @@ impl Talk {
                     }
                 }
                 Out::Audio(samples) => {
-                    let delta = json!({"delta": to_pcm16(&samples)});
+                    let delta = json!({"delta": self.output.write(&samples)});
                     self.of_message("response.output_audio.delta", delta);
                 }
             }
@@ -727,8 +736,7 @@ impl Talk {
             "output": air.map_or(&[][..], |air| &air.outputs),
             "output_modalities": ["audio"],
             "max_output_tokens": "inf",
-            "audio": {"output": {"format": {"type": "audio/pcm", "rate": self.out.rate},
-                "voice": self.voice}},
+            "audio": {"output": {"format": self.output.told(), "voice": self.voice}},
             "usage": null,
             "metadata": null,
         })

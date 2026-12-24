@@ -3,6 +3,7 @@
 
 use compat::image::{base64, to_base64};
 use inferlet::serve::{BodyStream, Message};
+use media::g711::{self, Law};
 use serde_json::{Value, json};
 
 /// What a client asks, as this driver reads it.
@@ -10,8 +11,9 @@ use serde_json::{Value, json};
 pub enum Ask {
     /// `session.update`, its `session`.
     Update(Value),
-    /// `input_audio_buffer.append`: samples, 16-bit mono, as `[-1, 1)`.
-    Audio(Vec<f32>),
+    /// `input_audio_buffer.append`: its audio's bytes, as the session's
+    /// format has them.
+    Audio(Vec<u8>),
     /// `input_audio_buffer.clear`.
     Clear,
     /// `response.create`, its `response`.
@@ -54,9 +56,10 @@ impl Event {
         let kind = event["type"].as_str().unwrap_or_default().to_string();
         let ask = match kind.as_str() {
             "session.update" => Ask::Update(event["session"].take()),
-            "input_audio_buffer.append" => match pcm16(event["audio"].as_str()) {
-                Ok(samples) => Ask::Audio(samples),
-                Err(why) => Ask::Refused(why),
+            "input_audio_buffer.append" => match event["audio"].as_str().map(base64) {
+                Some(Ok(bytes)) => Ask::Audio(bytes),
+                Some(Err(why)) => Ask::Refused(why),
+                None => Ask::Refused("the event states no `audio`".into()),
             },
             "input_audio_buffer.clear" => Ask::Clear,
             "response.create" => Ask::Respond(event["response"].take()),
@@ -74,9 +77,75 @@ impl Event {
     }
 }
 
-/// Base64 16-bit little-endian samples.
-fn pcm16(audio: Option<&str>) -> Result<Vec<f32>, String> {
-    let bytes = base64(audio.ok_or("the event states no `audio`")?)?;
+/// How a session's audio is sent, one way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// 16-bit mono at a rate.
+    Pcm(u32),
+    /// A telephone's, 8 kHz.
+    Phone(Law),
+}
+
+impl Format {
+    /// The format `stated` names, PCM at `rate`.
+    ///
+    /// # Errors
+    /// It is none of these.
+    pub fn of(stated: &Value, rate: u32) -> Result<Format, String> {
+        let format = match stated["type"].as_str() {
+            Some("audio/pcm") => Format::Pcm(rate),
+            Some("audio/pcmu") => Format::Phone(Law::Mu),
+            Some("audio/pcma") => Format::Phone(Law::A),
+            _ => return Err("is audio/pcm, audio/pcmu or audio/pcma".into()),
+        };
+        match stated.get("rate").filter(|r| !r.is_null()) {
+            Some(asked) if asked.as_u64() != Some(format.rate().into()) => {
+                Err(format!("is at {} here", format.rate()))
+            }
+            _ => Ok(format),
+        }
+    }
+
+    #[must_use]
+    pub fn rate(self) -> u32 {
+        match self {
+            Format::Pcm(rate) => rate,
+            Format::Phone(_) => g711::RATE,
+        }
+    }
+
+    #[must_use]
+    pub fn told(self) -> Value {
+        match self {
+            Format::Pcm(rate) => json!({"type": "audio/pcm", "rate": rate}),
+            Format::Phone(Law::Mu) => json!({"type": "audio/pcmu"}),
+            Format::Phone(Law::A) => json!({"type": "audio/pcma"}),
+        }
+    }
+
+    /// The samples `bytes` hold.
+    ///
+    /// # Errors
+    /// They end within one.
+    pub fn read(self, bytes: &[u8]) -> Result<Vec<f32>, String> {
+        match self {
+            Format::Pcm(_) => pcm16(bytes),
+            Format::Phone(law) => Ok(law.decode(bytes)),
+        }
+    }
+
+    /// `samples` as a client is sent them.
+    #[must_use]
+    pub fn write(self, samples: &[f32]) -> String {
+        match self {
+            Format::Pcm(_) => to_pcm16(samples),
+            Format::Phone(law) => to_base64(&law.encode(samples)),
+        }
+    }
+}
+
+/// 16-bit little-endian samples.
+fn pcm16(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let (samples, rest) = bytes.as_chunks::<2>();
     if !rest.is_empty() {
         return Err(format!(
@@ -165,8 +234,14 @@ mod tests {
         let event = json!({"type": "input_audio_buffer.append", "event_id": "e", "audio": sent});
         let read = Event::read(&Message::Text(event.to_string()));
         assert_eq!(read.id.as_deref(), Some("e"));
-        let top = 32767.0 / 32768.0;
-        assert_eq!(read.ask, Ask::Audio(vec![0.0, top, -top]));
-        assert!(pcm16(Some("AAAA")).unwrap_err().contains("3 bytes"));
+        let Ask::Audio(bytes) = read.ask else {
+            panic!("audio is read");
+        };
+        let (pcm, top) = (Format::Pcm(24_000), 32767.0 / 32768.0);
+        assert_eq!(pcm.read(&bytes).unwrap(), [0.0, top, -top]);
+        assert!(pcm.read(&[0; 3]).unwrap_err().contains("3 bytes"));
+        let phone = Format::of(&json!({"type": "audio/pcmu"}), 24_000).unwrap();
+        assert_eq!((phone.rate(), phone.write(&[0.0])), (8000, "/w==".into()));
+        assert!(Format::of(&json!({"type": "audio/pcma", "rate": 16000}), 24_000).is_err());
     }
 }

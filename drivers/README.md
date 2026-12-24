@@ -118,9 +118,10 @@ speech = { url = "http://10.0.0.3:8000/v1/audio/speech", rate = 24000 }
 - `chat` streams, and hears the user's turns as `input_audio` parts, WAV at
   the client's rate; `speech` answers 16-bit mono at its `rate`. `body` is
   what their requests carry besides, `headers` a key.
-- The client's audio is 16-bit mono at `rate` (24000) both ways, and has to
-  keep coming, silence included: it is the conversation's clock. One that
-  sends faster than it is heard is held back.
+- The client's audio is 16-bit mono at `rate` (24000), or a telephone's
+  (`audio/pcmu`, `audio/pcma`, 8 kHz), each way as the session states before
+  the first of it. It has to keep coming, silence included: it is the
+  conversation's clock. One that sends faster than time goes is held back.
 - A user who seems to be done has a reply drafted; it is played at the turn's
   end, or thrown away where they go on. One who takes the floor stops the
   assistant, and the history keeps the words they heard: by the clock, or by
@@ -128,8 +129,10 @@ speech = { url = "http://10.0.0.3:8000/v1/audio/speech", rate = 24000 }
 - A reply's audio goes out as it falls due, each event with the audio it
   belongs to. Tools work as OpenAI's do; once every result is in the turn goes
   on, with or without a `response.create`.
+- A detector that is late tells the turns late and ends nothing, unless the
+  route states a `max_lag_ms`.
 - Refused by name: turns the client ends itself, transcripts of the user,
-  answers in text alone, G.711.
+  answers in text alone.
 
 ## Routes by model
 

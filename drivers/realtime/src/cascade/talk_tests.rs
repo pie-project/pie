@@ -31,7 +31,7 @@ struct Run {
 impl Run {
     fn new(answers: impl IntoIterator<Item = Answer>) -> Run {
         Run {
-            talk: Talk::new("t".into(), (RATE, RATE), CHUNK),
+            talk: Talk::new("t".into(), Format::Pcm(RATE), Format::Pcm(RATE), CHUNK),
             answers: answers.into_iter().collect(),
             asked: Vec::new(),
             voiced: Vec::new(),

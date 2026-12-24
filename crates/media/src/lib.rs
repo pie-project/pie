@@ -1,6 +1,7 @@
 pub mod clip;
 pub mod color;
 pub mod front;
+pub mod g711;
 pub mod gif;
 pub mod mel;
 pub mod mp4;
