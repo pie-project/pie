@@ -10,6 +10,7 @@ pub enum RopeForm {
     Neox,
     Split,
     SplitLadder,
+    InterleavedTiled,
 }
 
 impl RopeForm {
@@ -19,6 +20,7 @@ impl RopeForm {
             Self::Neox => 1,
             Self::Split => 2,
             Self::SplitLadder => 3,
+            Self::InterleavedTiled => 4,
         }
     }
 }
