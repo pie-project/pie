@@ -963,10 +963,10 @@ impl Session {
             props,
             keys_under: None,
         };
-        let process_id =
+        let (process_id, ending) =
             match process::spawn_served(self.username.clone(), program, served, arrival, executors)
             {
-                Ok(process_id) => process_id,
+                Ok(spawned) => spawned,
                 Err(why) => {
                     self.send_response(corr_id, false, why.to_string()).await;
                     return;
@@ -998,6 +998,7 @@ impl Session {
                 }
             };
             use crate::inferlet::host::serve::ServeEvent;
+            let mut headed = false;
             while let Some(event) = events.recv().await {
                 let (message, last) = match event {
                     ServeEvent::Head { status, headers } => (
@@ -1039,6 +1040,7 @@ impl Session {
                         true,
                     ),
                 };
+                headed |= matches!(message, ServerMessage::ServeHead { .. });
                 if out.send(message).await.is_err() {
                     gone();
                     return;
@@ -1049,15 +1051,124 @@ impl Session {
                 }
             }
             done();
-            // The launch went without ending its response.
-            let _ = out
-                .send(ServerMessage::ServeAbort {
-                    corr_id,
-                    reason: "the driver ended without a response".into(),
-                })
-                .await;
+            // The launch went without ending its response: how the process
+            // ended says what its client is told, unless the client left
+            // while it waited.
+            let ended = tokio::select! {
+                ended = how_ended(ending, ENDED_WITHIN) => ended,
+                () = out.closed() => return,
+            };
+            let messages = match unended(headed, ended) {
+                Unended::Answer {
+                    status,
+                    content_type,
+                    body,
+                } => answered(corr_id, status, content_type, body),
+                Unended::Abort(reason) => vec![ServerMessage::ServeAbort { corr_id, reason }],
+            };
+            for message in messages {
+                if out.send(message).await.is_err() {
+                    return;
+                }
+            }
         });
     }
+}
+
+/// How long a served request whose events ended waits for its process's
+/// end before it is told the bare sentence.
+const ENDED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The process's result, from `ending`, where it comes `within`: else
+/// `None`. The events of a served request end without its end only where
+/// its run was dropped (`call_serve` ends every response it returns from,
+/// a failure's with a 500): the sink is the host's, held by that run and
+/// its store, never the guest's to drop. Its process's end is sent as the
+/// run is aborted (`terminate`), so it is there at once; the bound keeps a
+/// run that went another way (a panic) from holding its client.
+async fn how_ended(
+    ending: tokio::sync::oneshot::Receiver<Result<String, String>>,
+    within: std::time::Duration,
+) -> Option<Result<String, String>> {
+    crate::rt::time::timeout(within, ending).await.ok()?.ok()
+}
+
+/// What a served request is told when its driver ended without ending its
+/// response.
+#[derive(Debug, PartialEq)]
+enum Unended {
+    /// No head went out: the request is answered whole.
+    Answer {
+        status: u16,
+        content_type: &'static str,
+        body: String,
+    },
+    /// A head went out: the response is cut short, for this reason.
+    Abort(String),
+}
+
+/// What [`Unended`] the process's end (`ended`: its result, `None` where
+/// none came) makes of a response that a head went out of or not
+/// (`headed`). A refusal led by its code (`[code] `) is told by what
+/// follows the code, in OpenAI's error shape whatever API the route
+/// speaks (the handler knows none): the request's own (`never_fits`,
+/// `context_length_exceeded`, `invalid_request`) a 400 naming its code, the
+/// planner's shortage (`admission_refused`, `tiers_full`, `starved`) a 503.
+/// Its counterpart on a driver's side, for the same codes, is
+/// `drivers/compat/src/error.rs` (`ApiError::openai_server`). What else the
+/// process ended by (a guest's trap, which can name the paths of its build)
+/// goes to the log alone, and the client is told the driver ended without
+/// a response.
+fn unended(headed: bool, ended: Option<Result<String, String>>) -> Unended {
+    use crate::planner::{ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, STARVED, TIERS_FULL};
+    const BARE: &str = "the driver ended without a response";
+    const OWN: [&str; 3] = [NEVER_FITS, CONTEXT_EXCEEDED, ::engine::REQUEST_REFUSED];
+    const SHORT: [&str; 3] = [ADMISSION_REFUSED, TIERS_FULL, STARVED];
+    let reason = match ended {
+        Some(Err(reason)) => reason,
+        _ => String::new(),
+    };
+    let coded = OWN.into_iter().chain(SHORT).find_map(|code| {
+        let marker = format!("[{code}] ");
+        (reason.find(&marker)).map(|at| (code, reason[at + marker.len()..].to_string()))
+    });
+    if coded.is_none() && !reason.is_empty() {
+        tracing::warn!(%reason, "a served driver ended without a response");
+    }
+    let json = |status: u16, kind: &str, text: String, code: Option<&str>| Unended::Answer {
+        status,
+        content_type: "application/json",
+        body: serde_json::json!({
+            "error": {"message": text, "type": kind, "param": null, "code": code}
+        })
+        .to_string(),
+    };
+    match (headed, coded) {
+        (true, Some((_, text))) => Unended::Abort(text),
+        (true, None) => Unended::Abort(BARE.to_string()),
+        (false, Some((code, text))) if OWN.contains(&code) => {
+            json(400, "invalid_request_error", text, Some(code))
+        }
+        (false, Some((_, text))) => json(503, "overloaded_error", text, None),
+        (false, None) => json(502, "server_error", BARE.to_string(), None),
+    }
+}
+
+/// The messages that answer `corr_id` whole: `status`, `body` of
+/// `content_type`.
+fn answered(corr_id: u32, status: u16, content_type: &str, body: String) -> Vec<ServerMessage> {
+    vec![
+        ServerMessage::ServeHead {
+            corr_id,
+            status,
+            headers: vec![("content-type".to_string(), content_type.to_string())],
+        },
+        ServerMessage::ServeChunk {
+            corr_id,
+            data: body.into_bytes(),
+        },
+        ServerMessage::ServeEnd { corr_id },
+    ]
 }
 
 impl Session {
@@ -1102,4 +1213,112 @@ fn served_method(method: &str) -> Option<crate::inferlet::host::pie::inferlet::s
         "OPTIONS" => Method::Options,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process whose end never comes holds its client for the bound
+    /// alone, and is then told the bare sentence; one whose end came is
+    /// read at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_served_request_waits_a_bounded_time_for_its_process_s_end() {
+        let (held, ending) = tokio::sync::oneshot::channel();
+        let within = std::time::Duration::from_millis(50);
+        let start = std::time::Instant::now();
+        assert_eq!(how_ended(ending, within).await, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+
+        let (sent, ending) = tokio::sync::oneshot::channel();
+        sent.send(Err("[never_fits] no".to_string())).unwrap();
+        assert_eq!(
+            how_ended(ending, within).await,
+            Some(Err("[never_fits] no".to_string()))
+        );
+        let (dropped, ending) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        drop(dropped);
+        assert_eq!(how_ended(ending, within).await, None);
+        assert_eq!(
+            unended(false, None),
+            unended(false, Some(Ok(String::new())))
+        );
+    }
+
+    /// A process the planner ended because a fire of it can never fit,
+    /// before its head went out, answers 400 with the planner's words in
+    /// OpenAI's error shape; after its head, the response is cut short with
+    /// them. A shortage by code answers 503 with its words; what else it
+    /// ended by, a 502 with the bare sentence.
+    #[test]
+    fn a_driver_ended_by_its_planner_answers_with_the_planner_s_reason() {
+        let never = crate::planner::lead_code(
+            crate::planner::NEVER_FITS,
+            "a fire of this process can never fit beside what the process holds".to_string(),
+        );
+        let Unended::Answer {
+            status,
+            content_type,
+            body,
+        } = unended(false, Some(Err(never.clone())))
+        else {
+            panic!("no answer");
+        };
+        assert_eq!((status, content_type), (400, "application/json"));
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], crate::planner::NEVER_FITS);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            body["error"]["message"],
+            "a fire of this process can never fit beside what the process holds"
+        );
+        assert_eq!(
+            unended(true, Some(Err(never))),
+            Unended::Abort(
+                "a fire of this process can never fit beside what the process holds".into()
+            )
+        );
+
+        let context =
+            crate::planner::lead_code(crate::planner::CONTEXT_EXCEEDED, "past 4288".to_string());
+        let Unended::Answer { status, body, .. } = unended(false, Some(Err(context))) else {
+            panic!("no answer");
+        };
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (400, &"context_length_exceeded".into())
+        );
+
+        let full = crate::planner::lead_code(crate::planner::TIERS_FULL, "1 page".to_string());
+        assert_eq!(
+            unended(false, Some(Err(full))),
+            Unended::Answer {
+                status: 503,
+                content_type: "application/json",
+                body: r#"{"error":{"message":"1 page","type":"overloaded_error","param":null,"code":null}}"#
+                    .into(),
+            }
+        );
+        let bare = Unended::Answer {
+            status: 502,
+            content_type: "application/json",
+            body: r#"{"error":{"message":"the driver ended without a response","type":"server_error","param":null,"code":null}}"#
+                .into(),
+        };
+        for ended in [
+            Some(Err(
+                "wasm trap at /build/drivers/latent/src/lib.rs:1".to_string()
+            )),
+            Some(Ok(String::new())),
+            None,
+        ] {
+            assert_eq!(unended(false, ended), bare);
+        }
+        assert_eq!(
+            unended(true, None),
+            Unended::Abort("the driver ended without a response".into())
+        );
+    }
 }
