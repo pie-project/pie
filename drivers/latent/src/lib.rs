@@ -1340,9 +1340,6 @@ async fn decode_tiled(
 
 #[cfg(test)]
 mod tests {
-    /// A negative prompt is the unconditional's text where a pair guides by
-    /// text; where none runs, text is a 400 naming the field and why, and the
-    /// empty one passes as none does. Spaces are text.
     /// The keys nothing reads are one log line, each quoted and cut, the
     /// first few named with their count.
     #[test]
@@ -1358,6 +1355,9 @@ mod tests {
         assert!(line.contains("10003 key(s)") && line.ends_with(", ...") && line.len() < 400);
     }
 
+    /// A negative prompt is the unconditional's text where a pair guides by
+    /// text; where none runs, text is a 400 naming the field and why, and the
+    /// empty one passes as none does. Spaces are text.
     #[test]
     fn a_negative_prompt_is_read_where_a_negative_runs_and_refused_where_none_does() {
         use inferlet::model::Guidance::{Cfg, Embedded, Unguided};
