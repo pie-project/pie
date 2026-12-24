@@ -46,10 +46,16 @@ impl Reading {
 
     /// Its `embeddings` output's width, where it writes one.
     pub fn width(&self) -> Option<u32> {
+        self.output("embeddings")
+    }
+
+    /// The width of its output `name`, where it writes one (a reranker's
+    /// `logits` or `scores`).
+    pub fn output(&self, name: &str) -> Option<u32> {
         self.lane
             .outputs
             .iter()
-            .find(|o| o.name == "embeddings")
+            .find(|o| o.name == name)
             .map(|o| o.width)
     }
 
