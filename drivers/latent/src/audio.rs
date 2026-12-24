@@ -225,6 +225,7 @@ pub async fn generate(
             sched: &sched,
             cells: frames,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: vec![
                 ("seconds_start", req.seconds_start),

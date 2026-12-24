@@ -809,9 +809,15 @@ pub async fn generate(
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
 
     let (steps, guidance) = clip_sampling(req, stated)?;
+    // (one guidance an expert where the meta states it so and the request
+    // names none; a request's one number guides every expert)
+    let by_expert = match req.guidance {
+        Some(_) => Vec::new(),
+        None => crate::guidance_by_expert(&inferlet::model::meta_value()?)?,
+    };
     let cfg = match space.guidance {
         model::Guidance::Embedded => false,
-        model::Guidance::Cfg => guidance != 1.0,
+        model::Guidance::Cfg => guidance != 1.0 || by_expert.iter().any(|&g| g != 1.0),
         model::Guidance::Unguided if guidance == 1.0 => false,
         model::Guidance::Unguided => {
             return Err(crate::unguided(guidance).into());
@@ -879,6 +885,7 @@ pub async fn generate(
             sched: &sched,
             cells,
             guidance,
+            by_expert: by_expert.clone(),
             cfg,
             constants: Vec::new(),
             zeroed: Vec::new(),
@@ -977,6 +984,7 @@ pub async fn generate(
             sched: &sched,
             cells,
             guidance,
+            by_expert: by_expert.clone(),
             cfg,
             constants: Vec::new(),
             zeroed: Vec::new(),

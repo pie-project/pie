@@ -255,6 +255,8 @@ fn encode(
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Sampling {
     steps: Option<u32>,
+    /// `guidance`: its number, or the first of one an expert
+    /// ([`guidance_by_expert`]).
     guidance: Option<f32>,
     /// `size`, `{"width", "height"}` in pixels: read by pictures and clips.
     size: Option<(u32, u32)>,
@@ -284,9 +286,28 @@ impl Sampling {
             steps: at("steps")
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u32::try_from(v).ok()),
-            guidance: at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32),
+            guidance: guidance_by_expert(meta)?
+                .first()
+                .copied()
+                .or_else(|| at("guidance").and_then(|v| v.as_f64()).map(|g| g as f32)),
             size,
         })
+    }
+}
+
+/// The guidance the meta states one an expert (`sampling.guidance` a list,
+/// in its experts' order: Wan 2.2 A14B's high-noise expert's, then its
+/// low-noise one's); empty where it states one number, or none.
+fn guidance_by_expert(meta: &serde_json::Value) -> std::result::Result<Vec<f32>, String> {
+    match meta.get("sampling").and_then(|s| s.get("guidance")) {
+        Some(serde_json::Value::Array(each)) => (each.iter())
+            .map(|g| g.as_f64().map(|g| g as f32))
+            .collect::<Option<Vec<f32>>>()
+            .filter(|each| !each.is_empty())
+            .ok_or_else(|| {
+                format!("`sampling.guidance` is a number or one an expert, not {each:?}")
+            }),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -1191,6 +1212,7 @@ async fn generate(
             sched: &sched,
             cells: w * h,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
             zeroed: Vec::new(),
@@ -1250,6 +1272,7 @@ async fn generate(
             sched: &sched,
             cells: n,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: Vec::new(),
             zeroed,
@@ -1572,6 +1595,12 @@ mod tests {
         );
         assert!(of(serde_json::json!({"size": 512})).is_err());
         assert_eq!(of(serde_json::json!({})), Ok(Sampling::default()));
+        // one guidance an expert: the first is a plain request's number
+        assert_eq!(
+            of(serde_json::json!({"guidance": [4.0, 3.0]})).map(|s| s.guidance),
+            Ok(Some(4.0))
+        );
+        assert!(of(serde_json::json!({"guidance": []})).is_err());
     }
 
     #[test]

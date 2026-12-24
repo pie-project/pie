@@ -863,6 +863,27 @@ fn each_stated_size_multiple_is_the_one_its_grids_need() {
     );
 }
 
+/// Wan 2.2 T2V-A14B states its card's guidance one an expert, 4.0 its high-noise expert's and
+/// 3.0 its low-noise one's, at 40 steps; the same size as one denoiser (`experts=1`) stating
+/// two is refused as it opens, naming both counts.
+#[test]
+fn a_guidance_one_an_expert_is_one_each_expert() {
+    let stated = meta(&opened("wan2(size=t2v_a14b)"))["sampling"].clone();
+    assert_eq!(stated["steps"], 40);
+    assert_eq!(stated["guidance"], serde_json::json!([4.0, 3.0]));
+    let entry = "wan2(experts=1,size=t2v_a14b)";
+    let Err(refused) =
+        poem_compiler::catalog::open_spelled(&Source::dir(crate::programs::models()), entry)
+    else {
+        panic!("{entry}: two guidances for one expert open");
+    };
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.contains("states 2 numbers, one an expert; this model's experts are 1"),
+        "{refused}"
+    );
+}
+
 /// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
 /// count of its release's to state, or no request of the driver's to answer.
 const NO_STEPS: [(&str, &str); 4] = [
