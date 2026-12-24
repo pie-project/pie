@@ -130,6 +130,75 @@ __global__ void embed_offset_binary(
         Elem<bf16>::from_f32(__fmul_rn(static_cast<float>(code), gain));
 }
 
+// A GGUF Q2_K or Q3_K table's rows (`Dtype::U2g16k`, `I3g16k`, stored as
+// they are: 256-weight super-blocks laid as llama.cpp's `block_q2_K` and
+// `block_q3_K`), each weight decoded as it lands, as `dequantize_row_q2_K`
+// and `_q3_K` decode it: its sub-block's factor `d·scale` (and
+// `dmin·min`) first, then the code, each product and difference rounded
+// once (`__fmul_rn`, `__fsub_rn`: no contraction to a fused multiply-add).
+// A block of the grid's `y` dimension is one super-block of the row, a
+// thread one weight of it.
+template <int kBits>
+__device__ __forceinline__ float kq_weight(const u8* b, int e);
+
+// Sub-block `j`'s 6-bit scale of Q3_K's twelve bytes, as stored (`- 32` is
+// the caller's).
+__device__ __forceinline__ int kq3_scale(int j, const u8* s) {
+    const int low = (j < 8) ? (s[j % 8] & 0x0F) : (s[j % 8] >> 4);
+    const int top = (s[8 + j % 4] >> (2 * (j / 4))) & 3;
+    return low | (top << 4);
+}
+
+template <int kBits>
+__device__ __forceinline__ float kq_weight(const u8* b, int e) {
+    if constexpr (kBits == 2) {
+        // scales[16], qs[64], d, dmin
+        const int n = e / 128, j = (e % 128) / 32, t = e % 32;
+        const int sc = b[n * 8 + j * 2 + (t >= 16)];
+        const int q = (b[16 + n * 32 + t] >> (2 * j)) & 3;
+        const float dl = __fmul_rn(kq_f16(b + 80), static_cast<float>(sc & 0x0F));
+        const float ml = __fmul_rn(kq_f16(b + 82), static_cast<float>(sc >> 4));
+        return __fsub_rn(__fmul_rn(dl, static_cast<float>(q)), ml);
+    } else {
+        static_assert(kBits == 3);
+        // hmask[32], qs[64], scales[12], d
+        const int n = e / 128, j = (e % 128) / 32, t = e % 32;
+        const int q = (b[32 + n * 32 + t] >> (2 * j)) & 3;
+        const int borrow = (b[t] & (1 << (n * 4 + j))) ? 0 : 4;
+        const float dl = __fmul_rn(
+            kq_f16(b + 108), static_cast<float>(kq3_scale(n * 8 + j * 2 + (t >= 16), b + 96) - 32));
+        return __fmul_rn(dl, static_cast<float>(q - borrow));
+    }
+}
+
+template <int kBits, int kBlockBytes>
+__global__ void embed_kquant(
+    const i32* __restrict__ token_ids,
+    const u8* __restrict__ weight,
+    bf16* __restrict__ y,
+    int hidden, int vocab, int offset, int band,
+    const u32* __restrict__ win)
+{
+    const int n = blockIdx.x;
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+    const int g = blockIdx.y;
+    const int e = threadIdx.x;
+
+    // A vocab band lands zeros for the other bands' ids, as
+    // `embed_offset_binary`'s.
+    const i32 id = token_ids[plane_row] - offset;
+    bf16* out = y + static_cast<long long>(plane_row) * hidden + g * 256 + e;
+    if (band > 0 && (id < 0 || id >= band)) {
+        *out = Elem<bf16>::from_f32(0.f);
+        return;
+    }
+    const int tid = (id >= 0 && id < vocab) ? id : 0;
+    const u8* blk = weight + static_cast<long long>(tid) * (hidden / 256) * kBlockBytes
+                    + static_cast<long long>(g) * kBlockBytes;
+    *out = Elem<bf16>::from_f32(kq_weight<kBits>(blk, e));
+}
+
 template <class T>
 __global__ void embed_vocab_shard(
     const i32* __restrict__ token_ids,

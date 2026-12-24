@@ -428,6 +428,21 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     )
                 }
+                // A GGUF Q2_K or Q3_K table stored as it is (the tied one a
+                // head reads as stored), or a rank's band of it: its rows
+                // decoded as they land.
+                #[cfg(not(feature = "rocm"))]
+                None if crate::kernels_cuda::gather::k_quant_block(self.tensor(*table).dtype)
+                    .is_some() =>
+                {
+                    crate::kernels_cuda::gather::embed_kquant(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        self.tensor(*table),
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
                 None if self.tensor(*table).rows < *vocab => {
                     {
                         let tbl = self.tensor(*table);
