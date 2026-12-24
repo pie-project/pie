@@ -235,7 +235,7 @@ async fn main(input: Input) -> Result<Output> {
     let rgb = picture
         .resize(w, h, filter(&spec.filter)?)
         .and_then(|f| f.crop(-(left as i32), -(top as i32), gw, gh, (grey, grey, grey)))
-        .and_then(|f| f.encode(ImageFormat::RawRgb8))
+        .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
         .map_err(|e| format!("image: {e}"))?
         .bytes();
     let pixels: Vec<f32> = rgb
@@ -302,7 +302,7 @@ async fn main(input: Input) -> Result<Output> {
                 .flat_map(|v| [((v - black) / span * 255.0).round() as u8; 3])
                 .collect();
             let png = Frames::from_rgb8(&grey, pw, ph, 1, 0.0)
-                .and_then(|f| f.encode(ImageFormat::Png))
+                .and_then(|f| f.encode(ImageFormat::Png, None))
                 .map_err(|e| format!("{name}: {e}"))?;
             files.push(send(&png, format!("{name}.png")));
         }

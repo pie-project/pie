@@ -110,7 +110,7 @@ fn frames(spec: &Clip, blob: &Blob) -> Result<(Channel, Vec<u32>)> {
             .frame(at)
             .and_then(|f| f.resize(w, h, filter))
             .and_then(|f| f.crop(window(w), window(h), crop, crop, (0, 0, 0)))
-            .and_then(|f| f.encode(ImageFormat::RawRgb8))
+            .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
             .map_err(|e| format!("input: {e}"))?
             .bytes();
         pixels.extend(
