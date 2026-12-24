@@ -114,6 +114,7 @@ fn push_content(
         None | Some(Value::Null) => {}
         Some(Value::String(s)) => message.push_text(s),
         Some(Value::Array(parts)) => {
+            message.listed = true;
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => {

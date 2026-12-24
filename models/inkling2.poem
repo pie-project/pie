@@ -399,8 +399,10 @@ def config(size = "mini", layers = None, experts = None, packed = False, kv_dtyp
         c = amended(c, loop_end = min(c.loop_end, layers))
     if experts != None:
         c = amended(c, experts = experts)
+    if packed and not getattr(c, "packs", True):
+        fail("Inkling 2: the size `{}` has no packed form: leave `packed` out".format(size))
     # Its importer reads the experts as they are held.
-    return amended(c, packed = packed and getattr(c, "packs", True))
+    return amended(c, packed = packed)
 
 def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """Inkling 2 of the size `size` names (`SIZES`), `layers` deep and

@@ -164,8 +164,10 @@ impl Format {
                 stated = true;
             }
             match m.role {
+                // A list of no parts is no message.
+                Role::System if m.listed && m.parts.is_empty() => {}
                 Role::System => match identity.take().filter(|_| !self.identified(&m.content)) {
-                    Some(line) if m.parts.len() > 1 => {
+                    Some(line) if m.in_parts() => {
                         message(&mut p, SYSTEM, "", TEXT, line);
                         texts(&mut p, SYSTEM, "", m);
                     }
@@ -261,9 +263,9 @@ impl Format {
     }
 }
 
-/// The text of `m`, each of several parts a message of its own.
+/// The text of `m`, each part of a list a message of its own.
 fn texts(p: &mut Pieces, role: &str, name: &str, m: &Message) {
-    if m.parts.len() < 2 {
+    if !m.in_parts() {
         return message(p, role, name, TEXT, &m.content);
     }
     for part in &m.parts {
@@ -386,6 +388,18 @@ mod tests {
             (Some("I am M. now"), "I am M. now"),
         ] {
             assert_eq!(written(&own, &asked(system)), prompt(body, "0.45"));
+        }
+
+        // A list's parts follow the identity, one or more.
+        for parts in [&["Be brief."][..], &["Be brief.", "Be kind."]] {
+            let mut req = asked(Some(""));
+            let mut system = Message::new(Role::System);
+            system.listed = true;
+            parts.iter().for_each(|part| system.push_text(*part));
+            req.messages[0] = system;
+            let body = parts.join(&format!("{END}{SYSTEM}{TEXT}"));
+            let body = format!("You are M.{END}{SYSTEM}{TEXT}{body}");
+            assert_eq!(written(&own, &req), prompt(&body, "0.45"));
         }
 
         let mut req = asked(None);

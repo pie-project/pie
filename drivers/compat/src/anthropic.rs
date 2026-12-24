@@ -82,6 +82,7 @@ fn push_texts(message: &mut Message, value: &Value, what: &str) -> Result<(), Ap
     match value {
         Value::String(s) => message.push_text(s.as_str()),
         Value::Array(blocks) => {
+            message.listed = true;
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
