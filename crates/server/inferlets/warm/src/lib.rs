@@ -90,6 +90,7 @@ async fn main(input: String) -> std::result::Result<String, String> {
         images: &[],
         at: &[],
         ends: &[],
+        heard: &[],
         inputs: Some(std::rc::Rc::new(zeros)),
     };
     let mut run = step::prefill(Pipeline::new(), prompt, sampling, input.max_tokens, None).await?;

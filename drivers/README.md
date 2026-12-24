@@ -170,6 +170,7 @@ template of its own.
 | `falcon` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
 | `falcon(size=7b_instruct)` | `driver = "turns.wasm"` | |
 | `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`), where a sampled turn can hold a pause of many seconds, as the release's own does; long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
+| `fish_realtime(size=mini_thinker)` | `driver = "chatml.wasm"` | hears a user's `input_audio` (base64 WAV) and `audio_url` parts beside its text; a prompt past its first clip is never shared. [Fish Audio Community License](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/main/LICENSE): commercial use at USD 500,000 of yearly revenue or more, and serving it to others, need a written license. The `mini_atd` size, a turn detector, runs with `examples/turn-detection` |
 | `florence2` | `driver = "florence.wasm"` | |
 | `flux(size=dev)` | `driver = "latent.wasm"` | |
 | `flux(size=schnell)` | `driver = "latent.wasm"` | |

@@ -220,6 +220,7 @@ fn content(p: &mut Pieces, m: &Message, spans: Option<&Vec<Span>>) {
                 let span = spans.and_then(|s| s.get(*i)).cloned().unwrap_or_default();
                 p.span(span);
             }
+            Part::Audio(_) => {}
         }
     }
 }
