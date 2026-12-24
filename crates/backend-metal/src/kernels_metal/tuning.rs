@@ -122,7 +122,9 @@ impl Qmm {
                 );
                 at.bits == 4 && at.group == 64 && at.rows >= 8 && at.n % i64::from(bn) == 0
             }
-            Qmm::Nax => at.bits == 4 && at.group == 64 && at.n % 64 == 0 && at.k % 64 == 0,
+            Qmm::Nax => {
+                at.bits == 4 && matches!(at.group, 32 | 64) && at.n % 64 == 0 && at.k % 64 == 0
+            }
             Qmm::Staged => at.bits == 4 && at.group == 64 && at.rows <= 8 && at.n % 64 == 0,
             Qmm::Register => {
                 at.bits == 4 && at.group == 64 && at.rows <= 8 && at.n % 64 == 0 && at.k % 256 == 0
