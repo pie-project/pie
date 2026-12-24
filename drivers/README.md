@@ -57,8 +57,43 @@ async fn serve(
   (speech that reaches the most frames a request may speak, short of its
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a
   streamed one ends without a mark but in the worker's log)
+- `realtime`: `/v1/realtime`, a live spoken conversation over a WebSocket in
+  OpenAI's realtime events, for a model that listens while it speaks
 
 Each crate's docs list its `args`.
+
+## A request that streams
+
+A request's `body` comes whole (`req.json().await`, `req.body.whole().await`)
+or as its client sends it (`req.body.next().await`). A WebSocket is a request
+too: `req.websocket` says so, and a response opened with status 101 accepts
+it. What a side has not read holds the other back, 4 MiB at each hop; a
+request that passes nothing either way for the gateway's `idle_secs` (300)
+is ended.
+
+## A live conversation
+
+`realtime` serves a model whose `meta.duplex` says how it converses. The
+client streams 16-bit mono at the model's rate and gets the same back:
+
+```toml
+[engine]
+max_context = 28500      # a row a frame of 133 ms, and the prompt: an hour of Haru
+
+[routes."/v1/realtime"]
+driver = "realtime.wasm"
+args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 WAV>" } } }
+```
+
+- The model decides when to speak and stops when it is spoken over, so a
+  client neither commits audio nor cancels a response; those events, tools,
+  text input and transcripts of the user are refused by name.
+- `instructions` and `voice` are read as the conversation begins: at the first
+  audio, or at a `response.create`, which has the model speak first.
+- Ours, not the release's: a response opens at the first frame with text and
+  closes after `quiet_frames` (8) silent ones, and the silence between two is
+  not sent; a session more than `max_lag_ms` (2000) behind its audio ends with
+  the error `behind`, and makes up less by leaving out silent frames of a reply.
 
 ## Routes by model
 
@@ -118,6 +153,7 @@ template of its own.
 | `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony.wasm"` | |
 | `granite_docling` | `driver = "turns.wasm"` | |
+| `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; set `[engine] max_context`, a row a frame of 133 ms: the default 4096 ends a conversation after nine minutes; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
 | `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling` | `driver = "inkling.wasm"` | |

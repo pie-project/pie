@@ -1,0 +1,15 @@
+[package]
+name = "realtime"
+version = "0.1.0"
+edition = "2024"
+description = "The realtime driver: OpenAI's realtime sessions, a live spoken conversation over a WebSocket."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+compat = { path = "../compat" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
