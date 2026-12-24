@@ -144,12 +144,7 @@ pub fn prompted(
     else {
         return Ok(made);
     };
-    let read = |prompt: &str| {
-        let roles = (model::role("bos"), model::role("eos"));
-        template.tokens(prompt, roles, inferlet::pieces::encode_marked)
-    };
-    let suffix = template.suffix(model::role("eos"), inferlet::pieces::encode_marked)?;
-    let encoded = encode(pipe, context, texts, read, &suffix, template.drop, trace)?;
+    let encoded = encode(pipe, context, template, texts, trace)?;
     for (inputs, (ctx, len)) in made.iter_mut().zip(encoded) {
         inputs.insert("context".into(), ctx);
         inputs.insert("length".into(), len);

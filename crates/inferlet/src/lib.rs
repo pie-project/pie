@@ -107,7 +107,7 @@ pub mod model {
         AudioSpace, BlockDrafter, Condition, CutSpan, Encoding, Guidance, LatentSpace,
         ScheduleFact, ScheduleKind, Solver, Start, StreamShift, TextCut, TextPad, audio,
         conditions, draft_block, draft_depth, latent, meta_value, schedule, solver, start,
-        text_cut, text_pad,
+        text_cut, text_pad, text_tokenizer, text_tokenizer_of,
     };
     pub use crate::pie::inferlet::model::{
         InputAxis, InputDecl, LaneDecl, MultipleUpTo, OutputDecl, RowCount, SwitchDecl,
