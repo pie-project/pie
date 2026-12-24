@@ -188,6 +188,35 @@ fn index_room(keys: u64, ops: impl Iterator<Item = (u64, IndexScore, u32)>) -> O
 }
 
 impl Scratch {
+    /// A plane of no rooms, for a walk that launches nothing.
+    pub(crate) fn none(device: &Context) -> Result<Scratch> {
+        Ok(Scratch {
+            plane: Plane {
+                buffer: Buffer::zeroed(device, 0)?,
+                base: 0,
+            },
+            limit: std::cell::Cell::new((0, 0)),
+            plane_bytes: 0,
+            ephemeral_bytes: 0,
+            constants: crate::inputs::Region::unplaced(0, Buffer::zeroed(device, 0)?),
+            constant_image: Vec::new(),
+            precast: None,
+            partials: None,
+            routed: None,
+            register: None,
+            index: None,
+            index_keys: 0,
+            copy: None,
+            spatial: None,
+            distances: None,
+            channels: None,
+            frames: None,
+            ple: Vec::new(),
+            capacity: Vec::new(),
+            routers: Vec::new(),
+        })
+    }
+
     pub fn reserve(
         device: &Context,
         trace: &Trace,

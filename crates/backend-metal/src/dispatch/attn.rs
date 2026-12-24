@@ -1053,7 +1053,6 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
-            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,
@@ -1435,11 +1434,7 @@ impl Run<'_> {
                 ratio,
                 entries,
             } => {
-                let Some(state) = self.pool_state(*pages)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.pool_gather",
-                    });
-                };
+                let state = self.pool_state(*pages)?;
                 attn::pool::gather(
                     self.ctx(),
                     self.tensor(*boundary_pos)?,
@@ -1461,11 +1456,7 @@ impl Run<'_> {
                 head_dim,
                 ratio,
             } => {
-                let Some(state) = self.pool_state(*pages)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.pool_state_write",
-                    });
-                };
+                let state = self.pool_state(*pages)?;
                 attn::pool::state_write(
                     self.ctx(),
                     self.tensor(*kv)?,
