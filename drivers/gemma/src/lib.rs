@@ -130,6 +130,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                clips: Vec::new(),
                 prefix: prompt.prefix,
             },
             guide,

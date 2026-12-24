@@ -2,8 +2,8 @@
 # Qwen3-Next and Ornith 1.5, each sizes of its own): `def model(size,
 # drafter, ...)` is the program its arguments name (`-a size=d4b`,
 # `-a size=3p6_27b`), `qwen35(c)` the model of dimensions `c`. Its weights
-# state no dtype, unless `trunk_dtype` declares the trunk's projections at
-# one: the deployment's precisions hold the rest. Its kv rows are kept at the
+# state no dtype, unless `trunk_dtype` declares the trunk's projections and
+# experts at one: the deployment's precisions hold the rest. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype.
 #
 # Served so far: the trunk (gated attention every `attn_every` layers,
@@ -198,8 +198,23 @@ def gdn(c, conv_state, delta_state):
 
     return module(s, forward)
 
+def routed_mlp(c):
+    """Routed experts beside a shared one, its output under a scalar gate."""
+    return moe(
+        c.hidden,
+        c.inter,
+        c.experts,
+        min(c.top_k, c.experts),
+        trunk_dtype_of(c),
+        shared = swiglu(c.hidden, c.shared_inter, trunk_dtype_of(c), group = "shared"),
+        shared_gate = True,
+        group = "experts",
+        router_group = "router",
+    )
+
 def decoder_layer(l, c):
-    """Pre-norm hybrid layer: GDN or gated attention (LoRA-adapted) + dense MLP."""
+    """Pre-norm hybrid layer: GDN or gated attention + MLP, dense or routed,
+    its mixer LoRA-adapted unless `c.adapted` is false."""
     is_attn = l % c.attn_every == c.attn_every - 1
     qkv = 2 * c.k_heads * c.k_dim + c.v_heads * c.v_dim
     s = struct(
@@ -211,24 +226,15 @@ def decoder_layer(l, c):
         ),
         mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = moe(
-            c.hidden,
-            c.inter,
-            c.experts,
-            min(c.top_k, c.experts),
-            None,
-            shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
-            shared_gate = True,
-            group = "experts",
-            router_group = "router",
-        ) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype_of(c)),
-        lora = residual_lora(c.hidden),
+        mlp = routed_mlp(c) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype_of(c)),
+        lora = residual_lora(c.hidden) if getattr(c, "adapted", True) else None,
     )
 
     def forward(s, y, inputs, trunk_inputs, vision = False):
         x = s.mixer_norm(y)
         o = s.attn(x, inputs, lanes = trunk_inputs, vision = vision) if s.attn != None else s.gdn(x, inputs)
-        o = s.lora(x, o)
+        if s.lora != None:
+            o = s.lora(x, o)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
@@ -245,10 +251,12 @@ def kv_of(c):
 
 def mtp_head(c, eagle = False):
     """Qwen 3.5's MTP draft head (the part `mtp`), or EAGLE's (`eagle`):
-    one gated-attention layer over kv of its own."""
+    one gated-attention layer over kv of its own, its MLP routed as the
+    trunk's where `c.mtp_routed`."""
     norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True)
     kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_of(c))
-    return mtp(c, gated_attn(c, kv), swiglu(c.hidden, c.inter, trunk_dtype_of(c)), norm, eagle = eagle, dtype = trunk_dtype_of(c))
+    mlp = routed_mlp(c) if getattr(c, "mtp_routed", False) else swiglu(c.hidden, c.inter, trunk_dtype_of(c))
+    return mtp(c, gated_attn(c, kv), mlp, norm, eagle = eagle, dtype = trunk_dtype_of(c))
 
 # How a Qwen 3.5 checkpoint is laid out: Hugging Face safetensors (multimodal
 # or text-only) and MLX (norms stored less one).
@@ -262,7 +270,7 @@ def dflash_variants(c):
     return stated if type(stated) == "list" else [stated]
 
 def trunk_dtype_of(c):
-    """The dtype `c` declares its trunk's projections at (`model(trunk_dtype
+    """The dtype `c` declares its trunk's projections and experts at (`model(trunk_dtype
     = ...)`), None where they are held as released."""
     return getattr(c, "trunk_dtype", None)
 
@@ -921,8 +929,8 @@ def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision 
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its vision tower unless
     `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none; its trunk's projections declared at the
-    dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
+    the deployment's where none; its trunk's projections and experts
+    declared at the dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
     where none; its attentions' K and V cached turned by a Hadamard where
     `rotate_kv`."""
     return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, trunk_dtype = trunk_dtype, rotate_kv = rotate_kv, **overrides), drafters = [drafter] if drafter != None else [])

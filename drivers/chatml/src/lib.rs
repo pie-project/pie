@@ -96,6 +96,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                clips: prompt.clips,
                 prefix: prompt.prefix,
             },
             guide,

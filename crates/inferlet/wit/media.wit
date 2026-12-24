@@ -166,9 +166,9 @@ interface media {
         // Put `count` runs of `len` frames from frame `start` into `ch`'s
         // cell, each `[mels][len]` row-major (or, `by-frame`, `[len][mels]`:
         // each frame's bands together) and one after the next, as f32:
-        // `channel.put`'s seed, for a pass that binds `ch` as an input. A
-        // run past the clip, or a channel that is not this many f32, is
-        // refused by name.
+        // `channel.put`'s seed, for a pass that binds `ch` as an input. The
+        // last run's frames past the clip's end are zeros. A run that starts
+        // past it, or a channel that is not this many f32, is refused by name.
         to-channel: func(ch: borrow<channel>, start: u32, len: u32, count: u32, by-frame: bool)
             -> result<_, error>;
     }

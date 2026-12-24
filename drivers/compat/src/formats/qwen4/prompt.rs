@@ -63,7 +63,7 @@ pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
 fn texts(m: &Message) -> impl Iterator<Item = &str> {
     m.parts.iter().filter_map(|part| match part {
         Part::Text(text) => Some(text.as_str()),
-        Part::Image(_) => None,
+        Part::Image(_) | Part::Audio(_) => None,
     })
 }
 
@@ -110,6 +110,7 @@ pub fn build_with<P>(
                                 out.tokens.extend(span.tokens);
                                 out.images.push(image);
                             }
+                            Part::Audio(_) => {}
                         }
                     }
                     out.push(&[end], encode)?;

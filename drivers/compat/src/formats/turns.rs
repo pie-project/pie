@@ -402,7 +402,7 @@ fn text(m: &Message) -> String {
         .iter()
         .filter_map(|part| match part {
             Part::Text(text) => Some(text.as_str()),
-            Part::Image(_) => None,
+            Part::Image(_) | Part::Audio(_) => None,
         })
         .collect()
 }

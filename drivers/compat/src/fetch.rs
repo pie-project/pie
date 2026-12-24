@@ -1,4 +1,4 @@
-//! The pictures a request names by URL, fetched over `wasi:http`: http(s)
+//! The pictures and clips a request names by URL, fetched over `wasi:http`: http(s)
 //! only, at most [`LIMIT`] bytes, the whole fetch bounded by [`DEADLINE`].
 //! A fetch that fails, or answers other than 2xx, is the request's mistake.
 
@@ -67,12 +67,15 @@ pub fn target(url: &str) -> Result<Target, String> {
     })
 }
 
-/// Every message's pictures named by URL, fetched into its
-/// [`crate::Message::images`].
-pub async fn pictures(req: &mut ChatRequest) -> Result<(), String> {
+/// Every message's pictures and clips named by URL, fetched into its
+/// [`crate::Message::images`] and [`crate::Message::clips`].
+pub async fn media(req: &mut ChatRequest) -> Result<(), String> {
     for message in &mut req.messages {
         for (image, url) in std::mem::take(&mut message.remote) {
             message.images[image] = get(&url).await?;
+        }
+        for (clip, url) in std::mem::take(&mut message.remote_clips) {
+            message.clips[clip] = get(&url).await?;
         }
     }
     Ok(())

@@ -45,9 +45,9 @@ pub struct Hearing {
 
 /// The bound model's hearing, as its program's `meta.audio` states it:
 /// `{"rate", "mels", "n_fft", "hop"}` for Whisper's log-mel, and past those
-/// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`
-/// or `"zeros"`) and `"scale"` (`"peak"`, `"ln"` or `"normalized"`) for
-/// another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
+/// `"window_length"`, `"symmetric"`, `"preemphasis"`, `"edge"` (`"reflect"`,
+/// `"zeros"` or `"within"`), `"trim"` and `"scale"` (`"peak"`, `"floored"`
+/// at `"floor"`, `"ln"` or `"normalized"`) for another ([`media::mel::Spec`]); or `{"rate", "features": "samples"}`,
 /// and `"scale": "normalized"` where it hears them normalized over the
 /// clip. A scale `"normalized"` states its form, its release's:
 /// `"normalize": {"eps", "eps_on": "variance" | "deviation", "unbiased"}`.
@@ -110,20 +110,28 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
             let edge = match word("edge", "reflect")?.as_str() {
                 "reflect" => media::mel::Edge::Reflect,
                 "zeros" => media::mel::Edge::Zeros,
+                "within" => media::mel::Edge::Within,
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.edge` `{other}` is neither `reflect` nor `zeros`"
+                        "the model's `meta.audio.edge` `{other}` is none of `reflect`, `zeros` \
+                         and `within`"
                     ));
                 }
             };
             let scale = match word("scale", "peak")?.as_str() {
                 "peak" => media::mel::Scale::Peak,
+                "floored" => media::mel::Scale::Floored(
+                    stated("floor")
+                        .and_then(serde_json::Value::as_f64)
+                        .ok_or("the model's `meta.audio.scale` `floored` states no `floor`")?
+                        as f32,
+                ),
                 "ln" => media::mel::Scale::Ln,
                 "normalized" => media::mel::Scale::Normalized(normalization(audio)?),
                 other => {
                     return Err(format!(
-                        "the model's `meta.audio.scale` `{other}` is none of `peak`, `ln` and \
-                         `normalized`"
+                        "the model's `meta.audio.scale` `{other}` is none of `peak`, `floored`, \
+                         `ln` and `normalized`"
                     ));
                 }
             };
@@ -139,6 +147,10 @@ fn hearing_of(audio: &serde_json::Value) -> Result<Hearing, String> {
                 preemphasis,
                 edge,
                 scale,
+                trim: match stated("trim") {
+                    None => 0,
+                    Some(_) => figure("trim")? as usize,
+                },
             })
         }
         other => {
@@ -252,7 +264,8 @@ fn hear_samples(clip: Arc<Vec<f32>>, hearing: Hearing) -> Result<Audio, String> 
 impl Audio {
     /// `count` runs of `len` frames from `start`, one after the next, each
     /// `[mels][len]` row-major or, `by_frame`, `[len][mels]`: the cell
-    /// `to-channel` puts.
+    /// `to-channel` puts. Frames past the clip's last are zeros, as a
+    /// release pads a batch of runs.
     pub fn runs(
         &self,
         start: u32,
@@ -262,7 +275,7 @@ impl Audio {
     ) -> Result<Vec<f32>, String> {
         let (start, len, count) = (start as usize, len as usize, count as usize);
         let (frames, mels) = (self.frames as usize, self.mels as usize);
-        if len == 0 || count == 0 || start + len * count > frames {
+        if len == 0 || count == 0 || start + len * (count - 1) >= frames {
             return Err(format!(
                 "audio.to-channel: {count} runs of {len} frames from {start} are no part of the clip's {frames}"
             ));
@@ -272,12 +285,20 @@ impl Audio {
             let from = start + c * len;
             if by_frame {
                 for t in from..from + len {
-                    out.extend((0..mels).map(|m| self.mel[m * frames + t]));
+                    out.extend((0..mels).map(|m| {
+                        if t < frames {
+                            self.mel[m * frames + t]
+                        } else {
+                            0.0
+                        }
+                    }));
                 }
             } else {
                 for m in 0..mels {
                     let at = m * frames + from;
-                    out.extend_from_slice(&self.mel[at..at + len]);
+                    let held = len.min(frames - from);
+                    out.extend_from_slice(&self.mel[at..at + held]);
+                    out.resize(out.len() + len - held, 0.0);
                 }
             }
         }
@@ -708,6 +729,7 @@ mod tests {
             preemphasis: None,
             edge: media::mel::Edge::Reflect,
             scale: media::mel::Scale::Peak,
+            trim: 0,
         }
     }
 
