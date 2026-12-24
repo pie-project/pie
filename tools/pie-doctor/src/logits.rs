@@ -165,6 +165,15 @@ pub fn run(
             .exists()
             .then_some(default_profiles.as_path()),
     };
+    let memory: server::config::MemoryConfig = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(|e| e.get("memory"))
+        .cloned()
+        .map(toml::Value::try_into)
+        .transpose()
+        .context("reading `[engine.memory]`")?
+        .unwrap_or_default();
     let steps = tune::teacher_forced_logits(
         &artifact,
         &deployment,
@@ -172,6 +181,7 @@ pub fn run(
         args.prefill,
         args.top_k,
         args.device,
+        memory.residency().device,
         profiles,
         !args.no_measure,
         args.dump_logits.as_deref(),

@@ -77,8 +77,19 @@ fn a_mixed_precision_artifact_is_checked_as_it_is_served() {
     artifact(&path);
     let served = tune::served(&path, &arch, "cuda").unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(served.deploy.weights.len(), 2, "{}", served.deploy);
-    let steps = tune::teacher_forced_logits(&path, &served, &[1, 2, 3], 1, 1, 0, None, false, None)
-        .unwrap_or_else(|why| panic!("{why}"));
+    let steps = tune::teacher_forced_logits(
+        &path,
+        &served,
+        &[1, 2, 3],
+        1,
+        1,
+        0,
+        engine::Allowance::WHOLE,
+        None,
+        false,
+        None,
+    )
+    .unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(steps.len(), 3);
     assert!(
         steps
