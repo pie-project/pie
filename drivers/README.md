@@ -312,7 +312,8 @@ template of its own.
 | `xlm_roberta(size=bge_reranker_v2_m3)` | `driver = "embed.wasm"` | `/v1/rerank`, its score the sigmoid of its one label. |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | |
-| `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Mini-hf`: the release's other forms hold no codec and do not speak; `voice` is one of its 27; `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
+| `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Mini-hf`: the release's other forms hold no codec and do not speak; `voice` is one of its 27, or one of the route's `references`, a clip whose first 30 s it speaks like (text in another language than the clip's may come out garbled); `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
+| `zonos3(size=small)` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Small`'s `zonos3/` files, one precision of its experts, beside the root's `tokenizer.json`; it holds no voices: `voice` is `default`, one the `seed` draws and `instructions` describe, or one of the route's `references`, a clip of 1 to 68 s and what it says; `[speaker:1]` in `input` turns to another speaker; it reads no `[pause:s]` and transcribes nothing here |
 
 Known gaps against the release templates:
 

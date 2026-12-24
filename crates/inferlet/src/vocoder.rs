@@ -408,7 +408,7 @@ pub fn limit(x: &mut [f32], headroom_db: f32, limit_db: f32) {
 /// A complex DFT of `n` points, split over `n`'s prime factors (Cooley and
 /// Tukey's): a part of `p` points summed directly, so `n` costs `n` times the
 /// sum of its factors, and a prime `n` its square.
-struct Dft {
+pub struct Dft {
     /// The primes `n` is the product of, ascending.
     factors: Vec<usize>,
     cos: Vec<f64>,
@@ -416,7 +416,8 @@ struct Dft {
 }
 
 impl Dft {
-    fn new(n: usize) -> Dft {
+    #[must_use]
+    pub fn new(n: usize) -> Dft {
         let (cos, sin) = (0..n)
             .map(|k| {
                 let a = 2.0 * PI * k as f64 / n as f64;
@@ -440,7 +441,7 @@ impl Dft {
 
     /// `re + i·im` transformed in place, `e^(-2πikn/N)` (or `+` if
     /// `inverse`), unscaled.
-    fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+    pub fn run(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
         let from = (re.to_vec(), im.to_vec());
         let widest = self.factors.last().copied().unwrap_or(1);
         let mut part = vec![(0.0, 0.0); widest];

@@ -211,6 +211,7 @@ fn module_release(c: &Zonos3) -> Release {
         }
     }
     codec(&mut t);
+    speaker(&mut t);
     for (voice, frames) in VOICES {
         t.put_as(
             format!("{voice}.codes"),
@@ -219,6 +220,93 @@ fn module_release(c: &Zonos3) -> Release {
         );
     }
     t.release()
+}
+
+/// The encoder of a clip's speaker, f32 as the release holds it.
+fn speaker(t: &mut Tensors) {
+    let mut put = |name: String, shape: &[usize]| {
+        t.put_as(format!("speaker_encoder.{name}"), shape, Dtype::F32);
+    };
+    fn normed(put: &mut dyn FnMut(String, &[usize]), stem: &str, dim: usize) {
+        for leaf in ["weight", "bias", "running_mean", "running_var"] {
+            put(format!("{stem}.{leaf}"), &[dim]);
+        }
+    }
+    fn biased(put: &mut dyn FnMut(String, &[usize]), stem: &str, shape: &[usize]) {
+        put(format!("{stem}.weight"), shape);
+        put(format!("{stem}.bias"), &shape[..1]);
+    }
+    let (wide, hidden) = (2560, 64);
+    let f = "feature_extractor";
+    biased(&mut put, &format!("{f}.head.0"), &[32, 1, 3, 3]);
+    normed(&mut put, &format!("{f}.head.1"), 32);
+    // Each stage's blocks: its channels, what they are inside, and how many
+    // convolutions.
+    let mut reads = 32;
+    for (stage, blocks) in [
+        vec![(32, 128, 3); 2],
+        vec![(64, 128, 3); 4],
+        vec![(128, 256, 3); 5],
+        vec![(256, 256, 3), (256, 256, 2), (256, 256, 2)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (i, (dim, inner, convs)) in blocks.into_iter().enumerate() {
+            let n = |leaf: &str| format!("{f}.mect_block{}.{i}.{leaf}", stage + 1);
+            for j in 0..convs {
+                let c = |leaf: &str| n(&format!("cnn_block.{j}.{leaf}"));
+                let each = if j == 0 { inner / reads } else { 1 };
+                put(c("conv1.weight"), &[inner, 1, 3, 3]);
+                put(c("conv2.weight"), &[inner, each, 3, 3]);
+                for k in 1..3 {
+                    let pointwise = c(&format!("conv_pw{k}"));
+                    biased(&mut put, &pointwise, &[inner, inner, 1, 1]);
+                    normed(&mut put, &c(&format!("bn{k}")), inner);
+                }
+                if j == 0 {
+                    put(c("shortcut.0.weight"), &[inner, reads, 1, 1]);
+                    normed(&mut put, &c("shortcut.1"), inner);
+                }
+            }
+            if inner > dim {
+                biased(&mut put, &n("reduce_conv.0"), &[dim, inner, 1, 1]);
+                normed(&mut put, &n("reduce_conv.1"), dim);
+            }
+            biased(&mut put, &n("reduce_project.0"), &[hidden, wide, 1]);
+            biased(&mut put, &n("reduce_project.1"), &[hidden]);
+            biased(&mut put, &n("pos_conv.pos_conv.0"), &[hidden, 1, 113]);
+            normed(&mut put, &n("pos_conv.pos_conv.1"), hidden);
+            biased(&mut put, &n("pos_conv.pos_conv.3"), &[hidden, hidden, 1]);
+            biased(&mut put, &n("expansion_project.0"), &[wide, hidden, 1]);
+            for leaf in [
+                "attention.q_proj",
+                "attention.k_proj",
+                "attention.v_proj",
+                "attention.out_proj",
+                "feed_forward.output_dense",
+            ] {
+                let leaf = n(&format!("transformer.{leaf}"));
+                biased(&mut put, &leaf, &[hidden, hidden]);
+            }
+            for leaf in ["layer_norm", "final_layer_norm"] {
+                biased(&mut put, &n(&format!("transformer.{leaf}")), &[hidden]);
+            }
+            let moe = |leaf: &str| {
+                n(&format!(
+                    "transformer.feed_forward.intermediate_dense.token_moe.{leaf}"
+                ))
+            };
+            put(moe("gate.weight"), &[4, hidden]);
+            put(moe("experts.weight"), &[4 * hidden, hidden]);
+            reads = dim;
+        }
+    }
+    put(format!("{f}.dense3.inputs_weights"), &[1, 4, wide, 1]);
+    biased(&mut put, "encoding_layers.linear1", &[128, wide, 1]);
+    biased(&mut put, "encoding_layers.linear2", &[wide, 128, 1]);
+    normed(&mut put, "bn", 2 * wide);
+    put("linear.weight".into(), &[192, 2 * wide]);
 }
 
 /// The codec's decoder, f32 as the release holds it.
@@ -293,7 +381,7 @@ fn zonos3_reads_a_release_whole() {
         "zonos3.poem",
         &["size=mini"],
         &release(&ZONOS3_MINI, true),
-        &["codec"],
+        &["clip", "codec"],
     );
     reads_whole("zonos3.poem", &["size=mini"], &module_release(&ZONOS3_MINI));
 }
