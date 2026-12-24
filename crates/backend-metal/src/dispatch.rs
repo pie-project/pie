@@ -181,7 +181,8 @@ mod tests {
             ("qwen3(size=0p6b)-u4g64-kv-bf16", None),
             ("flux(size=dev)-u4g64-kv-bf16", None),
             ("deepseek3-u4g64-kv-bf16", None),
-            ("deepseek3-u4g32-kv-bf16", Some("`linear.indexed_matmul`")),
+            ("deepseek3-u4g32-kv-bf16", None),
+            ("deepseek3-ptq1_0-kv-bf16", Some("`linear.indexed_matmul`")),
             ("qwen3(size=0p6b)-nvfp4-kv-bf16", Some("`linear.matmul`")),
             ("qwen3(size=0p6b)-i4g32-kv-bf16", Some("i4g32")),
         ] {
