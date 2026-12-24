@@ -468,7 +468,10 @@ def z_image(c, tap = "", kv = dtype.bf16):
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
-                # beside the unconditional where `guidance` is past 1)
+                # beside the unconditional where `guidance` is past 1). Its
+                # release's scale counts from 0, `cond + s · (cond - uncond)`
+                # (diffusers v0.43.0 pipelines/z_image/pipeline_z_image.py:551): ours is
+                # its + 1, its 0 our 1.
                 "guidance": "cfg",
                 # Its release's tiled decode, past what one fire seats.
                 "decode_tile": {
