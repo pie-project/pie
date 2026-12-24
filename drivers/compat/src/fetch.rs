@@ -175,11 +175,16 @@ impl Answer {
     }
 }
 
-/// The answer of `url` to `body`, a JSON object, sent with `headers`.
+/// The answer of `url` to `body`, a JSON object sent with `headers`, a part
+/// of it made as the one before has gone.
 ///
 /// # Errors
 /// It is no URL, or did not answer.
-pub async fn post(url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<Answer, String> {
+pub async fn post(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: impl Iterator<Item = Vec<u8>>,
+) -> Result<Answer, String> {
     let target = target(url)?;
     let fields = types::Fields::new();
     let json = [("content-type", "application/json")];
@@ -193,8 +198,13 @@ pub async fn post(url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Result<
         .set_method(&types::Method::Post)
         .map_err(|()| "the host sends no POST".to_string())?;
     let sending = async move {
-        // What is left unsent, the other side did not want.
-        drop(writer.write_all(body).await);
+        for part in body {
+            // What is left unsent, the other side did not want.
+            if !writer.write_all(part).await.is_empty() {
+                break;
+            }
+        }
+        drop(writer);
     };
     let (response, ()) = futures::join!(client::send(request), sending);
     let response = response.map_err(|e| format!("`{url}` did not answer: {e:?}"))?;
