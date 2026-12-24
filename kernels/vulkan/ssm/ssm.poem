@@ -215,7 +215,7 @@ def _vk_kda(call, dev):
                 IN("mixed"), RAGGED_INDPTR("csr"), IN("f"), IN("b"), IN("dt_bias", offset = False), IN("a_log", offset = False), IN_AUX("state", 0), OUT("y"),
                 POOL_SEGMENTS("state", mutable = True),
                 pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
-                i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, 0, csr_at,
+                i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, WINDOW, csr_at,
             ],
         )
     return launch(
@@ -229,7 +229,7 @@ def _vk_kda(call, dev):
             IN("mixed"), IN("f"), IN("b"), IN("dt_bias", offset = False), IN("a_log", offset = False), IN_AUX("state", 0), OUT("y"),
             POOL_SEGMENTS("state", mutable = True),
             pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
-            i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, 0,
+            i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, WINDOW,
         ],
     )
 

@@ -88,8 +88,10 @@ struct Params {
     int head_dim;
     float norm_eps;
     float gate_floor;
-    // The fire row the dispatch's row 0 is (the extended rows of the lanes
-    // a committed fire walked in earlier dispatches; else 0).
+    // The row of the bound planes the dispatch's row 0 is: a step's or a
+    // request's window's first row in the fire (its slot table's too); a
+    // committed fire's, the extended rows of the lanes it walked in earlier
+    // dispatches.
     uint row0;
 #if defined(PIE_CHUNKED) || defined(PIE_COMMITTED)
     // The window's CSR lies at int `indptr_at` of the fire's packed windows
@@ -272,7 +274,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     if (end <= begin) {
         return;
     }
-    uint state_base = pie_state_atom(uint(begin), h, cells);
+    uint state_base = pie_state_atom(PIE_FIRE(row0) + uint(begin), h, cells);
 #if defined(PIE_SNAPS)
     int snap = pie_snap_lane(r);
     uint snapped = 0u;
@@ -293,13 +295,13 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     // uniformly: `token` holds barriers, which WGSL lets follow only
     // workgroup-uniform control flow.
     if (tid == 0u) {
-        kda_keep = pie_state_none(r) ? 1 : 0;
+        kda_keep = pie_state_none(PIE_FIRE(row0) + r) ? 1 : 0;
     }
     GroupMemoryBarrierWithGroupSync();
     if (workgroupUniformLoad(kda_keep) != 0) {
         return;
     }
-    token(tid, r, h, pie_state_atom(r, h, cells));
+    token(tid, r, h, pie_state_atom(PIE_FIRE(row0) + r, h, cells));
 #endif
 }
 

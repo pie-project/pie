@@ -138,6 +138,7 @@ impl<B: GpuApi> Run<'_, B> {
                         offsets,
                         *heads_per_ngram,
                         self.tensor(*ngram_ids),
+                        self.row0(),
                     )
                 } else {
                     let ids = self.ragged(*ids);
@@ -153,6 +154,7 @@ impl<B: GpuApi> Run<'_, B> {
                         offsets,
                         *heads_per_ngram,
                         self.tensor(*ngram_ids),
+                        self.row0(),
                     )
                 }
             }

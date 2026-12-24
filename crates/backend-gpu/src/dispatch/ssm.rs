@@ -763,8 +763,8 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                 }
                 let gates = self.kda_gates(
-                    self.slang_of(*f),
-                    self.slang_of(*b),
+                    self.attended(*f),
+                    self.attended(*b),
                     *dt_bias,
                     *a_log,
                     *heads,
@@ -776,20 +776,22 @@ impl<B: GpuApi> Run<'_, B> {
                     kda::kda(
                         ctx,
                         self.tuning().recurrent().tier,
-                        self.slang_of(*mixed),
+                        self.attended(*mixed),
                         &gates,
                         &self.state_pool(*state),
-                        self.slang_of(*y),
+                        self.attended(*y),
+                        self.row_span(),
                     )
                 } else {
                     kda::kda_chunked(
                         ctx,
                         self.tuning().recurrent().tier,
-                        self.slang_of(*mixed),
+                        self.attended(*mixed),
                         self.csr(),
                         &gates,
                         &self.state_pool(*state),
-                        self.slang_of(*y),
+                        self.attended(*y),
+                        self.row0(),
                     )
                 }
             }

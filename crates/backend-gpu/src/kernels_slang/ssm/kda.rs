@@ -3,7 +3,7 @@
 
 use dtype::Dtype;
 
-use super::{Committed, Csr, StatePool, head_width, rows};
+use super::{Committed, Csr, RowSpan, StatePool, head_width};
 use crate::kernels_slang::encode::{
     Arg, ArgValue, Ctx, Fire, Grid, Tier, dtype_dispatch, nonzero, stated,
 };
@@ -99,7 +99,8 @@ impl Gates {
     }
 }
 
-/// One decode step a row, each head's state in its slot.
+/// One decode step a row, each head's state in its slot: the planes and
+/// the slot table bound whole, the window's rows `span` of them.
 pub fn kda(
     ctx: &Ctx<'_>,
     tier: Tier,
@@ -107,6 +108,7 @@ pub fn kda(
     gates: &Gates,
     state: &StatePool,
     y: Tensor,
+    span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda";
     let entry = dtype_dispatch!(OP, mixed.dtype, { Bf16 => "ssm_kda_bf16" });
@@ -116,7 +118,7 @@ pub fn kda(
     ctx.fire(
         Fire::at(KDA, entry)
             .tier(tier)
-            .apply(gates.grid(rows(OP, mixed)?)),
+            .apply(gates.grid(nonzero(OP, "rows", span.rows)?)),
         &[
             &[
                 mixed.arg(),
@@ -128,13 +130,14 @@ pub fn kda(
                 y.arg_mut(),
             ][..],
             &state.piece_args(true),
-            &[heads, head_dim, eps, floor, 0u32.arg()],
+            &[heads, head_dim, eps, floor, span.row0.arg()],
         ]
         .concat(),
     )
 }
 
-/// Each request's rows of the query CSR, in order over its slot.
+/// Each request's rows of the query CSR, in order over its slot: the
+/// planes and the slot table bound whole, the CSR's rows from row `row0`.
 pub fn kda_chunked(
     ctx: &Ctx<'_>,
     tier: Tier,
@@ -143,6 +146,7 @@ pub fn kda_chunked(
     gates: &Gates,
     state: &StatePool,
     y: Tensor,
+    row0: u32,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.kda_chunked";
     let entry = dtype_dispatch!(OP, mixed.dtype, { Bf16 => "ssm_kda_chunked_bf16" });
@@ -166,7 +170,7 @@ pub fn kda_chunked(
             ][..],
             &state.snap_table(),
             &state.piece_args(true),
-            &[heads, head_dim, eps, floor, 0u32.arg()],
+            &[heads, head_dim, eps, floor, row0.arg()],
             &[csr.at.arg()],
             &state.snap_lane0(OP)?,
         ]

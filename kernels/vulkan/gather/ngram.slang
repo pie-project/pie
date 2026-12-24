@@ -62,6 +62,11 @@ struct Params {
     int heads_per_ngram;
     int eos;
     int lanes;
+#if !defined(PIE_COMMITTED)
+    // The row of the bound slot table the window's row 0 is: the table is
+    // the fire's whole, the ids and rows the window's own.
+    uint row0;
+#endif
 };
 PIE_PARAMS(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(int, params.seg_words)
@@ -116,7 +121,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
     int span = params.ngram - 1;
 #if defined(PIE_UPDATE)
-    uint slab = pie_piece_unit(r, 0u) * params.slot_stride;
+    uint slab = pie_piece_unit(params.row0 + r, 0u) * params.slot_stride;
     int window[MAX_NGRAM] = { 0, 0, 0, 0 };
     int fresh = ids[r];
     window[0] = fresh;
@@ -168,7 +173,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (rows <= 0) {
         return;
     }
-    uint slab = pie_piece_unit(uint(begin), 0u) * params.slot_stride;
+    uint slab = pie_piece_unit(params.row0 + uint(begin), 0u) * params.slot_stride;
     for (int t = 0; t < rows; t++) {
         int window[MAX_NGRAM] = { 0, 0, 0, 0 };
         window[0] = ids[uint(begin + t)];
