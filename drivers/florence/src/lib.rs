@@ -22,7 +22,7 @@ pub mod task;
 
 use compat::seq2seq::{Attending, Pick};
 use compat::vision::{Frame, Vision};
-use compat::{ChatRequest, Finish, Finished, Host, Role, emit_json, reply};
+use compat::{ChatRequest, Finish, Finished, Host, Role};
 use inferlet::eta::prelude::*;
 use inferlet::{media, model};
 
@@ -36,7 +36,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let (mut call, florence) = compat::turn::open(&req, &args, true, Florence::load).await?;
+    let (call, florence) = compat::turn::open(&req, &args, true, Florence::load).await?;
     let ask = Ask::of(&call.req)
         .map_err(|why| -> inferlet::Response { call.protocol.invalid(why).into() })?;
     let max_tokens = call.req.max_tokens;
@@ -55,8 +55,12 @@ async fn serve(
         prefix_tokens: 0,
     };
     // A stream is answered whole: the answer is the task's, read at the end.
-    call.req.stream = false;
-    Ok(reply(&emit_json(&call.protocol, &call.req, &host, &[done])))
+    Ok(compat::turn::whole(
+        &call.protocol,
+        &call.req,
+        &host,
+        &[done],
+    ))
 }
 
 /// What a request asks: its last user message's text and picture.

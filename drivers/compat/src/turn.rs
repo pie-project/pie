@@ -168,6 +168,47 @@ pub async fn serve<R: Read>(
     }
 }
 
+/// An answer read whole, each choice's `outcomes` finished before any of it
+/// goes out (a task's, read at its end), sent as the request asks: its body,
+/// or where it streams, the frames [`whole_frames`] says.
+pub fn whole(
+    protocol: &ChatProtocol,
+    req: &ChatRequest,
+    host: &Host,
+    outcomes: &[Finished],
+) -> Response {
+    if !protocol.streams(req) {
+        return reply(&emit_json(protocol, req, host, outcomes));
+    }
+    let mut out = Out::default();
+    out.send(whole_frames(protocol, req, host, outcomes));
+    out.finish()
+}
+
+/// The frames of a streamed answer read whole: each choice's start, its
+/// content in one delta, its finish, then the reply's end (its usage where
+/// asked), as the protocol streams a generation.
+#[must_use]
+pub fn whole_frames(
+    protocol: &ChatProtocol,
+    req: &ChatRequest,
+    host: &Host,
+    outcomes: &[Finished],
+) -> Vec<SseEvent> {
+    let mut frames = Vec::new();
+    for (index, outcome) in (0u32..).zip(outcomes) {
+        let choice = req.choice_request(index);
+        let mut s = ChatStream::new(protocol, &choice, host);
+        frames.extend(sse_start(&mut s, outcome.prompt_tokens));
+        if !outcome.content.is_empty() {
+            frames.extend(sse_content(&mut s, &outcome.content));
+        }
+        frames.extend(sse_finish(&mut s, outcome));
+    }
+    frames.extend(sse_done(protocol, req, host, outcomes));
+    frames
+}
+
 /// A reply's stream: opened at its first frame.
 #[derive(Default)]
 struct Out {
