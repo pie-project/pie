@@ -124,4 +124,5 @@ template <typename T>
       uint2, uint, uint, uint);
 
 instantiate_conv3d(bfloat16, bfloat)
+instantiate_conv3d(float16, half)
 
