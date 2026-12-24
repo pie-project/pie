@@ -226,6 +226,8 @@ pub async fn generate(
             cells: frames,
             guidance,
             cfg,
+            guides: &[],
+            rescale: &[],
             constants: vec![
                 ("seconds_start", req.seconds_start),
                 ("seconds_total", req.seconds_start + req.seconds),

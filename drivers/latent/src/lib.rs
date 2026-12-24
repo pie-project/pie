@@ -1193,6 +1193,8 @@ async fn generate(
             cells: w * h,
             guidance,
             cfg,
+            guides: &[],
+            rescale: &[],
             constants: Vec::new(),
             zeroed: Vec::new(),
         };
@@ -1252,6 +1254,8 @@ async fn generate(
             cells: n,
             guidance,
             cfg,
+            guides: &[],
+            rescale: &[],
             constants: Vec::new(),
             zeroed,
         },

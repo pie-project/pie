@@ -45,7 +45,11 @@ def adaln(dim, slices):
 
 def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
     """Per-head sigmoid-gated self- or cross-attention with full-width Q/K RMSNorm,
-    its query, key, value and output projections of the group `group`."""
+    its query, key, value and output projections of the group `group`. Rows
+    of `perturbed` lanes (a guidance pass's) read their value projection in
+    place of the attention, gated and projected out alike (diffusers'
+    `LTX2AudioVideoAttnProcessor`: `hidden_states = value` where
+    `all_perturbed`, `torch.lerp(value, hidden_states, mask)` else)."""
     inner = heads * head_dim
     kv_in = dim if ctx == None else ctx
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
@@ -62,7 +66,7 @@ def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
         out = linear(inner, dim, group = group, bias = True),
     )
 
-    def forward(s, h, qg, kv = None, kg = None, rope = None):
+    def forward(s, h, qg, kv = None, kg = None, rope = None, perturbed = None):
         kv_src = h if kv == None else kv
         over = qg if kg == None else kg
         q = s.q_norm(s.q(h))
@@ -83,6 +87,8 @@ def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
             group_block_diagonal(),
         )
         o = ops.gather.unpack_rows(o, qg.perm)
+        if perturbed != None:
+            o = merge([o.on(~perturbed), v.on(perturbed)])
         return s.out(gate_sigmoid_mul_heads(o, s.gate(h), head_dim, gate_scale))
 
     return module(s, forward)
@@ -114,7 +120,7 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
         ffn = ffn(width, 4, bias, group = "blocks"),
     )
 
-    def forward(s, x, ctx, mods, prompt, g, cg):
+    def forward(s, x, ctx, mods, prompt, g, cg, perturbed = None):
         e = add_bias(s.table, copy(mods.proj9))
         msa_ss, rem = ops.gather.split_cols(e, 2 * width)
         msa_gate, rem = ops.gather.split_cols(rem, width)
@@ -130,7 +136,7 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
         c_mod = modulate(ctx, prompt_ss, cg.lanes, "scale_shift")
 
         h = modulate(rmsnorm_no_scale(x, width, eps), msa_ss, g.lanes, "scale_shift")
-        o = s.self_attn(h, g, rope = (g.positions, g.positions, rope_dims))
+        o = s.self_attn(h, g, rope = (g.positions, g.positions, rope_dims), perturbed = perturbed)
         x = gated_residual_add(x, msa_gate, o, g.lanes)
 
         h = modulate(rmsnorm_no_scale(x, width, eps), q_ss, g.lanes, "scale_shift")
@@ -140,8 +146,13 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
 
     return module(s, forward)
 
-def block(c):
-    """Dual-stream audio-video transformer block with bidirectional A/V cross-attention."""
+def block(c, stg = False):
+    """Dual-stream audio-video transformer block with bidirectional A/V
+    cross-attention. Of a guidance pass's lanes (the `guide` switch): where
+    `stg`, a `perturbed` lane's self-attention, both streams', reads its
+    value projection (diffusers' `spatio_temporal_guidance_blocks`); an
+    `isolated` lane's streams leave out the other's (`isolate_modalities`:
+    no audio-to-video or video-to-audio attention)."""
     dim = c.heads * c.head_dim
     audio_dim = c.audio_heads * c.audio_head_dim
     f = dim // 6
@@ -156,8 +167,10 @@ def block(c):
     )
 
     def forward(s, xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx, actx, vg, ag, v_time, cg, acg):
-        xv, v_mlp_ss, v_mlp_gate, v_a2v_ss, v_v2a_ss, v_av_gate = s.video(xv, ctx, mods_v, prompt_v, vg, cg)
-        xa, a_mlp_ss, a_mlp_gate, a_a2v_ss, a_v2a_ss, a_av_gate = s.audio(xa, actx, mods_a, prompt_a, ag, acg)
+        perturbed = fact.switch("guide", "perturbed") if stg else None
+        isolated = fact.switch("guide", "isolated")
+        xv, v_mlp_ss, v_mlp_gate, v_a2v_ss, v_v2a_ss, v_av_gate = s.video(xv, ctx, mods_v, prompt_v, vg, cg, perturbed)
+        xa, a_mlp_ss, a_mlp_gate, a_a2v_ss, a_v2a_ss, a_av_gate = s.audio(xa, actx, mods_a, prompt_a, ag, acg, perturbed)
 
         nv = rmsnorm_no_scale(xv, dim, eps)
         na = rmsnorm_no_scale(xa, audio_dim, eps)
@@ -169,7 +182,9 @@ def block(c):
             kg = ag,
             rope = (v_time, ag.positions, audio_rope_dims),
         )
+        xv_alone = xv
         xv = gated_residual_add(xv, v_av_gate, o_a2v, vg.lanes)
+        xv = merge([xv.on(~isolated), xv_alone.on(isolated)])
 
         o_v2a = s.v2a(
             modulate(na, a_v2a_ss, ag.lanes, "scale_shift"),
@@ -178,7 +193,7 @@ def block(c):
             kg = vg,
             rope = (ag.positions, v_time, audio_rope_dims),
         )
-        xa = gated_residual_add(xa, a_av_gate, o_v2a, ag.lanes)
+        xa = merge([gated_residual_add(xa, a_av_gate, o_v2a, ag.lanes).on(~isolated), xa.on(isolated)])
 
         xv = gated_residual_add(xv, v_mlp_gate, s.video.ffn(modulate(rmsnorm_no_scale(xv, dim, eps), v_mlp_ss, vg.lanes, "scale_shift")), vg.lanes)
         xa = gated_residual_add(xa, a_mlp_gate, s.audio.ffn(modulate(rmsnorm_no_scale(xa, audio_dim, eps), a_mlp_ss, ag.lanes, "scale_shift")), ag.lanes)
@@ -285,7 +300,7 @@ def denoiser(c):
         audio = stream_head(c.channels, audio_dim),
         prompt = adaln(dim, 2),
         audio_prompt = adaln(audio_dim, 2),
-        blocks = [block(c) for _ in range(c.layers)],
+        blocks = [block(c, stg = i in c.stg_blocks) for i in range(c.layers)],
         video_conn = connector(c.cross_dim, c.heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 0),
         audio_conn = connector(c.audio_cross_dim, c.audio_heads, c.conn_layers, c.cross_dim, c.audio_cross_dim, 1),
     )
@@ -546,6 +561,8 @@ def ltx2(c, kv = None):
         switch("reading", ["text", "denoise", "vae.decode", "schedule"])
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
+        # A guidance pass's lanes beside a step's conditional ones (`whole`).
+        switch("guide", ["whole", "perturbed", "isolated"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The release's full model is sampled on `linspace(1, 1/n, n)` then 0
         # (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:1354, `sigmas =
@@ -601,6 +618,25 @@ def ltx2(c, kv = None):
                 # if self.do_classifier_free_guidance else latents`, at
                 # `guidance_scale: float = 3.0`); its transformer reads no guidance.
                 "guidance": "cfg",
+                # Past cfg, its release guides each stream by three passes
+                # beside the conditional, on the denoised sample, then rescales
+                # (diffusers@64e6f041 pipeline_ltx2.py:1457-1595, its defaults
+                # :946-956 as diffusers@7564fb016d set them): the negative's
+                # at `guidance_scale` 3 (audio 7), a weight of the scale less
+                # 1; block 28's self-attention perturbed at `stg_scale` 1
+                # (audio 1), a weight of the scale; the streams isolated, at
+                # `modality_scale` 3 (audio 3), less 1; each rescaled at 0.7.
+                # (`leaves`: `negative`, or a value of the `guide` switch its
+                # lanes set; the request's `guidance` is the negative's scale
+                # on `latents`)
+                "guides": {
+                    "passes": [
+                        {"leaves": "negative", "weights": {"latents": 2.0, "audio": 6.0}},
+                        {"leaves": "perturbed", "weights": {"latents": 1.0, "audio": 1.0}},
+                        {"leaves": "isolated", "weights": {"latents": 2.0, "audio": 2.0}},
+                    ],
+                    "rescale": {"latents": 0.7, "audio": 0.7},
+                },
             },
         },
     )
@@ -622,9 +658,10 @@ SIZES = {
     # 3D VAE decoder.
     "2p5": struct(
         # What a request naming none of it is sampled at, as its release
-        # samples one: 30 steps (diffusers@7564fb016d "Ltx 2.5 (#14447)",
-        # pipelines/ltx2/pipeline_ltx2.py `num_inference_steps: int = 30`).
-        sampling = {"steps": 30, "size": {"width": 960, "height": 544}},
+        # samples one: 30 steps at a guidance of 3 (diffusers@7564fb016d
+        # "Ltx 2.5 (#14447)", pipelines/ltx2/pipeline_ltx2.py
+        # `num_inference_steps: int = 30`, `guidance_scale: float = 3.0`).
+        sampling = {"steps": 30, "guidance": 3.0, "size": {"width": 960, "height": 544}},
         # Its largest clip, under 720x1280 at 257 frames, its release's
         # stated bound; its code enforces only sides of 32 (pipeline_ltx2.py
         # `check_inputs`).
@@ -647,6 +684,9 @@ SIZES = {
         cross_dim = 4096,
         audio_cross_dim = 2048,
         conn_layers = 8,
+        # The blocks whose self-attention a `perturbed` lane reads past
+        # (pipeline_ltx2.py `spatio_temporal_guidance_blocks = [28]`).
+        stg_blocks = [28],
     ),
 }
 

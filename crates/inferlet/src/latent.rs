@@ -13,7 +13,7 @@ pub mod prelude {
     pub use super::{
         DenoiseLoop, Dpm2m, Dpm2mChannels, KDpm2m, PromptTemplate, ReadSchedule, SamplingSchedule,
         Trace, UniPc, apg, at, cfg_combine, conditioned, cut, cut_prompt, dynamic_shift,
-        euler_step, noise, rng_state,
+        euler_step, guided, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }
@@ -526,6 +526,47 @@ pub fn euler_step(x: &Tensor, v: &Tensor, dt: &Tensor) -> Tensor {
 pub fn cfg_combine(cond: &Tensor, uncond: &Tensor, s: &Tensor) -> Tensor {
     let shape = cond.shape();
     uncond + &(&(cond - uncond) * &broadcast(s, shape))
+}
+
+/// The velocity `c` guided by `passes` (each a weight and its pass's
+/// velocity): `c + Σ w · (c − pass)`, a pass of weight 0 leaving it as it
+/// is. Where `r` is past 0, rescaled as diffusers' `rescale_noise_cfg` is
+/// on the denoised sample (LTX-2's pipeline guides there, `x0 = x − σ·v`):
+/// the guided `x0` times `r · std(c's x0) / std(guided x0) + (1 − r)`, the
+/// standard deviations unbiased over the stream's own `rows × ch` of this
+/// request, then back to a velocity, `(x − x0) / σ`.
+pub fn guided(
+    c: &Tensor,
+    passes: &[(f32, Tensor)],
+    r: f32,
+    x: &Tensor,
+    sigma: &Tensor,
+    (rows, ch): (u32, u32),
+) -> Tensor {
+    let mut g = c.clone();
+    for (w, pass) in passes {
+        if *w != 0.0 {
+            g = &g + &(&(c - pass) * *w);
+        }
+    }
+    if r <= 0.0 {
+        return g;
+    }
+    let (c_x0, g_x0) = (x - &(sigma * c), x - &(sigma * &g));
+    let ratio = &spread(&c_x0, (rows, ch)) / &max_elem(spread(&g_x0, (rows, ch)), 1e-12f32);
+    let factor = broadcast(&(&ratio * r) + (1.0 - r), [rows, ch]);
+    let x0 = &g_x0 * &factor;
+    &(x - &x0) / sigma
+}
+
+/// The unbiased standard deviation of every one of `x`'s `rows × ch`
+/// values (torch's `std`, `n − 1` beneath): a `[1]` tensor.
+pub fn spread(x: &Tensor, (rows, ch): (u32, u32)) -> Tensor {
+    let n = (rows * ch) as f32;
+    let total = |t: &Tensor| reshape(reduce_sum(reshape(reduce_sum(t), [1, rows])), [1]);
+    let mean = &total(x) * (1.0 / n);
+    let d = x - &broadcast(mean, [rows, ch]);
+    sqrt(&(&total(&(&d * &d)) * (1.0 / (n - 1.0).max(1.0))))
 }
 
 pub fn apg(cond: &Tensor, uncond: &Tensor, s: f32, eta: f32, norm_threshold: f32) -> Tensor {
@@ -1080,5 +1121,179 @@ mod tests {
     fn the_dynamic_shift_interpolates_mu() {
         assert!((dynamic_shift(256, 0.5) - 0.5f32.exp()).abs() < 1e-5);
         assert!((dynamic_shift(4096, 0.5) - 1.15f32.exp()).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod guided_tests {
+    use super::{guided, spread};
+    use crate::eta::prelude::*;
+
+    /// `f` of `inputs` (each `[rows, width]`), as the host interpreter runs
+    /// it, landing `out` values.
+    fn run(
+        inputs: &[Vec<f32>],
+        (rows, width): (u32, u32),
+        out: u32,
+        f: fn(&[Tensor], (u32, u32)) -> Tensor,
+    ) -> Vec<f32> {
+        use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
+        use eta_dsl::eta::registry::{Axis, EngineCaps, OutputDecl};
+        use eta_dsl::eta::validate::bind;
+        use eta_dsl::prelude::*;
+        let leak = |c: Channel| -> &'static Channel { Box::leak(Box::new(c)) };
+        let tok = leak(Channel::new([1], dtype::i32));
+        let indptr = leak(Channel::from([0u32, 1]));
+        let kv_len = leak(Channel::from([1u32]));
+        let positions = leak(Channel::from([0u32]));
+        let readout = leak(Channel::from([0u32]));
+        let out_ch = leak(Channel::new([out], dtype::f32));
+        let chans: Vec<&'static Channel> = inputs
+            .iter()
+            .map(|v| leak(Channel::from(v.clone())))
+            .collect();
+        tok.put([0i32]);
+        let decl = OutputDecl {
+            name: "logits".into(),
+            axis: Axis::Row,
+            width: 1,
+            dtype: dtype::f32,
+            layers: 0,
+            readout: true,
+        };
+        let mut b = Builder::new(1, 4);
+        b.outputs(vec![vec![decl.clone()]]);
+        b.bind_port(Port::EmbedTokens, tok);
+        b.bind_port(Port::EmbedIndptr, indptr);
+        b.bind_port(Port::KvLen, kv_len);
+        b.bind_port(Port::Positions, positions);
+        b.bind_port(Port::Readout, readout);
+        let read = chans.clone();
+        b.stage(Stage::Epilogue, move || {
+            tok.put(tok.take());
+            positions.put(positions.take());
+            let ts: Vec<Tensor> = read
+                .iter()
+                .map(|c| reshape(c.read(), [rows, width]))
+                .collect();
+            out_ch.put(reshape(f(&ts, (rows, width)), [out]));
+        });
+        out_ch.note_host_take();
+        let traced = b.build().expect("the epilogue traces");
+        let bound = bind(
+            traced.container().clone(),
+            vec![vec![decl]],
+            EngineCaps::default(),
+        )
+        .expect("the trace binds");
+        let order = traced.channel_order();
+        let at_ch = |ch: &Channel| order.iter().position(|&gid| gid == ch.gid()).unwrap() as u32;
+        let mut seeds = vec![
+            (at_ch(tok), Value::I32(vec![0])),
+            (at_ch(indptr), Value::U32(vec![0, 1])),
+            (at_ch(kv_len), Value::U32(vec![1])),
+            (at_ch(positions), Value::U32(vec![0])),
+            (at_ch(readout), Value::U32(vec![0])),
+        ];
+        for (ch, v) in chans.iter().zip(inputs) {
+            seeds.push((at_ch(ch), Value::F32(v.clone())));
+        }
+        let mut instance = Instance::new(&bound, &seeds).expect("the trace instantiates");
+        let inputs = PassInputs {
+            outputs: vec![("logits".into(), 0, Value::F32(vec![0.0]))],
+        };
+        instance
+            .step(&bound, &inputs, &mut NoKernels)
+            .expect("a step runs");
+        let Value::F32(v) = instance.host_take(&bound, at_ch(out_ch)).unwrap() else {
+            panic!("f32");
+        };
+        v
+    }
+
+    /// torch's `std` (unbiased) of `x`.
+    fn torch_std(x: &[f64]) -> f64 {
+        let n = x.len() as f64;
+        let mean = x.iter().sum::<f64>() / n;
+        (x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (n - 1.0)).sqrt()
+    }
+
+    /// The spread of a stream's values is torch's unbiased `std` over all of
+    /// them, every row and column together: 1..=8 in two rows of four is
+    /// `sqrt(6)`, not the biased `sqrt(5.25)`, nor a row's alone.
+    #[test]
+    fn a_stream_s_spread_is_its_unbiased_std_over_every_value() {
+        let x: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+        let got = run(std::slice::from_ref(&x), (2, 4), 1, |t, shape| {
+            spread(&t[0], shape)
+        });
+        assert!((f64::from(got[0]) - 6f64.sqrt()).abs() < 1e-6, "{got:?}");
+        let wide: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        assert!((torch_std(&wide) - 6f64.sqrt()).abs() < 1e-12);
+    }
+
+    /// Three passes beside the conditional, LTX-2's (cfg 2, stg 1, modality
+    /// 2 as weights on `c − pass`), rescaled at 0.7, are its pipeline's
+    /// arithmetic: each delta on `x0 = x − σ·v`, the guided `x0` times
+    /// `0.7 · std(c's x0) / std(guided x0) + 0.3`, back as `(x − x0) / σ`.
+    /// A pass of weight 0 moves nothing; a rescale of 0 leaves `c + Σ`.
+    #[test]
+    fn guidance_passes_and_their_rescale_are_the_pipeline_s() {
+        let (rows, width) = (3u32, 4u32);
+        let n = (rows * width) as usize;
+        let wave = |k: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32 + k) * 0.37).sin()).collect() };
+        let (x, c, p1, p2, p3) = (wave(0.0), wave(1.0), wave(2.5), wave(4.0), wave(5.5));
+        let sigma = 0.6f64;
+        let weights = [2.0f64, 1.0, 2.0];
+        let wide = |v: &[f32]| v.iter().map(|&a| f64::from(a)).collect::<Vec<f64>>();
+        let (xw, cw, ps) = (wide(&x), wide(&c), [wide(&p1), wide(&p2), wide(&p3)]);
+        let x0 = |v: &[f64]| -> Vec<f64> { xw.iter().zip(v).map(|(x, v)| x - sigma * v).collect() };
+        let c_x0 = x0(&cw);
+        let mut g_x0 = c_x0.clone();
+        for (w, p) in weights.iter().zip(&ps) {
+            let p_x0 = x0(p);
+            for i in 0..n {
+                g_x0[i] += w * (c_x0[i] - p_x0[i]);
+            }
+        }
+        let factor = 0.7 * torch_std(&c_x0) / torch_std(&g_x0) + 0.3;
+        let want: Vec<f64> = (0..n).map(|i| (xw[i] - g_x0[i] * factor) / sigma).collect();
+
+        let got = run(
+            &[x, c, p1, p2, p3, vec![0.6; n]],
+            (rows, width),
+            rows * width,
+            |t, shape| {
+                let passes = [
+                    (2.0, t[2].clone()),
+                    (1.0, t[3].clone()),
+                    (2.0, t[4].clone()),
+                ];
+                guided(&t[1], &passes, 0.7, &t[0], &t[5], shape)
+            },
+        );
+        for i in 0..n {
+            assert!(
+                (f64::from(got[i]) - want[i]).abs() < 1e-4,
+                "{i}: {} for {}",
+                got[i],
+                want[i]
+            );
+        }
+
+        // Unrescaled, a weight-0 pass moves nothing: `c + 2 (c − p1)`.
+        let got = run(
+            &[wave(0.0), wave(1.0), wave(2.5), wave(4.0), vec![0.6; n]],
+            (rows, width),
+            rows * width,
+            |t, shape| {
+                let passes = [(2.0, t[2].clone()), (0.0, t[3].clone())];
+                guided(&t[1], &passes, 0.0, &t[0], &t[4], shape)
+            },
+        );
+        for i in 0..n {
+            let want = 3.0 * cw[i] - 2.0 * ps[0][i];
+            assert!((f64::from(got[i]) - want).abs() < 1e-5, "{i}");
+        }
     }
 }

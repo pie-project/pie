@@ -211,10 +211,22 @@ impl Scalar {
     }
 }
 
+/// A guidance pass beside a step's conditional ([`Denoise::guides`]): its
+/// group reads the negative prompt's inputs (`switch` `None`: classifier-
+/// free guidance) or the prompt's with its lanes' `guide` switch set to
+/// `switch`, and each stream's velocity moves by `weights[s] · (c − pass)`,
+/// `s` the stream's index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guide {
+    pub switch: Option<String>,
+    pub weights: Vec<f32>,
+}
+
 /// A loop to run: the streams laid out a lane each, what each group's
-/// prompt makes (`items` items, each `1 + cfg` groups: its prompt's, and
-/// its negative's under guidance), the schedule over a latent of `cells`
-/// cells, and the constants the lanes bind by name.
+/// prompt makes (`items` items, each [`Denoise::variants`] groups: its
+/// prompt's, then its negative's under guidance, or each of `guides`'s),
+/// the schedule over a latent of `cells` cells, and the constants the
+/// lanes bind by name.
 pub struct Denoise<'a> {
     pub streams: &'a [Stream],
     pub made: &'a [BTreeMap<String, Channel>],
@@ -224,10 +236,111 @@ pub struct Denoise<'a> {
     pub cells: u32,
     pub guidance: f32,
     pub cfg: bool,
+    /// The guidance passes, where the model states them past classifier-free
+    /// guidance alone ([`guides_of`]): each item's groups past its first, in
+    /// this order. Empty: `cfg`'s pair, `v_u + guidance · (v_c − v_u)`.
+    pub guides: &'a [Guide],
+    /// Each stream's guidance rescale (diffusers' `rescale_noise_cfg`), by
+    /// its index: 0, or none stated, leaves the guided velocity as it is.
+    pub rescale: &'a [f32],
     pub constants: Vec<(&'static str, f32)>,
     /// Channels of `made` the loop's prologue fills with zeros (a negative
     /// a model reads as zeros where a prompt's inputs go).
     pub zeroed: Vec<Channel>,
+}
+
+/// A model's guidance passes and each stream's rescale ([`guides_of`]).
+pub type Guides = (Vec<Guide>, Vec<f32>);
+
+/// The guidance a model states past classifier-free guidance alone
+/// (`latent.guides`), for `streams` as they are laid out (each a name and
+/// whether it holds a sample), at the request's
+/// `guidance`: its passes ([`Guide`]) and each stream's rescale, by index.
+/// `None` where it states none, or where what it states is classifier-free
+/// guidance alone once weighed (a lone negative pass of one weight on every
+/// sampled stream, nothing rescaled), which [`Denoise::cfg`] runs as it
+/// always has.
+///
+/// Stated as `{"passes": [{"leaves": l, "weights": {stream: w}}],
+/// "rescale": {stream: r}}`: `leaves` is `negative` (the negative prompt's
+/// group) or a value of the program's `guide` switch, its lanes' (the prompt's
+/// group, that part left out); `w` the weight on `(c − pass)`. The request's
+/// `guidance` is the negative's pass on the picture's stream (`latents`):
+/// its weight there is `guidance − 1`, its others as stated. A pass of weight
+/// 0 on every stream is not fired.
+pub fn guides_of(
+    meta: &serde_json::Value,
+    streams: &[(&str, bool)],
+    guidance: f32,
+) -> std::result::Result<Option<Guides>, String> {
+    let Some(stated) = meta.pointer("/latent/guides") else {
+        return Ok(None);
+    };
+    let by_stream = |table: Option<&serde_json::Value>, what: &str| {
+        let table = table.and_then(serde_json::Value::as_object);
+        (streams.iter())
+            .map(|&(name, _)| match table.and_then(|t| t.get(name)) {
+                None => Ok(0.0),
+                Some(w) => (w.as_f64())
+                    .map(|w| w as f32)
+                    .ok_or_else(|| format!("`latent.guides` states {what} {w} for `{name}`")),
+            })
+            .collect::<std::result::Result<Vec<f32>, String>>()
+    };
+    let passes = (stated.get("passes").and_then(serde_json::Value::as_array))
+        .ok_or("`latent.guides` states no `passes`")?;
+    let mut guides = Vec::new();
+    for pass in passes {
+        let leaves = (pass.get("leaves").and_then(serde_json::Value::as_str))
+            .ok_or_else(|| format!("a guidance pass leaving out nothing it names: {pass}"))?;
+        let mut weights = by_stream(pass.get("weights"), "the weight")?;
+        let switch = (leaves != "negative").then(|| leaves.to_string());
+        if switch.is_none()
+            && let Some(at) = streams.iter().position(|&(name, _)| name == "latents")
+        {
+            weights[at] = guidance - 1.0;
+        }
+        if weights.iter().any(|&w| w != 0.0) {
+            guides.push(Guide { switch, weights });
+        }
+    }
+    let rescale = by_stream(stated.get("rescale"), "the rescale")?;
+    let sampled: Vec<usize> = (0..streams.len()).filter(|&s| streams[s].1).collect();
+    let plain = match guides.as_slice() {
+        [] => true,
+        [
+            Guide {
+                switch: None,
+                weights,
+            },
+        ] => sampled.iter().all(|&s| weights[s] == weights[sampled[0]]),
+        _ => false,
+    };
+    if plain && sampled.iter().all(|&s| rescale[s] <= 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((guides, rescale)))
+}
+
+/// Each of `streams`'s names, and whether it holds a sample ([`guides_of`]).
+#[must_use]
+pub fn named(streams: &[Stream]) -> Vec<(&str, bool)> {
+    (streams.iter())
+        .map(|s| (s.name.as_str(), s.sample.is_some()))
+        .collect()
+}
+
+impl Denoise<'_> {
+    /// The groups an item takes: its prompt's, and a group each guidance
+    /// pass beside it.
+    #[must_use]
+    pub fn variants(&self) -> u32 {
+        1 + if self.guides.is_empty() {
+            u32::from(self.cfg)
+        } else {
+            self.guides.len() as u32
+        }
+    }
 }
 
 /// What a loop leaves: each item's samples, a stream's latent at its index
@@ -406,7 +519,7 @@ fn bind_part(
     mut chan: impl FnMut(u32, usize, Bound) -> std::result::Result<Channel, Failed>,
     lands: bool,
 ) -> std::result::Result<(Vec<Placed>, u32), Failed> {
-    let (per, variants) = (d.streams.len() as u32, 1 + u32::from(d.cfg));
+    let (per, variants) = (d.streams.len() as u32, d.variants());
     let (mut placed, mut clips) = (Vec::new(), 0u32);
     for (pos, &g) in part.iter().enumerate() {
         let pos = pos as u32;
@@ -415,6 +528,13 @@ fn bind_part(
         for (s, stream) in d.streams.iter().enumerate() {
             let at = pos * per + s as u32;
             on(pass, at, reading, &stream.name)?;
+            // A guidance pass's lanes set the switch it leaves a part out by.
+            let guide = (g % variants)
+                .checked_sub(1)
+                .and_then(|i| d.guides.get(i as usize));
+            if let Some(switch) = guide.and_then(|guide| guide.switch.as_deref()) {
+                pass.switch(at, "guide", switch)?;
+            }
             pass.group(at, pos)?;
             // A stream holding no sample and given nothing conditions its
             // group: the context rows the prompt made. A given latent's rows
@@ -531,7 +651,7 @@ fn split<P>(
 /// builds and splits them, stand-ins of the samples' shapes bound, nothing
 /// submitted. `None` where every fire fits.
 pub fn refusal(d: &Denoise<'_>, reading: &str) -> std::result::Result<Option<ApiError>, Failed> {
-    let variants = 1 + u32::from(d.cfg);
+    let variants = d.variants();
     let groups: Vec<u32> = (0..d.items * variants).collect();
     let constants: Vec<&str> = std::iter::once("guidance")
         .chain(d.constants.iter().map(|(name, _)| *name))
@@ -581,7 +701,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
     let mut ts = d.sched.timesteps();
     ts.push(0.0); // where the last step lands
     let per = d.streams.len() as u32;
-    let variants = 1 + u32::from(d.cfg);
+    let variants = d.variants();
     if d.made.len() != (d.items * variants) as usize {
         return Err(format!(
             "{} prompts' inputs for {} items of {variants} groups",
@@ -715,6 +835,7 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         }
     };
     let (cfg, guidance) = (d.cfg, d.guidance);
+    let (guides, rescale) = (d.guides.to_vec(), d.rescale.to_vec());
     // Where one fire carries every group, a step is one pass; past it, each
     // group (a picture's conditional, its unconditional) is a pass of its
     // own, as the release runs each its own forward, its velocity kept
@@ -738,11 +859,13 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
         })
         .collect();
     let epilogue_of = |part: Vec<u32>, last: bool| {
-        let (stepped, grids_ep, velocities, kept) = (
+        let (stepped, grids_ep, velocities, kept, guides, rescale) = (
             samples.clone(),
             grids.clone(),
             velocities.clone(),
             kept.clone(),
+            guides.clone(),
+            rescale.clone(),
         );
         move || {
             // A group's velocity: its lane's output where this pass holds it,
@@ -775,14 +898,28 @@ pub async fn denoise(pipe: &Pipeline, d: Denoise<'_>) -> std::result::Result<Den
                 let grid = &grids_ep[sample.grid];
                 let (rows, ch) = sample.shape.rows_and_width();
                 let v = velocity_of(n, sample, 0);
-                let v = if cfg {
+                let sig = grid.sigmas.read();
+                let xs = reshape(sample.x.take(), [rows, ch]);
+                // The guided velocity: cfg's pair as it always was, else the
+                // conditional moved by each pass's weight on its difference,
+                // rescaled where the stream states it (`guided`).
+                let v = if !guides.is_empty() {
+                    let s = sample.s as usize;
+                    let passes: Vec<(f32, Tensor)> = (guides.iter().enumerate())
+                        .map(|(i, guide)| {
+                            let w = guide.weights.get(s).copied().unwrap_or(0.0);
+                            (w, velocity_of(n, sample, 1 + i as u32))
+                        })
+                        .collect();
+                    let r = rescale.get(s).copied().unwrap_or(0.0);
+                    let sigma = broadcast(at(&sig, &step), [rows, ch]);
+                    guided(&v, &passes, r, &xs, &sigma, (rows, ch))
+                } else if cfg {
                     let uncond = velocity_of(n, sample, 1);
                     cfg_combine(&v, &uncond, &Tensor::constant([guidance]))
                 } else {
                     v
                 };
-                let sig = grid.sigmas.read();
-                let xs = reshape(sample.x.take(), [rows, ch]);
                 let by = |table: &Channel, i: &Tensor| broadcast(at(&table.read(), i), [rows, ch]);
                 let x1 = match grid.tables {
                     Tables::Euler => {
@@ -936,6 +1073,63 @@ fn sequence_seat(stateful: bool, max_sequence: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LTX-2's stated passes, weighed at a request's `guidance`: three beside
+    /// the conditional, the negative's weight on `latents` the request's less
+    /// 1, the sound's as stated, the rescale by stream; a pass of weight 0 on
+    /// every stream left out; and where what is left is cfg alone at one
+    /// weight and nothing rescaled, none (the pair as it always ran).
+    #[test]
+    fn the_stated_guidance_passes_are_weighed_at_the_request_s_guidance() {
+        let meta = serde_json::json!({"latent": {"guides": {
+            "passes": [
+                {"leaves": "negative", "weights": {"latents": 2.0, "audio": 6.0}},
+                {"leaves": "perturbed", "weights": {"latents": 1.0, "audio": 1.0}},
+                {"leaves": "isolated", "weights": {"latents": 2.0, "audio": 2.0}},
+            ],
+            "rescale": {"latents": 0.7, "audio": 0.7},
+        }}});
+        let streams = [("context", false), ("latents", true), ("audio", true)];
+        let (guides, rescale) = guides_of(&meta, &streams, 4.0).unwrap().unwrap();
+        assert_eq!(
+            guides,
+            [
+                Guide {
+                    switch: None,
+                    weights: vec![0.0, 3.0, 6.0]
+                },
+                Guide {
+                    switch: Some("perturbed".into()),
+                    weights: vec![0.0, 1.0, 1.0]
+                },
+                Guide {
+                    switch: Some("isolated".into()),
+                    weights: vec![0.0, 2.0, 2.0]
+                },
+            ]
+        );
+        assert_eq!(rescale, [0.0, 0.7, 0.7]);
+
+        let off = serde_json::json!({"latent": {"guides": {"passes": [
+            {"leaves": "negative", "weights": {"latents": 2.0, "audio": 2.0}},
+            {"leaves": "perturbed", "weights": {"latents": 0.0, "audio": 0.0}},
+        ]}}});
+        assert_eq!(guides_of(&off, &streams, 3.0).unwrap(), None, "cfg alone");
+        let (guides, _) = guides_of(&off, &streams, 5.0).unwrap().unwrap();
+        assert_eq!(guides.len(), 1, "cfg at two weights is no plain pair");
+        assert_eq!(
+            guides_of(&serde_json::json!({"latent": {}}), &streams, 3.0).unwrap(),
+            None
+        );
+        assert!(
+            guides_of(
+                &serde_json::json!({"latent": {"guides": {}}}),
+                &streams,
+                3.0
+            )
+            .is_err()
+        );
+    }
 
     /// A stateless denoising lane past the kv context but within a fire
     /// passes; a lane reading a state past it is refused naming it.

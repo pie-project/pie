@@ -837,6 +837,17 @@ pub async fn generate(
         })
     };
     let streams = lay(frames, lt, (lw, lh))?;
+    // The guidance passes the model states past cfg alone, at this request's
+    // `guidance`: a negative's runs where one of them reads it.
+    let meta = inferlet::model::meta_value()?;
+    let stated_guides = match space.guidance {
+        model::Guidance::Cfg => sampler::guides_of(&meta, &sampler::named(&streams), guidance)?,
+        _ => None,
+    };
+    let cfg = match &stated_guides {
+        Some((guides, _)) => guides.iter().any(|g| g.switch.is_none()),
+        None => cfg,
+    };
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
     let negative = crate::negative(
@@ -850,6 +861,18 @@ pub async fn generate(
         texts.push(negative);
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    // Under the stated passes, a group each: the prompt's, then each pass's,
+    // the negative's where it leaves the prompt out, else the prompt's.
+    let made = match &stated_guides {
+        Some((guides, _)) => std::iter::once(made[0].clone())
+            .chain(
+                guides
+                    .iter()
+                    .map(|g| made[usize::from(g.switch.is_none())].clone()),
+            )
+            .collect(),
+        None => made,
+    };
     // A stream conditioning on a value nothing here makes is left out.
     let kept = |mut streams: Vec<sampler::Stream>| {
         streams.retain(|stream| {
@@ -861,6 +884,17 @@ pub async fn generate(
         streams
     };
     let mut streams = kept(streams);
+    // The passes' weights by the kept streams' indices (as every layout of
+    // this clip keeps them: by name, those conditioning first).
+    let weighed = |streams: &[sampler::Stream]| -> std::result::Result<sampler::Guides, String> {
+        Ok(match stated_guides {
+            Some(_) => {
+                sampler::guides_of(&meta, &sampler::named(streams), guidance)?.unwrap_or_default()
+            }
+            None => (Vec::new(), Vec::new()),
+        })
+    };
+    let (guides, rescale) = weighed(&streams)?;
     // A clip longer than this deployment denoises at this size is the
     // request's to fix: a 400 naming the most frames it does, found by the
     // check the loop refuses by ([`sampler::refusal`]), its passes built
@@ -880,6 +914,8 @@ pub async fn generate(
             cells,
             guidance,
             cfg,
+            guides: &guides,
+            rescale: &rescale,
             constants: Vec::new(),
             zeroed: Vec::new(),
         };
@@ -978,6 +1014,8 @@ pub async fn generate(
             cells,
             guidance,
             cfg,
+            guides: &guides,
+            rescale: &rescale,
             constants: Vec::new(),
             zeroed: Vec::new(),
         },

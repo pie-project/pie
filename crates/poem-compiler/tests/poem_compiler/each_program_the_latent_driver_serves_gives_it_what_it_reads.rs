@@ -607,6 +607,66 @@ fn each_stated_sound_is_one_its_program_decodes() {
     }
 }
 
+/// Each guidance pass a program states past cfg (`latent.guides`) is one the driver can run:
+/// it leaves out the negative prompt, or a value of the program's `guide` switch its lanes
+/// set, and its weights and the rescale name streams of the `stream` switch, each a number.
+#[test]
+fn each_stated_guidance_pass_is_one_its_program_runs() {
+    let every = (SERVED.iter())
+        .chain(&SOUNDED)
+        .chain(&FILMED)
+        .chain(&APART)
+        .chain(&VIDEO);
+    let mut stating = Vec::new();
+    for entry in every {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let Some(guides) = meta["latent"].get("guides") else {
+            continue;
+        };
+        assert_eq!(
+            meta["latent"]["guidance"], "cfg",
+            "{entry}: guides past cfg alone"
+        );
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let streams = |table: &serde_json::Value, what: &str| {
+            let table = table
+                .as_object()
+                .unwrap_or_else(|| panic!("{entry}: {what} is {table}"));
+            for (stream, w) in table {
+                trace
+                    .facts
+                    .check("stream", stream)
+                    .unwrap_or_else(|e| panic!("{entry}: {what}: {e}"));
+                assert!(w.as_f64().is_some(), "{entry}: {what} of `{stream}` is {w}");
+            }
+        };
+        let passes = guides["passes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{entry}: `latent.guides` states no passes: {guides}"));
+        assert!(!passes.is_empty(), "{entry}: no guidance pass");
+        for pass in passes {
+            let leaves = pass["leaves"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{entry}: a pass leaving nothing out: {pass}"));
+            if leaves != "negative" {
+                trace
+                    .facts
+                    .check("guide", leaves)
+                    .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            }
+            streams(&pass["weights"], "a pass's weight");
+        }
+        if let Some(rescale) = guides.get("rescale") {
+            streams(rescale, "the rescale");
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(stating, ["ltx2(size=2p5)"]);
+}
+
 /// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
 /// latent frames, and each stream of `decode_streams` a lane of its ids beside the clip's, a
 /// value of the `stream` switch its `vae.decode` reading reads.
