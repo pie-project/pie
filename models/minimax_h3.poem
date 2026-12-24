@@ -277,6 +277,16 @@ def rope_positions(c):
 
     return module(s, forward)
 
+def latents_read(c):
+    """The most latents a lane reads: the largest clip's (a picture's, one
+    frame), `spatial_compression` pixels a side, `first_frames` frames its
+    first `first_latents` latents and `frame_period` frames each
+    `latent_period` latents past them."""
+    frames = 1
+    if c.temporal_compression > 1:
+        frames = c.first_latents + (c.largest_frames - c.first_frames) // c.frame_period * c.latent_period
+    return frames * (c.largest // (c.spatial_compression * c.spatial_compression))
+
 def denoiser(c):
     video_features = c.latent_channels * c.patch[0] * c.patch[1] * c.patch[2]
     s = struct(
@@ -297,7 +307,8 @@ def denoiser(c):
 
     def forward(s, arm):
         def patched(rows, name, grid, tgrid):
-            return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels), grid, c.patch, tgrid)
+            latents = rows.input(name, dtype.bf16, "voxel", c.latent_channels, rows = made_for(latents_read(c)))
+            return ops.conv.patchify(latents, grid, c.patch, tgrid)
 
         text, rest = arm.on(fact.switch("stream", "context")), arm.on(~fact.switch("stream", "context"))
         video, rest = rest.on(fact.switch("stream", "latents")), rest.on(~fact.switch("stream", "latents"))
@@ -436,7 +447,11 @@ def vae_decoder(c):
         appended = arm.on(~fact.switch("stream", "latents"))
         grid = clip.grid()
         tgrid = clip.token_grid([1, 1, 1])
-        latents = ops.conv.patchify(clip.input("latents", dtype.bf16, "voxel", z), grid, [1, 1, 1], tgrid)
+        # A clip it decodes at once: `vae_clip` latents of the largest's, a
+        # picture's one.
+        clip_latents = c.vae_clip if c.temporal_compression > 1 else 1
+        most = made_for(clip_latents * (c.largest // (c.spatial_compression * c.spatial_compression)))
+        latents = ops.conv.patchify(clip.input("latents", dtype.bf16, "voxel", z, rows = most), grid, [1, 1, 1], tgrid)
         voxels = s.proj_in(s.post_quant(standardize(latents.cast(dtype.f32), s.denorm_bias, s.denorm_scale))).cast(dtype.f32)
         x = merge([voxels, ops.gather.embed(appended.tokens(), s.registers, c.vae_registers).cast(dtype.f32)])
 
@@ -613,6 +628,13 @@ SIZES = {
         latent_period = 5,
         audio_rate = 40,
         audio_tracks = 2,
+        # Its largest clip: its canvas's area, 768x1344, at its longest, 15
+        # seconds, whose 17n + 5 frames within it are 345 (diffusers 0.43.0
+        # modular_pipelines/minimax_h3/before_denoise.py:185, :405;
+        # modular_pipeline.py:249). Its release refuses a longer one; a
+        # canvas is its default's, and a larger one asked is not refused.
+        largest = 768 * 1344,
+        largest_frames = 345,
         # The latent's per-channel statistics, as the VAE's config states them.
         vae_latents_mean = [
             0.858090341091156,
@@ -682,6 +704,11 @@ def image_of(c):
         temporal_compression = 1,
         pinned_sigmas = IMAGE_SIGMAS,
         has_audio = False,
+        # Its largest picture, its default 2048x2048, the least area it
+        # generates at (diffusers 0.43.0 modular_pipelines/minimax_h3_image/
+        # before_denoise.py:184-189).
+        largest = 2048 * 2048,
+        largest_frames = 1,
         # (its six sigmas, as its release samples a picture; its least area
         # 2048² a picture, `min_generation_area`)
         sampling = {"steps": 6, "size": {"width": 2048, "height": 2048}},

@@ -187,9 +187,11 @@ def denoiser(c):
         pos_img, pos_cond = pos_vis.on(image), pos_vis.on(~image)
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        # A lane's latents, and a reference's: the largest picture's, as
+        # its decoder's.
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
         img = s.x_embed_img(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
-        cond_lat = cond_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        cond_lat = cond_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
         cond = s.x_embed_cond(ops.conv.patchify(cond_lat, cond_in.grid(), patch, cond_in.token_grid(patch)))
 
         for b in s.early:

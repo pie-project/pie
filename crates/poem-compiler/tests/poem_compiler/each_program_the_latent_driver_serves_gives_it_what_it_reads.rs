@@ -928,3 +928,100 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
     named.sort_unstable();
     assert_eq!(without, named);
 }
+
+/// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
+/// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
+/// list.
+const ROWS_UNSTATED: [(&str, &str, &str); 8] = [
+    (
+        "depth_anything2",
+        "pixels",
+        "a depth model: its family's own work states them",
+    ),
+    (
+        "depth_anything2",
+        "features",
+        "a depth model: its family's own work states them",
+    ),
+    (
+        "vjepa2",
+        "video",
+        "a video encoder: its family's own work states them",
+    ),
+    (
+        "convnext",
+        "pixels",
+        "an image classifier: its family's own work states them",
+    ),
+    (
+        "vocos",
+        "mel",
+        "a vocoder read alone: its family's own work states them",
+    ),
+    (
+        "kandinsky_sr",
+        "latents",
+        "not yet served: its family's own work states them",
+    ),
+    (
+        "kandinsky_sr",
+        "pixels",
+        "not yet served: its family's own work states them",
+    ),
+    (
+        "ltx2",
+        "latents",
+        "not yet served: its family's own work states them",
+    ),
+];
+
+/// Each voxel input of each program of the catalog, at its default size, states the rows a
+/// request makes of it (`most`, `made_for`, or a `grid` it is read on): a load sizes a voxel
+/// class by them, and one stating none is seated at the uniform fit's few rows a class, which
+/// refuses its picture on a card whose room is tight beside its weights. Those that state none
+/// yet are named, so that a family new to the catalog meets the rule and a cured one leaves the
+/// list.
+#[test]
+fn each_voxel_input_states_the_rows_a_request_makes_of_it() {
+    let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+    let unstated: BTreeSet<(String, String)> =
+        poem_compiler::testing::over_traced(&formats, Platform::Cuda, |row, trace| {
+            let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
+            let mut names = BTreeSet::new();
+            for decl in &trace.values {
+                let Def::Input(RuntimeInput::Guest { id, axis, .. }) = decl.def else {
+                    continue;
+                };
+                let input = &trace.inputs[id as usize];
+                if axis == InputAxis::Voxel && input.rows.is_none() {
+                    names.insert((entry.clone(), input.name.clone()));
+                }
+            }
+            names
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    let traced: BTreeSet<&str> = poem_compiler::testing::traced(&formats, Platform::Cuda)
+        .iter()
+        .map(|(row, _)| row.name.split('-').next().unwrap_or(&row.name))
+        .collect();
+    let untraced: Vec<&str> = (ROWS_UNSTATED.iter().map(|&(entry, ..)| entry))
+        .filter(|entry| !traced.contains(entry))
+        .collect();
+    assert!(
+        untraced.is_empty(),
+        "named, and traced at none of its formats: {untraced:?}"
+    );
+    let named: BTreeSet<(String, String)> = ROWS_UNSTATED
+        .iter()
+        .map(|&(entry, input, _)| (entry.to_string(), input.to_string()))
+        .collect();
+    let new: Vec<_> = unstated.difference(&named).collect();
+    let cured: Vec<_> = named.difference(&unstated).collect();
+    assert!(
+        new.is_empty() && cured.is_empty(),
+        "voxel inputs stating no rows: {new:?}; named as stating none and now stating them: \
+         {cured:?}"
+    );
+}
