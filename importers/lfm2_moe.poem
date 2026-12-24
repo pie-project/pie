@@ -95,7 +95,7 @@ def checkpoints(b, s, m):
         checkpoint(
             "hf",
             told = told,
-            recognizes = lambda ckpt: trunk() and has(first + "expert_bias") and not has(first + "switch_mlp.down_proj.weight"),
+            recognizes = lambda ckpt: trunk() and has("model.layers.0.feed_forward.w1.weight") and not has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, False),
         ),
         checkpoint(
@@ -103,12 +103,6 @@ def checkpoints(b, s, m):
             told = told,
             recognizes = lambda ckpt: trunk() and has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, True),
-        ),
-        checkpoint(
-            "hf",
-            told = told,
-            recognizes = lambda ckpt: trunk() and c.dense_layers >= c.layers and has("model.layers.0.feed_forward.w1.weight") and not has("model.layers.{}.operator_norm.weight".format(c.layers)),
-            extra = lambda b, s: read_release(b, s, False),
         ),
         gguf("lfm2", lambda b, s: read_gguf(b, s, False)),
         gguf("lfm2moe", lambda b, s: read_gguf(b, s, cuts_experts(m))),
