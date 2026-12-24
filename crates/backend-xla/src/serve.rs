@@ -512,9 +512,12 @@ pub struct Shell {
     /// in trace order, and the exports it lands.
     readout_slice: (Vec<usize>, Vec<usize>),
     /// Each readout output no readout program reads again, by name, and why
-    /// (`crate::rows::readout_slice`, `crate::rows::cut_cover`): what a lane
+    /// (`crate::rows::readout_slice`, `crate::rows::readout_seats`): what a lane
     /// reading every row of one is refused with.
     readout_refused: Vec<(String, String)>,
+    /// The values the readout program seats itself: those the arena seats
+    /// nowhere inside a cover its slice cuts (`crate::rows::readout_seats`).
+    readout_seats: Vec<crate::rows::Seat>,
     /// The readout program of each fire row count, traced once.
     readout_programs: std::collections::HashMap<u32, std::sync::Arc<crate::device::Program>>,
     /// The row counts of the warm ladder's fires that return the readout
@@ -1261,7 +1264,7 @@ impl Shell {
         });
         let adapter_fact = compiled.classes.adapter_fact(&corrected);
         let adapters = crate::adapter::Landings::default();
-        let mut readout_refused = Vec::new();
+        let (mut readout_refused, mut readout_seats) = (Vec::new(), Vec::new());
         let (readout_entries, readout_slice) = {
             let mut entries = Vec::new();
             let (mut nodes, mut covered) = (Vec::new(), Vec::new());
@@ -1270,17 +1273,18 @@ impl Shell {
                     continue;
                 }
                 let slice = crate::rows::readout_slice(&boot.trace, &e.decl.name).and_then(
-                    |(values, slice)| match crate::rows::cut_cover(
-                        &boot.trace,
-                        &compiled.arena.placements,
-                        &slice,
-                    ) {
-                        Some(why) => Err(why),
-                        None => Ok((values, slice)),
+                    |(values, slice)| {
+                        crate::rows::readout_seats(&boot.trace, &compiled.arena.placements, &slice)
+                            .map(|seats| (values, slice, seats))
                     },
                 );
                 match slice {
-                    Ok((values, slice)) => {
+                    Ok((values, slice, seats)) => {
+                        for seat in seats {
+                            if !readout_seats.contains(&seat) {
+                                readout_seats.push(seat);
+                            }
+                        }
                         for v in values {
                             if !entries.contains(&v) {
                                 entries.push(v);
@@ -1401,6 +1405,7 @@ impl Shell {
             readout_entries,
             readout_slice,
             readout_refused,
+            readout_seats,
             readout_programs: std::collections::HashMap::new(),
             entry_rows: std::collections::BTreeSet::new(),
         })
@@ -4643,6 +4648,17 @@ impl Shell {
                 dtype: t.dtype,
                 rows: t.rows,
                 width: t.width,
+            }));
+        }
+        for &(value, rows, width, dtype) in &self.readout_seats {
+            slots.0[value.0 as usize] = Some(self.handles.root(Root {
+                source: Source::Temp,
+                dtype,
+                rows: match rows {
+                    crate::rows::SeatRows::Readouts => store,
+                    crate::rows::SeatRows::Fixed(rows) => rows,
+                },
+                width,
             }));
         }
         let none = self.handles.root(Root {
