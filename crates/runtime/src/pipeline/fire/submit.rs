@@ -120,6 +120,18 @@ pub(super) fn host_wrote(
     });
 }
 
+/// What a fire landing at `slots` writes, where they are of the rows a pass
+/// from slot `base` keys (`named`). Known whether or not they could be
+/// hashed as the pass was made: the rows before them may be on their way
+/// still, and these seal once those are logged.
+pub(super) fn known_rows(named: &Rows, base: u64, slots: &std::ops::Range<u64>) -> Option<LogRows> {
+    let within = !named.is_empty() && base <= slots.start && slots.end <= base + named.len() as u64;
+    within.then(|| LogRows::Known {
+        start: slots.start,
+        rows: named.cut((slots.start - base) as usize, (slots.end - base) as usize),
+    })
+}
+
 /// The lags of the media runs `lanes` carry that start in `slots`.
 pub(super) fn lagging_spans(
     landings: &[geometry::Landing],
@@ -1477,7 +1489,6 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 max_patch_rows: u32::try_from(spec.limits.max_patch_rows).unwrap_or(u32::MAX),
                 split_rows: split_images,
             });
-        let keyed_after_map = keyed.saturating_sub(supplied);
         // Where the pass keeps its state: the checkpoint rows it reaches,
         // floored to whole pages it keys, each the end of a fire of its own.
         let held = u64::from(full.lanes[0].kv.held);
@@ -2089,21 +2100,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
                     return Ok(Err(reason));
                 };
-                // Rows past what the pass keys are known to no one.
-                let rows = match (&pass_slots, pages) {
+                let base = u64::from(held_before);
+                let known = known_rows(&named, base, slots);
+                let rows = match (known, pages) {
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (Some(_), _) if slots.end > held + u64::from(keyed_after_map) => {
-                        LogRows::Unknown
-                    }
-                    (Some(_), _) => LogRows::Known {
-                        start: slots.start,
-                        rows: named.cut(
-                            (slots.start - u64::from(held_before)) as usize,
-                            (slots.end - u64::from(held_before)) as usize,
-                        ),
-                    },
+                    (Some(known), _) => known,
                     (None, Some(pages)) => LogRows::Reported {
                         tag: report_on(&mut req, 0, &mut tags),
                         pages,
