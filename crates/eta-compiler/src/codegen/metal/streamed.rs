@@ -1187,8 +1187,8 @@ pub(super) fn kernel_head(
     );
     source.push_str("  device uchar* temporary = scratch + layout->temporary_offset;\n");
     source.push_str(
-        "  const device bfloat* logits = \
-         reinterpret_cast<const device bfloat*>(lane.logits_base);\n",
+        "  const M1Readout logits = {reinterpret_cast<const device uchar*>(lane.logits_base), \
+         lane.logits_f32 != 0u};\n",
     );
     emit_intrinsic_table(&mut source, stage);
     for channel in 0..channel_count {
