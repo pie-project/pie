@@ -54,6 +54,30 @@ mod gguf {
     #[test]
     fn formats_every_case() {
         open_and_read();
+        an_array_across_the_first_read_s_end();
+    }
+
+    /// Unmapped, a header is read a window at a time, the first 1 MiB: a
+    /// vocabulary that window cuts is read whole, whatever its count.
+    fn an_array_across_the_first_read_s_end() {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        gstr(&mut b, "pad");
+        b.extend(8u32.to_le_bytes());
+        gstr(&mut b, &"p".repeat((1 << 20) - 100));
+        gstr(&mut b, "kinds");
+        b.extend(9u32.to_le_bytes());
+        b.extend(5u32.to_le_bytes());
+        b.extend(1000u64.to_le_bytes());
+        b.extend([1, 0, 0, 0].repeat(1000));
+        b.resize(b.len().next_multiple_of(32), 0);
+        let path = tmp("windowed.gguf");
+        fs::write(&path, b).unwrap();
+        let read = ztensor_compat::options().map(false).open(&path).unwrap();
+        let held = read.attributes().and_then(|a| a.as_map()).unwrap();
+        assert_eq!(held[1].1.as_array().map(|kinds| kinds.len()), Some(1000));
     }
 
     fn open_and_read() {
