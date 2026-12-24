@@ -1855,7 +1855,13 @@ mod slab_tests {
                 let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
                     .unwrap_or_else(|why| panic!("{}: {why}", row.name));
                 assert!(
-                    !crate::record::forks(&compiled, until + 1, &[]),
+                    !crate::record::forks(
+                        &compiled,
+                        &crate::record::BodyKey {
+                            bucket: until + 1,
+                            ..Default::default()
+                        }
+                    ),
                     "{}: a fire past {until} rows runs in order",
                     row.name
                 );
