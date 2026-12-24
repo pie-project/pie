@@ -11,6 +11,8 @@
 //! only the sink page and the sink slot.
 
 mod evict;
+#[cfg(test)]
+mod readout_value;
 pub(crate) mod ring;
 mod size;
 mod stream;
@@ -4607,6 +4609,20 @@ impl Shell {
                 .map(|(table, buffer)| crate::readout::HostRows::new(table.plane, buffer, table.at))
                 .collect(),
         }))
+    }
+
+    /// The readout program of fires of `rows` rows picking `pick`, as a
+    /// fire traces it: its text, its parameters and results, and the staged
+    /// image it reads. For a test that runs it on inputs of its own.
+    #[cfg(test)]
+    pub(crate) fn readout_program_of(
+        &self,
+        rows: u32,
+        pick: &[i32],
+    ) -> Result<(String, crate::trace::Signature, Vec<u32>)> {
+        let mut staged = Inputs::new();
+        let (text, sig) = self.trace_readout(rows, &mut staged, pick)?;
+        Ok((text, sig, staged.image().to_vec()))
     }
 
     /// The readout program of fires of `rows` rows: the readout outputs'
