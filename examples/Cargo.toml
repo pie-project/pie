@@ -28,6 +28,7 @@ members = [
     "robot-actions",
     "mel-vocoder",
     "open-vocabulary-detection",
+    "picture-to-gaussians",
     "repetition-penalty",
     "dry-repetition-penalty",
     "gumbel-watermark",
