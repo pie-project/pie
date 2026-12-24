@@ -11,6 +11,7 @@ members = [
     "contrastive-decoding",
     "entropy-adaptive-temperature",
     "eta-epsilon-sampling",
+    "forecast",
     "greenlist-watermarking",
     "json-schema-constrained-decoding",
     "locally-typical-sampling",

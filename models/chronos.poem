@@ -179,10 +179,41 @@ def chronos(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
+    # How a series is read and its forecast written, as the release's
+    # pipeline does (its `chronos_config`): the last `context` values, scaled
+    # by their mean and spread, a `patch` of them a row beside a mark a value,
+    # to the encoder with its REG row at the `end`; then the decoder's one
+    # row, from its `start` token beside the encoder's, whose output is each
+    # level's `horizon` steps. The release advises no forecast past them.
+    meta = {
+        "forecast": {
+            "patch": c.patch_size,
+            "context": 2048,
+            "horizon": c.pred_len,
+            "most": c.pred_len,
+            "scale": "series",
+            "least_spread": 0.0,
+            "marks": {"given": 1, "padded": 0},
+            "levels": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            "output": "quantiles",
+            "lay": {"first": 0, "step": 1, "level": c.pred_len},
+            "encode": {
+                "reading": "encode",
+                "output": "hidden",
+                "end": c.reg_token,
+                "decode": "decode",
+                "start": 0,
+                "tokens": "tokens",
+                "memory": "memory",
+            },
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
