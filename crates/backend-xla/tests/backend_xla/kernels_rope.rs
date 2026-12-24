@@ -150,3 +150,110 @@ fn full_rope_turns_halves_and_interleaved_pairs() {
         1e-2,
     );
 }
+
+/// A stated table (a checkpoint's rope scaling) turns pair `i` at
+/// `pos · inv_freq[i]`, cos and sin scaled by `mscale`, the pairs past the
+/// table passing through: halves `span` apart, interleaved, and an
+/// interleaved M-RoPE reading `(t, h, w)` by pair, q alone or q with k.
+#[test]
+fn a_stated_table_turns_its_own_pairs_at_its_own_frequencies() {
+    let (rows, hd) = (3usize, 64usize);
+    // 12 of the 32 pairs (a partial turn's), at frequencies no theta ladder makes.
+    let table: Vec<f32> = (0..12).map(|i| 0.9f32 / (1.0 + 1.7 * i as f32)).collect();
+    let mscale = 1.3f32;
+    let qs = data(rows * 2 * hd, 11);
+    let ks = data(rows * hd, 12);
+    let pos = positions(rows);
+    let pos3: Vec<i32> = (0..rows)
+        .flat_map(|r| [pos[r], 5 + 17 * r as i32, 90 - 23 * r as i32])
+        .collect();
+    let forms = [
+        // (span, interleaved, sections, with k)
+        (20u32, false, None, true),
+        (20, false, None, false),
+        (32, true, None, true),
+        (32, false, Some([4u32, 3, 3]), true),
+    ];
+    let mut b = Bench::new();
+    let planes: Vec<_> = forms
+        .iter()
+        .map(|_| {
+            (
+                b.bf16(rows as u32, (2 * hd) as u32, &qs),
+                b.bf16(rows as u32, hd as u32, &ks),
+            )
+        })
+        .collect();
+    let p1 = b.i32(rows as u32, 1, &pos);
+    let p3 = b.i32(rows as u32, 3, &pos3);
+    if !b
+        .run(|ctx| {
+            for (&(span, interleaved, sections, with_k), &(q, k)) in forms.iter().zip(&planes) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let mut xs = vec![l.read(q)?];
+                    if with_k {
+                        xs.push(l.read(k)?);
+                    }
+                    let p = l.read(if sections.is_some() { p3 } else { p1 })?;
+                    let pairs = rope::Pairs {
+                        head_dim: hd as u32,
+                        span,
+                        interleaved,
+                        sections,
+                    };
+                    let vs = rope::stated(l.f(), &xs, p, pairs, &table, mscale)?;
+                    for (o, v) in [q, k].into_iter().zip(vs) {
+                        if let Some(v) = v {
+                            l.land(o, v)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (&(span, interleaved, sections, with_k), &(q, k)) in forms.iter().zip(&planes) {
+        let axes = if sections.is_some() { 3 } else { 1 };
+        let [_, s1, s2] = sections.unwrap_or([0; 3]).map(|s| s as usize);
+        let pairs: Vec<Pair> = table
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| {
+                let axis = match i % 3 {
+                    1 if axes == 3 && i < 3 * s1 => 1,
+                    2 if axes == 3 && i < 3 * s2 => 2,
+                    _ => 0,
+                };
+                let (lo, hi) = if interleaved {
+                    (2 * i, 2 * i + 1)
+                } else {
+                    (i, i + span as usize)
+                };
+                (lo, hi, axis, f)
+            })
+            .collect();
+        let pf: Vec<f32> = if axes == 3 { &pos3 } else { &pos }
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let form = format!("span {span} interleaved {interleaved} sections {sections:?}");
+        let got = b.read_f32(q);
+        assert_ne!(got, qs, "{form}: q unturned");
+        assert_close(
+            &got,
+            &turn_ref(&qs, 2 * hd, hd, &pairs, &pf, axes, mscale),
+            1e-2,
+            1e-2,
+        );
+        let want_k = if with_k {
+            turn_ref(&ks, hd, hd, &pairs, &pf, axes, mscale)
+        } else {
+            ks.clone()
+        };
+        assert_close(&b.read_f32(k), &want_k, 1e-2, 1e-2);
+    }
+}
