@@ -150,6 +150,36 @@ fn nemotron() -> Vec<Held> {
     tensors
 }
 
+/// LFM2 1.2B as Transformers holds it.
+fn lfm2_dense() -> Vec<Held> {
+    const HIDDEN: u64 = 2048;
+    let mut tensors = Vec::new();
+    let mut put = |name: String, shape: &[u64]| tensors.push((name, shape.to_vec(), "BF16", 2));
+    put("model.embed_tokens.weight".into(), &[65536, HIDDEN]);
+    put("model.embedding_norm.weight".into(), &[HIDDEN]);
+    for l in 0..16 {
+        let n = |leaf: &str| format!("model.layers.{l}.{leaf}.weight");
+        put(n("operator_norm"), &[HIDDEN]);
+        put(n("ffn_norm"), &[HIDDEN]);
+        if [2, 5, 8, 10, 12, 14].contains(&l) {
+            put(n("self_attn.q_proj"), &[HIDDEN, HIDDEN]);
+            put(n("self_attn.k_proj"), &[512, HIDDEN]);
+            put(n("self_attn.v_proj"), &[512, HIDDEN]);
+            put(n("self_attn.out_proj"), &[HIDDEN, HIDDEN]);
+            put(n("self_attn.q_layernorm"), &[64]);
+            put(n("self_attn.k_layernorm"), &[64]);
+        } else {
+            put(n("conv.in_proj"), &[3 * HIDDEN, HIDDEN]);
+            put(n("conv.conv"), &[HIDDEN, 1, 3]);
+            put(n("conv.out_proj"), &[HIDDEN, HIDDEN]);
+        }
+        put(n("feed_forward.w1"), &[8192, HIDDEN]);
+        put(n("feed_forward.w2"), &[HIDDEN, 8192]);
+        put(n("feed_forward.w3"), &[8192, HIDDEN]);
+    }
+    tensors
+}
+
 /// `tensors` in a directory of `label`'s, beside `config`, no byte of them
 /// written.
 fn release(label: &str, config: &str, tensors: Vec<Held>) -> PathBuf {
@@ -214,6 +244,12 @@ fn a_release_of_a_family_s_other_size_is_identified_at_that_size() {
     let contract = served(
         "lfm2_moe(size=24b_a2b)",
         &release("four-throughout", CONFIG, lfm2(4, 4)),
+    );
+    assert!(!contract.tensors.is_empty());
+    // One whose every layer is dense has no routed layer to be told by.
+    let contract = served(
+        "lfm2_moe(size=1p2b)",
+        &release("dense-throughout", "{}", lfm2_dense()),
     );
     assert!(!contract.tensors.is_empty());
 }
