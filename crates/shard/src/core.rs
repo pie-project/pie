@@ -97,10 +97,28 @@ pub struct ShardCore<D: DeviceDriver> {
     warm: bool,
 }
 
-/// The bytes a turn of a snapshot's save or load moves between the device and
-/// its shard: a few milliseconds of an engine whose fires wait for it.
+/// The bytes a snapshot's save or load moves at once between the device and
+/// its shard.
 #[cfg(not(target_arch = "wasm32"))]
-const SNAPSHOT_TURN: u64 = 8 << 20;
+const SNAPSHOT_PIECE: u64 = 8 << 20;
+
+/// How long a turn of a save or load goes on past its first piece, which has
+/// waited for the fires in flight: the rest only copies, while the engine's
+/// next fires wait for it.
+#[cfg(not(target_arch = "wasm32"))]
+const SNAPSHOT_TURN: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Moves `piece` after `piece` for a turn, until one has nothing to move:
+/// whether any had.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_turn(mut piece: impl FnMut() -> Result<bool>) -> Result<bool> {
+    if !piece()? {
+        return Ok(false);
+    }
+    let first = std::time::Instant::now();
+    while first.elapsed() < SNAPSHOT_TURN && piece()? {}
+    Ok(true)
+}
 
 /// `len` units of `share` from its `from`-th on.
 #[cfg(not(target_arch = "wasm32"))]
@@ -332,7 +350,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         res
     }
 
-    /// A turn of keeping `share`: the next of its units read off the device,
+    /// A turn of keeping `share`: its next units read off the device,
     /// the rest its writer's.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_turn(&mut self, share: &engine::wire::SnapshotSlots) -> Result<ApplyResult> {
@@ -349,11 +367,14 @@ impl<D: DeviceDriver> ShardCore<D> {
         };
         let mut waits = true;
         if saving.taken < count && !saving.failed() {
-            if !saving.behind() {
-                let units = self.turn_of(share, saving.taken)?;
-                saving.take(self.snapshot_units(&units, None)?);
-                waits = false;
-            }
+            waits = !snapshot_turn(|| {
+                let more = saving.taken < count && !saving.failed() && !saving.behind();
+                if more {
+                    let units = self.piece_of(share, saving.taken)?;
+                    saving.take(self.snapshot_units(&units, None)?);
+                }
+                Ok(more)
+            })?;
         } else if let Some((digest, bytes, fresh)) = saving.kept()? {
             self.saving.insert(share.job, saving);
             return Ok(ApplyResult::SlotsSaved {
@@ -385,13 +406,16 @@ impl<D: DeviceDriver> ShardCore<D> {
                 count,
             )?,
         };
-        let from = loading.taken;
-        let units = loading.next(SNAPSHOT_TURN)?;
-        let waits = units.is_empty();
-        if !waits {
-            let slots = part_of(share, from, units.len());
-            self.snapshot_units(&slots, Some(units))?;
-        }
+        let waits = !snapshot_turn(|| {
+            let from = loading.taken;
+            let units = loading.next(SNAPSHOT_PIECE)?;
+            let more = !units.is_empty();
+            if more {
+                let slots = part_of(share, from, units.len());
+                self.snapshot_units(&slots, Some(units))?;
+            }
+            Ok(more)
+        })?;
         let done = loading.taken == count;
         self.loading.insert(share.job, loading);
         Ok(if done {
@@ -401,10 +425,10 @@ impl<D: DeviceDriver> ShardCore<D> {
         })
     }
 
-    /// The units of `share` from its `from`-th a turn reads: one, then as
-    /// many as stay within [`SNAPSHOT_TURN`].
+    /// The units of `share` from its `from`-th read at once: one, then as
+    /// many as stay within [`SNAPSHOT_PIECE`].
     #[cfg(not(target_arch = "wasm32"))]
-    fn turn_of(
+    fn piece_of(
         &self,
         share: &engine::wire::SnapshotSlots,
         from: usize,
@@ -413,7 +437,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         let (mut len, mut bytes) = (0, 0);
         for kind in kinds.skip(from) {
             bytes += self.vm_pool.unit_bytes(kind)?;
-            if len > 0 && bytes > SNAPSHOT_TURN {
+            if len > 0 && bytes > SNAPSHOT_PIECE {
                 break;
             }
             len += 1;
