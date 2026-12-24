@@ -143,18 +143,18 @@ template <typename T, int P>
                  lpos.x);
 }
 
-#define instantiate_mamba2(P) \
-  template [[host_name("mamba2_step_p" #P "_bfloat16")]] [[kernel]] void mamba2_step<bfloat, P>( \
+#define instantiate_mamba2(name, P) \
+  template [[host_name("mamba2_step_" #name)]] [[kernel]] void mamba2_step<bfloat, P>( \
       const device bfloat*, const device bfloat*, const device bfloat*, const device float*, \
       const device float*, const device float*, device float*, const device uint*, \
       device bfloat*, const constant int&, const constant int&, const device ulong*, uint3, \
       uint3); \
-  template [[host_name("mamba2_chunked_p" #P "_bfloat16")]] [[kernel]] void mamba2_chunked<bfloat, P>( \
+  template [[host_name("mamba2_chunked_" #name)]] [[kernel]] void mamba2_chunked<bfloat, P>( \
       const device bfloat*, const device int*, const device bfloat*, const device bfloat*, \
       const device float*, const device float*, const device float*, device float*, \
       const device uint*, device bfloat*, const constant int&, const constant int&, \
       const device int*, const constant int&, const device ulong*, uint3, uint3)
 
 // The head widths served.
-instantiate_mamba2(64);
-instantiate_mamba2(80);
+instantiate_mamba2(p64_bfloat16, 64);
+instantiate_mamba2(p80_bfloat16, 80);
