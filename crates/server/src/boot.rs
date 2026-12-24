@@ -40,17 +40,32 @@ fn advise_cerebras_frames(runtime: &config::RuntimeConfig) {
     }
 }
 
+/// The model's engines, the allocator's freed pages held while their
+/// weights land and returned once they have: a backend that states its
+/// landing's end ([`engine::memory::return_freed_heap`]) returns them
+/// there, and every load returns them here, landed or failed.
 pub(crate) fn load_model_engines(
+    user_cfg: &config::Config,
+    opened: Option<crate::backend::DriverBox>,
+    #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
+) -> Result<LoadedModelEngines> {
+    #[cfg(feature = "net")]
+    engine::memory::on_return_freed_heap(crate::return_freed_heap);
+    let loaded = load_engines(
+        user_cfg,
+        opened,
+        #[cfg(feature = "net")]
+        mesh,
+    );
+    engine::memory::return_freed_heap();
+    loaded
+}
+
+fn load_engines(
     user_cfg: &config::Config,
     mut opened: Option<crate::backend::DriverBox>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
-    #[cfg(feature = "net")]
-    {
-        crate::hold_no_freed_heap();
-        engine::memory::on_return_freed_heap(crate::return_freed_heap);
-    }
-
     let m = &user_cfg.model;
     let e = &user_cfg.engine;
     let flavor = crate::backend::flavor::resolve(e.kind, &m.name)?;

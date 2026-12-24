@@ -7,13 +7,15 @@ extern crate backend_cuda as _;
 #[cfg(feature = "rocm")]
 pub use backend_cuda::program::helper as region_compiler;
 
-/// mimalloc returning to the system the pages its freed blocks still hold:
-/// it purges them only from later allocator calls, so the planes a load
-/// lands stay committed through the reservations made right after
+/// mimalloc returning to the system the pages its freed blocks still hold,
+/// and holding none from here on ([`hold_no_freed_heap`]): it purges them
+/// only from later allocator calls, so the planes a load lands stay
+/// committed through the reservations made right after
 /// ([`engine::memory::return_freed_heap`]).
 #[cfg(feature = "net")]
 #[allow(unsafe_code)]
 fn return_freed_heap() {
+    hold_no_freed_heap();
     // SAFETY: `mi_collect` takes no pointers; with `force` it purges this
     // thread's heap and the segments other threads abandoned.
     unsafe { libmimalloc_sys::mi_collect(true) }
@@ -28,6 +30,16 @@ fn return_freed_heap() {
 /// is what the device has left beside it. On Inkling-2-Mini that held
 /// 750 MiB of heap at ready over 285 MiB of live blocks; with these the heap
 /// is 285 MiB, and decode and prefill run as fast.
+///
+/// They are held off while the weights land and set once they have: a
+/// landing allocates and frees each blob's buffers in turn, and with these
+/// set every buffer's pages are given back as it is freed and faulted in
+/// anew for the next. On P-Image-OSS at u4g64 that was 23 M page faults
+/// and 88 to 99 s of system time a landing; held off, 6 M and 52 to 58 s,
+/// and the heap at ready no larger. A landing holds at most its largest
+/// blob's pages past what it would hold with them set. The first
+/// landing to end sets them for the process: a second engine of the same
+/// server lands with them set.
 #[cfg(feature = "net")]
 #[allow(unsafe_code)]
 fn hold_no_freed_heap() {
