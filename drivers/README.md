@@ -79,6 +79,8 @@ template of its own.
 | `deepseek4(size=v4p1_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_flash)` | `driver = "deepseek.wasm"` | |
 | `deepseek4(size=v4_pro)` | `driver = "deepseek.wasm"` | |
+| `dino2` | `driver = "embed.wasm"` | pictures alone: a picture's vector is its CLS row, and it reads no text |
+| `dino3` | `driver = "embed.wasm"` | pictures alone, as `dino2` |
 | `dots3_note(experts=16,layers=6)` | `driver = "invoke.wasm"` | |
 | `dots3_note(size=prev)` | `driver = "invoke.wasm"` | |
 | `ergo` | `driver = "ergo.wasm"` | |

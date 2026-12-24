@@ -6,13 +6,23 @@
 #
 # Its weights state no dtype but the stem's and the LayerScales': the
 # deployment's precisions hold them, the encoder's projections the group
-# `proj`. A lane carries a still as its clip and reads one row a patch of
-# it, then the CLS and register rows it makes; it states no media.
+# `proj`.
+#
+# A lane carries a still as its clip, handed in [-1, 1] and normalized as the
+# release's transform normalizes it: its rows are the still's patches, then
+# the register rows and the CLS row it makes (`patches_plus`). Each lane's
+# `embeddings` is its CLS row after the final LayerNorm. Its `meta` states
+# how a picture is sized, as the release's transform sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/norm.poem", "pixels_normalized")
 load("./lib/sizes.poem", "sized")
+
+# The release's normalization of a picture's channels, each in [0, 1].
+MEAN = [0.485, 0.456, 0.406]
+STD = [0.229, 0.224, 0.225]
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -21,7 +31,7 @@ def patch_stem(c):
     )
 
     def forward(s, x, grid):
-        return s.proj(x, grid, shape_p)
+        return s.proj(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_p)
 
     return module(s, forward)
 
@@ -100,10 +110,10 @@ def dinov3_encoder(c, n_layers):
         g = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
 
         # A lane's clip is its still; its rows the still's patches, in
-        # order, then the CLS row and the register rows.
+        # order, then the register rows and last the CLS row.
         r = c.num_register_tokens
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.bf16, "voxel", 3, rows = patches_plus(1 + r))
+        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = patches_plus(1 + r))
         v, vgrid = s.stem(x, arm.grid())
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
 
@@ -118,10 +128,10 @@ def dinov3_encoder(c, n_layers):
             arm.request_of_token(),
         )
         prefix = is_patch.select(fill_like(at, -1.0), at - lane_hw)
-        is_cls = prefix.eq(0.0)
-        is_reg = prefix.ge(1.0)
+        is_cls = prefix.eq(float(r))
+        is_reg = prefix.ge(0.0) * prefix.le(float(r - 1))
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
-        reg_idx = (prefix - 1.0).max(0.0).min(float(r - 1)).cast(dtype.i32)
+        reg_idx = prefix.max(0.0).min(float(r - 1)).cast(dtype.i32)
         reg_row = ops.gather.embed(reg_idx, s.reg_token, r)
         y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
         y = is_reg.select(reg_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
@@ -138,7 +148,10 @@ def dinov3_encoder(c, n_layers):
         for blk in s.blocks:
             y = blk(y, g, hw)
         h = s.norm(y)
-        out = ops.gather.rows(h, arm.readout_rows())
+
+        # A lane's vector is its CLS row: its last.
+        rows = ops.gather.pack_rows(h, g.perm)
+        out = ops.gather.segment_pool(rows, g.csr, "last").cast(h.dtype)
         output("embeddings", out)
         return out
 
@@ -153,9 +166,24 @@ def dino3(c, layers = None):
     def forward(s, inputs):
         s.encoder(inputs)
 
+    # How a picture is sized: scaled, aspect kept, to the release's side,
+    # then that square cut from its center (bicubic, as the transform
+    # resamples, which crops the whole of it: `crop_pct` is 1); a lane reads
+    # its register and CLS rows past the patches.
+    meta = {
+        "image": {
+            "resize": {"shortest_edge": c.image_size},
+            "crop": {"height": c.image_size, "width": c.image_size},
+            "filter": "bicubic",
+            "patch": c.patch,
+            "plus": 1 + c.num_register_tokens,
+        },
+    }
+
     return program(
         s,
         forward,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
