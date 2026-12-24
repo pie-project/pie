@@ -13,7 +13,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_or_linear_flow_sigmas")
 load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
@@ -332,8 +332,8 @@ def denoiser(c):
         prompt_v, _ = s.prompt(sinusoid(ctx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
         prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
 
-        v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels)
-        a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels)
+        v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(latents_read(c)))
+        a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(audio_latents_read(c)))
         xv = s.video.patchify(ops.conv.patchify(v_lat, vid.grid(), patch, vid.token_grid(patch)))
         xa = s.audio.patchify(ops.conv.patchify(a_lat, aud.grid(), patch, aud.token_grid(patch)))
 
@@ -492,8 +492,8 @@ def vae_up_block(c_in, c_out, stride, n_resnets):
 
     return module(s, forward)
 
-def vae_decoder():
-    """LTX-2.5 causal 3D video VAE decoder."""
+def vae_decoder(c):
+    """LTX-2.5 causal 3D video VAE decoder, its lanes read as `c` sizes them."""
     z_ch = 128
     rgb = 3
     patch = 4
@@ -514,7 +514,7 @@ def vae_decoder():
 
     def forward(s, arm):
         g = arm.grid()
-        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch))
+        z = copy(arm.input("latents", dtype.bf16, "voxel", z_ch, rows = made_for(latents_read(c))))
         z = standardize(z, s.zero, s.latents_std)
         z = add_bias(s.latents_mean, z)
 
@@ -532,7 +532,9 @@ def vae_decoder():
 
     return module(s, forward)
 
-# The distilled model's eight sigmas.
+
+# The distilled DiT's own sigmas (diffusers@64e6f041 pipelines/ltx2/utils.py:27,
+# `DISTILLED_SIGMA_VALUES`).
 DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 
 def ltx2(c, kv = None):
@@ -541,7 +543,7 @@ def ltx2(c, kv = None):
         tokenizer = GEMMA4_TEXT_TOKENIZER,
         dit = denoiser(c),
         te = text_encoder(c, kv),
-        vae = vae_decoder(),
+        vae = vae_decoder(c),
     )
 
     def forward(s, inputs):
@@ -549,7 +551,17 @@ def ltx2(c, kv = None):
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
+        # Its release's distilled DiT (`transformer/`, the one this program
+        # reads) is sampled on its own eight sigmas (diffusers@64e6f041
+        # docs/source/en/api/pipelines/ltx2.md:515, `sigmas=
+        # DISTILLED_SIGMA_VALUES`, pipelines/ltx2/utils.py:27); a step count
+        # asked of it is sampled on the pipeline's generic line, `linspace(1,
+        # 1/n, n)` then 0 (ltx2.md:515, "Passing `num_inference_steps` instead
+        # would hand the model a generic linear schedule"; pipeline_ltx2.py:1354),
+        # its scheduler unshifted, as the release configures it for the
+        # distilled checkpoint (ltx2.md:513, `use_dynamic_shifting=False`,
+        # `shift_terminal=None`).
+        pinned_or_linear_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"))
@@ -579,6 +591,11 @@ def ltx2(c, kv = None):
             # no pad's row reaches the denoiser.
             "text": {"max_tokens": 1024, "cut": "end", "pad": "none"},
             "sampling": c.sampling,
+            # The largest clip it serves, a frame's pixels and its frames,
+            # and the documentation that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "frames": c.largest_frames, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": 32,
@@ -587,14 +604,25 @@ def ltx2(c, kv = None):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1; `none`: its
                 # release samples unguided)
-                # The release guides beside the negative prompt (diffusers'
-                # `pipeline_ltx2.py`: `latent_model_input = torch.cat([latents] * 2)
-                # if self.do_classifier_free_guidance else latents`, at
-                # `guidance_scale: float = 3.0`); its transformer reads no guidance.
-                "guidance": "cfg",
+                # Its release's distilled DiT runs unguided, one pass a step
+                # (diffusers@64e6f041 docs/source/en/api/pipelines/ltx2.md:515,
+                # "runs unguided (`guidance_scale=1.0`, so `negative_prompt` is
+                # unused)"); its transformer reads no guidance.
+                "guidance": "none",
             },
         },
     )
+
+def latents_read(c):
+    """The most video latents a lane reads: the largest clip's, 32 pixels a
+    side and 8 frames to a latent past its first."""
+    return ((c.largest_frames - 1) // 8 + 1) * (c.largest // (32 * 32))
+
+def audio_latents_read(c):
+    """The most audio latents a lane reads: the longest clip's seconds, at
+    its sample rate over its mel hop and the audio VAE's 4 mel frames to a
+    latent."""
+    return c.longest_seconds * c.audio_rate // (c.mel_hop * 4)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -602,8 +630,26 @@ SIZES = {
     # 3D VAE decoder.
     "2p5": struct(
         # What a request naming none of it is sampled at, as its release
-        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        # samples its distilled DiT: its eight sigmas, unguided (diffusers@64e6f041
+        # docs/source/en/api/pipelines/ltx2.md:515).
         sampling = {"steps": 8, "size": {"width": 960, "height": 544}},
+        # Its largest clip, 720x1280 at 257 frames: ours, not its release's,
+        # which states none (its cards and docs ask only sides of 32 and
+        # frames of 8n + 1; pipeline_ltx2.py `check_inputs`). It is the clip
+        # a lane's latent rows are made for.
+        largest = 720 * 1280,
+        largest_frames = 257,
+        largest_source = "ours: the release states no largest clip (sides of 32, frames of 8n + 1); 720x1280 at 257 frames is the clip its lanes' rows are made for",
+        # Its longest clip's sound: 20 seconds, the longest its pipeline
+        # lets its duration head predict (pipeline_ltx2.py `max_seconds:
+        # float = 20.0`, which bounds a predicted duration and refuses no
+        # clip asked for: a lane is made for it, not held to it),
+        # its audio VAE's 16 kHz at a mel hop of 160 (AutoencoderKLLTX2Audio's
+        # `sample_rate` and `mel_hop_length`, as diffusers@64e6f041
+        # scripts/convert_ltx2_to_diffusers.py states 2.5's audio VAE).
+        longest_seconds = 20,
+        audio_rate = 16000,
+        mel_hop = 160,
         layers = 48,
         vocab = 0,
         heads = 32,
