@@ -42,14 +42,22 @@ impl Platform {
     /// at `dtype` as, its codes as they are; `None` where it lands widened. A
     /// PTQ1_0 ternary bank only CUDA and Metal decode in the dot. Of codes
     /// under f32 or f16 factors Metal reads block FP8, of a routed bank (three
-    /// axes), and i4g32 as the u4g32 of the same codes, its gains in bf16.
+    /// axes), and i4g32 as the u4g32 of the same codes, its gains in bf16;
+    /// GGUF's K-quant blocks it reads none of.
     #[must_use]
     pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
         let as_stored = match dtype {
             Dtype::I4g32 if self == Platform::Metal => return Some(Dtype::U4g32),
             Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
             Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
-            Dtype::E4m3g128 | Dtype::E4m3tensor | Dtype::I8g32 => !matches!(self, Platform::Metal),
+            Dtype::E4m3g128
+            | Dtype::E4m3tensor
+            | Dtype::I8g32
+            | Dtype::U2g16k
+            | Dtype::I3g16k
+            | Dtype::U4g32k
+            | Dtype::U5g32k
+            | Dtype::I6g16k => !matches!(self, Platform::Metal),
             _ => true,
         };
         as_stored.then_some(dtype)
