@@ -4,7 +4,8 @@
 //! f64 over f16 planes: a dense product, the convolutions, both rotations and
 //! the two attentions. Their terms run past f16's largest, 65504, so a sum or
 //! a score kept in f16 would answer an infinity. What only moves rows lands
-//! their bits, infinities and NaNs among them.
+//! their bits, infinities and NaNs among them. A product and a convolution
+//! that mixes its channels take the tensor ops where the GPU has them.
 
 use backend_metal::chip::tuning;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
@@ -87,7 +88,9 @@ impl Bench {
         self.bits(&vec![0; rows * width], rows)
     }
 
-    fn run(&self, launch: impl FnOnce(&Sink<'_>) -> Result<(), Error>) {
+    /// Runs `launch`; answers the kernel files it fired.
+    fn run(&self, launch: impl FnOnce(&Sink<'_>) -> Result<(), Error>) -> Vec<&'static str> {
+        let _ = backend_metal::encode::record_fired(true);
         let frame = self.device.frame().expect("a frame");
         launch(&Sink::new(
             &self.device,
@@ -97,6 +100,7 @@ impl Bench {
         ))
         .expect("the launch");
         frame.commit().expect("the commit");
+        backend_metal::encode::record_fired(false)
     }
 
     fn read(&self, t: Tensor) -> Vec<u16> {
@@ -154,38 +158,51 @@ fn an_f16_plane_runs_as_the_host_does() {
         pipelines: Pipelines::new(),
         held: std::cell::RefCell::default(),
     };
-    // A GPU with tensor ops takes the same forms: those ops' are bf16's.
-    let tuning = tuning("", false).with_family(10);
+    let plain = tuning("", false);
+    let tunings = [plain.clone().with_family(bench.device.family()), plain];
 
-    // A dense product, its rows under a tile and past one. Each row of the
-    // weight adds 32 terms of 40000 and takes them off again.
-    let (columns, contraction) = (70usize, 100usize);
-    let mut w = values(columns * contraction, 3, 2.0);
-    for row in w.chunks_mut(contraction) {
-        row[..32].fill(200.0);
-        row[32..64].fill(-200.0);
-    }
-    for rows in [1usize, 3, 45] {
-        let mut act = values(rows * contraction, rows, 30.0);
-        for row in act.chunks_mut(contraction) {
-            row[..64].fill(200.0);
+    // A dense product, its rows under a tile and past one, whole tiles of
+    // columns and not. Each row of the weight adds 32 terms of 40000 and takes
+    // them off again.
+    for (columns, contraction) in [(70usize, 100usize), (64, 128), (256, 192)] {
+        let mut w = values(columns * contraction, 3, 2.0);
+        for row in w.chunks_mut(contraction) {
+            row[..32].fill(200.0);
+            row[32..64].fill(-200.0);
         }
-        let want: Vec<f64> = (act.chunks(contraction))
-            .flat_map(|a| {
-                w.chunks(contraction)
-                    .map(|w| a.iter().zip(w).map(|(a, w)| f64::from(a * w)).sum())
-            })
-            .collect();
-        let (a, wt) = (bench.half(&act, rows), bench.half(&w, columns));
-        let y = bench.zeros(rows, columns);
-        bench.run(|sink| matmul(sink, &tuning, a, wt, y));
-        bench.close(&format!("a product of {rows} rows"), y, &want, 1.0);
+        for rows in [1usize, 3, 45, 64, 100] {
+            let mut act = values(rows * contraction, rows, 30.0);
+            for row in act.chunks_mut(contraction) {
+                row[..64].fill(200.0);
+            }
+            let want: Vec<f64> = (act.chunks(contraction))
+                .flat_map(|a| {
+                    w.chunks(contraction)
+                        .map(|w| a.iter().zip(w).map(|(a, w)| f64::from(a * w)).sum())
+                })
+                .collect();
+            let (a, wt) = (bench.half(&act, rows), bench.half(&w, columns));
+            for tuning in &tunings {
+                let y = bench.zeros(rows, columns);
+                let fired = bench.run(|sink| matmul(sink, tuning, a, wt, y));
+                let tiled = columns != 70 && rows > 40 && tuning.tensor_ops();
+                let file = ["linear/gemm.metal", "linear/gemm_mpp.metal"][usize::from(tiled)];
+                assert_eq!(fired, [file], "{rows} rows into {columns}");
+                bench.close(
+                    &format!("{rows} rows into {columns} by {file}"),
+                    y,
+                    &want,
+                    1.0,
+                );
+            }
+        }
     }
+    let [tuning, plain] = tunings;
 
-    // Convolutions along a clip of 9 frames: a depthwise one, and one that
+    // Convolutions along a clip of 70 frames: a depthwise one, and one that
     // mixes its channels.
-    let frames = 9usize;
-    let grid = bench.ints(&[9, 1, 1, 0], 1);
+    let frames = 70usize;
+    let grid = bench.ints(&[70, 1, 1, 0], 1);
     for (c_in, c_out, depthwise) in [(64usize, 64usize, true), (64, 32, false)] {
         let taps = 7usize;
         let per = if depthwise { 1 } else { c_in };
@@ -219,23 +236,15 @@ fn an_f16_plane_runs_as_the_host_does() {
             depthwise,
         };
         let (x, w) = (bench.half(&x, frames), bench.half(&w, c_out));
-        let y = bench.zeros(frames, c_out);
-        bench.run(|sink| {
-            conv3d(
-                sink,
-                &tuning,
-                x,
-                grid,
-                w,
-                None,
-                None,
-                shape,
-                grid,
-                y,
-                [0, 0],
-            )
-        });
-        bench.close(&format!("depthwise {depthwise}"), y, &want, 1.0);
+        for tuning in [&tuning, &plain] {
+            let y = bench.zeros(frames, c_out);
+            let fired = bench
+                .run(|sink| conv3d(sink, tuning, x, grid, w, None, None, shape, grid, y, [0, 0]));
+            let tiled = !depthwise && tuning.tensor_ops();
+            let file = ["conv/conv3d.metal", "conv/conv3d_mpp.metal"][usize::from(tiled)];
+            assert_eq!(fired, [file]);
+            bench.close(&format!("depthwise {depthwise} by {file}"), y, &want, 1.0);
+        }
     }
 
     // A query's and a key's heads turned, adjacent pairs and half a head apart.
