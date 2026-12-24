@@ -642,7 +642,23 @@ impl Shell {
                         .any(engine::load::armed::drafts_only)
             })
             .collect();
-        if decoders.is_empty() && prefillers.is_empty() && drafters.is_empty() {
+        // Every other class a request lands (a reading a switch names, a
+        // speech model's depth or codec; one that hears a clip): its ops run
+        // on its own rows, at any count of them. One that sees a picture
+        // fires with one, as the tower's targets do.
+        let others: Vec<usize> = (0..classes)
+            .filter(|class| {
+                textual(*class)
+                    && !self.landing[*class].is_empty()
+                    && ![&decoders, &prefillers, &drafters]
+                        .iter()
+                        .any(|of| of.contains(class))
+            })
+            .collect();
+        if [&decoders, &prefillers, &drafters, &others]
+            .iter()
+            .all(|of| of.is_empty())
+        {
             return Ok(());
         }
 
@@ -732,6 +748,24 @@ impl Shell {
                         dry_walk(shell, &spec, true, false)?;
                         dry_walk(shell, &spec, false, true)?;
                         dry_walk(shell, &spec, true, true)?;
+                    }
+                }
+            }
+            // 1b. The classes no pairing below names, a row a lane where they
+            //     decode, else a lane. (One no such fire holds, its clips past
+            //     the seat's, is one no request makes either.)
+            if full {
+                for &class in &others {
+                    for &rows in &plan.primary_decode_lanes {
+                        let spec = match shell.decoding.contains(class) {
+                            true => vec![(class, 1u32); rows as usize],
+                            false => vec![(class, rows)],
+                        };
+                        for bypass in [false, true] {
+                            if let Err(why) = dry_walk(shell, &spec, true, bypass) {
+                                tracing::debug!("class {class} at {rows} row(s): {why}");
+                            }
+                        }
                     }
                 }
             }

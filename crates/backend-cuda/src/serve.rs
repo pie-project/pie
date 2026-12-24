@@ -1369,6 +1369,13 @@ impl Shell {
             .adapted_word(&self.corrected, bit, word)
     }
 
+    /// Whether a fire launches its bucket's rows. A sizing walk's eager fire
+    /// launches its own ([`Self::size_force_eager`]), as a class does beside
+    /// one it shares no op with.
+    pub(crate) fn pads(&self) -> bool {
+        self.pad && !self.size_force_eager
+    }
+
     #[must_use]
     pub fn adapters(&self) -> &crate::blob::Adapters {
         &self.adapters
