@@ -182,7 +182,9 @@ def vision_tower(v, out_dim):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = pixels_normalized(arm.input("pixels", dtype.f32, "voxel", 3), MEAN, STD).cast(dtype.bf16)
+        # the square its stages' sides are formed for
+        pixels = arm.input("pixels", dtype.f32, "voxel", 3, rows = most(v.image_size * v.image_size))
+        x = pixels_normalized(pixels, MEAN, STD).cast(dtype.bf16)
         for stage in s.stages:
             x, grid = stage(x, grid)
 
@@ -359,8 +361,9 @@ def florence2(c, layers = None):
         # and the context it serves: the encoder's rows (a picture's and its
         # prompt's, the memory) and the decoder's tokens each fill a set of
         # their own, and each is at most the `max_pos` its position tables
-        # index.
-        meta = {"added_from": 50265, "context": c.max_pos},
+        # index. A decode fire holds the whole memory beside its tokens, the
+        # two it opens on at most.
+        meta = {"added_from": 50265, "context": c.max_pos, "fire_rows": c.max_pos + 2},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

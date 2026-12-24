@@ -82,6 +82,7 @@ struct SeatAt {
 struct PackingAt {
     group_indptr: u64,
     lane_indptr: u64,
+    lane_bounds: u64,
     permutation: u64,
 }
 
@@ -89,6 +90,7 @@ struct PackingAt {
 pub struct PackingHandles {
     pub group_indptr: Tensor,
     pub lane_indptr: Tensor,
+    pub lane_bounds: Tensor,
     pub permutation: Tensor,
 }
 
@@ -96,6 +98,7 @@ pub struct PackingHandles {
 pub struct PackingFire<'a> {
     pub group_indptr: &'a [i32],
     pub lane_indptr: &'a [i32],
+    pub lane_bounds: &'a [[i32; 2]],
     pub permutation: &'a [i32],
 }
 
@@ -506,6 +509,7 @@ impl Laid {
             .map(|_| PackingAt {
                 group_indptr: take((lanes + 1) * 4),
                 lane_indptr: take((lanes + 1) * 4),
+                lane_bounds: take(lanes * 8),
                 permutation: take(rows * 4),
             })
             .collect();
@@ -1247,6 +1251,11 @@ impl<B: GpuApi> Inputs<B> {
                     u64::from(lanes) + 1,
                 ),
                 (
+                    "lane bounds by seat",
+                    staged.lane_bounds.len() as u64,
+                    u64::from(lanes),
+                ),
+                (
                     "packed row permutation",
                     staged.permutation.len() as u64,
                     u64::from(rows),
@@ -1264,6 +1273,10 @@ impl<B: GpuApi> Inputs<B> {
             self.store.write(at.group_indptr, bytes_of(&scratch))?;
             csr(&mut scratch, staged.lane_indptr, lanes + 1);
             self.store.write(at.lane_indptr, bytes_of(&scratch))?;
+            scratch.clear();
+            scratch.extend_from_slice(staged.lane_bounds.as_flattened());
+            scratch.resize(lanes as usize * 2, 0);
+            self.store.write(at.lane_bounds, bytes_of(&scratch))?;
             rows_table(&mut scratch, staged.permutation, rows);
             self.store.write(at.permutation, bytes_of(&scratch))?;
             packings.push(PackingHandles {
@@ -1280,6 +1293,14 @@ impl<B: GpuApi> Inputs<B> {
                     at.lane_indptr,
                     lanes + 1,
                     self.laid.room(at.lane_indptr)?,
+                )?,
+                lane_bounds: entries(
+                    handles,
+                    &self.store,
+                    at.lane_bounds,
+                    lanes,
+                    2,
+                    self.laid.room(at.lane_bounds)?,
                 )?,
                 permutation: i32s(
                     handles,

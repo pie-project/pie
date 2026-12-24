@@ -137,10 +137,12 @@ class Frames:
         """Put the pictures on ``ch`` as f32 in [-1, 1], the shape ``from_channel`` takes."""
         _call("to_channel", self._inner.to_channel, ch._wit())
 
-    def encode(self, format: ImageFormat) -> "_blob.Blob":
+    def encode(self, format: ImageFormat, sound: "Pcm | None" = None) -> "_blob.Blob":
         """The pictures encoded, as a blob held on the host; ``.bytes()`` copies
-        them into the inferlet's memory."""
-        return _call("encode", self._inner.encode, format)
+        them into the inferlet's memory. ``sound`` is the clip's sound track,
+        which only an mp4 carries."""
+        inner = sound.handle if sound is not None else None
+        return _call("encode", self._inner.encode, format, inner)
 
     @property
     def width(self) -> int:

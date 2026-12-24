@@ -122,10 +122,32 @@ def vjepa2(c, layers = None):
     def precisions(target):
         return {"dense": compute(target)}
 
+    # How a clip is read, as the release's processor does: each frame's
+    # shorter side scaled to 256/224 of the model's, then its square cut from
+    # the center; `encode` writes a row a token, by time, row and column.
+    meta = {
+        "features": {
+            "medium": {
+                "frames": {
+                    "most": c.frames_per_clip,
+                    "tubelet": c.tubelet_size,
+                    "shortest_edge": c.image_size * 256 // 224,
+                    "crop": c.image_size,
+                    "filter": "bilinear",
+                    "patch": c.patch_size,
+                    "mean": [0.485, 0.456, 0.406],
+                    "std": [0.229, 0.224, 0.225],
+                },
+            },
+            "steps": [{"reading": "encode", "input": "video", "output": "hidden"}],
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

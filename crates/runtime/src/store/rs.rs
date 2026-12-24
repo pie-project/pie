@@ -395,6 +395,9 @@ pub struct RsStore {
     parked_folds: HashMap<RsWorkingSetId, u32>,
     /// Checkpoints: hidden forks no process holds.
     checkpoints: HashMap<Hash256, RsCheckpoint>,
+    /// The retention revision [`Self::restate_movable`] last read, once it
+    /// did.
+    restated: Option<Option<u64>>,
     /// Slots a suspend or restore has between its prepare and commit.
     moving: HashSet<RsSlotId>,
     /// Told whenever a move lets slots go: what waits for a set to stop
@@ -728,6 +731,7 @@ impl RsStore {
             parked_touch: HashMap::new(),
             parked_folds: HashMap::new(),
             checkpoints: HashMap::new(),
+            restated: None,
             moving: HashSet::new(),
             moved: std::sync::Arc::new(tokio::sync::Notify::new()),
             device_folded: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -1464,9 +1468,10 @@ impl RsStore {
         self.drop_checkpoints(|_, snapshot| droppable.contains(&snapshot))
     }
 
-    /// Drops the idle checkpoints of one group, lowest retention key first,
-    /// then least recently used: a checkpoint has no lower tier to move to,
-    /// and cached state yields to running work whatever its key.
+    /// Frees the idle checkpoints of one group, lowest retention key first,
+    /// then least recently used: set aside where a shard keeps its own tiers
+    /// and their rows let them on the host ([`Self::set_aside`]), else
+    /// dropped. Cached state yields to running work whatever its key.
     pub fn reclaim_cache(&mut self, keys: impl crate::policy::retention::Keys) -> usize {
         self.reclaim_checkpoints(keys, false)
     }
@@ -1493,7 +1498,8 @@ impl RsStore {
                 continue;
             };
             let read = || Self::slots(ws).any(|id| self.newest_touch(id).is_some());
-            if Self::slots(ws).any(|id| !live.contains(&id)) && !(at_rest && read()) {
+            let frees = |id: RsSlotId| !live.contains(&id) && !self.is_aside(id);
+            if Self::slots(ws).any(frees) && !(at_rest && read()) {
                 let at = u64::from(Self::position(ws)).saturating_sub(1);
                 let group = groups
                     .entry((entry.owner, keys.key_at(entry.owner, at)))
@@ -1508,8 +1514,11 @@ impl RsStore {
             .collect();
         order.sort_unstable_by_key(|(order, _)| *order);
         let mut freed = 0;
-        for (_, keys) in order {
-            freed += self.drop_keys(&keys);
+        for (_, of) in order {
+            freed += self.set_aside(&of, &live, &keys);
+            if freed == 0 {
+                freed += self.drop_keys(&of);
+            }
             if freed > 0 {
                 break;
             }
@@ -1649,6 +1658,63 @@ impl RsStore {
         self.slots.vm_unpin_droppable(&slots);
         self.pages.vm_unpin_droppable(&pages);
         self.wpages.vm_unpin_droppable(&wpages);
+        // What an earlier row already lets on the host.
+        let left: HashSet<RsSlotId> = [slots, pages, wpages].concat().into_iter().collect();
+        if !left.is_empty() && Installed.cache_may_go_below() {
+            self.note_movable(&Installed, |_, ids| ids.iter().any(|id| left.contains(id)));
+        }
+    }
+
+    /// States to a shard that keeps its own tiers which idle checkpoints
+    /// their rows let on the host, as [`KvStore::restate_movable`] does the
+    /// kv they stand on: those of owners whose rows changed since this last
+    /// looked.
+    ///
+    /// [`KvStore::restate_movable`]: crate::store::kv::KvStore::restate_movable
+    pub fn restate_movable(&mut self, keys: &impl Keys) {
+        if !self.is_vm_attached() {
+            return;
+        }
+        let owners = self
+            .restated
+            .replace(keys.revision())
+            .flatten()
+            .and_then(|at| {
+                keys.changed_since(at)
+                    .map(|owners| owners.into_iter().collect::<HashSet<ProcessId>>())
+            });
+        if keys.cache_may_go_below() {
+            self.note_movable(keys, |owner, _| {
+                owners
+                    .as_ref()
+                    .is_none_or(|owners| owner.is_some_and(|owner| owners.contains(&owner)))
+            });
+        }
+    }
+
+    /// States the slots of the checkpoints `of` names, by owner and slots,
+    /// movable where their rows let them on the host; the tracker leaves out
+    /// those in use.
+    fn note_movable(&self, keys: &impl Keys, of: impl Fn(Option<ProcessId>, &[RsSlotId]) -> bool) {
+        for entry in self.checkpoints.values() {
+            let Some(ws) = self.working_sets.get(entry.snapshot) else {
+                continue;
+            };
+            let ids: Vec<RsSlotId> = Self::slots(ws).filter(|&id| !self.is_host(id)).collect();
+            let at = u64::from(Self::position(ws)).saturating_sub(1);
+            if !of(entry.owner, &ids)
+                || keys.cache_tiers_at(entry.owner, at) & crate::policy::retention::HOST == 0
+            {
+                continue;
+            }
+            let (wpages, ids): (Vec<_>, Vec<_>) =
+                ids.into_iter().partition(|&id| self.is_wpage(id));
+            let (pages, slots): (Vec<_>, Vec<_>) =
+                ids.into_iter().partition(|&id| self.is_page(id));
+            self.slots.vm_note_movable(&slots);
+            self.pages.vm_note_movable(&pages);
+            self.wpages.vm_note_movable(&wpages);
+        }
     }
 
     /// Locally cancels unflushed droppable unpins for `ids`, returning synchronous
@@ -1805,6 +1871,12 @@ impl RsStore {
     /// fire on its way writes, or folds by a count the device computes
     /// ([`Self::checkpoint_ahead`]): its state is not there yet.
     pub fn has_checkpoint(&self, key: &Hash256) -> bool {
+        self.keeps_checkpoint(key) && self.aside_units(key).is_zero()
+    }
+
+    /// [`Self::has_checkpoint`], or one set aside, which a hit takes room
+    /// for first ([`Self::take_up`]).
+    pub fn keeps_checkpoint(&self, key: &Hash256) -> bool {
         self.checkpoints.get(key).is_some_and(|entry| {
             !self.unsettled(entry.snapshot)
                 && self.device_fold_gate(entry.snapshot).is_ok()
@@ -1812,6 +1884,128 @@ impl RsStore {
                     !self.holds_host(ws) && Self::slots(ws).all(|id| !self.moving.contains(&id))
                 })
         })
+    }
+
+    /// Whether `id` is of a checkpoint set aside: held by a shard that keeps
+    /// its own tiers, with no device room of the runtime's.
+    fn is_aside(&self, id: RsSlotId) -> bool {
+        !self.is_host(id)
+            && if self.is_wpage(id) {
+                self.wpages.vm_is_suspended(id)
+            } else if self.is_page(id) {
+                self.pages.vm_is_suspended(id)
+            } else {
+                self.slots.vm_is_suspended(id)
+            }
+    }
+
+    /// `ids` by the pool each is of: state slots, buffer pages, the window
+    /// buffer's.
+    fn by_pool(&self, ids: impl Iterator<Item = RsSlotId>) -> RsGrant {
+        let mut of = RsGrant::default();
+        for id in ids.collect::<BTreeSet<_>>() {
+            if self.is_wpage(id) {
+                of.wpages.push(id);
+            } else if self.is_page(id) {
+                of.pages.push(id);
+            } else {
+                of.slots.push(id);
+            }
+        }
+        of
+    }
+
+    fn aside_of(&self, key: &Hash256) -> RsGrant {
+        let entry = self
+            .checkpoints
+            .get(key)
+            .and_then(|entry| self.working_sets.get(entry.snapshot));
+        let ids = entry.into_iter().flat_map(Self::slots);
+        self.by_pool(ids.filter(|&id| self.is_aside(id)))
+    }
+
+    /// The room a hit on checkpoint `key` takes before it adopts it.
+    pub fn aside_units(&self, key: &Hash256) -> RsUnits {
+        self.aside_of(key).units()
+    }
+
+    /// Checkpoint `key` takes room from `granted` for what of it is set
+    /// aside; `false` where it is gone or was granted too little.
+    pub fn take_up(&mut self, key: &Hash256, granted: &mut RsGrant) -> bool {
+        let aside = self.aside_of(key);
+        if !self.keeps_checkpoint(key)
+            || granted.slots.len() < aside.slots.len()
+            || granted.pages.len() < aside.pages.len()
+            || granted.wpages.len() < aside.wpages.len()
+        {
+            return false;
+        }
+        let room = granted.slots.drain(..aside.slots.len()).collect();
+        self.slots.vm_resume(&aside.slots, room);
+        let room = granted.pages.drain(..aside.pages.len()).collect();
+        self.pages.vm_resume(&aside.pages, room);
+        let room = granted.wpages.drain(..aside.wpages.len()).collect();
+        self.wpages.vm_resume(&aside.wpages, room);
+        let ids = [aside.slots, aside.pages, aside.wpages].concat();
+        self.hold_slots(&ids.into_iter().collect(), true);
+        true
+    }
+
+    /// Every checkpoint with some of `ids` takes (`hold`) or lets go its
+    /// cache entry's hold on those.
+    fn hold_slots(&mut self, ids: &HashSet<RsSlotId>, hold: bool) {
+        let holders: Vec<(Hash256, RsGrant)> = self
+            .checkpoints
+            .iter()
+            .filter_map(|(&key, entry)| {
+                let slots = Self::slots(self.working_sets.get(entry.snapshot)?);
+                Some((key, self.by_pool(slots.filter(|id| ids.contains(id)))))
+            })
+            .collect();
+        for (key, of) in holders {
+            let holder = Holder::CacheEntry(key);
+            for (pool, ids) in [
+                (&mut self.slots, of.slots),
+                (&mut self.pages, of.pages),
+                (&mut self.wpages, of.wpages),
+            ] {
+                if hold {
+                    pool.share(holder, &ids);
+                } else {
+                    pool.unshare(holder, &ids);
+                }
+            }
+        }
+    }
+
+    /// Gives back the device room of the checkpoints of `keys` their rows
+    /// let on the host, which no live set and no fire on its way reads, and
+    /// keeps them: the shard moves them down as it wants their place, or
+    /// drops them and says so. Answers the slots whose room went back.
+    fn set_aside(&mut self, of: &[Hash256], live: &HashSet<RsSlotId>, keys: &impl Keys) -> usize {
+        if !self.is_vm_attached() || !keys.cache_may_go_below() {
+            return 0;
+        }
+        let ids: Vec<RsSlotId> = of
+            .iter()
+            .filter_map(|key| self.checkpoints.get(key))
+            .filter(|entry| !self.unsettled(entry.snapshot))
+            .filter_map(|entry| Some((entry.owner, self.working_sets.get(entry.snapshot)?)))
+            .filter(|(owner, ws)| {
+                let at = u64::from(Self::position(ws)).saturating_sub(1);
+                keys.cache_tiers_at(*owner, at) & crate::policy::retention::HOST != 0
+            })
+            .flat_map(|(_, ws)| Self::slots(ws))
+            .filter(|id| !live.contains(id) && !self.is_host(*id) && !self.moving.contains(id))
+            .filter(|&id| self.newest_touch(id).is_none())
+            .collect();
+        // A slot stays out while a cache entry holds it.
+        self.hold_slots(&ids.iter().copied().collect(), false);
+        let ids = self.by_pool(ids.into_iter());
+        let mode = ::engine::wire::UnpinMode::Movable;
+        self.slots.vm_suspend(&ids.slots, mode).len()
+            + self.pages.vm_suspend(&ids.pages, mode).len()
+            + self.wpages.vm_suspend(&ids.wpages, mode).len()
     }
 
     /// Sharing its slots until a write copies them. Returns `(adopted, pin_ops)`:
@@ -2750,9 +2944,10 @@ impl RsStore {
                     }
                 }
             }
-            let s_un = self.slots.vm_suspend(&susp.slots);
-            let p_un = self.pages.vm_suspend(&susp.pages);
-            let w_un = self.wpages.vm_suspend(&susp.wpages);
+            let mode = ::engine::wire::UnpinMode::Preserve;
+            let s_un = self.slots.vm_suspend(&susp.slots, mode);
+            let p_un = self.pages.vm_suspend(&susp.pages, mode);
+            let w_un = self.wpages.vm_suspend(&susp.wpages, mode);
             freed.slots += s_un.len() as u32;
             freed.pages += (p_un.len() + w_un.len()) as u32;
             freed.wbuf += w_un.len() as u32;
@@ -2782,15 +2977,16 @@ impl RsStore {
             if !named || self.ref_count(*id) != within {
                 continue;
             }
+            let mode = ::engine::wire::UnpinMode::Preserve;
             let dst = self.vm_suspended.entry(ws).or_default();
             if self.slots.owns(*id) {
-                self.slots.vm_suspend(&[*id]);
+                self.slots.vm_suspend(&[*id], mode);
                 dst.slots.push(*id);
             } else if self.wpages.owns(*id) {
-                self.wpages.vm_suspend(&[*id]);
+                self.wpages.vm_suspend(&[*id], mode);
                 dst.wpages.push(*id);
             } else if self.pages.owns(*id) {
-                self.pages.vm_suspend(&[*id]);
+                self.pages.vm_suspend(&[*id], mode);
                 dst.pages.push(*id);
             }
         }
@@ -2891,11 +3087,14 @@ impl RsStore {
     }
 
     /// Units currently parked in shard-autonomous VM swap (`Unpin(Preserve)`).
+    /// Checkpoints set aside are none of them: they yield their place there.
     #[must_use]
     pub fn vm_suspended_units(&self) -> RsUnits {
-        let slots = u32::try_from(self.slots.vm_suspended_count()).unwrap_or(u32::MAX);
-        let pages = u32::try_from(self.pages.vm_suspended_count()).unwrap_or(u32::MAX);
-        let wbuf = u32::try_from(self.wpages.vm_suspended_count()).unwrap_or(u32::MAX);
+        let count = |of: fn(&VmSuspendedRs) -> usize| {
+            u32::try_from(self.vm_suspended.values().map(of).sum::<usize>()).unwrap_or(u32::MAX)
+        };
+        let (slots, pages) = (count(|s| s.slots.len()), count(|s| s.pages.len()));
+        let wbuf = count(|s| s.wpages.len());
         RsUnits {
             slots,
             pages: pages.saturating_add(wbuf),

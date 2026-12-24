@@ -10,6 +10,8 @@
 //!   does not read is an [`ApiError`] in that API's shape.
 //! - [`images`]: OpenAI's `/v1/images/generations`, read and answered.
 //! - [`embeddings`]: OpenAI's `/v1/embeddings`, read and answered.
+//! - [`rerank`]: `/v1/rerank` (Cohere's, Jina's and vLLM's in common), read
+//!   and answered, and how a release pairs and scores.
 //! - [`ChatStream`] and the `sse_*` functions: a streamed reply's
 //!   [`SseEvent`]s, fed what the generation produced. [`emit_json`]: an
 //!   unstreamed reply's body. [`ApiError`]: what a driver fails with, in
@@ -48,12 +50,14 @@ pub mod guide;
 pub mod image;
 pub mod images;
 pub mod incoming;
+pub mod look;
 pub mod models;
 pub mod multipart;
 mod openai;
 pub mod prompt;
 pub mod reply;
 pub mod request;
+pub mod rerank;
 pub mod seq2seq;
 pub mod sse;
 pub mod tagged;

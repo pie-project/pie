@@ -188,8 +188,10 @@ def t5(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    # The decoder opens on `<pad>`, the release's `decoder_start_token_id`.
-    return program(s, forward, precisions = precisions, meta = {"decoder_start": [0]})
+    # The decoder opens on `<pad>`, the release's `decoder_start_token_id`. It
+    # keeps no rows: a decode fire holds the whole memory beside every token
+    # so far, each at most the `max_len` its bias table reaches.
+    return program(s, forward, precisions = precisions, meta = {"decoder_start": [0], "fire_rows": 2 * c.max_len})
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {

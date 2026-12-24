@@ -177,12 +177,13 @@ impl Tables {
     /// The tables of a fire of `lanes`: each lane's clips (its first shot
     /// of `of_lane`; every shot of a lane states the same clips), each
     /// voxel input a shot lays from the host at the lane's rows, and each
-    /// input a channel feeds (`fed`), every input its own rows.
+    /// input a channel feeds (`fed`), every input its own rows. A clip names
+    /// its lane by the row of `lanes`, as the fire's lane tables are laid,
+    /// not by the order the lanes were submitted in.
     pub fn of(
         seat: &Seat,
         lanes: &[LaneRow],
         of_lane: &[Vec<Clips<'_>>],
-        lane_of: &[u32],
         fed: &[u32],
     ) -> Result<Tables> {
         let clips_total: usize = lanes.iter().map(|lane| lane.clips as usize).sum();
@@ -245,7 +246,7 @@ impl Tables {
             Vec::new()
         };
         let mut clip_lanes = vec![0i32; clips_total];
-        for lane in lanes {
+        for (at_lane, lane) in lanes.iter().enumerate() {
             let shots = of_lane
                 .get(lane.source as usize)
                 .map_or(&[][..], Vec::as_slice);
@@ -264,9 +265,8 @@ impl Tables {
             let patch = seat.patch_for_class(lane.class as usize);
             let mut row: i64 = i64::from(lane.voxel_offset);
             let mut token_row: i64 = i64::from(lane.row_offset);
-            let at_lane = lane_of.get(lane.source as usize).copied().unwrap_or(0) as i32;
             for (c, [t, h, w]) in shot.clips.iter().enumerate() {
-                clip_lanes[lane.clip_offset as usize + c] = at_lane;
+                clip_lanes[lane.clip_offset as usize + c] = at_lane as i32;
                 let at = (lane.clip_offset as usize + c) * 4;
                 grid[at..at + 4].copy_from_slice(&[*t as i32, *h as i32, *w as i32, row as i32]);
                 row += i64::from(*t) * i64::from(*h) * i64::from(*w);
@@ -837,7 +837,7 @@ mod tests {
                 payload: &payload,
                 input: seat.inputs[input].id,
             };
-            let tables = Tables::of(&seat, &[lane], &[vec![shot]], &[0], &[]).expect("staged");
+            let tables = Tables::of(&seat, &[lane], &[vec![shot]], &[]).expect("staged");
             let fed: Vec<_> = (tables.fed.iter())
                 .map(|fed| (fed.input.width, fed.input.dtype, fed.payload.clone()))
                 .collect();
@@ -874,7 +874,6 @@ mod tests {
             &seat,
             &[lane],
             &[vec![shot(2, &codes), shot(0, &pixels)]],
-            &[0],
             &[],
         )
         .expect("both inputs");
@@ -893,7 +892,6 @@ mod tests {
             &seat,
             &[lane],
             &[vec![shot(2, &codes)]],
-            &[0],
             &[seat.inputs[1].id],
         )
         .expect("a channel beside a payload");
@@ -901,6 +899,36 @@ mod tests {
             .map(|fed| (fed.input.dtype, fed.payload.len()))
             .collect();
         assert_eq!(fed, [(Dtype::Bf16, 0), (Dtype::I32, 16)]);
+    }
+
+    /// The fire's lane tables are laid as its lanes are seated: a clip of the
+    /// lane submitted second and seated first reads the first record.
+    #[test]
+    fn a_clip_names_its_lane_as_it_is_seated() {
+        let trace = trace_hybrid("pixels-and-features", &PixelsAndFeatures, Platform::Cuda);
+        let seat = Seat::of(&trace, &poem_compiler::VoxelLadder::new(64, 4));
+        let clip = [[1, 2, 2]];
+        let shot = |lane| {
+            vec![Clips {
+                lane,
+                clips: &clip,
+                payload: &[],
+                input: seat.inputs[0].id,
+            }]
+        };
+        // Lane 1 carries no clip, and is seated between the two that do.
+        let row = |source, clip_offset, clips| LaneRow {
+            source,
+            clip_offset,
+            clips,
+            voxels: 4 * clips,
+            voxel_offset: 4 * clip_offset,
+            ..LaneRow::default()
+        };
+        let lanes = [row(2, 0, 1), row(1, 1, 0), row(0, 1, 1)];
+        let shots = [shot(0), Vec::new(), shot(2)];
+        let tables = Tables::of(&seat, &lanes, &shots, &[]).expect("staged");
+        assert_eq!(tables.clip_lanes, [0, 2]);
     }
 
     /// A fire of fewer clips than one before it stages every row of the
@@ -935,10 +963,7 @@ mod tests {
                     }]
                 })
                 .collect();
-            let lane_of: Vec<u32> = (0..clips.len())
-                .map(|lane| u32::try_from(lane).expect("a lane"))
-                .collect();
-            Tables::of(&seat, &lanes, &shots, &lane_of, &[]).expect("staged")
+            Tables::of(&seat, &lanes, &shots, &[]).expect("staged")
         };
         let wide = tables(&[[1, 2, 2], [1, 2, 2], [1, 2, 2]]);
         let narrow = tables(&[[1, 2, 2]]);

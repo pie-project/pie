@@ -21,7 +21,9 @@ load("./lib/sizes.poem", "sized")
 
 def per_dim_scale(q, scaling, head_dim):
     """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
-    s = fill_like(q, 0.0) + scaling
+    # Of the weight itself: beside a fill it is a row's, and one of `head_dim`
+    # columns spreads each over neighbours, not over the heads.
+    s = scaling.cast(dtype.f32)
     sp = s.max(0.0) + ((-s.abs()).exp() + 1.0).log()
     factor = sp * (1.4426950408889634 / sqrt(head_dim))
     return (q.cast(dtype.f32) * factor).cast(q.dtype)
@@ -63,10 +65,12 @@ def timesfm_attention(c, kv):
             q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
         else:
             q, k, v = s.q(x), s.k(x), s.v(x)
-        if c.qk_norm:
-            q, k = s.q_norm(q), s.k_norm(k)
+        # Rotated, then normed: the norm's gain is a column's own, so the
+        # order tells.
         if c.rotary:
             q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        if c.qk_norm:
+            q, k = s.q_norm(q), s.k_norm(k)
         q = per_dim_scale(q, s.scaling, hd)
         ops.attn.kv_append(k, v, s.kv)
         a = attend(q, inputs, s.kv, c.heads, c.heads, hd, 1.0, mask = True)
@@ -140,10 +144,39 @@ def timesfm2(c, layers = None):
             held["table"] = compute(target)
         return held
 
+    # How a series is read and its forecast written, as TimesFM 2.5's
+    # `forecast` does under the config its card gives: a `patch` of values a
+    # row, scaled by the mean and spread of the series up to the row's end,
+    # beside a mark a value, all in one causal lane; its last row's output is
+    # each step's mean, then its levels. The quantile head spreads the levels
+    # about the point head's medians, which the series goes on by past a
+    # pass's `horizon`. The series and its longest forecast share the
+    # release's 16384 values. TimesFM 2.0 scales a series by its first patch,
+    # and states none.
+    meta = {}
+    if c.quantile_horizon_len > 0:
+        meta["forecast"] = {
+            "patch": c.patch_len,
+            "context": 16384 - c.quantile_horizon_len,
+            "horizon": c.horizon_len,
+            "most": c.quantile_horizon_len,
+            "scale": "running",
+            "least_spread": 1e-6,
+            "marks": {"given": 0, "padded": 1},
+            "levels": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+            "output": "point_forecast",
+            "spread": "quantile_forecast",
+            "lay": {"first": 1, "step": c.num_quantiles, "level": 1},
+            "mirror": True,
+            "ordered": True,
+            "floor": True,
+        }
+
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

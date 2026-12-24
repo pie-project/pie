@@ -6,7 +6,7 @@ use crate::contract::{
     BiasBy, Expr, ModelContract, Partition, ScaleFactor, TensorContract, TensorType, Visibility,
 };
 use crate::error::{Error, OrOverflow, Result};
-use crate::extent::Extent;
+use crate::extent::{Extent, Rect};
 use crate::file::{Metadata, RawTensor, Sources};
 use crate::plan::geometry::{
     full_dest_extent, repack_stage_bytes, storage_extent_for_shape, strided_physical_source_bytes,
@@ -24,6 +24,10 @@ use crate::types::{
 /// The runs a copy list may hold: an NVFP4 bank's row tensor scales are one
 /// run a row (a 512-expert down bank holds 1.3M of them).
 const MAX_RUNS: usize = 1 << 22;
+
+/// The runs one slice of a computed buffer may move in: each is a view and a
+/// copy of its own. A bank's halves joined hold one an expert.
+const COMPUTED_RUNS: i64 = 1 << 12;
 
 pub fn build(
     metadata: &Metadata,
@@ -556,15 +560,12 @@ impl Builder<'_> {
                     let (shape, encoding) =
                         self.leaf_type(lowering.leaves.as_slice(), rect.leaf)?;
                     let input_bytes = encoding_nbytes(&shape, &encoding);
-                    if !rect.is_byte_run()
-                        || rect.src_offset != 0
-                        || input_bytes != Some(rect.bytes())
-                    {
-                        return Err(Error::Unsupported(format!(
-                            "'{}' takes a strided or partial slice of a computed buffer; \
-                             only whole-buffer moves are lowered",
-                            decl.name
-                        )));
+                    let whole = rect.is_byte_run()
+                        && rect.src_offset == 0
+                        && input_bytes == Some(rect.bytes());
+                    if !whole {
+                        self.runs(buffer, rect, out, &encoding, decl)?;
+                        continue;
                     }
                     self.tile_map(
                         TileMapKind::Reblock,
@@ -582,6 +583,78 @@ impl Builder<'_> {
             }
         }
         Ok(Value::Buffer(out))
+    }
+
+    /// Moves `rect` of the computed `buffer` into `out`, a contiguous run
+    /// at a time: each a window on the buffer, copied.
+    fn runs(
+        &mut self,
+        buffer: BufferId,
+        rect: &Rect,
+        out: BufferId,
+        encoding: &Encoding,
+        decl: &TensorDecl,
+    ) -> Result<()> {
+        let refused = || {
+            Error::Unsupported(format!(
+                "'{}' takes a slice of a computed buffer in more than {COMPUTED_RUNS} runs, or \
+                 in runs of part of an element",
+                decl.name
+            ))
+        };
+        let (inner, outer) = rect.dims.split_last().ok_or_else(refused)?;
+        let unit = encoding_dense_element_bytes(encoding).ok_or_else(refused)?;
+        let bytes = u64::try_from(inner.count).ok().ok_or_else(refused)?;
+        let count: i64 = outer.iter().map(|dim| dim.count).product();
+        if inner.src_stride != 1
+            || inner.dst_stride != 1
+            || !bytes.is_multiple_of(unit)
+            || count > COMPUTED_RUNS
+        {
+            return Err(refused());
+        }
+        for run in 0..count {
+            let (mut rest, mut src, mut dst) = (run, 0i64, 0i64);
+            for dim in outer.iter().rev() {
+                let at = rest % dim.count;
+                rest /= dim.count;
+                src += at * dim.src_stride;
+                dst += at * dim.dst_stride;
+            }
+            let at = |base: u64, step: i64| base.checked_add_signed(step).ok_or_else(refused);
+            let (input, offset) = self.backing(buffer, at(rect.src_offset, src)?)?;
+            let window = TensorDecl {
+                shape: vec![i64::try_from(bytes / unit).ok().ok_or_else(refused)?],
+                encoding: encoding.clone(),
+                ..decl.clone()
+            };
+            let view = self.view_buffer(&window, false);
+            let instr = self.next_instr();
+            self.program.instrs.push(StorageInstr::CreateView {
+                id: instr,
+                input,
+                output: view,
+                view: DestExtent {
+                    buffer: view,
+                    offset,
+                    stride: Extent::byte_run(bytes),
+                },
+            });
+            self.program.schedule.push(instr);
+            self.tile_map(
+                TileMapKind::Reblock,
+                None,
+                Some(DestExtent {
+                    buffer: out,
+                    offset: at(rect.dst_offset, dst)?,
+                    stride: Extent::byte_run(bytes),
+                }),
+                vec![view],
+                vec![out],
+                TransformSpec::default(),
+            );
+        }
+        Ok(())
     }
 
     fn convert(

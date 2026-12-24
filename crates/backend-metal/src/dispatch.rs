@@ -26,13 +26,14 @@ pub(crate) struct Unserved {
 /// read. The walks' own arms for these say so: "No kernel here: named at
 /// load too (`dispatch::unserved`)".
 pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
-    use poem_ir::{Attn, Linear, Operands as _, Operation};
+    use poem_ir::{Attn, Linear, Operands as _, Operation, RouteScore};
     let refused = |op: &Operation| {
         matches!(
             op,
             Operation::Attn(
                 Attn::MlaPaged {
                     window: Some(_),
+                    selection: Some(_),
                     ..
                 } | Attn::MlaPaged {
                     selection: None,
@@ -41,8 +42,17 @@ pub(crate) fn unserved(trace: &poem_ir::Trace) -> Option<Unserved> {
                 }
             ) | Operation::Linear(
                 Linear::BatchedMatmul { .. }
-                    | Linear::MixHeads { .. }
                     | Linear::MoeRoute {
+                        bias: None,
+                        groups: Some(_),
+                        ..
+                    }
+                    | Linear::MoeRoute {
+                        score: RouteScore::Softmax
+                            | RouteScore::SigmoidSink { .. }
+                            | RouteScore::SqrtSoftplus { .. }
+                            | RouteScore::Predict
+                            | RouteScore::Hash { .. },
                         groups: Some(_),
                         ..
                     }
@@ -97,8 +107,7 @@ mod tests {
             super::unserved(&model.trace(poem_ir::Platform::Metal))
                 .map(|found| (found.op, found.some_served))
         };
-        let grouped = Some(("linear.moe_route", false));
-        assert_eq!(unserved("deepseek3-bf16-kv-bf16"), grouped);
+        assert_eq!(unserved("deepseek3-bf16-kv-bf16"), None);
         assert_eq!(unserved("wan2-bf16-kv-bf16"), None);
 
         let mut trace = poem::pattern::template(|p| {
@@ -121,17 +130,19 @@ mod tests {
         }
         let mut read = Vec::new();
         trace.nodes[0].op.inputs(&mut read);
-        trace.nodes[0].op = poem_ir::Linear::BatchedMatmul {
-            act: read[0],
-            w: read[0],
-            heads: 1,
-            k: 8,
-            n: 8,
-            w_transposed: false,
-            y: trace.outputs[0].value,
+        for (at, some_served) in [(0, true), (1, false)] {
+            trace.nodes[at].op = poem_ir::Linear::BatchedMatmul {
+                act: read[0],
+                w: read[0],
+                heads: 1,
+                k: 8,
+                n: 8,
+                w_transposed: false,
+                y: trace.outputs[at].value,
+            }
+            .into();
+            let found = super::unserved(&trace).map(|found| (found.op, found.some_served));
+            assert_eq!(found, Some(("linear.batched_matmul", some_served)));
         }
-        .into();
-        let found = super::unserved(&trace).map(|found| (found.op, found.some_served));
-        assert_eq!(found, Some(("linear.batched_matmul", true)));
     }
 }

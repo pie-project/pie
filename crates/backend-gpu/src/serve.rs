@@ -2525,11 +2525,13 @@ impl<B: Serve> Shell<B> {
                     counts,
                     binding,
                 )?;
-                let pick = engine::load::holding_top(&rungs, pick, boot.trace.facts.picture_rows)
-                    .map_err(|why| Fault::Device {
-                    call: "the fire top",
-                    why,
-                })?;
+                let pick =
+                    engine::load::holding_top(&rungs, pick, &boot.trace.facts).map_err(|why| {
+                        Fault::Device {
+                            call: "the fire top",
+                            why,
+                        }
+                    })?;
                 tracing::info!(
                     "{}; one reservation binds at most {} MiB ({})",
                     crate::top::line_of(
@@ -8838,6 +8840,7 @@ impl<B: Serve> Shell<B> {
             .map(|packed| crate::inputs::PackingFire {
                 group_indptr: &packed.group_indptr,
                 lane_indptr: &packed.lane_indptr,
+                lane_bounds: &packed.lane_bounds,
                 permutation: &packed.permutation,
             })
             .collect();
@@ -11057,20 +11060,59 @@ impl<B: Serve> Shell<B> {
                 .filter(|&lanes| lanes < most)
                 .chain(std::iter::once(most.min(lanes_cap)))
                 .collect();
+            // Each such shape also behind a one-row lane of another class:
+            // the class's region then starts past an aligned row, and a
+            // window of a value bound there binds through its kernel's
+            // rebased twin. The kernels a class's lanes take follow its own
+            // rows and lanes, so a kernel only a wider fire of the class
+            // takes is walked behind another class too (its rows one fewer
+            // at the top rung, where the filler's row leaves no more, and
+            // its lanes one fewer at the lane cap). A twin is its kernel's,
+            // whatever row a window starts at, so a fire of three classes or
+            // of a lane between two others binds what these build; the scans
+            // of the buffering and snapshot shapes below bind their planes
+            // whole, and only a capturing class's own kernels go unwalked, a
+            // fire of them needing a twin refused by name.
+            let behind = classes.iter().copied().find(|&other| other != class);
             for &lanes in &class_counts {
                 let lanes = u64::from(lanes);
                 let mut rows = lanes.next_power_of_two();
                 while rows <= u64::from(top) {
-                    shapes.push(
-                        (0..lanes)
-                            .map(|at| {
-                                (
-                                    class,
-                                    u32::try_from(spread(rows, lanes, at)).unwrap_or(u32::MAX),
-                                )
-                            })
-                            .collect(),
-                    );
+                    let lay = |rows: u64, lanes: u64| {
+                        (0..lanes).map(move |at| {
+                            (
+                                class,
+                                u32::try_from(spread(rows, lanes, at)).unwrap_or(u32::MAX),
+                            )
+                        })
+                    };
+                    shapes.push(lay(rows, lanes).collect());
+                    // The filler's lane in place of one of the class's
+                    // where they fill the lane cap.
+                    let ahead = if lanes >= u64::from(lanes_cap) && lanes > 1 {
+                        lanes - 1
+                    } else {
+                        lanes
+                    };
+                    let fits = rows.min(u64::from(top) - 1);
+                    if let Some(filler) = behind
+                        && fits >= ahead
+                    {
+                        // Fewer of the class's lanes where the filler's
+                        // carries an image or a clip their seats are full of:
+                        // the widest fire behind it a load takes.
+                        let mut ahead = ahead;
+                        let mut shape: Vec<(usize, u32)> = std::iter::once((filler, 1))
+                            .chain(lay(fits, ahead))
+                            .collect();
+                        while ahead > 1 && !self.media_fit(&shape) {
+                            ahead -= 1;
+                            shape = std::iter::once((filler, 1))
+                                .chain(lay(fits, ahead))
+                                .collect();
+                        }
+                        shapes.push(shape);
+                    }
                     rows = rows.saturating_mul(2);
                 }
             }
@@ -11091,6 +11133,11 @@ impl<B: Serve> Shell<B> {
                 tokens = tokens.saturating_mul(2);
             }
         }
+        // No fire holds more lanes than the load's cap (a cap of one lane
+        // has no fire of two classes), nor more images or clips than the
+        // artifact was baked for (a class's lane behind another's that
+        // carries them too).
+        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize && self.media_fit(lanes));
         // Where the trace buffers a recurrence, a lane buffering its rows at
         // each power of two of rows: the committed scans bind the rung's
         // recurrent planes, which every speculative fire of the rung binds.
@@ -12017,6 +12064,22 @@ impl<B: Serve> Shell<B> {
             (a, b) => a.or(b)?,
         };
         Some(u32::try_from(most).unwrap_or(u32::MAX).max(1))
+    }
+
+    /// Whether a walk's fire of `lanes` holds no more images and no more
+    /// clips than the load's seats take.
+    fn media_fit(&self, lanes: &[(usize, u32)]) -> bool {
+        let carrying = |axis: poem_ir::RowAxis| {
+            lanes
+                .iter()
+                .filter(|&&(class, _)| self.class_runs(class, axis))
+                .count() as u64
+        };
+        self.patch_seat
+            .is_none_or(|seat| carrying(poem_ir::RowAxis::Patches) <= seat.images)
+            && self
+                .voxel_seat
+                .is_none_or(|seat| carrying(poem_ir::RowAxis::Voxels) <= seat.clips)
     }
 
     /// Whether a lane of `class` runs a region of `axis`.

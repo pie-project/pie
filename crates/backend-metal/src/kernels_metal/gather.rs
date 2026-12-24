@@ -355,6 +355,46 @@ pub fn split_qkv(
     )
 }
 
+/// A packed row of `heads[0]` queries and `heads[1]` keys, `widths[0]` wide,
+/// and as many values, `widths[1]` wide, cut into heads `head_dim` wide, each
+/// zero past its width.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_padded(
+    ctx: &Ctx<'_>,
+    packed: Tensor,
+    heads: [u32; 2],
+    widths: [u32; 2],
+    head_dim: u32,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.split_qkv_padded";
+    let entry = dtype_dispatch!(OP, packed.dtype, { Bf16 => "split_qkv_padded_bf16" });
+    debug_assert_eq!(
+        packed.width,
+        (heads[0] + heads[1]) * widths[0] + heads[1] * widths[1]
+    );
+    debug_assert!(widths[0] <= head_dim && widths[1] <= head_dim);
+    ctx.fire(
+        Fire::at("gather/split_qkv.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, (heads[0] + 2 * heads[1]) * head_dim, packed.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            packed.arg(),
+            q.arg_mut(),
+            k.arg_mut(),
+            v.arg_mut(),
+            heads[0].arg(),
+            heads[1].arg(),
+            widths[0].arg(),
+            widths[1].arg(),
+            head_dim.arg(),
+        ],
+    )
+}
+
 /// The fire [`split_rows`] launches for bf16 rows: what a load builds for
 /// a product whose split it lands at some row counts and copies at others
 /// (`linear::gemm::Out::Split`).
@@ -739,12 +779,13 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
 }
 
-/// Each lane's rows of `x`, the segments `csr` bounds, pooled to one f32 row
-/// of `y` (`poem_ir::Pooling::code`); zeros for a lane of none.
+/// Each lane's rows of `x`, those `bounds` (`[lanes, 2]`) states for its seat,
+/// `[first, end)`, pooled to one f32 row of `y` (`poem_ir::Pooling::code`);
+/// zeros for a lane of none.
 pub fn segment_pool(
     ctx: &Ctx<'_>,
     x: Tensor,
-    csr: Tensor,
+    bounds: Tensor,
     pooling: u32,
     y: Tensor,
 ) -> Result<(), Error> {
@@ -753,13 +794,17 @@ pub fn segment_pool(
         Bf16 => "segment_pool_bfloat16",
         F32 => "segment_pool_float32",
     });
-    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+    if bounds.dtype != Dtype::I32
+        || bounds.width != 2
+        || y.dtype != Dtype::F32
+        || y.width != x.width
+    {
         return Err(refuse(
             OP,
             format!(
-                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
-                 {} columns of {:?}",
-                x.width, csr.dtype, y.width, y.dtype
+                "a pair of i32 bounds a lane pools {} columns to as many f32 ones, and these are \
+                 {} of {:?} and {} columns of {:?}",
+                x.width, bounds.width, bounds.dtype, y.width, y.dtype
             ),
         ));
     }
@@ -770,11 +815,11 @@ pub fn segment_pool(
         )),
         &[
             x.arg(),
-            csr.arg(),
+            bounds.arg(),
             y.arg_mut(),
             stated(OP, x.width)?.arg(),
             stated(OP, x.rows)?.arg(),
-            stated(OP, csr.rows)?.arg(),
+            stated(OP, bounds.rows)?.arg(),
             stated(OP, pooling)?.arg(),
         ],
     )

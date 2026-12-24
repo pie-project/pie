@@ -2302,6 +2302,23 @@ impl<'c> Run<'c> {
             })
     }
 
+    /// Each seat's packed rows (`poem_exec::fire::Packed::lane_bounds`) of the
+    /// selection whose packed segments `csr` bounds; `None` where `csr` is no
+    /// selection's lane bounds.
+    pub(crate) fn lane_bounds(&self, csr: ValueId) -> Option<Tensor> {
+        let at = csr.0 as usize;
+        match &self.values[at].def {
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::LaneIndptr { select },
+                ..
+            }) => Some(
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .lane_bounds,
+            ),
+            _ => None,
+        }
+    }
+
     fn guest(&self, at: usize, id: u32) -> Tensor {
         self.fire
             .inputs
@@ -2490,6 +2507,16 @@ impl<'c> Run<'c> {
 
     pub(crate) fn tensor(&self, id: ValueId) -> Tensor {
         self.cut(id, self.whole(id))
+    }
+
+    /// Each row's lane in the fire (`request_of_token`'s table), cut as
+    /// `rows` is: row for row beside it, walked or captured. `None` where
+    /// the region reads gathered seats.
+    pub(crate) fn lanes_of_rows(&self, rows: ValueId) -> Option<Tensor> {
+        if self.window().gathered.is_some() {
+            return None;
+        }
+        Some(self.cut(rows, self.fire.lane_of_row))
     }
 
     pub(crate) fn resolvable(&self, id: ValueId) -> bool {
@@ -3438,10 +3465,30 @@ impl<'c> Run<'c> {
         Some((skip(lanes, span.lane_offset, span.lanes), base))
     }
 
+    /// `id`'s state rows cut to the window's lanes, for a kernel that counts
+    /// its lanes from the window's first under a stage too (the conv
+    /// caches' clip lanes, less their base). Every other state op reads
+    /// [`Self::recurrent_absolute`], its lane `r + win[3]` under a stage.
     pub(crate) fn recurrent(&self, id: ValueId) -> RecurrentPool {
         RecurrentPool {
             begin_at: Tensor::ABSENT,
             ..self.recurrent_cut(id, false)
+        }
+    }
+
+    /// `id`'s state with the whole fire's tables under any window, its rows
+    /// indexed by the fire's own lanes: a beam group's fold names its lanes
+    /// so, and runs before the body with whichever window is first.
+    pub(crate) fn recurrent_whole(&self, id: ValueId) -> RecurrentPool {
+        match self.cache(id) {
+            CachePool::Recurrent(pool) => RecurrentPool {
+                begin_at: Tensor::ABSENT,
+                ..*pool
+            },
+            CachePool::Kv { .. } => panic!(
+                "value {} is a paged kv pool, and this op folds a recurrent state",
+                id.0
+            ),
         }
     }
 

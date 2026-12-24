@@ -27,11 +27,17 @@ pub(crate) fn device_alone() -> DeviceAlone {
     DeviceAlone
 }
 
+mod a_block_fp8_bank_s_routed_rows_answer_their_dots;
 mod a_carried_convolution_answers_the_whole_clips;
 mod a_catalog_load_times_no_dense_curve;
 mod a_channel_attention_answers_its_host_reference;
 mod a_convolution_answers_its_host_reference;
+mod a_fire_of_several_lanes_meets_only_built_kernels;
 mod a_grid_tap_answers_the_host_reference;
+mod a_grouped_route_a_windowed_latent_read_and_a_head_mix_answer_the_host;
+mod a_lane_s_pool_is_its_own_whatever_order_its_groups_are_seated_in;
+mod a_norm_reads_the_f32_planes_a_model_holds;
+mod a_padded_head_split_answers_the_host;
 mod a_picture_reads_on_to_its_ceiling;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_refused_lane_is_refused_alone;
@@ -41,7 +47,10 @@ mod a_scattered_pool_serves_the_same_logits;
 mod a_segment_pool_answers_the_host_reference;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
 mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
+mod a_split_a_cover_holds_reads_the_whole_product;
+mod a_stated_group_mask_hides_its_own_lane_s_rows;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;
+mod a_tiled_rope_turns_each_channel_at_its_own_angle;
 mod an_airborne_pass_samples_its_own_row;
 mod an_attention_over_spans_answers_its_host_reference;
 mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;

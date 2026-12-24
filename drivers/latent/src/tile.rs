@@ -8,6 +8,14 @@
 //! stating none is read in one fire or refused past it. A picture's tile
 //! is the largest one fire of the deployment seats ([`Tiling::seated`]),
 //! the release's at least, as near its untiled decode as the card allows.
+//!
+//! A release may instead lay full tiles over each side, as few as keep
+//! every overlap at least its `min_overlap`, the slack spread over the
+//! overlaps a latent at a time, each tile blended over its own overlap
+//! with its neighbours as they were made and cropped by the next one's
+//! (P-Image's `_split_tiles`, `_stitch_tiles`). Where tiling is its
+//! decoder's own way of working (`always`), every picture is read so, at
+//! the release's tile.
 
 use serde_json::Value;
 
@@ -15,29 +23,81 @@ use serde_json::Value;
 /// `latent.encode_tile`): square tiles of `tile` latents a side, `stride`
 /// latents apart, each blended over `blend` of what it makes (`scale`
 /// pixels a latent: a decode's pixels; 1: an encode's latents) into its
-/// neighbours above and left of it, then cropped to its stride's.
+/// neighbours above and left of it, then cropped to its stride's; or, with
+/// a `min_overlap` (in latents), full tiles spread over each side
+/// ([`spread`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tiling {
     /// A tile's side, in latents.
     pub tile: u32,
-    /// The latents from one tile's edge to the next's.
+    /// The latents from one tile's edge to the next's (a strided tiling's).
     pub stride: u32,
     /// What a tile's edge is blended over into its neighbour's, of what
-    /// it makes.
+    /// it makes (a strided tiling's).
     pub blend: u32,
     /// What a tile makes of a latent a side: a decode's pixels (the VAE's
     /// spatial compression), an encode's 1.
     pub scale: u32,
+    /// The least overlap of two tiles, in latents, where the tiles are
+    /// spread over each side; 0 where they are strided.
+    pub min_overlap: u32,
+    /// Whether every picture is read so, its decoder's own way of working,
+    /// at the release's tile; else only past what one fire seats.
+    pub always: bool,
 }
 
 /// One tile of a latent `[height, width]`: its first latent row and column
-/// and its extent, short at the latent's far edges.
+/// and its extent, short at the latent's far edges; and, of what it makes,
+/// what its first rows (columns) are blended over from the tile above it
+/// (left of it), and the rows (columns) of it the picture keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tile {
     pub top: u32,
     pub left: u32,
     pub height: u32,
     pub width: u32,
+    pub blend_top: u32,
+    pub blend_left: u32,
+    pub keep_height: u32,
+    pub keep_width: u32,
+}
+
+/// One side's tiles, as a tiling lays them: each tile's first latent, its
+/// extent, what it is blended over from the one before it, and what of it
+/// is kept (in what a tile makes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
+    at: u32,
+    extent: u32,
+    blend: u32,
+    keep: u32,
+}
+
+/// Full tiles of `tile` laid over `length`, as P-Image's release lays them
+/// (diffusers 0.43.0 models/autoencoders/autoencoder_kl_p_h3_image.py:
+/// 604-626, `_split_tiles`): one of `length` where a tile covers it; else
+/// as few as cover it with every overlap at least `min_overlap`, the slack
+/// handed round the overlaps a latent at a time, first to last. Each
+/// tile's first latent and the overlaps after each but the last.
+#[must_use]
+pub fn spread(length: u32, tile: u32, min_overlap: u32) -> (Vec<u32>, Vec<u32>) {
+    if tile >= length {
+        return (vec![0], Vec::new());
+    }
+    let mut n = length.div_ceil(tile);
+    while tile * n < min_overlap * (n - 1) + length {
+        n += 1;
+    }
+    let mut overlaps = vec![min_overlap; (n - 1) as usize];
+    let slack = tile * n - min_overlap * (n - 1) - length;
+    for i in 0..slack as usize {
+        overlaps[i % (n - 1) as usize] += 1;
+    }
+    let mut starts = vec![0];
+    for overlap in &overlaps {
+        starts.push(starts[starts.len() - 1] + tile - overlap);
+    }
+    (starts, overlaps)
 }
 
 impl Tiling {
@@ -68,10 +128,67 @@ impl Tiling {
         }))
     }
 
+    /// A strided tiling: tiles of `tile` latents, `stride` apart, blended
+    /// over `blend` of what they make at `scale` a latent.
+    #[must_use]
+    pub const fn strided(tile: u32, stride: u32, blend: u32, scale: u32) -> Tiling {
+        Tiling {
+            tile,
+            stride,
+            blend,
+            scale,
+            min_overlap: 0,
+            always: false,
+        }
+    }
+
     fn of(meta: &Value, key: &str, scale: u32) -> Result<Option<Tiling>, String> {
         let Some(tile) = meta.get("latent").and_then(|latent| latent.get(key)) else {
             return Ok(None);
         };
+        let always = match tile.get("always") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| format!("`latent.{key}.always` is no bool: {tile}"))?,
+        };
+        let scale = scale.max(1);
+        if tile.get("min_overlap").is_some() {
+            if tile.get("stride").is_some() || tile.get("blend").is_some() {
+                return Err(format!(
+                    "`latent.{key}` states a `min_overlap` beside a `stride` or `blend`: \
+                     tiles spread over a side, or strided, not both: {tile}"
+                ));
+            }
+            let field = |name: &str| -> Result<u32, String> {
+                tile.get(name)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| format!("`latent.{key}.{name}` is no count: {tile}"))
+            };
+            let (pixels, overlap) = (field("pixels")?, field("min_overlap")?);
+            // (no overlap is a strided tiling's to state: here 0 marks one)
+            if overlap == 0 {
+                return Err(format!(
+                    "`latent.{key}` spreads its tiles over no overlap: a tiling of tiles that \
+                     meet edge to edge states its `stride` and `blend`: {tile}"
+                ));
+            }
+            if pixels == 0 || pixels % scale != 0 || overlap % scale != 0 || overlap >= pixels {
+                return Err(format!(
+                    "`latent.{key}` states {pixels}-pixel tiles overlapping at least \
+                     {overlap}: not whole latents of {scale} pixels, or no tile past its overlap"
+                ));
+            }
+            return Ok(Some(Tiling {
+                tile: pixels / scale,
+                stride: 0,
+                blend: 0,
+                scale,
+                min_overlap: overlap / scale,
+                always,
+            }));
+        }
         let field = |name: &str| -> Result<u32, String> {
             tile.get(name)
                 .and_then(Value::as_u64)
@@ -80,7 +197,6 @@ impl Tiling {
                 .ok_or_else(|| format!("`latent.{key}.{name}` is no positive count: {tile}"))
         };
         let (pixels, stride, blend) = (field("pixels")?, field("stride")?, field("blend")?);
-        let scale = scale.max(1);
         if pixels % scale != 0 || stride % scale != 0 || stride > pixels || blend > pixels {
             return Err(format!(
                 "`latent.{key}` states {pixels}-pixel tiles {stride} apart, blended over \
@@ -88,10 +204,8 @@ impl Tiling {
             ));
         }
         Ok(Some(Tiling {
-            tile: pixels / scale,
-            stride: stride / scale,
-            blend,
-            scale,
+            always,
+            ..Tiling::strided(pixels / scale, stride / scale, blend, scale)
         }))
     }
 
@@ -103,18 +217,22 @@ impl Tiling {
     /// a picture whole unless asked to tile, so the deployment's tile is as
     /// large as its fire holds: the fewest seams it can, in the fewest
     /// fires.
+    /// A tiling read `always` is its release's, whatever the fire seats.
     #[must_use]
     pub fn seated(self, seat: u32, height: u32, width: u32) -> Tiling {
+        if self.always || self.min_overlap > 0 {
+            return self;
+        }
         let side = seat.isqrt().min(height.max(width)).max(self.tile);
         let overlap = side * (self.tile - self.stride) / self.tile;
-        Tiling {
-            tile: side,
-            stride: side - overlap,
-            blend: (self.blend * overlap)
+        Tiling::strided(
+            side,
+            side - overlap,
+            (self.blend * overlap)
                 .checked_div(self.tile - self.stride)
                 .unwrap_or(0),
-            scale: self.scale,
-        }
+            self.scale,
+        )
     }
 
     /// The latents a tile reads at most.
@@ -133,22 +251,56 @@ impl Tiling {
     }
 
     /// The tiles of a latent `[height, width]`, a row of them at a time,
-    /// in the release's order: a tile every `stride` latents down and
-    /// across, from the first, each at most `tile` a side.
+    /// in the release's order: strided, a tile every `stride` latents down
+    /// and across, from the first, each at most `tile` a side; spread
+    /// ([`spread`]), full tiles over each side.
     pub fn tiles(&self, height: u32, width: u32) -> Vec<Vec<Tile>> {
-        let step = self.stride.max(1) as usize;
-        (0..height)
-            .step_by(step)
-            .map(|top| {
-                (0..width)
-                    .step_by(step)
-                    .map(|left| Tile {
-                        top,
-                        left,
-                        height: self.tile.min(height - top),
-                        width: self.tile.min(width - left),
+        let rows = self.pieces(height);
+        let cols = self.pieces(width);
+        rows.iter()
+            .map(|r| {
+                cols.iter()
+                    .map(|c| Tile {
+                        top: r.at,
+                        left: c.at,
+                        height: r.extent,
+                        width: c.extent,
+                        blend_top: r.blend,
+                        blend_left: c.blend,
+                        keep_height: r.keep,
+                        keep_width: c.keep,
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// One side's tiles over `length` latents.
+    fn pieces(&self, length: u32) -> Vec<Piece> {
+        let sc = self.scale;
+        if self.min_overlap == 0 {
+            let step = self.stride.max(1) as usize;
+            return (0..length)
+                .step_by(step)
+                .map(|at| {
+                    let extent = self.tile.min(length - at);
+                    Piece {
+                        at,
+                        extent,
+                        blend: if at == 0 { 0 } else { self.blend },
+                        keep: (self.stride * sc).min(extent * sc),
+                    }
+                })
+                .collect();
+        }
+        let (starts, overlaps) = spread(length, self.tile, self.min_overlap);
+        let extent = self.tile.min(length);
+        (starts.iter().enumerate())
+            .map(|(i, &at)| Piece {
+                at,
+                extent,
+                blend: if i == 0 { 0 } else { overlaps[i - 1] * sc },
+                keep: (extent - overlaps.get(i).copied().unwrap_or(0)) * sc,
             })
             .collect()
     }
@@ -220,12 +372,15 @@ fn blend_across(a: &Pixels, b: &mut Pixels, extent: usize) {
 }
 
 /// The picture a tiled decode makes, a row of tiles at a time: each tile
-/// of `row` blended into the one above it (`above`, the last row's, as
-/// blended) and then the one left of it (as blended), as the release
-/// blends them in order, and its first `stride` pixels a side (fewer at
-/// the far edges) written into `into` (`frames x height x width x
-/// colours`, row-major) at the tile's place. Returns the row as blended,
-/// the next row's `above`.
+/// of `row` blended into the one above it (`above`) and then the one left
+/// of it over the tile's own blends, as the release blends them in order,
+/// and the first rows and columns of it the tile keeps (fewer at the far
+/// edges) written into `into` (`frames x height x width x colours`,
+/// row-major) at the tile's place. A strided tiling blends each tile with
+/// its neighbours as blended (AutoencoderKL's `blend_v`, `blend_h` write
+/// into the tile), a spread one with its neighbours as made (P-Image's
+/// `_blend` makes a new tile and `_stitch_tiles` reads the made ones).
+/// Returns the row its next row blends from.
 pub fn blend_row(
     tiling: &Tiling,
     tiles: &[Tile],
@@ -233,24 +388,28 @@ pub fn blend_row(
     mut row: Vec<Pixels>,
     into: &mut Pixels,
 ) -> Vec<Pixels> {
-    let blend = tiling.blend as usize;
-    let crop = (tiling.stride * tiling.scale) as usize;
+    let made = (tiling.min_overlap > 0).then(|| row.clone());
     for j in 0..row.len() {
+        let place = tiles[j];
         let (left, rest) = row.split_at_mut(j);
         let tile = &mut rest[0];
         if let Some(above) = above {
-            blend_down(&above[j], tile, blend);
+            blend_down(&above[j], tile, place.blend_top as usize);
         }
-        if let Some(left) = left.last() {
-            blend_across(left, tile, blend);
+        if j > 0 {
+            let neighbour = made.as_ref().map_or(&left[j - 1], |made| &made[j - 1]);
+            blend_across(neighbour, tile, place.blend_left as usize);
         }
-        let place = tiles[j];
         let (top, at_left) = (
             (place.top * tiling.scale) as usize,
             (place.left * tiling.scale) as usize,
         );
-        let rows = crop.min(tile.height).min(into.height - top);
-        let cols = crop.min(tile.width).min(into.width - at_left);
+        let rows = (place.keep_height as usize)
+            .min(tile.height)
+            .min(into.height - top);
+        let cols = (place.keep_width as usize)
+            .min(tile.width)
+            .min(into.width - at_left);
         for frame in 0..into.frames.min(tile.frames) {
             for y in 0..rows {
                 let from = tile.at(frame, y, 0);
@@ -260,7 +419,7 @@ pub fn blend_row(
             }
         }
     }
-    row
+    made.unwrap_or(row)
 }
 
 #[cfg(test)]
@@ -270,12 +429,7 @@ mod tests {
     use super::*;
 
     fn tiling(tile: u32, stride: u32, blend: u32, scale: u32) -> Tiling {
-        Tiling {
-            tile,
-            stride,
-            blend,
-            scale,
-        }
+        Tiling::strided(tile, stride, blend, scale)
     }
 
     /// The release's tiles as its meta states them: Qwen-Image's VAE
@@ -448,6 +602,120 @@ mod tests {
             5.0, 5.0, 5.0, 5.375, 6.0, 6.375,
             10.0, 10.0, 10.0, 10.25, 11.0, 11.25,
             15.0, 15.0, 15.0, 15.375, 16.0, 16.375,
+        ];
+        assert_eq!(picture.values, release);
+    }
+
+    /// P-Image's tiles spread over a side: as few as keep every overlap at
+    /// least its least, the slack handed round, each tile ending where the
+    /// side does; one where a tile covers it.
+    #[test]
+    fn a_side_is_spread_over_as_p_image_lays_its_tiles() {
+        // (diffusers 0.43.0 `AutoencoderKLPH3Image._split_tiles`, at a
+        // latent a step: 9 over tiles of 4 at least 1 apart)
+        assert_eq!(spread(9, 4, 1), (vec![0, 2, 5], vec![2, 1]));
+        assert_eq!(spread(4, 4, 1), (vec![0], vec![]));
+        assert_eq!(spread(3, 4, 1), (vec![0], vec![]));
+        // 1024 pixels over 256-pixel tiles at least 64 apart, in 16-pixel
+        // latents: five a side, no slack; 2912 pixels: fifteen, its slack of
+        // 2 to the first two overlaps
+        assert_eq!(spread(64, 16, 4), (vec![0, 12, 24, 36, 48], vec![4; 4]));
+        let (starts, overlaps) = spread(182, 16, 4);
+        assert_eq!((starts.len(), &overlaps[..3]), (15, &[5, 5, 4][..]));
+        assert_eq!(starts[14] + 16, 182);
+        let meta =
+            json!({"latent": {"decode_tile": {"pixels": 256, "min_overlap": 64, "always": true}}});
+        let p = Tiling::stated(&meta, 16).unwrap().unwrap();
+        assert_eq!((p.tile, p.min_overlap, p.always), (16, 4, true));
+        assert_eq!(p.seated(100_000, 64, 64), p);
+        // a picture one tile high is one tile high
+        assert_eq!(p.tiles(16, 64).len(), 1);
+        let mixed =
+            json!({"latent": {"decode_tile": {"pixels": 256, "min_overlap": 64, "stride": 192}}});
+        assert!(Tiling::stated(&mixed, 16).is_err());
+        let edge_to_edge = json!({"latent": {"decode_tile": {"pixels": 256, "min_overlap": 0}}});
+        assert!(Tiling::stated(&edge_to_edge, 16).is_err());
+    }
+
+    /// Nine 4x4 tiles spread over 9x9 (overlaps 2 then 1 a side), each
+    /// blended with its neighbours as they were made, not as blended: the
+    /// corners where four meet are the release's.
+    #[test]
+    fn a_spread_tiling_is_stitched_as_p_image_stitches_it() {
+        let t = Tiling {
+            min_overlap: 1,
+            always: true,
+            ..Tiling::strided(4, 0, 0, 1)
+        };
+        let tiles = t.tiles(9, 9);
+        // random tiles, and the release's `_stitch_tiles` of them (diffusers
+        // 0.43.0 autoencoder_kl_p_h3_image.py:650-670, in float64)
+        let made: [[[f32; 16]; 3]; 3] = [
+            [
+                [
+                    4.0, 9.0, 3.0, 0.0, 3.0, 9.0, 7.0, 3.0, 7.0, 3.0, 1.0, 6.0, 6.0, 9.0, 8.0, 6.0,
+                ],
+                [
+                    6.0, 8.0, 4.0, 3.0, 6.0, 9.0, 1.0, 4.0, 4.0, 1.0, 9.0, 9.0, 9.0, 0.0, 1.0, 2.0,
+                ],
+                [
+                    3.0, 0.0, 5.0, 5.0, 2.0, 9.0, 1.0, 8.0, 8.0, 3.0, 6.0, 9.0, 1.0, 7.0, 3.0, 5.0,
+                ],
+            ],
+            [
+                [
+                    2.0, 1.0, 0.0, 9.0, 3.0, 1.0, 1.0, 0.0, 3.0, 6.0, 6.0, 7.0, 9.0, 6.0, 3.0, 4.0,
+                ],
+                [
+                    5.0, 0.0, 8.0, 2.0, 8.0, 2.0, 7.0, 5.0, 0.0, 0.0, 8.0, 1.0, 9.0, 6.0, 1.0, 0.0,
+                ],
+                [
+                    2.0, 9.0, 4.0, 3.0, 9.0, 3.0, 9.0, 3.0, 9.0, 8.0, 5.0, 3.0, 2.0, 8.0, 5.0, 6.0,
+                ],
+            ],
+            [
+                [
+                    6.0, 5.0, 7.0, 2.0, 5.0, 6.0, 6.0, 5.0, 4.0, 0.0, 8.0, 1.0, 7.0, 8.0, 5.0, 4.0,
+                ],
+                [
+                    4.0, 8.0, 4.0, 4.0, 9.0, 0.0, 7.0, 4.0, 5.0, 3.0, 3.0, 7.0, 3.0, 0.0, 9.0, 9.0,
+                ],
+                [
+                    3.0, 1.0, 8.0, 1.0, 7.0, 8.0, 4.0, 1.0, 0.0, 4.0, 0.0, 4.0, 9.0, 7.0, 0.0, 0.0,
+                ],
+            ],
+        ];
+        let mut picture = Pixels {
+            frames: 1,
+            height: 9,
+            width: 9,
+            colours: 1,
+            values: vec![f32::NAN; 81],
+        };
+        let mut above: Option<Vec<Pixels>> = None;
+        for (r, row) in tiles.iter().enumerate() {
+            let decoded = (0..3)
+                .map(|c| Pixels {
+                    frames: 1,
+                    height: 4,
+                    width: 4,
+                    colours: 1,
+                    values: made[r][c].to_vec(),
+                })
+                .collect();
+            above = Some(blend_row(&t, row, above.as_deref(), decoded, &mut picture));
+        }
+        #[rustfmt::skip]
+        let release: [f32; 81] = [
+            4.0, 9.0, 3.0, 4.0, 4.0, 3.0, 0.0, 5.0, 5.0,
+            3.0, 9.0, 7.0, 6.0, 1.0, 4.0, 9.0, 1.0, 8.0,
+            7.0, 3.0, 0.0, 5.0, 9.0, 2.0, 3.0, 6.0, 9.0,
+            4.5, 5.0, 1.0, 0.5, 4.0, 5.0, 5.0, 6.0, 4.0,
+            3.0, 6.0, 6.0, 3.5, 8.0, 1.0, 8.0, 5.0, 3.0,
+            9.0, 6.0, 7.0, 4.0, 1.0, 4.0, 8.0, 5.0, 6.0,
+            5.0, 6.0, 6.0, 2.5, 7.0, 4.0, 8.0, 4.0, 1.0,
+            4.0, 0.0, 8.0, 2.0, 3.0, 7.0, 4.0, 0.0, 4.0,
+            7.0, 8.0, 5.0, 2.0, 9.0, 9.0, 7.0, 0.0, 0.0,
         ];
         assert_eq!(picture.values, release);
     }

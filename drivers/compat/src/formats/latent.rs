@@ -1,10 +1,13 @@
 //! How the model's text encoder reads a prompt, as its `args` state
 //! it: a `format`, the release's, or `prompt`, a pattern with one `{}` where
 //! the prompt goes, and `drop`, how many leading rows of the encoder's output
-//! are the template's own and cut (none).
+//! are the template's own and cut (none). The template is the `text`
+//! reading's alone, where it makes `context`: an encoding the model's meta
+//! states under `conditions` reads the prompt as given.
 
 use crate::args::{Args, one_of};
 use inferlet::latent::PromptTemplate;
+use inferlet::meta::Condition;
 use serde_json::Value;
 
 /// What a model's `format` names: the release's `prompt` and its `drop`.
@@ -26,6 +29,15 @@ const FORMATS: &[(&str, (&str, u32))] = &[
     (
         "flux3",
         ("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", 0),
+    ),
+    // HunyuanVideo's video template, its first 95 rows cut
+    // (Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/constants.py:38-57).
+    (
+        "hunyuan_video",
+        (
+            "<|start_header_id|>system<|end_header_id|>\n\nDescribe the video by detailing the following aspects: 1. The main content and theme of the video.2. The color, shape, size, texture, quantity, text, and spatial relationships of the objects.3. Actions, events, behaviors temporal relationships, physical movement changes of the objects.4. background environment, light, style and atmosphere.5. camera angles, movements, and transitions used in the video:<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|>",
+            95,
+        ),
     ),
     (
         "krea2",
@@ -50,7 +62,9 @@ const FORMATS: &[(&str, (&str, u32))] = &[
 
 /// The template of the `format` the model's meta states, or of a `prompt`
 /// its route's `args` state of the deployment's own. What this driver does
-/// not read is refused by name.
+/// not read is refused by name, and so is a template other than the text
+/// alone where a condition the meta states makes `context`: its encodings
+/// read the prompt as given, and no template would reach them.
 pub fn stated(model: &Value, args: &Value) -> Result<PromptTemplate, String> {
     let mut args = Args::of("latent", model, args)?;
     let format = args.stated_format(FORMATS)?;
@@ -70,7 +84,19 @@ pub fn stated(model: &Value, args: &Value) -> Result<PromptTemplate, String> {
             .ok_or_else(|| format!("`args.drop` is a count of rows, not {value}"))?,
     };
     args.finish()?;
-    PromptTemplate::new(prompt, drop).map_err(|why| format!("`args.prompt`: {why}"))
+    let template =
+        PromptTemplate::new(prompt, drop).map_err(|why| format!("`args.prompt`: {why}"))?;
+    let conditioned = Condition::all_of(model)
+        .iter()
+        .any(|c| c.input == "context");
+    if conditioned && template != PromptTemplate::default() {
+        return Err(
+            "the model's conditions make its `context`, each reading the prompt as given: \
+             a route of it states no `prompt` or `drop` but the text alone"
+                .into(),
+        );
+    }
+    Ok(template)
 }
 
 #[cfg(test)]
@@ -104,6 +130,32 @@ mod tests {
         let stated = stated(&json!({}), &json!({"prompt": "<s>{}</s>", "drop": 3})).unwrap();
         assert_eq!(stated.drop, 3);
         assert_eq!(stated.pieces("hi").text(), "<s>hi</s>");
+    }
+
+    #[test]
+    fn a_template_is_refused_where_a_condition_makes_context() {
+        let conditioned = |input: &str| {
+            json!({
+                "format": "plain",
+                "conditions": [{"input": input, "blocks": [[{"reading": "clip", "tokenizer": "tokenizer", "tokens": 77}]]}],
+            })
+        };
+        let photo = json!({"prompt": "a photo of {}"});
+        let why = stated(&conditioned("context"), &photo).unwrap_err();
+        assert!(why.contains("conditions make its `context`"), "{why}");
+        let why = stated(&conditioned("context"), &json!({"drop": 1})).unwrap_err();
+        assert!(why.contains("conditions make its `context`"), "{why}");
+        // the text alone, as the format states it or as a route writes it
+        assert_eq!(
+            stated(&conditioned("context"), &json!({})),
+            Ok(PromptTemplate::default())
+        );
+        assert_eq!(
+            stated(&conditioned("context"), &json!({"prompt": "{}"})),
+            Ok(PromptTemplate::default())
+        );
+        // a condition making another input leaves `context` to the template
+        assert!(stated(&conditioned("pooled"), &photo).is_ok());
     }
 
     #[test]

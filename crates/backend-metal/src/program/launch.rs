@@ -783,9 +783,9 @@ impl Grouped {
         self.row_meta.write(0, &record_bytes(&meta))
     }
 
-    fn set_logits(&mut self, base: u64, row_offset: u32, row_count: u32) -> Result<()> {
+    fn set_logits(&mut self, base: u64, wide: bool, row_count: u32) -> Result<()> {
         self.record.logits_base = base;
-        self.record.logits_row_offset = row_offset;
+        self.record.logits_f32 = u32::from(wide);
         self.record.logits_row_count = row_count;
         self.write_record()
     }
@@ -1347,14 +1347,9 @@ impl Prepared {
                     == Some(&eta_compiler::plan::Dimension::Symbolic(
                         eta_compiler::plan::SymbolicExtent::SampledRows,
                     ));
-                let read = if plane {
-                    if readout.is_some_and(|other| other != slot) {
-                        return Err(Fault::program(
-                            "program::launch",
-                            "this stage reads two outputs' readout rows, and the Metal \
-                             kernels read one readout plane a stage",
-                        ));
-                    }
+                // The first output whose readout rows the stage reads is the
+                // plane its kernels bind; another's are read at its seat.
+                let read = if plane && readout.is_none_or(|first| first == slot) {
                     readout = Some(slot);
                     readout_rows = readout_rows.max(
                         descriptors
@@ -1616,8 +1611,8 @@ impl Prepared {
             },
         };
         let storage = match (read, dtype) {
-            (Read::Plane, Dtype::Bf16) | (Read::Floats, Dtype::Bf16) => STORAGE_BF16,
-            (Read::Floats, Dtype::F32) => STORAGE_F32,
+            (Read::Plane | Read::Floats, Dtype::Bf16) => STORAGE_BF16,
+            (Read::Plane | Read::Floats, Dtype::F32) => STORAGE_F32,
             (Read::Ids, Dtype::I32) if first == slot => STORAGE_I32,
             _ => {
                 return Err(Fault::program(
@@ -1808,11 +1803,13 @@ impl Prepared {
             return Ok(());
         };
         let width = plane.width;
+        let wide = plane.storage == STORAGE_F32;
+        let bytes = if wide { 4 } else { 2 };
         // Each row's first element on the plane: from lane 0's seat one
         // after another, or, where the lanes' rows are seated apart, each
         // row's own from the lowest.
         let element = |apart: u64| -> Result<u32> {
-            u32::try_from(apart / 2).map_err(|_| {
+            u32::try_from(apart / bytes).map_err(|_| {
                 Fault::program(
                     "program::launch",
                     format!(
@@ -1823,7 +1820,7 @@ impl Prepared {
                 )
             })
         };
-        let pitch = u64::from(width) * 2;
+        let pitch = u64::from(width) * bytes;
         let readout_rows = self
             .grouped
             .as_ref()
@@ -1848,7 +1845,7 @@ impl Prepared {
         };
         let grouped = self.grouped.as_mut().expect("checked above");
         grouped.set_vocab(width)?;
-        grouped.set_logits(base, 0, grouped.readout_rows)?;
+        grouped.set_logits(base, wide, grouped.readout_rows)?;
         grouped.row_at = rows;
         grouped.set_rows()
     }
@@ -1991,6 +1988,18 @@ impl Prepared {
                             "output `{}`'s rows are seated at the instance's lanes, and \
                              this stage's fused form reads the readout plane's rows one \
                              after another from lane 0's",
+                            self.names[slot % self.output_slots as usize]
+                        ),
+                    ));
+                }
+                if let Some(slot) = self.readout
+                    && (self.outputs[slot].as_ref()).is_some_and(|b| b.storage != STORAGE_BF16)
+                {
+                    return Err(Fault::program(
+                        "program::launch",
+                        format!(
+                            "output `{}` landed as f32, and this stage's fused form reads \
+                             a readout plane of bf16",
                             self.names[slot % self.output_slots as usize]
                         ),
                     ));

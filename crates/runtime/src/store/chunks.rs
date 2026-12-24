@@ -322,9 +322,10 @@ impl<I: PoolId> ShapePool<I> {
     }
 
     /// Suspends `ids` in VM mode: releases their device credits back to the
-    /// backing credit pool while retaining their logical IDs in `VmPool` via
-    /// `Unpin(Preserve)`. Returns the relative logical IDs that were unpinned.
-    pub fn vm_suspend(&mut self, ids: &[I]) -> Vec<u32> {
+    /// backing credit pool while retaining their logical IDs in `VmPool`,
+    /// unpinned as `mode` says. Returns the relative logical IDs that were
+    /// unpinned.
+    pub fn vm_suspend(&mut self, ids: &[I], mode: ::engine::wire::UnpinMode) -> Vec<u32> {
         if ids.is_empty() {
             return Vec::new();
         }
@@ -342,10 +343,17 @@ impl<I: PoolId> ShapePool<I> {
             }
         }
         if !suspended_lids.is_empty() {
-            tracker.note_unpin(*kind, &suspended_lids, ::engine::wire::UnpinMode::Preserve);
+            tracker.note_unpin(*kind, &suspended_lids, mode);
         }
         self.return_credits(&credits);
         suspended_lids
+    }
+
+    /// Whether `id` is held with no device credit ([`Self::vm_suspend`]).
+    #[must_use]
+    pub fn vm_is_suspended(&self, id: I) -> bool {
+        let lid = id.index().checked_sub(self.base);
+        (self.vm_ids.as_ref().zip(lid)).is_some_and(|(ids, lid)| ids.live.get(&lid) == Some(&None))
     }
 
     /// Transfers device credits from freshly granted temporary IDs `granted_dummy`
@@ -465,6 +473,19 @@ impl<I: PoolId> ShapePool<I> {
             .map(|id| id.index().saturating_sub(self.base))
             .collect();
         tracker.note_unpin(*kind, &lids, ::engine::wire::UnpinMode::Droppable);
+    }
+
+    /// States the idle ones of `ids` as cache that may lie on the host
+    /// ([`crate::store::vm::VmTracker::note_movable`]).
+    pub fn vm_note_movable(&self, ids: &[I]) {
+        let Some((tracker, kind)) = self.vm.as_ref().filter(|_| !ids.is_empty()) else {
+            return;
+        };
+        let lids: Vec<u32> = ids
+            .iter()
+            .map(|id| id.index().saturating_sub(self.base))
+            .collect();
+        tracker.note_movable(*kind, &lids);
     }
 
     /// Locally cancels unflushed droppable unpins for `ids`, returning synchronous
@@ -1326,7 +1347,7 @@ mod seats_tests {
         assert!(pool.try_alloc_n(1).is_none());
 
         // Suspend all 12 logical pages (releases device credits back to SharedPool).
-        let unpinned = pool.vm_suspend(&first);
+        let unpinned = pool.vm_suspend(&first, ::engine::wire::UnpinMode::Preserve);
         assert_eq!(unpinned.len(), 12);
         assert_eq!(pool.vm_suspended_count(), 12);
         for &id in &first {

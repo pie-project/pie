@@ -51,8 +51,12 @@ kernel(
 def _vk_causal_conv1d(call, dev):
     if call.dtype("x") != dtype.bf16 or call.dtype("weight") != dtype.bf16 or call.dtype("y") != dtype.bf16:
         return None
-    if call.attr("residual", False):
+    # A short conv (no SiLU): its input added back (`residual`), or alone (`plain`).
+    residual = call.attr("residual", False)
+    plain = call.attr("plain", False)
+    if (residual or plain) and call.attr("dilation", 1) != 1:
         return None
+    form = "conv1d_short_add" if residual else "conv1d_short" if plain else "conv1d"
     channels = call.cols("x")
     rows = call.rows("x")
     conv_width = call.attr("conv_width", 0)
@@ -78,7 +82,7 @@ def _vk_causal_conv1d(call, dev):
             return None
         return launch(
             source = "ssm/conv1d.slang",
-            entry = "ssm_conv1d_chunked_bf16",
+            entry = "ssm_{}_chunked_bf16".format(form),
             grid = [gx, lanes, 1],
             block = [128, 1, 1],
             args = [
@@ -90,7 +94,7 @@ def _vk_causal_conv1d(call, dev):
         )
     return launch(
         source = "ssm/conv1d.slang",
-        entry = "ssm_conv1d_bf16",
+        entry = "ssm_{}_bf16".format(form),
         grid = [gx, rows, 1],
         block = [128, 1, 1],
         args = [
@@ -107,7 +111,7 @@ kernel(
     stage = "pre",
     ins = ["x", "weight", "state"],
     outs = ["y"],
-    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "csr_at"],
+    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "csr_at", "plain"],
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _vk_causal_conv1d)],
 )
 
@@ -215,7 +219,7 @@ def _vk_kda(call, dev):
                 IN("mixed"), RAGGED_INDPTR("csr"), IN("f"), IN("b"), IN("dt_bias", offset = False), IN("a_log", offset = False), IN_AUX("state", 0), OUT("y"),
                 POOL_SEGMENTS("state", mutable = True),
                 pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
-                i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, 0, csr_at,
+                i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, WINDOW, csr_at,
             ],
         )
     return launch(
@@ -229,7 +233,7 @@ def _vk_kda(call, dev):
             IN("mixed"), IN("f"), IN("b"), IN("dt_bias", offset = False), IN("a_log", offset = False), IN_AUX("state", 0), OUT("y"),
             POOL_SEGMENTS("state", mutable = True),
             pool_words, origin, slot_stride, pieces, piece_first, piece_atoms,
-            i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, 0,
+            i32_val(heads), i32_val(head_dim), norm_eps, gate_floor, WINDOW,
         ],
     )
 

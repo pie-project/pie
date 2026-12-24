@@ -280,8 +280,8 @@ pub fn emit_grouped_fused_region(
     );
     source.push_str("  device uchar* temporary = scratch + layout->temporary_offset;\n");
     source.push_str(
-        "  const device bfloat* logits = \
-         reinterpret_cast<const device bfloat*>(lane.logits_base);\n",
+        "  const M1Readout logits = {reinterpret_cast<const device uchar*>(lane.logits_base), \
+         lane.logits_f32 != 0u};\n",
     );
     emit_intrinsic_table(&mut source, stage);
     for channel in 0..channel_count {
@@ -462,25 +462,23 @@ pub(super) fn emit_logits_argmax(source: &mut String, in_base: impl core::fmt::D
         "    device int* am_out = reinterpret_cast<device int*>({o0});"
     );
     source.push_str("    for (uint am_r = 0u; am_r < am_in.rows; ++am_r) {\n");
-    source.push_str(
-        "      const device bfloat* am_src = logits + ulong(row_indices[am_row_base + am_r]);\n",
-    );
+    source.push_str("      const ulong am_src = row_indices[am_row_base + am_r];\n");
     source.push_str("      M1ArgmaxCandidate am_best = {-INFINITY, 0u, 0u, 0u};\n");
     source.push_str("      M1ArgmaxCandidate am_b1 = am_best, am_b2 = am_best, am_b3 = am_best;\n");
     source.push_str("      const uint am_w = m3_threads;\n");
     source.push_str("      uint am_c = m3_tid;\n");
     source.push_str("      for (; am_c + 3u * am_w < am_width; am_c += 4u * am_w) {\n");
-    source.push_str("        const float v0 = float(am_src[am_c]);\n");
-    source.push_str("        const float v1 = float(am_src[am_c + am_w]);\n");
-    source.push_str("        const float v2 = float(am_src[am_c + 2u * am_w]);\n");
-    source.push_str("        const float v3 = float(am_src[am_c + 3u * am_w]);\n");
+    source.push_str("        const float v0 = logits.at(am_src + am_c);\n");
+    source.push_str("        const float v1 = logits.at(am_src + am_c + am_w);\n");
+    source.push_str("        const float v2 = logits.at(am_src + am_c + 2u * am_w);\n");
+    source.push_str("        const float v3 = logits.at(am_src + am_c + 3u * am_w);\n");
     source.push_str("        am_best = m1_argmax_combine(am_best, M1ArgmaxCandidate{v0, am_c, isnan(v0) ? 0u : 1u, 0u});\n");
     source.push_str("        am_b1 = m1_argmax_combine(am_b1, M1ArgmaxCandidate{v1, am_c + am_w, isnan(v1) ? 0u : 1u, 0u});\n");
     source.push_str("        am_b2 = m1_argmax_combine(am_b2, M1ArgmaxCandidate{v2, am_c + 2u * am_w, isnan(v2) ? 0u : 1u, 0u});\n");
     source.push_str("        am_b3 = m1_argmax_combine(am_b3, M1ArgmaxCandidate{v3, am_c + 3u * am_w, isnan(v3) ? 0u : 1u, 0u});\n");
     source.push_str("      }\n");
     source.push_str("      for (; am_c < am_width; am_c += am_w) {\n");
-    source.push_str("        const float am_v = float(am_src[am_c]);\n");
+    source.push_str("        const float am_v = logits.at(am_src + am_c);\n");
     source.push_str("        am_best = m1_argmax_combine(am_best, M1ArgmaxCandidate{am_v, am_c, isnan(am_v) ? 0u : 1u, 0u});\n");
     source.push_str("      }\n");
     source.push_str("      am_best = m1_argmax_combine(m1_argmax_combine(am_best, am_b1), m1_argmax_combine(am_b2, am_b3));\n");
@@ -612,9 +610,7 @@ pub(super) fn emit_logits_gather(
     source.push_str("    const uint gather_rows = intrinsic_desc.len / gather_width;\n");
     source.push_str("    const uint gather_row_base = row_meta.offset + intrinsic_row_base;\n");
     source.push_str("    for (uint gr = 0u; gr < gather_rows; ++gr) {\n");
-    source.push_str(
-        "      const device bfloat* gather_src = logits + ulong(row_indices[gather_row_base + gr]);\n",
-    );
+    source.push_str("      const ulong gather_src = row_indices[gather_row_base + gr];\n");
     source.push_str("      const uint gather_dst = gr * gather_width;\n");
     source.push_str(
         "      for (uint column = gather_begin; column < gather_width; \
@@ -623,7 +619,7 @@ pub(super) fn emit_logits_gather(
     // Stored at the intrinsic's dtype: a bf16 output keeps the plane's
     // element exactly.
     source.push_str(
-        "        m1_store_fd(intrinsic_out, gather_dst + column, float(gather_src[column]), intrinsic_desc.dtype);\n",
+        "        m1_store_fd(intrinsic_out, gather_dst + column, logits.at(gather_src + column), intrinsic_desc.dtype);\n",
     );
     source.push_str("      }\n");
     source.push_str("    }\n");

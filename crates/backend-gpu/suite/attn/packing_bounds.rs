@@ -141,9 +141,9 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
         trace: trace.clone(),
         contract: &contract,
         checkpoint: container,
-        budget: Budget::new(2, 64),
+        budget: Budget::new(2, 32),
         patches: None,
-        voxels: Some(VoxelLadder::new((voxels + 8) * 16, 4)),
+        voxels: Some(VoxelLadder::new((voxels + 8) * 2, 2)),
         profile: None,
         page_size: 16,
         context: 64,
@@ -159,6 +159,10 @@ fn answer(trace: &Trace, container: &Path) -> Vec<f32> {
         places_programs: false,
     })
     .expect("the shell loads");
+    // The load's bind walk, as a served load's: what a fire binds is built
+    // there (a rebased twin of a kernel whose window starts past an aligned
+    // row), never by the fire.
+    shell.walk_binds().expect("the bind walk");
     shell.open(0).expect("the context slot opens");
     shell.open(1).expect("the latents slot opens");
     let word = |rows: u32, stream: &str| {

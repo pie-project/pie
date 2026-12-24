@@ -2,7 +2,10 @@
 //! ([`crate::model::conditions`]): each encoding a text reading's output
 //! over the prompt as one of the model's tokenizers spells it, cut or padded
 //! to its tokens, every row or the last token's; an input's encodings side
-//! by side in blocks, its blocks one after another.
+//! by side in blocks, its blocks one after another. An encoding reads the
+//! prompt as given: a model's format's template is its `text` reading's
+//! alone ([`crate::latent::PromptTemplate`]), where that reading makes what
+//! no condition states.
 
 use std::collections::BTreeMap;
 
@@ -136,19 +139,17 @@ struct Made {
 type Written = (Channel, (u32, u32), bool, Vec<(Write, u32, u32)>);
 
 /// Each prompt's inputs `conditions` make, by name: one text pass a reading,
-/// each writing its encodings into the inputs they go to. `inputs` are the
-/// denoiser's, which each is checked against and shaped by.
+/// each writing its encodings into the inputs they go to, of the prompt as
+/// given (no format's template). `inputs` are the denoiser's, which each is
+/// checked against and shaped by.
 pub fn conditioned(
     pipe: &Pipeline,
     conditions: &[Condition],
     inputs: &[&InputDecl],
-    template: &PromptTemplate,
     prompts: &[&str],
     trace: &mut Option<Trace>,
 ) -> Result<Vec<BTreeMap<String, Channel>>, String> {
-    if template.drop > 0 {
-        return Err("a model stating conditions cuts none of its template's rows".into());
-    }
+    let template = PromptTemplate::default();
     let mut widths: BTreeMap<(String, String), u32> = BTreeMap::new();
     let width_of = |e: &Encoding| Lane::of(&e.reading)?.width(&e.output);
     let mut layouts = Vec::with_capacity(conditions.len());

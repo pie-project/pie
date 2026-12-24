@@ -2605,6 +2605,147 @@ mod tests {
         }
     }
 
+    /// A stage that reads two outputs' readout rows, one landed f32 and one
+    /// bf16, reads each as it landed, whichever of them it reads first.
+    #[test]
+    fn a_stage_reads_the_rows_of_two_outputs_as_each_landed() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_ir::container::{ChanDType, ChannelDecl, HostRole, StageProgram, TraceContainer};
+        use eta_ir::op::Op;
+        use eta_ir::registry::{Axis, OutputDecl};
+        use eta_ir::types::{Dtype, Shape};
+        const ROWS: u32 = 2;
+        const WIDTH: u32 = 5;
+        let Ok(context) = Context::bind() else {
+            eprintln!("no device: skipping");
+            return;
+        };
+        let pools = Pools::guests_only(&context, CHUNK, GUEST_CHUNKS).expect("a pool");
+        let shape = Shape::matrix(ROWS, WIDTH);
+        let read = |index| Op::Output {
+            index,
+            lane: 0,
+            shape,
+            dtype: Dtype::F32,
+        };
+        let cell = |shape, dtype| ChannelDecl {
+            shape,
+            dtype: ChanDType::Concrete(dtype),
+            capacity: 1,
+            host_role: HostRole::Reader,
+            seeded: false,
+        };
+        // 771 and 4101 are no bf16 value: a row read at the wrong width, or
+        // rounded on its way, shows.
+        let wide: Vec<f32> = [771.0, 2.0, 4101.0, 3.0, 1.0, 5.0, 9.0, 1.0, 8.0, 771.0].into();
+        let half: Vec<f32> = (0..ROWS * WIDTH).map(|v| v as f32 - 4.0).collect();
+        for wide_first in [true, false] {
+            let names = ["half", "wide"];
+            let [first, second] = if wide_first { [1, 0] } else { [0, 1] };
+            let container = TraceContainer {
+                names: names.map(String::from).into(),
+                channels: vec![
+                    cell(shape, Dtype::F32),
+                    cell(shape, Dtype::F32),
+                    cell(Shape::vector(ROWS), Dtype::I32),
+                ],
+                stages: vec![StageProgram {
+                    stage: Attach::Epilogue,
+                    ops: vec![
+                        read(first),
+                        read(second),
+                        read(1),
+                        Op::ReduceArgmax(2),
+                        Op::ChanPut { chan: 0, value: 0 },
+                        Op::ChanPut { chan: 1, value: 1 },
+                        Op::ChanPut { chan: 2, value: 3 },
+                    ],
+                }],
+                ..Default::default()
+            };
+            let outputs = names.map(|name| OutputDecl {
+                name: name.into(),
+                axis: Axis::Row,
+                width: WIDTH,
+                dtype: Dtype::F32,
+                layers: 0,
+                readout: true,
+            });
+            let bound = eta_ir::validate::bind(container, vec![outputs.into()], Default::default())
+                .expect("the reads bind");
+            let stages = eta_compiler::plan::compile_bound(&bound);
+            let registration = ProgramRegistration {
+                program_hash: bound.hash,
+                emitted_kernels: emit_program(Backend::Metal, &stages, &bound),
+                emitter_version: Backend::Metal.emitter_version(),
+                launch: eta_compiler::codegen::launch::build(&bound, &stages),
+                ..Default::default()
+            };
+            let mut plane = Plane::new();
+            plane.set_flight(1, 1, ROWS);
+            let program = plane.register(&context, &registration).expect("compiles");
+            let facts = plane.facts(program, &pools).expect("the program's facts");
+            let (instance, rings) = slots_for(&pools, &facts, 0);
+            let id = plane
+                .bind_placed(
+                    &context,
+                    program,
+                    &[],
+                    Extents {
+                        sampled_rows: ROWS,
+                        ..Extents::default()
+                    },
+                    GeometryClass::Host,
+                    PortMask::NONE,
+                    &[1, 2, 3].map(ChannelId),
+                    session::Pooled {
+                        pools: &pools,
+                        chunks: None,
+                        instance: &instance,
+                        rings: &rings,
+                    },
+                )
+                .expect("binds");
+            let landed = [
+                (
+                    Dtype::Bf16,
+                    (half.iter())
+                        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                ),
+                (
+                    Dtype::F32,
+                    wide.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ),
+            ]
+            .map(|(dtype, bytes)| {
+                let mut buffer = crate::device::Buffer::zeroed(&context, bytes.len() as u64)
+                    .expect("an output's rows");
+                buffer.write(0, &bytes).expect("the rows upload");
+                (dtype, buffer)
+            });
+            for (name, (dtype, buffer)) in names.iter().zip(&landed) {
+                plane
+                    .bind_output(id, name, 0, buffer, 0, *dtype, WIDTH, WIDTH, ROWS)
+                    .expect("the seat binds");
+            }
+            let fired = plane.fire(&context, id, Attach::Epilogue).expect("fires");
+            assert_eq!(fired, Fired::Committed);
+            let instance = plane.instance_mut(id).expect("the instance");
+            let mut take = |chan| instance.take(chan).expect("a cell").expect("published");
+            let wire = |values: &[f32]| -> Vec<u8> {
+                values.iter().flat_map(|v| v.to_le_bytes()).collect()
+            };
+            let [a, b] = if wide_first {
+                [&wide, &half]
+            } else {
+                [&half, &wide]
+            };
+            assert_eq!([take(0), take(1)], [wire(a), wire(b)]);
+            assert_eq!(take(2), [2i32, 4].map(i32::to_le_bytes).concat());
+        }
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,

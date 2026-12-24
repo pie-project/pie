@@ -516,7 +516,7 @@ pub fn slower_by(
         was += f64::from(count) * time(standing.at(rows, n, k), n, k)?;
         is += f64::from(count) * time(option.at(rows, n, k), n, k)?;
     }
-    (was > 0.0).then(|| is / was)
+    (was > 0.0).then_some(is / was)
 }
 
 /// The dense tactic over `rungs` (ascending rows) on `target`, the model's

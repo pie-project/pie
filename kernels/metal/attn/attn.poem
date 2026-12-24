@@ -782,7 +782,7 @@ def _metal_attn_voxel(call, dev):
     clips = call.rows("grid")
     channels = call.cols("q")
     rows = call.rows("q")
-    if clips <= 0 or rows <= 0 or channels <= 0 or channels > 1024:
+    if clips <= 0 or rows <= 0 or channels <= 0 or channels > 1152:
         return None
     if call.cols("k") != channels or call.cols("v") != channels or call.cols("o") != channels or call.rows("o") != rows:
         return None
@@ -790,8 +790,10 @@ def _metal_attn_voxel(call, dev):
         stamp = 256
     elif channels <= 512:
         stamp = 512
-    else:
+    elif channels <= 1024:
         stamp = 1024
+    else:
+        stamp = 1152
     seg_frames = call.attr("seg_frames", 0)
     sm_scale = call.attr("sm_scale", 0.0)
     return launch(

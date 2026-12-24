@@ -3,7 +3,8 @@
 //! Pins the softmax router (`router_topk`, plain and scaled) to a host top-k:
 //! each row's experts ranked by score, the lowest-numbered first among equal
 //! scores, and their weights the softmax over the chosen (or over every
-//! expert), times the expert's scale where one is given. Expert counts that
+//! expert), times the expert's scale where one is given, of bf16 logits and of
+//! f32 ones. Expert counts that
 //! are and are not whole simdgroups, fan-outs from 1 to the most it stages,
 //! and rows of many tied scores.
 
@@ -34,7 +35,7 @@ fn the_softmax_router_picks_the_host_top_k() {
                 continue;
             }
             for over_all in [0u32, 1] {
-                for scaled in [false, true] {
+                for (scaled, wide) in [(false, false), (true, false), (false, true)] {
                     let mut logits = Vec::new();
                     let mut scores = Vec::new();
                     let mut state = u64::from(experts * 131 + top_k * 7 + over_all);
@@ -47,8 +48,12 @@ fn the_softmax_router_picks_the_host_top_k() {
                             let span = if r == 1 { 4 } else { 4096 };
                             let v = ((state >> 33) % span) as f32 / span as f32 * 8.0 - 4.0;
                             let _ = e;
-                            logits.extend(bf16(v));
-                            scores.push(seen(v));
+                            if wide {
+                                logits.extend(v.to_le_bytes());
+                            } else {
+                                logits.extend(bf16(v));
+                            }
+                            scores.push(if wide { v } else { seen(v) });
                         }
                     }
                     let scale: Vec<f32> = (0..experts)
@@ -71,6 +76,8 @@ fn the_softmax_router_picks_the_host_top_k() {
                     let lanes = experts.min(1024).div_ceil(32) * 32;
                     let entry = if scaled {
                         "router_topk_scaled_f32w_bfloat16"
+                    } else if wide {
+                        "router_topk_f32w_float32"
                     } else {
                         "router_topk_f32w_bfloat16"
                     };
@@ -83,7 +90,13 @@ fn the_softmax_router_picks_the_host_top_k() {
                         Fire::at("linear/moe/route.metal", entry)
                             .apply(Grid::of([lanes, rows, 1], [lanes, 1, 1])),
                         &[
-                            Tensor::new(hl, rows, experts, Dtype::Bf16).arg(),
+                            Tensor::new(
+                                hl,
+                                rows,
+                                experts,
+                                if wide { Dtype::F32 } else { Dtype::Bf16 },
+                            )
+                            .arg(),
                             Tensor::new(hi, rows, top_k, Dtype::I32).arg_mut(),
                             Tensor::new(hw, rows, top_k, Dtype::F32).arg_mut(),
                             scale_arg,

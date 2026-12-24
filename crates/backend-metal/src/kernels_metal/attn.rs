@@ -1888,6 +1888,7 @@ pub mod mla {
         q_pe: Tensor,
         selection: Option<Tensor>,
         pool: &KvPool,
+        window: Option<u32>,
         positions: Tensor,
         request_of_token: Tensor,
         heads: u32,
@@ -1896,7 +1897,18 @@ pub mod mla {
         o: Tensor,
         lse: Option<Tensor>,
     ) -> Result<(), Error> {
+        // Past `MAX_CKV` a latent is read by half the simdgroups, each strip
+        // twice as deep (`mla_naive_paged`); a selection's kernels stop there.
+        let wide = selection.is_none() && kv_lora_rank > MAX_CKV;
+        let (max_ckv, split) = if wide {
+            (2 * MAX_CKV, MLA_SPLIT / 2)
+        } else {
+            (MAX_CKV, MLA_SPLIT)
+        };
         let entry = match (selection, lse) {
+            (None, None) if wide => {
+                dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_wide_bfloat16" })
+            }
             (None, None) => dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_bfloat16" }),
             (Some(_), None) => {
                 dtype_dispatch!(op, q.dtype, { Bf16 => "mla_naive_paged_selected_bfloat16" })
@@ -1920,7 +1932,7 @@ pub mod mla {
             heads,
         )?;
         let rows = crate::kernels_metal::encode::nonzero(op, "rows", q.rows)?;
-        let ckv = latent_strip(op, "latent rank", kv_lora_rank, MAX_CKV)?;
+        let ckv = latent_strip(op, "latent rank", kv_lora_rank, max_ckv)?;
         if !q_pe.width.is_multiple_of(heads) {
             return Err(refuse(
                 op,
@@ -1981,10 +1993,13 @@ pub mod mla {
             args.push(lse.arg_mut());
         }
         args.extend(pool.page_args());
+        if selection.is_none() {
+            args.push(window.map_or(Ok(0), |w| stated(op, w))?.arg());
+        }
         ctx.fire(
             Fire::at(FILE, entry).apply(Grid::of(
-                [heads * SIMD * MLA_SPLIT, rows, 1],
-                [SIMD * MLA_SPLIT, 1, 1],
+                [heads * SIMD * split, rows, 1],
+                [SIMD * split, 1, 1],
             )),
             &args,
         )
@@ -2011,6 +2026,7 @@ pub mod mla {
         q: Tensor,
         q_pe: Tensor,
         pool: &KvPool,
+        window: Option<u32>,
         positions: Tensor,
         request_of_token: Tensor,
         heads: u32,
@@ -2025,6 +2041,7 @@ pub mod mla {
             q_pe,
             None,
             pool,
+            window,
             positions,
             request_of_token,
             heads,
@@ -2041,6 +2058,7 @@ pub mod mla {
         q: RaggedTensor,
         q_pe: Tensor,
         pool: &KvPool,
+        window: Option<u32>,
         positions: Tensor,
         request_of_token: Tensor,
         heads: u32,
@@ -2055,6 +2073,7 @@ pub mod mla {
             q_pe,
             None,
             pool,
+            window,
             positions,
             request_of_token,
             heads,
@@ -2087,6 +2106,7 @@ pub mod mla {
             q_pe,
             Some(selection),
             pool,
+            None,
             positions,
             request_of_token,
             heads,
@@ -2119,6 +2139,7 @@ pub mod mla {
             q_pe,
             Some(selection),
             pool,
+            None,
             positions,
             request_of_token,
             heads,
@@ -2183,6 +2204,7 @@ pub mod mla {
                 bf16(1, 1, HEADS * 500),
                 bf16(2, 1, HEADS * ROPE),
                 &pool,
+                None,
                 i32t(7, 1),
                 i32t(8, 1),
                 HEADS,

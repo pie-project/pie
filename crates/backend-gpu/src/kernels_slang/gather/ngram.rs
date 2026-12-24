@@ -135,7 +135,8 @@ fn lanes_of(op: &'static str, indptr: Tensor) -> Result<u32, Error> {
 }
 
 /// Each decoded token's n-gram table rows, one token a lane, the lane's
-/// recurrent window rolled forward.
+/// recurrent window rolled forward: `state.slots` is the fire's table, the
+/// window's row 0 at its row `row0`.
 pub fn ngram_ids(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -147,6 +148,7 @@ pub fn ngram_ids(
     offsets: &[u64],
     heads_per_ngram: u32,
     ngram_ids: Tensor,
+    row0: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids";
     id_planes(OP, ids, ngram_ids)?;
@@ -178,6 +180,7 @@ pub fn ngram_ids(
                 stated(OP, shape.heads_per_ngram)?.arg(),
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, rows)?.arg(),
+                row0.arg(),
             ],
         ]
         .concat(),
@@ -185,7 +188,8 @@ pub fn ngram_ids(
 }
 
 /// Each request's run of tokens hashed in order, one request of the i32
-/// CSR `indptr` a lane.
+/// CSR `indptr` a lane, its slot at row `row0 + indptr[lane]` of
+/// `state.slots`.
 pub fn ngram_ids_chunked(
     ctx: &Ctx<'_>,
     ids: Tensor,
@@ -198,6 +202,7 @@ pub fn ngram_ids_chunked(
     offsets: &[u64],
     heads_per_ngram: u32,
     ngram_ids: Tensor,
+    row0: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.ngram_ids_chunked";
     id_planes(OP, ids, ngram_ids)?;
@@ -231,6 +236,7 @@ pub fn ngram_ids_chunked(
                 stated(OP, shape.heads_per_ngram)?.arg(),
                 stated(OP, shape.eos)?.arg(),
                 stated(OP, lanes)?.arg(),
+                row0.arg(),
             ],
         ]
         .concat(),

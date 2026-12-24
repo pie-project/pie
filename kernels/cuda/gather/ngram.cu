@@ -68,7 +68,10 @@ __device__ __forceinline__ void ngram_ids_update_impl(
     if (win != nullptr && r >= static_cast<int>(win[0])) return;
 
     const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
-    const i32* rid = rows.row(r);
+    // A staged launch's state rows are the whole fire's: a row's lane
+    // stands `win[3]` lanes in, as its row stands `win[1]` rows in.
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    const i32* rid = rows.row(rl);
     if (rid[0] < 0) return;
     int* state = rows.piece<int>(rid, 0);
 

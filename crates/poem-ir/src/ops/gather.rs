@@ -105,9 +105,11 @@ pub enum Gather {
         #[output]
         y: ValueId,
     },
-    /// One row a lane of `x`'s rows, the segments `csr` (`[lanes + 1]`)
-    /// bounds: its first, its last, or the f32 mean of them all, as
-    /// `pooling` says; `[lanes, x.width]` f32, zeros for a lane of no rows.
+    /// One row a lane of `x`'s rows, packed by the selection whose lane
+    /// bounds `csr` (`[lanes + 1]`) is, row `k` its `k`-th seated lane's
+    /// however the packing orders them: its first, its last, or the f32 mean
+    /// of them all, as `pooling` says; `[lanes, x.width]` f32, zeros for a
+    /// lane of no rows.
     SegmentPool {
         #[input]
         x: ValueId,

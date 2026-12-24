@@ -3,7 +3,9 @@
 #include "prim/pool.slang"
 
 // The causal depthwise conv over a recurrent slot's history, SiLU after, a
-// pair of channels (one bf16 word) a lane. A slot keeps the last `hist =
+// pair of channels (one bf16 word) a lane. `PIE_SHORT` lands the conv with no
+// SiLU (a short conv): its input row added back where `PIE_ADDS_INPUT`
+// (`ConvOut::Residual`), else the conv alone (`ConvOut::Plain`). A slot keeps the last `hist =
 // (conv_width - 1) * dilation + 1` input rows of its request in f32, `hist`
 // rows of `channels`, and the conv rolls them in place.
 //
@@ -129,7 +131,14 @@ float2 x_at(uint row, uint chans, uint c) {
 }
 
 void y_put(uint row, uint chans, uint c, float2 v) {
+#if defined(PIE_SHORT)
+#if defined(PIE_ADDS_INPUT)
+    v += x_at(row, chans, c);
+#endif
+    y[((PIE_FIRE(row0) + row) * chans + c) >> 1] = pack_bf16(v.x, v.y);
+#else
     y[((PIE_FIRE(row0) + row) * chans + c) >> 1] = pack_bf16(silu(v.x), silu(v.y));
+#endif
 }
 
 // The slot's `hist` rows of channels `c`, `c + 1` (column `at.col`).
@@ -275,3 +284,9 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate ssm_conv1d_committed_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1
 // pie:instantiate ssm_conv1d_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1
 // pie:instantiate ssm_conv1d_committed_snap_bf16 PIE_GROUP_X=128 PIE_COMMITTED=1 PIE_SNAPS=1
+// pie:instantiate ssm_conv1d_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_add_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_add_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_short_bf16 PIE_GROUP_X=128 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_chunked_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SHORT=1
+// pie:instantiate ssm_conv1d_short_chunked_snap_bf16 PIE_GROUP_X=128 PIE_CHUNKED=1 PIE_SNAPS=1 PIE_SHORT=1

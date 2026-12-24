@@ -728,6 +728,51 @@ kernel(
     ],
 )
 
+# 13b. gather.segment_pool
+def _segment_pool(call, dev):
+    t = _bf16_f16_f32(call.dtype("x"))
+    if t == None or call.dtype("csr") != dtype.i32 or call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("x")
+    lanes = call.rows("y")
+    csr_rows = call.rows("csr")
+    pooling = call.attr("pooling", 0)
+    if width <= 0 or call.cols("y") != width or lanes <= 0 or csr_rows <= 0:
+        return None
+    if pooling < 0 or pooling > 2:
+        return None
+    # The bounds count the fire's rows (a selection's start at its first
+    # one), so `x` is read from the fire's first row where it is laid so.
+    wide_x = call.attr("wide_x", False)
+    x_rows = call.attr("x_rows", 0) if wide_x else call.rows("x")
+    return launch(
+        source = "fold.hip",
+        entry = "::pie::layout::segment_pool<{}>".format(t),
+        grid = [lanes, 1, 1],
+        block = [_route_threads(width), 1, 1],
+        args = [
+            IN_WIDE("x") if wide_x else IN("x", offset = False),
+            EXTRA_PTR,  # each seat's rows of `x`, where `csr` bounds packed segments
+            OUT("y", offset = False),
+            width,
+            x_rows,
+            csr_rows - 1,
+            pooling,
+        ],
+    )
+
+kernel(
+    "gather.segment_pool",
+    target = "rocm",
+    stage = "pre",
+    ins = ["x", "csr"],
+    outs = ["y"],
+    attrs = ["pooling", "wide_x", "x_rows"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _segment_pool),
+    ],
+)
+
 # 14. gather.merge_rows
 def _merge_rows(call, dev):
     dt = call.dtype("x")

@@ -353,63 +353,6 @@ pub fn derived_budget(
     derived_need(seats, state_bytes, seat_pages, page_bytes, guest_bytes).min(free)
 }
 
-#[cfg(test)]
-mod budget_tests {
-    use super::*;
-
-    /// Derived from what can be parked alone: the seats' state and their
-    /// kv at the declared context; the free space bounds it whole, never a
-    /// quarter of it, and nothing of the device pool enters it.
-    #[test]
-    fn the_unstated_disk_tier_is_derived_from_the_load_within_the_free_space() {
-        let page = ALIGN as u64;
-        assert_eq!(derived_budget(2, page, 10, page, 0, u64::MAX), 12 * page);
-        assert_eq!(derived_budget(0, 0, 40, page, 0, u64::MAX), 40 * page);
-        assert_eq!(
-            derived_budget(0, 0, 40, page, 3 * page, u64::MAX),
-            43 * page,
-            "the guest state the device holds live has a home too"
-        );
-        assert_eq!(
-            derived_budget(0, 0, 40, page, 0, 20 * page),
-            20 * page,
-            "the free space whole, not a quarter of it"
-        );
-    }
-
-    /// The Mac whose tier was given all 26.7 GB free of its 494 GB keeps 20
-    /// of them, and a small disk a tenth of its size.
-    #[test]
-    fn an_unstated_tier_leaves_the_disk_usable() {
-        const GB: u64 = 1_000_000_000;
-        let for_us = |total, free, available| Room::statvfs(total, free, available).for_us();
-        assert_eq!(for_us(494 * GB, 27 * GB, 27 * GB), 7 * GB);
-        assert_eq!(for_us(494 * GB, 19 * GB, 19 * GB), 0);
-        assert_eq!(for_us(100 * GB, 50 * GB, 45 * GB), 35 * GB);
-        assert_eq!(Room::windows(100 * GB, 50 * GB, 45 * GB).for_us(), 35 * GB);
-    }
-
-    /// Android: min(total x 5%, 500 MiB) by default, below f_bavail; the
-    /// phone that gave the tier all 16.5 GB of its free /data now keeps
-    /// the platform's threshold back.
-    #[test]
-    fn android_keeps_its_low_storage_threshold() {
-        let defaults = LowStorage::from_settings(None);
-        assert_eq!(
-            (defaults.percent, defaults.max_bytes, defaults.source),
-            (5, 500 << 20, "Android's default low-storage threshold")
-        );
-        // 256 GB /data: 5% is 12.8 GB, past the 500 MiB cap.
-        assert_eq!(defaults.bytes(256_000_000_000), 500 << 20);
-        // 4 GB: 5% is 200 MB, under the cap.
-        assert_eq!(defaults.bytes(4_000_000_000), 200_000_000);
-        let free = 16_500_000_000;
-        let room = Room::android(256_000_000_000, free, free - (64 << 20), &defaults);
-        assert_eq!(room.reserve, (64 << 20) + (500 << 20));
-        assert_eq!(room.for_us(), free - (64 << 20) - (500 << 20));
-    }
-}
-
 /// Windows reads and writes at an offset through `seek_read`/`seek_write`,
 /// which may stop short: the whole slot is looped through, as Unix's
 /// `read_exact_at`/`write_all_at` do.
@@ -468,5 +411,62 @@ impl Aligned {
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.bytes[self.at..self.at + self.len]
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// Derived from what can be parked alone: the seats' state and their
+    /// kv at the declared context; the free space bounds it whole, never a
+    /// quarter of it, and nothing of the device pool enters it.
+    #[test]
+    fn the_unstated_disk_tier_is_derived_from_the_load_within_the_free_space() {
+        let page = ALIGN as u64;
+        assert_eq!(derived_budget(2, page, 10, page, 0, u64::MAX), 12 * page);
+        assert_eq!(derived_budget(0, 0, 40, page, 0, u64::MAX), 40 * page);
+        assert_eq!(
+            derived_budget(0, 0, 40, page, 3 * page, u64::MAX),
+            43 * page,
+            "the guest state the device holds live has a home too"
+        );
+        assert_eq!(
+            derived_budget(0, 0, 40, page, 0, 20 * page),
+            20 * page,
+            "the free space whole, not a quarter of it"
+        );
+    }
+
+    /// The Mac whose tier was given all 26.7 GB free of its 494 GB keeps 20
+    /// of them, and a small disk a tenth of its size.
+    #[test]
+    fn an_unstated_tier_leaves_the_disk_usable() {
+        const GB: u64 = 1_000_000_000;
+        let for_us = |total, free, available| Room::statvfs(total, free, available).for_us();
+        assert_eq!(for_us(494 * GB, 27 * GB, 27 * GB), 7 * GB);
+        assert_eq!(for_us(494 * GB, 19 * GB, 19 * GB), 0);
+        assert_eq!(for_us(100 * GB, 50 * GB, 45 * GB), 35 * GB);
+        assert_eq!(Room::windows(100 * GB, 50 * GB, 45 * GB).for_us(), 35 * GB);
+    }
+
+    /// Android: min(total x 5%, 500 MiB) by default, below f_bavail; the
+    /// phone that gave the tier all 16.5 GB of its free /data now keeps
+    /// the platform's threshold back.
+    #[test]
+    fn android_keeps_its_low_storage_threshold() {
+        let defaults = LowStorage::from_settings(None);
+        assert_eq!(
+            (defaults.percent, defaults.max_bytes, defaults.source),
+            (5, 500 << 20, "Android's default low-storage threshold")
+        );
+        // 256 GB /data: 5% is 12.8 GB, past the 500 MiB cap.
+        assert_eq!(defaults.bytes(256_000_000_000), 500 << 20);
+        // 4 GB: 5% is 200 MB, under the cap.
+        assert_eq!(defaults.bytes(4_000_000_000), 200_000_000);
+        let free = 16_500_000_000;
+        let room = Room::android(256_000_000_000, free, free - (64 << 20), &defaults);
+        assert_eq!(room.reserve, (64 << 20) + (500 << 20));
+        assert_eq!(room.for_us(), free - (64 << 20) - (500 << 20));
     }
 }

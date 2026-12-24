@@ -15,6 +15,7 @@
 # release's processor sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/imagenet.poem", "CLASSES_1K")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/sizes.poem", "sized")
 
@@ -127,12 +128,20 @@ def vit(c, layers = None):
     # How a picture is sized: stretched to the release's square, bilinear
     # (`ViTImageProcessor`'s defaults, which every size's processor keeps);
     # a lane reads its CLS row past its patches.
+    #
+    # How a picture is read into a class (`classify`): one pass of its
+    # pixels, whose `logits` is the lane's one row, a logit a class of
+    # `classes`.
     meta = {
         "image": {
             "resize": {"height": c.image_size, "width": c.image_size},
             "filter": "bilinear",
             "patch": c.patch,
             "plus": 1,
+        },
+        "classify": {
+            "classes": CLASSES_1K,
+            "stages": [{"input": "pixels", "output": "logits", "rows": 1}],
         },
     }
 

@@ -290,8 +290,11 @@ __global__ void kda_step_fused(
     const int r = blockIdx.x;
     if (win != nullptr && r >= static_cast<int>(win[0])) return;
     const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    // A staged launch's state rows and fold mask are the whole fire's: a
+    // row's lane stands `win[3]` lanes in, as its row stands `win[1]` in.
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     const int h = blockIdx.y;
-    const i32* rid = rows.row(r);
+    const i32* rid = rows.row(rl);
     if (rid[0] < 0) return;
     const long long rh = (long long)r * H + h;
     const long long width = (long long)H * D;
@@ -303,7 +306,7 @@ __global__ void kda_step_fused(
     const int v0 = blockIdx.z * per;
     const int v1 = min(D, v0 + per);
     const float* st = rows.atom<float>(rid, h, (long long)D * D);
-    float* dst = folds(write_state, write_state_mask, r) ? const_cast<float*>(st) : work + rh * D * D;
+    float* dst = folds(write_state, write_state_mask, rl) ? const_cast<float*>(st) : work + rh * D * D;
     float* out_h = out + ((long long)r_row * H + h) * D;
 
     extern __shared__ float smem[];
@@ -961,6 +964,9 @@ __device__ __forceinline__ void kda_step_impl(
     if (win != nullptr && r >= static_cast<int>(win[0])) return;
 
     const int r_row = win != nullptr ? r + static_cast<int>(win[1]) : r;
+    // A staged launch's state rows and fold mask are the whole fire's: a
+    // row's lane stands `win[3]` lanes in, as its row stands `win[1]` in.
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
     const int splits = static_cast<int>(gridDim.x) / H;
     const int h = static_cast<int>(blockIdx.x) / splits;
 
@@ -971,7 +977,7 @@ __device__ __forceinline__ void kda_step_impl(
     const float* g_h = gate   + rh * D;
     const float beta_h = beta[rh];
 
-    const i32* rid = rows.row(r);
+    const i32* rid = rows.row(rl);
     if (rid[0] < 0) return;
     // `splits` adjacent blocks share the head's value rows:
     // this block's run of them, and only those copied where the row does not
@@ -980,7 +986,7 @@ __device__ __forceinline__ void kda_step_impl(
     const int v_lo = static_cast<int>(blockIdx.x) % splits * per;
     const int v_hi = min(D, v_lo + per);
     float* st = rows.atom<float>(rid, h, (long long)D * D);
-    if (!folds(write_state, write_state_mask, r)) {
+    if (!folds(write_state, write_state_mask, rl)) {
         float* copy = work + rh * D * D;
         for (int i = v_lo * D + threadIdx.x; i < v_hi * D; i += blockDim.x) copy[i] = st[i];
         st = copy;

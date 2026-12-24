@@ -357,10 +357,22 @@ impl<B: GpuApi> Run<'_, B> {
             }
             Ssm::Mamba2 { .. }
             | Ssm::DynConv { .. }
+            // A conv with each row's own taps (Inkling 2's dynamic conv): no
+            // kernel here reads them.
             | Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
-                ..
+                coeff: Some(_), ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Ssm::CausalConv1d {
+                epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
+                ..
+            } if self.rs_carrying().is_some() || self.rs_extending().is_some() => {
+                Err(crate::kernels_slang::Error::Backend {
+                    op: op.name(),
+                    detail: "a short conv in a window that buffers its rows: no buffered form \
+                             of it is written"
+                        .to_string(),
+                })
+            }
             Ssm::CausalConv1d {
                 x,
                 weight,
@@ -598,6 +610,7 @@ impl<B: GpuApi> Run<'_, B> {
                 state,
                 conv_width,
                 dilation,
+                epilogue,
                 y,
                 ..
             } => {
@@ -616,10 +629,11 @@ impl<B: GpuApi> Run<'_, B> {
                         vec![
                             poem_ir::BoundAttr::U32(*conv_width),
                             poem_ir::BoundAttr::U32(*dilation),
-                            poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::Bool(*epilogue == poem_ir::ConvOut::Residual),
                             poem_ir::BoundAttr::Bool(!is_step),
                             poem_ir::BoundAttr::U32(lanes),
                             poem_ir::BoundAttr::U32(csr_at),
+                            poem_ir::BoundAttr::Bool(*epilogue == poem_ir::ConvOut::Plain),
                         ],
                     )? {
                         return Ok(());
@@ -633,6 +647,7 @@ impl<B: GpuApi> Run<'_, B> {
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
+                        *epilogue,
                         self.attended(*y),
                         self.row_span(),
                     )
@@ -645,6 +660,7 @@ impl<B: GpuApi> Run<'_, B> {
                         &self.state_pool(*state),
                         *conv_width,
                         *dilation,
+                        *epilogue,
                         self.attended(*y),
                         self.row0(),
                     )
@@ -763,8 +779,8 @@ impl<B: GpuApi> Run<'_, B> {
                     }
                 }
                 let gates = self.kda_gates(
-                    self.slang_of(*f),
-                    self.slang_of(*b),
+                    self.attended(*f),
+                    self.attended(*b),
                     *dt_bias,
                     *a_log,
                     *heads,
@@ -776,20 +792,22 @@ impl<B: GpuApi> Run<'_, B> {
                     kda::kda(
                         ctx,
                         self.tuning().recurrent().tier,
-                        self.slang_of(*mixed),
+                        self.attended(*mixed),
                         &gates,
                         &self.state_pool(*state),
-                        self.slang_of(*y),
+                        self.attended(*y),
+                        self.row_span(),
                     )
                 } else {
                     kda::kda_chunked(
                         ctx,
                         self.tuning().recurrent().tier,
-                        self.slang_of(*mixed),
+                        self.attended(*mixed),
                         self.csr(),
                         &gates,
                         &self.state_pool(*state),
-                        self.slang_of(*y),
+                        self.attended(*y),
+                        self.row0(),
                     )
                 }
             }

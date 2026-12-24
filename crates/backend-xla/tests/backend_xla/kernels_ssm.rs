@@ -57,6 +57,7 @@ mod ssm {
                 bank,
                 slots,
                 k,
+                true,
                 y.landing(),
             )?;
             l.land(y, yv)?;

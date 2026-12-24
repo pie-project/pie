@@ -222,10 +222,12 @@ impl Run<'_> {
                             return Ok(());
                         }
                     }
+                    // The kernel reads a lane's state at its lane in the fire
+                    // under a stage, as every state op's does.
                     return crate::kernels_cuda::gather::ngram_ids(
                         self.ctx(),
                         self.tensor(*ids),
-                        &self.recurrent(*state),
+                        &self.recurrent_absolute(*state),
                         *eos,
                         mults,
                         primes,
@@ -937,6 +939,13 @@ impl Run<'_> {
                 } else {
                     self.tensor(*x).rows
                 };
+                let Some(bounds) = self.lane_bounds(*csr) else {
+                    return Err(crate::kernels_cuda::Error::Backend {
+                        op: "gather.segment_pool",
+                        detail: "it pools a selection's lanes, and its bounds are not those of one"
+                            .to_string(),
+                    });
+                };
                 if self.try_gather_primitive(
                     "gather.segment_pool",
                     vec![Some(*x), Some(*csr)],
@@ -947,13 +956,13 @@ impl Run<'_> {
                         poem_ir::BoundAttr::U32(x_rows),
                     ],
                     crate::plugins::PrimitiveMeta {
+                        extra_ptr: bounds.ptr,
                         unwindowed: true,
                         ..Default::default()
                     },
                 )? {
                     return Ok(());
                 }
-                // (ROCm ships no `gather.segment_pool` kernel)
                 Err(crate::kernels_cuda::Error::Unsupported {
                     op: "gather.segment_pool",
                 })

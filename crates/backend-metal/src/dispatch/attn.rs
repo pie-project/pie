@@ -1061,7 +1061,7 @@ impl Run<'_> {
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::MlaPaged {
                 window: Some(_),
-                selection: None,
+                selection: Some(_),
                 ..
             } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Attn::MlaPaged {
@@ -1069,7 +1069,7 @@ impl Run<'_> {
                 plan: _,
                 q_pe,
                 cache,
-                window: None,
+                window,
                 heads,
                 kv_lora_rank,
                 sm_scale,
@@ -1087,6 +1087,7 @@ impl Run<'_> {
                         self.tensor(*q)?,
                         self.tensor(*q_pe)?,
                         self.pool(*cache)?,
+                        *window,
                         self.cut_rows(positions)?,
                         self.cut_rows(request_of_token)?,
                         *heads,
@@ -1100,6 +1101,7 @@ impl Run<'_> {
                         self.ragged(*q)?,
                         self.tensor(*q_pe)?,
                         self.pool(*cache)?,
+                        *window,
                         self.cut_rows(positions)?,
                         self.cut_rows(request_of_token)?,
                         *heads,
@@ -1548,7 +1550,7 @@ impl Run<'_> {
             ),
             // A selection, a window, a relative bias and a mask no kernel here
             // combines.
-            Attn::Paged { .. } | Attn::MlaPaged { .. } | Attn::PoolLse { .. } => {
+            Attn::Paged { .. } | Attn::PoolLse { .. } => {
                 Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
             }
         }

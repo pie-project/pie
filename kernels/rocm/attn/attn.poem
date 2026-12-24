@@ -1297,7 +1297,7 @@ kernel(
     ],
 )
 
-# 9. attn.pool_boundary (`pool.hip` — decode & prefill)
+# 9. attn.pool_boundary (`pool.hip` — decode & prefill; `EXTRA_PTR` the fire's `request_of_token`, cut as `positions`)
 def _rocm_pool_boundary(call, dev):
     if call.dtype("boundary_pos") != dtype.i32 or call.dtype("boundary_req") != dtype.i32 or call.dtype("boundary_rope") != dtype.i32:
         return None
@@ -1313,6 +1313,7 @@ def _rocm_pool_boundary(call, dev):
             block = [128, 1, 1],
             args = [
                 IN("positions", offset = False),
+                EXTRA_PTR,
                 OUT("boundary_pos", offset = False),
                 OUT("boundary_req", offset = False),
                 OUT("boundary_rope", offset = False),
@@ -1321,9 +1322,6 @@ def _rocm_pool_boundary(call, dev):
                 IN("row_valid", offset = False),
             ],
         )
-    num_requests = call.attr("num_requests", 0)
-    if num_requests <= 0:
-        return None
     return launch(
         source = "rocm/attn/pool.hip",
         entry = "::pie::attn::pool_boundary_prefill<::pie::i32>",
@@ -1331,12 +1329,11 @@ def _rocm_pool_boundary(call, dev):
         block = [128, 1, 1],
         args = [
             IN("positions", offset = False),
-            RAGGED_INDPTR(""),
+            EXTRA_PTR,
             OUT("boundary_pos", offset = False),
             OUT("boundary_req", offset = False),
             OUT("boundary_rope", offset = False),
             i32_val(rows),
-            i32_val(num_requests),
             i32_val(ratio),
             IN("row_valid", offset = False),
         ],

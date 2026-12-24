@@ -36,7 +36,7 @@ mod tests {
             "a yield re-queues within the tick"
         );
         assert!(next.is_none());
-        let mut handle = Box::pin(handle);
+        let mut handle = std::pin::pin!(handle);
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(matches!(

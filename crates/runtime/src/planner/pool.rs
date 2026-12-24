@@ -1287,6 +1287,9 @@ pub trait PoolPort: Send + Sync + 'static {
         let _ = chunks;
         None
     }
+    /// States which idle cache its rows let on the host, to an engine that
+    /// moves it there itself; nothing where the stores move it.
+    fn restate_movable(&self) {}
     /// Idle cache a `retention/tiers` row keeps off the device, to move
     /// down now.
     fn prepare_demote_now(&self) -> Option<crate::store::kv::KvResidencyTxn>;
@@ -1318,17 +1321,10 @@ pub struct RegistryPool {
     suspend_capable: bool,
     /// Shard-autonomous VM swap capacity (pages), when `VmPool` manages swap tiers.
     vm_swap_pages: u32,
-    /// The last count of reclaimable idle pages and when it was taken.
-    reclaimable: parking_lot::Mutex<Option<(crate::rt::Instant, u32)>>,
     /// A shared pool's segment walker: what waiters are short reaches its
     /// demand, so it commits segments ahead of them.
     shared: Option<crate::store::shared::SharedGrow>,
 }
-
-/// How long a count of reclaimable idle pages stands: counting walks every
-/// cached entry under the kv lock, and the pressure report asks every
-/// 100 ms, so a full cache would hold the lock a fire waits on.
-const RECLAIMABLE_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl RegistryPool {
     /// Guest bytes `of` reads from the roles, as pages counted as
@@ -1420,7 +1416,6 @@ impl RegistryPool {
             engine,
             suspend_capable,
             vm_swap_pages: 0,
-            reclaimable: parking_lot::Mutex::new(None),
             shared: None,
         }
     }
@@ -2438,17 +2433,9 @@ impl PoolPort for RegistryPool {
     }
 
     fn reclaimable_idle(&self) -> u32 {
-        let mut last = self.reclaimable.lock();
-        if let Some((at, pages)) = *last
-            && at.elapsed() < RECLAIMABLE_FRESH
-        {
-            return pages;
-        }
-        let pages = self.with_kv_tagged("planner-reclaimable-idle", |kv| {
+        self.with_kv_tagged("planner-reclaimable-idle", |kv| {
             kv.reclaimable_cache_pages()
-        });
-        *last = Some((crate::rt::Instant::now(), pages));
-        pages
+        })
     }
 
     fn holds_idle(&self) -> bool {
@@ -2696,6 +2683,15 @@ impl PoolPort for RegistryPool {
         .inspect_err(|error| tracing::warn!(%error, "planner: demote prepare failed"))
         .ok()
         .flatten()
+    }
+
+    fn restate_movable(&self) {
+        if crate::store::vm::tracker(self.engine).is_none() {
+            return;
+        }
+        let keys = &crate::policy::retention::Installed;
+        self.with_kv_tagged("planner-movable", |kv| kv.restate_movable(keys));
+        self.with_rs(|rs| rs.restate_movable(keys));
     }
 
     fn drop_disallowed(&self) -> usize {

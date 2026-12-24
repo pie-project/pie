@@ -70,13 +70,13 @@ def attention(c, is_full):
 
     return module(s, forward)
 
-def decoder_layer(l, c, is_full, experts, top_k, experts_dtype = None):
+def decoder_layer(l, c, is_full, experts, top_k):
     """Pre-norm decoder layer: padded GQA (LoRA-adapted) + dense or routed SwiGLU MLP."""
     mlp = (
         swiglu(c.hidden, c.dense_inter, group = "proj")
         if l in c.dense
         else moe(
-            c.hidden, c.inter, experts, top_k, experts_dtype,
+            c.hidden, c.inter, experts, top_k, None,
             score = routing.sigmoid(renormalize = True, scaling = 1.0),
             bias = True,
             group = "experts",
@@ -98,17 +98,15 @@ def decoder_layer(l, c, is_full, experts, top_k, experts_dtype = None):
 
     return module(s, forward)
 
-def mimo2(c, experts_dtype = None):
-    """The MiMo-V2.6 model of dimensions `c`, its routed banks held at the
-    dtype `experts_dtype` names (`"mxfp4"`, as released), the deployment's
-    where none."""
+def mimo2(c):
+    """The MiMo-V2.6 model of dimensions `c`."""
     if c.padded_head_dim != 2 * c.v_head_dim:
         fail("the output projection reads a padded head's first half, its values")
     top_k = min(c.top_k, c.experts)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(l, c, l in c.full, c.experts, top_k, getattr(dtype, experts_dtype) if experts_dtype != None else None) for l in range(c.layers)],
+        layers = [decoder_layer(l, c, l in c.full, c.experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
@@ -183,17 +181,15 @@ SIZES = {
     ),
 }
 
-def config(size = "flash", layers = None, experts = None, experts_dtype = None, **overrides):
+def config(size = "flash", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
     fields = {"experts": experts} if experts != None else {}
     return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, **fields)
 
-def model(size = "flash", layers = None, experts = None, experts_dtype = None, **overrides):
+def model(size = "flash", layers = None, experts = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
-    its checkpoint's first layers and experts); its routed banks at the
-    dtype `experts_dtype` names (`"mxfp4"`, as released), the deployment's
-    where none."""
-    return mimo2(config(size = size, layers = layers, experts = experts, experts_dtype = experts_dtype, **overrides), experts_dtype = experts_dtype)
+    its checkpoint's first layers and experts)."""
+    return mimo2(config(size = size, layers = layers, experts = experts, **overrides))

@@ -115,7 +115,7 @@ impl KvResidencyTxn {
             let (tier, slot) = match page.swapped {
                 KvPageBacking::Swapped(slot) => (MemoryDomain::HostPinned, slot.0),
                 KvPageBacking::OnDisk(slot) => (MemoryDomain::LocalDisk, slot.0),
-                KvPageBacking::Resident(_) => {
+                KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => {
                     unreachable!("a swap page is backed below the device")
                 }
             };
@@ -314,6 +314,8 @@ pub struct KvStore {
     /// The last count of reclaimable cache pages, when it was taken and what
     /// the walk took: see [`Self::reclaimable_cache_pages`].
     reclaimable: std::cell::Cell<Option<(Instant, std::time::Duration, u32)>>,
+    /// Pages came idle or were set aside since that count.
+    idle_moved: std::cell::Cell<bool>,
     /// The same for idle cache below the device: see
     /// [`Self::below_device_cache_pages`].
     #[allow(clippy::type_complexity)]
@@ -340,6 +342,9 @@ pub struct KvStore {
     /// Reverse index from resident device page ID -> cache entry keys whose path
     /// references that page, enabling O(|evicted|) invalidation in `on_vm_evicted_pages`.
     cache_page_keys: HashMap<u32, Vec<u64>>,
+    /// The retention revision [`Self::restate_movable`] last read, once it
+    /// did.
+    restated: Option<Option<u64>>,
     /// Forward index from cache entry key -> indexed resident page IDs for O(seq_pages) cleanup.
     cache_key_pages: HashMap<u64, Vec<u32>>,
     /// Reverse index from trie NodeId -> cache entry keys whose ancestor path passes
@@ -622,6 +627,7 @@ impl KvStore {
             left: HashSet::new(),
             persisted: None,
             reclaimable: std::cell::Cell::new(None),
+            idle_moved: std::cell::Cell::new(false),
             below_cached: std::cell::Cell::new(None),
             droppable_below: std::cell::Cell::new(None),
             order: None,
@@ -630,6 +636,7 @@ impl KvStore {
             reclaiming: None,
             guest_disk_slots: 0,
             cache_page_keys: HashMap::new(),
+            restated: None,
             cache_key_pages: HashMap::new(),
             cache_node_keys: HashMap::new(),
             cache_key_nodes: HashMap::new(),
@@ -1187,7 +1194,9 @@ impl KvStore {
     /// planner demotes): what may sit on a lower tier with room moved there,
     /// so what is left has none, and cached KV yields to running work,
     /// whatever its key. Pages the disk tier keeps a copy of settle there
-    /// instead, at no cost, and their entries stay.
+    /// instead, at no cost, and their entries stay; so do those of entries
+    /// their rows let on the host, where a shard keeps its own tiers, set
+    /// aside with their room given back ([`Self::set_aside`]).
     pub fn reclaim_cache(&mut self, short: usize, keys: impl Keys) -> usize {
         // Pages an earlier reclaim freed are on their way back: what they
         // cover is not short.
@@ -1225,10 +1234,14 @@ impl KvStore {
                 let before = freed;
                 freed += self.settle_on_disk(ids, key, &keys, short - freed);
                 if freed == before {
+                    freed += self.set_aside(ids, &keys, short - freed);
+                }
+                if freed == before {
                     let ids: Vec<u64> = ids
                         .iter()
                         .copied()
                         .filter(|id| !self.cache.get(id).is_some_and(|e| self.persisted_whole(e)))
+                        .filter(|&id| !self.lies_aside(id))
                         .collect();
                     tracing::debug!(target: "pie::kv", key, entries = ids.len(), "reclaim drops");
                     // A set at a time, oldest first: every entry that holds
@@ -1288,6 +1301,107 @@ impl KvStore {
         freed
     }
 
+    /// Whether every page of entry `id` is off the runtime's device room, and
+    /// some of them a shard keeps set aside: dropped, it would free nothing.
+    fn lies_aside(&self, id: u64) -> bool {
+        self.cache.get(&id).is_some_and(|entry| {
+            !self.table.holds_resident(entry.path.terminal)
+                && self.table.holds_aside(entry.path.terminal)
+        })
+    }
+
+    /// The pages of those of `ids` whose rows let them on the host, where a
+    /// shard keeps its own tiers; none elsewhere.
+    fn may_lie_aside(&self, ids: &[u64], keys: &impl Keys) -> HashSet<TriePageLocation> {
+        if self.pool.vm_tracker().is_none() || !keys.cache_may_go_below() {
+            return HashSet::new();
+        }
+        ids.iter()
+            .filter(|&&id| self.tiers_of(id, keys) & retention::HOST != 0)
+            .filter_map(|id| self.cache.get(id))
+            .flat_map(|entry| self.table.path_pages(entry.path.terminal))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// Gives back the device room of up to `most` of the pages only `ids`
+    /// read and their rows let on the host, and keeps them: the shard moves
+    /// them down as it wants their place ([`UnpinMode::Movable`]), or drops
+    /// them and says so. Answers the pages whose room went back.
+    ///
+    /// [`UnpinMode::Movable`]: ::engine::wire::UnpinMode::Movable
+    fn set_aside(&mut self, ids: &[u64], keys: &impl Keys, most: usize) -> usize {
+        let on_host = self.may_lie_aside(ids, keys);
+        if on_host.is_empty() {
+            return 0;
+        }
+        let pages = self
+            .table
+            .cache_only_pages(&self.roots(ids), &[])
+            .into_iter()
+            .filter(|(at, _)| on_host.contains(at))
+            .take(most)
+            .collect();
+        self.set_pages_aside(pages)
+    }
+
+    fn set_pages_aside(&mut self, pages: Vec<(TriePageLocation, PhysicalKvPageId)>) -> usize {
+        let replacements: Vec<_> = pages
+            .iter()
+            .map(|&(at, id)| (at, KvPageBacking::Resident(id), KvPageBacking::Aside(id)))
+            .collect();
+        if pages.is_empty() || self.table.replace_backings(&replacements).is_err() {
+            return 0;
+        }
+        let ids: Vec<PhysicalKvPageId> = pages.into_iter().map(|(_, id)| id).collect();
+        self.idle_moved.set(true);
+        let mode = ::engine::wire::UnpinMode::Movable;
+        let freed = self.pool.vm_suspend(&ids, mode).len();
+        tracing::debug!(target: "pie::kv", pages = freed, "idle cache set aside");
+        freed
+    }
+
+    /// The pages of `run` set aside take room from `granted`, and the run is
+    /// held until [`Self::put_down`]. `None` where a page is in a move or
+    /// below the device in the runtime's own tiers, or needs more than was
+    /// granted.
+    pub fn take_up(
+        &mut self,
+        run: &[TriePageLocation],
+        granted: &mut Vec<PhysicalKvPageId>,
+    ) -> Result<Option<ReaderPin>, KvStoreError> {
+        let Some(last) = run.last() else {
+            return Ok(None);
+        };
+        let mut aside = Vec::new();
+        for &at in run {
+            if self.table.page_location_pinned(at) {
+                return Ok(None);
+            }
+            match self.table.backing_at(&at)? {
+                KvPageBacking::Resident(_) => {}
+                KvPageBacking::Aside(id) => aside.push((at, id)),
+                KvPageBacking::Swapped(_) | KvPageBacking::OnDisk(_) => return Ok(None),
+            }
+        }
+        if granted.len() < aside.len() {
+            return Ok(None);
+        }
+        let replacements: Vec<_> = aside
+            .iter()
+            .map(|&(at, id)| (at, KvPageBacking::Aside(id), KvPageBacking::Resident(id)))
+            .collect();
+        self.table.replace_backings(&replacements)?;
+        let room = granted.drain(..aside.len()).collect();
+        let saved: Vec<PhysicalKvPageId> = aside.into_iter().map(|(_, id)| id).collect();
+        self.pool.vm_resume(&saved, room);
+        self.table.pin(last.node);
+        Ok(Some(ReaderPin {
+            nodes: vec![last.node],
+            outside: false,
+        }))
+    }
+
     /// Opens `want` whole device chunks from idle cache, as
     /// [`Self::reclaim_cache`] frees pages ([`Self::idle_chunks`]): what
     /// holds a chunk's pages goes together; dropped an entry at a time, each
@@ -1297,11 +1411,24 @@ impl KvStore {
     pub fn reclaim_chunks(&mut self, want: u32, keys: impl Keys) -> usize {
         let mut freed = 0;
         for chunk in self.idle_chunks(want, &keys) {
+            let by: Vec<u64> = chunk.by.iter().copied().collect();
+            let on_host = self.may_lie_aside(&by, &keys);
+            freed += self.set_pages_aside(
+                chunk
+                    .pages
+                    .iter()
+                    .filter(|(at, _)| on_host.contains(at))
+                    .copied()
+                    .collect(),
+            );
+            if chunk.pages.iter().all(|(at, _)| on_host.contains(at)) {
+                continue;
+            }
             freed += self.drop_entries(
                 chunk
                     .by
                     .into_iter()
-                    .filter(|id| self.cache.contains_key(id))
+                    .filter(|id| self.cache.contains_key(id) && !self.lies_aside(*id))
                     .collect(),
                 By::Host,
             );
@@ -1782,6 +1909,46 @@ impl KvStore {
     ) -> Result<Option<KvResidencyTxn>, KvStoreError> {
         let room = self.host_pool.available() + self.disk_pool.available();
         self.prepare_demote_where(room, keys, true)
+    }
+
+    /// States to a shard that keeps its own tiers which idle cache its rows
+    /// let on the host ([`::engine::wire::UnpinMode::Movable`]): the entries
+    /// of owners whose rows changed since this last looked. A process's rows
+    /// come after its exit, when what it left is idle already.
+    pub fn restate_movable(&mut self, keys: &impl Keys) {
+        let Some(tracker) = self.pool.vm_tracker().cloned() else {
+            return;
+        };
+        let owners = self
+            .restated
+            .replace(keys.revision())
+            .flatten()
+            .and_then(|at| {
+                keys.changed_since(at)
+                    .map(|owners| owners.into_iter().collect::<HashSet<ProcessId>>())
+            });
+        if !keys.cache_may_go_below() {
+            return;
+        }
+        let of = |this: &Self| -> Vec<u64> {
+            (this.cache.iter())
+                .filter(|(_, entry)| {
+                    owners
+                        .as_ref()
+                        .is_none_or(|owners| entry.owner.is_some_and(|o| owners.contains(&o)))
+                })
+                .map(|(&id, _)| id)
+                .collect()
+        };
+        // The head a row covers, an entry of its own.
+        self.split_at_steps(keys, of(self));
+        for id in of(self) {
+            if self.tiers_of(id, keys) & retention::HOST != 0
+                && let Some(pages) = self.cache_key_pages.get(&id)
+            {
+                tracker.note_movable(::engine::wire::PageKind::Kv, pages);
+            }
+        }
     }
 
     /// Idle cache whose row lets it sit nowhere, or not where it is (on
@@ -2774,7 +2941,7 @@ impl KvStore {
         let (mut device, mut host, mut disk) = (Vec::new(), Vec::new(), Vec::new());
         for backing in backings {
             match backing {
-                KvPageBacking::Resident(page) => device.push(page),
+                KvPageBacking::Resident(page) | KvPageBacking::Aside(page) => device.push(page),
                 KvPageBacking::Swapped(slot) => host.push(slot),
                 KvPageBacking::OnDisk(slot) => disk.push(slot),
             }
@@ -2976,6 +3143,7 @@ impl KvStore {
         let epoch = self.current_epoch();
         self.recycle_backings(freed, epoch);
         self.retire_idle();
+        self.idle_moved.set(true);
         if pin.outside {
             self.readers -= 1;
             if let Some(signal) = &self.reader_signal {
@@ -3185,23 +3353,40 @@ impl KvStore {
         self.flat.remove(&ws);
         self.vm_suspended.remove(&ws);
         self.scopes.remove(&ws);
+        self.idle_moved.set(true);
         self.note_cached();
     }
 
     /// Tells a shard that keeps its own tiers which pages of `nodes` only the
-    /// cache holds now: it may drop them.
+    /// cache holds now, and which of them may lie on the host.
     fn state_idle(&self, nodes: &[NodeId]) {
         let Some(tracker) = self.pool.vm_tracker() else {
             return;
         };
         let idle = self.table.unused_cache_device_page_ids_along(nodes);
-        if !idle.is_empty() {
-            tracker.note_unpin(
-                ::engine::wire::PageKind::Kv,
-                &idle,
-                ::engine::wire::UnpinMode::Droppable,
-            );
+        if idle.is_empty() {
+            return;
         }
+        tracker.note_unpin(
+            ::engine::wire::PageKind::Kv,
+            &idle,
+            ::engine::wire::UnpinMode::Droppable,
+        );
+        // What an earlier row already lets on the host; a row still to come
+        // says so itself ([`Self::restate_movable`]).
+        if !retention::Installed.cache_may_go_below() {
+            return;
+        }
+        let on_host: Vec<u32> = idle
+            .into_iter()
+            .filter(|page| {
+                self.cache_page_keys.get(page).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|&id| self.tiers_of(id, &retention::Installed) & retention::HOST != 0)
+                })
+            })
+            .collect();
+        tracker.note_movable(::engine::wire::PageKind::Kv, &on_host);
     }
 
     /// Holds `run`, cached pages on the device, for what maps it, with the
@@ -3229,8 +3414,8 @@ impl KvStore {
         Some((pin, self.pool.vm_repin_or_ops(&ids)))
     }
 
-    /// Lets go of what [`Self::hold_run`] held: what nothing maps is idle
-    /// cache again, and the shard is told so.
+    /// Lets go of what [`Self::hold_run`] or [`Self::take_up`] held: what
+    /// nothing maps is idle cache again, and the shard is told so.
     pub fn put_down(&mut self, pin: ReaderPin) {
         let nodes: Vec<NodeId> = (pin.nodes.iter())
             .flat_map(|&node| self.table.ancestor_chain(node))
@@ -3544,7 +3729,7 @@ impl KvStore {
         if !nodes.is_empty() {
             self.cache_key_nodes.insert(id, nodes);
         }
-        let pages = self.table.path_resident_device_pages(terminal);
+        let pages = self.table.path_kept_page_ids(terminal);
         for &pid in &pages {
             self.cache_page_keys.entry(pid).or_default().push(id);
         }
@@ -3615,7 +3800,7 @@ impl KvStore {
                 }
             }
             if let Some(terminal) = self.cache.get(&key).map(|e| e.path.terminal) {
-                let pages = self.table.path_resident_device_pages(terminal);
+                let pages = self.table.path_kept_page_ids(terminal);
                 for &pid in &pages {
                     self.cache_page_keys.entry(pid).or_default().push(key);
                 }
@@ -3638,11 +3823,12 @@ impl KvStore {
             })
             .collect();
         self.check_given_back(&resident, "backings let go");
-        let mut resident = Vec::new();
+        let (mut resident, mut aside) = (Vec::new(), Vec::new());
         let mut swapped = Vec::new();
         for backing in backings {
             match backing {
                 KvPageBacking::Resident(id) => resident.push(id),
+                KvPageBacking::Aside(id) => aside.push(id),
                 swapped_backing => swapped.push(swapped_backing),
             }
         }
@@ -3650,6 +3836,8 @@ impl KvStore {
             reclaiming.extend(&resident);
         }
         self.pool.recycle_after_epoch(resident, epoch);
+        // Read by no fire since it was set aside.
+        self.pool.release_reserved(aside);
         self.release_swapped(swapped);
     }
 
@@ -3659,7 +3847,9 @@ impl KvStore {
             match backing {
                 KvPageBacking::Swapped(slot) => host.push(slot),
                 KvPageBacking::OnDisk(slot) => disk.push(slot),
-                KvPageBacking::Resident(_) => unreachable!("released below the device"),
+                KvPageBacking::Resident(_) | KvPageBacking::Aside(_) => {
+                    unreachable!("released below the device")
+                }
             }
         }
         self.host_pool.release_reserved(host);
@@ -3787,6 +3977,7 @@ impl KvStore {
             domain: self.domain,
             page_size: self.page_size,
             slots: self.disk_pool.capacity(),
+            build: env!("CARGO_PKG_VERSION"),
         };
         let (mut journal, held) = journal::Journal::open(path, header, kept)?;
         let mut pages: HashMap<Hash256, HeldPage> = HashMap::new();
@@ -4255,13 +4446,20 @@ impl KvStore {
 
     /// Counting walks every cache root and every live reader under the lock
     /// every guest's fire waits on, and the planner, the governor's tick and
-    /// the census each ask: a count stands a second, or fifty times what its
-    /// walk took when that is longer.
+    /// the census each ask: a count stands fifty times what its walk took,
+    /// and up to a second while no page came idle. Past that a full pool
+    /// whose work has ended would read as full, and what a gateway holds
+    /// back from a full pool is what would show it is not.
     pub fn reclaimable_cache_pages(&self) -> u32 {
-        if let Some((at, took, pages)) = self.reclaimable.get()
-            && at.elapsed() < std::time::Duration::from_secs(1).max(took * 50)
-        {
-            return pages;
+        if let Some((at, took, pages)) = self.reclaimable.get() {
+            let stands = if self.idle_moved.get() {
+                took * 50
+            } else {
+                std::time::Duration::from_secs(1).max(took * 50)
+            };
+            if at.elapsed() < stands {
+                return pages;
+            }
         }
         self.reclaimable_cache_pages_now()
     }
@@ -4272,6 +4470,7 @@ impl KvStore {
         let began = Instant::now();
         let pages = self.table.unused_cache_lease_pages();
         self.reclaimable.set(Some((began, began.elapsed(), pages)));
+        self.idle_moved.set(false);
         pages
     }
 
@@ -4764,10 +4963,11 @@ impl KvStore {
         Ok(self.table.swapped_pages(working_sets)?.len() + vm_count)
     }
 
-    /// Total logical KV pages currently suspended under shard-autonomous VM swap.
+    /// The kv pages of suspended sets a shard keeps on its own tiers. Idle
+    /// cache set aside is none of them: it yields its place there to them.
     #[must_use]
     pub fn vm_suspended_total(&self) -> usize {
-        self.pool.vm_suspended_count()
+        self.vm_suspended.values().map(Vec::len).sum()
     }
 
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
@@ -4806,7 +5006,8 @@ impl KvStore {
                 }
             }
         }
-        let unpinned = self.pool.vm_suspend(&all_pages);
+        let mode = ::engine::wire::UnpinMode::Preserve;
+        let unpinned = self.pool.vm_suspend(&all_pages, mode);
         for (ws, pages) in by_ws {
             self.vm_suspended.entry(ws).or_default().extend(pages);
         }

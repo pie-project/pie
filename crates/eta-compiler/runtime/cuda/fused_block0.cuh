@@ -31,7 +31,7 @@ struct PtirLaneRecord {
   m1_u64 sample_output_channel_mask;
   m1_u64 row_valid;
   m1_u32 row_valid_offset;
-  m1_u32 reserved0;
+  m1_u32 logits_f32;
   m1_u64 attn_score_base;
   m1_u32 attn_score_row_stride;
   m1_u32 reserved1;

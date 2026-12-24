@@ -164,6 +164,7 @@ pub(super) fn int4_planes(
             let held = src
                 .get(order)
                 .ok_or_else(|| Error::Missing(order.clone()))?;
+            crate::import::consult(order);
             in_runs(&held, order, k, group).map_err(refuse)?;
         }
         legs.push(vec![rows, k]);
@@ -598,12 +599,14 @@ mod tests {
         let w = Weight::sym("gate_up", [2 * N as u64, K as u64], Dtype::U4g64)
             .packed([N as u64, N as u64]);
         let parts = ["mlp.gate_proj.weight", "mlp.up_proj.weight"].map(String::from);
+        crate::import::forget_consulted();
         let read = released(
             &["mlp.gate_proj.weight", "mlp.up_proj.weight"],
             false,
             || planes_fused(&src, &w, parts),
         )
         .expect("AWQ legs read as one u4g64 weight");
+        assert!(crate::import::consulted().is_empty(), "AWQ states no order");
         let public: Vec<&str> = read
             .iter()
             .filter(|t| t.visibility == checkpoint::types::Visibility::Public)
@@ -624,10 +627,21 @@ mod tests {
         let runs = (0..K as i32).map(|i| i / G as i32).collect();
         let src = source(dir.path(), "gptq", &[("attn.o_proj", &proj)], Some(runs));
         let w = Weight::sym("o", [N as u64, K as u64], Dtype::U4g64);
+        crate::import::forget_consulted();
         let read = released(&["attn.o_proj.weight"], true, || {
             planes(&src, &w, "attn.o_proj.weight")
         })
         .expect("GPTQ reads as u4g64");
+        // Its `g_idx` is read for its order and no plane carries it.
+        assert_eq!(
+            crate::import::consulted(),
+            ["attn.o_proj.g_idx".to_string()].into()
+        );
+        assert!(
+            !(read.iter())
+                .flat_map(|t| t.expr.sources())
+                .any(|name| name == "attn.o_proj.g_idx")
+        );
         assert_eq!(
             landed(dir.path(), read, "o"),
             reference(&proj),

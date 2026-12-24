@@ -14,6 +14,26 @@ const OFFSET_BANK: u32 = 1;
 
 const UNIT_GAIN: f32 = 1.0;
 
+/// The entry of a kernel over `rows` that reads `planes` at the element they
+/// are held in: `bf16` where that is bf16, `f32` where it is F32.
+fn planes(
+    op: &'static str,
+    rows: Tensor,
+    planes: &[Tensor],
+    bf16: &'static str,
+    f32: &'static str,
+) -> Result<&'static str, Error> {
+    dtype_dispatch!(op, rows.dtype, { Bf16 => () });
+    let held = planes[0].dtype;
+    if planes.iter().any(|plane| plane.dtype != held) {
+        return Err(refuse(
+            op,
+            "its weight planes are held in more than one element",
+        ));
+    }
+    Ok(dtype_dispatch!(op, held, { Bf16 => bf16, F32 => f32 }))
+}
+
 fn rms_threads(op: &'static str, axis: u32) -> Result<u32, Error> {
     nonzero(op, "the normed axis", axis)?;
     Ok(axis.div_ceil(4).min(1024))
@@ -76,10 +96,17 @@ fn rms_row(
     plus_one: u32,
     gain: f32,
 ) -> Result<(), Error> {
-    let entry = dtype_dispatch!(op, x.dtype, {
-        Bf16 => "rms_single_row_bfloat16",
-        F32 => "rms_single_row_float32",
-    });
+    let entry = if x.dtype == Dtype::F32 && weight.dtype == Dtype::F32 {
+        "rms_single_row_float32"
+    } else {
+        planes(
+            op,
+            x,
+            &[weight],
+            "rms_single_row_bfloat16",
+            "rms_single_row_bfloat16_f32",
+        )?
+    };
     let grid = rms_grid(op, x.width, axis, x.rows)?;
     ctx.fire(
         Fire::at("elemwise/norm.metal", entry).apply(grid),
@@ -106,7 +133,13 @@ pub fn residual_add_rmsnorm(
     out: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "fused.residual_add_rmsnorm";
-    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "residual_add_rms_single_row_bfloat16" });
+    let entry = planes(
+        OP,
+        y,
+        &[weight],
+        "residual_add_rms_single_row_bfloat16",
+        "residual_add_rms_single_row_bfloat16_f32",
+    )?;
     debug_assert!(
         x.rows == y.rows && x.width == y.width && out.rows == y.rows && out.width == y.width,
         "`{OP}` folds and norms one rectangle"
@@ -146,7 +179,13 @@ pub fn residual_add_rmsnorm_table(
     counters: u32,
 ) -> Result<(), Error> {
     const OP: &str = "fused.residual_add_rmsnorm";
-    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let entry = planes(
+        OP,
+        y,
+        &[weight],
+        "residual_add_rms_table_bfloat16",
+        "residual_add_rms_table_bfloat16_f32",
+    )?;
     if y.rows > 8 || !y.width.is_multiple_of(64) {
         return Err(refuse(
             OP,
@@ -158,7 +197,7 @@ pub fn residual_add_rmsnorm_table(
     }
     let grid = rms_grid(OP, y.width, y.width, y.rows)?;
     ctx.fire(
-        Fire::at("elemwise/norm.metal", "residual_add_rms_table_bfloat16").apply(grid),
+        Fire::at("elemwise/norm.metal", entry).apply(grid),
         &[
             x.arg(),
             y.arg_mut(),
@@ -207,7 +246,13 @@ pub fn rmsnorm_table(
     counters: u32,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm";
-    dtype_dispatch!(OP, x.dtype, { Bf16 => () });
+    let entry = planes(
+        OP,
+        x,
+        &[weight],
+        "rms_table_bfloat16",
+        "rms_table_bfloat16_f32",
+    )?;
     if y.rows > 8 || !y.width.is_multiple_of(64) {
         return Err(refuse(
             OP,
@@ -219,7 +264,7 @@ pub fn rmsnorm_table(
     }
     let grid = rms_grid(OP, x.width, x.width, x.rows)?;
     ctx.fire(
-        Fire::at("elemwise/norm.metal", "rms_table_bfloat16").apply(grid),
+        Fire::at("elemwise/norm.metal", entry).apply(grid),
         &[
             x.arg(),
             weight.arg(),
@@ -317,7 +362,10 @@ pub fn rmsnorm_per_head_plus_one_pair(
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rmsnorm";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    if x2.dtype != x.dtype || y.dtype != x.dtype || y2.dtype != x.dtype {
+    if [weight, y, x2, weight2, y2]
+        .iter()
+        .any(|t| t.dtype != x.dtype)
+    {
         return Err(refuse(OP, "a norm pair runs over bf16 rows alone"));
     }
     let threads = rms_threads(OP, head_dim)?;
@@ -401,7 +449,13 @@ pub fn rmsnorm_grouped(
             ),
         ));
     }
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "rms_grouped_row_bfloat16" });
+    let entry = planes(
+        OP,
+        x,
+        &[weight],
+        "rms_grouped_row_bfloat16",
+        "rms_grouped_row_bfloat16_f32",
+    )?;
     let grid = rms_grid(OP, x.width, axis, x.rows)?;
     ctx.fire(
         Fire::at("elemwise/norm.metal", entry).apply(grid),
@@ -599,7 +653,13 @@ pub fn layernorm(
     y: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.layernorm";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "layernorm_bfloat16" });
+    let entry = planes(
+        OP,
+        x,
+        &[weight, bias],
+        "layernorm_bfloat16",
+        "layernorm_bfloat16_f32",
+    )?;
     let grid = rms_grid(OP, x.width, x.width, x.rows)?;
     ctx.fire(
         Fire::at("elemwise/norm.metal", entry).apply(grid),
@@ -633,19 +693,15 @@ pub fn layernorm_no_scale(ctx: &Ctx<'_>, x: Tensor, eps: f32, y: Tensor) -> Resu
 
 pub fn standardize(ctx: &Ctx<'_>, bias: Tensor, scale: Tensor, out: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.standardize";
-    let entry = dtype_dispatch!(OP, out.dtype, { Bf16 => "standardize_bfloat16" });
+    let entry = planes(
+        OP,
+        out,
+        &[bias, scale],
+        "standardize_bfloat16",
+        "standardize_bfloat16_f32",
+    )?;
     let lanes = elementwise_rows(OP, out.width, out.rows)?;
     for (what, plane) in [("bias", bias), ("scale", scale)] {
-        if plane.dtype != out.dtype {
-            return Err(refuse(
-                OP,
-                format!(
-                    "the {what} plane is {:?} and the rows it standardizes are {:?}; \
-                     both planes ride the activation's element",
-                    plane.dtype, out.dtype
-                ),
-            ));
-        }
         if u64::from(plane.rows) * u64::from(plane.width) != u64::from(out.width) {
             return Err(refuse(
                 OP,
@@ -992,7 +1048,7 @@ mod tests {
             out,
         )
         .expect_err("a plane in another element is refused");
-        assert!(format!("{why}").contains("activation's element"), "{why}");
+        assert!(format!("{why}").contains("more than one element"), "{why}");
         assert!(probe.fires().is_empty());
     }
 

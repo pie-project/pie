@@ -33,6 +33,12 @@ pub struct Packed {
     pub lanes: u32,
     pub group_indptr: Vec<i32>,
     pub lane_indptr: Vec<i32>,
+    /// Each selected lane's packed rows, `[first, end)`, in seat order: row
+    /// `k` of a pool is seat `k`'s. `lane_indptr` bounds the same segments in
+    /// packing order, group by group, whose place `k` is another lane's
+    /// where the groups are not seated in order; what makes one row a lane
+    /// reads its rows here.
+    pub lane_bounds: Vec<[i32; 2]>,
     pub permutation: Vec<i32>,
 }
 
@@ -191,14 +197,18 @@ fn pack_rows(
 
     let mut packed = origin;
     lane_indptr.push(packed as i32);
+    let mut bounds: Vec<(usize, [i32; 2])> = Vec::with_capacity(chosen.len());
     for &(_, at) in &chosen {
         let row = &lanes[at];
+        bounds.push((at, [packed as i32, (packed + row.rows) as i32]));
         for j in 0..row.rows {
             permutation[(packed + j) as usize] = (row.row_offset + j) as i32;
         }
         packed += row.rows;
         lane_indptr.push(packed as i32);
     }
+    bounds.sort_unstable_by_key(|&(at, _)| at);
+    let lane_bounds = bounds.into_iter().map(|(_, rows)| rows).collect();
     let mut bound = origin as i32;
     let mut run = 0usize;
     for (g, start) in group_indptr.iter_mut().take(groups).enumerate() {
@@ -220,6 +230,7 @@ fn pack_rows(
         lanes: chosen.len() as u32,
         group_indptr,
         lane_indptr,
+        lane_bounds,
         permutation,
     })
 }
@@ -446,6 +457,7 @@ mod tests {
     #[test]
     fn packing_every_case() {
         a_class_selection_packs_at_its_own_window();
+        a_lane_s_bounds_stand_at_its_seat();
         a_group_mask_runs_over_its_group_in_lane_order();
         group_bounds_at_a_grid_are_each_group_s_clips_rows_there();
         a_clip_a_grid_does_not_divide_packs_unread();
@@ -605,6 +617,25 @@ mod tests {
             group_mask(&lanes, &groups, &packed, &packed, &unmasked, &guests).unwrap(),
             None
         );
+    }
+
+    // The image class seats the second pass's lane alone, so its group packs
+    // first: the text class, seating the first pass's lane before it, packs
+    // the two the other way round, a lane of no rows among them.
+    fn a_lane_s_bounds_stand_at_its_seat() {
+        let lanes = [
+            row(1, IMAGE, 0, 2),
+            row(0, TEXT, 2, 3),
+            row(3, TEXT, 5, 0),
+            row(2, TEXT, 5, 4),
+        ];
+        let facts = [0, 1, 1, 2].map(|group| LaneFacts { group: Some(group) });
+        let groups = group_of_lane(&lanes, &facts);
+        assert_eq!(groups, vec![0, 1, 2, 0]);
+        let text = Selection { mask: 1, value: 1 };
+        let packed = pack(PackingKey::of(text), &lanes, &groups, 9, &|_| Vec::new()).unwrap();
+        assert_eq!(packed.lane_indptr, vec![2, 6, 9, 9]);
+        assert_eq!(packed.lane_bounds, vec![[6, 9], [9, 9], [2, 6]]);
     }
 
     fn a_class_selection_packs_at_its_own_window() {

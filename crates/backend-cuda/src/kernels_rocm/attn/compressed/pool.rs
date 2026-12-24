@@ -70,6 +70,7 @@ fn boundary_tables(op: &'static str, boundary_pos: &Tensor, boundary_req: &Tenso
 pub fn boundary_decode(
     ctx: &Ctx,
     positions: Tensor,
+    req_of_token: Tensor,
     row_valid: Tensor,
     ratio: u32,
     boundary_pos: &mut Tensor,
@@ -90,6 +91,7 @@ pub fn boundary_decode(
         .apply(Launch::flat(boundary_pos.rows, META_BLOCK)),
         &[
             positions.arg(),
+            req_of_token.arg(),
             boundary_pos.arg(),
             boundary_req.arg(),
             boundary_rope.arg(),
@@ -104,6 +106,7 @@ pub fn boundary_decode(
 pub fn boundary_prefill(
     ctx: &Ctx,
     positions: RaggedTensor,
+    req_of_token: Tensor,
     row_valid: Tensor,
     ratio: u32,
     boundary_pos: &mut Tensor,
@@ -115,7 +118,6 @@ pub fn boundary_prefill(
     boundary_rope_table(OP, boundary_pos, boundary_rope);
     let ratio = pooling_ratio(OP, ratio)?;
     let rows = count(OP, "rows", boundary_pos.rows)?;
-    let num_requests = kv::lanes_of(OP, positions.indptr)?;
     ctx.fire(
         OP,
         Fire::at(kernel(
@@ -125,12 +127,11 @@ pub fn boundary_prefill(
         .apply(Launch::flat(boundary_pos.rows, META_BLOCK)),
         &[
             positions.data.arg(),
-            positions.indptr.arg(),
+            req_of_token.arg(),
             boundary_pos.arg(),
             boundary_req.arg(),
             boundary_rope.arg(),
             rows.arg(),
-            num_requests.arg(),
             ratio.arg(),
             row_valid.arg(),
         ],

@@ -16,6 +16,10 @@
 //   in[i]`; `PIE_SCATTER_LIVE`: the same, skipping a negative row.
 // - `PIE_POOL`: bf16 rows averaged in blocks of `block` (a word a lane, two
 //   values).
+// - `PIE_SEGMENT_POOL`: one f32 row a lane of its seat's `bounds` (fire
+//   rows of `x`, bound whole): their first (`pooling` 0), their last (1) or
+//   their mean (2), zeros for a lane of none; an element a lane (`x` bf16, or
+//   f32 under `PIE_F32`).
 // - `PIE_SELECT`: a `width`-word slice at `offset` of each `stride`-word row.
 // - `PIE_PLACE`: a `width`-word row landed at `offset` of each `stride`-word row.
 // - `PIE_SPLIT`: each row cut into a left and a right part; `PIE_SPLIT_QKV`:
@@ -207,6 +211,50 @@ void main(uint3 gid : SV_DispatchThreadID) {
     y[o * params.words + c] = pack_bf16(acc.x, acc.y);
 }
 
+#elif defined(PIE_SEGMENT_POOL)
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] StructuredBuffer<int> bounds;
+[[vk::binding(2)]] RWStructuredBuffer<float> y;
+
+struct Params {
+    uint width;
+    int x_rows;
+    uint lanes;
+    uint pooling;
+};
+PIE_PARAMS_FIRED(3, Params, params);
+
+float x_at(uint i) {
+#if defined(PIE_F32)
+    return asfloat(x[i]);
+#else
+    return bf16_at(x, i);
+#endif
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint c = gid.x;
+    uint lane = gid.y;
+    if (c >= params.width || lane >= params.lanes) {
+        return;
+    }
+    int lo = clamp(bounds[2u * lane], 0, params.x_rows);
+    int hi = clamp(bounds[2u * lane + 1u], 0, params.x_rows);
+    float v = 0.0;
+    if (hi > lo) {
+        int first = params.pooling == 1u ? hi - 1 : lo;
+        int last = params.pooling == 0u ? lo + 1 : hi;
+        for (int r = first; r < last; r++) {
+            v += x_at(uint(r) * params.width + c);
+        }
+        v /= float(last - first);
+    }
+    y[lane * params.width + c] = v;
+}
+
 #elif defined(PIE_SELECT)
 
 [[vk::binding(0)]] StructuredBuffer<uint> table;
@@ -355,6 +403,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_scatter_words PIE_SCATTER=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_scatter_live_words PIE_SCATTER_LIVE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_pool_bf16 PIE_POOL=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_segment_pool_bf16 PIE_SEGMENT_POOL=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_segment_pool_f32 PIE_SEGMENT_POOL=1 PIE_F32=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_select_words PIE_SELECT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_words PIE_PLACE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_words PIE_SPLIT=1 PIE_GROUP_X=256

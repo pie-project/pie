@@ -84,6 +84,14 @@ impl Model {
         Ok(ModelMetadata {
             tokenizer: (!tokenizer.is_empty()).then_some(tokenizer),
             config,
+            weights: model_artifact_digest(path)
+                .inspect_err(|why| {
+                    tracing::warn!(
+                        "its cached state is keyed by the model's name alone, as another \
+                         fine-tune's would be: {why:#}"
+                    );
+                })
+                .ok(),
         })
     }
 }
@@ -467,6 +475,11 @@ pub(crate) mod tests {
         let lifted = artifact(dir.path(), config, true).metadata().unwrap();
 
         assert_eq!(lifted.config, config);
+        // Another artifact's cached state is another's to read.
+        let other = tempfile::tempdir().unwrap();
+        let other = artifact(other.path(), b"{}", true).metadata().unwrap();
+        assert!(lifted.weights.is_some());
+        assert_ne!(lifted.weights, other.weights);
         let original = tokenizer::Tokenizer::from_vocab(&["a".to_string(), "b".to_string()]);
         let rebuilt = |lifted: &ModelMetadata, prefix| {
             let objects = lifted.tokenizer.as_ref().expect("no compiled tokenizer");

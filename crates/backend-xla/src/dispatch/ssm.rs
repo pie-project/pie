@@ -499,9 +499,10 @@ impl Run<'_> {
                 coeff: None,
                 conv_width,
                 dilation: 1,
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
                 y,
             } => {
+                let adds_input = *epilogue == poem_ir::ConvOut::Residual;
                 let pool = self.recurrent(*state);
                 let y = self.tensor(*y);
                 if self.is_step_window() {
@@ -511,8 +512,16 @@ impl Run<'_> {
                         let w = l.read(self.tensor(*weight))?;
                         let bank = l.read(pool.conv_state)?;
                         let slots = l.slots(&pool)?;
-                        let (yv, next) =
-                            ssm::short_conv(l.f(), xv, w, bank, slots, *conv_width, y.landing())?;
+                        let (yv, next) = ssm::short_conv(
+                            l.f(),
+                            xv,
+                            w,
+                            bank,
+                            slots,
+                            *conv_width,
+                            adds_input,
+                            y.landing(),
+                        )?;
                         l.land(y, yv)?;
                         l.land(pool.new_conv_state, next)
                     })
@@ -532,6 +541,7 @@ impl Run<'_> {
                             bank,
                             slots,
                             *conv_width,
+                            adds_input,
                             y.landing(),
                         )?;
                         l.land(y, yv)?;

@@ -207,7 +207,7 @@ fn a_ring_piece_holds_the_pages_the_shard_counts_it_by() {
     // card's chunks and others about them.
     let names = [
         "csm(size=1b)",
-        "deepseek4(size=v4_base)",
+        "deepseek4(size=v4_flash)",
         "gemma3(size=4b)",
         "gemma4_diffusion(size=26b_a4b)",
         "infix(size=v1)",

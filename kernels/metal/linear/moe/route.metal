@@ -4,6 +4,8 @@ using namespace metal;
 
 constant constexpr uint kRouterMaxTopK = 32;
 constant constexpr uint kRouterMaxSimdgroups = 32;
+constant constexpr uint kRouterMaxExperts = 32 * kRouterMaxSimdgroups;
+constant constexpr uint kRouterMaxGroups = 64;
 
 template <typename T, typename W, bool SCALED>
 [[kernel]] void router_topk(
@@ -122,7 +124,9 @@ template <typename T, typename W, bool SCALED>
       const device itype*,                                         \
       const constant uint&, const constant uint&,                  \
       const constant uint&, const constant uint&,                  \
-      uint3, uint, uint, uint3, uint3);                            \
+      uint3, uint, uint, uint3, uint3);
+
+#define instantiate_router_topk_scaled(name, itype, wtype)         \
   template [[host_name("router_topk_scaled_" #name)]]              \
   [[kernel]] void router_topk<itype, wtype, true>(                 \
       const device itype*, device int*, device wtype*,             \
@@ -132,6 +136,8 @@ template <typename T, typename W, bool SCALED>
       uint3, uint, uint, uint3, uint3);
 
 instantiate_router_topk(f32w_bfloat16, bfloat, float)
+instantiate_router_topk(f32w_float32, float, float)
+instantiate_router_topk_scaled(f32w_bfloat16, bfloat, float)
 
 inline float router_sigmoid(float x) {
   return 1.0f / (1.0f + metal::exp(-x));
@@ -211,6 +217,9 @@ inline float router_sigmoid(float x) {
   }
 }
 
+// A pick limited to the `kept` best of `groups` equal groups of experts
+// (none where `groups` is 0): a group scores the sum of its two best keys,
+// the first group first among equals, and no expert of the others is picked.
 template <typename L>
 [[kernel]] void router_topk_sigmoid_biased_t(
     const device L* logits         [[buffer(0)]],
@@ -221,6 +230,8 @@ template <typename L>
     const constant uint& experts_per_token [[buffer(5)]],
     const constant uint& renormalize       [[buffer(6)]],
     const constant float& scaling          [[buffer(7)]],
+    const constant uint& groups            [[buffer(8)]],
+    const constant uint& kept              [[buffer(9)]],
     uint3 lid3    [[thread_position_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -239,6 +250,34 @@ template <typename L>
   expert_weights += size_t(row) * size_t(k);
 
   float v = lid < n ? router_sigmoid(float(logits[lid])) + correction[lid] : NEG_INF;
+
+  threadgroup float keys[kRouterMaxExperts];
+  threadgroup float group_scores[kRouterMaxGroups];
+  if (groups != 0u) {
+    const uint size = n / groups;
+    if (lid < n) keys[lid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = lid; g < groups; g += tgsize.x) {
+      float a = NEG_INF;
+      float b = NEG_INF;
+      for (uint i = g * size; i < (g + 1u) * size; ++i) {
+        const float key = keys[i];
+        b = max(b, min(a, key));
+        a = max(a, key);
+      }
+      group_scores[g] = a + b;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < n) {
+      const uint own = lid / size;
+      uint ahead = 0u;
+      for (uint g = 0u; g < groups; ++g) {
+        ahead += uint(group_scores[g] > group_scores[own] ||
+                      (group_scores[g] == group_scores[own] && g < own));
+      }
+      if (ahead >= kept) v = NEG_INF;
+    }
+  }
 
   threadgroup float part_v[kRouterMaxSimdgroups];
   threadgroup uint part_i[kRouterMaxSimdgroups];
@@ -293,7 +332,8 @@ template <typename L>
   [[kernel]] void router_topk_sigmoid_biased_t<ltype>(                       \
       const device ltype*, const device float*, device int*, device float*,  \
       const constant uint&, const constant uint&, const constant uint&,      \
-      const constant float&, uint3, uint, uint, uint3, uint3);
+      const constant float&, const constant uint&, const constant uint&,     \
+      uint3, uint, uint, uint3, uint3);
 
 instantiate_router_sigmoid_biased(router_topk_sigmoid_biased, bfloat)
 instantiate_router_sigmoid_biased(router_topk_sigmoid_biased_float32, float)

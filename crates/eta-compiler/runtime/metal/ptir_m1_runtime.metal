@@ -50,6 +50,16 @@ struct M1OutputSeat {
   uint reserved;
 };
 
+// The readout plane where it landed: bf16, or f32 of an output declared so.
+struct M1Readout {
+  const device uchar* base;
+  bool wide;
+  float at(ulong element) const thread {
+    if (wide) return reinterpret_cast<const device float*>(base)[element];
+    return float(reinterpret_cast<const device bfloat*>(base)[element]);
+  }
+};
+
 struct M1ArgmaxCandidate {
   float value;
   uint index;
@@ -1531,7 +1541,7 @@ struct M4Rows {
   const device uint* offsets;
   const device M1ValueDesc* descriptors;
   const device M1OpParams* lane_params;
-  const device bfloat* logits;
+  M1Readout logits;
   const device uint* row_indices;
   uint row_base;
   const device uint* region_refs;

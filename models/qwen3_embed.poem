@@ -76,6 +76,22 @@ def decoder_layer(c):
 # (`embed_tokens.weight`, `layers.{l}.*`, `norm.weight`), Qwen3-Reranker
 # releases keep it (and `lm_head.weight` where the head is untied).
 
+# How Qwen3-Reranker's release writes a pair and reads its score (its
+# `chat_template.jinja`, and its model card's code): the judge's turn with the
+# instruction, query and document, the assistant's empty thinking block after
+# it; P(yes) of its last token's "yes" against "no". A pair past the context
+# loses its document's tail, as the card's code cuts it.
+RERANK = {
+    "pair": {
+        "before": "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n",
+        "text": "<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}",
+        "after": "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+    },
+    "instruction": "Given a web search query, retrieve relevant passages that answer the query",
+    "score": {"yes": "yes", "no": "no"},
+    "cut": "tail",
+}
+
 def qwen3_embed(c, yarn = None):
     """The Qwen 3 embedder or reranker of dimensions `c`, its context
     stretched `yarn` times where a factor is given."""
@@ -115,7 +131,7 @@ def qwen3_embed(c, yarn = None):
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3g128a8],
-        meta = published(c),
+        meta = published(c, {"rerank": RERANK} if c.reranker else {}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

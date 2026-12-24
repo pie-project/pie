@@ -242,7 +242,7 @@ mod tests {
         let why = asked("GET", embeddings).asks_for(embeddings).unwrap_err();
         assert_eq!(why.status, 405);
         // Another path is still the 404, whatever its method.
-        let why = asked("GET", "/v1/rerank").asks_for(embeddings).unwrap_err();
+        let why = asked("GET", "/v1/files").asks_for(embeddings).unwrap_err();
         assert_eq!(why.status, 404);
         for (path, shape) in [
             ("/v1/chat/completions", "/error/type"),
@@ -260,7 +260,7 @@ mod tests {
         let gemini = crate::ChatProtocol::of(&asked("GET", "/v1beta/models/m:generateContent"));
         assert_eq!(gemini.unwrap_err().body["error"]["code"], 405);
         // An unknown path is the driver's 404 before its method is read.
-        let why = crate::ChatProtocol::of(&asked("GET", "/v1/rerank")).unwrap_err();
+        let why = crate::ChatProtocol::of(&asked("GET", "/v1/files")).unwrap_err();
         assert_eq!(why.status, 404);
     }
 }

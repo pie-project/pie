@@ -111,8 +111,7 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
         told = told,

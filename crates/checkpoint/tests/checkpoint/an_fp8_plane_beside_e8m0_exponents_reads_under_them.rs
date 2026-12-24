@@ -227,3 +227,50 @@ fn fused_fp8_planes_each_read_under_their_own_exponents() {
         }
     }
 }
+
+/// A bank of two planes, each its own factors' rows (the last block row
+/// short), reads out plane by plane.
+#[test]
+fn an_fp8_bank_reads_each_plane_under_its_own_factors() {
+    let (rows, cols, group) = (160usize, 256usize, 128usize);
+    let factor = |at: usize| 0.5 + at as f32 * 0.25;
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let mut writer = crate::release::Release::create(dir.path().join("model.safetensors"))
+        .expect("the release opens");
+    let factors: Vec<u8> = (0..8).flat_map(|at| factor(at).to_le_bytes()).collect();
+    let codes: Vec<u8> = (0..2 * rows)
+        .flat_map(|row| (0..cols).map(move |col| code(row, col)))
+        .collect();
+    writer
+        .add("w.scale", vec![2, 2, 2], ztensor::Leaf::F32, &factors)
+        .expect("the factors land");
+    writer
+        .add(
+            "w.weight",
+            vec![2, rows as u64, cols as u64],
+            ztensor::Leaf::E4M3,
+            &codes,
+        )
+        .expect("the codes land");
+    writer.finish().expect("the release is written");
+    let plane = Plane { rows, cols, group };
+    let mut contract = contract(&plane, Encoding::Raw(DType::Bf16));
+    contract.tensors[0].shape = Some(vec![2, rows as i64, cols as i64]);
+    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
+    let plan = compile_streaming(&metadata, &contract, StorageTarget::default())
+        .expect("the read compiles");
+    let mut sink = MemorySink::default();
+    Execution::new(&plan, dir.path())
+        .streaming()
+        .sink(&mut sink)
+        .run()
+        .expect("the read runs on the host");
+    let want: Vec<u8> = (0..2 * rows * cols)
+        .flat_map(|at| {
+            let (row, col) = (at / cols, at % cols);
+            let block = row / rows * 4 + row % rows / group * 2 + col / group;
+            half::bf16::from_f32(fp8_e4m3_to_f32(code(row, col)) * factor(block)).to_le_bytes()
+        })
+        .collect();
+    assert_eq!(sink.tensors["w"], want);
+}

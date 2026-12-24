@@ -64,6 +64,7 @@ def checkpoints_of(c):
         h_dim = c.hidden
         order6 = [1, 0, 2, 4, 3, 5]
         read_b(reads, d.proj_in, p + "proj_in")
+        read_b(reads, d.audio_in, p + "audio_proj_in")
         read_b(reads, d.condition, p + "context_embedder")
         read_b(reads, d.t_in, p + "time_embedder.linear_1")
         read_b(reads, d.t_out, p + "time_embedder.linear_2")
@@ -77,10 +78,12 @@ def checkpoints_of(c):
             read_dit_block_common(reads, b, stem)
             read_mod(reads, b.adaln_img, stem + ".adaln_proj.linear", order6, h_dim)
             read_mod(reads, b.adaln_txt, stem + ".adaln_proj.linear", [6 + k for k in order6], h_dim)
+            read_mod(reads, b.adaln_audio, stem + ".adaln_proj.linear", [12 + k for k in order6], h_dim)
 
         reads.read(d.final_norm.w, p + "norm_out.norm.weight")
         read_mod(reads, d.final_adaln, p + "norm_out.linear", [1, 0], h_dim)
         read_b(reads, d.proj_out, p + "proj_out")
+        read_b(reads, d.audio_out, p + "audio_proj_out")
 
     def read_te(reads, te):
         prefix = "te.model.language_model." if has("te.model.language_model.embed_tokens.weight") else "te.model."
@@ -127,6 +130,9 @@ def checkpoints_of(c):
         dim = c.vae_dec_dim
         read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         read_b(reads, v.dec_proj_in, at("decoder.proj_in"))
+        # The learned registers, then the zero row the release appends.
+        name = at("decoder.register_tokens")
+        reads.read_expr(v.dec_registers, concat(0, [src(name).transmute([c.vae_dec_registers - 1, dim], stored(name)), fill(0.0, [1, dim], stored(name))]), [name])
         comfy_dec = has(at("decoder.transformer_blocks.0.attn.to_qkv.weight"))
         for i, b in enumerate(v.dec_blocks):
             bp = at("decoder.transformer_blocks.{}.".format(i))

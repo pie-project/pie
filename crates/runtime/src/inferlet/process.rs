@@ -964,13 +964,17 @@ pub(crate) fn spawn(
 
 /// Launches `program`, a driver, to serve one request: its response goes
 /// to `served.sink` as it is made, and the launch sends nothing else.
+/// The process's id, and how it ended once it has: its result, the error
+/// text it was ended by where it failed (a planner's ends it led by its
+/// code, `[never_fits] `).
 pub(crate) fn spawn_served(
     username: String,
     program: Program,
     served: Served,
     arrival: Arrival,
     executors: Vec<String>,
-) -> Result<ProcessId> {
+) -> Result<(ProcessId, oneshot::Receiver<Result<String, String>>)> {
+    let (ended, ending) = oneshot::channel();
     spawn_inner(
         username,
         program,
@@ -978,7 +982,7 @@ pub(crate) fn spawn_served(
         Arc::new(client::Files::new()),
         None,
         false,
-        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(ended))),
         None,
         None,
         None,
@@ -987,7 +991,7 @@ pub(crate) fn spawn_served(
         false,
         Some(served),
     )
-    .map(|(id, _)| id)
+    .map(|(id, _)| (id, ending))
 }
 
 /// [`spawn`], with a watch on the process's full departure taken as its id

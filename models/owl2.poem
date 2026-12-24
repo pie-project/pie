@@ -188,7 +188,7 @@ def detection_tower(c):
         y = s.post_ln(y)
 
         # Each row scaled by its lane's encoded class token, its last.
-        cls_out = ops.gather.rows(ops.gather.segment_pool(y, arm.lane_indptr(), "last"), arm.request_of_token())
+        cls_out = ops.gather.rows(ops.gather.segment_pool(ops.gather.pack_rows(y, g.perm), arm.lane_indptr(), "last"), arm.request_of_token())
         merged = s.det_ln((y.cast(dtype.f32) * cls_out).cast(y.dtype))
         class_emb = s.class_dense(merged)
         scale_shift = ops.gather.concat_cols([elu_plus_one(s.class_scale(merged)), s.class_shift(merged)])

@@ -225,7 +225,7 @@ async fn main(input: Input) -> Result<Output> {
     // The picture padded square at its bottom and right, then resized.
     let side = pw.max(ph);
     let rgb = picture
-        .encode(ImageFormat::RawRgb8)
+        .encode(ImageFormat::RawRgb8, None)
         .map_err(|e| format!("image: {e}"))?
         .bytes();
     let pad = (spec.pad * 255.0).round() as u8;
@@ -237,7 +237,7 @@ async fn main(input: Input) -> Result<Output> {
     let size = spec.size;
     let resized = Frames::from_rgb8(&square, side, side, 1, 0.0)
         .and_then(|f| f.resize(size, size, Filter::Bilinear))
-        .and_then(|f| f.encode(ImageFormat::RawRgb8))
+        .and_then(|f| f.encode(ImageFormat::RawRgb8, None))
         .map_err(|e| format!("image: {e}"))?
         .bytes();
     let pixels: Vec<f32> = resized
