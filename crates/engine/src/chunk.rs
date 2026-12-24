@@ -540,6 +540,24 @@ impl ChunkFacts {
             .fold(0u64, |sum, layer| sum.saturating_add(layer.bytes))
     }
 
+    /// The pages a piece of a record's ring holds, where the ring's pages do
+    /// not divide evenly over its pieces: how they are cut is then a choice of
+    /// the layout's no count or size of the record shows, and state laid by
+    /// another cut reads as other rows. `None` where they do, or where no ring
+    /// lies in pieces of its own.
+    #[must_use]
+    pub fn ring_cut(&self) -> Option<u32> {
+        let page = self.window_buffer()?.slot_bytes.max(1);
+        let ring = self.shapes.iter().find(|s| s.role == SlotRole::Ring)?;
+        let SlotKind::Fixed { pieces } = ring.kind else {
+            return None;
+        };
+        let pages = self.ring_bytes() / page;
+        let cut = ring.slot_bytes / page;
+        (pages.div_ceil(u64::from(pieces.max(1))) < cut && pieces > 1)
+            .then(|| u32::try_from(cut).unwrap_or(u32::MAX))
+    }
+
     /// The kv pages the device holds: the kv list's slots on its pinned run,
     /// or every state chunk as kv slots in a shared pool.
     #[must_use]
@@ -1187,5 +1205,31 @@ mod tests {
         let mut no_layer = windowed();
         no_layer.windowed.clear();
         refused(no_layer, "states no windowed layer");
+    }
+
+    #[test]
+    fn a_ring_s_cut_is_stated_where_its_pages_leave_a_choice() {
+        // Pages of 2 KiB, `chunk` of them a piece.
+        let cut = |pages: u64, chunk: u64, pieces: u32| {
+            let mut facts = windowed();
+            facts.shapes.push(SlotShape {
+                id: ShapeId(10),
+                kind: SlotKind::Fixed { pieces },
+                slot_bytes: chunk * 2048,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::Ring,
+            });
+            facts.windowed.truncate(1);
+            facts.windowed[0].bytes = pages * 2048;
+            facts.ring_cut()
+        };
+        assert_eq!(cut(17, 15, 2), Some(15));
+        assert_eq!(cut(33, 15, 3), Some(15));
+        assert_eq!(cut(33, 11, 3), None, "even");
+        assert_eq!(cut(17, 18, 1), None, "one piece");
+        assert_eq!(windowed().ring_cut(), None, "no pieces of its own");
     }
 }

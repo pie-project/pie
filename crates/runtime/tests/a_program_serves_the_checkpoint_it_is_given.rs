@@ -200,6 +200,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
             state_size: 0,
             buffer_page_size: 16,
             window_state: false,
+            ring_cut: None,
         },
         runtime::model::EtaCaps {
             has_attn_page_mask: false,

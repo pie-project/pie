@@ -572,6 +572,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             state_size: d0.map_or(0, |d| d.chunks.record_bytes),
             buffer_page_size: 0,
             window_state,
+            ring_cut: d0.and_then(|d| d.chunks.ring_cut()),
         };
         if caps.has_state() {
             caps.buffer_page_size = kv_page_size as u32;
