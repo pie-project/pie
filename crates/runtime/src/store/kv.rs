@@ -3414,8 +3414,8 @@ impl KvStore {
         Some((pin, self.pool.vm_repin_or_ops(&ids)))
     }
 
-    /// Lets go of what [`Self::hold_run`] or [`Self::take_up`] held: what nothing maps is idle
-    /// cache again, and the shard is told so.
+    /// Lets go of what [`Self::hold_run`] or [`Self::take_up`] held: what
+    /// nothing maps is idle cache again, and the shard is told so.
     pub fn put_down(&mut self, pin: ReaderPin) {
         let nodes: Vec<NodeId> = (pin.nodes.iter())
             .flat_map(|&node| self.table.ancestor_chain(node))

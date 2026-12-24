@@ -670,7 +670,7 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::tiers(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "move_record"))?
                     .move_record(domain, from, to)
-                }
+            }
             fn copy_landing(&mut self, copy: &$crate::chunk::SlotCopy, token: u64) -> $crate::Result<bool> {
                 let k = $crate::Engine::kind(self);
                 $crate::Engine::tiers(self)
