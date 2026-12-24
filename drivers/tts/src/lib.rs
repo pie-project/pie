@@ -82,7 +82,7 @@ pub mod unmask;
 pub mod voiced;
 
 use compat::ApiError;
-use inferlet::serve::{BodyStream, Method};
+use inferlet::serve::{BodyStream, Message, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
 use serde::Deserialize;
@@ -284,7 +284,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         )
         .with_status(404));
     }
-    let ask = request::parse(&req.bytes())?;
+    let ask = request::parse(&compat::incoming::whole(&req).await?.bytes())?;
     let unread = |why: String| {
         ApiError::openai_server(format!(
             "this model has no speech program the tts driver reads: {why}"
@@ -335,11 +335,11 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             None => {
                 let body = Response::stream(200, &answered(&stopped))
                     .map_err(|_| "the host opens no stream".to_string())?;
-                body.write(&encode::stream_head(ask.encoding, rate));
+                body.write(&Message::Binary(encode::stream_head(ask.encoding, rate)));
                 stream.insert(body)
             }
         };
-        body.write(&encode::pcm16(piece));
+        body.write(&Message::Binary(encode::pcm16(piece)));
         Ok(())
     };
     // A causal prefill is cut a fire at a time, so only the sequence bounds

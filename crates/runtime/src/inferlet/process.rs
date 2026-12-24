@@ -99,9 +99,8 @@ async fn call_serve(
     instance: &wasmtime::component::Instance,
     served: Served,
 ) -> Result<String, String> {
-    use crate::inferlet::host::blob::Blob;
     use crate::inferlet::host::pie::inferlet::serve::Request;
-    use crate::inferlet::host::serve::Response;
+    use crate::inferlet::host::serve::{Body, Response};
     use wasmtime::component::Resource;
     use wasmtime_wasi::WasiView;
 
@@ -139,12 +138,8 @@ async fn call_serve(
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map(|(_, value)| value.clone())
         .unwrap_or_default();
-    let body = match store
-        .data_mut()
-        .ctx()
-        .table
-        .push(Blob::new(request.body, content_type))
-    {
+    let body = Body::new(request.body, content_type);
+    let body = match store.data_mut().ctx().table.push(body) {
         Ok(body) => body,
         Err(why) => {
             let why = format!("the request body is not held: {why}");
@@ -158,6 +153,7 @@ async fn call_serve(
         path: request.path,
         query: request.query,
         headers: request.headers,
+        websocket: request.websocket,
         body,
     };
     let (pid, waits) = (store.data().id(), store.data().guest_waits());
@@ -224,13 +220,13 @@ async fn serve_failed(
 }
 
 /// An HTTP request a driver serves, as its route hands it over.
-#[derive(Debug, Clone)]
 pub(crate) struct ServedRequest {
     pub method: crate::inferlet::host::pie::inferlet::serve::Method,
     pub path: String,
     pub query: String,
     pub headers: Vec<(String, String)>,
-    pub body: bytes::Bytes,
+    pub websocket: bool,
+    pub body: crate::inferlet::host::serve::Arriving,
 }
 
 /// A launch that serves a request: what its driver's `serve` is called

@@ -62,6 +62,7 @@ wasmtime::component::bindgen!({
         "pie:inferlet/frames.frames": frames::Frames,
         "pie:inferlet/frames.pcm": frames::Pcm,
         "pie:inferlet/blob.blob": blob::Blob,
+        "pie:inferlet/serve.body": serve::Body,
         "pie:inferlet/serve.response": serve::Response,
         "pie:inferlet/serve.body-stream": serve::BodyStream,
     },

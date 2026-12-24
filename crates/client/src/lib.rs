@@ -5,8 +5,8 @@ pub mod route;
 
 pub use edge::{GatewayFrame, WorkerFrame};
 pub use message::{
-    ClientMessage, Files, GrammarSource, HandleErrorCode, HandleKind, HandleName, HandleOp,
-    Handles, MAX_WAITING_HANDLE_FRAMES, ProcessInfo, ServeBody, ServerMessage,
+    BodyPart, ClientMessage, Files, GrammarSource, HandleErrorCode, HandleKind, HandleName,
+    HandleOp, Handles, MAX_WAITING_HANDLE_FRAMES, ProcessInfo, ServeBody, ServerMessage,
 };
 pub use props::Props;
 

@@ -53,13 +53,13 @@ pub struct Call {
 /// or the response that already answers it: the model list a
 /// `GET /v1/models` asks for, the request's mistake in its protocol's
 /// shape, or `load`'s refusal as a server error in that shape.
-pub fn open<M>(
+pub async fn open<M>(
     req: &Request,
     args: &Value,
     pictured: bool,
     load: impl FnOnce(&Value, u64) -> Result<M, String>,
 ) -> Result<(Call, M), Response> {
-    let incoming = Incoming::of(req)?;
+    let incoming = Incoming::of(req).await?;
     if models::asked(&incoming) {
         let id = models::id(args, &inferlet::model::name());
         return Err(reply(&models::list(&id, incoming.time).to_string()));

@@ -219,6 +219,11 @@ pub fn send_frame(session: u32, frame: &[u8]) -> Result<()> {
 /// Up to `max` server frames, waiting at most `max_wait_ms` for the first.
 pub async fn recv_frames(session: u32, max_wait_ms: u64, max: usize) -> Result<Vec<Vec<u8>>> {
     let messages = runtime::server::recv_messages(session, max_wait_ms, max).await?;
+    for message in &messages {
+        if let client::ServerMessage::ServeChunk { corr_id, data, .. } = message {
+            runtime::server::unsent::took(session, *corr_id, data.len());
+        }
+    }
     messages
         .iter()
         .map(|message| rmp_serde::to_vec_named(message).map_err(anyhow::Error::from))

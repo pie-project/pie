@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use client::{ClientMessage, ServerMessage};
 use fabric::gateway::{BlobRef, Priority, Request, Tokens};
 use ids::{ReqId, SessionId, TenantId, WorkerId};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::policy::By;
 use fabric::control::Outcome;
@@ -129,14 +129,29 @@ impl std::fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// The bytes of a served response one turn holds for a client yet to read
+/// them.
+const UNREAD: usize = 4 << 20;
+
+/// The bytes of `UNREAD` a token takes.
+fn unread(token: &Tokens) -> usize {
+    match token {
+        Tokens::Chunk(ServerMessage::ServeChunk { data, .. }) => data.len().min(UNREAD),
+        _ => 0,
+    }
+}
+
 pub struct TokenRx {
     rx: mpsc::Receiver<Tokens>,
+    room: Arc<Semaphore>,
     lost: Arc<AtomicBool>,
 }
 
 impl TokenRx {
     pub async fn recv(&mut self) -> Option<Tokens> {
-        self.rx.recv().await
+        let token = self.rx.recv().await?;
+        self.room.add_permits(unread(&token));
+        Some(token)
     }
 
     /// The turn ended because its worker was lost after it had sent the
@@ -145,6 +160,12 @@ impl TokenRx {
     #[must_use]
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for TokenRx {
+    fn drop(&mut self) {
+        self.room.close();
     }
 }
 
@@ -187,6 +208,14 @@ pub trait TurnRouter: Send + Sync + 'static {
         pinned: Option<WorkerId>,
     ) -> Result<WorkerId, DispatchFail>;
 
+    /// The next of a request's open body, once its worker has room for it.
+    async fn feed(
+        &self,
+        worker: WorkerId,
+        req: ReqId,
+        part: client::BodyPart,
+    ) -> Result<(), String>;
+
     async fn cancel(&self, worker: WorkerId, req: ReqId);
 
     async fn end_session(&self, session: SessionId);
@@ -216,9 +245,13 @@ struct TurnState {
     /// return, stdout, stderr, an error) or a file, not just the launch's
     /// answer. From then on the turn is not run again. It is marked as the
     /// output goes to the client's pipe, before the send waits on it, so a
-    /// slow reader cannot leave the turn looking unsent.
+    /// slow reader cannot leave the turn looking unsent. A request whose body
+    /// comes as a stream is marked from the start: what its client has sent
+    /// cannot be sent again.
     emitted: bool,
     sink: mpsc::Sender<Tokens>,
+    /// Room for what its client has not read, in bytes of a served response.
+    room: Arc<Semaphore>,
     open: Arc<AtomicBool>,
     outcome: Option<Outcome>,
     /// Run again elsewhere before it sent output: the worker it left, whose
@@ -264,6 +297,17 @@ fn upload_of(message: &ClientMessage) -> Option<(u32, usize, usize)> {
         } => Some((*corr_id, *chunk_index, *total_chunks)),
         _ => None,
     }
+}
+
+/// Whether the request's body comes beside it, a part at a time.
+fn open_body(message: &ClientMessage) -> bool {
+    matches!(
+        message,
+        ClientMessage::Serve {
+            body: client::ServeBody::Open { .. },
+            ..
+        }
+    )
 }
 
 /// What one worker said to a chunk: its answer, if it had one; or it was
@@ -357,6 +401,7 @@ impl Inner {
         }
 
         let (tx, rx) = mpsc::channel(self.pipe_cap);
+        let room = Arc::new(Semaphore::new(UNREAD));
         let lost = Arc::new(AtomicBool::new(false));
         {
             let mut turns = self.turns.lock().unwrap();
@@ -366,8 +411,9 @@ impl Inner {
                     worker: None,
                     pinned,
                     request: request.clone(),
-                    emitted: false,
+                    emitted: open_body(&request.message),
                     sink: tx,
+                    room: room.clone(),
                     open: open.clone(),
                     outcome: None,
                     left: None,
@@ -385,7 +431,7 @@ impl Inner {
         let inner = self.clone();
         let open = open.clone();
         match tokio::spawn(async move { inner.dispatch(req_id, &request, &open).await }).await {
-            Ok(Ok(worker)) => Ok((req_id, TokenRx { rx, lost }, worker)),
+            Ok(Ok(worker)) => Ok((req_id, TokenRx { rx, room, lost }, worker)),
             // Busy or draining is not gone: the handles are still there.
             _ if pinned
                 .is_some_and(|worker| !self.router.connected().borrow().contains(&worker)) =>
@@ -443,6 +489,7 @@ impl Inner {
                     request: request.clone(),
                     emitted: false,
                     sink: tx,
+                    room: Arc::new(Semaphore::new(UNREAD)),
                     open: open.clone(),
                     outcome: None,
                     left: None,
@@ -519,6 +566,7 @@ impl Inner {
             reqs,
             TokenRx {
                 rx,
+                room: Arc::new(Semaphore::new(UNREAD)),
                 lost: Arc::default(),
             },
         ))
@@ -701,7 +749,7 @@ impl Sessions {
     ) -> fabric::gateway::Control {
         use fabric::gateway::Control;
 
-        let (sink, resume_hook) = {
+        let (sink, room, resume_hook) = {
             let mut turns = self.inner.turns.lock().unwrap();
             let Some(turn) = turns.get_mut(&req_id) else {
                 return Control::Abort;
@@ -750,7 +798,7 @@ impl Sessions {
                     }
                 }
             }
-            (turn.sink.clone(), resume_hook)
+            (turn.sink.clone(), turn.room.clone(), resume_hook)
         };
 
         // Run continuation bookkeeping outside the global `turns` mutex so
@@ -762,14 +810,21 @@ impl Sessions {
         }
 
         let is_eos = matches!(chunk, Tokens::Eos);
-        match sink.send(chunk).await {
-            Ok(()) => {
+        let sent = match room.acquire_many(unread(&chunk) as u32).await {
+            Ok(taken) => {
+                taken.forget();
+                sink.send(chunk).await.is_ok()
+            }
+            Err(_) => false,
+        };
+        match sent {
+            true => {
                 if is_eos {
                     self.inner.end(req_id, Outcome::Completed, By::Host);
                 }
                 Control::Continue
             }
-            Err(_) => {
+            false => {
                 self.inner.end(req_id, Outcome::Cancelled, By::Client);
                 Control::Abort
             }
@@ -1052,6 +1107,48 @@ impl SessionHandle {
     pub fn id(&self) -> SessionId {
         self.session
     }
+
+    /// Where the open body of this session's last request goes.
+    #[must_use]
+    pub fn feeder(&self) -> Option<Feeder> {
+        let req_id = *self.current.lock().unwrap().last()?;
+        Some(Feeder {
+            inner: self.inner.clone(),
+            req_id,
+        })
+    }
+}
+
+/// The way in for a request's open body.
+#[derive(Clone)]
+pub struct Feeder {
+    inner: Arc<Inner>,
+    req_id: ReqId,
+}
+
+impl Feeder {
+    /// Sends the next of the body, waiting while its worker has no room.
+    ///
+    /// # Errors
+    /// Why the body goes no further.
+    pub async fn feed(&self, part: client::BodyPart) -> Result<(), String> {
+        let worker = self
+            .inner
+            .turns
+            .lock()
+            .unwrap()
+            .get(&self.req_id)
+            .and_then(|turn| turn.worker)
+            .ok_or("the request has ended")?;
+        self.inner.router.feed(worker, self.req_id, part).await
+    }
+
+    /// Ends the request: its body will not be whole.
+    pub async fn cut(&self) {
+        if let Some(worker) = self.inner.end(self.req_id, Outcome::Cancelled, By::Client) {
+            self.inner.router.cancel(worker, self.req_id).await;
+        }
+    }
 }
 
 impl Drop for SessionHandle {
@@ -1249,6 +1346,9 @@ mod tests {
                 Some(w) => Ok(w),
                 None => Err(DispatchFail::NoWorker),
             }
+        }
+        async fn feed(&self, _: WorkerId, _: ReqId, _: client::BodyPart) -> Result<(), String> {
+            Ok(())
         }
         async fn cancel(&self, worker: WorkerId, req: ReqId) {
             self.cancels.lock().unwrap().push((worker, req));
