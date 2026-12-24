@@ -1,5 +1,8 @@
 # What a GGUF release needs read as a program declares its weights:
-# llama.cpp's converters store some tensors in orders of their own.
+# llama.cpp's converters name every family's tensors alike and store some in
+# orders of their own.
+
+load("./codec.poem", "cut_rows", "held", "told")
 
 def v_head_order(prefix, heads, width, k_heads, rep):
     """The rows taking a v-head-indexed tensor from llama.cpp's tiled order
@@ -10,3 +13,82 @@ def v_head_order(prefix, heads, width, k_heads, rep):
         base = prefix + ((p % rep) * k_heads + p // rep) * width
         idx.extend(range(base, base + width))
     return idx
+
+def halves(heads, width):
+    """The rows taking a query or key projection of `width` rows from the
+    order llama.cpp's converters give a `llama` model's, each head's rotated
+    pairs side by side, to its release's, a head's first halves then its
+    second."""
+    half = width // heads // 2
+    return [2 * (h * half + j) + i for h in range(heads) for i in range(2) for j in range(half)]
+
+def read_decoder(b, s, block, heads = None, plus_one = False, cut = False):
+    """A decoder's GGUF, as llama.cpp's converters spell every family: the
+    table, the last norm and the head (the table, where the file holds none),
+    then each layer's tensors, `block(w)` naming those of the layer `w` by
+    their leaves under `blk.N.`. `heads` the query's and the key's counts
+    where their rows are in the order `halves` undoes; `plus_one` where the
+    file holds each norm one more than its release; `cut` (`cuts_experts`)
+    where the model holds the first experts alone."""
+
+    def norm(w, name):
+        if plus_one:
+            b.read_over(w, name, lambda e: e.bias(-1.0))
+        else:
+            b.read(w, name)
+
+    b.read(s.embed, "token_embd.weight")
+    norm(s.final_norm.w, held(["output_norm.weight", "token_embd_norm.weight"]))
+    if getattr(s, "head", None) != None:
+        b.read(s.head, held(["output.weight", "token_embd.weight"]))
+    turned = {"attn_q.weight": heads[0], "attn_k.weight": heads[1]} if heads != None else {}
+    for l, w in enumerate(s.layers):
+        for leaf, weight in block(w).items():
+            name = "blk.{}.{}".format(l, leaf)
+            if leaf in turned:
+                b.read_expr(weight, src(name).gather(0, halves(turned[leaf], weight.shape[0])))
+            elif leaf.endswith("_norm.weight"):
+                norm(weight, name)
+            elif cut and leaf in ["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]:
+                b.read_expr(weight, cut_rows(src(name), name, weight.shape[0], cut))
+            else:
+                b.read(weight, name)
+
+def attended(w):
+    """The leaves of the layer `w` a plain decoder has: its two norms, its
+    projections, and its queries' and keys' norms where it has them."""
+    a = w.attn
+    leaves = {
+        "attn_norm.weight": w.attn_norm.w,
+        "attn_q.weight": a.q,
+        "attn_k.weight": a.k,
+        "attn_v.weight": a.v,
+        "attn_output.weight": a.o.base if hasattr(a.o, "base") else a.o,
+    }
+    if hasattr(a, "q_norm"):
+        leaves["attn_q_norm.weight"] = a.q_norm.w
+        leaves["attn_k_norm.weight"] = a.k_norm.w
+    return leaves
+
+def dense(m):
+    """The leaves of the gated MLP `m`."""
+    return {"ffn_gate.weight": m.gate, "ffn_up.weight": m.up, "ffn_down.weight": m.down}
+
+def routed(m):
+    """The leaves of the routed MLP `m`, its experts stacked."""
+    return {"ffn_gate_inp.weight": m.router, "ffn_gate_exps.weight": m.gate, "ffn_up_exps.weight": m.up, "ffn_down_exps.weight": m.down}
+
+def plain(w):
+    """The leaves of a layer of one norm before its attention and one before
+    its MLP, dense or routed."""
+    mlp = getattr(w, "mlp", w)
+    return dict(attended(w), **dict({"ffn_norm.weight": w.mlp_norm.w}, **(routed(mlp) if hasattr(mlp, "router") else dense(mlp))))
+
+def gguf(architecture, extra):
+    """llama.cpp's GGUF of `general.architecture`, read by `extra`."""
+    return checkpoint(
+        "gguf",
+        told = told,
+        recognizes = lambda ckpt: text_attribute("general.architecture") == architecture,
+        extra = extra,
+    )
