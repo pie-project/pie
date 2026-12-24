@@ -3,7 +3,7 @@
 //! their own and earlier ones, against torch's answers (the host's test's
 //! tables).
 
-use crate::backend::{self, Boot, Clips, Context, Lane, Seated, Shell};
+use crate::backend::{self, Boot, Clips, Lane, Seated, Shell};
 use poem::ops::conv::{self, ConvShape};
 use poem::ops::{attn, gather};
 use poem::{Dtype, ForwardHybrid, Input, StateRows, Weight, trace_hybrid};
@@ -81,7 +81,7 @@ pub(super) fn fire(
     x: &[f32],
 ) -> Option<Result<Vec<f32>, String>> {
     let device = crate::gpu::device_boot();
-    if Context::bind(&device, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&device).is_none() {
         eprintln!("not asked: no device");
         return None;
     }
