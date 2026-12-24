@@ -127,7 +127,9 @@ pub struct ImportArgs {
     #[arg(long, conflicts_with = "consume_source")]
     pub delete_source: bool,
 
-    /// Hole-punch / release source ranges as they are decoded to halve peak disk usage.
+    /// Hole-punch / release source ranges as they are decoded to halve peak disk usage. The source
+    /// is gone once read, whether or not the artifact loads on this machine: name the platform it
+    /// is for (`--platform`) when that is another machine's.
     #[arg(long, conflicts_with = "keep_source")]
     pub consume_source: bool,
 
@@ -138,6 +140,13 @@ pub struct ImportArgs {
     /// Exit when standard input closes, so an import never outlives the program that started it.
     #[arg(long)]
     pub parent_stdin: bool,
+
+    /// The platform the artifact is for (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`, `xla`, `cerebras`),
+    /// needed when it is for another machine than this one: an import that does not load on it is
+    /// refused. None named (here or as the config's `[engine].type`), an artifact that loads on any
+    /// platform is kept, and each platform it does not load on is warned of last.
+    #[arg(long, short = 'p', value_name = "PLATFORM")]
+    pub platform: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -460,6 +469,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 delete_source: args.delete_source,
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
+                platform: check::named_platform(args.platform.as_deref(), cli.config.as_deref())?,
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {

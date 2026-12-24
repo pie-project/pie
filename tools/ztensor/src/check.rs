@@ -144,17 +144,22 @@ pub fn families() -> Families {
 /// The engine a check asks about: `--platform`, else the config's
 /// `[engine] type`, else this host's.
 pub fn platform_of(explicit: Option<&str>, config: Option<&Path>) -> Result<Platform> {
+    Ok(named_platform(explicit, config)?.unwrap_or_else(crate::import::default_host_platform))
+}
+
+/// The platform the user names: `explicit`, else the `[engine].type` of the
+/// config at `config`; none where neither names one.
+pub fn named_platform(explicit: Option<&str>, config: Option<&Path>) -> Result<Option<Platform>> {
     if let Some(word) = explicit {
-        return crate::import::parse_platform(word);
+        return crate::import::parse_platform(word).map(Some);
     }
     let Some(path) = config else {
-        return Ok(crate::import::default_host_platform());
+        return Ok(None);
     };
     let doc = std::fs::read_to_string(path)
         .map_err(|why| anyhow::anyhow!("cannot read config {}: {why}", path.display()))?;
-    Ok(configured_platform(&doc)
-        .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))?
-        .unwrap_or_else(crate::import::default_host_platform))
+    configured_platform(&doc)
+        .map_err(|why| anyhow::anyhow!("the config at {}: {why:#}", path.display()))
 }
 
 fn configured_platform(doc: &str) -> Result<Option<Platform>> {
