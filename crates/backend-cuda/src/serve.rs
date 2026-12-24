@@ -738,37 +738,23 @@ impl Shell {
     /// Seats this rank's share of `budget` disk bytes under `dir`: disk
     /// chunks of a pool chunk each, any state shape's slots in any chunk,
     /// laid out as the device's, the division stated at
-    /// load. `persistent` keeps its slot file for the next run. Answers
-    /// the disk chunks it holds.
+    /// load. Answers the disk chunks it holds.
     pub fn seat_disk_kv(
         &mut self,
         budget: Option<u64>,
         dir: Option<&std::path::Path>,
-        persistent: bool,
         seats: u32,
         context: u32,
         world: crate::World,
     ) -> Result<u32> {
         let ranks = u64::from(world.size.max(1));
-        let keep =
-            persistent.then(|| format!("{} rank {}/{}", self.trace().name, world.rank, ranks));
-        let keep = keep.as_deref();
         let stated = match (budget, dir) {
             (Some(0), _) | (_, None) => None,
             (Some(bytes), Some(dir)) => {
-                self.pools.seat_disk(dir, world.rank, bytes / ranks, keep)?;
+                self.pools.seat_disk(dir, world.rank, bytes / ranks)?;
                 Some(bytes / ranks)
             }
             (None, Some(dir)) => {
-                // What kept files take already is theirs again, so a restart
-                // sizes the tier as the run that wrote it did.
-                let kept: u64 = if persistent {
-                    (0..world.size.max(1))
-                        .map(|rank| engine::disk::kept_bytes(dir, &crate::store::disk_file(rank)))
-                        .sum()
-                } else {
-                    0
-                };
                 // Derived on its own ([`engine::disk::derived_budget`]): the
                 // disk chunks `seats` sequences' kv pages at `context` and
                 // their state take, within this rank's share of the free
@@ -777,7 +763,7 @@ impl Shell {
                 // nor a quarter of the disk. One that cannot be seated is
                 // refused by name.
                 let room = engine::disk::room(dir);
-                let free = room.for_us().saturating_add(kept);
+                let free = room.for_us();
                 let paging = self.pools.paging();
                 let pages = u64::from(seats)
                     * u64::from(context).div_ceil(u64::from(paging.page_size.max(1)));
@@ -806,19 +792,14 @@ impl Shell {
                      {need} bytes ({seats} seats x {context} tokens: {pages} kv pages in {} \
                      chunks and {state} chunks of state ({} B a seat), and {guest} B of guest \
                      state the device holds live, chunks of {chunk} B), within {} bytes a rank \
-                     of {} under {}: {room}{}",
+                     of {} under {}: {room}",
                     pages.div_ceil(per_chunk),
                     self.state_row_bytes(),
                     free / ranks,
                     free,
                     dir.display(),
-                    if kept > 0 {
-                        format!(", and the {kept} bytes its kept files take")
-                    } else {
-                        String::new()
-                    },
                 );
-                self.pools.seat_disk(dir, world.rank, bytes, keep)?;
+                self.pools.seat_disk(dir, world.rank, bytes)?;
                 Some(bytes)
             }
         };
@@ -838,12 +819,6 @@ impl Shell {
             );
         }
         Ok(chunks)
-    }
-
-    /// The disk tier is kept, and holds what the last run left.
-    #[must_use]
-    pub fn disk_kv_kept(&self) -> bool {
-        self.pools.disk_kept()
     }
 
     #[must_use]

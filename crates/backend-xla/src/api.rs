@@ -674,13 +674,10 @@ impl Engine for Xla {
         shell
             .seat_tiers(
                 residency.host_kv_budget,
-                residency.disk_kv_dir.as_deref().map(|dir| {
-                    (
-                        dir,
-                        residency.disk_kv_budget.unwrap_or(0),
-                        residency.disk_kv_persistent,
-                    )
-                }),
+                residency
+                    .disk_kv_dir
+                    .as_deref()
+                    .map(|dir| (dir, residency.disk_kv_budget.unwrap_or(0))),
             )
             .map_err(fault)?;
         let chunks = shell.tiered_facts();

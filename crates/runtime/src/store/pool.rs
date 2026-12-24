@@ -137,22 +137,6 @@ impl<I: PoolId> Pool<I> {
         self.give_back(ids);
     }
 
-    /// Takes `id` out of the free list, as a reservation; false when it is
-    /// not free.
-    pub fn take(&mut self, id: I) -> bool {
-        let offset = id.index().wrapping_sub(self.base);
-        if offset >= self.capacity {
-            return false;
-        }
-        let (word, bit) = locate(offset);
-        if self.free[word] & bit == 0 {
-            return false;
-        }
-        self.free[word] &= !bit;
-        self.available -= 1;
-        true
-    }
-
     pub fn release_reserved(&mut self, ids: Vec<I>) {
         self.give_back(ids);
     }

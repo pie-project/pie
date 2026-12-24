@@ -1121,8 +1121,6 @@ impl Pools {
             outside_bytes: 0,
             host_chunks: 0,
             disk_chunks: 0,
-            disk_persistent: false,
-            disk_kept: false,
             weights: Vec::new(),
             // the record's bytes where it holds the rings
             record_bytes: if self.windowed.is_empty() {
