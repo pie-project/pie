@@ -745,7 +745,7 @@ impl Shell {
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
         let boot = Boot {
-            trace: crate::legs::a16(boot.trace),
+            trace: poem_exec::metal::a16(boot.trace),
             ..boot
         };
         crate::dispatch::admit(&boot.trace)?;

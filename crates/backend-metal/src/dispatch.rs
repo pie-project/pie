@@ -12,10 +12,8 @@ mod rs;
 mod sampling;
 mod ssm;
 
-use std::collections::BTreeSet;
-
 use poem_exec::{Dispatch as _, KernelError};
-use poem_ir::{Def, Dim, Guard, Operands as _, Request, Trace, Ty};
+use poem_ir::{Def, Dim, Operands as _, Trace, Ty};
 
 use crate::device::{Handles, handles::NIL};
 use crate::error::{Fault, Result};
@@ -29,58 +27,9 @@ use crate::window::Windows;
 /// a weight stored in a form no kernel reads, or an op a request can reach
 /// that no kernel runs, by the readings that do and what each lacks.
 pub(crate) fn admit(trace: &Trace) -> Result<()> {
-    if let Err(engine::Error::Load(why)) =
-        engine::load::refuse_unserved_products("metal", trace, engine::load::f16_reads_f16)
-    {
-        return Err(Fault::Unserved(why));
-    }
-    poem_exec::admit(trace, SERVES)?;
-    let mut lacks: Vec<(&Guard, String)> = Vec::new();
-    for (at, why) in without_a_kernel(trace)? {
-        let lack = (&trace.nodes[at].guard, why.to_string());
-        if !lacks.contains(&lack) {
-            lacks.push(lack);
-        }
-    }
-    if lacks.is_empty() {
-        return Ok(());
-    }
-    let requests = trace.facts.requests();
-    let of = |requests: &mut dyn Iterator<Item = Request>| -> BTreeSet<&str> {
-        let words: BTreeSet<u64> = requests.map(|r| trace.facts.word(&r)).collect();
-        (lacks.iter())
-            .filter(|(guard, _)| words.iter().any(|&word| guard.holds(word)))
-            .map(|(_, why)| why.as_str())
-            .collect()
-    };
-    let list = |lacks: BTreeSet<&str>| lacks.into_iter().collect::<Vec<_>>().join(", ");
-    let all = of(&mut requests.iter().cloned());
-    if all.is_empty() {
-        return Ok(());
-    }
-    // A switch some of whose values reach none of them tells the readings
-    // apart; one all of whose values do says nothing.
-    let mut named = Vec::new();
-    for switch in &trace.facts.switches {
-        let lacking: Vec<(&String, BTreeSet<&str>)> = (switch.values.iter())
-            .map(|value| {
-                let mut chosen = (requests.iter()).map(|r| r.clone().switched(&switch.name, value));
-                (value, of(&mut chosen))
-            })
-            .filter(|(_, lacks)| !lacks.is_empty())
-            .collect();
-        if lacking.len() < switch.values.len() {
-            named.extend(
-                (lacking.into_iter())
-                    .map(|(value, lacks)| format!("{} `{value}`: {}", switch.name, list(lacks))),
-            );
-        }
-    }
-    Err(Fault::Unserved(if named.is_empty() {
-        list(all)
-    } else {
-        named.join("; ")
-    }))
+    poem_exec::metal::admit(trace).map_err(Fault::Unserved)?;
+    let lacking = without_a_kernel(trace)?;
+    poem_exec::unserved(trace, &lacking).map_or(Ok(()), |why| Err(Fault::Unserved(why)))
 }
 
 /// The nodes of `trace` whose own dispatch says no kernel here runs them, or
@@ -141,15 +90,6 @@ fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
         .collect())
 }
 
-/// What a trace may ask of this backend beyond the ops every backend runs.
-const SERVES: &[poem_exec::Feature] = &[
-    poem_exec::Feature::RelPosAttn,
-    poem_exec::Feature::ChannelAttn,
-    poem_exec::Feature::SegmentPool,
-    poem_exec::Feature::ImageMarks,
-    poem_exec::Feature::PatchPlaces,
-];
-
 /// An encode that launches nothing.
 struct Unfired;
 
@@ -197,6 +137,36 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// What a host with no Metal engine is told each op lacks
+    /// (`poem_exec::metal`) is what this dispatch says it does.
+    #[test]
+    fn each_op_lacks_what_a_host_without_this_engine_is_told() {
+        for name in [
+            "deepseek4(size=v4_flash)-f16-kv-bf16",
+            "deepseek3-nvfp4-kv-bf16",
+            "deepseek3-ptq1_0-kv-bf16",
+            "gemma3(size=4b)-f16-kv-bf16",
+            "qwen3(size=0p6b)-e4m3g128-kv-bf16",
+            "qwen35(size=d0p8b)-mxfp4-kv-bf16",
+        ] {
+            assert_eq!(unlike(name), Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// The ops of `name` that one of the two says lack a kernel.
+    fn unlike(name: &str) -> Vec<String> {
+        let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
+        let trace = poem_exec::metal::a16(model.trace(poem_ir::Platform::Metal));
+        let lacking = super::without_a_kernel(&trace).expect("its weights are read");
+        (trace.nodes.iter().enumerate())
+            .filter(|(at, node)| {
+                let dispatch = lacking.iter().any(|(lacks, _)| lacks == at);
+                poem_exec::metal::lacks(&trace, node).is_some() != dispatch
+            })
+            .map(|(at, node)| format!("{at}: {}", node.op.name()))
+            .collect()
     }
 
     /// A model one of whose readings needs an op no kernel here runs is
