@@ -1,6 +1,6 @@
 use poem_ir::{
-    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Elemwise, Operands, Operation, Platform,
-    RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
+    ClassSet, ClassTable, CoverId, Def, Dim, Dtype, Elemwise, InputAxis, Operands, Operation,
+    Platform, RowAxis, RuntimeInput, StructKind, Trace, Ty, ValueId,
 };
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1368,27 +1368,61 @@ pub fn carve_growth(growth: &[(u32, u32)], ladder: Option<&crate::VoxelLadder>) 
         .collect()
 }
 
+/// The classes whose lanes carry voxel rows: those reading a voxel input, or
+/// token patches of its clips.
+fn voxel_classes(trace: &Trace, classes: &ClassTable) -> ClassSet {
+    let mut reads = Vec::new();
+    let mut carry = ClassSet::default();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        let voxels = reads.iter().any(|v| {
+            matches!(
+                trace.values[v.0 as usize].def,
+                Def::Input(
+                    RuntimeInput::Guest {
+                        axis: InputAxis::Voxel,
+                        ..
+                    } | RuntimeInput::TokenGrid { .. }
+                )
+            )
+        });
+        if voxels {
+            for class in mask.iter() {
+                carry.insert(class);
+            }
+        }
+    }
+    carry
+}
+
 /// Each voxel value's rows over the fire's widest voxel rows: its scale over
-/// the growth of the class it is made in, the widest over its classes.
+/// the growth of the class it is made in, the widest over its classes that
+/// carry voxel rows, or over them all where none does. (A cross-attention is
+/// its context's class's too, whose lanes hold none of its queries' rows.)
 fn voxel_carve(
     trace: &Trace,
     classes: &ClassTable,
     growth: &[(u32, u32)],
 ) -> Vec<Option<(u32, u32)>> {
     let sets = made_in(trace, classes);
+    let carry = voxel_classes(trace, classes);
     trace
         .values
         .iter()
         .zip(&sets)
         .map(|(decl, set)| {
             let (n, d) = scale_of(decl)?;
-            set.iter()
-                .filter_map(|class| growth.get(class))
-                .map(|&(gn, gd)| {
-                    reduced(u64::from(n) * u64::from(gd), u64::from(d) * u64::from(gn))
-                })
-                .reduce(|a, b| if wider(b, a) { b } else { a })
-                .or(Some((n, d)))
+            let widest = |carries: bool| {
+                set.iter()
+                    .filter(|&class| !carries || carry.contains(class))
+                    .filter_map(|class| growth.get(class))
+                    .map(|&(gn, gd)| {
+                        reduced(u64::from(n) * u64::from(gd), u64::from(d) * u64::from(gn))
+                    })
+                    .reduce(|a, b| if wider(b, a) { b } else { a })
+            };
+            widest(true).or_else(|| widest(false)).or(Some((n, d)))
         })
         .collect()
 }
