@@ -4,8 +4,8 @@
 # refiner, double-stream then single-stream MMDiT blocks with 3-axis RoPE,
 # Llama-3 8B and CLIP-L text encoders, and the 16-channel causal 3D VAE. Its
 # readings: `text` (Llama), `clip`, `denoise`, `vae.decode`, `vae.encode` and
-# `schedule`, the flow schedule it samples under (its `c.steps` sigmas at its
-# shift, resampled to the steps asked). Its DiT's and encoders' projections
+# `schedule`, the flow schedule it samples under (the steps asked, at its
+# shift). Its DiT's and encoders' projections
 # are the group `proj` (the Llama attention's projections in none), held at
 # the deployment's precision; the VAE states its own dtypes. Read from a
 # diffusers pipeline.
@@ -13,7 +13,7 @@
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
 load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
@@ -364,15 +364,6 @@ def vae(c):
 
     return module(s, forward)
 
-def flow_pinned(c):
-    """The `c.steps` sigmas of the flow at shift `c.shift`."""
-    n = max(c.steps, 1)
-    pinned = []
-    for i in range(n):
-        sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
-    return pinned
-
 def hunyuan_video(c, kv = dtype.bf16):
     """The HunyuanVideo model of dimensions `c`."""
     if c.heads * c.head_dim != c.dim:
@@ -402,7 +393,11 @@ def hunyuan_video(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
+        # Its release's scheduler: `linspace(1, 0, n + 1)` at the steps asked,
+        # shifted by `c.shift` (hyvideo/diffusion/schedulers/
+        # scheduling_flow_match_discrete.py:144-145, :185-186; its
+        # `--flow-shift` 7, hyvideo/config.py:187-190).
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))
