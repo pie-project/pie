@@ -136,6 +136,7 @@ fn own_taps(op: &'static str, coeff: Tensor, x: Tensor, conv_width: u32) -> Resu
 
 /// [`short_conv`] with each row's own taps added to the weight's (Inkling 2's
 /// dynamic conv): a row a lane.
+#[allow(clippy::too_many_arguments)]
 pub fn short_conv_own(
     ctx: &Ctx,
     x: Tensor,
@@ -182,6 +183,7 @@ pub fn short_conv_own(
 
 /// [`short_conv_chunked`] with each row's own taps, its rows in tiles as
 /// `conv1d_chunked_row_tile`'s and its state committed as theirs.
+#[allow(clippy::too_many_arguments)]
 pub fn short_conv_own_chunked(
     ctx: &Ctx,
     x: RaggedTensor,
