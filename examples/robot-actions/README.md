@@ -12,6 +12,11 @@ pie run robot-actions --file front=front.png --file wrist=wrist.png --file stats
   --task "pick up the red block" --cameras front,wrist --state 0.31,-0.22,0.55,1.2,-0.8,0.07,0.4,-0.1 --stats stats
 ```
 
+Neither release holds a tokenizer.json. SmolVLA's is
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`'s; pi0's is
+`google/paligemma-3b-pt-224`'s, which Hugging Face gives once Google's terms
+are accepted.
+
 Answers `{"actions": [[...], ...]}`, the first to be done first. `stats` is
 what the policy was trained by, `{"state_mean": [...], "state_std": [...],
 "action_mean": [...], "action_std": [...]}`: a LeRobot checkpoint holds it as
