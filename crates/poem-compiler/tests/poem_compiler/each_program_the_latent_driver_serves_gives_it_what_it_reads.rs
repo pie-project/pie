@@ -65,9 +65,10 @@ const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 /// The video families it serves (`/v1/videos/generations`).
 const FILMED: [&str; 2] = ["wan2(size=t2v_1p3b)", "hunyuan_video(size=13b)"];
 
-/// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
-/// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
-/// encoder or tokenizer, or a canvas in the language model's own lane.
+/// Those it cannot sample: a prompt read under tokenizers no condition states, a conditioning
+/// the driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
+/// encoder or tokenizer (a one-step restorer, served apart: [`RESTORERS`]), or a canvas in the
+/// language model's own lane.
 const APART: [&str; 5] = [
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
@@ -477,6 +478,56 @@ fn each_latent_program_states_how_its_release_reads_a_prompt() {
             "z_image.poem",
         ]
     );
+}
+
+/// The one-step restorers the driver serves apart from its sampler (`drivers/latent`
+/// `restore`).
+const RESTORERS: [&str; 1] = ["kandinsky_sr(size=2p0)"];
+
+/// A restorer's `denoise` reads its latent and the lane input its meta names its timestep's
+/// index by, nothing else; each factor's timestep is one its denoiser was baked at, its
+/// default factor one it states and its tile whole latents of every factor's source tile.
+#[test]
+fn a_restorer_steps_from_timesteps_its_denoiser_was_baked_at() {
+    for entry in RESTORERS {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let restore = &meta["latent"]["restore"];
+        let numbers = |key: &str| -> Vec<f64> {
+            (restore[key].as_array())
+                .unwrap_or_else(|| panic!("{entry}: `latent.restore.{key}`"))
+                .iter()
+                .map(|v| v.as_f64().expect("a number"))
+                .collect()
+        };
+        let baked = numbers("baked");
+        let factors = numbers("factors");
+        for t in numbers("timesteps") {
+            assert!(
+                baked.iter().any(|b| (b - t).abs() <= 1e-6),
+                "{entry}: the timestep {t} is not one its denoiser was baked at"
+            );
+        }
+        let default = restore["default"].as_f64().expect("a default factor");
+        assert!(factors.contains(&default), "{entry}: its default factor");
+        let tile = restore["tile"].as_u64().expect("a tile");
+        let sc = meta["latent"]["spatial_compression"]
+            .as_u64()
+            .expect("a compression");
+        assert!(
+            factors.iter().all(|&f| tile.is_multiple_of(f as u64)) && tile.is_multiple_of(sc),
+            "{entry}: a tile of {tile} pixels is no whole source tile or latents"
+        );
+        let index = restore["index"].as_str().expect("an index input");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let read: BTreeSet<&str> = (trace.inputs.iter())
+            .map(|i| i.name.as_str())
+            .filter(|n| !ELSEWHERE.contains(n))
+            .collect();
+        assert_eq!(read, BTreeSet::from(["latents", index]), "{entry}");
+    }
 }
 
 #[test]
@@ -891,11 +942,11 @@ const NO_STEPS: [(&str, &str); 4] = [
     ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
     (
         "kandinsky_sr.poem",
-        "its `denoise` states no `stream`: a 501",
+        "it restores an edit's picture in one step",
     ),
     (
         "kandinsky_sr(size=2p0)",
-        "its `denoise` states no `stream`: a 501",
+        "it restores an edit's picture in one step",
     ),
 ];
 
