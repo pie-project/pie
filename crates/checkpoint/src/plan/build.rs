@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::contract::compile::{CopyList, GatherList, Leaf, Lowering, compile};
-use crate::contract::infer::{Resolver, repack_spec};
+use crate::contract::infer::{Resolver, operand_types, repack_spec};
 use crate::contract::{
     BiasBy, Expr, ModelContract, Partition, ScaleFactor, TensorContract, TensorType, Visibility,
 };
@@ -12,7 +12,7 @@ use crate::plan::geometry::{
     full_dest_extent, repack_stage_bytes, storage_extent_for_shape, strided_physical_source_bytes,
 };
 use crate::plan::{
-    BufferDecl, CheckpointFileDecl, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
+    BufferDecl, CheckpointFileDecl, CodedSpec, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
     SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, SumSpec, TileMapKind, TileSpec,
     TransformSpec,
 };
@@ -305,6 +305,23 @@ impl Builder<'_> {
                 };
                 let value =
                     self.transform_with(payload, &decl, TileMapKind::Sum, Vec::new(), spec)?;
+                (value, decl)
+            }
+            Expr::Coded { src, by, code, to } => {
+                let planes = operand_types(src, by, |e| self.resolver.infer(e, &contract.name))?;
+                let (payload, _) = self.operand_bytes(src, &decl)?;
+                let by = (by.iter())
+                    .map(|plane| self.scale_factors(plane, &contract.name))
+                    .collect::<Result<_>>()?;
+                let spec = TransformSpec {
+                    coded: Some(Box::new(CodedSpec {
+                        code: code.as_ref().clone(),
+                        planes,
+                        to: to.clone(),
+                    })),
+                    ..TransformSpec::default()
+                };
+                let value = self.transform_with(payload, &decl, TileMapKind::Coded, by, spec)?;
                 (value, decl)
             }
             Expr::Cast { src, to, chunks } => {

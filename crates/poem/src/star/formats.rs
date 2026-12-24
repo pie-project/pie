@@ -24,6 +24,8 @@ use starlark::values::{Heap, NoSerialize, StarlarkValue, Value};
 use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::DtypeValue;
+use checkpoint::codec::coded::{Code, Levels};
+use checkpoint::codec::trellis::{Rates, Tiles, Trellis};
 use checkpoint::contract::{Expr, TensorContract, TensorType};
 use checkpoint::types::Encoding;
 
@@ -445,10 +447,131 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().sum(axes.items)))
     }
 
+    /// The f32 values codes on a table of `levels` hold, a row `cols` of them
+    /// under a gain a `group` (`gains`, a declared tensor). Rows are stored
+    /// `band` together, `block` columns at a time, a block its `planes`
+    /// (`(bits, run)`) in turn, each the next bits of a code from the lowest:
+    /// `run` columns at a time, every row's in turn, the first column in the
+    /// lowest bits; gains group by group, every row's of a band in turn.
+    fn levels<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] levels: UnpackList<UnpackFloat>,
+        #[starlark(require = named)] gains: Value<'v>,
+        #[starlark(require = named)] cols: u32,
+        #[starlark(require = named)] group: u32,
+        #[starlark(require = named)] planes: UnpackList<(u32, u32)>,
+        #[starlark(require = named, default = NoneOr::None)] block: NoneOr<u32>,
+        #[starlark(require = named, default = 1)] band: u32,
+    ) -> anyhow::Result<ExprValue> {
+        let code = Code::Levels(Levels {
+            levels: bits_of(levels),
+            cols,
+            band,
+            block: block.into_option().unwrap_or(cols),
+            planes: planes.items,
+            group,
+        });
+        coded(this, vec![gains], code)
+    }
+
+    /// The f32 values tail-biting trellis streams hold, a row `cols` of them
+    /// under a gain of its own (`gains`, `[rows]`, or `[experts, rows]` with
+    /// a `rates` table, `[experts, n]` u32, whose columns `rate` and `at` are
+    /// each expert's rate and first byte). A stream is `steps` codes of
+    /// `rate` bits, the highest bit first; the state at each, the last bits
+    /// up to its end, is mixed (`s ^= s >> shift`, `s *= by` for each
+    /// `(shift, by)` of `mix`) and names from its lowest bits a row of
+    /// `table` (i8, times `unit`), a sign for each of the row's values and a
+    /// turn of them. With `tiles` (`(rows, steps)`), that many rows are
+    /// stored together, that many steps of each at a time, in planes of 16,
+    /// 8, 4 and 2 bytes.
+    fn trellis<'v>(
+        this: &ExprValue,
+        #[starlark(require = named)] table: Value<'v>,
+        #[starlark(require = named)] gains: Value<'v>,
+        #[starlark(require = named)] cols: u32,
+        #[starlark(require = named)] steps: u32,
+        #[starlark(require = named)] mix: UnpackList<(u32, u32)>,
+        #[starlark(require = named)] unit: UnpackFloat,
+        #[starlark(require = named)] rate: u32,
+        #[starlark(require = named, default = 0)] at: u32,
+        #[starlark(require = named, default = NoneOr::None)] rates: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] tiles: NoneOr<(u32, u32)>,
+    ) -> anyhow::Result<ExprValue> {
+        let rates = rates.into_option();
+        let code = Code::Trellis(Trellis {
+            steps,
+            mix: mix.items,
+            unit: (unit.0 as f32).to_bits(),
+            cols,
+            rates: match rates {
+                Some(_) => Rates::PerExpert { rate, at },
+                None => Rates::Uniform(rate),
+            },
+            tiles: (tiles.into_option()).map(|(rows, steps)| Tiles { rows, steps }),
+        });
+        coded(
+            this,
+            [gains, table].into_iter().chain(rates).collect(),
+            code,
+        )
+    }
+
+    /// The f32 values of a weight whose input side is stored turned, turned
+    /// back: stored are `W Kᵀ` of `K = (mix ⊗ H) signs`, `signs` one an
+    /// input, `mix` the `[n, n]` orthogonal mix across `n` equal blocks and
+    /// `H` the normalised Sylvester Hadamard of a block (both declared
+    /// tensors).
+    fn turned_back<'v>(
+        this: &ExprValue,
+        #[starlark(require = named)] signs: Value<'v>,
+        #[starlark(require = named)] mix: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        coded(this, vec![signs, mix], Code::Turned)
+    }
+
+    /// The f32 values of a matrix plus the product of `a` and `b`, declared
+    /// tensors.
+    fn plus_product<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] a: Value<'v>,
+        #[starlark(require = pos)] b: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        coded(this, vec![a, b], Code::LowRank)
+    }
+
+    /// The rows of a matrix at the places `at` holds (a declared u32
+    /// tensor): `gather`, its indices the checkpoint's own. With `tables` (a
+    /// declared u8 tensor), a row's place is in the table that names, each
+    /// table's first row in `starts`.
+    fn rows_at<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] at: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] tables: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = UnpackList::default())] starts: UnpackList<u32>,
+    ) -> anyhow::Result<ExprValue> {
+        let by = std::iter::once(at).chain(tables.into_option()).collect();
+        let starts = starts.items;
+        coded(this, by, Code::Rows { starts })
+    }
+
     /// This rank's share along `axis`.
     fn shard(this: &ExprValue, #[starlark(require = pos)] axis: u32) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().shard(self::axis(axis)?)))
     }
+}
+
+fn bits_of(values: UnpackList<UnpackFloat>) -> Vec<u32> {
+    let bits = values.items.iter().map(|v| (v.0 as f32).to_bits());
+    bits.collect()
+}
+
+/// The f32 values `plane` holds, read as `code` states with the declared
+/// tensors `by`.
+fn coded(plane: &ExprValue, by: Vec<Value<'_>>, code: Code) -> anyhow::Result<ExprValue> {
+    let by = by.into_iter().map(expr_of).collect::<anyhow::Result<_>>()?;
+    let to = Encoding::Raw(checkpoint::types::DType::F32);
+    Ok(ExprValue(plane.0.clone().coded(by, code, to)))
 }
 
 /// `expr`, a `shape` tensor of `encoding`, its last two axes resized to

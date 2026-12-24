@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use super::iq_grid;
 use super::{Progress, Residency};
 use crate::codec::cast::{Elements, cast_elements, decode_values, encode_values};
+use crate::codec::coded::Operand;
 use crate::codec::e8m0::exp2_e8m0;
 use crate::codec::fp8::f32_to_fp8_e4m3;
 #[cfg(feature = "import")]
@@ -1496,6 +1497,9 @@ impl Walk<'_, '_> {
                     out
                 }
                 TileMapKind::Sum => self.sum_bytes(source, inputs, &input, &transform)?,
+                TileMapKind::Coded => {
+                    self.coded_bytes(source.is_some(), inputs, &input, &transform)?
+                }
                 TileMapKind::Gather => permute(
                     &input,
                     transform
@@ -1566,7 +1570,7 @@ impl Walk<'_, '_> {
             // bytes than it reads: the output is the destination's size.
             if matches!(
                 kind,
-                TileMapKind::Cast | TileMapKind::Sum | TileMapKind::Transcode
+                TileMapKind::Cast | TileMapKind::Sum | TileMapKind::Transcode | TileMapKind::Coded
             ) {
                 let _ = source_stride;
                 require_cast_output_fits(output.len(), &dest.stride)?;
@@ -2266,6 +2270,36 @@ impl Walk<'_, '_> {
             .ok_or_else(|| invalid("a Sum transform names no axes"))?;
         let values = decode_values(bytes, dtype)?;
         encode_values(&summed(&values, spec)?, DType::F32)
+    }
+
+    fn coded_bytes(
+        &self,
+        from_source: bool,
+        inputs: &[BufferId],
+        bytes: &[u8],
+        transform: &TransformSpec,
+    ) -> Result<Vec<u8>, Error> {
+        let spec = transform
+            .coded
+            .as_ref()
+            .ok_or_else(|| invalid("a Coded transform names no code"))?;
+        // The first plane is `bytes`, read from the checkpoint or from the
+        // first input; the others are the inputs left.
+        let beside = (inputs.iter().skip(usize::from(!from_source)))
+            .map(|&plane| self.buffer_bytes(plane))
+            .collect::<Result<Vec<_>, _>>()?;
+        let held: Vec<&[u8]> = std::iter::once(bytes)
+            .chain(beside.iter().map(AsRef::as_ref))
+            .collect();
+        if held.len() != spec.planes.len() {
+            return Err(invalid(
+                "a Coded transform reads other planes than it names",
+            ));
+        }
+        let planes: Vec<Operand<'_>> = (spec.planes.iter().zip(held))
+            .map(|(ty, bytes)| Operand { ty, bytes })
+            .collect();
+        spec.code.read(&planes, &spec.to)
     }
 
     fn cast_bytes(
