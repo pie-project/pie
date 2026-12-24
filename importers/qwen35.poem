@@ -154,6 +154,17 @@ def read_dflash(b, s, hidden, variants):
         tensor(sel.pred, "aux.markov_head.markov_w1.weight")
         tensor(sel.succ, "aux.markov_head.markov_w2.weight")
 
+def read_routed_head(b, f, n, part):
+    """A draft head's routed experts (`f`, None where the part is cut), each
+    stored apart, and their shared one."""
+    tensor = lambda path, leaf: read_tensor(b, at_path(f, path), n(leaf), part = part)
+    tensor("router", "mlp.gate.weight")
+    tensor("shared_gate", "mlp.shared_expert_gate.weight")
+    count = shape(n("mlp.gate.weight"))[0] if f == None else f.gate.shape[0]
+    for leg in ["gate", "up", "down"]:
+        tensor("shared." + leg, "mlp.shared_expert.{}_proj.weight".format(leg))
+        read_bank(b, at_path(f, leg), [[n("mlp.experts.{}.{}_proj.weight".format(i, leg))] for i in range(count)], part = part)
+
 def read_head(b, d, part, p, mtp, hidden):
     """A draft head read as the part `part` from the tensors under `p`:
     MTP's (`mtp`), with its pre-fc norms and final norm, or EAGLE's."""
@@ -178,11 +189,14 @@ def read_head(b, d, part, p, mtp, hidden):
         ("attn.q_norm.w", "self_attn.q_norm.weight"),
         ("attn.k_norm.w", "self_attn.k_norm.weight"),
         ("mlp_norm.w", "post_attention_layernorm.weight"),
-        ("mlp.gate", "mlp.gate_proj.weight"),
-        ("mlp.up", "mlp.up_proj.weight"),
-        ("mlp.down", "mlp.down_proj.weight"),
     ]:
         tensor(path, n(leaf))
+    if has(n("mlp.gate.weight")):
+        read_routed_head(b, at_path(d, "mlp"), n, part)
+    else:
+        tensor("mlp.gate", n("mlp.gate_proj.weight"))
+        tensor("mlp.up", n("mlp.up_proj.weight"))
+        tensor("mlp.down", n("mlp.down_proj.weight"))
     if mtp:
         tensor("norm.w", p + ".norm.weight")
 
