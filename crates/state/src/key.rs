@@ -150,6 +150,16 @@ impl Rows {
         rows
     }
 
+    /// `count` rows of the media run `name` hashes, from its row `first`,
+    /// their positions `lag` behind their slots.
+    #[must_use]
+    pub fn of_run(count: u32, lag: u32, name: Hash256, first: u32) -> Rows {
+        let mut rows = Rows::from(&vec![0; count as usize][..]);
+        rows.state(0, Some((name, first)), lag);
+        rows.state(count, None, lag);
+        rows
+    }
+
     fn state(&mut self, at: u32, media: Option<(Hash256, u32)>, lag: u32) {
         if self.segments.last().is_some_and(|last| last.at == at) {
             self.segments.pop();

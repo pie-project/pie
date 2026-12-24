@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use eta_dsl::{IntoConst, Shape};
 
-use crate::eta::{Channel, ForwardPass, Pipeline, dtype, intrinsics};
+use crate::eta::{Channel, ForwardPass, HeardRun, Pipeline, Run, dtype, intrinsics};
 use crate::model::{self, InputAxis, InputDecl, LaneDecl};
 use crate::{Context, Result};
 
@@ -79,6 +79,20 @@ impl Lane {
         let pass = ForwardPass::new();
         self.switch(&pass, 0)?;
         Ok(pass)
+    }
+
+    /// `rows` rows of `clip` as a pass of this lane stated it heard them
+    /// ([`ForwardPass::heard`] with the same `how`), for
+    /// [`crate::eta::WorkingSet::hold`].
+    pub fn heard<'a>(&self, clip: &'a crate::media::Audio, rows: u32, how: &[u8]) -> Run<'a> {
+        let mut switches = vec![("reading".to_string(), self.reading.clone())];
+        switches.extend(self.stream.clone().map(|s| ("stream".to_string(), s)));
+        Run::Heard(HeardRun {
+            clip,
+            rows,
+            switches,
+            how: how.to_vec(),
+        })
     }
 
     /// One fire of this lane, its `inputs` bound, answering `outputs`

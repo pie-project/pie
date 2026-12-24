@@ -1434,6 +1434,7 @@ impl Process {
             instantiate_us = duration_us(instantiate_start.elapsed());
             store.data_mut().install_prewarm_permit(prewarm_permit);
             store.data_mut().set_keying(keying);
+            store.data_mut().set_program(program.hash.to_string());
             store.data_mut().set_props(props);
             store.data_mut().set_files(files);
             if let Some(lease) = lease {

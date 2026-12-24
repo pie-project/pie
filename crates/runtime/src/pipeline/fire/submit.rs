@@ -1241,7 +1241,26 @@ pub async fn submit_pass_stamped<C: FireContext>(
         let mut full = req;
         let held_before = full.lanes[0].kv.held;
         let lag = crate::inferlet::host::working_set::lag(&pass_lanes.places[0].spans, held_before);
-        let keyed = if keyable { keyed_rows(&full, lag) } else { 0 };
+        // A lane that hears a clip reads no token: its rows are what the
+        // program states they are.
+        let heard = {
+            let lanes = &ctx.resources().get(&fwd)?.bindings.lanes;
+            let hears = decode_envelope.is_none()
+                && !wide
+                && groups.len() == 1
+                && !adapted
+                && !fire_wide_mask
+                && heard_rows(&full, lag);
+            lanes
+                .first()
+                .and_then(|lane| lane.heard.clone())
+                .filter(|_| hears)
+        };
+        let keyed = match &heard {
+            Some(_) => u32::try_from(full.lanes[0].tokens.len()).unwrap_or(u32::MAX),
+            None if keyable => keyed_rows(&full, lag),
+            None => 0,
+        };
         // What a picture is, is hashed only for a set that shares.
         let keyed = match first_media_row(&full) {
             Some(first)
@@ -1262,7 +1281,14 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 (run.anchor, run.rows, run.run.name(), lag)
             })
             .collect();
-        let named = Rows::holding(&full.lanes[0].tokens[..keyed as usize], lag, &runs);
+        let named = match &heard {
+            Some(heard) => {
+                let switches = switched.lanes.first().map_or(&[][..], Vec::as_slice);
+                let name = heard_name(&heard.program, &heard.clip, switches, &heard.how);
+                Rows::of_run(keyed, lag, name, heard.first)
+            }
+            None => Rows::holding(&full.lanes[0].tokens[..keyed as usize], lag, &runs),
+        };
         // Keyed under the set's domain: its scope's, resolved again now,
         // where it asked to share (`working-set.share`); else its own.
         let mut shares = false;

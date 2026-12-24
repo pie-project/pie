@@ -567,7 +567,7 @@ impl KvStore {
     }
 
     /// Whether `ws` has keyed nothing yet: no row logged, no page sealed.
-    fn unkeyed(&self, ws: WorkingSetId) -> Result<bool, KvStoreError> {
+    pub(crate) fn unkeyed(&self, ws: WorkingSetId) -> Result<bool, KvStoreError> {
         Ok(self.table.logged(ws)?.1 == 0 && self.table.sealed_prefix(ws)? == 0)
     }
 
