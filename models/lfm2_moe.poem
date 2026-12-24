@@ -15,6 +15,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/sizes.poem", "sized", "published")
 
 # LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
@@ -137,7 +138,15 @@ def lfm2_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return program(s, forward, meta = published(c))
+    # Imported to a target, every projection, the experts' among them, is held
+    # at it, as LiquidAI's own MLX export of 24B-A2B lays it (4-bit affine,
+    # groups of 64); the router stays wide, as there, and the table (the
+    # head tied to it), which that export holds at 6 bits, is held at 8 under
+    # a narrower target.
+    def precisions(target):
+        return {"router": compute(target), "table": at_least_8_bits(target)}
+
+    return program(s, forward, precisions = precisions, meta = published(c))
 
 # The sizes of the releases, each its dimensions.
 SIZES = {
