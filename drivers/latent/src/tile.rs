@@ -422,11 +422,278 @@ pub fn blend_row(
     made.unwrap_or(row)
 }
 
+/// A clip's decode a run of latent frames at a time, as its release's
+/// frame-wise decode reads a clip (`latent.decode_clip_tile`): past
+/// `latents` latent frames, a run of `latents + 1` every `stride`, each
+/// decoded alone as a clip of its own (its causal start its own first
+/// latent frame), its first frame dropped past the first run, then blended
+/// over `blend` frames into the run before it as blended and cut to its
+/// stride's frames (the first run one more), the clip cut to its frames.
+/// Its runs are the release's at every size: the frame it drops and the
+/// frames it blends are counted from them. A frame of `period` pixel frames
+/// a latent frame past the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipTiling {
+    /// The latent frames a clip is read whole within; a run reads one more.
+    pub latents: u32,
+    /// The latent frames from one run's first to the next's.
+    pub stride: u32,
+    /// The pixel frames a run is blended over into the one before it.
+    pub blend: u32,
+    /// The pixel frames a latent frame past the first makes.
+    pub period: u32,
+}
+
+impl ClipTiling {
+    /// The frame-wise decodes `meta` states (`latent.decode_clip_tile`, one
+    /// or a list of them, each `latents`, `stride`, `blend` in pixel
+    /// frames), in its order, at `period` pixel frames a latent frame;
+    /// none where it states none.
+    pub fn stated(meta: &Value, period: u32) -> Result<Vec<ClipTiling>, String> {
+        let Some(stated) = meta.get("latent").and_then(|l| l.get("decode_clip_tile")) else {
+            return Ok(Vec::new());
+        };
+        let each: Vec<&Value> = match stated {
+            Value::Array(list) => list.iter().collect(),
+            one => vec![one],
+        };
+        each.into_iter()
+            .map(|tile| Self::one(tile, period))
+            .collect()
+    }
+
+    fn one(tile: &Value, period: u32) -> Result<ClipTiling, String> {
+        let field = |name: &str| -> Result<u32, String> {
+            tile.get(name)
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or_else(|| {
+                    format!("`latent.decode_clip_tile.{name}` is no positive count: {tile}")
+                })
+        };
+        let (latents, stride, blend) = (field("latents")?, field("stride")?, field("blend")?);
+        let period = period.max(1);
+        if stride > latents || blend > latents * period {
+            return Err(format!(
+                "`latent.decode_clip_tile` states runs of {latents} latent frames {stride} \
+                 apart, blended over {blend} frames: past the run"
+            ));
+        }
+        Ok(ClipTiling {
+            latents,
+            stride,
+            blend,
+            period,
+        })
+    }
+
+    /// The first of `stated` whose widest run one fire seating `seat`
+    /// latent rows decodes, `per` latent rows a latent frame of it (a
+    /// tile's, or a frame's where none tiles it): the loaded rows choose,
+    /// not the clip; the last where none is seated (its refusal names it).
+    #[must_use]
+    pub fn first_seated(stated: &[ClipTiling], seat: Option<u32>, per: u32) -> Option<ClipTiling> {
+        let seats = |runs: &ClipTiling| {
+            seat.is_none_or(|most| (runs.latents + 1).saturating_mul(per) <= most)
+        };
+        stated
+            .iter()
+            .find(|runs| seats(runs))
+            .or(stated.last())
+            .copied()
+    }
+
+    /// The runs a clip of `frames` latent frames is decoded in, each its
+    /// first latent frame and its latent frames, in the release's order:
+    /// the clip whole where it is `latents` or fewer.
+    #[must_use]
+    pub fn runs(&self, frames: u32) -> Vec<(u32, u32)> {
+        if frames <= self.latents {
+            return vec![(0, frames)];
+        }
+        (0..frames)
+            .step_by(self.stride.max(1) as usize)
+            .map(|at| (at, (self.latents + 1).min(frames - at)))
+            .collect()
+    }
+
+    /// The clip of `frames` pixel frames its runs make, each as its decode
+    /// made it (`runs`, in [`Self::runs`]' order): every run past the first
+    /// without its first frame, blended over `blend` frames from the run
+    /// before it as blended (the release's `blend_t` writes into its run),
+    /// cut to its stride's frames (the first run one more), the clip cut to
+    /// `frames`.
+    #[must_use]
+    pub fn stitch(&self, runs: Vec<Pixels>, frames: usize) -> Pixels {
+        let mut runs = runs.into_iter();
+        let Some(first) = runs.next() else {
+            return Pixels {
+                frames: 0,
+                height: 0,
+                width: 0,
+                colours: 0,
+                values: Vec::new(),
+            };
+        };
+        let (height, width, colours) = (first.height, first.width, first.colours);
+        let plane = height * width * colours;
+        let keep = (self.stride * self.period) as usize;
+        let mut values = first.values[..plane * first.frames.min(keep + 1)].to_vec();
+        let mut before = first;
+        for run in runs {
+            let mut run = Pixels {
+                frames: run.frames.saturating_sub(1),
+                values: run.values[plane.min(run.values.len())..].to_vec(),
+                ..run
+            };
+            let extent = (self.blend as usize).min(before.frames).min(run.frames);
+            for x in 0..extent {
+                let r = x as f64 / extent as f64;
+                let (wa, wb) = ((1.0 - r) as f32, r as f32);
+                let from = (before.frames - extent + x) * plane;
+                let to = x * plane;
+                for k in 0..plane {
+                    run.values[to + k] = before.values[from + k] * wa + run.values[to + k] * wb;
+                }
+            }
+            values.extend_from_slice(&run.values[..plane * run.frames.min(keep)]);
+            before = run;
+        }
+        values.truncate(plane * frames);
+        Pixels {
+            frames: values.len() / plane.max(1),
+            height,
+            width,
+            colours,
+            values,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// HunyuanVideo's temporal tiled decode as its maker's code reads it
+    /// (hyvideo/vae/autoencoder_kl_causal_3d.py:500-527, sample_tsize 64):
+    /// 33 latent frames (129 pixel frames) in runs of 17, 12 apart, each
+    /// past the first without its first frame and blended over 16 into the
+    /// one before. Each pixel here is its run's index plus its frame's
+    /// within it, so a frame of the clip shows which runs made it and with
+    /// what weights.
+    #[test]
+    fn a_clip_is_decoded_a_run_at_a_time_as_its_release_reads_it() {
+        let meta =
+            json!({"latent": {"decode_clip_tile": {"latents": 16, "stride": 12, "blend": 16}}});
+        let hv = ClipTiling::stated(&meta, 4).unwrap()[0];
+        assert_eq!(hv.runs(16), [(0, 16)], "16 latent frames are read whole");
+        let runs = hv.runs(33);
+        assert_eq!(runs, [(0, 17), (12, 17), (24, 9)], "the last run is short");
+        let made: Vec<Pixels> = (runs.iter().enumerate())
+            .map(|(i, &(_, n))| {
+                let frames = ((n - 1) * 4 + 1) as usize;
+                Pixels {
+                    frames,
+                    height: 1,
+                    width: 1,
+                    colours: 1,
+                    values: (0..frames).map(|f| (100 * i + f) as f32).collect(),
+                }
+            })
+            .collect();
+        let clip = hv.stitch(made, 129);
+        assert_eq!(clip.frames, 129);
+        // The first run's 49 frames as made.
+        assert_eq!(
+            clip.values[..49],
+            (0..49).map(|f| f as f32).collect::<Vec<_>>()[..]
+        );
+        // The second's first 16 (its frames 1-16, its first dropped) are
+        // blended from the first's last 16 (49-64) at 0, 1/16, ..., 15/16.
+        let blend = |a: f32, b: f32, x: f32| a * (1.0 - x / 16.0) + b * (x / 16.0);
+        for x in 0..16 {
+            let want = blend(49.0 + x as f32, 101.0 + x as f32, x as f32);
+            assert!(
+                (clip.values[49 + x] - want).abs() < 1e-4,
+                "frame {}",
+                49 + x
+            );
+        }
+        // Past the blend, the second run as made, to its 48 frames.
+        assert_eq!(clip.values[65], 117.0);
+        assert_eq!(clip.values[96], 148.0);
+        // The third, 9 latent frames (32 kept), blends from the second's
+        // last frames as made, which its blend did not reach.
+        assert!((clip.values[97] - 149.0).abs() < 1e-4);
+        assert!((clip.values[128] - 232.0).abs() < 1e-4);
+        let flat = |n: usize, v: f32| Pixels {
+            frames: n,
+            height: 1,
+            width: 1,
+            colours: 1,
+            values: vec![v; n],
+        };
+        // A last run of one latent frame keeps none of it, its one frame
+        // the one it drops: 25 latent frames are 97 pixel frames.
+        assert_eq!(hv.runs(25), [(0, 17), (12, 13), (24, 1)]);
+        let made: Vec<Pixels> = (hv.runs(25).iter())
+            .map(|&(_, n)| flat(((n - 1) * 4 + 1) as usize, 0.0))
+            .collect();
+        assert_eq!(hv.stitch(made, 97).frames, 97);
+        // At its diffusers port's numbers (runs of 5, 3 apart, blended
+        // over 4), the shortest clip it tiles, five latent frames: a run of
+        // two after the first, its four frames all blended.
+        let port = json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 3, "blend": 4}}});
+        let port = ClipTiling::stated(&port, 4).unwrap()[0];
+        assert_eq!(port.runs(5), [(0, 5), (3, 2)]);
+        let short = port.stitch(vec![flat(17, 0.0), flat(5, 1.0)], 17);
+        assert_eq!(short.frames, 17);
+        assert_eq!(short.values[13..], [0.0, 0.25, 0.5, 0.75]);
+        assert!(
+            ClipTiling::stated(&json!({"latent": {}}), 4)
+                .unwrap()
+                .is_empty()
+        );
+        let past = json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 5, "blend": 4}}});
+        assert!(ClipTiling::stated(&past, 4).is_err());
+    }
+
+    /// The runs a load decodes by are the first stated whose widest run a
+    /// fire of it seats, a tile of 32x32 latents a latent frame: the
+    /// maker's 17 latent frames where 17,408 rows seat, else its port's 5,
+    /// else (seated by neither) the last, which its refusal names.
+    #[test]
+    fn a_load_decodes_by_the_first_runs_it_seats() {
+        let meta = json!({"latent": {"decode_clip_tile": [
+            {"latents": 16, "stride": 12, "blend": 16},
+            {"latents": 4, "stride": 3, "blend": 4},
+        ]}});
+        let stated = ClipTiling::stated(&meta, 4).unwrap();
+        assert_eq!(stated.len(), 2);
+        let (maker, port) = (stated[0], stated[1]);
+        let tile = 32 * 32;
+        assert_eq!(
+            ClipTiling::first_seated(&stated, Some(17 * tile), tile),
+            Some(maker)
+        );
+        assert_eq!(
+            ClipTiling::first_seated(&stated, Some(17 * tile - 1), tile),
+            Some(port)
+        );
+        assert_eq!(
+            ClipTiling::first_seated(&stated, Some(3980), tile),
+            Some(port)
+        );
+        assert_eq!(
+            ClipTiling::first_seated(&stated, Some(4 * tile), tile),
+            Some(port)
+        );
+        assert_eq!(ClipTiling::first_seated(&stated, None, tile), Some(maker));
+        assert_eq!(ClipTiling::first_seated(&[], Some(3980), tile), None);
+    }
 
     fn tiling(tile: u32, stride: u32, blend: u32, scale: u32) -> Tiling {
         Tiling::strided(tile, stride, blend, scale)

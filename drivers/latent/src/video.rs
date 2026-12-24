@@ -324,6 +324,19 @@ impl FrameGrid {
     pub fn periods(&self, latents: u32) -> u32 {
         latents.saturating_sub(self.first_latents) / self.latent_period.max(1)
     }
+
+    /// A run of `latents` latent frames as one pass decodes it, as
+    /// [`decode_passes`] decodes a whole clip: at least `least` latent
+    /// frames in (its last repeated past the run), and the pixel frames of
+    /// the run's own latents read out, the frames a longer pass decodes
+    /// past them not.
+    #[must_use]
+    pub fn run_pass(&self, latents: u32, least: u32) -> (u32, u32) {
+        (
+            latents.max(least),
+            self.first_frames + self.periods(latents) * self.frame_period,
+        )
+    }
 }
 
 /// The refusal of a clip `asked` periods long at `latents` (its width and
@@ -929,13 +942,32 @@ pub async fn generate(
         .find(|i| i.name == "latents")
         .and_then(|i| i.rows.and_then(model::RowCount::most));
     let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
+    // A VAE without state its release reads frame-wise is read a run of
+    // latent frames at a time ([`tile::ClipTiling`]); one with state is
+    // read a period a pass whatever its release states.
+    // Of the runs it states, the first whose widest run one fire seats, a
+    // tile's latents a latent frame (a frame's where no tile is stated):
+    // the load chooses, not the clip.
+    let stated_runs = tile::ClipTiling::stated(
+        &inferlet::model::meta_value()?,
+        grid.frame_period / grid.latent_period.max(1),
+    )?;
+    let per = tiling.map_or(lh * lw, |t| t.latents());
+    let clip_tiling =
+        tile::ClipTiling::first_seated(&stated_runs, one_fire, per).filter(|_| !vae.state);
     let least = stated_count("decode_frames")?.unwrap_or(0);
-    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
-        let widest = (decode_passes(vae.state, l, f, grid, least).iter())
+    let widest_pass = |l: u32, f: u32| match clip_tiling {
+        Some(runs) => (runs.runs(l).iter())
+            .map(|&(_, n)| n.max(least))
+            .max()
+            .unwrap_or(1),
+        None => (decode_passes(vae.state, l, f, grid, least).iter())
             .map(|&(latent, _)| latent)
             .max()
-            .unwrap_or(1);
-        crate::decode_refusal(tiling, one_fire, widest, w * h)
+            .unwrap_or(1),
+    };
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
+        crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h)
     };
     let asked = grid.periods(lt);
     let mut check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
@@ -1115,6 +1147,82 @@ pub async fn generate(
         Ok((pass, pixels))
     };
     let plan = decode_passes(vae.state, lt, frames, grid, least);
+    // A clip its release reads frame-wise, past one run: each run decoded
+    // as a clip of its own, a row of its tiles (where its meta tiles a
+    // frame past one fire) as many a fire as the fire seats, its frames
+    // stitched as the release stitches them.
+    if let Some(runs) = clip_tiling.filter(|runs| runs.runs(lt).len() > 1) {
+        let widest = widest_pass(lt, frames);
+        let space = tiling
+            .filter(|t| t.always || one_fire.is_some_and(|most| widest * lh * lw > most))
+            .map(|t| one_fire.map_or(t, |most| t.seated(most / widest, lh, lw)));
+        if let Some(refused) = crate::decode_refusal(space, one_fire, widest, lh * lw) {
+            return Err(refused.into());
+        }
+        let whole = tile::Tile {
+            top: 0,
+            left: 0,
+            height: lh,
+            width: lw,
+            blend_top: 0,
+            blend_left: 0,
+            keep_height: lh * sc,
+            keep_width: lw * sc,
+        };
+        let mut made = Vec::new();
+        for (start, n) in runs.runs(lt) {
+            let (latent, pixel) = grid.run_pass(n, least);
+            let mut run = tile::Pixels {
+                frames: pixel as usize,
+                height: height as usize,
+                width: width as usize,
+                colours: 3,
+                values: vec![0.0; (pixel * height * width * 3) as usize],
+            };
+            let rows = space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw));
+            let mut above: Option<Vec<tile::Pixels>> = None;
+            for row in rows {
+                let decoded = decode_run_row(
+                    &pipe,
+                    &clip.name,
+                    x,
+                    [lt, lh, lw, c],
+                    (start, latent, pixel),
+                    &row,
+                    sc,
+                    (&appended, one_fire),
+                )
+                .await?;
+                match space {
+                    Some(space) => {
+                        above = Some(tile::blend_row(
+                            &space,
+                            &row,
+                            above.as_deref(),
+                            decoded,
+                            &mut run,
+                        ));
+                    }
+                    None => {
+                        run = decoded
+                            .into_iter()
+                            .next()
+                            .ok_or("a run decoded no pixels")?
+                    }
+                }
+            }
+            made.push(run);
+        }
+        pipe.close();
+        let clip_pixels = runs.stitch(made, frames as usize);
+        let frames =
+            inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
+        return Ok(Clip {
+            frames,
+            sound,
+            reply: req.reply,
+        });
+    }
     // Past what one fire of the decode seats, a clip its meta states tiled
     // is decoded a tile at a time, as its release tiles it: at the
     // release's tile, not the largest the fire seats as a picture's is
@@ -1213,11 +1321,140 @@ pub async fn generate(
     })
 }
 
+/// A row of tiles (`row`) of one run of a clip's latent `x` (`[lt, lh, lw,
+/// c]`): its latent frames `start..start + latent`, the clip's last
+/// repeated past its end, read out as `pixel` frames a tile, as many tiles a
+/// fire of `vae.decode` (on the clip's `stream`) as the load seats it
+/// (`one_fire`, latents), each in its own group beside the rows its decode
+/// appends (`appended`). A run is a clip of its own: its causal start is its
+/// first latent frame. Each tile's pixels, `pixel` frames of its extent at
+/// `sc` pixels a latent.
+#[allow(clippy::too_many_arguments)]
+async fn decode_run_row(
+    pipe: &Pipeline,
+    stream: &str,
+    x: Channel,
+    [lt, lh, lw, c]: [u32; 4],
+    (start, latent, pixel): (u32, u32, u32),
+    row: &[tile::Tile],
+    sc: u32,
+    (appended, one_fire): (&[(String, u32)], Option<u32>),
+) -> std::result::Result<Vec<tile::Pixels>, Failed> {
+    let per = 1 + appended.len() as u32;
+    let beside: u32 = appended.iter().map(|(_, n)| n).sum();
+    let each = row
+        .first()
+        .map_or(1, |t| latent * t.height * t.width + beside);
+    let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+    let mut decoded = Vec::with_capacity(row.len());
+    for chunk in row.chunks(fits as usize) {
+        let pass = ForwardPass::new();
+        let (mut ids, mut indptr) = (Vec::new(), vec![0u32]);
+        let mut parts = Vec::with_capacity(chunk.len());
+        let mut outs = Vec::with_capacity(chunk.len());
+        for (k, t) in chunk.iter().enumerate() {
+            let first = k as u32 * per;
+            on(&pass, first, "vae.decode", stream)?;
+            if !appended.is_empty() {
+                pass.group(first, k as u32)?;
+                indptr.push(indptr[indptr.len() - 1]);
+                for (i, (name, n)) in appended.iter().enumerate() {
+                    let at = first + 1 + i as u32;
+                    on(&pass, at, "vae.decode", name)?;
+                    pass.group(at, k as u32)?;
+                    ids.extend(0..*n as i32);
+                    indptr.push(indptr[indptr.len() - 1] + n);
+                }
+            }
+            let (th, tw) = (t.height, t.width);
+            // The run's cells of the tile, by index: a seed the prologue
+            // reads.
+            let cells = Channel::from(
+                (0..latent)
+                    .flat_map(|f| {
+                        let at = (start + f).min(lt - 1);
+                        (t.top..t.top + th).flat_map(move |y| {
+                            (t.left..t.left + tw).map(move |x| (at * lh + y) * lw + x)
+                        })
+                    })
+                    .collect::<Vec<u32>>(),
+            );
+            let part = Channel::new([latent, th, tw, c], dtype::f32).queued();
+            pass.input(first, "latents", &part)?;
+            parts.push((part, cells, [th, tw]));
+            let rows = pixel * th * sc * tw * sc;
+            outs.push((first, rows, Channel::new([rows, 3], dtype::f32)));
+        }
+        if !appended.is_empty() {
+            pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
+        }
+        let seeds = parts.clone();
+        pass.prologue(move || {
+            for (part, cells, [th, tw]) in &seeds {
+                part.put(reshape(
+                    gather(reshape(x.read(), [lt * lh * lw, c]), cells.read()),
+                    [latent, *th, *tw, c],
+                ));
+            }
+        });
+        let reads = outs.clone();
+        let taken: Vec<Channel> = parts.iter().map(|(part, _, _)| *part).collect();
+        pass.epilogue(move || {
+            for part in &taken {
+                part.take();
+            }
+            for (lane, rows, pixels) in &reads {
+                pixels.put(intrinsics::output_rows(*lane, "pixels", *rows));
+            }
+        });
+        pass.submit(pipe)?;
+        for ((_, _, pixels), (_, cells, [th, tw])) in outs.into_iter().zip(parts) {
+            let values = pixels.take_host::<Vec<f32>>().await?;
+            decoded.push(tile::Pixels {
+                frames: pixel as usize,
+                height: (th * sc) as usize,
+                width: (tw * sc) as usize,
+                colours: 3,
+                values,
+            });
+            pixels.release();
+            cells.release();
+        }
+    }
+    Ok(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A run shorter than the latents a pass decodes at the least is
+    /// decoded at that least, its last latent repeated, and reads out the
+    /// pixel frames of its own latents alone, as a whole clip's pass does.
+    #[test]
+    fn a_run_shorter_than_a_pass_reads_out_its_own_frames() {
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        assert_eq!(grid.run_pass(2, 4), (4, 5), "two latents in a pass of four");
+        assert_eq!(
+            grid.run_pass(5, 4),
+            (5, 17),
+            "a run past the least is its own"
+        );
+        assert_eq!(grid.run_pass(1, 0), (1, 1), "one latent, one frame");
+        let (latent, pixel) = grid.run_pass(2, 4);
+        assert_eq!(
+            decode_passes(false, 2, pixel, grid, 4),
+            vec![(latent, pixel)],
+            "the run is decoded as a clip of its latents is"
+        );
+    }
 
     /// A clip's sound is the meta's to state: none stated, none decoded;
     /// one stated without what decodes it, refused by the key it lacks.
