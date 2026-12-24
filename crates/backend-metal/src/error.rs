@@ -167,6 +167,9 @@ pub enum Fault {
         why: String,
     },
 
+    /// The readings no kernel here serves, and what each lacks.
+    Unserved(String),
+
     Unbound {
         what: String,
     },
@@ -500,6 +503,7 @@ impl fmt::Display for Fault {
                 f,
                 "two compositions do not walk the same template at slot {slot}: {why}"
             ),
+            Self::Unserved(why) => write!(f, "this model asks for what no kernel runs: {why}"),
             Self::Unbound { what } => write!(
                 f,
                 "the plan names {what}, which this shell binds no seat for"
