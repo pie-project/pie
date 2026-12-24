@@ -1588,6 +1588,7 @@ impl Program {
             detail,
         };
         let failed = |e: anyhow::Error| illegible(format!("{e:#}"));
+        crate::import::forget_consulted();
         /// What an import reads while it runs, cleared after.
         struct Reading;
         impl Drop for Reading {
@@ -1768,6 +1769,7 @@ impl Program {
                             formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
                             crate::import::layout::forget_scaled();
+                            crate::import::forget_consulted();
                             let b = heap.alloc(formats::ReadsHandle);
                             let named_by = |e: crate::import::Error| match e {
                                 crate::import::Error::Illegible { detail, .. } => {

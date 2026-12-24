@@ -56,6 +56,29 @@ impl std::error::Error for Error {}
 thread_local! {
     static RECORDING: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+    /// The source tensors the import on this thread read the values of to
+    /// decide how it reads others, which no plane carries.
+    static CONSULTED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Notes that the import read the values of the source tensor `name` to
+/// decide how it reads others.
+pub(crate) fn consult(name: &str) {
+    CONSULTED.with(|c| c.borrow_mut().insert(name.to_string()));
+}
+
+/// Lets go the tensors an import consulted: a release is read afresh.
+pub(crate) fn forget_consulted() {
+    CONSULTED.with(|c| c.borrow_mut().clear());
+}
+
+/// The source tensors the last import on this thread read the values of to
+/// decide how it read others, which no plane carries: GPTQ's `g_idx`, whose
+/// order it checks, and the static input scales of legs joined into one
+/// weight, which it compares. Taken: the next import starts with none.
+pub fn consulted() -> std::collections::BTreeSet<String> {
+    CONSULTED.with(|c| std::mem::take(&mut *c.borrow_mut()))
 }
 
 /// What `f` asks of the builders it reads through, each read stated rather
@@ -883,6 +906,10 @@ fn outs_of(expr: &Expr, into: &mut Vec<String>) {
 /// (`names`, one f32 each): the first leg's where they agree, else the
 /// largest, under which no leg's activations overflow (as vLLM fuses them).
 fn input_scale(src: &ztensor::Source, names: &[String], of: &str) -> Result<Expr, Error> {
+    // Each leg's scale is consulted, whichever the contract then reads.
+    for name in names {
+        consult(name);
+    }
     let value = |name: &str| -> Result<f32, Error> {
         let bytes = src
             .tensor(name)
@@ -4516,6 +4543,62 @@ mod tests {
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
         a_scaled_fp8_weight_over_raw_values_is_refused_by_name();
+        every_joined_leg_s_input_scale_is_consulted();
+    }
+
+    /// Each leg's static input scale an import compares is consulted,
+    /// whether they agree (the first read), differ (the largest stated) or
+    /// give no values (headers alone: the first read), and a second import
+    /// starts with none.
+    fn every_joined_leg_s_input_scale_is_consulted() {
+        let names = ["mlp.gate_proj.input_scale", "mlp.up_proj.input_scale"].map(String::from);
+        let written = |dir: &std::path::Path, values: [f32; 2]| {
+            let mut writer =
+                ztensor::Writer::create(dir.join("model.zt")).expect("the container opens");
+            for (name, value) in names.iter().zip(values) {
+                writer
+                    .add(
+                        name.clone(),
+                        vec![],
+                        ztensor::Leaf::F32,
+                        &value.to_le_bytes(),
+                    )
+                    .expect("a scalar lands");
+            }
+            writer.finish().expect("the container closes");
+            ztensor::Source::open(dir.join("model.zt")).expect("it reads back")
+        };
+        let consulted = || {
+            let got = super::consulted();
+            assert_eq!(got, names.iter().cloned().collect(), "{got:?}");
+            assert!(
+                super::consulted().is_empty(),
+                "taken, the next starts empty"
+            );
+        };
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let agree = written(dir.path(), [0.5, 0.5]);
+        let expr = super::input_scale(&agree, &names, "mlp.gate_up").expect("they agree");
+        assert_eq!(expr, Expr::src(names[0].clone()));
+        consulted();
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let differ = written(dir.path(), [0.5, 0.75]);
+        let expr = super::input_scale(&differ, &names, "mlp.gate_up").expect("they differ");
+        assert!(expr.sources().is_empty(), "the largest is stated: {expr:?}");
+        consulted();
+
+        // No values to read (a checkpoint of headers alone gives none): the
+        // first leg's scale stands, and each is still consulted.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let headers = planes_of(
+            dir.path(),
+            &[("mlp.gate_proj.weight", &[8], ztensor::Leaf::F32, 4)],
+        );
+        let expr = super::input_scale(&headers, &names, "mlp.gate_up").expect("no values");
+        assert_eq!(expr, Expr::src(names[0].clone()));
+        consulted();
     }
 
     /// A weight declared at a scaled fp8 (its codes and its scales each a
