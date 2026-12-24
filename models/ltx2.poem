@@ -4,9 +4,10 @@
 # attending each other, with a Gemma 4 12B text encoder and its connector
 # projections, and the causal 3D video VAE's decoder. Its readings: `text`,
 # `vae.decode`, `denoise` and `schedule`, the flow schedule it samples under (its eight distilled
-# sigmas, resampled to the steps asked). Its DiT's and text encoder's
-# projections and table are the group `proj`, held at the deployment's
-# precision; the VAE states its own dtypes.
+# sigmas, resampled to the steps asked). Its blocks' attention projections and
+# feed-forwards are the group `blocks`, its text encoder's layers' projections
+# the group `text`, the rest of its projections and tables the group `proj`;
+# the VAE states its own dtypes.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -42,8 +43,9 @@ def adaln(dim, slices):
 
     return module(s, forward)
 
-def gated_attention(dim, heads, head_dim, ctx = None):
-    """Per-head sigmoid-gated self- or cross-attention with full-width Q/K RMSNorm."""
+def gated_attention(dim, heads, head_dim, ctx = None, group = "proj"):
+    """Per-head sigmoid-gated self- or cross-attention with full-width Q/K RMSNorm,
+    its query, key, value and output projections of the group `group`."""
     inner = heads * head_dim
     kv_in = dim if ctx == None else ctx
     sm_scale = f32(1.0 / f32(sqrt(head_dim)))
@@ -51,13 +53,13 @@ def gated_attention(dim, heads, head_dim, ctx = None):
     thetas = [10000.0] * 4
     gate_scale = 2.0
     s = struct(
-        q = linear(dim, inner, group = "proj", bias = True),
-        k = linear(kv_in, inner, group = "proj", bias = True),
-        v = linear(kv_in, inner, group = "proj", bias = True),
+        q = linear(dim, inner, group = group, bias = True),
+        k = linear(kv_in, inner, group = group, bias = True),
+        v = linear(kv_in, inner, group = group, bias = True),
         q_norm = rmsnorm(inner, eps = eps),
         k_norm = rmsnorm(inner, eps = eps),
         gate = linear(dim, heads, group = "proj", bias = True),
-        out = linear(inner, dim, group = "proj", bias = True),
+        out = linear(inner, dim, group = group, bias = True),
     )
 
     def forward(s, h, qg, kv = None, kg = None, rope = None):
@@ -85,12 +87,13 @@ def gated_attention(dim, heads, head_dim, ctx = None):
 
     return module(s, forward)
 
-def ffn(dim, mult, bias):
-    """Approximate-GELU feed-forward network with optional linear bias."""
+def ffn(dim, mult, bias, group = "proj"):
+    """Approximate-GELU feed-forward network with optional linear bias, of the
+    group `group`."""
     inner = dim * mult
     s = struct(
-        up = linear(dim, inner, group = "proj", bias = bias),
-        down = linear(inner, dim, group = "proj", bias = bias),
+        up = linear(dim, inner, group = group, bias = bias),
+        down = linear(inner, dim, group = group, bias = bias),
     )
 
     def forward(s, h):
@@ -106,9 +109,9 @@ def stream_side(width, heads, head_dim, ctx_dim, bias, rope_dims):
         av_ss_table = weight([4 * width], dtype.f32),
         av_gate_table = weight([width], dtype.f32),
         prompt_table = weight([2 * width], dtype.f32),
-        self_attn = gated_attention(width, heads, head_dim),
-        cross = gated_attention(width, heads, head_dim, ctx_dim),
-        ffn = ffn(width, 4, bias),
+        self_attn = gated_attention(width, heads, head_dim, group = "blocks"),
+        cross = gated_attention(width, heads, head_dim, ctx_dim, group = "blocks"),
+        ffn = ffn(width, 4, bias, group = "blocks"),
     )
 
     def forward(s, x, ctx, mods, prompt, g, cg):
@@ -148,8 +151,8 @@ def block(c):
     s = struct(
         video = stream_side(dim, c.heads, c.head_dim, c.cross_dim, False, rope_dims),
         audio = stream_side(audio_dim, c.audio_heads, c.audio_head_dim, c.audio_cross_dim, True, audio_rope_dims),
-        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, audio_dim),
-        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, dim),
+        a2v = gated_attention(dim, c.audio_heads, c.audio_head_dim, audio_dim, group = "blocks"),
+        v2a = gated_attention(audio_dim, c.audio_heads, c.audio_head_dim, dim, group = "blocks"),
     )
 
     def forward(s, xv, xa, mods_v, mods_a, prompt_v, prompt_a, ctx, actx, vg, ag, v_time, cg, acg):
@@ -373,15 +376,15 @@ def gemma_layer(l, kv):
         post_attn_norm = rmsnorm(hidden, eps = eps),
         pre_ffw_norm = rmsnorm(hidden, eps = eps),
         post_ffw_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, q_w, group = "proj"),
-        k = linear(hidden, kv_w, group = "proj"),
-        v = linear(hidden, kv_w, group = "proj"),
+        q = linear(hidden, q_w, group = "text"),
+        k = linear(hidden, kv_w, group = "text"),
+        v = linear(hidden, kv_w, group = "text"),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        o = linear(q_w, hidden, group = "proj"),
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
+        o = linear(q_w, hidden, group = "text"),
+        gate = linear(hidden, inter, group = "text"),
+        up = linear(hidden, inter, group = "text"),
+        down = linear(inter, hidden, group = "text"),
         scalar = weight([1]),
         kv = state([tokens, 2, kv_heads, head_dim], kv),
     )
@@ -551,9 +554,22 @@ def ltx2(c, kv = None):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"))
 
+    # Imported to a target, the blocks' attention projections (query, key,
+    # value, output: self, text and audio-video) and feed-forwards are held at
+    # it, the set Lightricks' own `fp8-cast` quantizes (ltx-core
+    # quantization/fp8_cast.py, weights only); the gates, modulation, the
+    # patchify and output projections, the embedders, the connectors and the
+    # VAE stay wide, as there. The maker quantizes no Gemma; here its layers'
+    # projections (the group `text`, its table wide) are held at the target
+    # too, our choice: wide, the 12B encoder leaves a 46 GB card too little
+    # room to run beside the quantized denoiser.
+    def precisions(target):
+        return {"proj": compute(target)}
+
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = {
             # Its release cuts the prompt at 1024 tokens and pads it on the
             # left (diffusers@64e6f041 pipelines/ltx2/pipeline_ltx2.py:306,
