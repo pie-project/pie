@@ -63,7 +63,7 @@ def _div_tg(n):
 
 # ---------------------------------------------------------------------------
 # Direct Primitive Ops:
-#   ssm.causal_conv1d (Silu & Residual/short_conv, step & chunked),
+#   ssm.causal_conv1d (Silu, and Residual & Plain by short_conv; step & chunked),
 #   ssm.gated_delta (standard step & chunked),
 #   ssm.kda (step & chunked),
 #   ssm.mamba2 (step & chunked),
@@ -79,13 +79,14 @@ def _metal_causal_conv1d(call, dev):
     conv_width = call.attr("conv_width", 0)
     dilation = call.attr("dilation", 1)
     residual = call.attr("residual", False)
+    plain = call.attr("plain", False)
     chunked = call.attr("chunked", False)
     lanes = call.attr("lanes", 0)
     if channels <= 0 or rows <= 0 or conv_width <= 0 or dilation <= 0:
         return None
     if call.rows("y") != rows or call.cols("y") != channels:
         return None
-    if residual:
+    if residual or plain:
         if dilation != 1 or call.has("bias"):
             return None
         has_coeff = call.has("coeff")
@@ -123,6 +124,7 @@ def _metal_causal_conv1d(call, dev):
                     IN("coeff") if has_coeff else NULL_PTR,
                     i32_val(coeff_groups),
                     IN_AUX("state", 3),
+                    i32_val(1 if residual else 0),
                 ],
             )
         if lanes <= 0:
@@ -150,6 +152,7 @@ def _metal_causal_conv1d(call, dev):
                 IN("coeff") if has_coeff else NULL_PTR,
                 i32_val(coeff_groups),
                 IN_AUX("state", 3),
+                i32_val(1 if residual else 0),
             ],
         )
     # Silu causal conv1d (`conv1d.metal`)
@@ -219,7 +222,7 @@ kernel(
     stage = "pre",
     ins = ["x", "weight", "bias", "coeff", "state"],
     outs = ["y"],
-    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "atoms", "write_state", "vec8_ok"],
+    attrs = ["conv_width", "dilation", "residual", "chunked", "lanes", "atoms", "write_state", "vec8_ok", "plain"],
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_causal_conv1d),
     ],

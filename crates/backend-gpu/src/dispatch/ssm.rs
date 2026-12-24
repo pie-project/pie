@@ -358,7 +358,7 @@ impl<B: GpuApi> Run<'_, B> {
             Ssm::Mamba2 { .. }
             | Ssm::DynConv { .. }
             | Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {

@@ -401,6 +401,7 @@ impl Run<'_> {
                             poem_ir::BoundAttr::U32(x_w),
                             poem_ir::BoundAttr::Bool(true),
                             poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(false),
                         ],
                     )? {
                         return Ok(());
@@ -439,9 +440,10 @@ impl Run<'_> {
                 coeff,
                 conv_width,
                 dilation: 1,
-                epilogue: poem_ir::ConvOut::Residual,
+                epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
                 y,
             } => {
+                let adds_input = *epilogue == poem_ir::ConvOut::Residual;
                 let snaps = self.rs_snapshots(*state)?;
                 if snaps.is_none() {
                     let chunked = !self.is_step_window();
@@ -454,12 +456,13 @@ impl Run<'_> {
                         vec![
                             poem_ir::BoundAttr::U32(*conv_width),
                             poem_ir::BoundAttr::U32(1),
-                            poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(adds_input),
                             poem_ir::BoundAttr::Bool(chunked),
                             poem_ir::BoundAttr::U32(lanes),
                             poem_ir::BoundAttr::U32(x_w),
                             poem_ir::BoundAttr::Bool(true),
                             poem_ir::BoundAttr::Bool(true),
+                            poem_ir::BoundAttr::Bool(!adds_input),
                         ],
                     )? {
                         return Ok(());
@@ -474,6 +477,7 @@ impl Run<'_> {
                         coeff,
                         &self.recurrent(*state)?,
                         *conv_width,
+                        adds_input,
                         self.tensor(*y)?,
                     )
                 } else {
@@ -484,6 +488,7 @@ impl Run<'_> {
                         coeff,
                         &self.recurrent(*state)?,
                         *conv_width,
+                        adds_input,
                         self.tensor(*y)?,
                         snaps,
                     )

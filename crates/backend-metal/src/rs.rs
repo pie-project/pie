@@ -152,7 +152,7 @@ pub fn compact(trace: &Trace) -> bool {
 
 /// The snapshot rows one lane lands in a fire (`Lane::rs_snapshots`):
 /// [`crate::kernels_metal::ssm::RS_SNAPSHOTS`] where every op that reads a
-/// state slot is a conv (Mamba-2's SiLU conv, or LFM2's plain short conv)
+/// state slot is a conv (Mamba-2's SiLU conv, or LFM's short conv)
 /// or gated-delta scan, whose prompt arms land them,
 /// and where windowed attention keeps a ring, whose rows as of a snapshot
 /// the fire copies out before its fold (`Shell::window_snapshots`); else
@@ -188,7 +188,7 @@ pub fn snapshots(trace: &Trace) -> u32 {
                     epilogue: poem_ir::ConvOut::Silu,
                     ..
                 } | Ssm::CausalConv1d {
-                    epilogue: poem_ir::ConvOut::Residual,
+                    epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
                     bias: None,
                     coeff: None,
                     dilation: 1,
