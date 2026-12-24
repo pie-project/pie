@@ -3,6 +3,7 @@
 # the path of its field in the model's state.
 
 load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "told")
+load("./lib/gguf.poem", "dense", "gguf", "projected", "read_decoder")
 
 # A Gemma 3 checkpoint: Hugging Face safetensors under
 # `model.` (1B, text only) or `language_model.model.` beside
@@ -73,6 +74,17 @@ def read_hf(b, s, trunk, tower):
     if tower and hasattr(s, "tower"):
         read_tower(b, s.tower)
 
+def block(w):
+    """The leaves of a layer in llama.cpp's GGUF: a norm before and after its
+    attention and its MLP."""
+    norms = {
+        "attn_norm.weight": w.attn_norm.w,
+        "post_attention_norm.weight": w.post_attn_norm.w,
+        "ffn_norm.weight": w.pre_ffw_norm.w,
+        "post_ffw_norm.weight": w.post_ffw_norm.w,
+    }
+    return dict(norms, **dict(projected(w.attn), **dense(w.mlp)))
+
 def _ours(trunk):
     """Whether a checkpoint's `trunk` is Gemma 3's: normed around its
     feedforward, as Gemma 2 is, and over its queries, as Gemma 2 is not, with
@@ -86,7 +98,7 @@ def _ours(trunk):
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     return [
         checkpoint(
             "hf",
@@ -100,4 +112,6 @@ def checkpoints(b, s, m):
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and _ours("language_model.model."),
             extra = lambda b, s: read_hf(b, s, "language_model.model.", True),
         ),
+        # The trunk alone: llama.cpp keeps a tower in a file of its own.
+        gguf("gemma3", lambda b, s: read_decoder(b, s, block, plus_one = True)),
     ]

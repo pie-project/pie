@@ -85,6 +85,25 @@ fn a_decoder_s_gguf_is_read_whole() {
         &gguf("qwen3", &qwen3),
     );
 
+    let gemma3 = decoder(2, (262_144, 1152), &["output_norm.weight"], |_| {
+        let around = [
+            ("post_attention_norm.weight", vec![1152]),
+            ("post_ffw_norm.weight", vec![1152]),
+        ];
+        [
+            projections(1152, 1024, 256),
+            normed(256),
+            legs(1152, 6912),
+            around.to_vec(),
+        ]
+        .concat()
+    });
+    reads_whole(
+        "gemma3.poem",
+        &["layers=2", "size=1b"],
+        &gguf("gemma3", &gemma3),
+    );
+
     let ends = ["output_norm.weight", "output.weight"];
     let routed = decoder(2, (151_936, 2048), &ends, |_| {
         [
