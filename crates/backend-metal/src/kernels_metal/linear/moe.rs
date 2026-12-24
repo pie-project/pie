@@ -1138,7 +1138,7 @@ fn block_mpp_point(
 const NAX_COLUMNS: u32 = 64;
 
 /// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
-/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
+/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 32- or 64-wide groups or of an MXFP4
 /// bank, of an NVFP4, an MXFP8 or a block FP8 one, either with or without an expert bias.
 fn nax_point(
     x: Tensor,
@@ -1153,7 +1153,7 @@ fn nax_point(
     let whole = bank.ld == x.width || [plane, plane / 2].contains(&u64::from(bank.ld));
     let affine = bank.affine()
         && bank.bits == 4
-        && bank.group == 64
+        && matches!(bank.group, 32 | 64)
         && bank.scales.dtype == Dtype::Bf16
         && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
     let block = matches!(
@@ -1419,6 +1419,7 @@ pub fn matmul_select_batched(
         let biased = bias.is_some();
         // `qmm_nax.metal`'s `FMT`.
         let format = match bank.format() {
+            Some(BankFormat::Affine) if bank.group == 32 => 5,
             Some(BankFormat::Affine) => 0,
             Some(BankFormat::Mxfp4) => 1,
             Some(BankFormat::Nvfp4) => 2,

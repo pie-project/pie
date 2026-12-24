@@ -28,10 +28,10 @@ inline float nax_mxfp4_scale(uchar code) {
 
 // The format of a bank's codes: `FMT`.
 constant constexpr int NAX_AFFINE = 0, NAX_MXFP4 = 1, NAX_NVFP4 = 2, NAX_MXFP8 = 3,
-                       NAX_TILE_FP8 = 4;
+                       NAX_TILE_FP8 = 4, NAX_AFFINE_G32 = 5;
 
 // A tile's rows, its slice's columns (`kernels_metal::linear::moe::NAX_COLUMNS`) and a step's
-// depth: a 64-wide affine group, two 32-code runs of the block formats.
+// depth: a 64-wide affine group, or two 32-code runs of the block formats and of 32-wide groups.
 constexpr constant int RN_BM = 64, RN_BN = 64, RN_BK = 64, RN_LD = RN_BK + 8;
 
 template <int BM, int FMT, bool BIAS>
@@ -54,9 +54,11 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
   const ulong column = ulong(column_tile) * RN_BN;
   constexpr bool BYTES = FMT == NAX_MXFP8 || FMT == NAX_TILE_FP8;
   const ulong code_row = BYTES ? ulong(width) : ulong(width / 2);
-  // A scale a 64-wide group (bfloat), a 32-wide block (one E8M0 byte), a 16-wide one (one
+  constexpr bool AFFINE = FMT == NAX_AFFINE || FMT == NAX_AFFINE_G32;
+  constexpr int GROUP = FMT == NAX_AFFINE_G32 ? 32 : 64;
+  // A scale an affine group (bfloat), a 32-wide block (one E8M0 byte), a 16-wide one (one
   // E4M3 byte) or a 128-wide tile (an f32).
-  const ulong scale_row = FMT == NAX_AFFINE  ? ulong(width / 64) * sizeof(bfloat)
+  const ulong scale_row = AFFINE             ? ulong(width / GROUP) * sizeof(bfloat)
                           : FMT == NAX_NVFP4 ? ulong(width / 16)
                           : FMT == NAX_TILE_FP8 ? ulong(width / 128) * sizeof(float)
                                              : ulong(width / 32);
@@ -72,7 +74,7 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
                                                 piece_rows, ulong(columns) * scale_row,
                                                 scale_row, uint(expert), uint(column));
   }
-  if constexpr (FMT == NAX_AFFINE)
+  if constexpr (AFFINE)
     zeros = (const device bfloat *)expert_plane((const device char *)zeros, biases_at, pieces,
                                                 piece_rows, ulong(columns) * scale_row,
                                                 scale_row, uint(expert), uint(column));
@@ -124,7 +126,7 @@ routed_qmm_nax(const device uchar *codes [[buffer(0)]], const device uchar *scal
       scale2 = fp_e4m3(uchar(pair >> 8));                                                          \
       zero = gain;                                                                                 \
     } else {                                                                                       \
-      const int factor = at / 64;                                                                  \
+      const int factor = at / GROUP;                                                               \
       scale = float(reinterpret_cast<const device bfloat *>(run_scales)[factor]);                  \
       zero = float(zeros[weight_row * (scale_row / sizeof(bfloat)) + factor]);                     \
     }                                                                                              \
