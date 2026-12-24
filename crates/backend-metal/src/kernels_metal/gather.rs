@@ -89,6 +89,44 @@ pub fn embed_tabled(
     )
 }
 
+/// [`embed`] of a PTQ1_0 table (`g128_t3_f16_n`), its rows' ternary blocks
+/// decoded to bf16 as they land.
+pub fn embed_ptq1_0(
+    ctx: &Ctx<'_>,
+    ids: Tensor,
+    table: Tensor,
+    vocab: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    debug_assert_eq!(table.dtype, Dtype::Ptq1_0, "a ternary table");
+    let entry = dtype_dispatch!(OP, y.dtype, { Bf16 => "embed_ptq1_0_bfloat16" });
+    if table.width != y.width || !y.width.is_multiple_of(128) {
+        return Err(refuse(
+            OP,
+            format!(
+                "a PTQ1_0 table {} wide lands {}-wide rows: its rows are whole \
+                 128-weight blocks of them",
+                table.width, y.width
+            ),
+        ));
+    }
+    nonzero(OP, "the row count this embedding table states", vocab)?;
+    ctx.fire(
+        Fire::at("gather/embed_ptq1_0.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, y.width, y.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            ids.arg(),
+            table.arg(),
+            y.arg_mut(),
+            stated(OP, y.width)?.arg(),
+            stated(OP, vocab)?.arg(),
+        ],
+    )
+}
+
 /// The first row of the vocabulary a tensor-parallel rank's band of a
 /// vocab-split table holds: `rank` bands of `rows` before it, where the
 /// table holds fewer rows than the `vocab` it is gathered over (the trace

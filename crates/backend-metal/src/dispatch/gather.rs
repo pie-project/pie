@@ -1,6 +1,7 @@
 use crate::kernels_metal::elemwise::gate;
 use crate::kernels_metal::gather;
 use poem_exec::{DispatchGather, KernelError};
+use poem_ir::Dtype;
 use poem_ir::Gather;
 use poem_ir::Operands;
 
@@ -137,6 +138,14 @@ impl Run<'_> {
                 concat: false,
                 ..
             } => match self.banked(*table)? {
+                // (never streamed, so its rows lie in the bound plane)
+                Some(bank) if bank.codes.dtype == Dtype::Ptq1_0 => gather::embed_ptq1_0(
+                    self.ctx(),
+                    self.tensor(*ids)?,
+                    bank.codes,
+                    *vocab,
+                    self.tensor(*y)?,
+                ),
                 Some(bank) => {
                     if self.bank_rows(*table).is_none()
                         && self.try_gather_primitive(
