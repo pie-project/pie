@@ -235,6 +235,7 @@ impl ui::Report for CheckedReport {
             ("package", self.0.package.clone()),
             ("base", self.0.base.clone()),
             ("reason", self.0.reason.clone()),
+            ("unchecked", self.0.unchecked.clone()),
         ] {
             if let Some(value) = value {
                 println!("  {label:<10} {value}");
