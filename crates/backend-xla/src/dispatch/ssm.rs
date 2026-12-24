@@ -487,16 +487,12 @@ impl Run<'_> {
                     })
                 }
             }
-            // A conv with each row's own taps: no lowering here reads them.
-            Ssm::CausalConv1d { coeff: Some(_), .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-            }
             Ssm::CausalConv1d {
                 x,
                 weight,
                 bias: None,
                 state,
-                coeff: None,
+                coeff,
                 conv_width,
                 dilation: 1,
                 epilogue: epilogue @ (poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain),
@@ -510,12 +506,14 @@ impl Run<'_> {
                     lower(self.ctx(), |l| {
                         let xv = l.read(self.tensor(*x))?;
                         let w = l.read(self.tensor(*weight))?;
+                        let own = coeff.map(|c| l.read(self.tensor(c))).transpose()?;
                         let bank = l.read(pool.conv_state)?;
                         let slots = l.slots(&pool)?;
                         let (yv, next) = ssm::short_conv(
                             l.f(),
                             xv,
                             w,
+                            own,
                             bank,
                             slots,
                             *conv_width,
@@ -531,6 +529,7 @@ impl Run<'_> {
                     lower(self.ctx(), |l| {
                         let data = l.read(x.data)?;
                         let w = l.read(self.tensor(*weight))?;
+                        let own = coeff.map(|c| l.read(self.tensor(c))).transpose()?;
                         let bank = l.read(pool.conv_state)?;
                         let indptr = l.read(x.indptr)?;
                         let slots = l.slots(&pool)?;
@@ -538,6 +537,7 @@ impl Run<'_> {
                             l.f(),
                             crate::lower::stablehlo::tensor::RaggedTensor { data, indptr },
                             w,
+                            own,
                             bank,
                             slots,
                             *conv_width,

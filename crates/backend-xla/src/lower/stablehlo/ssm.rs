@@ -96,6 +96,27 @@ impl ConvOut {
     }
 }
 
+/// Tap `k`'s weight for each of `t` rows of `c` channels, `[t, c]` f32:
+/// the weight's (`w`, `[c, taps]`), plus where stated the row's own
+/// (`own`, `[t, groups * taps]` f32: a run of `taps` for each of `groups`
+/// equal runs of channels).
+fn tap_weight(f: &mut Func, w: Val, own: Option<Val>, k: i64, t: i64, c: i64) -> Built<Val> {
+    let wk = f.slice_axis(w, 1, k, k + 1)?;
+    let wk = f.reshape(wk, &[c])?;
+    let wk = f.broadcast(wk, &[t, c], &[1])?;
+    let Some(own) = own else {
+        return Ok(wk);
+    };
+    let taps = f.dims(w)[1];
+    let groups = f.dims(own)[1] / taps;
+    let o = f.reshape(own, &[t, groups, taps])?;
+    let o = f.slice_axis(o, 2, k, k + 1)?;
+    let o = f.reshape(o, &[t, groups])?;
+    let o = f.broadcast(o, &[t, groups, c / groups], &[0, 1])?;
+    let o = f.reshape(o, &[t, c])?;
+    f.add(wk, o)
+}
+
 /// The depthwise causal conv over lanes. `x` `[T, C]` and `past`
 /// `[L, hist * C]` (each lane's kept rows, oldest first) in one element, bf16
 /// or f32 (the taps move in it and are weighed in f32), `w` `[C, W]` f32. Returns
@@ -108,6 +129,7 @@ fn conv_lanes(
     f: &mut Func,
     x: Val,
     w: Val,
+    own: Option<Val>,
     past: Val,
     lanes: &Lanes,
     dil: i64,
@@ -127,7 +149,8 @@ fn conv_lanes(
     // A prompt's fire (lanes few beside its rows) takes the one pass; a
     // batch's (a decode lane a row) patches nearly every row either way.
     let reach = (taps - 1) * dil;
-    if narrow && 8 * l * reach <= t {
+    // Its one pass weighs every row by the weight's own taps.
+    if narrow && own.is_none() && 8 * l * reach <= t {
         let y = conv_fixed(f, x, w, p, lanes, dil, out, bias, Elem::Bf16)?;
         let next = kept_rows(f, table, lanes, hist, base)?;
         return Ok((y, next));
@@ -182,9 +205,7 @@ fn conv_lanes(
             f.slice_axis(patched, 0, 0, t)?
         };
         let tap = f.convert(tap, Elem::F32);
-        let wk = f.slice_axis(w, 1, k, k + 1)?;
-        let wk = f.reshape(wk, &[c])?;
-        let wk = f.broadcast(wk, &[t, c], &[1])?;
+        let wk = tap_weight(f, w, own, k, t, c)?;
         let term = f.mul(tap, wk)?;
         acc = Some(match acc {
             None => term,
@@ -365,6 +386,7 @@ fn conv_step(
     x_bf16: Val,
     x: Val,
     w: Val,
+    own: Option<Val>,
     past: Val,
     hist: i64,
     per: i64,
@@ -403,9 +425,7 @@ fn conv_step(
             let s = if blocked { f.reshape(s, &[t, c])? } else { s };
             f.convert(s, Elem::F32)
         };
-        let wk = f.slice_axis(w, 1, k, k + 1)?;
-        let wk = f.reshape(wk, &[c])?;
-        let wk = f.broadcast(wk, &[t, c], &[1])?;
+        let wk = tap_weight(f, w, own, k, t, c)?;
         let term = f.mul(tap, wk)?;
         acc = Some(match acc {
             None => term,
@@ -437,6 +457,7 @@ fn conv(
     x: Operand,
     lanes: LaneTables,
     weight: Operand,
+    own: Option<Operand>,
     bias: Option<Operand>,
     conv_state: Operand,
     conv_width: u32,
@@ -464,6 +485,24 @@ fn conv(
     if bias.is_some_and(|b| b.elements() != u64::from(channels)) {
         return Err(refuse(op, "the conv's bias is not one value per channel"));
     }
+    if let Some(own) = own {
+        expect(op, own, &[Dtype::F32, Dtype::Bf16])?;
+        let groups = own.width / taps;
+        if own.rows != x.rows
+            || groups == 0
+            || !own.width.is_multiple_of(taps)
+            || !channels.is_multiple_of(groups)
+        {
+            return Err(refuse(
+                op,
+                format!(
+                    "a row's own taps, {} rows of {}, are not a run of {taps} for each equal \
+                     run of the {channels} channels of its {} rows",
+                    own.rows, own.width, x.rows
+                ),
+            ));
+        }
+    }
     let hist = u64::from(taps - 1) * u64::from(dil) + 1;
     let per = slot_rows(
         op,
@@ -480,14 +519,17 @@ fn conv(
     let w = weight.f32(f);
     let w = f.reshape(w, &[c, k])?;
     let bias = bias.map(|b| flat_f32(f, b)).transpose()?;
+    let own = own.map(|o| o.f32(f));
     let slab = conv_state.val;
     let lanes = lanes.lanes(f, op, t)?;
     // a slot padded past its stride (a small state) is read at its front
     let exact = per as u64 * u64::from(conv_state.width) == hist * u64::from(channels);
     // A decode over the chunk pool: one Mosaic kernel takes each lane's
-    // window out of the pool, weighs it and lands it rolled.
+    // window out of the pool, weighs it and lands it rolled: by the
+    // weight's taps alone.
     if is_decode
         && exact
+        && own.is_none()
         && let Some((acc, slab)) = conv_step::conv_step(
             f,
             x.val,
@@ -516,6 +558,7 @@ fn conv(
             x.val,
             xv,
             w,
+            own,
             past,
             hist as i64,
             1,
@@ -537,6 +580,7 @@ fn conv(
             f,
             xs,
             w,
+            own,
             past,
             &lanes,
             i64::from(dil),
@@ -568,6 +612,7 @@ pub fn causal_conv1d(
         x,
         LaneTables::Decode { slots },
         weight,
+        None,
         bias,
         conv_state,
         conv_width,
@@ -599,6 +644,7 @@ pub fn causal_conv1d_chunked(
             slots,
         },
         weight,
+        None,
         bias,
         conv_state,
         conv_width,
@@ -628,6 +674,7 @@ pub fn causal_conv1d_committed(
         x,
         LaneTables::Committed { indptr, seat },
         weight,
+        None,
         bias,
         conv_state,
         conv_width,
@@ -639,10 +686,13 @@ pub fn causal_conv1d_committed(
 
 /// `y = conv(state ++ x) + x` (or the conv alone, where not `adds_input`), one row per lane.
 /// Reference: kernels-cuda `ssm::conv1d::short_conv` (`ConvOut::Residual`).
+/// `coeff`, where stated: each row's own taps added to the weight's
+/// (Inkling 2's), `[rows, groups * conv_width]`.
 pub fn short_conv(
     f: &mut Func,
     x: Operand,
     weight: Operand,
+    coeff: Option<Operand>,
     conv_state: Operand,
     slots: Operand,
     conv_width: u32,
@@ -655,6 +705,7 @@ pub fn short_conv(
         x,
         LaneTables::Decode { slots },
         weight,
+        coeff,
         None,
         conv_state,
         conv_width,
@@ -670,6 +721,7 @@ pub fn short_conv_chunked(
     f: &mut Func,
     x: RaggedTensor<Operand>,
     weight: Operand,
+    coeff: Option<Operand>,
     conv_state: Operand,
     slots: Operand,
     conv_width: u32,
@@ -685,6 +737,7 @@ pub fn short_conv_chunked(
             slots,
         },
         weight,
+        coeff,
         None,
         conv_state,
         conv_width,
