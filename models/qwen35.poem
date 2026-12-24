@@ -929,8 +929,10 @@ def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision 
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its vision tower unless
     `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none; its trunk's projections and experts
-    declared at the dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
-    where none; its attentions' K and V cached turned by a Hadamard where
-    `rotate_kv`."""
+    the deployment's where none; its trunk's projections and experts declared
+    at the dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as
+    released where none (its projections, MLPs and routed experts alone, the
+    table and head left wide, where `--precision` lays every group as
+    `precisions(target)` states); its attentions' K and V cached turned by a
+    Hadamard where `rotate_kv`."""
     return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, trunk_dtype = trunk_dtype, rotate_kv = rotate_kv, **overrides), drafters = [drafter] if drafter != None else [])
