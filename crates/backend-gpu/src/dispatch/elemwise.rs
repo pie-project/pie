@@ -493,9 +493,22 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                 )
             }
-            Elemwise::RelativeBucketBias { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Elemwise::RelativeBucketBias {
+                embedding,
+                max_len,
+                num_buckets,
+                max_distance,
+                bidirectional,
+                y,
+            } => crate::kernels_slang::elemwise::posenc::relative_bucket_bias(
+                self.ctx,
+                self.tensor(*embedding),
+                *max_len,
+                *num_buckets,
+                *max_distance,
+                *bidirectional,
+                self.tensor(*y),
+            ),
 
             Elemwise::Rope {
                 q,
