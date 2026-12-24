@@ -622,6 +622,18 @@ fn unread_line(keys: &[String]) -> Option<String> {
     ))
 }
 
+/// A request for more than one of what a route answers one of (`what`, a
+/// clip or a sound) a request is refused by name; `n` 1, or none, passes.
+pub(crate) fn one_asked(n: Option<u32>, what: &str) -> std::result::Result<(), ApiError> {
+    match n {
+        None | Some(1) => Ok(()),
+        Some(n) => Err(video::invalid(
+            format!("`n` {n} is not served: this route answers {what} a request, `n` 1"),
+            "n",
+        )),
+    }
+}
+
 /// The 400 for a guidance asked of a model whose release samples without
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {

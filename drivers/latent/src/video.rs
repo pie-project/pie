@@ -127,6 +127,7 @@ pub fn parse(body: &Value) -> std::result::Result<VideoRequest, ApiError> {
     let prompt = text("prompt")?
         .filter(|p| !p.is_empty())
         .ok_or_else(|| invalid("`prompt` is required", "prompt"))?;
+    crate::one_asked(uint(body, "n")?, "a clip")?;
     let sized = ["size", "width", "height"]
         .iter()
         .any(|key| !matches!(body.get(*key), None | Some(Value::Null)));
@@ -1044,6 +1045,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// One clip a request: `n` 1, or none, passes; more is refused by name.
+    #[test]
+    fn more_than_one_clip_a_request_is_refused_by_name() {
+        for n in [json!(null), json!(1)] {
+            assert!(parse(&json!({"prompt": "x", "n": n})).is_ok(), "{n}");
+        }
+        let why = parse(&json!({"prompt": "x", "n": 2})).unwrap_err();
+        assert_eq!(why.body["error"]["param"], "n");
+    }
 
     #[test]
     fn a_stereo_stream_takes_whole_rows_a_channel_for_the_clips_duration() {
