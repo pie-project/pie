@@ -11124,6 +11124,9 @@ impl<B: Serve> Shell<B> {
                 tokens = tokens.saturating_mul(2);
             }
         }
+        // No fire holds more lanes than the load's cap (a cap of one lane
+        // has no fire of two classes).
+        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize);
         // Where the trace buffers a recurrence, a lane buffering its rows at
         // each power of two of rows: the committed scans bind the rung's
         // recurrent planes, which every speculative fire of the rung binds.
