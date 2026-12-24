@@ -354,11 +354,11 @@ pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Ch
     }
     let all = Channel::seeded([1, height * width * 3], dtype::f32);
     all.set_frames(picture)?;
-    if let (Some(tiling), Some(most)) = (tiling, one_fire)
-        && height * width > most
+    if let Some(tiling) = tiling
+        && (tiling.always || one_fire.is_some_and(|most| height * width > most))
     {
         // Its tile is the largest one fire seats, the release's at least.
-        let tiling = tiling.seated(most / (sc * sc), lh, lw);
+        let tiling = one_fire.map_or(tiling, |most| tiling.seated(most / (sc * sc), lh, lw));
         return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
     }
     let pass = ForwardPass::new();

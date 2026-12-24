@@ -404,7 +404,7 @@ fn too_long(
 /// (`decode_streams`: a stream's name to its row count), in its order:
 /// learned rows each block of its decoder updates, which the program
 /// embeds by id.
-fn stated_decode_streams() -> std::result::Result<Vec<(String, u32)>, String> {
+pub fn stated_decode_streams() -> std::result::Result<Vec<(String, u32)>, String> {
     let meta = inferlet::model::meta_value()?;
     let Some(Value::Object(streams)) = meta.get("latent").and_then(|l| l.get("decode_streams"))
     else {
@@ -1102,7 +1102,8 @@ pub async fn generate(
     // state across the clip's frames, and that state's seat is not yet
     // known to grow with the tile.
     let widest = plan.iter().map(|&(latent, _)| latent).max().unwrap_or(1);
-    let tiling = tiling.filter(|_| one_fire.is_some_and(|most| widest * lh * lw > most));
+    let tiling =
+        tiling.filter(|t| t.always || one_fire.is_some_and(|most| widest * lh * lw > most));
     if let Some(tiling) = tiling {
         if let Some(refused) = crate::decode_refusal(Some(tiling), one_fire, widest, lh * lw) {
             return Err(refused.into());
@@ -1163,6 +1164,10 @@ pub async fn generate(
         left: 0,
         height: lh,
         width: lw,
+        blend_top: 0,
+        blend_left: 0,
+        keep_height: lh * sc,
+        keep_width: lw * sc,
     };
     let j = Channel::new([1], dtype::u32).queued();
     let head = decode(j, &ws, &sets, whole, true, plan[0])?;

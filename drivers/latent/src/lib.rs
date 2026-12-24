@@ -55,6 +55,46 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
+/// A decode pass's `pictures` (tiles of one, or the whole), a group each:
+/// the picture's lane, then a lane for each stream of the rows its decode
+/// appends beside it (`appended`, [`video::decode_streams`]), of its ids
+/// `0..n`, the program embedding them. The lanes a picture takes, `1 +`
+/// the streams'; picture `k`'s first is `k` times that.
+fn decode_lanes(pass: &ForwardPass, appended: &[(String, u32)], pictures: u32) -> Result<u32> {
+    let per = 1 + appended.len() as u32;
+    let (mut ids, mut indptr) = (Vec::new(), vec![0u32]);
+    for k in 0..pictures {
+        let first = k * per;
+        on(pass, first, "vae.decode", "latents")?;
+        if appended.is_empty() {
+            continue;
+        }
+        pass.group(first, k)?;
+        indptr.push(indptr[indptr.len() - 1]);
+        for (i, (name, n)) in appended.iter().enumerate() {
+            let at = first + 1 + i as u32;
+            on(pass, at, "vae.decode", name)?;
+            pass.group(at, k)?;
+            ids.extend(0..*n as i32);
+            indptr.push(indptr[indptr.len() - 1] + n);
+        }
+    }
+    if !appended.is_empty() {
+        pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
+    }
+    Ok(per)
+}
+
+/// A decode pass's state, where a lane of it holds any: a set a lane.
+fn decode_state(pass: &ForwardPass, lanes: u32, stateful: bool) -> Result<Vec<WorkingSet>> {
+    if !stateful {
+        return Ok(Vec::new());
+    }
+    let sets: Vec<WorkingSet> = (0..lanes).map(|_| WorkingSet::new()).collect();
+    pass.state(&sets.iter().collect::<Vec<_>>(), StateGeometry::default())?;
+    Ok(sets)
+}
+
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
 /// their count: one text pass, a lane and group a prompt, each read in
 /// `template` by the tokenizer the model states its `text` reading reads
@@ -1196,11 +1236,11 @@ async fn generate(
     }
     // One seating less than a tile draws only what it decodes whole
     // ([`decode_refusal`], a size's check above).
-    let tiled = tiling.filter(|_| one_fire.is_some_and(|most| n > most));
+    // A tiling that is its decoder's own way of working reads every picture
+    // so, at its release's tile.
+    let tiled = tiling.filter(|t| t.always || one_fire.is_some_and(|most| n > most));
     // Its tile is the largest one fire seats, the release's at least.
-    let tiled = tiled
-        .zip(one_fire)
-        .map(|(tiling, most)| tiling.seated(most, lh, lw));
+    let tiled = tiled.map(|tiling| one_fire.map_or(tiling, |most| tiling.seated(most, lh, lw)));
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -1232,6 +1272,15 @@ async fn generate(
     if colours < 3 {
         return Err(format!("`vae.decode` reads out {colours}-wide pixels, not RGB").into());
     }
+    // The rows the decode appends that the program embeds by id, a lane a
+    // stream beside the picture's in its group.
+    let appended = video::decode_streams(video::stated_decode_streams()?, |name| {
+        lane("vae.decode", name).is_ok()
+    })?;
+    let mut stateful = vae.state;
+    for (name, _) in &appended {
+        stateful |= lane("vae.decode", name)?.state;
+    }
     let mut pngs = Vec::with_capacity(images);
     for &x in &xs {
         if let Some(tiling) = tiled {
@@ -1240,7 +1289,7 @@ async fn generate(
                 &tiling,
                 x,
                 [lh, lw, c],
-                vae.state,
+                (&appended, stateful, one_fire),
                 colours,
                 &mut trace,
             )
@@ -1252,12 +1301,9 @@ async fn generate(
             pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
-        let ws = WorkingSet::new();
         let pass = ForwardPass::new();
-        on(&pass, 0, "vae.decode", "latents")?;
-        if vae.state {
-            pass.state(&[&ws], StateGeometry::default())?;
-        }
+        let lanes = decode_lanes(&pass, &appended, 1)?;
+        let _sets = decode_state(&pass, lanes, stateful)?;
         let frame = Channel::new([lh, lw, c], dtype::f32).queued();
         pass.input(0, "latents", &frame)?;
         pass.prologue(move || {
@@ -1298,14 +1344,16 @@ async fn generate(
 
 /// A picture's latent `x` (`[height, width, channels]` latents) decoded a
 /// tile at a time as the model's meta states its release tiles it
-/// ([`tile`]): each tile a fire of `vae.decode`, read back and blended
-/// into its neighbours, the picture made of the blend.
+/// ([`tile`]): a row of tiles as many a fire of `vae.decode` as the load
+/// seats it (`one_fire`, latents), each beside the rows its decode appends
+/// (`appended`) in its own group, read back and blended into its
+/// neighbours, the picture made of the blend.
 async fn decode_tiled(
     pipe: &Pipeline,
     tiling: &tile::Tiling,
     x: Channel,
     [lh, lw, c]: [u32; 3],
-    stateful: bool,
+    (appended, stateful, one_fire): (&[(String, u32)], bool, Option<u32>),
     colours: u32,
     trace: &mut Option<Trace>,
 ) -> std::result::Result<inferlet::frames::Frames, Failed> {
@@ -1318,55 +1366,77 @@ async fn decode_tiled(
         colours: 3,
         values: vec![0.0; (height * width * 3) as usize],
     };
+    // As many tiles a fire as it seats, beside the rows each appends.
+    let beside: u32 = appended.iter().map(|(_, n)| n).sum();
     let mut above: Option<Vec<tile::Pixels>> = None;
     for row in tiling.tiles(lh, lw) {
         let mut decoded = Vec::with_capacity(row.len());
-        for t in &row {
-            let ws = WorkingSet::new();
+        let each = row.first().map_or(1, |t| t.height * t.width + beside);
+        let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+        for chunk in row.chunks(fits as usize) {
             let pass = ForwardPass::new();
-            on(&pass, 0, "vae.decode", "latents")?;
-            if stateful {
-                pass.state(&[&ws], StateGeometry::default())?;
-            }
-            let (th, tw) = (t.height, t.width);
-            // The tile's cells, by index: a seed the prologue reads.
-            let cells = Channel::from(
-                (t.top..t.top + th)
-                    .flat_map(|y| (t.left..t.left + tw).map(move |x| y * lw + x))
-                    .collect::<Vec<u32>>(),
-            );
-            let part = Channel::new([th, tw, c], dtype::f32).queued();
-            pass.input(0, "latents", &part)?;
-            pass.prologue(move || {
-                part.put(reshape(
-                    gather(reshape(x.read(), [lh * lw, c]), cells.read()),
-                    [th, tw, c],
+            let per = decode_lanes(&pass, appended, chunk.len() as u32)?;
+            let _sets = decode_state(&pass, per * chunk.len() as u32, stateful)?;
+            let mut parts = Vec::with_capacity(chunk.len());
+            let mut outs = Vec::with_capacity(chunk.len());
+            for (k, t) in chunk.iter().enumerate() {
+                let (th, tw) = (t.height, t.width);
+                // The tile's cells, by index: a seed the prologue reads.
+                let cells = Channel::from(
+                    (t.top..t.top + th)
+                        .flat_map(|y| (t.left..t.left + tw).map(move |x| y * lw + x))
+                        .collect::<Vec<u32>>(),
+                );
+                let part = Channel::new([th, tw, c], dtype::f32).queued();
+                pass.input(k as u32 * per, "latents", &part)?;
+                parts.push((part, cells, [th, tw]));
+                outs.push((
+                    k as u32 * per,
+                    th * sc * tw * sc,
+                    Channel::new([th * sc * tw * sc, 3], dtype::f32),
                 ));
+            }
+            let seeds = parts.clone();
+            pass.prologue(move || {
+                for (part, cells, [th, tw]) in &seeds {
+                    part.put(reshape(
+                        gather(reshape(x.read(), [lh * lw, c]), cells.read()),
+                        [*th, *tw, c],
+                    ));
+                }
             });
-            let rows = th * sc * tw * sc;
-            let pixels = Channel::new([rows, 3], dtype::f32);
+            let reads = outs.clone();
+            let taken: Vec<Channel> = parts.iter().map(|(part, _, _)| *part).collect();
             pass.epilogue(move || {
-                part.take();
-                let read = intrinsics::output_rows(0, "pixels", rows);
-                pixels.put(if colours == 3 {
-                    read
-                } else {
-                    transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
-                });
+                for part in &taken {
+                    part.take();
+                }
+                for (lane, rows, pixels) in &reads {
+                    let read = intrinsics::output_rows(*lane, "pixels", *rows);
+                    pixels.put(if colours == 3 {
+                        read
+                    } else {
+                        transpose(gather(transpose(read), Tensor::constant([0u32, 1, 2])))
+                    });
+                }
             });
             pass.submit(pipe)?;
             if let Some(trace) = trace {
                 trace.passes.push("vae.decode".into());
             }
-            decoded.push(tile::Pixels {
-                frames: 1,
-                height: (th * sc) as usize,
-                width: (tw * sc) as usize,
-                colours: 3,
-                values: pixels.take_host::<Vec<f32>>().await?,
-            });
-            pixels.release();
-            cells.release();
+            for ((_, rows, pixels), (_, cells, [th, tw])) in outs.into_iter().zip(parts) {
+                let values = pixels.take_host::<Vec<f32>>().await?;
+                debug_assert_eq!(values.len(), (rows * 3) as usize);
+                decoded.push(tile::Pixels {
+                    frames: 1,
+                    height: (th * sc) as usize,
+                    width: (tw * sc) as usize,
+                    colours: 3,
+                    values,
+                });
+                pixels.release();
+                cells.release();
+            }
         }
         above = Some(tile::blend_row(
             tiling,
@@ -1664,12 +1734,7 @@ mod tests {
     #[test]
     fn a_decode_seating_less_than_a_tile_draws_only_what_it_decodes_whole() {
         // qwen's tile: 16 latents a side (256), at 16 pixels a latent.
-        let qwen = tile::Tiling {
-            tile: 16,
-            stride: 12,
-            blend: 64,
-            scale: 16,
-        };
+        let qwen = tile::Tiling::strided(16, 12, 64, 16);
         let check = |seat: u32| {
             size_refusal(
                 SizeStep { sc: 16, grid: 1 },
