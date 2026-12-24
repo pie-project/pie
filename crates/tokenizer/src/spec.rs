@@ -401,6 +401,43 @@ impl Kind {
         })
     }
 
+    /// The pipeline a SentencePiece BPE vocabulary, which states none, is
+    /// read with: where a marker goes in front of the text is the spec's.
+    pub(crate) fn sentencepiece_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::SentencePieceBpe {
+            replacement,
+            prepend,
+            unk_id,
+            ..
+        } = self
+        else {
+            bail!(
+                "a {source} holds a SentencePiece BPE vocabulary, and the spec states a `{}` \
+                 tokenizer",
+                self.name()
+            );
+        };
+        let dummy_prefix = match prepend {
+            None => bail!(
+                "a {source} does not state where a marker goes before a text, so the spec must \
+                 (`prepend`)"
+            ),
+            Some(Prepend::None) => DummyPrefix::None,
+            Some(Prepend::First) => DummyPrefix::FirstSegment,
+            Some(Prepend::Always) => DummyPrefix::EverySegment,
+        };
+        Ok(Pipeline::ByteFallbackReplace {
+            normalizer_from: " ".to_string(),
+            normalizer_to: replacement.clone(),
+            unk_token_id: Some(*unk_id),
+            strip_decoder_marker: !matches!(dummy_prefix, DummyPrefix::None),
+            dummy_prefix,
+            normalizers: Vec::new(),
+            split_markers: false,
+            split_cjk: false,
+        })
+    }
+
     /// The pipeline a vocabulary list, which states none, is read with:
     /// characters looked up one by one (a list states no merges), after the
     /// split the spec states, if any.
