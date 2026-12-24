@@ -24,6 +24,7 @@ mod an_output_less_run_fences_the_slot_it_read;
 mod common;
 mod common_dit;
 mod common_llm;
+mod independent_hyper_connection_gates_lower;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 
