@@ -1227,7 +1227,30 @@ pub async fn submit_pass_stamped<C: FireContext>(
             && !fire_wide_mask
             && (folds_all || window_only);
         let mut full = req;
-        let keyed = if keyable { keyed_rows(&full) } else { 0 };
+        let held_before = full.lanes[0].kv.held;
+        let lag = crate::inferlet::host::working_set::lag(&pass_lanes.places[0].spans, held_before);
+        let keyed = if keyable { keyed_rows(&full, lag) } else { 0 };
+        // What a picture is, is hashed only for a set that shares.
+        let keyed = match first_media_row(&full) {
+            Some(first)
+                if keyed > 0
+                    && !crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
+                        kv.shares(ws.id)
+                    }) =>
+            {
+                keyed.min(first)
+            }
+            _ => keyed,
+        };
+        let runs: Vec<_> = matched
+            .iter()
+            .filter(|run| run.anchor < keyed)
+            .map(|run| {
+                let lag = run.rows.saturating_sub(run.run.position_span());
+                (run.anchor, run.rows, run.run.name(), lag)
+            })
+            .collect();
+        let named = Rows::holding(&full.lanes[0].tokens[..keyed as usize], lag, &runs);
         // Keyed under the set's domain: its scope's, resolved again now,
         // where it asked to share (`working-set.share`); else its own.
         let mut shares = false;
@@ -1244,12 +1267,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 let (domain, shared, prev) = root.ok().flatten()?;
                 shares = shared;
                 key_domain = Some(domain);
-                Some(crate::store::kv::hash::chain_slots(
-                    &domain,
-                    prev,
-                    start,
-                    &lane.tokens[..keyed as usize],
-                ))
+                Some(named.chain(&domain, prev, start, 0, keyed as usize))
             })
             .flatten();
         // A window's pages are checkpointed like a folded state: a fork
@@ -1382,7 +1400,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 };
                 let cached = held.as_ref().map(super::promote::HeldRun::run);
                 super::promote::supply_async(
-                    ws.engine, &stores, ws.id, &full, slots, attach, folds, page_size, cached,
+                    ws.engine, &stores, ws.id, &full, &named, slots, attach, folds, page_size,
+                    cached,
                 )
                 .await
             }
@@ -1427,6 +1446,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             pass_lanes.cursors[0].lock().unwrap().wrote(mapped);
             let rows = u32::try_from(full.lanes[0].tokens.len()).unwrap_or(u32::MAX);
             full = rows_of_lanes(&full, &[Some((supplied, rows))], true, page_size);
+            if carries_media {
+                apply_piece_media(&mut full, &matched, supplied, rows);
+            }
             for lane in &mut full.lanes {
                 lane.kv.readable = lane.kv.readable.max(mapped);
             }
@@ -1435,6 +1457,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         }
         let pass_matched: Vec<crate::pipeline::media::BoundRun> = matched
             .iter()
+            .filter(|run| run.lane != 0 || run.anchor >= supplied)
             .map(|run| crate::pipeline::media::BoundRun {
                 lane: run.lane,
                 anchor: if run.lane == 0 {
@@ -1446,7 +1469,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 run: Arc::clone(&run.run),
             })
             .collect();
-        let lane0_spans = media_spans_from_matched(&matched, supplied, split_images);
+        let lane0_spans = media_spans_from_matched(&pass_matched, 0, split_images);
         let media_caps = spec
             .as_ref()
             .map_or_else(MediaCutCaps::default, |spec| MediaCutCaps {
@@ -1479,6 +1502,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 held..reach,
                 page_size,
                 keys.len(),
+                |row| {
+                    let base = u64::from(held_before);
+                    let rows = row.saturating_sub(base);
+                    base + named.whole(base, rows, u64::from(page_size.max(1)))
+                },
             ),
             _ => Vec::new(),
         };
@@ -1993,7 +2021,8 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 && decode_envelope.is_some()
                 && !wide
                 && plain
-                && plain_decode(&req, adapted, fire_wide_mask);
+                && plain_decode(&req, adapted, fire_wide_mask)
+                && at_its_slots(&req.lanes[0], lag);
             let mut parts = Vec::with_capacity(group_sets.len());
             for (&group, (lease, kvtxn)) in present.iter().zip(leases.into_iter().zip(kvtxns)) {
                 let (set, (slots, written)) = (&group_sets[group], &spans[group]);
@@ -2060,21 +2089,20 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     record_submit_failure(ctx, &fwd, &pipeline_failure, &reason);
                     return Ok(Err(reason));
                 };
-                // A piece carrying media — or text rows after a media span in
-                // the same pass — is not its tokens' alone.
+                // Rows past what the pass keys are known to no one.
                 let rows = match (&pass_slots, pages) {
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (_, _)
-                        if !req.media.is_empty()
-                            || (carries_media && slots.end > held + u64::from(keyed_after_map)) =>
-                    {
+                    (Some(_), _) if slots.end > held + u64::from(keyed_after_map) => {
                         LogRows::Unknown
                     }
                     (Some(_), _) => LogRows::Known {
                         start: slots.start,
-                        tokens: req.lanes[0].tokens.clone(),
+                        rows: named.cut(
+                            (slots.start - u64::from(held_before)) as usize,
+                            (slots.end - u64::from(held_before)) as usize,
+                        ),
                     },
                     (None, Some(pages)) => LogRows::Reported {
                         tag: report_on(&mut req, 0, &mut tags),

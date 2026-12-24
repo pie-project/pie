@@ -87,9 +87,9 @@ fn an_embedded_session_reads_only_its_tenants_saved_names() -> Result<()> {
     std::fs::write(
         saved.join("manifest.json"),
         serde_json::to_vec(&json!({
-            "version": 2, "name": "saved", "domain": "model", "page_tokens": 16,
+            "version": 3, "name": "saved", "domain": "model", "page_tokens": 16,
             "tokens": 16, "bytes": 0, "page_len": 0, "folded": 0, "prompt_pages": 0,
-            "logged": [], "pages": [], "files": [], "state": null,
+            "logged": {"tokens": [], "segments": []}, "pages": [], "files": [], "state": null,
             "cursor": {"tail": null, "reserved": 0, "written": 0, "readable": 0, "spans": []}
         }))?,
     )?;

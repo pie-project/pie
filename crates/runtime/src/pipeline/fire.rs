@@ -72,6 +72,7 @@ use eta_ir::registry::{GeometryClass, Port, PortMask};
 use crate::pipeline::Pipeline;
 use crate::pipeline::channel::{BoundCells, Channel, ChannelError};
 use crate::pipeline::instance::ForwardPass;
+use crate::store::kv::hash::Rows;
 use crate::store::kv::working_set::{KvFireLease, KvWorkingSet};
 use crate::store::rs::working_set::RsWorkingSet;
 use eta_ir::container::HostRole;
@@ -1022,7 +1023,7 @@ struct LogFire {
 enum LogRows {
     Known {
         start: u64,
-        tokens: Vec<u32>,
+        rows: Rows,
     },
     Reported {
         tag: u64,

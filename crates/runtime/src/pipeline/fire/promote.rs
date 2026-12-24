@@ -271,6 +271,7 @@ pub(super) async fn supply_async(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     attach: Attach,
     folds: u64,
@@ -281,6 +282,7 @@ pub(super) async fn supply_async(
         stores,
         ws,
         full,
+        named,
         slots,
         attach,
         folds,
@@ -296,6 +298,7 @@ async fn supply_async_with_pin<F, Fut>(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     attach: Attach,
     folds: u64,
@@ -308,7 +311,9 @@ where
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     if !matches!(attach, Attach::Checkpoint(_)) {
-        return supply(stores, ws, full, slots, attach, folds, page_size, cached);
+        return supply(
+            stores, ws, full, named, slots, attach, folds, page_size, cached,
+        );
     }
     let Attach::Checkpoint(rs) = attach else {
         unreachable!()
@@ -320,8 +325,11 @@ where
     let held = u64::from(full.lanes[0].kv.held);
     let rows = slots.len() as u64;
     let page = u64::from(page_size.max(1));
-    let limit = (held + rows - 1) / page;
-    let tokens_of = |pages: u64| &full.lanes[0].tokens[..((pages * page) - held) as usize];
+    // What is mapped in ends inside no picture: the pass starts there.
+    let whole =
+        |pages: u64| (held + named.whole(held, (pages * page).saturating_sub(held), page)) / page;
+    let limit = whole((held + rows - 1) / page);
+    let rows_of = |pages: u64| named.cut(0, ((pages * page) - held) as usize);
     let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
     let looked = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
         let keys = match fresh {
@@ -352,7 +360,7 @@ where
             resume_async_with_pin(stores, ws, rs, &keys, &run[..reach], page_size, pin_fn).await;
         if mapped > 0 {
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-                kv.log_rows(ws, 0, tokens_of(mapped))
+                kv.log_rows(ws, 0, &rows_of(mapped))
             });
             if let Err(error) = logged {
                 tracing::debug!(%error, "kv supply: logging what was mapped in");
@@ -450,7 +458,7 @@ where
     }
     let pages = pages as u64;
     let mapped = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-        let mapped = kv.attach_run(ws, run, pages)?;
+        let mapped = kv.attach_run(ws, run, pages, |pages| pages)?;
         if mapped == pages {
             kv.freeze(ws, pages * u64::from(page_size.max(1)))?;
         }
@@ -475,6 +483,7 @@ pub(super) fn supply(
     stores: &crate::store::registry::Stores,
     ws: crate::store::kv::page_table::WorkingSetId,
     full: &crate::engine::FireRequest,
+    named: &Rows,
     slots: &[crate::store::kv::hash::Hash256],
     attach: Attach,
     folds: u64,
@@ -485,8 +494,11 @@ pub(super) fn supply(
     let held = u64::from(full.lanes[0].kv.held);
     let rows = slots.len() as u64;
     let page = u64::from(page_size.max(1));
-    let limit = (held + rows - 1) / page;
-    let tokens_of = |pages: u64| &full.lanes[0].tokens[..((pages * page) - held) as usize];
+    // What is mapped in ends inside no picture: the pass starts there.
+    let whole =
+        |pages: u64| (held + named.whole(held, (pages * page).saturating_sub(held), page)) / page;
+    let limit = whole((held + rows - 1) / page);
+    let rows_of = |pages: u64| named.cut(0, ((pages * page) - held) as usize);
     let fresh = (held == 0).then(|| crate::store::kv::KvStore::fresh_page_keys(slots, page_size));
     let looked = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
         let keys = match fresh {
@@ -506,8 +518,8 @@ pub(super) fn supply(
         let clean = held.is_multiple_of(page) && kv.mapped_len(ws)? == held / page;
         let mapped = match attach {
             Attach::Kv if clean && kv.keeps() => {
-                let mapped = kv.attach_run(ws, &run, limit)?;
-                kv.log_rows(ws, held, tokens_of(held / page + mapped))?;
+                let mapped = kv.attach_run(ws, &run, limit, whole)?;
+                kv.log_rows(ws, held, &rows_of(held / page + mapped))?;
                 mapped
             }
             Attach::Kv if !run.is_empty() => {
@@ -550,7 +562,7 @@ pub(super) fn supply(
         );
         if mapped > 0 {
             let logged = crate::store::registry::with_kv_lock(&stores.kv, "host-other", |kv| {
-                kv.log_rows(ws, 0, tokens_of(mapped))
+                kv.log_rows(ws, 0, &rows_of(mapped))
             });
             if let Err(error) = logged {
                 tracing::debug!(%error, "kv supply: logging what was mapped in");
@@ -865,7 +877,7 @@ pub(crate) fn resume(
         if run.len() as u64 != pages {
             return Ok(0);
         }
-        let mapped = kv.attach_run(ws, &run, pages)?;
+        let mapped = kv.attach_run(ws, &run, pages, |pages| pages)?;
         if mapped == pages {
             kv.freeze(ws, pages * u64::from(page_size.max(1)))?;
         }
