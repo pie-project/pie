@@ -69,14 +69,17 @@ fn bf16_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
         .collect()
 }
 
-/// `model`'s answer to one clip of `x`, its weight `w` where it reads one;
-/// `None` with no device.
-fn fire(
+/// `model`'s answer to one clip of `x`, its weight `w` where it reads one
+/// (`[c_out, c_in, taps]`, the tap of channel `i` weighing
+/// `((o + 2i + tap) % 3) - 1`), or why the fire is refused; `None` with no
+/// device.
+pub(super) fn fire(
     model: &impl ForwardHybrid,
     w: Option<&Weight>,
+    [c_out, c_in, taps]: [usize; 3],
     clip: [u32; 3],
     x: &[f32],
-) -> Option<Vec<f32>> {
+) -> Option<Result<Vec<f32>, String>> {
     let device = crate::gpu::device_boot();
     if Context::bind(&device, backend::ALLOWANCE).is_err() {
         eprintln!("not asked: no device");
@@ -88,14 +91,14 @@ fn fire(
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let container = dir.join("w.zt");
     let mut writer = ztensor::Writer::create(&container).expect("the container opens");
-    let weight = (0..C_OUT * C_IN * TAPS).map(|n| {
-        let (o, i, tap) = (n / (C_IN * TAPS), n / TAPS % C_IN, n % TAPS);
+    let weight = (0..c_out * c_in * taps).map(|n| {
+        let (o, i, tap) = (n / (c_in * taps), n / taps % c_in, n % taps);
         ((o + 2 * i + tap) % 3) as f32 - 1.0
     });
     writer
         .add(
             "w",
-            vec![C_OUT as u64, (C_IN * TAPS) as u64],
+            vec![c_out as u64, (c_in * taps) as u64],
             ztensor::Leaf::BF16,
             &bf16_bytes(weight),
         )
@@ -152,13 +155,13 @@ fn fire(
         payload: &payload,
         input: 0,
     }];
-    let plane = shell.fire_voxels(&lanes, &clips).expect("the model fires");
+    let plane = shell.fire_voxels(&lanes, &clips).map_err(|e| e.to_string());
     drop(shell);
     let _ = std::fs::remove_dir_all(&dir);
     Some(plane)
 }
 
-fn near(got: &[f32], want: impl IntoIterator<Item = f32>) {
+pub(super) fn near(got: &[f32], want: impl IntoIterator<Item = f32>) {
     for (g, w) in got.iter().zip(want) {
         assert!((g - w).abs() <= 0.02 * w.abs().max(1.0), "{got:?}");
     }
@@ -170,9 +173,10 @@ fn a_replicate_padded_conv_answers_what_torch_answers() {
         .conv_taps_major(C_IN as u32, TAPS as u32);
     let voxels = (BOX[0] * BOX[1] * BOX[2]) as usize;
     let x: Vec<f32> = (0..voxels * C_IN).map(|n| (n % 5) as f32 - 2.0).collect();
-    let Some(got) = fire(&Down(w.clone()), Some(&w), BOX, &x) else {
+    let Some(got) = fire(&Down(w.clone()), Some(&w), [C_OUT, C_IN, TAPS], BOX, &x) else {
         return;
     };
+    let got = got.expect("the model fires");
     assert!(got.len() >= CONV.len(), "{got:?}");
     near(&got, CONV);
 }
@@ -188,9 +192,10 @@ fn a_frame_causal_voxel_attention_answers_what_torch_answers() {
             q.into_iter().chain(k).chain(v)
         })
         .collect();
-    let Some(got) = fire(&Causal, None, CLIP, &x) else {
+    let Some(got) = fire(&Causal, None, [C_OUT, C_IN, TAPS], CLIP, &x) else {
         return;
     };
+    let got = got.expect("the model fires");
     assert!(got.len() >= rows * C, "{got:?}");
     near(
         &got,

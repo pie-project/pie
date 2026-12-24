@@ -456,6 +456,8 @@ def _wgpu_conv3d(call, dev):
     causal = 1 if call.attr("causal", False) else 0
     # The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
     replicate = call.attr("replicate", 0)
+    # The axes padded by reflection, the same bits.
+    reflect = call.attr("reflect", 0)
     dt = call.attr("dt", 1)
     dh = call.attr("dh", 1)
     dw = call.attr("dw", 1)
@@ -486,6 +488,7 @@ def _wgpu_conv3d(call, dev):
         i32_val(pw),
         i32_val(causal),
         i32_val(replicate),
+        i32_val(reflect),
         i32_val(clips),
         i32_val(rows_out),
         1 if has_bias else 0,
@@ -529,6 +532,6 @@ kernel(
     stage = "pre",
     ins = ["x", "grid", "w", "bias", "y_grid"],
     outs = ["y"],
-    attrs = ["kt", "kh", "kw", "st", "sh", "sw", "pt", "ph", "pw", "causal", "replicate", "dt", "dh", "dw", "depthwise", "aligned16"],
+    attrs = ["kt", "kh", "kw", "st", "sh", "sw", "pt", "ph", "pw", "causal", "replicate", "reflect", "dt", "dh", "dw", "depthwise", "aligned16"],
     variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_conv3d)],
 )
