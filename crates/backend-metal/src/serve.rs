@@ -2264,6 +2264,17 @@ impl PreparedLoad<'_> {
             .iter()
             .map(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
             .collect();
+        // A held load reads a routed bank it computed where it computed it
+        // (below): the pool is asked no second seat for one.
+        let stay: Vec<bool> = weight_caches
+            .iter()
+            .map(|cache| {
+                boot.residency.weights_held()
+                    && !boot.residency.experts_in_place()
+                    && cache.shape.kind == engine::chunk::WeightKind::Expert
+                    && cache.fileless().is_some()
+            })
+            .collect();
         if let Some(cache) = weight_caches
             .iter()
             .find(|cache| crate::store::streamed::Cache::rings_only(&cache.shape))
@@ -2285,6 +2296,12 @@ impl PreparedLoad<'_> {
             // Rows fitted to the room leave the state its working set beside
             // what no file fills.
             let fitted = (boot.voxels.as_ref()).is_some_and(|ladder| !ladder.class_rows.is_empty());
+            let whole_bytes: u64 = weight_caches
+                .iter()
+                .zip(&stay)
+                .filter(|(cache, stay)| !**stay && cache.fileless().is_some())
+                .map(|(cache, _)| u64::from(cache.shape.count) * cache.shape.slot_bytes)
+                .sum();
             let stands = |paging, layout: &crate::store::layout::Layout| {
                 let held = u32::try_from(whole_bytes.div_ceil(rows.chunk_bytes.max(1)));
                 let held = held
@@ -2297,13 +2314,15 @@ impl PreparedLoad<'_> {
             let whole = |ring: &[bool], layout: &crate::store::layout::Layout| {
                 let kept: Vec<(u32, u32)> = weight_caches
                     .iter()
-                    .zip(ring)
-                    .filter(|(_, ringed)| !**ringed)
+                    .zip(ring.iter().zip(&stay))
+                    .filter(|(_, (ringed, stay))| !**ringed && !**stay)
                     .map(|(cache, _)| (cache.shape.count, cache.shape.per_chunk))
                     .collect();
                 Pools::seats_every_atom(layout, &kept)
             };
-            let mut by_size: Vec<_> = (0..ring.len()).filter(|&at| !ring[at]).collect();
+            let mut by_size: Vec<_> = (0..ring.len())
+                .filter(|&at| !ring[at] && !stay[at])
+                .collect();
             by_size.sort_by_key(|&at| {
                 let cache = &weight_caches[at];
                 let cheaper_whole = cache.shape.preferred_ring_bytes(rows.chunk_bytes).is_none();
