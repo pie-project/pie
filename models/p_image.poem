@@ -5,33 +5,37 @@
 # taps through its text connector, and the AutoencoderKLPH3Image VAE (a 3D
 # ResNet encoder, a ViT decoder). Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
-# under (its pinned sigmas, resampled to the steps asked). Its DiT's and text
-# encoder's projections and table are the group `proj`, held at the
-# deployment's precision; the VAE states its own dtypes. Read from the
+# under (its pinned sigmas, resampled to the steps asked). Its denoiser
+# blocks' attention projections and feed-forwards are the group `blocks`,
+# their modulation `modulation`, its text encoder's layers' projections
+# `text`, the rest of its projections and tables `proj`; the VAE states its
+# own dtypes. Read from the
 # diffusers pipeline (`dit.`, `te.`, `tc.`, `vae.`) or a bare DiT.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", "standardize")
+load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_resnet")
 
-def dit_attention(c):
-    """Multi-head attention with per-head Q/K RMSNorm and 3-axis NeoX RoPE."""
+def dit_attention(c, group = "proj"):
+    """Multi-head attention with per-head Q/K RMSNorm and 3-axis NeoX RoPE, its
+    projections of the group `group`."""
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     rope_dims = [2 * c.rope_freqs, 2 * c.rope_freqs, 2 * c.rope_freqs, 0]
     rotary_dim = 6 * c.rope_freqs
     s = struct(
-        q = linear(c.hidden, c.dim, group = "proj"),
-        k = linear(c.hidden, c.dim, group = "proj"),
-        v = linear(c.hidden, c.dim, group = "proj"),
+        q = linear(c.hidden, c.dim, group = group),
+        k = linear(c.hidden, c.dim, group = group),
+        v = linear(c.hidden, c.dim, group = group),
         q_norm = rmsnorm_head(hd, eps = c.eps),
         k_norm = rmsnorm_head(hd, eps = c.eps),
-        out = linear(c.dim, c.hidden, group = "proj"),
+        out = linear(c.dim, c.hidden, group = group),
     )
 
     def forward(s, x, g, positions):
@@ -55,11 +59,11 @@ def dit_attention(c):
 
     return module(s, forward)
 
-def dit_mlp(hidden, inter):
-    """Fused-input SwiGLU feed-forward network."""
+def dit_mlp(hidden, inter, group = "proj"):
+    """Fused-input SwiGLU feed-forward network of the group `group`."""
     s = struct(
-        fc1 = linear(hidden, 2 * inter, group = "proj"),
-        fc2 = linear(inter, hidden, group = "proj"),
+        fc1 = linear(hidden, 2 * inter, group = group),
+        fc2 = linear(inter, hidden, group = group),
     )
 
     def forward(s, x):
@@ -88,10 +92,10 @@ def denoiser_block(c):
     s = struct(
         norm1 = rmsnorm(h_dim, eps = c.eps),
         norm2 = rmsnorm(h_dim, eps = c.eps),
-        attn = dit_attention(c),
-        mlp = dit_mlp(h_dim, c.inter),
-        adaln_img = linear(c.t_dim, 6 * h_dim, group = "proj", bias = True),
-        adaln_txt = linear(c.t_dim, 6 * h_dim, group = "proj", bias = True),
+        attn = dit_attention(c, group = "blocks"),
+        mlp = dit_mlp(h_dim, c.inter, group = "blocks"),
+        adaln_img = linear(c.t_dim, 6 * h_dim, group = "modulation", bias = True),
+        adaln_txt = linear(c.t_dim, 6 * h_dim, group = "modulation", bias = True),
     )
 
     def forward(s, x, stemb_txt, stemb_img, lanes, joint, positions):
@@ -232,14 +236,14 @@ def te_layer(c, kv):
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(hidden, eps = c.te_eps),
-        q = linear(hidden, q_w, group = "proj"),
-        k = linear(hidden, kv_w, group = "proj"),
-        v = linear(hidden, kv_w, group = "proj"),
-        o = linear(q_w, hidden, group = "proj"),
+        q = linear(hidden, q_w, group = "text"),
+        k = linear(hidden, kv_w, group = "text"),
+        v = linear(hidden, kv_w, group = "text"),
+        o = linear(q_w, hidden, group = "text"),
         q_norm = rmsnorm_head(hd, eps = c.te_eps),
         k_norm = rmsnorm_head(hd, eps = c.te_eps),
         mlp_norm = rmsnorm(hidden, eps = c.te_eps),
-        mlp = swiglu(hidden, c.te_inter, group = "proj"),
+        mlp = swiglu(hidden, c.te_inter, group = "text"),
         kv = state([tokens, 2, c.te_kv_heads, hd], kv),
     )
 
@@ -454,9 +458,22 @@ def p_image(c, kv = dtype.bf16):
         s.dit(reading("denoise"))
         s.vae(dec_arm, reading("vae.encode"), dec_tokens = dec_tokens)
 
+    # Imported to a target, the denoiser blocks' attention projections and
+    # feed-forwards and the Qwen3-VL text encoder's layers' projections are
+    # held at it; the blocks' modulation (which scales and shifts whole
+    # layers) at 8 bits under a narrower target; the token refiner, the
+    # condition and final projections, the input and output projections and
+    # timestep embedder (stated bf16), the text encoder's table and connector,
+    # and the VAE wide. Pruna publishes no quantized export of P-Image-OSS:
+    # the set is ours. Wide, the modulation and the encoder leave a 46 GB
+    # card too little room for the release's 2912² picture.
+    def precisions(target):
+        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
+
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = published(c, {
             # Its release reads the prompt's ids whole, uncut and unpadded,
             # its mask all ones (diffusers@64e6f041 modular_pipelines/
