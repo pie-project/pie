@@ -179,7 +179,11 @@ def denoiser(c):
         txt_in, vid_in = arm.on(text), arm.on(~text)
         lanes = arm.request_of_token()
         given = fact.switch("positions", "given")
-        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 0), 3)
+        # A text row's index lands in the fourth column, past the three kept:
+        # it reads (0, 0, 0) and turns by none, as its release rotates the
+        # picture's rows alone (`query[:, :-text]`, diffusers'
+        # transformer_hunyuan_video.py:84-105).
+        cells, _ = ops.gather.split_cols(ops.conv.cells(arm.token_grid(patch), arm.positions(), 3), 3)
         positions = merge([arm.on(given).input("positions", dtype.f32, "row", 3), cells.on(~given)])
 
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
