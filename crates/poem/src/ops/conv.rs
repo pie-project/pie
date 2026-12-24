@@ -683,6 +683,9 @@ pub fn patchify(x: &Value, grid: &Value, p: [u32; 3], tgrid: &Value) -> Value {
     y
 }
 
+/// `x`'s token rows, a cell of `tgrid` each, as `p` voxels of `grid` each:
+/// the clips' voxels where `p` is the patch `tgrid` cuts them by, and as
+/// many fewer where `grid` is a coarser one (a codec's frames).
 #[must_use]
 pub fn unpatchify(x: &Value, tgrid: &Value, p: [u32; 3], grid: &Value) -> Value {
     assert!(
@@ -699,7 +702,11 @@ pub fn unpatchify(x: &Value, tgrid: &Value, p: [u32; 3], grid: &Value) -> Value 
         x.width()
     );
     let r = x.rec();
-    let y = r.fresh(tensor(Dim::Voxels, x.width() / u64::from(vol), x.dtype()));
+    let rows = match r.token_patch(tgrid.id()) {
+        Some(cut) => scaled(Dim::Voxels, (vol, volume(cut))),
+        None => Dim::Voxels,
+    };
+    let y = r.fresh(tensor(rows, x.width() / u64::from(vol), x.dtype()));
     r.push(
         Conv::Unpatchify {
             x: x.id(),

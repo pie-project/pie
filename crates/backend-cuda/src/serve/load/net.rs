@@ -307,6 +307,10 @@ pub(super) fn lane_carries(
                 let rows = u64::from(rows.get(class.class).copied().unwrap_or(0));
                 carries = carries.min(rows * u64::from(d) / u64::from(n.max(1)));
             }
+            // (an exact count too bounds a lane: no request is past it)
+            if let Some(VoxelNeed::PerLane(whole)) = class.need {
+                carries = carries.min(whole);
+            }
             if let Some(VoxelNeed::PerToken(n, d)) = class.need {
                 carries = carries.min(patches * u64::from(n) / u64::from(d.max(1)));
             }
