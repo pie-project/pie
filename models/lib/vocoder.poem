@@ -5,6 +5,11 @@
 # the head's bins) run on the host, as `inferlet::vocoder` computes them,
 # sized by the model's meta (`source`, `istft`).
 
+def conv1d(k, front, back, dilation = 1):
+    """A conv over time of `k` taps, `front` and `back` frames of zeros
+    around it."""
+    return conv([k, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0], dilation = dilation)
+
 def transpose_reach(kernel, stride, pad):
     """The frames before and after its own a torch
     `ConvTranspose1d(kernel, stride, pad)`'s output frame `q · stride + j`

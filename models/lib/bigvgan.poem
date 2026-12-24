@@ -1,0 +1,126 @@
+# BigVGAN v2's generator under anti-aliased SnakeBeta, over time-major voxel
+# rows (a clip's frames, one row each): its activation upsampled by 2,
+# SnakeBeta, low-passed and halved (`alias_free_activation`'s
+# `Activation1d`; LTX-2's `AntiAliasAct1d`, diffusers
+# pipelines/ltx2/vocoder.py), its residual blocks of them (`AMPBlock1`;
+# LTX-2's `ResBlock`) and the generator of transposed convolutions and
+# blocks they make (LTX-2's `LTX2Vocoder`), and a polyphase upsampler its
+# release resamples a wave by (`UpSample1d`).
+#
+# A filter its release holds once a module (every activation's own copy of
+# one kaiser-sinc low-pass) is held here once a width, read from the first
+# copy (`importers/lib/bigvgan.poem`).
+
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d")
+load("//lib/snake_codec.poem", "snake_log")
+load("//lib/vocoder.poem", "conv1d", "conv_transpose1d")
+
+# The anti-aliased activation's low-pass: 12 taps, upsampled and downsampled
+# by 2 (`AntiAliasAct1d(ratio = 2, kernel_size = 12)`).
+AA_TAPS = 12
+AA_RATIO = 2
+
+def interleaved(phases, grid):
+    """`phases` (each the same frames on `grid`, output frame `q · n + j`
+    the `j`th's frame `q`) as one clip of `n` times the frames."""
+    n = len(phases)
+    ch = phases[0].width
+    x = ops.gather.reshape(ops.gather.concat_cols(phases), [n, ch])
+    x = ops.gather.reshape(ops.gather.transpose(x, [1, 0]), [n * ch])
+    return ops.conv.pixel_shuffle(x, grid, [n, 1, 1])
+
+def polyphase(ch, ratio, taps, reach, dtype = None):
+    """A torch `UpSample1d` by `ratio` (its input padded with its edge frames
+    by `reach`, a transposed convolution of stride `ratio`, scaled by `ratio`
+    and cropped to `ratio` frames an input frame): a depthwise convolution
+    an output phase (`s.phases[j]`, `[ch, taps]`) over the `reach[j]`
+    frames before and after its own, each frame past an end of the clip its
+    edge frame, interleaved and scaled by `ratio`. A phase's taps are its
+    filter's every `ratio`th, laid by its importer."""
+    s = struct(phases = [weight([ch, taps], dtype) for _ in range(ratio)])
+
+    def forward(s, x, grid):
+        ys = []
+        for j in range(ratio):
+            front, back = reach[j]
+            shape = conv([taps, 1, 1], [1, 1, 1], [front, 0, 0], pad_back = [back, 0, 0], time_pad = "replicate", depthwise = True)
+            ys.append(ops.conv.conv3d(x, grid, s.phases[j], None, shape, None)[0])
+        y, g = interleaved(ys, grid)
+        return (ops.elemwise.scale(f32(ratio), y), g)
+
+    return module(s, forward)
+
+def aa_filters(ch):
+    """The anti-aliased activation's filters over `ch` channels: its upsample
+    by 2 (`polyphase`: 6 taps a phase, an even output frame reading the 3
+    frames before its own and the 2 after, an odd one 2 and 3) and its
+    downsample (`s.down`, 12 taps at stride 2, 5 frames before and 6 after),
+    each reading past an end of the clip its edge frame (the release's
+    `F.pad(mode="replicate")`). Called with an activation, it is the
+    activation anti-aliased."""
+    half = AA_TAPS // AA_RATIO
+    s = struct(
+        up = polyphase(ch, AA_RATIO, half, [(half // 2, half // 2 - 1), (half // 2 - 1, half // 2)], dtype.bf16),
+        down = weight([ch, AA_TAPS], dtype.bf16),
+    )
+    down = conv([AA_TAPS, 1, 1], [AA_RATIO, 1, 1], [AA_TAPS // 2 - 1, 0, 0], pad_back = [AA_TAPS // 2, 0, 0], time_pad = "replicate", depthwise = True)
+
+    def forward(s, x, grid, act):
+        y, up = s.up(x, grid)
+        return ops.conv.conv3d(act(y), up, s.down, None, down, None)[0]
+
+    return module(s, forward)
+
+def aa_resblock(ch, kernel, dilations):
+    """BigVGAN's `AMPBlock1` (LTX-2's `ResBlock`): an anti-aliased SnakeBeta,
+    a dilated convolution, another, a plain one, each pair a residual; its
+    activations' filters its generator's, given."""
+    s = struct(
+        acts1 = [snake_log(ch) for _ in dilations],
+        convs1 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+        acts2 = [snake_log(ch) for _ in dilations],
+        convs2 = [conv3d(ch, ch, kernel, dtype.bf16, bias = dtype.f32) for _ in dilations],
+    )
+
+    def forward(s, x, grid, aa):
+        half = (kernel - 1) // 2
+        for i, d in enumerate(dilations):
+            h = s.convs1[i](aa(x, grid, s.acts1[i]), grid, conv1d(kernel, half * d, half * d, d))[0]
+            h = s.convs2[i](aa(h, grid, s.acts2[i]), grid, conv1d(kernel, half, half))[0]
+            x = residual_add(h, x)
+        return x
+
+    return module(s, forward)
+
+def aa_generator(c_in, hidden, c_out, factors, kernels, res_kernels, res_dilations):
+    """BigVGAN v2's generator (LTX-2's `LTX2Vocoder` under `snakebeta`,
+    antialiased, no final activation or bias): a 7-tap convolution in; a
+    transposed convolution each of `factors` (its kernel the one of
+    `kernels` beside it), halving the channels, then the mean of a residual
+    block each of `res_kernels`; an anti-aliased SnakeBeta and a 7-tap
+    convolution out to `c_out` channels. Each width's activations share its
+    filters (`s.filters[i]`, the last also the out activation's)."""
+    widths = [hidden >> (i + 1) for i in range(len(factors))]
+    s = struct(
+        conv_in = conv3d(c_in, hidden, 7, dtype.bf16, bias = dtype.f32),
+        ups = [conv_transpose1d(hidden >> i, widths[i], k, r, (k - r) // 2, dtype.bf16, dtype.f32) for i, (r, k) in enumerate(zip(factors, kernels))],
+        filters = [aa_filters(ch) for ch in widths],
+        resnets = [[aa_resblock(ch, k, d) for k, d in zip(res_kernels, res_dilations)] for ch in widths],
+        act_out = snake_log(widths[-1]),
+        conv_out = conv3d(widths[-1], c_out, 7, dtype.bf16),
+    )
+
+    def forward(s, x, grid):
+        x = s.conv_in(x, grid, conv1d(7, 3, 3))[0]
+        for i in range(len(factors)):
+            x, grid = s.ups[i](x, grid)
+            acc = None
+            for rb in s.resnets[i]:
+                part = rb(x, grid, s.filters[i])
+                acc = part if acc == None else residual_add(part, acc)
+            x = ops.elemwise.scale(f32(1.0 / len(s.resnets[i])), acc)
+        x = s.filters[-1](x, grid, s.act_out)
+        return (s.conv_out(x, grid, conv1d(7, 3, 3))[0], grid)
+
+    return module(s, forward)

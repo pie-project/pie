@@ -9,6 +9,7 @@
 # the group `text`, the rest of its projections and tables the group `proj`;
 # the VAE states its own dtypes.
 
+load("./lib/bigvgan.poem", "aa_generator", "polyphase")
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
@@ -537,6 +538,149 @@ def vae_decoder(c):
 
     return module(s, forward)
 
+def audio_conv(k):
+    """The audio VAE's convolution of `k` x `k` taps over (time, mel bins)
+    (`LTX2AudioCausalConv2d(causality_axis = "height")`): causal in time,
+    `k - 1` frames of zeros before its own, centred across the bins."""
+    return conv([k, k, 1], [1, 1, 1], [0, k // 2, 0], time_pad = "causal zero")
+
+def audio_resnet(c_in, c_out):
+    """The audio VAE's ResNet block (`LTX2AudioResnetBlock` under its pixel
+    norm): an RMS over the channels (unscaled), SiLU and a causal 3 x 3
+    convolution, twice; a 1 x 1 shortcut where the channels change."""
+    eps = 1e-6
+    s = struct(
+        conv1 = conv_3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
+        conv2 = conv_3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
+        nin_shortcut = conv_3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
+    )
+
+    def forward(s, x, g):
+        h = s.conv1(ops.elemwise.silu(rmsnorm_no_scale(x, c_in, eps)), g, audio_conv(3))[0]
+        h = s.conv2(ops.elemwise.silu(rmsnorm_no_scale(h, c_out, eps)), g, audio_conv(3))[0]
+        skip = s.nin_shortcut(x, g, audio_conv(1))[0] if s.nin_shortcut != None else x
+        return ops.elemwise.add(skip, h)
+
+    return module(s, forward)
+
+def audio_upsample(ch):
+    """The audio VAE's upsample (`LTX2AudioUpsample`): each frame and bin
+    twice, nearest, a causal 3 x 3 convolution, its first frame dropped."""
+    s = struct(conv = conv_3d(ch, ch, 9, dtype.bf16, bias = dtype.f32))
+
+    def forward(s, x, g):
+        x, g = ops.conv.upsample_nearest(x, g, [2, 2, 1], False)
+        y, g = s.conv(x, g, audio_conv(3))
+        return ops.conv.pixel_shuffle_trimming(y, g, [1, 1, 1], 1)
+
+    return module(s, forward)
+
+def audio_decoder(c):
+    """LTX-2's audio VAE decoder (`LTX2AudioDecoder`) over a latent's
+    (frames, bins) grid: its mel, each channel's bins a frame, `4 L - 3`
+    frames of `L` (each upsample's first frame dropped). Its levels from the
+    deepest, each `num_res_blocks + 1` blocks, then an upsample but the
+    last's."""
+    a = c.sound
+    widths = [a.vae_ch * m for m in a.vae_mult]
+    levels = list(reversed(range(len(widths))))
+    stages = []
+    c_in = widths[-1]
+    for level in levels:
+        blocks = []
+        for _ in range(a.vae_res_blocks + 1):
+            blocks.append(audio_resnet(c_in, widths[level]))
+            c_in = widths[level]
+        stages.append(struct(block = blocks, upsample = audio_upsample(c_in) if level != 0 else None))
+    s = struct(
+        conv_in = conv_3d(a.latent_channels, widths[-1], 9, dtype.bf16, bias = dtype.f32),
+        mid = [audio_resnet(widths[-1], widths[-1]) for _ in range(2)],
+        up = stages,
+        conv_out = conv_3d(widths[0], a.wave_channels, 9, dtype.bf16, bias = dtype.f32),
+    )
+
+    def forward(s, x, g):
+        x = s.conv_in(x, g, audio_conv(3))[0]
+        for r in s.mid:
+            x = r(x, g)
+        for stage in s.up:
+            for r in stage.block:
+                x = r(x, g)
+            if stage.upsample != None:
+                x, g = stage.upsample(x, g)
+        x = ops.elemwise.silu(rmsnorm_no_scale(x, widths[0], 1e-6))
+        return s.conv_out(x, g, audio_conv(3))
+
+    return module(s, forward)
+
+def mel_stft(c):
+    """The release's causal log-mel of a wave (`MelSTFT`): each channel's
+    STFT a hop (its windowed DFT basis a convolution over the `n_fft - hop`
+    samples of zeros before and the hop's own, bf16 as a convolution reads
+    its rows and as the release holds its basis), then in f32 each bin's
+    magnitude, the mel bank over them, the log of at least `1e-5`; its
+    channels' mels side by side, channel-major (the release's `[C, mel]`
+    flattened). `s.basis` holds each channel's basis on its own diagonal
+    block."""
+    a = c.sound
+    bins = a.n_fft // 2 + 1
+    s = struct(
+        basis = weight([a.wave_channels * 2 * bins, a.wave_channels * a.n_fft], dtype.bf16),
+        mel = linear(bins, a.mel_bins, dtype.f32),
+    )
+    shape = conv([a.n_fft, 1, 1], [a.hop, 1, 1], [a.n_fft - a.hop, 0, 0], time_pad = "causal zero")
+
+    def forward(s, wave, g):
+        spec, g = ops.conv.conv3d(wave.cast(dtype.bf16), g, s.basis, None, shape, None)
+        parts = ops.gather.split_cols(spec, [bins] * (2 * a.wave_channels))
+        mels = []
+        for ch in range(a.wave_channels):
+            re, im = parts[2 * ch].cast(dtype.f32), parts[2 * ch + 1].cast(dtype.f32)
+            mels.append(s.mel((re * re + im * im).sqrt()))
+        mel = ops.gather.concat_cols(mels)
+        return (mel.max(fill_like(mel, 1e-5)).log(), g)
+
+    return module(s, forward)
+
+def sound_decoder(c):
+    """A clip's sound from its audio latents (diffusers@64e6f041
+    pipelines/ltx2/pipeline_ltx2.py:1623-1664): denormalized and unpacked to
+    its `[8, L, 16]` latent (`_unpack_audio_latents`), the audio VAE's mel,
+    the vocoder's wave at 16 kHz (`LTX2VocoderWithBWE.vocoder`), its log-mel
+    (`mel_stft`), the bandwidth extension's residual at 48 kHz over it
+    (`bwe_generator`) beside the wave resampled by 3 (`resampler`), their
+    sum clamped to `[-1, 1]`: `480 (4 L - 3)` samples a channel."""
+    a = c.sound
+    s = struct(
+        latents_mean = weight([c.channels]),
+        latents_std = weight([c.channels]),
+        zero = weight([c.channels]),
+        vae = audio_decoder(c),
+        vocoder = aa_generator(a.wave_channels * a.mel_bins, a.hidden, a.wave_channels, a.factors, a.kernels, a.res_kernels, a.res_dilations),
+        mel_stft = mel_stft(c),
+        bwe = aa_generator(a.wave_channels * a.mel_bins, a.bwe_hidden, a.wave_channels, a.bwe_factors, a.bwe_kernels, a.res_kernels, a.res_dilations),
+        # The release's resampler (`UpSample1d(ratio = 3, window_type =
+        # "hann")`: a Hann-windowed sinc over 7 input frames a side, its
+        # edges replicated), computed, not stored (`persistent = False`).
+        resampler = polyphase(a.wave_channels, a.out_rate // c.audio_rate, 2 * a.hann_width + 1, [(a.hann_width, a.hann_width)] * (a.out_rate // c.audio_rate), dtype.bf16),
+    )
+
+    def forward(s, arm):
+        g = arm.grid()
+        z = copy(arm.input("audio", dtype.bf16, "voxel", c.channels, rows = most(audio_latents_read(c))))
+        z = add_bias(s.latents_mean, standardize(z, s.zero, s.latents_std))
+        z, g = ops.conv.pixel_shuffle(z, g, [1, c.channels // a.latent_channels, 1])
+        mel, g = s.vae(z, g)
+        mel, g = ops.conv.pixel_unshuffle(mel, g, [1, a.mel_bins, 1])
+        wave, g = s.vocoder(mel, g)
+        log_mel, mg = s.mel_stft(wave, g)
+        residual, rg = s.bwe(log_mel.cast(dtype.bf16), mg)
+        skip, _ = s.resampler(wave, g)
+        out = clamp(ops.elemwise.add(residual.cast(dtype.f32), skip.cast(dtype.f32)), -1.0, 1.0)
+        output("wave", out, grid = rg)
+        return out
+
+    return module(s, forward)
 
 # The distilled DiT's own sigmas (diffusers@64e6f041 pipelines/ltx2/utils.py:27,
 # `DISTILLED_SIGMA_VALUES`).
@@ -549,10 +693,11 @@ def ltx2(c, kv = None):
         dit = denoiser(c),
         te = text_encoder(c, kv),
         vae = vae_decoder(c),
+        snd = sound_decoder(c),
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "sound.decode", "schedule"])
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
@@ -570,6 +715,7 @@ def ltx2(c, kv = None):
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"))
+        s.snd(reading("sound.decode").on(fact.switch("stream", "audio")))
 
     # Imported to a target, the blocks' attention projections (query, key,
     # value, output: self, text and audio-video) and feed-forwards are held at
@@ -662,6 +808,37 @@ SIZES = {
         longest_seconds = 20,
         audio_rate = 16000,
         mel_hop = 160,
+        # Its sound's decoders, as diffusers@64e6f041
+        # scripts/convert_ltx2_to_diffusers.py states 2.5's (its
+        # `get_ltx2_audio_vae_config` and `get_ltx2_vocoder_config`, over the
+        # classes' defaults): the audio VAE (`latent_channels` 8, `mel_bins` 64,
+        # `base_channels` 128, `ch_mult` [1, 2, 4], `num_res_blocks` 2,
+        # `output_channels` 2, pixel norms, causal in time, no attention) and
+        # the vocoder with its bandwidth extension (`LTX2VocoderWithBWE`: 16 kHz
+        # to 48 kHz, its STFT 512 samples at a hop of 80 to 64 mel bins).
+        sound = struct(
+            latent_channels = 8,
+            mel_bins = 64,
+            vae_ch = 128,
+            vae_mult = [1, 2, 4],
+            vae_res_blocks = 2,
+            wave_channels = 2,
+            hidden = 1536,
+            factors = [5, 2, 2, 2, 2, 2],
+            kernels = [11, 4, 4, 4, 4, 4],
+            bwe_hidden = 512,
+            bwe_factors = [6, 5, 2, 2, 2],
+            bwe_kernels = [12, 11, 4, 4, 4],
+            res_kernels = [3, 7, 11],
+            res_dilations = [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+            n_fft = 512,
+            hop = 80,
+            out_rate = 48000,
+            # `UpSample1d`'s Hann window: `ceil(6 / 0.99)` input frames a side
+            # (pipelines/ltx2/vocoder.py, `lowpass_filter_width = 6`,
+            # `rolloff = 0.99`).
+            hann_width = 7,
+        ),
         layers = 48,
         vocab = 0,
         heads = 32,
