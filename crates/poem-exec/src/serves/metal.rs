@@ -1,0 +1,207 @@
+//! What a Metal load refuses of a trace before it reads a weight, stated as
+//! data: a host that links no Metal engine (`ztensor check`) asks it what the
+//! engine's own load asks first. The load then asks each op's dispatch too,
+//! and `backend-metal` tests that the two say the same.
+
+use engine::load::{f16_reads_f16, refuse_unserved_products};
+use poem_ir::{
+    ActQuant, Def, Dtype, Elemwise, Linear, Node, Operands as _, Operation, Param, ParamLayout,
+    Trace, Turn, Ty, ValueId,
+};
+
+use super::{Feature, admit as features, unserved};
+use crate::error::KernelError;
+
+/// The features Metal serves.
+const SERVES: &[Feature] = Feature::ALL;
+
+/// `trace` with every routed product that quantizes its activations to e4m3
+/// (a `gran` a scale, as an MXFP4 release serves) running on its bf16
+/// activations instead: Metal has no fp8 matrix path, so it serves them
+/// W4A16, as CUDA does off its fp8 GEMMs (`select_a16`).
+#[must_use]
+pub fn a16(mut trace: Trace) -> Trace {
+    for node in &mut trace.nodes {
+        if let Operation::Linear(Linear::IndexedMatmul {
+            quant,
+            input_scales: None,
+            ..
+        }) = &mut node.op
+            && matches!(quant, Some(ActQuant::E4m3 { .. }))
+        {
+            *quant = None;
+        }
+    }
+    trace
+}
+
+/// Refuses `trace` (as [`a16`] leaves it) where no Metal load of it could
+/// serve every request. It says nothing of memory, or of what only the
+/// weights' bytes tell.
+///
+/// # Errors
+///
+/// What the trace asks that Metal does not serve, by name.
+pub fn admit(trace: &Trace) -> Result<(), String> {
+    refuse_unserved_products("metal", trace, f16_reads_f16).map_err(|why| match why {
+        engine::Error::Load(why) => why,
+        why => why.to_string(),
+    })?;
+    features(trace, SERVES).map_err(|why| why.to_string())?;
+    if let Some(param) = trace.params.iter().find(|p| !stored(p.dtype, &p.layout)) {
+        let held = format!("{:?}", param.dtype).to_lowercase();
+        return Err(format!(
+            "no kernel reads `{}` as it is stored ({held})",
+            param.name
+        ));
+    }
+    let lacks: Vec<(usize, KernelError)> = (trace.nodes.iter().enumerate())
+        .filter_map(|(at, node)| Some((at, lacks(trace, node)?)))
+        .collect();
+    unserved(trace, &lacks).map_or(Ok(()), Err)
+}
+
+/// Whether some kernel reads a weight stored at `dtype` and laid at `layout`.
+fn stored(dtype: Dtype, layout: &ParamLayout) -> bool {
+    let sixteen = matches!(dtype, Dtype::Bf16 | Dtype::F16);
+    match dtype {
+        // Codes under one f32 scale; codes under f16 gains; CUDA's tiles.
+        Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 | Dtype::U4g64tiled => false,
+        _ => sixteen || !matches!(layout, ParamLayout::ConvTapsMajor { .. }),
+    }
+}
+
+/// The codes one of `factors` covers, where `codes` is a routed e4m3 bank
+/// (three axes or more) a kernel reads under them: codes `[.., n, k]` beside
+/// e8m0 exponents `[.., n, k / block]` (MXFP8), or beside f32 factors
+/// `[.., n / 128, k / 128]` (block FP8).
+#[must_use]
+pub fn e4m3_group(codes: &Param, factors: &Param) -> Option<u32> {
+    let ([over @ .., n, k], [scales_over @ .., rows, blocks]) =
+        (&codes.shape[..], &factors.shape[..])
+    else {
+        return None;
+    };
+    let group = k.checked_div(*blocks)?;
+    let paired = match factors.dtype {
+        Dtype::E8m0 => rows == n,
+        Dtype::F32 => group == 128 && *rows == n.div_ceil(128),
+        _ => false,
+    };
+    let routed = codes.dtype == Dtype::E4m3 && !over.is_empty();
+    (routed && paired && over == scales_over && group * blocks == *k)
+        .then(|| u32::try_from(group).ok())?
+}
+
+/// What `node` lacks of Metal's kernels, by the elements of what it reads and
+/// lands.
+#[must_use]
+pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
+    let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+    node.op.inputs(&mut inputs);
+    node.op.outputs(&mut outputs);
+    let param = |v: &ValueId| match trace.values[v.0 as usize].def {
+        Def::Weight(at) => trace.params.get(at as usize),
+        _ => None,
+    };
+    let element = |v: &ValueId| match &trace.values[v.0 as usize].ty {
+        Ty::Tensor { dtype, .. } => Some(*dtype),
+        _ => None,
+    };
+    let weights: Vec<Dtype> = inputs.iter().filter_map(param).map(|p| p.dtype).collect();
+    let rows: Vec<Dtype> = (inputs.iter().filter(|v| param(v).is_none()))
+        .filter_map(element)
+        .collect();
+    let lands = |dtype| outputs.iter().filter_map(element).any(|d| d == dtype);
+    let holds = |any: &[Dtype]| weights.iter().copied().find(|w| any.contains(w));
+
+    let op = node.op.name();
+    let f16 = rows.contains(&Dtype::F16);
+    let no = |dtype| Some(KernelError::DtypeUnsupported { op, dtype });
+    let unread = |held: Dtype| {
+        let detail = format!("its weight is stored as {held:?}");
+        Some(KernelError::Unstamped { op, detail })
+    };
+    match op {
+        "attn.dense"
+        | "attn.mla_absorb_out"
+        | "attn.mla_absorb_q"
+        | "gather.segment_pool"
+        | "gather.split_heads"
+        | "gather.split_qkv_padded"
+        | "linear.matmul_grouped"
+        | "linear.mix_heads"
+        | "linear.moe_route"
+        | "linear.rel_bias"
+        | "linear.weighted_sum"
+            if f16 =>
+        {
+            no(Dtype::F16)
+        }
+        // Its mixes are f32.
+        "linear.weighted_sum" if !rows.contains(&Dtype::F32) => {
+            Some(KernelError::Unsupported { op })
+        }
+        "attn.ragged" if f16 && rows.contains(&Dtype::Bf16) => no(Dtype::Bf16),
+        "elemwise.rope" if f16 => match &node.op {
+            Operation::Elemwise(Elemwise::Rope {
+                freqs: None,
+                turn: Turn::Full { .. } | Turn::Partial { .. } | Turn::Yarn { .. },
+                ..
+            }) => None,
+            _ => no(Dtype::F16),
+        },
+        // Decoded to bf16 at the load, from affine codes alone.
+        "attn.mla_absorb_out" | "attn.mla_absorb_q" => {
+            holds(&[Dtype::Mxfp4, Dtype::Nvfp4, Dtype::Ptq1_0]).and_then(unread)
+        }
+        "gather.embed" => holds(&[
+            Dtype::E4m3,
+            Dtype::Nvfp4,
+            Dtype::Ptq1_0,
+            Dtype::U2g32,
+            Dtype::U2g64,
+            Dtype::U2g128,
+        ])
+        .and_then(unread),
+        "linear.matmul_grouped" => holds(&[Dtype::Ptq1_0]).and_then(unread),
+        "linear.indexed_matmul" if f16 && !weights.is_empty() => no(Dtype::F16),
+        "linear.indexed_matmul" => {
+            // e4m3 codes are read under the factors beside them; a static
+            // input scale is CUDA's.
+            let bare = |codes: &Param| {
+                let named = format!("{}{}", codes.name, poem_ir::SCALES);
+                let factors = trace.params.iter().find(|p| p.name == named);
+                codes.dtype == Dtype::E4m3 && factors.and_then(|f| e4m3_group(codes, f)).is_none()
+            };
+            let bare = inputs.iter().filter_map(param).find(|p| bare(p));
+            match (&node.op, bare) {
+                (
+                    Operation::Linear(Linear::IndexedMatmul {
+                        input_scales: Some(_),
+                        ..
+                    }),
+                    _,
+                ) => Some(KernelError::Unsupported { op }),
+                (_, Some(codes)) => unread(codes.dtype),
+                _ => holds(&[Dtype::Ptq1_0]).and_then(unread),
+            }
+        }
+        "linear.matmul" if weights.len() > 1 => Some(KernelError::Unsupported { op }),
+        "linear.matmul" if f16 && holds(&[Dtype::F16]).is_none() => {
+            weights.first().copied().and_then(no)
+        }
+        "linear.matmul" if f16 && lands(Dtype::F32) => no(Dtype::F32),
+        // A lane's one f32 row multiplies bf16, f32 or decoded affine codes.
+        "linear.matmul" if rows.contains(&Dtype::F32) => holds(&[
+            Dtype::E4m3,
+            Dtype::F16,
+            Dtype::Mxfp4,
+            Dtype::Nvfp4,
+            Dtype::Ptq1_0,
+        ])
+        .and_then(unread),
+        "linear.matmul" => holds(&[Dtype::Mxfp4, Dtype::Nvfp4]).and_then(unread),
+        _ => None,
+    }
+}

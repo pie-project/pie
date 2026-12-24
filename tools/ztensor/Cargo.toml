@@ -19,6 +19,7 @@ clap = { version = "4.6", features = ["derive"] }
 daemon = { path = "../../crates/daemon", default-features = false }
 poem = { package = "pie-poem", path = "../../crates/poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
+poem-exec = { package = "pie-poem-exec", path = "../../crates/poem-exec" }
 poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
 runtime = { path = "../../crates/runtime" }
 serde = { version = "1.0", features = ["derive"] }
@@ -26,11 +27,6 @@ serde_json = "1.0"
 tokenizer = { path = "../../crates/tokenizer" }
 toml = "1.1"
 ztensor = { workspace = true }
-
-# The Metal load's own refusals, which need no device; the crate reads its
-# files through unix calls.
-[target.'cfg(unix)'.dependencies]
-backend-metal = { path = "../../crates/backend-metal" }
 
 [dev-dependencies]
 tempfile = "3"

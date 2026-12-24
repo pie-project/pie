@@ -2,9 +2,13 @@
 //! states the ones it serves, and a load checks its trace against them before anything lands, so
 //! no fire of a trace it cannot run is planned.
 
-use poem_ir::{Attn, Def, Gather, Operands, Operation, RuntimeInput, Trace};
+use std::collections::BTreeSet;
+
+use poem_ir::{Attn, Def, Gather, Guard, Operands, Operation, Request, RuntimeInput, Trace};
 
 use crate::error::KernelError;
+
+pub mod metal;
 
 /// An op or runtime input some backends have no kernel or staging for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,4 +91,56 @@ pub fn admit(trace: &Trace, serves: &[Feature]) -> Result<(), KernelError> {
         });
     }
     Ok(())
+}
+
+/// What the nodes of `lacking` lack of an engine's kernels, by the readings
+/// that reach them; `None` where no request reaches one.
+#[must_use]
+pub fn unserved(trace: &Trace, lacking: &[(usize, KernelError)]) -> Option<String> {
+    let mut lacks: Vec<(&Guard, String)> = Vec::new();
+    for (at, why) in lacking {
+        let lack = (&trace.nodes[*at].guard, why.to_string());
+        if !lacks.contains(&lack) {
+            lacks.push(lack);
+        }
+    }
+    if lacks.is_empty() {
+        return None;
+    }
+    let requests = trace.facts.requests();
+    let of = |requests: &mut dyn Iterator<Item = Request>| -> BTreeSet<&str> {
+        let words: BTreeSet<u64> = requests.map(|r| trace.facts.word(&r)).collect();
+        (lacks.iter())
+            .filter(|(guard, _)| words.iter().any(|&word| guard.holds(word)))
+            .map(|(_, why)| why.as_str())
+            .collect()
+    };
+    let list = |lacks: BTreeSet<&str>| lacks.into_iter().collect::<Vec<_>>().join(", ");
+    let all = of(&mut requests.iter().cloned());
+    if all.is_empty() {
+        return None;
+    }
+    // A switch some of whose values reach none of them tells the readings
+    // apart; one all of whose values do says nothing.
+    let mut named = Vec::new();
+    for switch in &trace.facts.switches {
+        let lacking: Vec<(&String, BTreeSet<&str>)> = (switch.values.iter())
+            .map(|value| {
+                let mut chosen = (requests.iter()).map(|r| r.clone().switched(&switch.name, value));
+                (value, of(&mut chosen))
+            })
+            .filter(|(_, lacks)| !lacks.is_empty())
+            .collect();
+        if lacking.len() < switch.values.len() {
+            named.extend(
+                (lacking.into_iter())
+                    .map(|(value, lacks)| format!("{} `{value}`: {}", switch.name, list(lacks))),
+            );
+        }
+    }
+    Some(if named.is_empty() {
+        list(all)
+    } else {
+        named.join("; ")
+    })
 }

@@ -322,10 +322,12 @@ fn admitted(
         Err(why) => return unsupported(ready, &why.0),
     };
     let unchecked = match platform {
-        #[cfg(unix)]
         Platform::Metal => {
-            if let Err(why) = backend_metal::admit(trace) {
-                return unsupported(ready, &why.to_string());
+            if let Err(why) = poem_exec::metal::admit(&poem_exec::metal::a16(trace)) {
+                return unsupported(
+                    ready,
+                    &format!("this model asks for what no kernel runs: {why}"),
+                );
             }
             "whether it fits in memory, the kernels attention reads its KV cache by, and what \
              only reading the weights tells"
@@ -560,7 +562,6 @@ mod platform_tests {
 
     /// A check refuses what the engine's load does, on a host of any kind, and
     /// a ready one says what is left to the load.
-    #[cfg(unix)]
     #[test]
     fn a_check_refuses_what_a_metal_load_refuses() {
         let asked = |name: &str, platform| {
