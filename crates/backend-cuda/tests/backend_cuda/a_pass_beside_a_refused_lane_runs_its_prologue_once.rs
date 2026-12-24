@@ -4,7 +4,8 @@
 //! a prologue taking a host-written cell takes one. A step whose only lane
 //! is refused holds no prologue back, and the next instance's step runs
 //! its own. A pass whose retry the runtime drops holds back no later pass
-//! of its instance.
+//! of its instance, nor does a step refused before it took the prologues
+//! run ahead for it.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ const SLOTS: u32 = 2;
 /// The host-written channel each prologue takes a cell of.
 const TAKEN: u32 = 0;
 /// Cells published on it ahead of the steps.
-const CELLS: u32 = 4;
+const CELLS: u32 = 8;
 
 /// One attention layer over the embeddings.
 struct Micro;
@@ -325,5 +326,42 @@ fn a_pass_beside_a_refused_lane_runs_its_prologue_once() {
         taken(&mut shell, beside),
         before + 2,
         "the refused step's prologue and the next pass's both run"
+    );
+
+    // Prologues run ahead (`resolve_step_control`) for a step refused
+    // before it took them go with it: the next step runs its own.
+    let before = taken(&mut shell, beside);
+    let ahead = engine::fire::Lane {
+        tokens: vec![7],
+        ..engine::fire::Lane::default()
+    };
+    let attached = Attached {
+        lane: 0,
+        lanes: 1,
+        instance: beside,
+        adapter_only: false,
+    };
+    (shell.resolve_step_control(&[ahead], &[attached], Default::default()))
+        .expect("the prologue runs ahead");
+    let past = Attached {
+        lane: 3,
+        ..attached
+    };
+    let view = StepView {
+        lanes: &[],
+        attachments: &[past],
+        media: &[],
+        voxels: &[],
+        shape: None,
+    };
+    assert!(
+        FrameShell::prepare(&mut shell, view, None).is_err(),
+        "lane 3 of none"
+    );
+    step(&mut shell, &trace, 8, &[(0, beside, false)]).expect("the next step fires");
+    assert_eq!(
+        taken(&mut shell, beside),
+        before + 2,
+        "the prologue run ahead and the next step's both run"
     );
 }

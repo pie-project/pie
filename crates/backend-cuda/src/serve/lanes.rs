@@ -130,12 +130,7 @@ impl Attached {
         &self,
         lanes: impl Fn(u32) -> Option<(u32, &'l [u32], &'l [u32])>,
     ) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for lane in self.span() {
-            lanes(lane).hash(&mut hasher);
-        }
-        hasher.finish()
+        poem_exec::prologue::pass(self.span().filter_map(lanes))
     }
 }
 

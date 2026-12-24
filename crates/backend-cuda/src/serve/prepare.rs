@@ -48,17 +48,27 @@ impl FrameShell for Shell {
         let ahead = self.rs_ahead.clone();
         // Nor does it carry any set's written end.
         let written = self.written.clone();
+        // Its prologues run ahead began it (`resolve_step_control`).
+        if !self.skip_next_prologues {
+            self.prologues.begin();
+        }
         let built = crate::kernels_cuda::tally::counts().built;
         let prepared = self.prepare_step(step);
         self.count_built_in_fire(built);
-        let prologued = std::mem::take(&mut self.prologued);
+        // The prologues run ahead were this step's, refused before it took
+        // them or not: the next step runs its own.
+        self.skip_next_prologues = false;
         if let Err(fault) = &prepared {
             self.rs_ahead = ahead;
             self.written = written;
             // Refused lanes are refused after the prologues ran: the passes
-            // beside them, submitted again, run theirs once.
+            // beside them, submitted again, run theirs once; a prologue that
+            // did not commit runs again.
             if let Some(refused) = fault.refused_lanes() {
-                self.hold_prologues(prologued, &refused);
+                for fault in &self.guest_faults {
+                    self.prologues.faulted(fault.instance);
+                }
+                self.prologues.refused(&refused);
             }
         }
         prepared
@@ -249,22 +259,6 @@ fn readout_extent(rows: u32, bucket: u32, readouts: usize) -> u64 {
     }
     let pad = crate::kernels_cuda::Pad { rows, bucket };
     u64::from(pad.extent(u32::try_from(readouts).unwrap_or(u32::MAX)))
-}
-
-impl Shell {
-    /// Holds the prologue of each pass whose prologue is done for the step
-    /// (`prologued`, [`Shell::prologue`]), committed, and that holds none of
-    /// the `refused` lanes: those passes alone go to the engine again, and
-    /// the next prologue asked runs none of theirs.
-    fn hold_prologues(&mut self, prologued: Vec<(super::Attached, u64)>, refused: &[u32]) {
-        for (attached, pass) in prologued {
-            let faulted =
-                (self.guest_faults.iter()).any(|fault| fault.instance == attached.instance);
-            if !faulted && !refused.iter().any(|lane| attached.span().contains(lane)) {
-                self.held_prologues.push((attached.instance, pass));
-            }
-        }
-    }
 }
 
 impl Shell {
