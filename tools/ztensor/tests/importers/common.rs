@@ -235,7 +235,7 @@ pub fn reads_cut(arch: &str, args: &[&str], release: &Release) {
 
 /// Reads `release` onto the program `models/<arch>` makes of `args` and
 /// asserts every weight it declares, but those of the parts `without`,
-/// lands: the release's tensors read.
+/// lands by a plan an import runs: the release's tensors read.
 fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTreeSet<String> {
     let program = program(arch, args);
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
@@ -260,6 +260,13 @@ fn reads(arch: &str, args: &[&str], release: &Release, without: &[&str]) -> BTre
     let contract = program
         .import_canonical(&source, &knobs, program.importer().as_deref())
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"));
+    let metadata = checkpoint::file::read::parse_metadata(release.path()).expect("it parses");
+    let target = checkpoint::plan::StorageTarget {
+        tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+        ..Default::default()
+    };
+    checkpoint::plan::compile_streaming(&metadata, &contract, target)
+        .unwrap_or_else(|why| panic!("{arch} {args:?}: no import lands the release: {why}"));
     let tensors = contract
         .tensors
         .iter()
