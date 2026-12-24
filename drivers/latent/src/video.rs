@@ -736,10 +736,13 @@ pub fn sample_of(
 /// The rows a stream's latent of a clip of `frames` frames at `fps` takes:
 /// `channels` packed one after another, each `rate` rows a second of the
 /// clip, rounded to the nearest (a stereo latent's two channels each of as
-/// many rows).
+/// many rows). As the releases count them: the clip's seconds times the
+/// rate, a half to the even row (Python's `round`, as LTX-2's
+/// `round(duration_s * audio_latents_per_second)`).
 #[must_use]
 pub fn stream_rows(rate: f64, channels: u32, frames: u32, fps: f32) -> u32 {
-    channels.max(1) * (rate * f64::from(frames) / f64::from(fps)).round() as u32
+    let seconds = f64::from(frames) / f64::from(fps);
+    channels.max(1) * (seconds * rate).round_ties_even() as u32
 }
 
 /// [`stream_rows`] as the model's latent states them for `stream`: its
@@ -1286,6 +1289,13 @@ mod tests {
         assert_eq!(stream_rows(40.0, 2, 56, 24.0), 186);
         assert_eq!(stream_rows(40.0, 0, 56, 24.0), 93, "one channel by default");
         assert_eq!(stream_rows(40.0, 2, 9, 24.0), 30);
+        // LTX-2: 25 latents a second at 24 fps; 9 frames are 9.375, 9.
+        assert_eq!(stream_rows(25.0, 1, 9, 24.0), 9);
+        assert_eq!(stream_rows(25.0, 1, 17, 24.0), 18);
+        // At a half, the even row, as the release's `round` takes it: 9
+        // frames at 10 fps are 22.5 latents, 22 (not 23).
+        assert_eq!(stream_rows(25.0, 1, 9, 10.0), 22);
+        assert_eq!(stream_rows(25.0, 1, 7, 10.0), 18, "17.5 is 18");
     }
 
     #[test]

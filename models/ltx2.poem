@@ -348,9 +348,11 @@ def denoiser(c):
         prompt_a, _ = s.audio_prompt(sinusoid(actx.input("timestep", dtype.f32, "lane", 1), 256, 10000.0, True, 1.0))
 
         v_lat = vid.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(latents_read(c)))
-        a_lat = aud.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(audio_latents_read(c)))
+        # The sound's latent is rows of its own, as many as its clip's
+        # duration takes (`latent.stream_rates`), not cells of the clip's grid.
+        a_lat = aud.input("audio", dtype.bf16, "row", c.channels, rows = audio_latents_read(c))
         xv = s.video.patchify(ops.conv.patchify(v_lat, vid.grid(), patch, vid.token_grid(patch)))
-        xa = s.audio.patchify(ops.conv.patchify(a_lat, aud.grid(), patch, aud.token_grid(patch)))
+        xa = s.audio.patchify(a_lat)
 
         ctx_rows = s.video_conn(ctx, s.minus_half_pi, s.one)
         actx_rows = s.audio_conn(actx, s.minus_half_pi, s.one)
@@ -363,11 +365,9 @@ def denoiser(c):
 
         vv = s.video.proj_out(modulate(layernorm_no_scale(xv, eps), mods_v.head, vg.lanes, "scale_shift"))
         va = s.audio.proj_out(modulate(layernorm_no_scale(xa, eps), mods_a.head, ag.lanes, "scale_shift"))
-        velocity = merge([
-            ops.conv.unpatchify(vv, vid.token_grid(patch), patch, vid.grid()),
-            ops.conv.unpatchify(va, aud.token_grid(patch), patch, aud.grid()),
-        ])
+        velocity = ops.conv.unpatchify(vv, vid.token_grid(patch), patch, vid.grid())
         output("velocity", velocity)
+        output("audio.velocity", va)
         return velocity
 
     return module(s, forward)
@@ -610,6 +610,13 @@ def ltx2(c, kv = None):
                 "spatial_compression": 32,
                 "temporal_compression": 8,
                 "first_frames": 1,
+                # Its clip plays at 24 a second (pipeline_ltx2.py `frame_rate:
+                # float = 24.0`); its sound is as many latent rows a second as
+                # its audio VAE's 16 kHz over a mel hop of 160, four hops a
+                # row, makes: 25 (`audio_num_frames = round(duration_s *
+                # audio_latents_per_second)`).
+                "fps": 24,
+                "stream_rates": {"audio": c.audio_rate / (c.mel_hop * 4)},
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1; `none`: its
                 # release samples unguided)
