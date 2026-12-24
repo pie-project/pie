@@ -11098,11 +11098,20 @@ impl<B: Serve> Shell<B> {
                     if let Some(filler) = behind
                         && fits >= ahead
                     {
-                        shapes.push(
-                            std::iter::once((filler, 1))
+                        // Fewer of the class's lanes where the filler's
+                        // carries an image or a clip their seats are full of:
+                        // the widest fire behind it a load takes.
+                        let mut ahead = ahead;
+                        let mut shape: Vec<(usize, u32)> = std::iter::once((filler, 1))
+                            .chain(lay(fits, ahead))
+                            .collect();
+                        while ahead > 1 && !self.media_fit(&shape) {
+                            ahead -= 1;
+                            shape = std::iter::once((filler, 1))
                                 .chain(lay(fits, ahead))
-                                .collect(),
-                        );
+                                .collect();
+                        }
+                        shapes.push(shape);
                     }
                     rows = rows.saturating_mul(2);
                 }
@@ -11125,8 +11134,10 @@ impl<B: Serve> Shell<B> {
             }
         }
         // No fire holds more lanes than the load's cap (a cap of one lane
-        // has no fire of two classes).
-        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize);
+        // has no fire of two classes), nor more images or clips than the
+        // artifact was baked for (a class's lane behind another's that
+        // carries them too).
+        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize && self.media_fit(lanes));
         // Where the trace buffers a recurrence, a lane buffering its rows at
         // each power of two of rows: the committed scans bind the rung's
         // recurrent planes, which every speculative fire of the rung binds.
@@ -12053,6 +12064,22 @@ impl<B: Serve> Shell<B> {
             (a, b) => a.or(b)?,
         };
         Some(u32::try_from(most).unwrap_or(u32::MAX).max(1))
+    }
+
+    /// Whether a walk's fire of `lanes` holds no more images and no more
+    /// clips than the load's seats take.
+    fn media_fit(&self, lanes: &[(usize, u32)]) -> bool {
+        let carrying = |axis: poem_ir::RowAxis| {
+            lanes
+                .iter()
+                .filter(|&&(class, _)| self.class_runs(class, axis))
+                .count() as u64
+        };
+        self.patch_seat
+            .is_none_or(|seat| carrying(poem_ir::RowAxis::Patches) <= seat.images)
+            && self
+                .voxel_seat
+                .is_none_or(|seat| carrying(poem_ir::RowAxis::Voxels) <= seat.clips)
     }
 
     /// Whether a lane of `class` runs a region of `axis`.
