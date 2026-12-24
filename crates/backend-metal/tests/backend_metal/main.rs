@@ -31,6 +31,7 @@ mod a_carried_convolution_answers_the_whole_clips;
 mod a_catalog_load_times_no_dense_curve;
 mod a_channel_attention_answers_its_host_reference;
 mod a_convolution_answers_its_host_reference;
+mod a_fire_of_several_lanes_meets_only_built_kernels;
 mod a_grid_tap_answers_the_host_reference;
 mod a_picture_reads_on_to_its_ceiling;
 mod a_prompt_scan_lands_its_snapshots;

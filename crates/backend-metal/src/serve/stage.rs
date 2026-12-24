@@ -4026,7 +4026,8 @@ impl Shell {
             let to = n.map_or(*folded, |n| {
                 folded.saturating_add(n).min(first.saturating_add(row.rows))
             });
-            if beam_fold_to.is_none() && to > *folded {
+            // A walked fire freezes nothing: its lanes name one record.
+            if beam_fold_to.is_none() && to > *folded && !self.warming {
                 self.frozen_ahead.insert(key, to);
             }
         }
