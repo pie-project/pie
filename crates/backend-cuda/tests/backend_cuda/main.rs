@@ -4,6 +4,7 @@ pub use common::POOL;
 
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_merge_arm_computed_over_every_row_keeps_to_its_own;
+mod a_narrow_head_attends_at_its_own_width;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
 mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
 #[cfg(feature = "cuda")]
