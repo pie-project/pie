@@ -119,9 +119,7 @@ mod tests {
         for row in
             poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS))
         {
-            let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
-                continue;
-            };
+            let trace = row.trace(poem_ir::Platform::Metal);
             let covered = poem_compiler::fuse::select::annotate_specs(
                 trace,
                 &catalog,

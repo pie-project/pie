@@ -5303,7 +5303,7 @@ mod main_seat_tests {
                     &budgets,
                     &poem_compiler::DeviceProfile::default(),
                 )
-                .ok()?;
+                .unwrap_or_else(|why| panic!("{} does not compile: {why}", row.name));
                 let classes = poem_exec::feeds::lane_classes(trace, &plan, &[]);
                 let text = denoiser_text(trace, &plan, &classes);
                 let needs = poem_exec::feeds::voxel_needs(trace, &plan);

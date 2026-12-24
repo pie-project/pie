@@ -666,9 +666,7 @@ mod tests {
         let mut total_covers = 0usize;
         let mut seen_symbols = BTreeSet::new();
         for row in smallest_by_pkg.into_values() {
-            let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
+            let base = row.trace(poem_ir::Platform::Cuda);
             let fused_a =
                 crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
             let fused_b = crate::fuse::select::annotate_specs(base, &all_cat, &BTreeMap::new());
@@ -728,9 +726,7 @@ mod tests {
         let profile = crate::DeviceProfile::default();
         let mut compiled_count = 0usize;
         for row in smallest_by_pkg.into_values() {
-            let Ok(mut trace) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
+            let mut trace = row.trace(poem_ir::Platform::Cuda);
             let _ = crate::regime::desugar_with_defaults(&mut trace, &[]).expect("desugar");
             let trace = crate::fuse::select::annotate_specs(trace, &empty, &BTreeMap::new());
             assert!(
@@ -3739,9 +3735,7 @@ kernel(
                 else {
                     continue;
                 };
-                let Ok(traced) = d.try_trace(*platform) else {
-                    continue;
-                };
+                let traced = d.trace(*platform);
                 let annotated = crate::fuse::select::annotate_specs(
                     traced,
                     &catalog,

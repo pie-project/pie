@@ -1,4 +1,4 @@
-use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, VoxelLadder, compile_axes};
 use poem_exec::feeds::{VoxelNeed, voxel_needs};
 
 /// Each voxel class of `name` by its input, with what a fire of it reads.
@@ -7,7 +7,9 @@ fn needs(name: &str) -> Vec<(String, Option<VoxelNeed>)> {
         .or_else(|| poem_compiler::catalog::parse(name))
         .unwrap_or_else(|| panic!("no program serves `{name}`"))
         .trace(poem_ir::Platform::Cuda);
-    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let budgets = Budgets::of(Budget::new(4, 4096))
+        .with_patches(PatchLadder::new(4096, 4))
+        .with_voxels(VoxelLadder::new(65536, 4));
     let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
         .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
     voxel_needs(&trace, &compiled)
@@ -279,7 +281,9 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
             found.push(format!("{name}: its voxel inputs {silent:?} state nothing"));
         }
     }
-    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let budgets = Budgets::of(Budget::new(4, 4096))
+        .with_patches(PatchLadder::new(4096, 4))
+        .with_voxels(VoxelLadder::new(65536, 4));
     let compiled = match compile_axes(trace, &budgets, &DeviceProfile::default()) {
         Ok(compiled) => compiled,
         Err(why) => {
