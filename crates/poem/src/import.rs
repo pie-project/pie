@@ -1469,6 +1469,9 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
         stored_shape(src, &name).as_deref(),
         &stored,
     );
+    if let Some(gains) = offset_gains(&name, &stored, &shape, &encoding) {
+        return widened(src, name, shape, bands, encoding, gains);
+    }
     let expr = ladder(&name, read, &stored, &encoding)?;
     tensors.push(match &encoding {
         Encoding::Raw(_) => {
@@ -1508,6 +1511,60 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
     }
     Ok(tensors)
 }
+/// How the offset-binary codes `name` is stored as (i4g32, i8g32) pair with
+/// their gains, where it is read at the float `want`.
+fn offset_gains(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Option<Scales> {
+    let Encoding::Quant(spec) = stored else {
+        return None;
+    };
+    let offset = matches!(spec.scheme, QuantScheme::Int4B8 | QuantScheme::Int8B128);
+    (offset && matches!(want, Encoding::Raw(_)) && !shape.is_empty()).then(|| Scales {
+        of: name.to_string(),
+        granularity: QuantGranularity::PerGroup,
+        group_size: spec.normalized_group_size(),
+        channel_axis: shape.len() as u32 - 1,
+        form: ScaleForm::F16Gains,
+    })
+}
+
+/// The offset-binary codes `name` read at the float `want`: each code under
+/// its group's gain.
+fn widened(
+    src: &ztensor::Source,
+    name: String,
+    shape: Vec<i64>,
+    bands: Option<Bands>,
+    want: Encoding,
+    gains: Scales,
+) -> Result<Vec<TensorContract>, Error> {
+    let stored = stored_encoding(src, &name)?;
+    let held = stored_shape(src, &name);
+    let codes = padded(&name, bands.as_ref(), &shape, held.as_deref(), &stored);
+    let [codes_at, gains_at] = ["codes", "gains"].map(|part| format!("{name}.{part}"));
+    let mut out = interned(src, &name, &shape, bands, gains)?;
+    for plane in &mut out {
+        plane.name.clone_from(&gains_at);
+        plane.scales = None;
+        plane.visibility = checkpoint::types::Visibility::Internal;
+    }
+    out.push(TensorContract::inferred(codes_at.clone(), codes, stored).internal());
+    let values = Expr::out(codes_at).scale_per_block(Expr::out(gains_at));
+    let bf16 = Encoding::Raw(DType::Bf16);
+    if want == bf16 {
+        out.push(TensorContract::new(name, values, shape, bf16));
+        return Ok(out);
+    }
+    let landed = format!("{name}.values");
+    out.push(TensorContract::new(landed.clone(), values, shape.clone(), bf16).internal());
+    out.push(TensorContract::new(
+        name,
+        Expr::out(landed).cast(want.clone()),
+        shape,
+        want,
+    ));
+    Ok(out)
+}
+
 /// The encoding `w` is declared at, which names one stored plane: a weight
 /// whose codes and scales are planes of their own (scaled fp8) is read from
 /// a checkpoint storing them, and is refused by name where it would be
