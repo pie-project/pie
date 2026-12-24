@@ -4,7 +4,92 @@
 
 load("./lib/codec.poem", "told")
 load("../models/ltx2.poem", "config")
-load("./lib/staged.poem", "via")
+load("./lib/bigvgan.poem", "read_aa_generator")
+load("./lib/staged.poem", staged = "reads")
+
+F32 = raw(dtype.f32)
+
+# The release's 16 kHz to 48 kHz resampler's taps (`UpSample1d(ratio = 3,
+# window_type = "hann")`, diffusers pipelines/ltx2/vocoder.py): computed by
+# its constructor, not stored (`persistent = False`). Its 43-tap
+# Hann-windowed sinc, phase `j`'s tap `m` its tap `j + 42 - 3 m` (zero past
+# it), as `UpSample1d.__init__` computes it in f32.
+HANN_PHASES = [6.317704838527362e-18, -8.175343282346148e-07, 0.00024459161795675755, -0.0008614701218903065, 0.00169034069404006, -0.0025134081952273846, 0.003113865852355957, 0.33000001311302185, 0.003113865852355957, -0.0025134081952273846, 0.00169034069404006, -0.0008614701218903065, 0.00024459161795675755, -8.175343282346148e-07, 6.317704838527362e-18, 0.0, 2.4011067948944266e-17, -0.000538223481271416, 0.003625261364504695, -0.010861667804419994, 0.02545188181102276, -0.05947992578148842, 0.27194273471832275, 0.1353459507226944, -0.0467810295522213, 0.021374011412262917, -0.008977459743618965, 0.002641296247020364, -0.0001830169785534963, 2.8921149199332484e-17, 0.0, 2.8921129346997783e-17, -0.0001830169785534963, 0.002641296247020364, -0.008977455087006092, 0.021373985335230827, -0.04678097739815712, 0.1353459507226944, 0.27194273471832275, -0.059479955583810806, 0.02545190043747425, -0.010861669667065144, 0.003625261364504695, -0.0005382237141020596, 2.4011067948944266e-17]
+
+
+def zero_row(reads, w):
+    if reads.probing:
+        return
+    want = encoding(w.dtype)
+    if want.raw == None:
+        fail("`{}`: declared {}; a stated zero row wants a raw dtype".format(w.name, want))
+    reads.push(tensor(w.name, fill(0.0, w.shape, raw(want.raw)), want, shape = w.shape))
+
+def read_vae_conv(reads, cv, stem, rows = None):
+    name = stem + ".conv.weight"
+    held = stored(name)
+    bias = stem + ".conv.bias"
+    if rows != None:
+        reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
+        reads.read_over(cv.bias, bias, lambda e: e.gather(0, rows))
+    else:
+        reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
+        reads.read(cv.bias, bias)
+
+def read_sound(reads, b, d, c):
+    """The sound decoder `d` (`models/ltx2.poem`'s `sound_decoder`, of
+    dimensions `c`) from the release's audio VAE (`avae.`) and vocoder
+    (`voc.`)."""
+    a = c.sound
+    reads.read(d.latents_mean, "avae.latents_mean")
+    reads.read(d.latents_std, "avae.latents_std")
+    zero_row(reads, d.zero)
+
+    v = d.vae
+    at = lambda tail: "avae.decoder." + tail
+
+    def read_resnet(r, stem):
+        read_vae_conv(reads, r.conv1, stem + ".conv1")
+        read_vae_conv(reads, r.conv2, stem + ".conv2")
+        if r.nin_shortcut != None:
+            read_vae_conv(reads, r.nin_shortcut, stem + ".nin_shortcut")
+
+    read_vae_conv(reads, v.conv_in, at("conv_in"))
+    read_resnet(v.mid[0], at("mid.block_1"))
+    read_resnet(v.mid[1], at("mid.block_2"))
+    # Its stages from the deepest level, as the model runs them.
+    levels = list(reversed(range(len(a.vae_mult))))
+    for stage, level in zip(v.up, levels):
+        for j, r in enumerate(stage.block):
+            read_resnet(r, at("up.{}.block.{}".format(level, j)))
+        if stage.upsample != None:
+            read_vae_conv(reads, stage.upsample.conv, at("up.{}.upsample.conv".format(level)))
+    read_vae_conv(reads, v.conv_out, at("conv_out"))
+
+    read_aa_generator(reads, b, d.vocoder, "voc.vocoder", a.hidden, a.factors, a.kernels, a.res_kernels)
+    read_aa_generator(reads, b, d.bwe, "voc.bwe_generator", a.bwe_hidden, a.bwe_factors, a.bwe_kernels, a.res_kernels)
+
+    # Each channel's DFT basis on its own diagonal block of the STFT's
+    # kernel, as stored (bf16 in the release, the kernel's dtype).
+    basis = "voc.mel_stft.stft_fn.forward_basis"
+    bins2 = a.n_fft + 2
+    held = stored(basis)
+    own = src(basis).transmute([bins2, a.n_fft], held)
+    rows = []
+    for ch in range(a.wave_channels):
+        rows.append(concat(1, [own if k == ch else fill(0.0, [bins2, a.n_fft], raw(held.raw)) for k in range(a.wave_channels)]))
+    reads.read_expr(d.mel_stft.basis, concat(0, rows), names = basis)
+    reads.read(d.mel_stft.mel, "voc.mel_stft.mel_basis")
+
+    ratio = a.out_rate // c.audio_rate
+    taps = 2 * a.hann_width + 1
+    for j, w in enumerate(d.resampler.phases):
+        phase = HANN_PHASES[j * taps:(j + 1) * taps]
+        if not reads.probing:
+            # (stated at the weight's dtype, as `UpSample1d.forward` casts it)
+            reads.read_expr(w, constant(w.name, phase * a.wave_channels, [a.wave_channels, taps], w.dtype))
+        else:
+            reads.note(w, [])
 
 def checkpoints_of(c):
     dim = c.heads * c.head_dim
@@ -36,14 +121,6 @@ def checkpoints_of(c):
         held = stored(name)
         reads.read_expr(w, src(name).slice(0, start, length).transmute(w.shape, held), names = name)
 
-    def zero_row(reads, w):
-        if reads.probing:
-            return
-        want = encoding(w.dtype)
-        if want.raw == None:
-            fail("`{}`: declared {}; a stated zero row wants a raw dtype".format(w.name, want))
-        reads.push(tensor(w.name, fill(0.0, w.shape, raw(want.raw)), want, shape = w.shape))
-
     def conv_out_rows():
         p = 4
         rows = []
@@ -52,17 +129,6 @@ def checkpoints_of(c):
                 for pw in range(p):
                     rows.append(ch * p * p + pw * p + ph)
         return rows
-
-    def read_vae_conv(reads, cv, stem, rows = None):
-        name = stem + ".conv.weight"
-        held = stored(name)
-        bias = stem + ".conv.bias"
-        if rows != None:
-            reads.read_over(cv.w, name, lambda e: e.gather(0, rows).transmute(cv.w.shape, held))
-            reads.read_over(cv.bias, bias, lambda e: e.gather(0, rows))
-        else:
-            reads.read_over(cv.w, name, lambda e: e.transmute(cv.w.shape, held))
-            reads.read(cv.bias, bias)
 
     def read_vae_resnet(reads, r, stem):
         read_vae_conv(reads, r.conv1, stem + ".conv1")
@@ -189,15 +255,16 @@ def checkpoints_of(c):
             reads.read_expr(p.w, src(stem + ".weight").gather(1, cols), names = stem + ".weight")
             reads.read(p.bias, stem + ".bias")
 
-    def read(reads, m):
+    def read(reads, m, b):
         read_dit(reads, m.dit)
         read_text_encoder(reads, m.te)
         read_vae(reads, m.vae)
+        read_sound(reads, b, m.snd, c)
 
     return [
         # Its audio stream's attention to the video's: any pipeline holds
         # tensors under `dit.`.
-        checkpoint("hf", told = told, recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = via(read)),
+        checkpoint("hf", told = told, recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = lambda b, m: read(staged(b), m, b)),
     ]
 
 def checkpoints(b, s, m):
