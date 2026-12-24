@@ -44,6 +44,10 @@ pub fn forced(req: &ChatRequest) -> Result<Option<Forced>, String> {
     }))
 }
 
+/// The schema of `json_object`: any object, where the host's own JSON grammar
+/// takes any value.
+const ANY_OBJECT: &str = r#"{"type": "object", "additionalProperties": true}"#;
+
 /// What a `response_format` holds the answer to.
 pub enum Format<'a> {
     /// Nothing: the answer is free.
@@ -62,12 +66,13 @@ pub fn format(req: &ChatRequest) -> Result<Format<'_>, String> {
             tag.validate()?;
             Format::Tag(tag)
         }
-        ResponseFormat::JsonObject => Format::Document(Grammar::json()),
-        ResponseFormat::JsonSchema(schema) => Format::Document(
-            Grammar::from_json_schema(schema)
-                .map_err(|e| format!("response_format schema: {e:?}"))?,
-        ),
+        ResponseFormat::JsonObject => Format::Document(schema(ANY_OBJECT)?),
+        ResponseFormat::JsonSchema(stated) => Format::Document(schema(stated)?),
     })
+}
+
+fn schema(schema: &str) -> Result<Grammar, String> {
+    Grammar::from_json_schema(schema).map_err(|e| format!("response_format schema: {e:?}"))
 }
 
 /// A structural tag's guide, each document able to end at `ends`.
@@ -135,5 +140,36 @@ mod tests {
     fn a_text_format_holds_nothing() {
         let req = ChatRequest::new(Vec::new());
         assert!(matches!(format(&req), Ok(Format::Text)));
+    }
+
+    #[test]
+    fn a_json_object_is_any_object_and_nothing_else() {
+        let bytes = std::sync::Arc::new(tokenizer::Tokenizer::from_vocab(&[]));
+        let object = grammar::compiler::GrammarCompiler::new(bytes)
+            .compile_json_schema(ANY_OBJECT, &Default::default())
+            .unwrap();
+        let admits = |text: &str| {
+            let mut m = grammar::matcher::GrammarMatcher::with_compiled(object.clone(), vec![], 0);
+            m.accept_string(text) && m.can_terminate()
+        };
+        for text in [
+            "{}",
+            r#"{"a": "b"}"#,
+            "{\n  \"a\": [1, {\"b\": null}, \"c\"],\n  \"d\": {\"e\": -1.5e3, \"f\": []}\n}",
+        ] {
+            assert!(admits(text), "{text}");
+        }
+        for text in [
+            " {}",
+            r#""a""#,
+            "[]",
+            r#"[{"a": 1}]"#,
+            "1",
+            "null",
+            r#"{"a"}"#,
+            "{",
+        ] {
+            assert!(!admits(text), "{text}");
+        }
     }
 }
