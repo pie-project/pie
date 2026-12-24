@@ -113,6 +113,7 @@ template of its own.
 | `glm4(size=v4p7)` | `driver = "glm.wasm"` | |
 | `glm5(experts=8,layers=7,size=v5p3)` | `driver = "glm.wasm"` | |
 | `glm5(size=v5p3)` | `driver = "glm.wasm"` | |
+| `glm5(size=v5p4)` | `driver = "glm.wasm"` | |
 | `glm5_next(size=v5p3_flash)` | `driver = "glm.wasm"` | |
 | `gpt2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |

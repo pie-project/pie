@@ -1,9 +1,12 @@
-# GLM-5 and GLM-5.3 as a program: `glm5(c)` is the model of dimensions `c`,
-# each size's in `SIZES`. A mixture of experts behind multi-head latent
+# GLM-5, GLM-5.3 and GLM-5.4 as a program: `glm5(c)` is the model of
+# dimensions `c`, each size's in `SIZES`. A mixture of experts behind multi-head latent
 # attention, its keys chosen per query by a lightning indexer (on one layer in
 # `c.index_freq` from `c.index_offset`, the layers between reusing the last
 # selection); GLM-5.3's MTP draft head, the part
-# `mtp`, where `c.drafters` names it.
+# `mtp`, where `c.drafters` names it. GLM-5.4 runs its middle layers
+# `c.passes` times over the same weights: a later pass keeps latent rows of
+# its own, reads the last `c.loop_window` of them beside the rows the first
+# pass ranked, in one softmax, and each pass's change is damped by a gate.
 #
 # Its projections state no dtype: the deployment's precisions hold them,
 # each declared in a group: `proj` (the attentions' and indexers'
@@ -18,13 +21,19 @@
 # `def model(size, ...)` is the program its arguments name (`-a size=v5p3`); a
 # release is read onto it by importers/glm5.poem.
 
-load("./lib/attn.poem", "attend_mla", "index_rope")
+load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse")
 load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "GLM5_TOKENIZER")
+
+FP8 = [dtype.e4m3tile128a8, dtype.mxfp8a8g32]
+
+# The epsilon of a norm that states none: f32's.
+F32_EPS = 1.1920929e-7
 
 def indexer(c, keys):
     """Lightning indexer picking the `index_top_k` keys each query reads.
@@ -61,9 +70,11 @@ def index_keys(c):
     """An indexer's keys: at the kv dtype, bf16 on an e4m3 kv."""
     return state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
-def attention(c, kv, ix = None, adapted = False):
+def attention(c, kv, ix = None, adapted = False, later = []):
     """Latent attention, its latent rows the state `kv`; `ix` ranks its keys,
-    or with none it reuses the last ranking."""
+    or with none it reuses the last ranking. `later` holds the latent rows of
+    each pass after the first: pass `p` ranks nothing, reading the `selection`
+    the first pass read."""
     qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
     v_width = c.heads * c.v_head_dim
     sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
@@ -78,25 +89,28 @@ def attention(c, kv, ix = None, adapted = False):
         kv_b_proj = linear(c.kv_lora_rank, c.heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
         o_proj = lora(o_proj) if adapted else o_proj,
         kv = kv,
+        later = later,
         indexer = ix,
     )
 
-    def forward(s, x, inputs, positions, selection = None, prefill_only = False):
+    def forward(s, x, inputs, positions, selection = None, prefill_only = False, p = 0):
         cached = None
-        if s.indexer != None:
+        ranks = s.indexer != None and p == 0
+        kv = s.later[p - 1] if p > 0 else s.kv
+        if ranks:
             cached = s.indexer(x, inputs, positions)
         elif selection == None:
             fail("a layer reading the selection of an indexer follows no layer that ranked")
 
-        pages = inputs.kv(s.kv)
-        write_page = inputs.write_page(s.kv)
-        write_offset = inputs.write_offset(s.kv)
+        pages = inputs.kv(kv)
+        write_page = inputs.write_page(kv)
+        write_offset = inputs.write_offset(kv)
 
         q_a = s.q_a_norm(s.q_a_proj(x))
         q_b = s.q_b_proj(q_a)
         kv_a = s.kv_a_proj(x)
 
-        if s.indexer != None:
+        if ranks:
             selection = s.indexer(x, inputs, positions, q_a = q_a, cached = cached)
 
         kv_c_raw, k_pe_raw = ops.gather.split_cols(kv_a, c.kv_lora_rank)
@@ -109,19 +123,25 @@ def attention(c, kv, ix = None, adapted = False):
 
         # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
         # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
-        ops.attn.mla_plan(inputs, c.heads, c.kv_lora_rank)
+        plan = ops.attn.mla_plan(inputs, c.heads, c.kv_lora_rank)
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
-        scored = attend_mla(
-            q,
-            q_pe,
-            inputs,
-            s.kv,
-            c.heads,
-            c.kv_lora_rank,
-            sm_scale,
-            selection = selection,
-            prefill_only = prefill_only,
-        )
+        if p > 0:
+            read = lambda rows, **of: ops.attn.mla_paged(q, plan, q_pe, rows, c.heads, c.kv_lora_rank, sm_scale, lse = True, **of)
+            first, first_lse = read(inputs.kv(s.kv), selection = selection)
+            own, own_lse = read(pages, window = c.loop_window)
+            scored, _ = merge_lse(first, first_lse, own, own_lse, c.heads, c.kv_lora_rank)
+        else:
+            scored = attend_mla(
+                q,
+                q_pe,
+                inputs,
+                s.kv,
+                c.heads,
+                c.kv_lora_rank,
+                sm_scale,
+                selection = selection,
+                prefill_only = prefill_only,
+            )
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
         return s.o_proj(o), selection
 
@@ -143,22 +163,26 @@ def glm5_moe(c, experts, banks):
         router_dt = dtype.bf16,
     )
 
+def passes_of(c, l):
+    """How many times layer `l` runs."""
+    return c.passes if c.loop_start <= l and l < c.loop_end else 1
+
 def decoder_layer(l, c, experts, keys):
     """Pre-norm MLA decoder layer: indexed or shared-selection latent attention
     (LoRA-adapted) and dense or routed SwiGLU MLP."""
     ix = indexer(c, keys) if keys != None else None
     mlp = swiglu(c.hidden, c.dense_inter, group = "dense") if l < c.dense_layers else glm5_moe(c, experts, "experts")
     s = struct(
-        attn = attention(c, latent(c), ix = ix, adapted = True),
+        attn = attention(c, latent(c), ix = ix, adapted = True, later = [latent(c) for _ in range(1, passes_of(c, l))]),
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = mlp,
     )
 
-    def forward(s, carried, inputs, positions):
+    def forward(s, carried, inputs, positions, p = 0):
         y, selection = carried
         x = s.attn_norm(y)
-        o, selection = s.attn(x, inputs, positions, selection)
+        o, selection = s.attn(x, inputs, positions, selection, p = p)
         y = residual_add(o, y)
         return residual_add(s.mlp(s.mlp_norm(y)), y), selection
 
@@ -196,6 +220,11 @@ def glm5(c, experts = None):
     )
     if drafts:
         fields["mtp"] = mtp_drafter(c, experts)
+    loops = c.loop_start < c.loop_end
+    if loops:
+        # What share of its change to the rows each pass keeps, read off the
+        # rows it starts from.
+        fields["damp"] = [linear(c.hidden, 1, dtype.bf16, bias = True) for _ in range(c.passes)]
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -203,7 +232,22 @@ def glm5(c, experts = None):
         y = s.embed(inputs.tokens())
 
         carried = (y, None)
-        for layer in s.layers:
+        for layer in s.layers[:c.loop_start]:
+            carried = layer(carried, inputs, positions)
+        # The selection each looped layer read in the first pass; the layers
+        # after the loop go on from the last of them.
+        read = []
+        for p in range(c.passes if loops else 0):
+            start = carried[0]
+            share = s.damp[p](rmsnorm_no_scale(start, c.hidden, F32_EPS)).cast(dtype.f32).sigmoid()
+            for i, layer in enumerate(s.layers[c.loop_start:c.loop_end]):
+                carried = layer((carried[0], read[i] if p > 0 else carried[1]), inputs, positions, p)
+                if p == 0:
+                    read.append(carried[1])
+            base = start.cast(dtype.f32)
+            y = (base + (carried[0].cast(dtype.f32) - base) * share).cast(start.dtype)
+            carried = (y, read[-1])
+        for layer in s.layers[c.loop_end:]:
             carried = layer(carried, inputs, positions)
         y, _ = carried
         y = ops.gather.rows(y, inputs.readout_rows())
@@ -218,14 +262,16 @@ def glm5(c, experts = None):
         forward,
         drafting = ["mtp"],
         parts = {"mtp": "mtp"} if drafts else {},
-        meta = published(c, {"draft": {"depth": 1}} if drafts else {}),
-        # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
-        # routed experts, NVFP4 ones, as its config states.
+        # GLM-5.4's tower is not read: its format takes no pictures here.
+        meta = published(c, dict({"draft": {"depth": 1}} if drafts else {}, vision = False)),
+        # Over FP8, e4m3 activations in 1x128 blocks (GLM-5.3's) or 1x32 ones
+        # (GLM-5.4's MXFP8); over an NVFP4 export's routed experts, NVFP4 ones,
+        # as its config states.
         acts = dict(
-            {"draft": dtype.e4m3tile128a8} if drafts else {},
-            proj = dtype.e4m3tile128a8,
-            dense = dtype.e4m3tile128a8,
-            experts = [dtype.e4m3tile128a8, dtype.nvfp4a4],
+            {"draft": FP8} if drafts else {},
+            proj = FP8,
+            dense = FP8,
+            experts = FP8 + [dtype.nvfp4a4],
         ),
     )
 
@@ -262,19 +308,34 @@ SIZES = {
         router_bias = True,
         norm_weights = True,
         norm_eps = 1e-5,
+        loop_start = 0,
+        loop_end = 0,
+        passes = 1,
         drafters = ["mtp"],
     ),
 }
 
+# GLM-5.4 (zai-org/GLM-5.4): GLM-5.3's layers, the 28 after the first 26 run
+# twice.
+SIZES["v5p4"] = amended(
+    SIZES["v5p3"],
+    loop_start = 26,
+    loop_end = 54,
+    passes = 2,
+    loop_window = 128,
+)
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"v5p3": "glm53"}
+FORMATS = {"v5p3": "glm53", "v5p4": "glm53_flash"}
 
 def config(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    c = sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
+    # A cut ahead of the loop's end keeps the looped layers it reaches.
+    return amended(c, loop_start = min(c.loop_start, c.layers), loop_end = min(c.loop_end, c.layers))
 
 def model(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
     """GLM-5 of the size `size` names (`SIZES`), `layers` deep and `experts`
