@@ -10,7 +10,7 @@ use poem_ir::{Attn, Def, Dim, Dtype, Gather, IndexScore, Linear, Operation, Trac
 use crate::store::kv::Paging;
 
 use crate::device::{Buffer, Context, Handles};
-use crate::error::Result;
+use crate::error::{Fault, Result};
 use crate::run::{WeightRow, WeightTable};
 
 const ALIGN: u64 = 256;
@@ -45,7 +45,7 @@ impl Room {
 
     fn bind(&self, handles: &Handles, plane: &Plane) -> Result<Tensor> {
         Ok(Tensor::new(
-            handles.bind(&plane.buffer, plane.base + self.at, self.bytes())?,
+            plane.bind(handles, self.at, self.bytes())?,
             self.rows,
             self.width,
             self.dtype,
@@ -93,8 +93,16 @@ struct Register {
 /// activation span), once [`Scratch::seat`] places it.
 #[derive(Debug)]
 struct Plane {
-    buffer: Buffer,
+    /// `None` for a plane of no rooms ([`Scratch::none`]).
+    buffer: Option<Buffer>,
     base: u64,
+}
+
+impl Plane {
+    fn bind(&self, handles: &Handles, at: u64, bytes: u64) -> Result<u32> {
+        let buffer = self.buffer.as_ref().ok_or(Fault::Deviceless)?;
+        handles.bind(buffer, self.base + at, bytes)
+    }
 }
 
 #[derive(Debug)]
@@ -112,7 +120,7 @@ pub struct Scratch {
     /// The model's constants (the n-gram hash tables), laid in the pool's
     /// tables run once the pool is ([`Scratch::lay_constants`]), and what
     /// is written there.
-    constants: crate::inputs::Region,
+    constants: Option<crate::inputs::Region>,
     constant_image: Vec<u8>,
 
     precast: Option<Room>,
@@ -189,16 +197,16 @@ fn index_room(keys: u64, ops: impl Iterator<Item = (u64, IndexScore, u32)>) -> O
 
 impl Scratch {
     /// A plane of no rooms, for a walk that launches nothing.
-    pub(crate) fn none(device: &Context) -> Result<Scratch> {
-        Ok(Scratch {
+    pub(crate) fn none() -> Scratch {
+        Scratch {
             plane: Plane {
-                buffer: Buffer::zeroed(device, 0)?,
+                buffer: None,
                 base: 0,
             },
             limit: std::cell::Cell::new((0, 0)),
             plane_bytes: 0,
             ephemeral_bytes: 0,
-            constants: crate::inputs::Region::unplaced(0, Buffer::zeroed(device, 0)?),
+            constants: None,
             constant_image: Vec::new(),
             precast: None,
             partials: None,
@@ -214,7 +222,7 @@ impl Scratch {
             ple: Vec::new(),
             capacity: Vec::new(),
             routers: Vec::new(),
-        })
+        }
     }
 
     pub fn reserve(
@@ -507,7 +515,7 @@ impl Scratch {
         }
 
         let plane = Plane {
-            buffer: Buffer::zeroed(device, 0)?,
+            buffer: Some(Buffer::zeroed(device, 0)?),
             base: 0,
         };
         let mut constant_image = vec![0u8; usize::try_from(constant_at).unwrap_or(usize::MAX)];
@@ -523,7 +531,7 @@ impl Scratch {
             limit: std::cell::Cell::new((u64::MAX, u64::MAX)),
             plane_bytes: at,
             ephemeral_bytes: union,
-            constants,
+            constants: Some(constants),
             constant_image,
             precast,
             partials,
@@ -611,20 +619,23 @@ impl Scratch {
     /// Lays the plane at `base` of `buffer`, the pool's: the top of the
     /// activation span, zeroed from the load and taken by no carve.
     pub fn seat(&mut self, buffer: Buffer, base: u64) {
-        self.plane = Plane { buffer, base };
+        self.plane = Plane {
+            buffer: Some(buffer),
+            base,
+        };
     }
 
     /// The model's constants' bytes: what the tables run lays for them.
     #[must_use]
     pub fn constant_bytes(&self) -> u64 {
-        self.constants.bytes()
+        (self.constants.as_ref()).map_or(0, crate::inputs::Region::bytes)
     }
 
     /// Lays the constants in `region` of the pool's tables run and writes
     /// them there.
     pub fn lay_constants(&mut self, mut region: crate::inputs::Region) -> Result<()> {
         region.write(0, &self.constant_image)?;
-        self.constants = region;
+        self.constants = Some(region);
         Ok(())
     }
 
@@ -768,11 +779,7 @@ impl Scratch {
         if offset.saturating_add(bytes) > room.bytes.min(self.limit.get().1) {
             return None;
         }
-        Some(handles.bind(
-            &self.plane.buffer,
-            self.plane.base + room.at + offset,
-            bytes,
-        ))
+        Some(self.plane.bind(handles, room.at + offset, bytes))
     }
 
     /// Binds an ephemeral scratch slice `[offset, offset + bytes)` from the
@@ -782,7 +789,7 @@ impl Scratch {
         {
             return None;
         }
-        Some(handles.bind(&self.plane.buffer, self.plane.base + offset, bytes))
+        Some(self.plane.bind(handles, offset, bytes))
     }
 
     pub fn routed(&self, handles: &Handles) -> Option<Result<RoutedScratch>> {
@@ -841,13 +848,10 @@ impl Scratch {
         let want = ngram::hash_constants(mults, primes, offsets);
         let held = self.ple.iter().find(|h| *h.key == *want)?;
         let room = held.room;
+        let constants = self.constants.as_ref()?;
         Some(
             handles
-                .bind(
-                    self.constants.view(),
-                    self.constants.at(room.at),
-                    room.bytes(),
-                )
+                .bind(constants.view(), constants.at(room.at), room.bytes())
                 .map(|buf| Tensor::new(buf, room.rows, room.width, room.dtype)),
         )
     }
