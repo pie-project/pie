@@ -90,6 +90,18 @@ def read_weight_normed(b, w, stem, dims, dim = 0):
     by = _scale(b, w.name + ".wn", stem, dims, 0, [dims[0], 1])
     _land(b, w, (src(v).transmute(flat, stored(v)), v), flat, by)
 
+def weight_normed(b, at, stem, dims):
+    """The kernel at `stem` as [`read_weight_normed`] folds it, `[out, in ·
+    taps]` f32: a tensor of the import's own, its steps named from `at`,
+    for what is composed of several."""
+    flat = [dims[0], dims[1] * dims[2]]
+    v, g = weight_norm_legs(stem)
+    x = _push(b, at + ".held", _f32(v, flat), flat)
+    if g != None:
+        for i, f in enumerate(_scale(b, at + ".wn", stem, dims, 0, [dims[0], 1])):
+            x = _push(b, at + ".normed{}".format(i), x.scale_by(f), flat)
+    return x
+
 def transpose_taps(kernel, stride, pad):
     """For each output phase `j` and tap `m` of `conv_transpose1d`'s laid
     kernel, phase-major: the torch kernel's tap it reads (clamped into the

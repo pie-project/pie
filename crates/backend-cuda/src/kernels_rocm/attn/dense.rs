@@ -42,6 +42,7 @@ pub fn bidirectional(
     k: Tensor,
     v: Tensor,
     segments: Tensor,
+    seg_base: u32,
     head_dim: u32,
     sm_scale: f32,
     o: &mut Tensor,
@@ -104,6 +105,7 @@ pub fn bidirectional(
             head_dim.arg(),
             sm_scale.arg(),
             rows.arg(),
+            stated(OP, seg_base)?.arg(),
         ],
     )
 }

@@ -1,7 +1,7 @@
-//! A family that speaks (ZONOS3), read whole from its release's GGUF tensor
-//! names (`text_embd`, `blk.N.`, `attnres_q`, the audio front end's
-//! `audio_embd.N`, ...) at a size's dimensions, held as a sparse
-//! safetensors, its values zero: the reader is by name.
+//! The families that speak (ZONOS3, Drama-3), each read whole from its
+//! release's tensor names at a size's dimensions, held as a sparse
+//! safetensors, its values zero: the reader is by name. A form of a release
+//! that holds no codec is read whole without it.
 
 use crate::common::{Dtype, Release, Tensors, reads_whole, reads_whole_without};
 
@@ -296,4 +296,170 @@ fn zonos3_reads_a_release_whole() {
         &["codec"],
     );
     reads_whole("zonos3.poem", &["size=mini"], &module_release(&ZONOS3_MINI));
+}
+
+/// Drama-3 cut to four layers of eight experts, its experts block FP8 as
+/// released, and its codec where `heard`.
+fn drama3(heard: bool) -> Release {
+    let mut t = Tensors::new("");
+    let h = 2048;
+    let own = |leaf: &str| format!("model.language_model.{leaf}");
+    t.put(own("embed_tokens.weight"), &[252_288, h]);
+    t.put(own("norm.weight"), &[h]);
+    t.put("lm_head.weight", &[252_288, h]);
+    for l in 0..4 {
+        let n = |leaf: &str| format!("model.language_model.layers.{l}.{leaf}");
+        t.put(n("input_layernorm.weight"), &[h]);
+        t.put(n("post_attention_layernorm.weight"), &[h]);
+        if l == 3 {
+            t.put(n("self_attn.q_proj.weight"), &[8192, h]);
+            t.put(n("self_attn.k_proj.weight"), &[512, h]);
+            t.put(n("self_attn.v_proj.weight"), &[512, h]);
+            t.put(n("self_attn.o_proj.weight"), &[h, 4096]);
+            t.put(n("self_attn.q_norm.weight"), &[256]);
+            t.put(n("self_attn.k_norm.weight"), &[256]);
+        } else {
+            t.put(n("linear_attn.in_proj_qkv.weight"), &[8192, h]);
+            t.put(n("linear_attn.in_proj_z.weight"), &[4096, h]);
+            t.put(n("linear_attn.in_proj_b.weight"), &[32, h]);
+            t.put(n("linear_attn.in_proj_a.weight"), &[32, h]);
+            t.put(n("linear_attn.conv1d.weight"), &[8192, 1, 4]);
+            t.put(n("linear_attn.dt_bias"), &[32]);
+            t.put(n("linear_attn.A_log"), &[32]);
+            t.put(n("linear_attn.norm.weight"), &[128]);
+            t.put(n("linear_attn.out_proj.weight"), &[h, 4096]);
+        }
+        t.put(n("mlp.gate.weight"), &[8, h]);
+        t.put(n("mlp.shared_expert_gate.weight"), &[1, h]);
+        for (leaf, shape) in [
+            ("gate_proj", [512, h]),
+            ("up_proj", [512, h]),
+            ("down_proj", [h, 512]),
+        ] {
+            t.put(n(&format!("mlp.shared_expert.{leaf}.weight")), &shape);
+            for e in 0..8 {
+                let of = n(&format!("mlp.experts.{e}.{leaf}.weight"));
+                t.put_as(of.clone(), &shape, Dtype::F8E4M3);
+                t.put_as(of + "_scale_inv", &shape.map(|d| d / 128), Dtype::F32);
+            }
+        }
+    }
+    t.put("audio_decoder.codebook_embeddings.weight", &[40_960, h]);
+    for (stem, table, layers) in [
+        ("audio_decoder_mtp_shared", "semantic_embedding", 4),
+        ("audio_decoder_mtp", "codebook_embedding", 9),
+    ] {
+        for l in 0..layers {
+            let n = |leaf: &str| format!("{stem}.layers.{l}.{leaf}.weight");
+            t.put(n(table), &[4096, h]);
+            t.put(n("eh_proj"), &[h, 2 * h]);
+            for norm in [
+                "enorm",
+                "hnorm",
+                "final_layernorm",
+                "transformer_layer.attention_norm",
+                "transformer_layer.ffn_norm",
+            ] {
+                t.put(n(norm), &[h]);
+            }
+            t.put(n("transformer_layer.attention.wqkv"), &[9216, h]);
+            t.put(n("transformer_layer.attention.wo"), &[h, 4096]);
+            t.put(n("transformer_layer.attention.q_norm"), &[256]);
+            t.put(n("transformer_layer.attention.k_norm"), &[256]);
+            t.put(n("transformer_layer.feed_forward.w1"), &[6144, h]);
+            t.put(n("transformer_layer.feed_forward.w2"), &[h, 6144]);
+            t.put(n("transformer_layer.feed_forward.w3"), &[6144, h]);
+        }
+    }
+    for i in 0..9 {
+        t.put(format!("audio_decoder_mtp.heads.{i}.weight"), &[4096, h]);
+    }
+    if heard {
+        drama3_codec(&mut t);
+    }
+    t.release()
+}
+
+/// The decoder half of Drama-3's codec, f32 as the release holds it, its
+/// convolutions weight-normed.
+fn drama3_codec(t: &mut Tensors) {
+    let mut put = |name: String, shape: &[usize]| t.put_as(name, shape, Dtype::F32);
+    let dim = 1024;
+    for book in 0..10 {
+        let (stem, size) = match book {
+            0 => (
+                "quantizer.semantic_quantizer.quantizers.0".to_string(),
+                4096,
+            ),
+            _ => (format!("quantizer.quantizer.quantizers.{}", book - 1), dim),
+        };
+        put(format!("{stem}.codebook.weight"), &[size, 8]);
+        put(format!("{stem}.out_proj.weight_g"), &[dim, 1, 1]);
+        put(format!("{stem}.out_proj.weight_v"), &[dim, 8, 1]);
+        put(format!("{stem}.out_proj.bias"), &[dim]);
+    }
+    for l in 0..8 {
+        let mut n = |leaf: &str, shape: &[usize]| {
+            put(format!("quantizer.post_module.layers.{l}.{leaf}"), shape);
+        };
+        n("attention.wqkv.weight", &[3 * dim, dim]);
+        n("attention.wo.weight", &[dim, dim]);
+        n("attention_norm.weight", &[dim]);
+        n("ffn_norm.weight", &[dim]);
+        n("attention_layer_scale.gamma", &[dim]);
+        n("ffn_layer_scale.gamma", &[dim]);
+        n("feed_forward.w1.weight", &[3 * dim, dim]);
+        n("feed_forward.w2.weight", &[dim, 3 * dim]);
+        n("feed_forward.w3.weight", &[3 * dim, dim]);
+    }
+    put("quantizer.post_module.norm.weight".into(), &[dim]);
+    for i in 0..2 {
+        let mut n =
+            |leaf: &str, shape: &[usize]| put(format!("quantizer.upsample.{i}.{leaf}"), shape);
+        n("0.conv.weight", &[dim, dim, 2]);
+        n("0.conv.bias", &[dim]);
+        n("1.dwconv.conv.weight", &[dim, 1, 7]);
+        n("1.dwconv.conv.bias", &[dim]);
+        n("1.norm.weight", &[dim]);
+        n("1.norm.bias", &[dim]);
+        n("1.pwconv1.weight", &[4 * dim, dim]);
+        n("1.pwconv1.bias", &[4 * dim]);
+        n("1.pwconv2.weight", &[dim, 4 * dim]);
+        n("1.pwconv2.bias", &[dim]);
+        n("1.gamma", &[dim]);
+    }
+    let mut conv = |at: &str, shape: [usize; 3], out: usize| {
+        let stem = format!("decoder.model.{at}.conv");
+        put(
+            format!("{stem}.parametrizations.weight.original0"),
+            &[shape[0], 1, 1],
+        );
+        put(format!("{stem}.parametrizations.weight.original1"), &shape);
+        put(format!("{stem}.bias"), &[out]);
+    };
+    conv("0", [1536, dim, 7], 1536);
+    let mut snakes = vec![("5".to_string(), 96)];
+    for (i, rate) in [8, 8, 4, 2].into_iter().enumerate() {
+        let (inp, out) = (1536 >> i, 768 >> i);
+        let at = format!("{}.block", i + 1);
+        snakes.push((format!("{at}.0"), inp));
+        conv(&format!("{at}.1"), [inp, out, 2 * rate], out);
+        for unit in 2..5 {
+            snakes.push((format!("{at}.{unit}.block.0"), out));
+            conv(&format!("{at}.{unit}.block.1"), [out, out, 7], out);
+            snakes.push((format!("{at}.{unit}.block.2"), out));
+            conv(&format!("{at}.{unit}.block.3"), [out, out, 1], out);
+        }
+    }
+    conv("6", [1, 96, 7], 1);
+    for (at, width) in snakes {
+        put(format!("decoder.model.{at}.alpha"), &[1, width, 1]);
+    }
+}
+
+#[test]
+fn drama3_reads_a_release_whole() {
+    let args = ["experts=8", "layers=4", "size=35b_a3b"];
+    reads_whole_without("fish_drama3.poem", &args, &drama3(false), &["codec"]);
+    reads_whole("fish_drama3.poem", &args, &drama3(true));
 }

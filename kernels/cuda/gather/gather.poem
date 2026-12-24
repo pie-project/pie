@@ -807,17 +807,21 @@ def _segment_pool(call, dev):
         return None
     if pooling < 0 or pooling > 2:
         return None
+    # The bounds count the fire's rows (a selection's start at its first
+    # one), so `x` is read from the fire's first row where it is laid so.
+    wide_x = call.attr("wide_x", False)
+    x_rows = call.attr("x_rows", 0) if wide_x else call.rows("x")
     return launch(
         source = "rows.cu",
         entry = "::pie::gather::segment_pool<{}>".format(t),
         grid = [lanes, 1, 1],
         block = [_route_threads(width), 1, 1],
         args = [
-            IN("x", offset = False),
+            IN_WIDE("x") if wide_x else IN("x", offset = False),
             IN("csr", offset = False),
             OUT("y", offset = False),
             width,
-            call.rows("x"),
+            x_rows,
             csr_rows,
             pooling,
         ],
@@ -829,7 +833,7 @@ kernel(
     stage = "pre",
     ins = ["x", "csr"],
     outs = ["y"],
-    attrs = ["pooling"],
+    attrs = ["pooling", "wide_x", "x_rows"],
     variants = [
         variant(when = {"y.dtype": dtype.f32}, configure = _segment_pool),
     ],

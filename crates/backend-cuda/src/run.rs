@@ -2094,12 +2094,6 @@ impl<'c> Run<'c> {
             .map(|table| skip(table, span.lane_offset, span.lanes + 1))
     }
 
-    pub(crate) fn multi_token(&self) -> bool {
-        self.qo_indptr_host()
-            .windows(2)
-            .any(|span| span[1] - span[0] > 1)
-    }
-
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
         let at = id.0 as usize;
         if self.expert.get(at).copied().unwrap_or(false) {
@@ -2592,6 +2586,45 @@ impl<'c> Run<'c> {
             return 0;
         }
         u32::try_from((cut.ptr - whole.ptr) / row).unwrap_or(0)
+    }
+
+    /// The row `segments` counts `rows`' row 0 at: a fire's table (the
+    /// patch rows' segments or runs, a selection's lane or group bounds)
+    /// counts the fire's rows, so [`Self::row_base`]; an op's, its own rows
+    /// from 0. A runtime input holding no row bounds is refused, and so is a
+    /// gathered window, whose rows its compacted copy no longer stands at.
+    pub(crate) fn segments_base(&self, segments: ValueId, rows: ValueId) -> Result<u32, String> {
+        let Def::Input(input) = &self.values[segments.0 as usize].def else {
+            return Ok(0);
+        };
+        let fire_rows = match input {
+            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
+            RuntimeInput::Geometry { kind } => match kind {
+                GeomKind::GroupIndptr { .. }
+                | GeomKind::GroupIndptrAt { .. }
+                | GeomKind::LaneIndptr { .. } => true,
+                GeomKind::Indptr
+                | GeomKind::Indices
+                | GeomKind::SeqLens
+                | GeomKind::LastPageLen
+                | GeomKind::KvLen
+                | GeomKind::RowValid
+                | GeomKind::RequestOfToken
+                | GeomKind::WritePage { .. }
+                | GeomKind::WriteOffset { .. }
+                | GeomKind::GroupOfLane => false,
+            },
+            _ => false,
+        };
+        if !fire_rows {
+            return Err(format!("the fire's {input:?} holds no row bounds"));
+        }
+        if self.window().gathered.is_some() {
+            return Err(
+                "a gathered window's rows stand where the fire's bounds do not count".into(),
+            );
+        }
+        Ok(self.row_base(rows))
     }
 
     /// Fire-wide grids address `rows` from [`Self::row_base`]; op-derived grids from 0.

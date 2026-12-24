@@ -640,6 +640,9 @@ impl Run<'_> {
                 sm_scale,
                 o,
             } => {
+                // The kernels read `q`, `k` and `v` cut at one window, the
+                // segments counting from where its first row stands.
+                let seg_base = self.segments_base(*segments, *q)?;
                 if self.try_attn_primitive(
                     "attn.dense",
                     vec![Some(*q), Some(*k), Some(*v), Some(*segments)],
@@ -650,7 +653,10 @@ impl Run<'_> {
                         poem_ir::BoundAttr::U32(self.tensor(*q)?.rows),
                         poem_ir::BoundAttr::U32(self.tensor(*segments)?.rows.saturating_sub(1)),
                     ],
-                    crate::plugins::PrimitiveMeta::default(),
+                    crate::plugins::PrimitiveMeta {
+                        grid_bases: [seg_base, 0],
+                        ..Default::default()
+                    },
                 )? {
                     return Ok(());
                 }
@@ -660,6 +666,7 @@ impl Run<'_> {
                     self.tensor(*k)?,
                     self.tensor(*v)?,
                     self.tensor(*segments)?,
+                    seg_base,
                     *head_dim,
                     *sm_scale,
                     self.tensor(*o)?,

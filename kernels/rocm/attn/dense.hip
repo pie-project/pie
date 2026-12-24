@@ -13,26 +13,27 @@
 
 namespace pie::attn {
 
-// The segment [begin, end) holding `row`, empty for a row none holds.
+// The segment [begin, end) holding `row`, empty for a row none holds; the
+// bounds count `q`'s row 0 at `base`, the span lands local.
 __device__ __forceinline__ void dense_segment(const i32* __restrict__ segments, int num_segments,
-                                              int row, int& begin, int& end) {
+                                              int base, int row, int& begin, int& end) {
     begin = end = 0;
-    if (row < segments[0] || row >= segments[num_segments]) return;
+    if (row < segments[0] - base || row >= segments[num_segments] - base) return;
     int lo = 0, hi = num_segments - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (segments[mid] <= row) lo = mid;
+        if (segments[mid] - base <= row) lo = mid;
         else hi = mid - 1;
     }
-    begin = segments[lo];
-    end = segments[lo + 1];
+    begin = segments[lo] - base;
+    end = segments[lo + 1] - base;
 }
 
 template <int D, int WAVES>
 __global__ __launch_bounds__(WAVES * 64) void dense_bidirectional(
     const bf16* __restrict__ q, const bf16* __restrict__ k, const bf16* __restrict__ v,
     bf16* __restrict__ o, const i32* __restrict__ segments, int num_segments, int num_q_heads,
-    int num_kv_heads, int head_dim, float sm_scale, int rows) {
+    int num_kv_heads, int head_dim, float sm_scale, int rows, int seg_base) {
     static_assert(D % 16 == 0, "the stamp is whole 16-wide MFMA steps");
     constexpr int BC = 32, KT = BC / 16, KS = D / 16;
     constexpr int TILE = WAVES * 16;
@@ -51,17 +52,17 @@ __global__ __launch_bounds__(WAVES * 64) void dense_bidirectional(
 
     // The keys the block's rows reach: the segments are ordered, so from the
     // first segment of its first row to the end of its last row's.
-    const int total = segments[num_segments];
-    const int lo_row = max(first_row, segments[0]);
+    const int total = segments[num_segments] - seg_base;
+    const int lo_row = max(first_row, segments[0] - seg_base);
     const int hi_row = min(first_row + TILE, min(rows, total)) - 1;
     int key_lo = 0, key_hi = 0;
     if (lo_row <= hi_row) {
         int b, e;
-        dense_segment(segments, num_segments, lo_row, key_lo, e);
-        dense_segment(segments, num_segments, hi_row, b, key_hi);
+        dense_segment(segments, num_segments, seg_base, lo_row, key_lo, e);
+        dense_segment(segments, num_segments, seg_base, hi_row, b, key_hi);
     }
     int seg_lo, seg_hi;
-    dense_segment(segments, num_segments, row, seg_lo, seg_hi);
+    dense_segment(segments, num_segments, seg_base, row, seg_lo, seg_hi);
 
     const long long kv_stride = static_cast<long long>(num_kv_heads) * head_dim;
     const bool packed = head_dim % 8 == 0 && aligned16(k) && aligned16(v);

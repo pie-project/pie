@@ -15,7 +15,8 @@ __global__ void dense_bidirectional(
     int num_q_heads,
     int num_kv_heads,
     int head_dim,
-    float sm_scale)
+    float sm_scale,
+    int seg_base)
 {
     constexpr int VPT = HEAD_DIM_MAX / 32;
     const int threads = WARPS * 32;
@@ -37,21 +38,22 @@ __global__ void dense_bidirectional(
     if (threadIdx.x == 0) {
         int begin = -1;
         int end = -1;
-        const int first = segments[0];
-        const int total = segments[num_segments];
+        // `seg_base`: the row the bounds count `q`'s row 0 at; spans land local.
+        const int first = segments[0] - seg_base;
+        const int total = segments[num_segments] - seg_base;
         if (row >= first && row < total) {
             int lo = 0;
             int hi = num_segments - 1;
             while (lo < hi) {
                 const int mid = (lo + hi + 1) >> 1;
-                if (segments[mid] <= row) {
+                if (segments[mid] - seg_base <= row) {
                     lo = mid;
                 } else {
                     hi = mid - 1;
                 }
             }
-            begin = segments[lo];
-            end = segments[lo + 1];
+            begin = segments[lo] - seg_base;
+            end = segments[lo + 1] - seg_base;
         }
         span[0] = begin;
         span[1] = end;
@@ -156,30 +158,32 @@ __global__ void dense_bidirectional(
 
 namespace dense_rows {
 
+// `row`'s span of keys, local: the bounds count `q`'s row 0 at `base`.
 __device__ __forceinline__ void span_of(
     const i32* __restrict__ segments,
     int num_segments,
+    int base,
     int row,
     int& begin,
     int& end)
 {
     begin = -1;
     end = -1;
-    if (row < segments[0] || row >= segments[num_segments]) {
+    if (row < segments[0] - base || row >= segments[num_segments] - base) {
         return;
     }
     int lo = 0;
     int hi = num_segments - 1;
     while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (segments[mid] <= row) {
+        if (segments[mid] - base <= row) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    begin = segments[lo];
-    end = segments[lo + 1];
+    begin = segments[lo] - base;
+    end = segments[lo + 1] - base;
 }
 
 __device__ __forceinline__ float lo_f32(unsigned w) { return __uint_as_float(w << 16); }
@@ -216,7 +220,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_rows(
     int num_q_heads,
     int num_kv_heads,
     int q_rows,
-    float sm_scale)
+    float sm_scale,
+    int seg_base)
 {
     using namespace dense_rows;
     constexpr int ROWS = 32;
@@ -248,8 +253,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_rows(
     const long long kv_stride = static_cast<long long>(num_kv_heads) * HD;
 
     if (tid == 0) {
-        const int first = segments[0];
-        const int total = segments[num_segments];
+        const int first = segments[0] - seg_base;
+        const int total = segments[num_segments] - seg_base;
         const int lo_row = max(q0, first);
         const int hi_row = min(q0 + ROWS, min(total, q_rows)) - 1;
         int kb = 0;
@@ -257,8 +262,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_rows(
         if (lo_row <= hi_row) {
             int e0;
             int b1;
-            span_of(segments, num_segments, lo_row, kb, e0);
-            span_of(segments, num_segments, hi_row, b1, ke);
+            span_of(segments, num_segments, seg_base, lo_row, kb, e0);
+            span_of(segments, num_segments, seg_base, hi_row, b1, ke);
         }
         block_span[0] = kb;
         block_span[1] = ke;
@@ -267,7 +272,7 @@ __global__ __launch_bounds__(128) void dense_bidirectional_rows(
     int begin = -1;
     int end = -1;
     if (row < q_rows) {
-        span_of(segments, num_segments, row, begin, end);
+        span_of(segments, num_segments, seg_base, row, begin, end);
     }
     const bool live = end > begin;
 
@@ -443,7 +448,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_mma(
     int num_q_heads,
     int num_kv_heads,
     int q_rows,
-    float sm_scale)
+    float sm_scale,
+    int seg_base)
 {
     using namespace dense_rows;
     constexpr int WARPS = 4;
@@ -477,8 +483,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_mma(
     const long long kv_stride = static_cast<long long>(num_kv_heads) * HD;
 
     if (tid == 0) {
-        const int first = segments[0];
-        const int total = segments[num_segments];
+        const int first = segments[0] - seg_base;
+        const int total = segments[num_segments] - seg_base;
         const int lo_row = max(q0, first);
         const int hi_row = min(q0 + ROWS, min(total, q_rows)) - 1;
         int kb = 0;
@@ -486,8 +492,8 @@ __global__ __launch_bounds__(128) void dense_bidirectional_mma(
         if (lo_row <= hi_row) {
             int e0;
             int b1;
-            span_of(segments, num_segments, lo_row, kb, e0);
-            span_of(segments, num_segments, hi_row, b1, ke);
+            span_of(segments, num_segments, seg_base, lo_row, kb, e0);
+            span_of(segments, num_segments, seg_base, hi_row, b1, ke);
         }
         block_span[0] = kb;
         block_span[1] = ke;
@@ -503,7 +509,7 @@ __global__ __launch_bounds__(128) void dense_bidirectional_mma(
         begin[h] = -1;
         end[h] = -1;
         if (row[h] < q_rows) {
-            span_of(segments, num_segments, row[h], begin[h], end[h]);
+            span_of(segments, num_segments, seg_base, row[h], begin[h], end[h]);
         }
     }
     // The warp's keys: the union of its rows' segments.

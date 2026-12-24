@@ -106,7 +106,7 @@ fn the_dense_attention_answers_its_host_reference() {
         let frame = device.frame().expect("a frame");
         let sink = Sink::new(&device, &frame, &pipelines, &handles);
         let scale = (hd as f32).sqrt().recip();
-        dense::bidirectional(&sink, qt, kt, vt, st, hd as u32, scale, ot)
+        dense::bidirectional(&sink, qt, kt, vt, st, 0, hd as u32, scale, ot)
             .expect("the dense launch");
         frame.commit().expect("the commit");
         let got = bf16_floats(&handles.read(ho, (out_len * 2) as u64).expect("read"));

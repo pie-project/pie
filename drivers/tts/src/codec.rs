@@ -27,25 +27,6 @@ pub struct Meta {
     pub release: String,
 }
 
-impl Meta {
-    /// Refuses a model imported from a form of its release without the
-    /// codec, naming the one that holds it.
-    ///
-    /// # Errors
-    ///
-    /// The model lacks a stage's reading.
-    pub fn held(&self) -> Result<()> {
-        if self.stages.iter().all(|reading| Lane::of(reading).is_ok()) {
-            return Ok(());
-        }
-        Err(format!(
-            "it was imported without its codec, which makes its codes audio: import {}, whose \
-             checkpoint holds it",
-            self.release
-        ))
-    }
-}
-
 /// One of the decoder's stages: its rows so far, and the rows it runs a
 /// frame.
 struct Stage {

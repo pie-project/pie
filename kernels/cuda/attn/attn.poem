@@ -1685,6 +1685,7 @@ def _dense_bidirectional(call, dev):
                 i32_val(num_kv_heads),
                 i32_val(q_rows),
                 f32_val(sm_scale),
+                GRID_BASE(0),
             ],
         )
     # A thread a (row, warp) of the kernel below, its answer bit for bit
@@ -1708,6 +1709,7 @@ def _dense_bidirectional(call, dev):
                 i32_val(num_kv_heads),
                 i32_val(q_rows),
                 f32_val(sm_scale),
+                GRID_BASE(0),
             ],
         )
     smem = (head_dim * 5 + 8) * 4
@@ -1728,6 +1730,7 @@ def _dense_bidirectional(call, dev):
             i32_val(num_kv_heads),
             i32_val(head_dim),
             f32_val(sm_scale),
+            GRID_BASE(0),
         ],
     )
 

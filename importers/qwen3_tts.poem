@@ -4,11 +4,7 @@
 
 load("../models/qwen3_tts.poem", "config")
 load("./lib/codec.poem", "at_path", "read_expr", "read_tensor", "read_wb", "read_weight", "notes_leaf", "told")
-
-def cast_to(expr, held, want):
-    """`expr`, held as `held`, read as `want`: cast only where they differ (a
-    cast to the encoding it is held in plans as no load)."""
-    return expr if held == want else expr.cast(want)
+load("./lib/snake_codec.poem", "cast_to", "factor", "read_upsampler", "scaled")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
@@ -75,31 +71,6 @@ def checkpoints(b, s, m):
         read_tensor(reads, sn.alpha, stem + ".alpha")
         read_tensor(reads, sn.beta, stem + ".beta")
 
-    def scaled(reads, w, name, by):
-        """`w` the checkpoint tensor `name` times the declared factor `by`."""
-        if not reads.reads_weights:
-            notes_leaf(reads, w, name)
-            return
-        reads.push(tensor(w.name + ".scaled", src(name).scale_by(by), stored(name), shape = w.shape, internal = True))
-        want = encoding(w.dtype)
-        reads.push(tensor(w.name, cast_to(out(w.name + ".scaled"), stored(name), want), want, shape = w.shape))
-
-    def negated(reads, w, name):
-        """`w` the checkpoint tensor `name` negated."""
-        if not reads.reads_weights:
-            notes_leaf(reads, w, name)
-            return
-        reads.push(tensor(w.name + ".negated", src(name).scale(-1.0), stored(name), shape = w.shape, internal = True))
-        want = encoding(w.dtype)
-        reads.push(tensor(w.name, cast_to(out(w.name + ".negated"), stored(name), want), want, shape = w.shape))
-
-    def factor(reads, name, shape):
-        """The checkpoint tensor `name` read as `shape`, declared to scale by."""
-        if not reads.reads_weights:
-            return None
-        reads.push(tensor(name + ".factor", as_plane(name, shape), stored(name), shape = shape, internal = True))
-        return out(name + ".factor")
-
     def read_codec(reads, codec_mod):
         """The speech tokenizer's decoder (`decoder.` in its own safetensors)."""
         q = codec_mod.quantizer
@@ -142,20 +113,7 @@ def checkpoints(b, s, m):
             scaled(reads, w.mlp.down, n("mlp.down_proj.weight"), factor(reads, scale, [c.codec_hidden, 1]))
 
         for i, u in enumerate(d.upsamplers):
-            r = c.codec_up[i]
-            n = lambda s: "{}upsample.{}.{}".format(dec, i, s)
-            w = n("0.conv.weight")
-            read_expr(reads, u.w.w, w, lambda: src(w).permute([c.codec_pre, c.codec_pre, r], [1, 2, 0], stored(w)).transmute([r * c.codec_pre, c.codec_pre], stored(w)))
-            read_expr(reads, u.w.bias, n("0.conv.bias"), lambda: src(n("0.conv.bias")).gather(0, [o // r for o in range(r * c.codec_pre)]))
-            read_expr(reads, u.dw.w, n("1.dwconv.conv.weight"), lambda: as_plane(n("1.dwconv.conv.weight"), [c.codec_pre, 7]))
-            read_tensor(reads, u.dw.bias, n("1.dwconv.conv.bias"))
-            read_tensor(reads, u.norm.w, n("1.norm.weight"))
-            read_tensor(reads, u.norm.bias, n("1.norm.bias"))
-            read_tensor(reads, u.fc1.w, n("1.pwconv1.weight"))
-            read_tensor(reads, u.fc1.bias, n("1.pwconv1.bias"))
-            read_tensor(reads, u.fc2, n("1.pwconv2.weight"))
-            negated(reads, u.fc2_bias, n("1.pwconv2.bias"))
-            read_tensor(reads, u.gamma, n("1.gamma"))
+            read_upsampler(reads, u, "{}upsample.{}".format(dec, i), c.codec_pre, c.codec_up[i])
 
         read_causal_conv(reads, d.first, dec + "decoder.0.conv", [c.codec_width, c.codec_pre * 7])
         c_in = c.codec_width

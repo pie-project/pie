@@ -97,10 +97,39 @@ pub struct ShardCore<D: DeviceDriver> {
     warm: bool,
 }
 
-/// The bytes a turn of a snapshot's save or load moves between the device and
-/// its shard: a few milliseconds of an engine whose fires wait for it.
+/// The bytes a snapshot's save or load moves at once between the device and
+/// its shard.
 #[cfg(not(target_arch = "wasm32"))]
-const SNAPSHOT_TURN: u64 = 8 << 20;
+const SNAPSHOT_PIECE: u64 = 8 << 20;
+
+/// How long a turn of a save or load goes on past its first piece, which has
+/// waited for the fires in flight: the rest only copies, while the engine's
+/// next fires wait for it.
+#[cfg(not(target_arch = "wasm32"))]
+const SNAPSHOT_TURN: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// Moves `piece` after `piece` for a turn, until one has nothing to move or
+/// another would outlast the turn: whether any had. `quickest` is the least a
+/// piece past a turn's first took its job, none known yet at the start: where
+/// the host's memory is slow to fill, one alone may take longer than a turn.
+#[cfg(not(target_arch = "wasm32"))]
+fn snapshot_turn(
+    quickest: &mut Option<std::time::Duration>,
+    mut piece: impl FnMut() -> Result<bool>,
+) -> Result<bool> {
+    if !piece()? {
+        return Ok(false);
+    }
+    let first = std::time::Instant::now();
+    let mut at = first.elapsed();
+    while at + quickest.unwrap_or_default() < SNAPSHOT_TURN && piece()? {
+        let after = first.elapsed();
+        let took = after - at;
+        *quickest = Some(quickest.map_or(took, |least| least.min(took)));
+        at = after;
+    }
+    Ok(true)
+}
 
 /// `len` units of `share` from its `from`-th on.
 #[cfg(not(target_arch = "wasm32"))]
@@ -332,7 +361,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         res
     }
 
-    /// A turn of keeping `share`: the next of its units read off the device,
+    /// A turn of keeping `share`: its next units read off the device,
     /// the rest its writer's.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_turn(&mut self, share: &engine::wire::SnapshotSlots) -> Result<ApplyResult> {
@@ -349,11 +378,16 @@ impl<D: DeviceDriver> ShardCore<D> {
         };
         let mut waits = true;
         if saving.taken < count && !saving.failed() {
-            if !saving.behind() {
-                let units = self.turn_of(share, saving.taken)?;
-                saving.take(self.snapshot_units(&units, None)?);
-                waits = false;
-            }
+            let mut quickest = saving.quickest;
+            waits = !snapshot_turn(&mut quickest, || {
+                let more = saving.taken < count && !saving.failed() && !saving.behind();
+                if more {
+                    let units = self.piece_of(share, saving.taken)?;
+                    saving.take(self.snapshot_units(&units, None)?);
+                }
+                Ok(more)
+            })?;
+            saving.quickest = quickest;
         } else if let Some((digest, bytes, fresh)) = saving.kept()? {
             self.saving.insert(share.job, saving);
             return Ok(ApplyResult::SlotsSaved {
@@ -385,13 +419,18 @@ impl<D: DeviceDriver> ShardCore<D> {
                 count,
             )?,
         };
-        let from = loading.taken;
-        let units = loading.next(SNAPSHOT_TURN)?;
-        let waits = units.is_empty();
-        if !waits {
-            let slots = part_of(share, from, units.len());
-            self.snapshot_units(&slots, Some(units))?;
-        }
+        let mut quickest = loading.quickest;
+        let waits = !snapshot_turn(&mut quickest, || {
+            let from = loading.taken;
+            let units = loading.next(SNAPSHOT_PIECE)?;
+            let more = !units.is_empty();
+            if more {
+                let slots = part_of(share, from, units.len());
+                self.snapshot_units(&slots, Some(units))?;
+            }
+            Ok(more)
+        })?;
+        loading.quickest = quickest;
         let done = loading.taken == count;
         self.loading.insert(share.job, loading);
         Ok(if done {
@@ -401,10 +440,10 @@ impl<D: DeviceDriver> ShardCore<D> {
         })
     }
 
-    /// The units of `share` from its `from`-th a turn reads: one, then as
-    /// many as stay within [`SNAPSHOT_TURN`].
+    /// The units of `share` from its `from`-th read at once: one, then as
+    /// many as stay within [`SNAPSHOT_PIECE`].
     #[cfg(not(target_arch = "wasm32"))]
-    fn turn_of(
+    fn piece_of(
         &self,
         share: &engine::wire::SnapshotSlots,
         from: usize,
@@ -413,7 +452,7 @@ impl<D: DeviceDriver> ShardCore<D> {
         let (mut len, mut bytes) = (0, 0);
         for kind in kinds.skip(from) {
             bytes += self.vm_pool.unit_bytes(kind)?;
-            if len > 0 && bytes > SNAPSHOT_TURN {
+            if len > 0 && bytes > SNAPSHOT_PIECE {
                 break;
             }
             len += 1;
@@ -1465,6 +1504,28 @@ mod tests {
         assert_eq!(lesser_budget(None, Some(40 * gib)), Some(40 * gib));
         assert_eq!(lesser_budget(Some(78 * gib), None), Some(78 * gib));
         assert_eq!(lesser_budget(None, None), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_snapshot_turn_takes_no_second_piece_that_would_outlast_it() {
+        let turn = |quickest: &mut Option<std::time::Duration>, slow: bool| {
+            let mut pieces = 0;
+            let moved = snapshot_turn(quickest, || {
+                pieces += 1;
+                if slow {
+                    std::thread::sleep(SNAPSHOT_TURN * 2);
+                }
+                Ok(pieces <= 5)
+            });
+            assert!(moved.unwrap());
+            pieces
+        };
+        let mut quickest = None;
+        assert_eq!(turn(&mut quickest, true), 2, "how long one takes is learnt");
+        assert_eq!(turn(&mut quickest, true), 1);
+        assert!(quickest.is_some_and(|least| least >= SNAPSHOT_TURN));
+        assert!(turn(&mut None, false) > 2, "quick ones go on");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

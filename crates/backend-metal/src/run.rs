@@ -2336,6 +2336,60 @@ impl<'c> Run<'c> {
         self.cut(id, self.whole(id)?)
     }
 
+    /// The row `segments` counts `rows`' row 0 at: a fire's table (the
+    /// patch rows' segments or runs, a selection's lane or group bounds)
+    /// counts the fire's rows, so the window's first row of `rows`; an op's,
+    /// its own rows from 0. A runtime input holding no row bounds is
+    /// refused, and so is a gathered window, whose rows its compacted copy no
+    /// longer stands at.
+    pub(crate) fn segments_base(&self, segments: ValueId, rows: ValueId) -> Ran<u32> {
+        const OP: &str = "attn.dense";
+        let Def::Input(input) = &self.values[segments.0 as usize].def else {
+            return Ok(0);
+        };
+        let fire_rows = match input {
+            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
+            RuntimeInput::Geometry { kind } => match kind {
+                GeomKind::GroupIndptr { .. }
+                | GeomKind::GroupIndptrAt { .. }
+                | GeomKind::LaneIndptr { .. } => true,
+                GeomKind::Indptr
+                | GeomKind::Indices
+                | GeomKind::SeqLens
+                | GeomKind::LastPageLen
+                | GeomKind::KvLen
+                | GeomKind::RowValid
+                | GeomKind::RequestOfToken
+                | GeomKind::WritePage { .. }
+                | GeomKind::WriteOffset { .. }
+                | GeomKind::GroupOfLane => false,
+            },
+            _ => false,
+        };
+        let refused = |detail: String| crate::kernels_metal::Error::Backend { op: OP, detail };
+        if !fire_rows {
+            return Err(refused(format!("the fire's {input:?} holds no row bounds")));
+        }
+        let seated = self.window()?;
+        if seated.gathered.is_some() {
+            return Err(refused(
+                "a gathered window's rows stand where the fire's bounds do not count".into(),
+            ));
+        }
+        let Ty::Tensor { shape, .. } = &self.values[rows.0 as usize].ty else {
+            return Ok(0);
+        };
+        Ok(match shape.first() {
+            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Patches) => seated.patch.row_offset,
+            Some(Dim::Voxels) => seated.voxel.row_offset,
+            Some(&Dim::VoxelsScaled(n, d)) => {
+                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows).0
+            }
+            _ => 0,
+        })
+    }
+
     /// The row `grid` addresses `rows`' row 0 at: the fire's grids hold fire-wide rows, so the
     /// window's first row; a grid an op derived counts from the window's first clip, so 0.
     pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> Ran<u32> {

@@ -3,9 +3,16 @@
 # trunk, its experts expert by expert, and the audio decoder under
 # `audio_decoder*`. Each weight is read under its canonical name, the path of
 # its field in the model's state.
+#
+# The codec is read from the release's `codec.pth` written as safetensors
+# beside the shards, its tensors' names kept (fishaudio/drama-3@78e5ab79,
+# sha256 74fc41c5a7151c6f350af8bd7e5d6e3accfcc7f3dfbfac23afd35af07052bb2f); a
+# directory without it is read without the codec.
 
 load("../models/fish_drama3.poem", "config")
-load("./lib/codec.poem", "dequantized", "kept", "land", "read_bank", "read_expr", "read_tensor", "told")
+load("./lib/codec.poem", "dequantized", "kept", "land", "notes_leaf", "read_bank", "read_expr", "read_tensor", "told")
+load("./lib/snake_codec.poem", "cast_to", "factor", "read_dac_decoder", "read_upsampler", "scaled")
+load("./lib/vocoder.poem", "weight_norm_legs", "weight_normed")
 
 def neox_order(c):
     """A head's channels with its turned ones, which the release turns in
@@ -90,6 +97,61 @@ def read_release(b, s, c):
             read_mtp(b, ml, "audio_decoder_mtp.layers.{}".format(i), "codebook_embedding.weight", c)
         for i, head in enumerate(ad.heads):
             read_tensor(b, head, "audio_decoder_mtp.heads.{}.weight".format(i), part = "audio")
+    read_codec(b, s.codec, c.codec)
+
+def read_codec(b, m, k):
+    """The decoder half of the release's `codec.pth`
+    (`fish_speech/models/dac`, fishaudio/fish-speech@0f8a12e8)."""
+    if not b.reads_weights:
+        b.reads_part("codec", ["quantizer.post_module.norm.weight", "decoder.model.0.conv.bias"])
+    elif m == None:
+        return
+    f, d = m.frames, m.decoder
+    stems = ["quantizer.semantic_quantizer.quantizers.0"]
+    stems += ["quantizer.quantizer.quantizers.{}".format(i) for i in range(len(k.books) - 1)]
+    for book, stem in zip(f.books, stems):
+        read_tensor(b, book, stem + ".codebook.weight")
+    outs = [stem + ".out_proj" for stem in stems]
+    if not b.reads_weights:
+        notes_leaf(b, f.project.w, [leg for o in outs for leg in weight_norm_legs(o) if leg != None])
+        notes_leaf(b, f.project.bias, [o + ".bias" for o in outs])
+    else:
+        F32 = raw(dtype.f32)
+        want = encoding(f.project.w.dtype)
+        # The books' projections one after another, then side by side.
+        at = f.project.w.name
+        n = len(outs)
+        b.push(tensor(at + ".books", concat(0, [weight_normed(b, "{}.{}".format(at, i), o, [k.hidden, k.code_dim, 1]) for i, o in enumerate(outs)]), F32, shape = [n * k.hidden, k.code_dim], internal = True))
+        side = out(at + ".books").permute([n, k.hidden, k.code_dim], [1, 0, 2], F32)
+        b.push(tensor(at + ".side", side, F32, shape = [k.hidden, n, k.code_dim], internal = True))
+        b.push(tensor(at, cast_to(out(at + ".side").transmute(f.project.w.shape, F32), F32, want), want, shape = f.project.w.shape))
+        name = f.project.bias.name
+        row = lambda o: src(o + ".bias").transmute([1, k.hidden], stored(o + ".bias"))
+        b.push(tensor(name + ".books", concat(0, [row(o) for o in outs]), F32, shape = [len(outs), k.hidden], internal = True))
+        b.push(tensor(name + ".sum", out(name + ".books").sum([0]), F32, shape = [1, k.hidden], internal = True))
+        b.push(tensor(name, cast_to(out(name + ".sum").transmute([k.hidden], F32), F32, want), want, shape = [k.hidden]))
+
+    # The heads turn adjacent pairs of channels, which the program turns in
+    # halves; q, k and v lie one after another.
+    order = list(range(0, k.head_dim, 2)) + list(range(1, k.head_dim, 2))
+    turned = [h * k.head_dim + i for h in range(k.heads) for i in order]
+    width = k.heads * k.head_dim
+    for l, w in enumerate(f.layers):
+        n = lambda leaf: "quantizer.post_module.layers.{}.{}".format(l, leaf)
+        qkv = n("attention.wqkv.weight")
+        read_expr(b, w.q, qkv, lambda: src(qkv).gather(0, turned))
+        read_expr(b, w.k, qkv, lambda: src(qkv).gather(0, [width + i for i in turned]))
+        read_expr(b, w.v, qkv, lambda: src(qkv).slice(0, 2 * width, width))
+        read_tensor(b, w.attn_norm.w, n("attention_norm.weight"))
+        read_tensor(b, w.mlp_norm.w, n("ffn_norm.weight"))
+        scaled(b, w.o, n("attention.wo.weight"), factor(b, n("attention_layer_scale.gamma"), [k.hidden, 1]))
+        read_tensor(b, w.mlp.gate, n("feed_forward.w1.weight"))
+        read_tensor(b, w.mlp.up, n("feed_forward.w3.weight"))
+        scaled(b, w.mlp.down, n("feed_forward.w2.weight"), factor(b, n("ffn_layer_scale.gamma"), [k.hidden, 1]))
+    read_tensor(b, f.norm.w, "quantizer.post_module.norm.weight")
+    for i, (u, r) in enumerate(zip(d.upsamplers, k.up)):
+        read_upsampler(b, u, "quantizer.upsample.{}".format(i), k.hidden, r)
+    read_dac_decoder(b, d, "decoder", k.hidden, k.width, k.rates)
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`

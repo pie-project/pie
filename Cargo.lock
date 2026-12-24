@@ -5895,6 +5895,7 @@ dependencies = [
  "checkpoint",
  "comm",
  "engine",
+ "libc",
  "pie-eta-ir",
  "pie-poem-ir",
  "ring",

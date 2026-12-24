@@ -490,6 +490,12 @@ pub struct LoadedPacks {
     /// of retrying or failing the model load.
     #[cfg(feature = "device")]
     failed_dynamic_entries: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// What a serving fire declined, by entry: an entry no load walk
+    /// compiled, or a step-prepare pass whose plan slab was not laid. Each is
+    /// said once a load. It governs the warning alone, so what a later walk
+    /// compiles or lays serves from then on.
+    #[cfg(feature = "device")]
+    declined_serving: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
     /// Every entry each `.poem` source unit's load-time covers ask for (by
     /// module key, with its dynamic shared memory), gathered before they
     /// load, so a unit compiles once with all of them rather than once more
@@ -587,6 +593,8 @@ impl Default for LoadedPacks {
             deferred: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            declined_serving: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
             unit_entries: HashMap::new(),
             #[cfg(feature = "device")]
@@ -803,6 +811,8 @@ impl LoadedPacks {
             deferred: std::sync::Mutex::new(Vec::new()),
             #[cfg(feature = "device")]
             failed_dynamic_entries: std::sync::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "device")]
+            declined_serving: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "device")]
             unit_entries: HashMap::new(),
             #[cfg(feature = "device")]
@@ -2703,6 +2713,15 @@ impl LoadedPacks {
         leaked
     }
 
+    /// Whether this is the first time this load a serving fire declined
+    /// `entry` (its module or pass, and its entry name).
+    #[cfg(feature = "device")]
+    fn first_decline(&self, entry: (String, String)) -> bool {
+        self.declined_serving
+            .lock()
+            .map_or(true, |mut said| said.insert(entry))
+    }
+
     /// Ensures every entry referenced by `plan` (including specialized C++
     /// template instantiations such as ROCm `pie_paged_decode_mfma<...>` and
     /// `pie_skinny_norm_bf16<...>`) is compiled and any `step_prepare` /
@@ -2772,12 +2791,13 @@ impl LoadedPacks {
                     .is_some_and(|m| m.contains_key(&dyn_key));
                 if !already_dyn {
                     if capturing || serving {
-                        if serving {
+                        if serving && self.first_decline(dyn_key) {
                             tracing::warn!(
                                 op,
                                 entry,
                                 rel_path,
-                                "declining Tier-1 entry during serving because no load walk compiled it"
+                                "declining Tier-1 entry during serving because no load walk compiled it; \
+                                 said once a load"
                             );
                         }
                         return Ok(None);
@@ -2902,13 +2922,21 @@ impl LoadedPacks {
                 let needs_alloc = map.get(&slab).is_none_or(|b| b.bytes() < need);
                 if needs_alloc {
                     if capturing || serving {
-                        if serving {
+                        // (said by its pass, not its key: a key spells its
+                        // padded batch, and a busy server meets many)
+                        if serving
+                            && self.first_decline((
+                                format!("step_prepare {}", prep.pass.source),
+                                prep.pass.entry.clone(),
+                            ))
+                        {
                             tracing::warn!(
                                 op,
                                 key = %prep.key,
                                 need,
                                 stride,
-                                "declining Tier-1 step_prepare during serving due to missing plan slab"
+                                "declining Tier-1 step_prepare during serving due to missing plan slab; \
+                                 said once a load"
                             );
                         }
                         return Ok(None);
@@ -6866,6 +6894,16 @@ fn eval_launch_arg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_serving_decline_is_said_once_an_entry() {
+        let packs = LoadedPacks::default();
+        let merge = ("attn/merge".to_owned(), "merge_warp<64>".to_owned());
+        assert!(packs.first_decline(merge.clone()));
+        assert!(!packs.first_decline(merge));
+        assert!(packs.first_decline(("attn/merge".to_owned(), "merge_warp<128>".to_owned())));
+    }
 
     #[test]
     fn score_gather_and_scatter_resolve_via_manifest() {
