@@ -133,6 +133,9 @@ pub struct Xla {
     /// ahead of what the runtime states until they settle
     /// (`engine::extent`).
     written: engine::extent::Written,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
     /// What the engine counts while it serves, read by the runtime: a
     /// program a fire waited on (Compiled), a frame or registration
     /// refused (Refused). Never Fallback: a guest runs on the device or is
@@ -175,6 +178,7 @@ impl Xla {
             adapters: BTreeMap::new(),
             rs_ahead: BTreeMap::new(),
             written: engine::extent::Written::default(),
+            prologues: poem_exec::prologue::Held::default(),
             pending: None,
             latches: Vec::new(),
             live: engine::live::Live::armed(),
@@ -449,11 +453,18 @@ impl Xla {
             let ahead = self.rs_ahead.clone();
             // Nor any set's written end.
             let written = self.written.clone();
+            self.prologues.begin();
             let fired = if step.lanes.iter().any(|l| !l.rs_snapshots.is_empty()) {
                 self.fire_snapshotting(step, &latch)
             } else {
                 self.fire_step(step, &latch)
             };
+            // Refused lanes are refused after the prologues ran: the passes
+            // beside them, submitted again, run theirs once.
+            if let Err(Error::Lanes(refused)) = &fired {
+                let lanes: Vec<u32> = refused.iter().map(|fault| fault.lane).collect();
+                self.prologues.refused(&lanes);
+            }
             let (ticket, settle) = match fired.inspect_err(|_| {
                 self.rs_ahead = ahead;
                 self.written = written;
@@ -1849,11 +1860,19 @@ impl Xla {
         submission: &engine::fire::Step,
         latch: &std::sync::Arc<crate::program::Latch>,
     ) -> EngineResult<()> {
+        // A pass whose prologue ran for a step refused other lanes runs it
+        // once ([`poem_exec::prologue::Held`]).
+        let held = &mut self.prologues;
         let prologues: Vec<(InstanceId, u32, u32)> = submission
             .attachments
             .iter()
             .filter(|attachment| {
                 !attachment.adapter_only && self.programs.prologue_runs(attachment.instance)
+            })
+            .filter(|attachment| {
+                let lanes = attachment.lane..attachment.lane + attachment.lanes.max(1);
+                let pass = poem_exec::prologue::attached(submission, attachment);
+                held.runs(attachment.instance, pass, lanes)
             })
             .map(|attachment| {
                 (
@@ -1876,6 +1895,7 @@ impl Xla {
             .fire_guests_with(device, &prologues, None, pool, None, Stage::Prologue)
             .map_err(refusal)?;
         for (instance, why) in faults {
+            self.prologues.faulted(instance);
             latch.fault_instances(&[instance], &why);
         }
         Ok(())

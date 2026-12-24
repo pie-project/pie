@@ -16,6 +16,7 @@ pub mod feeds;
 pub mod fire;
 pub mod law;
 pub mod profile;
+pub mod prologue;
 pub mod reload;
 pub mod sanitize;
 mod serves;
