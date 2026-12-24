@@ -3,7 +3,7 @@ use dtype::Dtype;
 use poem_ir::RouteGroups;
 
 use crate::kernels_metal::encode::{
-    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
+    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated, unstamped,
 };
 use crate::kernels_metal::tensor::{Bank, BankFormat, Tensor};
 
@@ -842,7 +842,7 @@ fn routed_point(
             return Ok("tile_fp8_qmv_routed_bfloat16_gs_128_b_8");
         }
         Some(format @ (BankFormat::Nvfp4 | BankFormat::Mxfp8 | BankFormat::TileFp8)) => {
-            return Err(refuse(
+            return Err(unstamped(
                 op,
                 format!(
                     "the bank is {format:?}{}{}, and `qmv.metal` instantiates its routed select \
@@ -887,7 +887,7 @@ fn routed_point(
         (false, MXFP4_BLOCK, 4) if biased => Ok("mxfp4_qmv_routed_bias_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) if slots => Ok("mxfp4_qmv_routed_slots_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) => Ok("mxfp4_qmv_routed_bfloat16_gs_32_b_4"),
-        (affine, group, bits) => Err(refuse(
+        (affine, group, bits) => Err(unstamped(
             op,
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \

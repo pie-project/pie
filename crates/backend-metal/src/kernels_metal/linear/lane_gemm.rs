@@ -1,6 +1,6 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse};
+use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, unstamped};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
 
@@ -26,7 +26,7 @@ pub fn act_x_wt(
         (Dtype::F32, Dtype::F32, Dtype::F32) => "lane_gemm_f32_f32_f32",
         (Dtype::Bf16, Dtype::Bf16, Dtype::F32) => "lane_gemm_bf16_bf16_f32",
         (a, weight, out) => {
-            return Err(refuse(
+            return Err(unstamped(
                 op,
                 format!(
                     "no lane-axis point is stamped for a {a:?} activation against a \

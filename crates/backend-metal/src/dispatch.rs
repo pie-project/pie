@@ -15,19 +15,19 @@ mod ssm;
 use std::collections::BTreeSet;
 
 use poem_exec::{Dispatch as _, KernelError};
-use poem_ir::{Def, Dim, Guard, Request, Trace, Ty};
+use poem_ir::{Def, Dim, Guard, Operands as _, Request, Trace, Ty};
 
 use crate::device::{Handles, handles::NIL};
 use crate::error::{Fault, Result};
 use crate::kernels_metal::Tensor;
-use crate::run::{FireBindings, Readers, Run, SlotTable, WeightRow, WeightTable};
+use crate::run::{FireBindings, Readers, Run, SlotTable};
 use crate::scratch::Scratch;
 use crate::window::Windows;
 
 /// Refuses `trace` where no load of it could serve every request, before a
-/// weight is read and with no device: a feature no backend staging here has, or
-/// an op a request can reach that no kernel runs, by the readings that do and
-/// what each lacks.
+/// weight is read and with no device: a feature no backend staging here has,
+/// a weight stored in a form no kernel reads, or an op a request can reach
+/// that no kernel runs, by the readings that do and what each lacks.
 pub(crate) fn admit(trace: &Trace) -> Result<()> {
     if let Err(engine::Error::Load(why)) =
         engine::load::refuse_unserved_products("metal", trace, engine::load::f16_reads_f16)
@@ -86,8 +86,8 @@ pub(crate) fn admit(trace: &Trace) -> Result<()> {
 /// The nodes of `trace` whose own dispatch says no kernel here runs them, or
 /// none at their element. Each is dispatched over a fire that stages nothing
 /// and an encode that launches nothing, its operands at their declared widths
-/// and elements; any other refusal is of what this fire leaves out (a
-/// cache's pool, a quantized bank), and says nothing of the kernels.
+/// and elements; a `Backend` refusal is of what this fire leaves out (a
+/// cache's pool, a segment list), and says nothing of the kernels.
 fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
     let width = |dims: &[u64]| u32::try_from(dims.iter().product::<u64>()).unwrap_or(u32::MAX);
     let arena = SlotTable(
@@ -108,15 +108,7 @@ fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
             })
             .collect(),
     );
-    let dense = (trace.params.iter())
-        .map(|param| {
-            poem_compiler::arena::elem_bytes(param.dtype)?;
-            let (rows, rest) = param.shape.split_first()?;
-            let plane = Tensor::new(NIL, width(&[*rows]), width(rest), param.dtype);
-            Some(WeightRow::Dense(plane))
-        })
-        .collect();
-    let weights = WeightTable(dense, Vec::new(), Vec::new());
+    let weights = crate::weights::unbound(trace)?;
     let (caches, place) = Default::default();
     let windows = Windows::one_row(1 << 20);
     let (handles, scratch) = (Handles::new(), Scratch::none());
@@ -140,6 +132,10 @@ fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
     Ok((trace.nodes.iter().enumerate())
         .filter_map(|(at, node)| match run.exec(node) {
             Ok(()) | Err(KernelError::Backend { .. }) => None,
+            Err(KernelError::Unstamped { detail, .. }) => {
+                let op = node.op.name();
+                Some((at, KernelError::Unstamped { op, detail }))
+            }
             Err(why) => Some((at, why)),
         })
         .collect())
@@ -176,6 +172,31 @@ impl crate::kernels_metal::Encode for Unfired {
 #[cfg(test)]
 mod tests {
     use poem_ir::Operands as _;
+
+    /// A model stored in a format is asked for at that format: with no device,
+    /// the kernels that read its planes are there or the load refuses it.
+    #[test]
+    fn a_quantized_weight_is_asked_for_in_its_own_format() {
+        for (name, lacks) in [
+            ("qwen3(size=0p6b)-u4g64-kv-bf16", None),
+            ("flux(size=dev)-u4g64-kv-bf16", None),
+            ("deepseek3-u4g64-kv-bf16", None),
+            ("deepseek3-u4g32-kv-bf16", Some("`linear.indexed_matmul`")),
+            ("qwen3(size=0p6b)-nvfp4-kv-bf16", Some("`linear.matmul`")),
+            ("qwen3(size=0p6b)-i4g32-kv-bf16", Some("i4g32")),
+        ] {
+            let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
+            let said = crate::admit(model.trace(poem_ir::Platform::Metal)).err();
+            let said = said.map(|why| why.to_string());
+            match lacks {
+                None => assert_eq!(said, None, "{name}"),
+                Some(lacks) => assert!(
+                    said.as_ref().is_some_and(|w| w.contains(lacks)),
+                    "{name}: {said:?}"
+                ),
+            }
+        }
+    }
 
     /// A model one of whose readings needs an op no kernel here runs is
     /// refused by that reading's name and the op's; one with no such op is
