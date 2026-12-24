@@ -72,6 +72,16 @@ fn check(
     Ok((lanes, frames, c, row_elems, total, blocks, rows))
 }
 
+/// The slab a causal convolution gathers its frame cache into.
+pub const FRAME_CACHE: &str = "conv.conv3d.frame_cache";
+
+/// The frame cache of `bytes` a causal convolution gathers, reads and stores
+/// back within its launch: one tile a stream serves every causal
+/// convolution in turn, whatever region asks it.
+pub fn frame_cache(ctx: &Ctx, bytes: usize) -> Result<*mut core::ffi::c_void, Error> {
+    ctx.scratch_stream("conv.conv3d", FRAME_CACHE, bytes)
+}
+
 pub fn cache_gather(
     ctx: &Ctx,
     pool: &RecurrentPool,

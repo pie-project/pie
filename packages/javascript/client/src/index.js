@@ -220,10 +220,16 @@ export class Process {
         if (!this.eventQueue) {
             throw new Error("Event queue is not available for this process.");
         }
+        if (this.ended) {
+            const { event, value } = this.ended;
+            throw new Error(`process ${this.processId} has ended (${event}): nothing more comes; ${value}`.slice(0, 2000));
+        }
         const [event, value] = await this.eventQueue.get();
         if (event === "return") {
             for (const handle of this.landing) handle.exists = true;
         }
+        // How it ended, once handed out: nothing follows it.
+        if (event === "return" || event === "error") this.ended = { event, value };
         return { event, value };
     }
 
@@ -413,7 +419,9 @@ export class PieClient {
         this.pendingServes = new Map();
         this.processEventQueues = new Map();
         this.pendingDownloads = new Map();
-        this.orphanEvents = new Map();
+        // Frames for a process before this client listens to it (a launch's
+        // process can send before the launch's answer lands), by its id.
+        this.early = new Map();
         this.connectionPromise = null;
     }
 
@@ -535,11 +543,7 @@ export class PieClient {
                     this.processEventQueues.delete(process_id);
                 }
             } else {
-                // Buffer orphan events
-                if (!this.orphanEvents.has(process_id)) {
-                    this.orphanEvents.set(process_id, []);
-                }
-                this.orphanEvents.get(process_id).push(eventTuple);
+                this._keepEarly(process_id, message);
             }
         } else if (msgType === 'file') {
             await this._handleFileChunk(message);
@@ -573,7 +577,10 @@ export class PieClient {
     async _handleFileChunk(message) {
         const { process_id, file_hash, chunk_index, total_chunks, chunk_data, name } = message;
 
-        if (!this.processEventQueues.has(process_id)) return;
+        if (!this.processEventQueues.has(process_id)) {
+            this._keepEarly(process_id, message);
+            return;
+        }
 
         if (!this.pendingDownloads.has(file_hash)) {
             if (chunk_index !== 0) return;
@@ -789,17 +796,26 @@ export class PieClient {
     // Handles
     // =========================================================================
 
-    /** The queue a process's events arrive on, with any that came first. */
+    /** @private */
+    _keepEarly(processId, message) {
+        if (!this.early.has(processId)) this.early.set(processId, []);
+        this.early.get(processId).push(message);
+    }
+
+    /** The queue a process's events arrive on. */
     _openProcess(processId) {
         const queue = new AsyncQueue();
         this.processEventQueues.set(processId, queue);
-        if (this.orphanEvents.has(processId)) {
-            for (const tuple of this.orphanEvents.get(processId)) {
-                queue.put(tuple);
-            }
-            this.orphanEvents.delete(processId);
-        }
         return queue;
+    }
+
+    /** What the process sent before this client listened, as it came. @private */
+    _replayEarly(processId) {
+        const early = this.early.get(processId) ?? [];
+        this.early.delete(processId);
+        // In order: routing an event or a file chunk queues it before its
+        // first await.
+        for (const message of early) this._processServerMessage(message);
     }
 
     _nextHandle() {
@@ -969,9 +985,10 @@ export class PieClient {
         }
 
         const processId = result;
-        const queue = this._openProcess(processId);
-
-        return new Process(this, processId, Object.values(returns));
+        this._openProcess(processId);
+        const process = new Process(this, processId, Object.values(returns));
+        this._replayEarly(processId);
+        return process;
     }
 
     /**
@@ -1026,16 +1043,10 @@ export class PieClient {
             throw new Error(`Failed to attach to process: ${result}`);
         }
 
-        const queue = new AsyncQueue();
-        this.processEventQueues.set(processId, queue);
-        if (this.orphanEvents.has(processId)) {
-            for (const tuple of this.orphanEvents.get(processId)) {
-                queue.put(tuple);
-            }
-            this.orphanEvents.delete(processId);
-        }
-
-        return new Process(this, processId);
+        this._openProcess(processId);
+        const process = new Process(this, processId);
+        this._replayEarly(processId);
+        return process;
     }
 
     /**

@@ -228,9 +228,7 @@ impl Pools {
     /// after may cut below the weights.
     #[must_use]
     pub fn walk_finds_held(&self) -> bool {
-        !self.expert_caches.is_empty()
-            && self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1)
-                <= u64::from(self.fitted)
+        !self.expert_caches.is_empty() && self.weights_within(self.fitted) > 0
     }
 
     /// Has a size-only walk read the expert tables as streamed (`true`),
@@ -751,10 +749,55 @@ impl Pools {
         chunks.saturating_mul(self.chunks.layout().chunk_bytes)
     }
 
+    /// [`Pools::weight_pool_bytes`] in chunks.
+    pub(super) fn weight_chunks_all(&self) -> u32 {
+        u32::try_from(self.weight_pool_bytes() / self.chunks.layout().chunk_bytes.max(1))
+            .unwrap_or(u32::MAX)
+    }
+
+    /// The chunks the rows of the widest fire this load states take beside
+    /// the pool's first ([`engine::chunk::ChunkFacts::fire_chunks`]).
+    pub(super) fn fire_chunks(&self) -> u32 {
+        chunks_at(
+            self.chunks.layout(),
+            &self.paging,
+            self.fire_pages.min(self.ceiling),
+            u32::from(self.has_record()),
+        )
+        .saturating_sub(1)
+    }
+
+    /// What backing the widest fire's rows beside weights the load seated
+    /// still takes of the card: room the bodies do not arm in. None where
+    /// no weights are seated, or on a range backed whole at once.
+    pub fn fire_unbacked_bytes(&self) -> Result<u64> {
+        if !self.preseated || !crate::device::elastic::mapped_on_demand() {
+            return Ok(0);
+        }
+        let chunks = (1 + self.weight_chunks_all()).saturating_add(self.fire_chunks());
+        let pages = self.chunks.growth_for(chunks.min(self.fitted), None)?;
+        Ok(pages.saturating_mul(self.pool.page_bytes()))
+    }
+
+    /// The weights' chunks a pool of `chunks` holds for the load's life:
+    /// all of them or none ([`engine::chunk::holds_whole`], the pool's
+    /// first chunk seating none). Weights the load seated already stay
+    /// held, whatever a later fit leaves beside them.
+    pub(super) fn weights_within(&self, chunks: u32) -> u32 {
+        let weights = self.weight_chunks_all();
+        let held = if self.preseated {
+            weights <= chunks
+        } else {
+            engine::chunk::holds_whole(chunks.saturating_sub(1), weights, self.fire_chunks())
+        };
+        if held { weights } else { 0 }
+    }
+
     /// The chunks [`Self::preseat_plan`] weighs: those the fit leaves the
     /// weights (past the pool's first, which seats none), and those the
     /// weights take, each shape's atoms from a chunk of their own. A plan
-    /// is laid where the first exceeds the second.
+    /// is laid where the first holds the second beside a fire's rows
+    /// ([`engine::chunk::holds_whole`]).
     #[must_use]
     pub fn preseat_chunks(&self) -> (u32, u32) {
         let need = self
@@ -778,7 +821,7 @@ impl Pools {
     /// The residency a load seats its weights by before the runtime names
     /// any slot: every atom of every shape, each shape's in chunks of its
     /// own from the pool's first on. `None` where the pool cannot hold them
-    /// all with a chunk to spare: the load then keeps a copy its fires read
+    /// all beside the rows of the widest fire the load states: the load then keeps a copy its fires read
     /// in place ([`Pools::pin_weight_hosts`]), and the runtime decides what
     /// a pool that small may serve.
     #[must_use]
@@ -806,7 +849,12 @@ impl Pools {
         // the cache rows'): the range is limited to them,
         // under whatever was seated past it.
         let most = self.fitted_chunks();
-        (first < most).then_some(engine::chunk::WeightResidency {
+        let holds = if self.preseated {
+            first < most
+        } else {
+            engine::chunk::holds_whole(most.saturating_sub(1), first - 1, self.fire_chunks())
+        };
+        holds.then_some(engine::chunk::WeightResidency {
             staging: Vec::new(),
             resident,
             held: true,
@@ -862,41 +910,43 @@ impl Pools {
         Ok(())
     }
 
-    /// Gives the caches a copy a fire can read a miss from, out of the
-    /// serving file's mapping they were left in (or the pageable copy a load
-    /// told its weights are held made): the mapping itself where
-    /// the device faults mapped pages in, else a pinned copy of every
-    /// streamed table and bank, refused where the machine has not the
-    /// memory for it.
+    /// Gives the caches a copy a fire can read a miss from: the serving
+    /// file's mapping they were left in where the device faults mapped pages
+    /// in; else a pinned copy of every streamed table and bank, refused where
+    /// the machine has not the memory for it. A plane on the pageable copy a
+    /// load told its weights are held made is that copy, page-locked where
+    /// it lies.
     pub fn pin_weight_hosts(&mut self) -> Result<()> {
         self.weights_filed = false;
         if crate::experts::pageable_access() {
             return Ok(());
         }
         let align = |bytes: u64| bytes.next_multiple_of(crate::weights::ALIGN);
-        // Each copy's place in the pinned span, its source and its bytes.
+        // Each plane to copy (left in the file, or on a pageable copy this
+        // machine would not lock): its place in the pinned span, its source
+        // and its bytes. One on the load's own pageable copy is page-locked
+        // where it lies.
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
         let mut total = 0u64;
-        let mut lay = |file: u64, bytes: u64, total: &mut u64| {
-            spans.push((*total, file, bytes));
-            *total += align(bytes);
+        let mut in_place = 0u64;
+        let mut lay = |host: &mut u64, bytes: u64| {
+            if let Some(device) = crate::device::alloc::lock_pageable_copy(*host) {
+                *host = device;
+                in_place += bytes;
+            } else {
+                spans.push((total, *host, bytes));
+                total += align(bytes);
+            }
         };
-        for cache in &self.row_caches {
-            for bank in &cache.planes {
-                lay(
-                    bank.host,
-                    cache.shape.rows * bank.plane.row_bytes,
-                    &mut total,
-                );
+        for cache in &mut self.row_caches {
+            for bank in &mut cache.planes {
+                lay(&mut bank.host, cache.shape.rows * bank.plane.row_bytes);
             }
         }
-        for cache in &self.expert_caches {
-            for bank in &cache.planes {
-                lay(
-                    bank.host,
-                    u64::from(cache.shape.experts) * bank.plane.bytes,
-                    &mut total,
-                );
+        for cache in &mut self.expert_caches {
+            for bank in &mut cache.planes {
+                let bytes = u64::from(cache.shape.experts) * bank.plane.bytes;
+                lay(&mut bank.host, bytes);
             }
         }
         let have = crate::weights::available_memory();
@@ -915,7 +965,8 @@ impl Pools {
         for &(at, file, bytes) in &spans {
             let len = usize::try_from(bytes).unwrap_or(usize::MAX);
             // SAFETY: `file` and `bytes` are a plane of the serving file's
-            // mapping the weight store bound and holds for the load's life.
+            // mapping, or of the pageable copy, which the weight store holds
+            // for the load's life.
             let plane = unsafe { core::slice::from_raw_parts(file as *const u8, len) };
             if !pinned.write(usize::try_from(at).unwrap_or(usize::MAX), plane) {
                 return Err(Fault::program(
@@ -926,16 +977,21 @@ impl Pools {
             self.file_spans.push((file, len));
         }
         let base = pinned.device();
-        let mut copies = spans.iter().map(|&(at, _, _)| base + at);
-        for cache in &mut self.row_caches {
-            for bank in &mut cache.planes {
-                bank.host = copies.next().unwrap_or(bank.host);
-            }
-        }
-        for cache in &mut self.expert_caches {
-            for bank in &mut cache.planes {
-                bank.host = copies.next().unwrap_or(bank.host);
-            }
+        let copies: std::collections::BTreeMap<u64, u64> = spans
+            .iter()
+            .map(|&(at, file, _)| (file, base + at))
+            .collect();
+        let hosts = self
+            .row_caches
+            .iter_mut()
+            .flat_map(|cache| cache.planes.iter_mut().map(|bank| &mut bank.host))
+            .chain(
+                self.expert_caches
+                    .iter_mut()
+                    .flat_map(|cache| cache.planes.iter_mut().map(|bank| &mut bank.host)),
+            );
+        for host in hosts {
+            *host = copies.get(host).copied().unwrap_or(*host);
         }
         // The file holds an fp8 bank's codes as it lies: its pinned copy's
         // are put in the FP8 matrix core's order, an expert at a time.
@@ -980,9 +1036,11 @@ impl Pools {
         }
         self.lay_lanes(core::ptr::null_mut(), &laid)?;
         tracing::info!(
-            "the runtime streams weights this load was told it would hold; {} \
-             MiB of them pinned on the host from the serving file, for misses",
-            total >> 20
+            "the runtime streams weights this load was told it would hold; {} MiB of them \
+             pinned on the host from the serving file and {} MiB where the load copied them, \
+             for misses",
+            total >> 20,
+            in_place >> 20
         );
         self.miss_copy = Some(pinned);
         // The tables name the copy from here on: at once, where no fire has

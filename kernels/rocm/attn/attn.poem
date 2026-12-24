@@ -37,7 +37,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, theta, rotary.partial(rotary_dim, span = span), k = k
             )
-            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+            ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
             p.export("q", q)
             return
         eps = p.f32("eps")
@@ -60,7 +60,7 @@ def _pat_qkv(norms, rope):
             q, k = ops.elemwise.rope(
                 q, positions, d, p.f32("theta"), rotary.partial(rotary_dim, span = span), k = k
             )
-        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1))
+        ops.attn.kv_append(k, v, p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32))
         p.export("q", q)
     return trace
 
@@ -103,7 +103,7 @@ def _pat_q_gate(written):
         p.export("q_out", q_out)
         p.name("k_out", k_out)
         ops.attn.kv_append(
-            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1)
+            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32)
         )
     return trace
 
@@ -135,7 +135,7 @@ def _pat_q_gate_mrope(written):
         p.export("q_out", q_out)
         p.name("k_out", k_out)
         ops.attn.kv_append(
-            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1), p.rows("write_offset", 1)
+            k_out, p.rows("v", W), p.cache("cache"), p.rows("write_page", 1, dtype.i32), p.rows("write_offset", 1, dtype.i32)
         )
     return trace
 
@@ -435,6 +435,8 @@ def _rocm_mla_latents_bf16(call, dev):
     if rank <= 0 or rank >= total:
         return None
     eps = call.attr("eps", 1e-6)
+    if call.has("weight") and call.dtype("weight") not in (dtype.f32, dtype.bf16):
+        return None
     w_f32 = 1 if (call.has("weight") and call.dtype("weight") == dtype.f32) else 0
     return launch(
         source = "mla_k3.hip",
@@ -551,6 +553,10 @@ def _rocm_qkv_fused(call, dev):
     if not classic and not warp_shaped:
         return None
 
+    # (the norms' gains are read as bf16)
+    for gain in ("q_norm", "k_norm"):
+        if call.has(gain) and call.dtype(gain) != dtype.bf16:
+            return None
     q_norm_arg = IN("q_norm", offset = False) if call.has("q_norm") else NULL_PTR
     k_norm_arg = IN("k_norm", offset = False) if call.has("k_norm") else NULL_PTR
     pos_arg = IN("positions") if call.has("positions") else NULL_PTR
@@ -706,6 +712,10 @@ def _rocm_q_gate_norm_rope_append(call, dev):
     mrope = call.attr("mrope", False)
     if mrope and call.cols("positions") != 3:
         return None
+    # (the norms' gains are read as bf16)
+    for gain in ("q_norm", "k_norm"):
+        if call.has(gain) and call.dtype(gain) != dtype.bf16:
+            return None
 
     return launch(
         source = "qkv_fused.hip",
@@ -804,7 +814,7 @@ def _rocm_score_scatter(call, dev):
         block = [256, 1, 1],
         args = [
             IN("staged", offset = False),
-            OUT("keys_at", offset = False),
+            IN("keys_at", offset = False),
             lane_offset,
             context,
         ],
@@ -1003,8 +1013,9 @@ def _rocm_voxel_attn(call, dev):
         return None
     q_rows = call.attr("q_rows", 0)
     lanes = call.attr("lanes", 0)
-    seg_frames = call.attr("seg_frames", -1)
-    if q_rows <= 0 or lanes <= 0 or seg_frames < 0:
+    # 0 the clip, n > 0 blocks of n frames, -1 frame-causal.
+    seg_frames = call.attr("seg_frames", 0)
+    if q_rows <= 0 or lanes <= 0:
         return None
     if call.cols("k") != width or call.cols("v") != width or call.cols("o") != width:
         return None

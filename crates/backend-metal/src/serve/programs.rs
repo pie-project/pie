@@ -73,6 +73,7 @@ impl Shell {
         device: eta_ir::registry::PortMask,
         channels: &[engine::ChannelId],
         instance_slots: &[u32],
+        instance_chunks: Option<(u32, u32)>,
         ring_slots: &[engine::RingSlots],
         scratch: &engine::ScratchPlace,
         pair: &engine::ScratchPlace,
@@ -81,6 +82,7 @@ impl Shell {
         let pooled = crate::program::session::Pooled {
             pools: &self.pools,
             instance: instance_slots,
+            chunks: instance_chunks,
             rings: ring_slots,
         };
         // Its state and its pair's lie in the `Instance` slots the runtime
@@ -145,17 +147,16 @@ impl Shell {
     #[must_use]
     pub fn ring_facts(&self, shape: crate::program::ChannelShape) -> Option<engine::RingFacts> {
         let channel = self.pools.layout().channel?;
-        crate::program::ring_facts(0, shape, channel.slot_bytes, channel.per_chunk)
+        crate::program::ring_facts(0, shape, channel.slot_bytes)
     }
 
     pub fn register_shared_channel(
         &mut self,
         id: engine::ChannelId,
         shape: crate::program::ChannelShape,
-        slots: &[u32],
+        ring: &engine::RingSlots,
     ) -> Result<()> {
-        self.programs
-            .register_channel(id, shape, &self.pools, slots)
+        self.programs.register_channel(id, shape, &self.pools, ring)
     }
 
     pub fn close_shared_channel(&mut self, id: engine::ChannelId) -> bool {

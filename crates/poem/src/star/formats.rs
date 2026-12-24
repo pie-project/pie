@@ -25,7 +25,7 @@ use starlark_derive::{starlark_module, starlark_value};
 
 use crate::star::values::DtypeValue;
 use checkpoint::contract::{Expr, TensorContract, TensorType};
-use checkpoint::types::{Encoding, RepackLayout};
+use checkpoint::types::Encoding;
 
 /// One read a format states.
 pub(crate) enum Read {
@@ -283,100 +283,13 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         #[starlark(require = pos)] encoding: &EncodingValue,
         #[starlark(require = named, default = UnpackList::default())] flip: UnpackList<u32>,
     ) -> anyhow::Result<ExprValue> {
-        let (shape, axes, flip) = (shape.items, axes.items, flip.items);
-        let rank = shape.len();
-        let mut seen = vec![false; rank];
-        for &a in &axes {
-            let a = a as usize;
-            anyhow::ensure!(
-                axes.len() == rank && a < rank && !std::mem::replace(&mut seen[a], true),
-                "{axes:?} is not an order of {rank} axes"
-            );
-        }
-        let mut strides = vec![1i64; rank];
-        for k in (0..rank.saturating_sub(1)).rev() {
-            strides[k] = strides[k + 1] * shape[k + 1];
-        }
-        let out: Vec<i64> = axes.iter().map(|&a| shape[a as usize]).collect();
-        // Fast O(1)-AST path for memory-order-preserving axis shuffles (e.g.
-        // `[C, 3, 3, 1]` -> `[C, 1, 3, 3]`): only size-1 axes move, no flip.
-        if flip.is_empty() {
-            let non_unit_order = axes.iter().map(|&a| a as usize).filter(|&a| shape[a] > 1);
-            let is_identity = non_unit_order
-                .clone()
-                .zip(non_unit_order.skip(1))
-                .all(|(a, b)| a < b);
-            if is_identity {
-                if out == shape {
-                    return Ok(this.clone());
-                }
-                return Ok(ExprValue(
-                    this.0
-                        .clone()
-                        .transmute(TensorType::new(out, encoding.0.clone())),
-                ));
-            }
-        }
-        let total: i64 = shape.iter().product();
-        // Fast O(1)-AST path for large 2D matrix transposes (and `[1, R, C] -> [1, C, R]`)
-        // on dense raw encodings: uses `RepackLayout::Transposed` instead of
-        // materializing a huge `R * C` element-index gather table. Small transposes
-        // stay byte-run `Gather` so raw HF checkpoints boot directly without requiring
-        // an offline `.zt` repack.
-        if flip.is_empty() && matches!(encoding.0, Encoding::Raw(_)) && total > 1_048_576 {
-            if rank == 2 && axes == [1, 0] {
-                return Ok(ExprValue(this.0.clone().repack(
-                    RepackLayout::Transposed,
-                    TensorType::new(vec![shape[1], shape[0]], encoding.0.clone()),
-                )));
-            }
-            if rank == 3 && shape[0] == 1 && axes == [0, 2, 1] {
-                let enc = encoding.0.clone();
-                return Ok(ExprValue(
-                    this.0
-                        .clone()
-                        .transmute(TensorType::new(vec![shape[1], shape[2]], enc.clone()))
-                        .repack(
-                            RepackLayout::Transposed,
-                            TensorType::new(vec![shape[2], shape[1]], enc.clone()),
-                        )
-                        .transmute(TensorType::new(vec![1, shape[2], shape[1]], enc)),
-                ));
-            }
-        }
-        let mut indices = Vec::with_capacity(usize::try_from(total)?);
-        let mut at = vec![0i64; rank];
-        for _ in 0..total {
-            indices.push(
-                at.iter()
-                    .zip(&axes)
-                    .enumerate()
-                    .map(|(k, (&i, &a))| {
-                        let i = if flip.contains(&(k as u32)) {
-                            out[k] - 1 - i
-                        } else {
-                            i
-                        };
-                        i * strides[a as usize]
-                    })
-                    .sum(),
-            );
-            for k in (0..rank).rev() {
-                at[k] += 1;
-                if at[k] < out[k] {
-                    break;
-                }
-                at[k] = 0;
-            }
-        }
-        let flat = this
-            .0
-            .clone()
-            .transmute(TensorType::new(vec![total], encoding.0.clone()));
-        Ok(ExprValue(
-            flat.gather(0, indices)
-                .transmute(TensorType::new(out, encoding.0.clone())),
-        ))
+        Ok(ExprValue(crate::import::permuted(
+            &this.0,
+            shape.items,
+            axes.items,
+            &encoding.0,
+            &flip.items,
+        )?))
     }
 
     /// The values re-encoded as `encoding`. A release's block-scaled FP8
@@ -438,9 +351,11 @@ fn expr_methods(builder: &mut MethodsBuilder) {
     /// `encoding` are the tensor's own: by default, a `src(name)`'s as the
     /// checkpoint stores it. A resize is a load step of its own: a read
     /// states it as a tensor (`tensor(name, ..)`) and reads that (`out`).
+    /// `antialias`: as with `antialias=True`.
     fn resize_bicubic(
         this: &ExprValue,
         #[starlark(require = pos)] size: UnpackList<i64>,
+        #[starlark(require = named, default = false)] antialias: bool,
         #[starlark(require = named, default = NoneOr::None)] shape: NoneOr<UnpackList<i64>>,
         #[starlark(require = named, default = NoneOr::None)] encoding: NoneOr<&EncodingValue>,
     ) -> anyhow::Result<ExprValue> {
@@ -468,6 +383,7 @@ fn expr_methods(builder: &mut MethodsBuilder) {
             &shape,
             &encoding,
             &size.items,
+            antialias,
         )?))
     }
 
@@ -490,6 +406,14 @@ fn expr_methods(builder: &mut MethodsBuilder) {
                 .clone()
                 .unary(UnaryOp::AtLeast((floor.0 as f32).to_bits())),
         ))
+    }
+
+    /// The values modulo `m`, non-negative (integers exactly): a cut's
+    /// expert ids folded into the `m` experts it keeps.
+    fn rem(this: &ExprValue, #[starlark(require = pos)] m: u32) -> anyhow::Result<ExprValue> {
+        use checkpoint::contract::UnaryOp;
+        anyhow::ensure!(m > 0, "a remainder is modulo a positive count, not 0");
+        Ok(ExprValue(this.0.clone().unary(UnaryOp::Rem(m))))
     }
 
     /// The values put through `op`: "neg_ln" (`ln(-x)`), "sqrt", "rsqrt",
@@ -535,6 +459,7 @@ pub(crate) fn resized_bicubic(
     shape: &[i64],
     encoding: &Encoding,
     size: &[i64],
+    antialias: bool,
 ) -> anyhow::Result<Expr> {
     use checkpoint::types::{DType, RepackLayout};
     let ([.., h, w], [to_h, to_w]) = (shape, size) else {
@@ -558,7 +483,7 @@ pub(crate) fn resized_bicubic(
         expr.transmute(TensorType::new(planes, encoding.clone()))
     };
     Ok(expr.repack(
-        RepackLayout::Bicubic { from },
+        RepackLayout::Bicubic { from, antialias },
         TensorType::new(vec![batch, *to_h, *to_w], Encoding::Raw(DType::F32)),
     ))
 }
@@ -569,6 +494,12 @@ pub(crate) struct Snapshot {
     names: std::collections::HashSet<String>,
     tensors: std::collections::HashMap<String, (Vec<u64>, Result<Encoding, String>)>,
     attributes: Option<ztensor::format::cbor::Value>,
+    /// What each file states of itself, once each ([`Source::attributes_of`]),
+    /// and the one each tensor's file states, by its index there.
+    ///
+    /// [`Source::attributes_of`]: ztensor::Source::attributes_of
+    stated: Vec<ztensor::format::cbor::Value>,
+    stated_by: std::collections::HashMap<String, usize>,
 }
 
 impl Snapshot {
@@ -579,6 +510,8 @@ impl Snapshot {
             names: std::collections::HashSet::new(),
             tensors: std::collections::HashMap::new(),
             attributes: None,
+            stated: Vec::new(),
+            stated_by: std::collections::HashMap::new(),
         })
     }
 
@@ -603,10 +536,27 @@ impl Snapshot {
                 Some((name.to_string(), (tensor.shape().to_vec(), encoding)))
             })
             .collect();
+        let mut seen: Vec<*const ztensor::format::cbor::Value> = Vec::new();
+        let mut stated = Vec::new();
+        let mut stated_by = std::collections::HashMap::new();
+        for name in src.names() {
+            let Some(own) = src.attributes_of(name) else {
+                continue;
+            };
+            let at = seen.iter().position(|&p| std::ptr::eq(p, own));
+            let at = at.unwrap_or_else(|| {
+                seen.push(std::ptr::from_ref(own));
+                stated.push(own.clone());
+                stated.len() - 1
+            });
+            stated_by.insert(name.to_string(), at);
+        }
         Snapshot {
             names: src.names().map(str::to_string).collect(),
             tensors,
             attributes: src.attributes().cloned(),
+            stated,
+            stated_by,
         }
     }
 }
@@ -820,6 +770,8 @@ fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
         | Dtype::U4g64
         | Dtype::U8g64
         | Dtype::U4g32
+        | Dtype::I4g32
+        | Dtype::I8g32
         | Dtype::U2g32
         | Dtype::U2g64
         | Dtype::U2g128 => codes.encoding == crate::import::encoding(w.dtype),
@@ -1175,6 +1127,38 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         Ok(NoneType)
     }
 
+    /// The files of the checkpoint the import reads, each a path relative
+    /// to its directory (a release shipping several checkpoints beside each
+    /// other, their tensors named alike, read by the one this model is):
+    /// any other container beside them is not read.
+    fn read_files(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] paths: UnpackList<String>,
+    ) -> anyhow::Result<NoneType> {
+        crate::star::tokenizers::IMPORTING.with(|i| {
+            let mut i = i.borrow_mut();
+            let importing = i.as_mut().ok_or_else(|| {
+                anyhow::anyhow!("`read_files` names a checkpoint's files, and none is imported")
+            })?;
+            if paths.items.is_empty() {
+                anyhow::bail!("`b.read_files(paths)`: name at least one file");
+            }
+            if let Some(bad) = (paths.items.iter())
+                .find(|p| p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == ".."))
+            {
+                anyhow::bail!(
+                    "`b.read_files`: `{bad}` is no path within the checkpoint's directory"
+                );
+            }
+            if importing.files.is_some() {
+                anyhow::bail!("`b.read_files` names the checkpoint's files once");
+            }
+            importing.files = Some(paths.items);
+            Ok(())
+        })?;
+        Ok(NoneType)
+    }
+
     /// `w` lands the checkpoint's tensor `name`.
     fn read<'v>(
         #[starlark(this)] _this: &ReadsHandle,
@@ -1467,12 +1451,19 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             .map_err(|why| anyhow::anyhow!("{why}"))
     }
 
-    /// The checkpoint's attribute `key`, as text, or `None`.
-    fn text_attribute(#[starlark(require = pos)] key: &str) -> anyhow::Result<NoneOr<String>> {
+    /// The checkpoint's attribute `key`, as text, or `None`; with `of`, the
+    /// one the file holding the tensor `of` states (a pipeline component's
+    /// own), `None` where it holds no such tensor.
+    fn text_attribute(
+        #[starlark(require = pos)] key: &str,
+        #[starlark(require = named, default = NoneOr::None)] of: NoneOr<String>,
+    ) -> anyhow::Result<NoneOr<String>> {
         source(|src| {
-            match src
-                .attributes
-                .as_ref()
+            let attributes = match &of {
+                NoneOr::None => src.attributes.as_ref(),
+                NoneOr::Other(name) => src.stated_by.get(name).map(|&at| &src.stated[at]),
+            };
+            match attributes
                 .and_then(|a| a.get(key))
                 .and_then(|v| v.as_text())
             {

@@ -26,8 +26,12 @@ pub struct CompiledModel {
     pub units_of: Vec<u32>,
     pub patches: Option<AxisPlan>,
     pub voxels: Option<AxisPlan>,
-    /// [`crate::arena::voxel_growth`], by class.
+    /// [`crate::arena::voxel_growth`] as carved ([`crate::arena::carve_growth`]),
+    /// by class: a class fitted rows of its own grows to them.
     pub voxel_growth: Vec<(u32, u32)>,
+    /// The voxel rung it was carved at: the fire's widest voxel value rows
+    /// (0 where it reads no voxels).
+    pub max_voxels: u32,
     pub fold_refused: bool,
     /// [`crate::expert::held`]: the values an expert region makes, by id,
     /// empty where nothing dispatches.
@@ -167,22 +171,6 @@ impl CompiledModel {
             RowAxis::Patches => self.patches.as_ref().map(|plan| &plan.fallback),
             RowAxis::Voxels => self.voxels.as_ref().map(|plan| &plan.fallback),
         }
-    }
-
-    #[must_use]
-    pub fn unit_script(&self, unit: u32) -> Option<core::ops::Range<u32>> {
-        let mut span: Option<core::ops::Range<u32>> = None;
-        for (r, region) in self.regions.iter().enumerate() {
-            if region.phase != Phase::Capture || self.unit_of(r) != unit {
-                continue;
-            }
-            let r = r as u32;
-            span = Some(match span {
-                None => r..r + 1,
-                Some(held) => held.start..r + 1,
-            });
-        }
-        span
     }
 }
 

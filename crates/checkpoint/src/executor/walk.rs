@@ -1,3 +1,4 @@
+use crate::contract::UnaryOp;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
@@ -68,13 +69,65 @@ struct Elementwise<'b> {
     op: Op,
 }
 
-impl Elementwise<'_> {
+/// An elementwise transform's landing: values through `f32`, or integers
+/// folded modulo `modulus` exactly, at their own width.
+enum Landing<'b> {
+    Values(Elementwise<'b>),
+    Rem {
+        bytes: &'b [u8],
+        width: usize,
+        signed: bool,
+        modulus: u32,
+    },
+}
+
+impl Landing<'_> {
     /// The bytes it lands.
     fn bytes(&self) -> usize {
-        self.elements.len() * self.to.bytes_ceil() as usize
+        match self {
+            Self::Values(values) => values.elements.len() * values.to.bytes_ceil() as usize,
+            Self::Rem { bytes, .. } => bytes.len(),
+        }
     }
 
     /// Lands every value into `out`, which holds exactly [`Self::bytes`].
+    fn run(self, out: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Values(values) => values.run(out),
+            Self::Rem {
+                bytes,
+                width,
+                signed,
+                modulus,
+            } => {
+                if out.len() != bytes.len() {
+                    return Err(invalid("a remainder lands as many bytes as it reads"));
+                }
+                for (from, to) in bytes.chunks_exact(width).zip(out.chunks_exact_mut(width)) {
+                    let mut wide = [0u8; 8];
+                    wide[..width].copy_from_slice(from);
+                    // A signed id sign-extended and folded into `[0, m)`; an
+                    // unsigned one folded as the u64 it is.
+                    let folded = if signed {
+                        if from[width - 1] & 0x80 != 0 {
+                            wide[width..].fill(0xff);
+                        }
+                        i64::from_le_bytes(wide)
+                            .rem_euclid(i64::from(modulus))
+                            .to_le_bytes()
+                    } else {
+                        (u64::from_le_bytes(wide) % u64::from(modulus)).to_le_bytes()
+                    };
+                    to.copy_from_slice(&folded[..width]);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Elementwise<'_> {
+    /// Lands every value into `out`, which holds exactly its elements at `to`.
     fn run(self, out: &mut [u8]) -> Result<(), Error> {
         let Self { elements, to, op } = self;
         match op {
@@ -1016,6 +1069,37 @@ fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, E
     ))
 }
 
+/// `bytes`, whole blocks of `transform.from`, landed as the codes of
+/// `transform.to` and their f16 gains, one a block.
+fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let (Some(from), Some(to)) = (transform.from, transform.to) else {
+        return Err(invalid("host Split names no source and target scheme"));
+    };
+    let Some(split) = from.split_to(to) else {
+        return Err(invalid(format!(
+            "host Split lands no {from:?} block as {to:?}"
+        )));
+    };
+    if !bytes.len().is_multiple_of(split.in_bytes) {
+        return Err(invalid(format!(
+            "host Split read {} bytes, not whole {}-byte {from:?} blocks",
+            bytes.len(),
+            split.in_bytes
+        )));
+    }
+    let blocks = bytes.len() / split.in_bytes;
+    let mut codes = vec![0u8; blocks * split.code_bytes];
+    let mut gains = vec![0u8; blocks * 2];
+    for ((block, code), gain) in bytes
+        .chunks_exact(split.in_bytes)
+        .zip(codes.chunks_exact_mut(split.code_bytes))
+        .zip(gains.as_chunks_mut::<2>().0)
+    {
+        (split.block)(block, code, gain);
+    }
+    Ok((codes, gains))
+}
+
 impl Walk<'_, '_> {
     fn execute(&mut self) -> Result<(), Error> {
         for (position, id) in self.plan.schedule.iter().enumerate() {
@@ -1423,6 +1507,19 @@ impl Walk<'_, '_> {
                     self.decode_bytes(outputs.first().copied(), &input, &transform)?
                 }
                 TileMapKind::Transcode => transcode_bytes(&input, &transform)?,
+                TileMapKind::Split => {
+                    let [codes, gains] = outputs[..] else {
+                        return Err(invalid(format!(
+                            "a Split TileMap lands codes and gains, not {} outputs",
+                            outputs.len()
+                        )));
+                    };
+                    let (code_bytes, gain_bytes) = split_bytes(&input, &transform)?;
+                    drop(input);
+                    self.write_buffer(codes, 0, &code_bytes)?;
+                    self.write_buffer(gains, 0, &gain_bytes)?;
+                    return Ok(());
+                }
                 TileMapKind::Repack => {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?
@@ -1787,7 +1884,7 @@ impl Walk<'_, '_> {
                 | RepackLayout::AwqU4Zeros
                 | RepackLayout::GptqU4Codes
                 | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
-                RepackLayout::Bicubic { from } => {
+                RepackLayout::Bicubic { from, antialias } => {
                     let batch = spec.batch as usize;
                     let width = if from == DType::F32 { 4 } else { 2 };
                     if bytes.len() != batch * rows * cols * width {
@@ -1813,12 +1910,12 @@ impl Walk<'_, '_> {
                             )));
                         }
                     };
-                    let out = crate::bicubic::resize(
-                        &values,
-                        batch,
-                        [rows, cols],
-                        [target_rows, target_cols],
-                    );
+                    let resize = if antialias {
+                        crate::bicubic::resize_antialiased
+                    } else {
+                        crate::bicubic::resize
+                    };
+                    let out = resize(&values, batch, [rows, cols], [target_rows, target_cols]);
                     Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
                 }
                 RepackLayout::Transposed => {
@@ -1882,7 +1979,7 @@ impl Walk<'_, '_> {
         output: Option<BufferId>,
         bytes: &'b [u8],
         transform: &TransformSpec,
-    ) -> Result<Elementwise<'b>, Error> {
+    ) -> Result<Landing<'b>, Error> {
         let what = match kind {
             TileMapKind::Scale => "Scale",
             TileMapKind::Bias => "Bias",
@@ -1940,9 +2037,26 @@ impl Walk<'_, '_> {
                     )));
                 }
             };
-            return self.per_block(elements, inputs, output, transform, what, kind);
+            return self
+                .per_block(elements, inputs, output, transform, what, kind)
+                .map(Landing::Values);
         }
         let dtype = payload()?;
+        if let Some(UnaryOp::Rem(modulus)) = transform.unary {
+            let signed = match dtype {
+                DType::I64 | DType::I32 | DType::I16 | DType::I8 => Some(true),
+                DType::U64 | DType::U32 | DType::U16 | DType::U8 => Some(false),
+                _ => None,
+            };
+            if let Some(signed) = signed {
+                return Ok(Landing::Rem {
+                    bytes,
+                    width: dtype.bytes_ceil() as usize,
+                    signed,
+                    modulus,
+                });
+            }
+        }
         let op = match kind {
             TileMapKind::Scale => Op::Scale(f32::from_bits(transform.scale_factor_bits)),
             TileMapKind::Bias => Op::Bias(f32::from_bits(transform.bias_bits)),
@@ -1952,11 +2066,11 @@ impl Walk<'_, '_> {
                     .ok_or_else(|| invalid("a Unary transform names no function"))?,
             ),
         };
-        Ok(Elementwise {
+        Ok(Landing::Values(Elementwise {
             elements: Elements::plain(bytes, dtype)?,
             to: dtype,
             op,
-        })
+        }))
     }
 
     /// Each element folded with the factor of its block (`transform`'s

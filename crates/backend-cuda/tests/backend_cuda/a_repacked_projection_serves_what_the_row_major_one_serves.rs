@@ -46,7 +46,7 @@ impl Micro {
             b.read_own(w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     }
 }
 

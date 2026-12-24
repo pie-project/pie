@@ -1,53 +1,5 @@
 #include <metal_simdgroup>
-#include "grid.h"
-
-struct ConvGeom {
-    int c_in;
-    int c_out;
-    int kt, kh, kw;
-    int st, sh, sw;
-
-    int pt;
-    int ph, pw;
-
-    int causal;
-
-    int replicate;
-    int clips;
-    int rows_out;
-
-    int has_cache;
-
-    int dt, dh, dw;
-};
-
-inline int conv_tap_row(
-    thread ConvGeom& g,
-    SpatialClip in,
-    SpatialVoxel o,
-    int cache_base,
-    int it, int ih, int iw,
-    thread bool& from_cache) {
-  from_cache = false;
-  const int hi = o.h * g.sh - g.ph + ih * g.dh;
-  const int wi = o.w * g.sw - g.pw + iw * g.dw;
-  if (hi < 0 || hi >= in.h || wi < 0 || wi >= in.w) return -1;
-  int ti = o.t * g.st - g.pt + it * g.dt;
-  if (ti < 0) {
-    if (g.causal != 0 && g.has_cache != 0) {
-      from_cache = true;
-      return cache_base + ((ti + g.pt) * in.h + hi) * in.w + wi;
-    }
-    if (g.replicate == 0) return -1;
-    ti = 0;
-  }
-  if (ti >= in.t) {
-
-    if (g.causal != 0 || g.replicate == 0) return -1;
-    ti = in.t - 1;
-  }
-  return ravel(in, ti, hi, wi);
-}
+#include "conv_tap.h"
 
 template <typename T>
 [[kernel]] void conv3d(
@@ -102,17 +54,12 @@ template <typename T>
   const int fire_row = row + o_base;
   const int l = clip_of(o_grid, g.clips, fire_row, og);
   device T* out = o + size_t(row) * size_t(g.c_out) + size_t(n);
-  if (l < 0) {
-    if (simd_lid == 0) *out = static_cast<T>(0.0f);
-    return;
-  }
+  if (l < 0) return;
   SpatialClip in = clip_at(grid, l);
   in.off -= x_base;
   const SpatialVoxel v = unravel(og, fire_row - og.off);
 
-  int planes = 0;
-  for (int j = 0; j < l; ++j) planes += clip_plane(clip_at(grid, j));
-  const int cache_base = planes * g.pt;
+  const int cache_base = conv_cache_base(g, grid, l);
 
   const int taps = g.kt * g.kh * g.kw;
   float acc = 0.0f;

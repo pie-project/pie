@@ -2,7 +2,7 @@
 
 //! Dense (vision) attention, tiled over query rows, answers a host
 //! reference at every tile width: across image boundaries, and rows outside
-//! every image left zero.
+//! every image left as they were.
 
 use crate::common::{bf16_bytes, bf16_floats, bf16_round};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
@@ -22,7 +22,8 @@ fn unit(at: u64) -> f32 {
 }
 
 /// Each query row attends every row of its own image (`segments[s]..
-/// segments[s + 1]`); rows outside every image stay zero.
+/// segments[s + 1]`); rows outside every image stay NaN, as the
+/// test lays them.
 fn reference(
     q: &[f32],
     k: &[f32],
@@ -33,7 +34,7 @@ fn reference(
 ) -> Vec<f32> {
     let scale = (hd as f32).sqrt().recip();
     let group = Q_HEADS / KV_HEADS;
-    let mut out = vec![0.0f32; rows * Q_HEADS * hd];
+    let mut out = vec![f32::NAN; rows * Q_HEADS * hd];
     for s in segments.windows(2) {
         let (b, e) = (s[0] as usize, s[1] as usize);
         for row in b..e {
@@ -112,7 +113,7 @@ fn the_dense_attention_answers_its_host_reference() {
         let want = reference(&q, &k, &v, &segments, rows, hd);
         for (i, (w, g)) in want.iter().zip(&got).enumerate() {
             assert!(
-                g.is_finite() && (w - g).abs() <= 2e-3,
+                (w.is_nan() && g.is_nan()) || (w - g).abs() <= 2e-3,
                 "d{hd}: output {i} is {g}, the reference {w}"
             );
         }

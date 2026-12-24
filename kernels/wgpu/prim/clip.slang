@@ -62,15 +62,22 @@ int ravel(Clip g, int t, int h, int w) {
 }
 
 // The rows `[begin, end)` of the segment that holds a clip's `local` row:
-// the whole clip, or (`seg_frames > 0`) its run of `seg_frames` frames.
+// the whole clip, (`seg_frames > 0`) its run of `seg_frames` frames, or
+// (`seg_frames < 0`) its frames through the row's own.
 void segment_of(Clip g, int local, int seg_frames, out int begin, out int end) {
-    if (seg_frames <= 0) {
+    if (seg_frames == 0) {
         begin = g.off;
         end = g.off + clip_voxels(g);
         return;
     }
     int plane = clip_plane(g);
     int frame = plane > 0 ? local / plane : 0;
+    // Frame-causal (`seg_frames < 0`): the clip's frames through its own.
+    if (seg_frames < 0) {
+        begin = g.off;
+        end = g.off + min(frame + 1, g.t) * plane;
+        return;
+    }
     int first = frame / seg_frames * seg_frames;
     int last = min(first + seg_frames, g.t);
     begin = g.off + first * plane;

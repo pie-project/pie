@@ -13,7 +13,7 @@
 //! runtime's figures stand, the budget capping them.
 #![allow(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::Result;
 
@@ -45,9 +45,21 @@ impl Integrated {
 /// figures are then the runtime's.
 static STATED: AtomicBool = AtomicBool::new(false);
 
-/// Records whether the load's allowance states a device budget.
+/// The device budget the operator stated, in bytes, where [`STATED`] says one is.
+static BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Records whether the load's allowance states a device budget, and what.
 pub fn stated(budget: Option<u64>) {
+    BUDGET.store(budget.unwrap_or(0), Ordering::Relaxed);
     STATED.store(budget.is_some(), Ordering::Relaxed);
+}
+
+/// The device budget the load's allowance states ([`stated`]).
+#[must_use]
+pub fn budget() -> Option<u64> {
+    STATED
+        .load(Ordering::Relaxed)
+        .then(|| BUDGET.load(Ordering::Relaxed))
 }
 
 /// Whether the load's allowance states a device budget ([`stated`]).

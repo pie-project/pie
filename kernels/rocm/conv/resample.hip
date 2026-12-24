@@ -25,10 +25,8 @@ __global__ __launch_bounds__(256) void upsample_nearest(const T* __restrict__ x,
     const int col = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = from_f32<T>(0.f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int ti = keep_first ? (o.t == 0 ? 0 : (o.t - 1) / ft + 1) : o.t / ft;
@@ -47,10 +45,8 @@ __global__ __launch_bounds__(256) void pixel_shuffle(const T* __restrict__ x, co
     const int col = static_cast<int>(e % c);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = from_f32<T>(0.f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int ot = o.t + trim_t;
@@ -73,10 +69,8 @@ __global__ __launch_bounds__(256) void pixel_unshuffle(const T* __restrict__ x, 
     const int col = static_cast<int>(e % c_out);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = from_f32<T>(0.f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     const int cin = col / r;
@@ -101,10 +95,8 @@ __global__ __launch_bounds__(256) void avg_down(const T* __restrict__ x, const i
     const int n = static_cast<int>(e % c_out);
     Lane og;
     const int l = lane_of(o_grid, lanes, row, og);
-    if (l < 0) {
-        y[e] = from_f32<T>(0.f);
-        return;
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
     const Lane ig = lane_at(grid, l);
     const Voxel o = unravel(og, row - og.off);
     // A time axis that does not divide by r1 is padded in front, and the

@@ -79,6 +79,8 @@ struct AttentionVariantBase {
   constexpr static uint32_t window_right = 0;
   // PIE: whether a row's keys run to its lane's last (`OpenAhead`).
   constexpr static bool open_ahead = false;
+  // PIE: whether a causal row reads on to its own last key (`Ceiled`).
+  constexpr static bool ceiled = false;
   REGISTER_LOGITS_TRANSFORM(params, logits, batch_idx, qo_idx, kv_idx, qo_head_idx, kv_head_idx,
                             { return logits; })
 

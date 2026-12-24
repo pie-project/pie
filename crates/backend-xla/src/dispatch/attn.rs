@@ -1,16 +1,8 @@
 use crate::lower::stablehlo::attn;
 use poem_exec::{DispatchAttn, KernelError};
-use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operands, StructKind};
 
 use crate::run::{Run, StructSlot};
-
-fn segment(segment: VoxelSegment) -> crate::lower::stablehlo::attn::voxel::Segment {
-    match segment {
-        VoxelSegment::Clip => crate::lower::stablehlo::attn::voxel::Segment::Lane,
-        VoxelSegment::Frames(n) => crate::lower::stablehlo::attn::voxel::Segment::Frames(n),
-    }
-}
 
 impl DispatchAttn for Run<'_> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
@@ -105,7 +97,7 @@ impl Run<'_> {
                     k_v,
                     v_v,
                     grid_v,
-                    segment(*how),
+                    *how,
                     *sm_scale,
                     o_y.landing(),
                     self.grid_base(*grid, *q),
@@ -158,6 +150,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
@@ -210,6 +203,7 @@ impl Run<'_> {
             }
 
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -306,6 +300,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
@@ -341,6 +336,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -462,6 +458,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
@@ -505,6 +502,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -548,6 +546,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -581,6 +580,7 @@ impl Run<'_> {
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 // A lane stating a mask never reaches `attn.decode` here: its
                 // fire is refused (`Fault::MaskUnread`), so the masks state none.
@@ -614,6 +614,7 @@ impl Run<'_> {
                 crate::lower::attn::attend(self.ctx(), call, pool)
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -648,6 +649,7 @@ impl Run<'_> {
                 crate::lower::attn::attend_fresh(self.ctx(), call, pool, self.fresh(*cache))
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,

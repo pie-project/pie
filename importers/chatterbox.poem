@@ -1,24 +1,26 @@
 # How a release of Chatterbox is read onto the program
 # `models/chatterbox.poem` makes: the release's T3 and S3Gen weights, the
-# vocoder's weight-normed or not. Each weight is read under its canonical
-# name, the path of its field in the model's state.
+# vocoder's convolutions folded where weight-normed, and its voice
+# (`conds.pt`, read beside them under its dict paths, `t3.speaker_emb`,
+# `gen.prompt_feat`, ..., its i64 token ids as the f32 the voice holds).
+# Each weight is read under its canonical name, the path of its field in the
+# model's state.
 
 load("../models/chatterbox.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "told")
+load("./lib/vocoder.poem", "read_conv_transpose", "read_weight_normed")
 
-def held_of(names):
-    """The first of `names` the checkpoint holds: a weight-normed release
-    spells its weight otherwise."""
-    for name in names:
-        if has(name):
-            return name
-    return names[-1]
+# The T3 checkpoint of each size: the release ships its multilingual T3s
+# beside it, their tensors named alike, which no size here reads.
+T3_FILES = {"0p5b": "t3_cfg.safetensors"}
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    # (S3Gen's v3 and the `.pt` twins of its safetensors beside them unread)
+    b.read_files([T3_FILES[m.args.get("size", "0p5b")], "s3gen.safetensors", "conds.pt"])
 
     def read_b(reads, proj, stem):
         read_tensor(reads, proj.w, stem + ".weight")
@@ -33,29 +35,27 @@ def checkpoints(b, s, m):
         read_expr(reads, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
         read_tensor(reads, cv.bias, stem + ".bias")
 
-    def read_wn_conv(reads, cv, stem):
-        names = [stem + ".weight", stem + ".parametrizations.weight.original1"]
-        read_expr(reads, cv.w, names, lambda: (lambda name: src(name).transmute(cv.w.shape, stored(name)))(held_of(names)))
-        read_tensor(reads, cv.bias, stem + ".bias")
-
     def read_flow_enc_layer(reads, layer, pfx):
         read_ln(reads, layer.norm_mha, pfx + ".norm_mha")
         read_b(reads, layer.q, pfx + ".self_attn.linear_q")
         read_b(reads, layer.k, pfx + ".self_attn.linear_k")
         read_b(reads, layer.v, pfx + ".self_attn.linear_v")
         read_b(reads, layer.out, pfx + ".self_attn.linear_out")
+        read_tensor(reads, layer.rel_k, pfx + ".self_attn.linear_pos.weight")
+        read_tensor(reads, layer.bias_u, pfx + ".self_attn.pos_bias_u")
+        read_tensor(reads, layer.bias_v, pfx + ".self_attn.pos_bias_v")
         read_ln(reads, layer.norm_ff, pfx + ".norm_ff")
         read_b(reads, layer.w1, pfx + ".feed_forward.w_1")
         read_b(reads, layer.w2, pfx + ".feed_forward.w_2")
 
+    def read_causal_block(reads, blk, pfx):
+        read_conv(reads, blk.conv, pfx + ".block.0")
+        read_ln(reads, blk.norm, pfx + ".block.2")
+
     def read_cfm_stage(reads, st, pfx):
-        read_conv(reads, st.res.conv1, pfx + ".0.block1.block.0")
-        read_tensor(reads, st.res.gn1_w, pfx + ".0.block1.block.2.weight")
-        read_tensor(reads, st.res.gn1_b, pfx + ".0.block1.block.2.bias")
+        read_causal_block(reads, st.res.block1, pfx + ".0.block1")
         read_b(reads, st.res.time_mlp, pfx + ".0.mlp.1")
-        read_conv(reads, st.res.conv2, pfx + ".0.block2.block.0")
-        read_tensor(reads, st.res.gn2_w, pfx + ".0.block2.block.2.weight")
-        read_tensor(reads, st.res.gn2_b, pfx + ".0.block2.block.2.bias")
+        read_causal_block(reads, st.res.block2, pfx + ".0.block2")
         read_conv(reads, st.res.res_conv, pfx + ".0.res_conv")
         for j, tf in enumerate(st.tfs):
             tp = "{}.1.{}.".format(pfx, j)
@@ -68,7 +68,19 @@ def checkpoints(b, s, m):
             read_b(reads, tf.ff1, tp + "ff.net.0.proj")
             read_b(reads, tf.ff2, tp + "ff.net.2")
 
+    def read_as(reads, w, name, dims):
+        """`name` as the f32 `dims` `w` declares (a token id exactly)."""
+        read_expr(reads, w, name, lambda: src(name) if list(shape(name)) == dims else src(name).transmute(dims, stored(name)))
+
     def read(reads, m):
+        vo = m.voice
+        read_as(reads, vo.t3_tokens, "t3.cond_prompt_speech_tokens", [c.t3_prompt, 1])
+        read_as(reads, vo.t3_speaker, "t3.speaker_emb", [1, c.t3_spk_dim])
+        read_as(reads, vo.emotion, "t3.emotion_adv", [1, 1])
+        read_as(reads, vo.gen_tokens, "gen.prompt_token", [c.gen_prompt, 1])
+        read_as(reads, vo.prompt_mel, "gen.prompt_feat", [2 * c.gen_prompt, c.mel_bins])
+        read_as(reads, vo.xvector, "gen.embedding", [1, c.flow_spk_dim])
+
         ce = m.cond_enc
         read_b(reads, ce.spkr_enc, "cond_enc.spkr_enc")
         read_tensor(reads, ce.emotion_adv, "cond_enc.emotion_adv_fc.weight")
@@ -98,7 +110,6 @@ def checkpoints(b, s, m):
             read_tensor(reads, layer.mlp.down, p("mlp.down_proj.weight"))
         read_tensor(reads, t3.norm.w, "tfmr.norm.weight")
         read_tensor(reads, t3.speech_head, "speech_head.weight")
-        read_tensor(reads, t3.text_head, "text_head.weight")
 
         se = m.s3_enc
         read_tensor(reads, se.input_embed, "flow.input_embedding.weight")
@@ -126,29 +137,41 @@ def checkpoints(b, s, m):
             read_cfm_stage(reads, mid, "flow.decoder.estimator.mid_blocks.{}".format(i))
         read_cfm_stage(reads, cf.up, "flow.decoder.estimator.up_blocks.0")
         read_conv(reads, cf.up_conv, "flow.decoder.estimator.up_blocks.0.2")
-        read_conv(reads, cf.final_conv, "flow.decoder.estimator.final_block.block.0")
+        read_causal_block(reads, cf.final_block, "flow.decoder.estimator.final_block")
         read_conv(reads, cf.final_proj, "flow.decoder.estimator.final_proj")
 
+        def read_hift_conv(cv, stem, c_in, c_out, k):
+            read_weight_normed(reads, cv.w, stem, [c_out, c_in, k])
+            read_tensor(reads, cv.bias, stem + ".bias")
+
+        def read_hift_resblock(rb, stem, ch, k):
+            for j in range(len(c.hift_res_dilations)):
+                read_tensor(reads, rb.act1[j].alpha, stem + ".activations1.{}.alpha".format(j))
+                read_hift_conv(rb.convs1[j], stem + ".convs1.{}".format(j), ch, ch, k)
+                read_tensor(reads, rb.act2[j].alpha, stem + ".activations2.{}.alpha".format(j))
+                read_hift_conv(rb.convs2[j], stem + ".convs2.{}".format(j), ch, ch, k)
+
+        f0 = m.f0
+        for i, cv in enumerate(f0.convs):
+            read_hift_conv(cv, "mel2wav.f0_predictor.condnet.{}".format(2 * i), c.mel_bins if i == 0 else c.f0_ch, c.f0_ch, 3)
+        read_b(reads, f0.classifier, "mel2wav.f0_predictor.classifier")
+        read_b(reads, m.source.m_source.l_linear, "mel2wav.m_source.l_linear")
         vc = m.vocoder
-        read_wn_conv(reads, vc.conv_pre, "mel2wav.conv_pre")
-        ch = c.hifi_ch
-        rb_idx = 0
-        for i, k in enumerate(c.hifi_kernels):
+        read_hift_conv(vc.conv_pre, "mel2wav.conv_pre", c.mel_bins, c.hift_ch, 7)
+        ch = c.hift_ch
+        n_bins = c.n_fft + 2
+        for i, (r, k) in enumerate(zip(c.hift_rates, c.hift_kernels)):
             c_out = ch // 2
-            up_stem = "mel2wav.ups.{}".format(i)
-            up_ws = [up_stem + ".weight", up_stem + ".parametrizations.weight.original1"]
-            read_expr(reads, vc.ups[i].w, up_ws, lambda: (lambda up_w: src(up_w).permute([ch, c_out, k], [1, 0, 2], stored(up_w)).transmute([c_out, ch * k], stored(up_w)))(held_of(up_ws)))
-            read_tensor(reads, vc.ups[i].bias, up_stem + ".bias")
-            for rb in vc.resblocks[i]:
-                rp = "mel2wav.resblocks.{}.".format(rb_idx)
-                for j in range(len(c.hifi_res_dilations)):
-                    read_tensor(reads, rb.act1[j].alpha, rp + "activations1.{}.alpha".format(j))
-                    read_wn_conv(reads, rb.convs1[j], rp + "convs1.{}".format(j))
-                    read_tensor(reads, rb.act2[j].alpha, rp + "activations2.{}.alpha".format(j))
-                    read_wn_conv(reads, rb.convs2[j], rp + "convs2.{}".format(j))
-                rb_idx += 1
+            read_conv_transpose(reads, vc.ups[i], "mel2wav.ups.{}".format(i), ch, c_out, k, r, (k - r) // 2)
+            down = "mel2wav.source_downs.{}".format(i)
+            taps = vc.source_downs[i].w.shape[1] // n_bins
+            read_expr(reads, vc.source_downs[i].w, down + ".weight", lambda: src(down + ".weight").transmute([c_out, n_bins * taps], stored(down + ".weight")))
+            read_tensor(reads, vc.source_downs[i].bias, down + ".bias")
+            read_hift_resblock(vc.source_resblocks[i], "mel2wav.source_resblocks.{}".format(i), c_out, c.hift_src_kernels[i])
+            for j, rb in enumerate(vc.resblocks[i]):
+                read_hift_resblock(rb, "mel2wav.resblocks.{}".format(i * len(c.hift_res_kernels) + j), c_out, c.hift_res_kernels[j])
             ch = c_out
-        read_wn_conv(reads, vc.conv_post, "mel2wav.conv_post")
+        read_hift_conv(vc.conv_post, "mel2wav.conv_post", ch, n_bins, 7)
 
     return [
         checkpoint(

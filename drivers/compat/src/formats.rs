@@ -1,6 +1,6 @@
 //! Each family's chat formats: the releases' templates a driver writes a
-//! prompt by, named as a route's `args.format` names them,
-//! and the knobs it may state besides. Plain data and functions over
+//! prompt by, named as a model's meta names its own (`format`), and the
+//! knobs a route may state besides. Plain data and functions over
 //! [`inferlet::pieces`], so a guest that is no driver writes a release's
 //! prompt as its driver does.
 

@@ -24,13 +24,15 @@ const FORMATS: &[&str] = &[
     "qwen3_vl",
     "qwen3_next",
     "qwen35",
+    "qwen35_small",
     "qwen38",
     "qwen38_max",
+    "ornith15",
     "nanbeige43",
 ];
 
 fn template(format: &str) -> Template {
-    let variant = Variant::of_args(&json!({ "format": format })).unwrap();
+    let variant = Variant::stated(&json!({ "format": format }), &json!({})).unwrap();
     Template::new(encode, specials(), variant).unwrap()
 }
 

@@ -3,6 +3,9 @@
 
 // `PIE_CELLS`: a row of a `tgrid` clip gets its patch's (t, h, w) and the clip's size in the
 // last three columns, any other row positions[row] in column `axis`.
+// `PIE_GROUP_FIRST`: packed row csr[g] of `x` for the row's lane's group `g`, zeros where the
+// group packs none. `csr` counts fire rows, so `x` is read fire-wide, whatever window `y`'s rows
+// are run in.
 
 #if defined(PIE_CELLS)
 [[vk::binding(0)]] StructuredBuffer<int> tgrid;
@@ -27,7 +30,6 @@ PIE_PARAMS(3, Params, params);
 
 struct Params {
     uint width;
-    uint x_rows;
     uint lane_count;
     uint group_count;
     uint rows;
@@ -78,9 +80,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
     int first = (g >= 0 && uint(g) < params.group_count && csr[g + 1] > csr[g]) ? csr[g] : -1;
     uint at = params.width * row;
     for (uint c = 0u; c < params.width; ++c) {
-        y[at + c] = (first >= 0 && uint(first) < params.x_rows)
-            ? x[params.width * uint(first) + c]
-            : 0.0;
+        y[at + c] = first >= 0 ? x[params.width * uint(first) + c] : 0.0;
     }
 #else
     int l = lanes[row];

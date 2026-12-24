@@ -516,9 +516,13 @@ impl Reading {
 
     /// The reading's trace: the catalog model the program was compiled from.
     pub fn trace(&self) -> R<Trace> {
-        Ok(poem_compiler::catalog::parse(&self.model)
-            .ok_or_else(|| format!("no catalog model {}", self.model))?
-            .trace(poem_ir::Platform::Cerebras))
+        Ok(self.deployment()?.trace(poem_ir::Platform::Cerebras))
+    }
+
+    /// The catalog deployment the reading is of.
+    pub fn deployment(&self) -> R<poem_compiler::catalog::Deployment> {
+        poem_compiler::catalog::parse(&self.model)
+            .ok_or_else(|| format!("no catalog model {}", self.model))
     }
 
     /// A step of the reading: a lane a class, a voxel lane on the grid `grid`, and the guest inputs

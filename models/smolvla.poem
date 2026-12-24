@@ -3,16 +3,21 @@
 # truncated SmolVLM2 backbone (a SigLIP vision tower with a 4x4
 # pixel-unshuffle connector, the part `vision`, feeding a SmolLM2 GQA
 # decoder) beside a flow-matching action expert that alternates
-# self-attention (even layers) and cross-attention to the backbone's KV rows
-# (odd layers). Its weights state no dtype: the deployment's precisions hold
+# self-attention (even layers) and cross-attention (odd layers) to the
+# prefix's keys and values. Two readings: `vlm` reads the prefix (images,
+# language, the state's row) into the backbone's kv rows and writes out the
+# crossed layers' keys and values (`kv`); `action` reads a chunk of noisy
+# actions past the prefix in its set, its self-attention layers beside the
+# prefix in the backbone's kv rows, its cross-attention layers over the
+# memory lane (`stream = memory`, the `kv` rows as `vlm_kv`) its group
+# carries. Its weights state no dtype: the deployment's precisions hold
 # them; imported to a target, the backbone's projections take it, and the
-# table, the head, the tower and the action expert stay at the compute
-# dtype. Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by
-# `importers/smolvla.poem`.
+# table, the tower and the action expert stay at the compute dtype. Its kv
+# rows are kept at the `kv_dtype` it is given, else at the deployment's kv
+# dtype. A release is read onto it by `importers/smolvla.poem`.
 
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
-load("./lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/sizes.poem", "sized")
 
 # SmolVLM2's tokenizer: byte-level BPE (individual digits split apart; its
@@ -33,6 +38,7 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+PI = 3.141592653589793
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
@@ -99,30 +105,48 @@ def vision_tower(c, t):
     return module(s, forward)
 
 def vlm_layer(c):
-    """SmolLM2 GQA layer: RoPE over paged KV, SwiGLU MLP."""
-    kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
+    """SmolLM2 GQA layer: RoPE over paged KV (its prefix reading the mask
+    its guest states, both ways), SwiGLU MLP."""
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
-        attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, None, kv, c.theta, eps = c.eps, scores = False),
+        attn = struct(
+            q = linear(c.hidden, c.q_heads * hd),
+            k = linear(c.hidden, c.kv_heads * hd),
+            v = linear(c.hidden, c.kv_heads * hd),
+            o = linear(c.q_heads * hd, c.hidden),
+            kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
+        ),
         mlp_norm = rmsnorm(c.hidden, eps = c.eps),
         mlp = swiglu(c.hidden, c.inter),
     )
 
-    def forward(s, y, arm, positions):
-        y = residual_add(s.attn(s.attn_norm(y), arm, positions), y)
-        return residual_add(s.mlp(s.mlp_norm(y)), y)
+    def forward(s, y, arm, positions, last = False):
+        n = s.attn_norm(y)
+        q, k = ops.elemwise.rope(s.attn.q(n), positions, hd, c.theta, rotary.full(), k = s.attn.k(n))
+        v = s.attn.v(n)
+        ops.attn.kv_append(k, v, s.attn.kv)
+        if last:
+            # No row reads the last layer's output: its keys and values are
+            # all it gives.
+            return None, k, v
+        plan = ops.attn.plan(arm, c.q_heads, c.kv_heads, hd, None)
+        o = ops.attn.paged(q, plan, arm.kv(s.attn.kv), None, hd, c.kv_heads, sm_scale, mask = arm.whole_mask(), causal = False)
+        y = residual_add(s.attn.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y), k, v
 
     return module(s, forward)
 
 def vlm_backbone(c, n_layers):
-    """SmolVLM2's decoder and the robot state's projection."""
+    """SmolVLM2's decoder and the robot state's projection: the prefix's
+    keys and values, kept in each layer's kv rows, and those of the layers
+    the expert crosses into written out (`kv`) for its memory."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         tower = vision_tower(c, c.vision),
         state_proj = linear(c.state_dim, c.hidden, bias = True, group = "policy"),
         layers = [vlm_layer(c) for _ in range(n_layers)],
-        norm = rmsnorm(c.hidden, eps = c.eps),
-        lm_head = linear(c.hidden, c.vocab, group = "head"),
     )
 
     def forward(s, arm, is_vlm):
@@ -135,6 +159,7 @@ def vlm_backbone(c, n_layers):
                 arm.patch_routes().on(vlm_media),
                 y.on(vlm_media),
             ).everywhere().on(is_vlm)
+        y = y * f32(sqrt(c.hidden))
         dense_dt = s.state_proj.bias.dtype
         state_emb = ops.gather.rows(
             s.state_proj(arm.input("state", dense_dt, "lane", c.state_dim)),
@@ -144,17 +169,21 @@ def vlm_backbone(c, n_layers):
         y = is_state.select(state_emb.cast(dtype.f32), y.cast(dtype.f32)).cast(dense_dt)
 
         positions = arm.positions()
-        for layer in s.layers:
-            y = layer(y, arm, positions)
-        x = ops.gather.rows(s.norm(y), arm.readout_rows())
-        output("logits", ops.linear.lm_head(x, s.lm_head))
+        crossed = []
+        for l, layer in enumerate(s.layers):
+            y, k, v = layer(y, arm, positions, last = l == len(s.layers) - 1)
+            if l % c.self_attn_every != 0:
+                crossed.append(k)
+                crossed.append(v)
+        output("kv", ops.gather.concat_cols(crossed).cast(dtype.f32))
 
     return module(s, forward)
 
 def expert_layer(c, is_cross):
-    """An action expert layer: self-attention on even layers (`k`/`v` read
-    the expert's width), cross-attention to the backbone's KV rows on odd
-    ones (`k`/`v` read the KV width)."""
+    """An action expert layer: self-attention on even layers, its keys and
+    values beside the prefix's in the backbone layer's kv rows;
+    cross-attention to the prefix's keys and values (the memory's rows) on
+    odd ones, `k`/`v` reading the KV width."""
     eh = c.expert_hidden
     hd = c.head_dim
     q_w = c.q_heads * hd
@@ -171,45 +200,41 @@ def expert_layer(c, is_cross):
         mlp = swiglu(eh, c.expert_inter, group = "policy"),
     )
 
-    def forward(s, y, positions, act_g, mem_k, mem_v, mem_g):
+    def forward(s, y, arm, positions, own_positions, kv, mem, act_g, mem_g):
         n = s.attn_norm(y)
         if is_cross:
-            q = ops.elemwise.rope(s.q(n), positions, hd, c.theta, rotary.partial(hd))
-            k = s.k(mem_k)
-            v = s.v(mem_v)
+            q = ops.elemwise.rope(s.q(n), own_positions, hd, c.theta, rotary.partial(hd))
+            mem_k, mem_v = ops.gather.split_cols(mem, kv_w)
             o = ops.attn.ragged(
                 ops.gather.pack_rows(q, act_g.perm),
-                ops.gather.pack_rows(k, mem_g.perm),
-                ops.gather.pack_rows(v, mem_g.perm),
+                ops.gather.pack_rows(s.k(mem_k), mem_g.perm),
+                ops.gather.pack_rows(s.v(mem_v), mem_g.perm),
                 act_g.csr,
                 mem_g.csr,
                 hd,
                 sm_scale,
                 group_block_diagonal(),
             )
+            o = ops.gather.unpack_rows(o, act_g.perm)
         else:
             q, k = ops.elemwise.rope(s.q(n), positions, hd, c.theta, rotary.full(), k = s.k(n))
-            v = s.v(n)
-            o = ops.attn.ragged(
-                ops.gather.pack_rows(q, act_g.perm),
-                ops.gather.pack_rows(k, act_g.perm),
-                ops.gather.pack_rows(v, act_g.perm),
-                act_g.csr,
-                act_g.csr,
-                hd,
-                sm_scale,
-                group_block_diagonal(),
-            )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, act_g.perm)), y)
+            ops.attn.kv_append(k, s.v(n), kv)
+            plan = ops.attn.plan(arm, c.q_heads, c.kv_heads, hd, None)
+            o = ops.attn.paged(q, plan, arm.kv(kv), None, hd, c.kv_heads, sm_scale)
+        y = residual_add(s.o(o), y)
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
 
 def action_expert(c, n_layers):
     """The flow-matching action expert: a sinusoidal time MLP, interleaved
-    self- and cross-attention, the velocity's projection."""
+    self- and cross-attention, the velocity's projection. Its lane's rows
+    sit past the prefix in the prefix's set; the memory lane beside them in
+    its group carries the crossed layers' prefix keys and values (`vlm_kv`,
+    what the prefix writes out as `kv`)."""
     eh = c.expert_hidden
     kv_w = c.kv_heads * c.head_dim
+    crossed = [l for l in range(n_layers) if l % c.self_attn_every != 0]
     s = struct(
         action_in_proj = linear(c.action_dim, eh, bias = True, group = "policy"),
         action_time_mlp_in = linear(2 * eh, eh, bias = True, group = "policy"),
@@ -219,25 +244,30 @@ def action_expert(c, n_layers):
         action_out_proj = linear(eh, c.action_dim, bias = True, group = "policy"),
     )
 
-    def forward(s, arm):
+    def forward(s, arm, kvs):
         dense_dt = s.action_in_proj.bias.dtype
         is_mem = fact.switch("stream", "memory")
         mem_arm, tok_arm = arm.on(is_mem), arm.on(~is_mem)
         mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
         act_g = struct(perm = tok_arm.row_permutation(), csr = tok_arm.group_indptr())
 
-        mem = mem_arm.input("vlm_kv", dense_dt, "row", 2 * kv_w)
-        mem_k, mem_v = ops.gather.split_cols(mem, kv_w)
+        mem = mem_arm.input("vlm_kv", dtype.f32, "row", 2 * kv_w * len(crossed)).cast(dense_dt)
+        mems = ops.gather.split_cols(mem, [2 * kv_w for _ in crossed]) if len(crossed) > 1 else [mem]
 
         act_emb = s.action_in_proj(tok_arm.input("actions", dense_dt, "row", c.action_dim))
         t = tok_arm.input("timestep", dtype.f32, "lane", 1)
-        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 2.0 * PI / c.min_period, span = eh // 2 - 1).cast(dense_dt)
         time_emb = ops.gather.rows(t_freq, tok_arm.request_of_token())
         y = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
 
+        # The expert crosses into the prefix at its own positions from 0:
+        # past the prefix's rows, the memory's count of them.
         positions = tok_arm.positions()
-        for layer in s.layers:
-            y = layer(y, positions, act_g, mem_k, mem_v, mem_g)
+        prefix = ops.gather.group_rows(mem_g.csr, arm.group_of_lane(), arm.request_of_token()).on(~is_mem)
+        own_positions = (positions.cast(dtype.f32) - prefix).cast(dtype.i32)
+        for l, layer in enumerate(s.layers):
+            mem_l = mems[crossed.index(l)] if l in crossed else None
+            y = layer(y, tok_arm, positions, own_positions, kvs[l], mem_l, act_g, mem_g)
         x = ops.gather.rows(s.norm(y), tok_arm.readout_rows())
         output("velocity", s.action_out_proj(x))
 
@@ -257,16 +287,14 @@ def smolvla(c, layers = None):
         switch("reading", ["vlm", "action"])
         switch("stream", ["tokens", "memory"])
         is_vlm = fact.switch("reading", "vlm")
-        vlm_arm = inputs.on(is_vlm)
-        s.vlm(vlm_arm, is_vlm)
-        s.expert(inputs.on(fact.switch("reading", "action")))
+        s.vlm(inputs.on(is_vlm), is_vlm)
+        s.expert(inputs.on(fact.switch("reading", "action")), [layer.attn.kv for layer in s.vlm.layers])
 
     # Imported to `target`: the backbone's projections at the target; the
-    # table, the head, the tower and the policy's projections at the compute
-    # dtype.
+    # table, the tower and the policy's projections at the compute dtype.
     def precisions(target):
         dense = compute(target)
-        return {"table": dense, "head": dense, "tower": dense, "policy": dense}
+        return {"table": dense, "tower": dense, "policy": dense}
 
     return program(
         s,
@@ -274,6 +302,15 @@ def smolvla(c, layers = None):
         parts = {"vision": "vlm.tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
+        # The context it serves, 4096 tokens, as it served before: its
+        # prefix (each picture's 64 tokens, the language's, up to the
+        # release's `tokenizer_max_length` 48, and the state's row) and its
+        # chunk of `chunk_size` actions past it fill the prefix's set, and
+        # the memory (the prefix's crossed keys and values) one of its own.
+        # The release fixes no count of pictures, and no route serves its
+        # `action` reading yet; its positions are rotary, and its config
+        # names its backbone (`vlm_model_name`) and states no length.
+        meta = {"context": 4096},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -296,7 +333,7 @@ SIZES = {
         steps = 10,
         min_period = 0.004,
         max_period = 4.0,
-        theta = 100000.0,
+        theta = 10000.0,
         eps = 1e-5,
         vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072, patch = 16, image_size = 512, merge = 4, norm_eps = 1e-6),
     ),

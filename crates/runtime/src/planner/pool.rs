@@ -1,6 +1,7 @@
 use super::ProcessId;
 use std::collections::HashSet;
 
+use crate::store::kv::KvCensus;
 use crate::store::rs::{RsStore, RsUnits};
 
 /// The device's chunks by slot shape, each free and in all. In the
@@ -254,7 +255,8 @@ pub struct ChunkMap {
     /// ([`crate::store::slots::SlotPool::headroom`]); `None`: no bound.
     /// A free chunk opened takes one; a chunk emptied gives one back.
     pub headroom: Option<u32>,
-    /// The chunks a segment holds; a run lies inside one. `0`: no bound.
+    /// The chunks a run lies inside: a segment's, or those of the segments
+    /// the engine binds together. `0`: no bound.
     pub segment_chunks: u32,
 }
 
@@ -694,6 +696,63 @@ pub struct CapacityCensus {
     pub moving: u64,
 }
 
+/// What [`census_of`] counts: every tier's chunks and what they hold, in
+/// kv pages of `per_chunk` a chunk (1 where the kv list holds no bytes: a
+/// chunk is then the unit and `kv` is empty).
+pub(crate) struct CensusParts {
+    pub state_chunks: u32,
+    pub host_chunks: u32,
+    pub per_chunk: u64,
+    pub chunk_bytes: u64,
+    pub kv: KvCensus,
+    /// Guest state and tables, their bytes; of them, what lies on disk;
+    /// and the room their shapes hold open past them.
+    pub footprint: u64,
+    pub on_disk: u64,
+    pub slack: u64,
+    /// Recurrent state, in the census's unit.
+    pub rs: u64,
+    pub vm_swap_pages: u32,
+}
+
+/// The capacity census of `parts` ([`PoolPort::capacity_census`]): bytes
+/// become its unit through the chunk they fill, counted wide so a large
+/// footprint at many pages a chunk does not wrap.
+pub(crate) fn census_of(parts: &CensusParts) -> Option<CapacityCensus> {
+    let per_chunk = parts.per_chunk;
+    if per_chunk == 0 {
+        return None;
+    }
+    let chunk_bytes = parts.chunk_bytes.max(1);
+    let kv = &parts.kv;
+    let disk_chunks = u64::from(kv.disk_slots) / per_chunk;
+    let as_units = |bytes: u64| -> u64 {
+        let units = u128::from(bytes) * u128::from(per_chunk);
+        u64::try_from(units.div_ceil(u128::from(chunk_bytes))).unwrap_or(u64::MAX)
+    };
+    // The disk chunks parked parts take, past their bytes.
+    let disk_slack =
+        u64::try_from(u128::from(kv.guest_disk) * u128::from(chunk_bytes) / u128::from(per_chunk))
+            .unwrap_or(u64::MAX)
+            .saturating_sub(parts.on_disk);
+    Some(CapacityCensus {
+        whole: (u64::from(parts.state_chunks) + u64::from(parts.host_chunks) + disk_chunks)
+            .saturating_mul(per_chunk)
+            .saturating_add(u64::from(parts.vm_swap_pages)),
+        held: kv
+            .held
+            .saturating_add(as_units(parts.footprint))
+            .saturating_add(parts.rs),
+        slack: u64::try_from(
+            u128::from(parts.slack.saturating_add(disk_slack)) * u128::from(per_chunk)
+                / u128::from(chunk_bytes),
+        )
+        .unwrap_or(u64::MAX),
+        idle: kv.idle,
+        moving: kv.moving,
+    })
+}
+
 pub trait PoolPort: Send + Sync + 'static {
     /// The device's chunks by shape.
     fn chunk_stats(&self) -> ChunkStats;
@@ -718,12 +777,33 @@ pub trait PoolPort: Send + Sync + 'static {
         free.covers(need) && self.rs_short_chunks(need) == 0
     }
     fn rs_host_stats(&self) -> (RsUnits, RsUnits);
+    /// The state every set and checkpoint holds on the device.
+    fn rs_held(&self) -> RsUnits {
+        let (free, total) = self.rs_stats();
+        total.sub(free)
+    }
     /// Drops idle cache for what a waiter is `short` of, and no more,
     /// lowest retention key first, then least recently used: the planner
     /// runs it once a demote had nothing to move.
     fn reclaim_idle(&self, short: IdleShort) -> IdleReclaim;
     /// Called until it frees nothing, without freeing them.
     fn reclaimable_idle(&self) -> u32;
+    /// The most chunks that would come free with every process but `pid` gone,
+    /// idle cache and guest state too: `u32::MAX` where that is not known.
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let _ = pid;
+        u32::MAX
+    }
+    /// Takes `pid`'s fires held for room back out of their batches, what its
+    /// pipelines queued behind them too, their leases given back; they go
+    /// again once it is resident again. How many, 0 where none was held.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let _ = pid;
+        Box::pin(std::future::ready(0))
+    }
     /// Whether idle cache may hold device room, read without counting it.
     fn holds_idle(&self) -> bool {
         self.reclaimable_idle() > 0
@@ -1106,6 +1186,39 @@ pub trait PoolPort: Send + Sync + 'static {
     fn guest_device_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_pages_of(pid)
     }
+    /// The closes so far of guest state a shard placed
+    /// ([`crate::store::vm::VmTracker::guest_closes`]).
+    fn guest_closes(&self) -> u64 {
+        0
+    }
+    /// Whether the device refused the pool a segment and is asked for it
+    /// again now, a need being short; it is asked by [`Self::back_more`].
+    fn ask_again(&self) -> bool {
+        false
+    }
+    /// Whether the device was so asked and has not answered.
+    fn asking(&self) -> bool {
+        false
+    }
+    /// Asks it for the room of a need short of `room` whole chunks, `kv`
+    /// pages and `rs`, and calls `then` once it answered.
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let _ = (room, kv, rs, then);
+    }
+    /// [`Self::guest_device_pages_of`]'s share no park moves: guest state a
+    /// shard placed itself, which leaves the device as its instances close.
+    /// `None` where it holds none; 0 where all it holds lies in chunks
+    /// others opened.
+    fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
+        let _ = pid;
+        None
+    }
+    /// Whether every chunk of guest state a shard placed itself is `pid`'s:
+    /// no other process's close, nor one under way, gives any back.
+    fn guest_state_all_of(&self, pid: ProcessId) -> bool {
+        let _ = pid;
+        false
+    }
     /// The chunks the governor's target holds back from state
     /// ([`crate::store::shared::SharedPool::held_back_chunks`]): room only
     /// the target's rise gives. 0 where none is held back.
@@ -1352,6 +1465,21 @@ impl RegistryPool {
 }
 
 impl PoolPort for RegistryPool {
+    /// Where the pool's pages keep their ids across a move (the shard
+    /// swaps them, [`super::exec::vm_backed`]) a fire held out of the
+    /// engine finds its pages and records where it left them once its
+    /// process is back; elsewhere none is given back.
+    fn give_back_held(
+        &self,
+        pid: ProcessId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = usize> + Send>> {
+        let stores = crate::store::registry::get(self.model, self.engine);
+        if !super::exec::vm_backed(self.engine, &stores) {
+            return Box::pin(std::future::ready(0));
+        }
+        Box::pin(crate::scheduler::give_back_held(self.engine, pid))
+    }
+
     fn chunk_stats(&self) -> ChunkStats {
         ChunkStats {
             pages: self.device_stats(),
@@ -1409,6 +1537,10 @@ impl PoolPort for RegistryPool {
 
     fn rs_stats(&self) -> (RsUnits, RsUnits) {
         self.with_rs(|rs| (rs.free(), rs.capacity()))
+    }
+
+    fn rs_held(&self) -> RsUnits {
+        self.with_rs(|rs| rs.held_by_all())
     }
 
     fn rs_short_chunks(&self, need: RsUnits) -> u32 {
@@ -1745,6 +1877,21 @@ impl PoolPort for RegistryPool {
             .map_or(u32::MAX, |shared| shared.lock().unwrap().state_chunks_now())
     }
 
+    fn others_chunks_most(&self, pid: ProcessId) -> u32 {
+        let Some(stores) = crate::store::registry::try_get(self.model, self.engine) else {
+            return u32::MAX;
+        };
+        let Some(shared) = stores.shared.clone() else {
+            return u32::MAX;
+        };
+        // Its own as they pack at best, and the guest state a shard states,
+        // whose ever: neither figure says too little is others'.
+        let own = self.own_chunks(&stores, &shared, pid);
+        let used = shared.lock().unwrap().used_state_chunks();
+        let guest = crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.stated().1);
+        used.saturating_sub(own).saturating_add(guest)
+    }
+
     fn state_chunks_most(&self) -> u32 {
         crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared)
@@ -1763,40 +1910,55 @@ impl PoolPort for RegistryPool {
 
     fn capacity_census(&self) -> Option<CapacityCensus> {
         let stores = crate::store::registry::try_get(self.model, self.engine)?;
-        let (state_chunks, per_chunk, chunk_bytes) = {
+        let (state_chunks, list, chunk_bytes) = {
             let shared = stores.shared.as_ref()?.lock().unwrap();
             (
                 shared.state_chunks_now(),
-                shared.list_slots_for_chunks(1),
+                shared.list()?,
                 shared.pool().chunk_bytes(),
             )
         };
-        if per_chunk == 0 {
-            return None;
-        }
         let host_chunks = stores.host.as_ref().map_or(0, |host| {
             let host = host.lock().unwrap();
             host.pool()
                 .total_chunks()
                 .saturating_sub(host.pool().reserved_chunks())
         });
-        let kv = self.with_kv_tagged("planner-capacity-census", |kv| kv.census());
-        let disk_chunks = u64::from(kv.disk_slots) / per_chunk;
         let (footprint, on_disk, slack) = stores.roles.as_ref().map_or((0, 0, 0), |roles| {
             let roles = roles.lock().unwrap();
             (roles.footprint(), roles.footprint_on_disk(), roles.slack())
         });
-        let pages = |bytes: u64| (bytes * per_chunk).div_ceil(chunk_bytes.max(1));
-        // The disk chunks parked parts take, past their bytes.
-        let disk_slack = (kv.guest_disk * chunk_bytes / per_chunk).saturating_sub(on_disk);
-        let rs = self.rs_as_pages(self.with_rs(|rs| rs.census_units()));
-        Some(CapacityCensus {
-            whole: (u64::from(state_chunks) + u64::from(host_chunks) + disk_chunks) * per_chunk
-                + u64::from(self.vm_swap_pages),
-            held: kv.held + pages(footprint) + u64::from(rs),
-            slack: (slack + disk_slack) * per_chunk / chunk_bytes.max(1),
-            idle: kv.idle,
-            moving: kv.moving,
+        let units = self.with_rs(|rs| rs.census_units());
+        // A kv list of no bytes holds nothing: the census counts chunks and
+        // leaves its pages out.
+        let (kv, per_chunk, rs) = if list.slot_bytes == 0 {
+            let chunks = stores
+                .shared
+                .as_ref()
+                .map_or(0, |shared| shared.lock().unwrap().chunks_for(units));
+            (KvCensus::default(), 1, chunks)
+        } else {
+            (
+                self.with_kv_tagged("planner-capacity-census", |kv| kv.census()),
+                u64::from(list.slots_per_chunk),
+                u64::from(self.rs_as_pages(units)),
+            )
+        };
+        census_of(&CensusParts {
+            state_chunks,
+            host_chunks,
+            per_chunk,
+            chunk_bytes,
+            kv,
+            footprint,
+            on_disk,
+            slack,
+            rs,
+            vm_swap_pages: if list.slot_bytes == 0 {
+                0
+            } else {
+                self.vm_swap_pages
+            },
         })
     }
 
@@ -1818,10 +1980,55 @@ impl PoolPort for RegistryPool {
 
     fn guest_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_bytes_as_pages(|roles| roles.footprint_of(pid))
+            + self.guest_fixed_pages_of(pid).unwrap_or(0)
     }
 
     fn guest_device_pages_of(&self, pid: ProcessId) -> u64 {
         self.guest_bytes_as_pages(|roles| roles.device_footprint_of(pid))
+            + self.guest_fixed_pages_of(pid).unwrap_or(0)
+    }
+
+    fn guest_closes(&self) -> u64 {
+        crate::store::vm::tracker(self.engine).map_or(0, |tracker| tracker.guest_closes())
+    }
+
+    fn guest_state_all_of(&self, pid: ProcessId) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| {
+            tracker.guest_open() <= tracker.guest_chunks_of(pid).unwrap_or(0)
+        })
+    }
+
+    fn ask_again(&self) -> bool {
+        crate::rt::has_runtime()
+            && crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.ask_again())
+    }
+
+    fn asking(&self) -> bool {
+        crate::store::vm::tracker(self.engine).is_some_and(|tracker| tracker.asking())
+    }
+
+    fn back_more(&self, room: u64, kv: u32, rs: RsUnits, then: Box<dyn FnOnce() + Send>) {
+        let state = crate::store::registry::try_get(self.model, self.engine)
+            .and_then(|stores| stores.shared)
+            .map_or(0, |shared| shared.lock().unwrap().chunks_for(rs));
+        let kv = u64::from(kv.div_ceil(self.chunks_as_pages(1).max(1)));
+        let chunks = u32::try_from(room + state + kv).unwrap_or(u32::MAX);
+        let engine = self.engine;
+        crate::rt::spawn(async move {
+            let ask = vec![::engine::wire::ShardMutation::BackMore { chunks }];
+            if let Err(why) = crate::scheduler::pin_vm(engine, ask).await {
+                tracing::warn!(%why, chunks, "the device was not asked for the segments it refused");
+            }
+            if let Some(tracker) = crate::store::vm::tracker(engine) {
+                tracker.answered();
+            }
+            then();
+        });
+    }
+
+    fn guest_fixed_pages_of(&self, pid: ProcessId) -> Option<u64> {
+        let chunks = crate::store::vm::tracker(self.engine)?.guest_chunks_of(pid)?;
+        Some(u64::from(self.chunks_as_pages(chunks)))
     }
 
     fn held_back(&self) -> u32 {
@@ -1978,7 +2185,7 @@ impl PoolPort for RegistryPool {
                     .collect(),
                 free: pool.pool().state_open_chunks(),
                 headroom: Some(pool.pool().headroom()),
-                segment_chunks: pool.pool().segments().segment_chunks(),
+                segment_chunks: pool.pool().segments().run_chunks(),
             }
         })
     }
@@ -2013,7 +2220,7 @@ impl PoolPort for RegistryPool {
                 .collect(),
             free: pool.pool().state_open_chunks(),
             headroom: Some(pool.pool().headroom()),
-            segment_chunks: pool.pool().segments().segment_chunks(),
+            segment_chunks: pool.pool().segments().run_chunks(),
         }
     }
 

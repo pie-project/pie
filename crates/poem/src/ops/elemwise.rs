@@ -197,7 +197,17 @@ fn broadcast_ty(x: &Value, y: &Value, op: poem_ir::BinaryOp) -> Ty {
     else {
         panic!("a {op:?}'s operands must be tensors");
     };
-    let dtype = if op.is_cmp() || *dx == Dtype::F32 || *dy == Dtype::F32 {
+    // A number beside a tensor retypes nothing: `x - 1.0` lands at `x`'s
+    // dtype, computing with the number unrounded, as torch's scalar operand
+    // in its f32 opmath.
+    let r = x.rec();
+    let dtype = if op.is_cmp() {
+        Dtype::F32
+    } else if r.is_number(y.id()) && !r.is_number(x.id()) {
+        *dx
+    } else if r.is_number(x.id()) && !r.is_number(y.id()) {
+        *dy
+    } else if *dx == Dtype::F32 || *dy == Dtype::F32 {
         Dtype::F32
     } else {
         assert_eq!(dx, dy, "a {op:?}'s non-f32 operands share a dtype");
@@ -526,6 +536,38 @@ pub fn fill(like: &Value, value: f32) -> Value {
     fill_width(like, 1, value)
 }
 
+/// A number beside `like` in an arithmetic op: [`fill`]'s `[rows(like), 1]`
+/// column, except beside a one-dim constant row (a channel's weight, `[C]`),
+/// where it keeps that row's shape. Beside `[C]` a `[C, 1]` column would
+/// make `w + 1e-9` a column of `C` rows, read by a `[rows, C]` plane row
+/// for row, past its `C` values, not channel for channel.
+pub(crate) fn scalar_beside(like: &Value, value: f32) -> Value {
+    let Ty::Tensor { shape, .. } = like.ty() else {
+        panic!("a number goes beside a tensor");
+    };
+    let [Dim::Const(_)] = shape.as_slice() else {
+        let y = fill(like, value);
+        like.rec().mark_number(y.id());
+        return y;
+    };
+    let r = like.rec();
+    let y = r.fresh(Ty::Tensor {
+        shape: shape.clone(),
+        dtype: Dtype::F32,
+    });
+    r.push(
+        Elemwise::Fill {
+            like: like.id(),
+            width: 1,
+            value,
+            y: y.id(),
+        },
+        &[like],
+    );
+    r.mark_number(y.id());
+    y
+}
+
 /// Constant scalar `value` as `[rows(like), width]` f32.
 pub fn fill_width(like: &Value, width: u32, value: f32) -> Value {
     let r = like.rec();
@@ -744,6 +786,13 @@ pub fn rope_axes(
         "x is {} wide, not a whole number of {head_dim}-wide heads",
         x.width()
     );
+    if form == RopeForm::InterleavedTiled {
+        assert!(
+            dims[..axes].iter().all(|d| *d >= 2 && d.is_multiple_of(2)),
+            "an interleaved_tiled rope tiles each axis's angles over an even block of at least \
+             2 channels, not {dims:?}"
+        );
+    }
     if form == RopeForm::SplitLadder {
         assert_eq!(
             rotary_dim, head_dim,

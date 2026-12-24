@@ -15,6 +15,7 @@ pub fn build(
     engines: ModelEngines,
     metadata: runtime::model::ModelMetadata,
     routes: Vec<Routed>,
+    policy: Option<Policy>,
 ) -> Result<runtime::bootstrap::Config> {
     if engines.groups.is_empty() {
         anyhow::bail!(
@@ -24,7 +25,7 @@ pub fn build(
         );
     }
     let model = build_model(user, engines, metadata)?;
-    runtime_config(user, builtins, model, routes)
+    runtime_config(user, builtins, model, routes, policy)
 }
 
 /// A runtime with no engine over `artifact`, keyed by the `deployment` its spec serves it as.
@@ -35,6 +36,7 @@ pub fn build_without_engine(
     deployment: &str,
     metadata: runtime::model::ModelMetadata,
     routes: Vec<Routed>,
+    policy: Option<Policy>,
 ) -> Result<runtime::bootstrap::Config> {
     let model = runtime::bootstrap::ModelConfig {
         memory_yield: user.engine.memory.yields()?,
@@ -47,7 +49,32 @@ pub fn build_without_engine(
         scheduler: scheduler(&user.runtime, 0),
         media_device: media_device(&user.engine),
     };
-    runtime_config(user, builtins, model, routes)
+    runtime_config(user, builtins, model, routes, policy)
+}
+
+/// The worker policy, as `[runtime] worker_policy` names it, and its component.
+pub type Policy = (String, std::borrow::Cow<'static, [u8]>);
+
+/// The worker policy the configuration names, read. The browser runs none.
+///
+/// # Errors
+///
+/// No policy is there, naming the places looked.
+#[cfg_attr(target_arch = "wasm32", allow(clippy::unnecessary_wraps))]
+pub fn configured_policy(user: &config::Config) -> Result<Option<Policy>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let spec = &user.runtime.worker_policy;
+        Ok(Some((
+            spec.clone(),
+            daemon::paths::policy_component(spec)?.into(),
+        )))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = user;
+        Ok(None)
+    }
 }
 
 /// The drivers the configuration's `[routes]` mount, each read once
@@ -211,16 +238,8 @@ fn runtime_config(
     builtin_programs: Vec<runtime::bootstrap::BuiltinProgram>,
     model: runtime::bootstrap::ModelConfig,
     routes: Vec<Routed>,
+    policy: Option<Policy>,
 ) -> Result<runtime::bootstrap::Config> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let policy = {
-        let spec = &user.runtime.worker_policy;
-        Some((spec.clone(), daemon::paths::policy_component(spec)?.into()))
-    };
-    // The browser runs no policy.
-    #[cfg(target_arch = "wasm32")]
-    let policy = None;
-
     let (builtin_programs, routes) = runtime::inferlet::routes::install(builtin_programs, &routes);
 
     let cache_dir = user.effective_cache_dir();
@@ -319,8 +338,10 @@ fn build_model(
                 adapter_attachments: g.caps.adapter_attachments,
                 rs_snapshots: g.caps.rs_snapshots,
                 picture_row_cuts: g.caps.picture_row_cuts,
+                picture_ceilings: g.caps.picture_ceilings,
                 guest_cost: g.caps.guest_cost,
                 frames_in_flight: g.caps.frames_in_flight,
+                ring_cells: g.caps.ring_cells,
                 device_geometry_port_mask: g.caps.ports,
                 host_ops: g.caps.host_ops,
                 facts: g.caps.facts.clone(),
@@ -334,11 +355,11 @@ fn build_model(
                     prefill_rows: g.caps.limits.prefill_rows as usize,
                     prefill_lanes: g.caps.limits.prefill_lanes as usize,
                     max_readouts: g.caps.limits.max_readouts as usize,
+                    max_plane_readouts: g.caps.limits.max_plane_readouts as usize,
                     max_replayed_rows: g.caps.limits.replayed_rows as usize,
                     max_images: g.caps.limits.max_images as usize,
                     max_patch_rows: g.caps.limits.max_patch_rows as usize,
                     max_clips: g.caps.limits.max_clips as usize,
-                    max_voxel_rows: g.caps.limits.max_voxel_rows as usize,
                     max_mask_bits: usize::try_from(g.caps.limits.mask_bits).unwrap_or(usize::MAX),
                     shapes: None,
                     readout_store: 0,
@@ -457,6 +478,17 @@ mod tests {
     fn a_stock_driver_is_named_by_its_file_alone() {
         let why = mounted("\"/\" = \"chatml\"").unwrap_err();
         assert!(format!("{why:#}").contains("`chatml.wasm`"), "{why:#}");
+    }
+
+    #[test]
+    fn a_missing_policy_is_refused_before_the_weights_are_looked_for() {
+        let mut config = config("");
+        config.runtime.worker_policy = "/no/such.wasm".into();
+        let why = crate::boot::Embedded::load(&config, crate::boot::Engine::None, Vec::new())
+            .err()
+            .expect("refused");
+        let why = format!("{why:#}");
+        assert!(why.contains("no policy `/no/such.wasm`"), "{why}");
     }
 
     #[test]

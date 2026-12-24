@@ -398,7 +398,7 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
             b.read_own(w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
 
@@ -454,11 +454,13 @@ fn a_conv_decoder_fires_over_a_voxel_input() {
             lane: 0,
             boxes: &boxes[0],
             payload: &inputs[0].1,
+            input: 0,
         },
         Clips {
             lane: 1,
             boxes: &boxes[1],
             payload: &inputs[1].1,
+            input: 0,
         },
     ];
     let plane = shell

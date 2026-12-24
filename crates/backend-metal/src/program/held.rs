@@ -1,7 +1,6 @@
 //! Where a guest instance's state lives: its bind-time launch tables and its rings,
 //! in pool slots of role `Instance` and `Channel` the runtime took for it.
-//! A ring larger than a chunk has no run of slots to lie in and is refused
-//! at bind, by name: the engine keeps no buffer of its own for it.
+//! A ring larger than a chunk lies in a run of whole adjacent chunks instead.
 //!
 //! A pooled [`Held`] is one slot ref's bytes, addressed through the pool's
 //! view (a placement-sparse buffer) and written on the host through the
@@ -58,6 +57,14 @@ enum Place {
     Slot {
         shape: ShapeId,
         slot: u32,
+        at: u64,
+        runs: Vec<(u64, u64, HostAt)>,
+    },
+    /// Bytes from `at` of `run` adjacent chunks from logical chunk `first`:
+    /// of a ring or tables larger than a chunk; `runs` as [`Place::Slot`]'s.
+    Chunks {
+        first: u32,
+        run: u32,
         at: u64,
         runs: Vec<(u64, u64, HostAt)>,
     },
@@ -153,6 +160,25 @@ impl Held {
         Ok(region)
     }
 
+    /// `bytes` zeroed bytes from `at` of `run` adjacent chunks from logical
+    /// chunk `first`.
+    pub fn in_chunks(pools: &Pools, (first, run): (u32, u32), at: u64, bytes: u64) -> Result<Held> {
+        let (buffer, offset, runs) = chunk_span(pools, (first, run), at, bytes)?;
+        let mut region = Held {
+            buffer,
+            offset,
+            bytes,
+            place: Place::Chunks {
+                first,
+                run,
+                at,
+                runs,
+            },
+        };
+        region.zero()?;
+        Ok(region)
+    }
+
     /// `bytes` of the pool from range offset `global`, bound through
     /// `buffer` at `offset` (a [`crate::store::GuestPiece`]'s view and local
     /// byte): a guest's resident state where its place lies now, not zeroed
@@ -176,7 +202,7 @@ impl Held {
 
     fn runs(&self) -> &[(u64, u64, HostAt)] {
         match &self.place {
-            Place::Slot { runs, .. } | Place::Pool { runs } => runs,
+            Place::Slot { runs, .. } | Place::Chunks { runs, .. } | Place::Pool { runs } => runs,
         }
     }
 
@@ -184,19 +210,29 @@ impl Held {
     /// an instance's place is laid again from its pieces instead
     /// ([`Held::in_pool`]), so it is left as it is.
     pub fn rebind(&mut self, pools: &Pools) -> Result<()> {
-        let Place::Slot {
-            shape,
-            slot,
-            at,
-            runs,
-        } = &mut self.place
-        else {
-            return Ok(());
+        (self.buffer, self.offset) = match &mut self.place {
+            Place::Slot {
+                shape,
+                slot,
+                at,
+                runs,
+            } => {
+                let (buffer, offset, fresh) = pools.span_runs(*shape, *slot, *at, self.bytes)?;
+                *runs = host_runs(fresh);
+                (buffer, offset)
+            }
+            Place::Chunks {
+                first,
+                run,
+                at,
+                runs,
+            } => {
+                let (buffer, offset, fresh) = chunk_span(pools, (*first, *run), *at, self.bytes)?;
+                *runs = fresh;
+                (buffer, offset)
+            }
+            Place::Pool { .. } => return Ok(()),
         };
-        let (buffer, offset, fresh) = pools.span_runs(*shape, *slot, *at, self.bytes)?;
-        self.buffer = buffer;
-        self.offset = offset;
-        *runs = host_runs(fresh);
         Ok(())
     }
 
@@ -205,7 +241,7 @@ impl Held {
     pub fn slot(&self) -> Option<u32> {
         match self.place {
             Place::Slot { slot, .. } => Some(slot),
-            Place::Pool { .. } => None,
+            Place::Chunks { .. } | Place::Pool { .. } => None,
         }
     }
 
@@ -215,7 +251,7 @@ impl Held {
         let Place::Slot { slot, .. } = &mut self.place else {
             return Err(Fault::program(
                 "program::held",
-                "a region of an instance's place is laid from its place, never retargeted to a slot",
+                "a region of an instance's place or of whole chunks lies in no slot to retarget",
             ));
         };
         *slot = to;
@@ -345,6 +381,33 @@ fn usize_of(n: u64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+/// `bytes` from `at` of `run` adjacent chunks from logical chunk `first`:
+/// the buffer they lie in, their offset there and their host runs.
+#[allow(clippy::type_complexity)]
+fn chunk_span(
+    pools: &Pools,
+    (first, run): (u32, u32),
+    at: u64,
+    bytes: u64,
+) -> Result<(Buffer, u64, Vec<(u64, u64, HostAt)>)> {
+    let place = engine::ScratchPlace::Chunks {
+        run,
+        pieces: vec![first],
+    };
+    let piece = pools
+        .guest_pieces(&place)?
+        .pop()
+        .filter(|piece| at.checked_add(bytes).is_some_and(|end| end <= piece.bytes))
+        .ok_or_else(|| {
+            Fault::program(
+                "program::held",
+                format!("{bytes} bytes from {at} pass their {run} chunk(s) from {first}"),
+            )
+        })?;
+    let runs = host_runs(pools.host_runs(piece.global + at, bytes)?);
+    Ok((piece.view, piece.local + at, runs))
+}
+
 fn host_runs(runs: Vec<(u64, u64, NonNull<u8>)>) -> Vec<(u64, u64, HostAt)> {
     runs.into_iter()
         .map(|(from, len, address)| (from, len, HostAt(address)))
@@ -434,25 +497,31 @@ impl TableLayout {
 
 /// Where an instance's bind-time tables go, taken in the order
 /// [`super::launch::Prepared::table_sizes`] states them, stage by stage: the
-/// `Instance` slots the runtime took for them.
+/// `Instance` slots the runtime took for them, or the run of chunks of
+/// tables larger than one.
 pub struct Tables<'a> {
     pools: &'a Pools,
     shape: ShapeId,
     slots: &'a [u32],
+    chunks: Option<(u32, u32)>,
     run: bool,
     places: std::vec::IntoIter<(u32, u64)>,
 }
 
 impl<'a> Tables<'a> {
-    /// Tables of `sizes` in `slots` (slot refs of `shape`).
+    /// Tables of `sizes` in `slots` (slot refs of `shape`), or in `chunks`
+    /// (`engine::InstanceBinding::instance_chunks`).
     pub fn pooled(
         pools: &'a Pools,
         shape: ShapeId,
         slots: &'a [u32],
+        chunks: Option<(u32, u32)>,
         sizes: &[u64],
     ) -> Result<Tables<'a>> {
         let layout = TableLayout::of(sizes, pools.slot_bytes(shape)?);
-        if layout.slots as usize != slots.len() || (layout.run && !consecutive(slots)) {
+        if chunks.is_none()
+            && (layout.slots as usize != slots.len() || (layout.run && !consecutive(slots)))
+        {
             return Err(Fault::program(
                 "program::held",
                 format!(
@@ -467,6 +536,7 @@ impl<'a> Tables<'a> {
             pools,
             shape,
             slots,
+            chunks,
             run: layout.run,
             places: layout.places.into_iter(),
         })
@@ -480,6 +550,9 @@ impl<'a> Tables<'a> {
                 "a stage took more launch tables than its program's facts state",
             )
         })?;
+        if let Some(chunks) = self.chunks {
+            return Held::in_chunks(self.pools, chunks, at, bytes.max(1));
+        }
         if self.run {
             let count = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
             return Held::in_run(
@@ -526,12 +599,11 @@ pub struct Cells {
 }
 
 /// The `Channel` slots a ring takes as one run where its cell is larger
-/// than a slot (`Footprint::contiguous`), or `None` where the run would
-/// not fit one chunk of `per_chunk` slots.
+/// than a slot (`Footprint::contiguous`): past a chunk's, it is given whole
+/// chunks (`RingSlots::chunks`). `None` past what a u32 counts.
 #[must_use]
-pub fn ring_run(cells: u64, stride: u64, slot_bytes: u64, per_chunk: u32) -> Option<u32> {
-    let slots = u32::try_from(cells.checked_mul(stride)?.div_ceil(slot_bytes)).ok()?;
-    (slots <= per_chunk).then_some(slots)
+pub fn ring_run(cells: u64, stride: u64, slot_bytes: u64) -> Option<u32> {
+    u32::try_from(cells.checked_mul(stride)?.div_ceil(slot_bytes)).ok()
 }
 
 /// Whether `slots` are refs `first .. first + n` in order.
@@ -551,6 +623,20 @@ pub fn ring_slots(cells: u64, stride: u64, slot_bytes: u64) -> Option<u32> {
 }
 
 impl Cells {
+    /// The ring over `run` adjacent chunks from logical chunk `first`.
+    pub fn in_chunks(pools: &Pools, chunks: (u32, u32), cells: u64, stride: u64) -> Result<Cells> {
+        let bytes = cells
+            .checked_mul(stride)
+            .ok_or_else(|| Fault::program("program::held", "a ring past what a u64 counts"))?;
+        Ok(Cells {
+            spans: vec![Held::in_chunks(pools, chunks, 0, bytes)?],
+            per_span: cells.max(1),
+            stride,
+            cells,
+            run: None,
+        })
+    }
+
     /// The ring in `slots` (`Channel` slot refs), cells packed whole.
     pub fn pooled(
         pools: &Pools,
@@ -594,19 +680,11 @@ impl Cells {
     /// A ring whose cell is past a slot, in one run of `slots`.
     fn run(pools: &Pools, shape: ShapeId, slots: &[u32], cells: u64, stride: u64) -> Result<Cells> {
         let slot_bytes = pools.slot_bytes(shape)?;
-        let per_chunk = pools.slots_per_chunk(shape)?;
         let bytes = cells
             .checked_mul(stride)
             .ok_or_else(|| Fault::program("program::held", "a ring past what a u64 counts"))?;
-        let need = ring_run(cells, stride, slot_bytes, per_chunk).ok_or_else(|| {
-            Fault::program(
-                "program::held",
-                format!(
-                    "a ring of {bytes} bytes is larger than a chunk of {per_chunk} \
-                     {slot_bytes}-byte channel slots: no run of slots holds it"
-                ),
-            )
-        })?;
+        let need = ring_run(cells, stride, slot_bytes)
+            .ok_or_else(|| Fault::program("program::held", "a ring past what a u32 counts"))?;
         if slots.len() != need as usize || !consecutive(slots) {
             return Err(Fault::program(
                 "program::held",
@@ -654,8 +732,25 @@ impl Cells {
             .try_for_each(|span| span.rebind(pools))
     }
 
-    /// Moves a pooled ring to `slots`, one a span, in order.
-    pub fn retarget(&mut self, pools: &Pools, slots: &[u32]) -> Result<()> {
+    /// Moves a pooled ring to where `ring` places it: its run of chunks, or
+    /// its slots, one a span, in order. A ring in a run of chunks that `ring`
+    /// gives no place stands where it lies: a rebind that names slots alone
+    /// says nothing of it.
+    pub fn retarget(&mut self, pools: &Pools, ring: &engine::RingSlots) -> Result<()> {
+        if ring.chunks.is_none() && ring.slots.is_empty() && self.lies_in_chunks() {
+            return self.rebind(pools);
+        }
+        if let Some((first, run)) = ring.chunks {
+            let span = &mut self.spans[0];
+            span.place = Place::Chunks {
+                first,
+                run,
+                at: 0,
+                runs: Vec::new(),
+            };
+            return span.rebind(pools);
+        }
+        let slots = ring.slots.as_slice();
         if let Some(need) = self.run {
             if slots.len() != need as usize || !consecutive(slots) {
                 return Err(Fault::program(
@@ -690,6 +785,11 @@ impl Cells {
             .iter_mut()
             .zip(slots)
             .try_for_each(|(span, &slot)| span.retarget(pools, slot))
+    }
+
+    /// Whether the ring lies in a run of whole chunks.
+    fn lies_in_chunks(&self) -> bool {
+        matches!(self.spans[0].place, Place::Chunks { .. })
     }
 
     #[must_use]

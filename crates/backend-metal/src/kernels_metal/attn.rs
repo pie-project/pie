@@ -1,9 +1,11 @@
 pub mod arbiter;
+pub mod channel;
 pub mod dense;
 pub mod kv_codec;
 pub mod merge;
 pub mod q8;
 pub mod ragged;
+pub mod rel_pos;
 pub mod score;
 pub mod split;
 pub mod voxel;
@@ -72,6 +74,13 @@ const SDPA_TILED_LSE: [&str; 4] = [
     "sdpa_paged_tiled_lse_bfloat16_d_128",
     "sdpa_paged_tiled_lse_bfloat16_d_256",
     "sdpa_paged_tiled_lse_bfloat16_d_512",
+];
+
+const SDPA_CEILED: [&str; 4] = [
+    "sdpa_paged_ceiled_bfloat16_d_64",
+    "sdpa_paged_ceiled_bfloat16_d_128",
+    "sdpa_paged_ceiled_bfloat16_d_256",
+    "sdpa_paged_ceiled_bfloat16_d_512",
 ];
 
 // C2c — the packed 4-bit KV reads. A packed kv head is one whole head_dim-block,
@@ -252,6 +261,26 @@ fn head_point(op: &'static str, head_dim: u32, points: &[u32]) -> Result<usize, 
     })
 }
 
+/// The stamp a bf16 pool's `head_dim`-wide heads run at: the narrowest no
+/// narrower than them ([`head_constants`] states the width it pads).
+fn head_stamp(op: &'static str, head_dim: u32) -> Result<usize, Error> {
+    (SDPA_WIDTHS.iter().position(|&stamp| stamp >= head_dim)).ok_or_else(|| {
+        refuse(
+            op,
+            format!("no sdpa shader is stamped as wide as a {head_dim}-wide head"),
+        )
+    })
+}
+
+/// The head width a paged kernel is specialized on (`sdpa_fc_head`), where
+/// it is no stamp's own.
+fn head_constants(head_dim: u32) -> &'static [(u32, super::encode::FunctionConst)] {
+    if SDPA_WIDTHS.contains(&head_dim) {
+        return &[];
+    }
+    crate::plugins::intern_constants(&[(14, poem_ir::ConstantValue::U32(head_dim))])
+}
+
 fn window_extent(op: &'static str, window: Option<u32>) -> Result<i32, Error> {
     match window {
         None => Ok(0),
@@ -411,7 +440,7 @@ impl Paged {
             gqa: q_heads / kv_heads,
             window: encoded_window(op, window, front)?,
             rows: nonzero(op, "rows", q.rows)?,
-            at: head_point(op, head_dim, &SDPA_WIDTHS)?,
+            at: head_stamp(op, head_dim)?,
         })
     }
 }
@@ -493,7 +522,7 @@ fn vector(
     let entry = match pool.keys.dtype {
         Dtype::Bf16 => match lse {
             None => SDPA_DECODE[shape.at],
-            Some(_) => SDPA_DECODE_LSE[head_point(op, head_dim, &SDPA_WIDTHS)?],
+            Some(_) => SDPA_DECODE_LSE[shape.at],
         },
         Dtype::KvU4 => {
             if lse.is_some() {
@@ -534,6 +563,7 @@ fn vector(
     ctx.fire(
         Fire::at(FILE, entry)
             .page_strides(pool.page_stride)
+            .function_constants(head_constants(head_dim))
             .apply(Grid::of(
                 vector_grid(op, shape.q_heads, shape.rows)?,
                 [SDPA_THREADS, 1, 1],
@@ -576,7 +606,7 @@ pub fn relative_lse(
     } else {
         &SDPA_DECODE_REL_NOLSE
     };
-    let entry = table[head_point(OP, head_dim, &SDPA_WIDTHS)?];
+    let entry = table[shape.at];
     if entry.is_empty() {
         return Err(refuse(
             OP,
@@ -626,6 +656,7 @@ pub fn relative_lse(
     ctx.fire(
         Fire::at(FILE, entry)
             .page_strides(pool.page_stride)
+            .function_constants(head_constants(head_dim))
             .apply(Grid::of(
                 vector_grid(OP, shape.q_heads, shape.rows)?,
                 [SDPA_THREADS, 1, 1],
@@ -700,10 +731,12 @@ fn selected(
         ));
     }
     ctx.fire(
-        Fire::at(FILE, SDPA_SELECTED[shape.at]).apply(Grid::of(
-            vector_grid(op, shape.q_heads, shape.rows)?,
-            [SDPA_THREADS, 1, 1],
-        )),
+        Fire::at(FILE, SDPA_SELECTED[shape.at])
+            .function_constants(head_constants(head_dim))
+            .apply(Grid::of(
+                vector_grid(op, shape.q_heads, shape.rows)?,
+                [SDPA_THREADS, 1, 1],
+            )),
         &[
             q.arg(),
             pool.keys.arg(),
@@ -860,7 +893,7 @@ fn tiled(
     let entry = match pool.keys.dtype {
         Dtype::Bf16 => match lse {
             None => SDPA_TILED[shape.at],
-            Some(_) => SDPA_TILED_LSE[head_point(op, head_dim, &SDPA_WIDTHS)?],
+            Some(_) => SDPA_TILED_LSE[shape.at],
         },
         Dtype::KvU4 => {
             let at = head_point(op, head_dim, &SDPA_KV_U4_WIDTHS)?;
@@ -897,8 +930,73 @@ fn tiled(
     }
     args.extend(pool.page_args());
     ctx.fire(
-        Fire::at(FILE, entry).apply(Grid::of(
-            tiled_grid(op, shape.q_heads, shape.rows)?,
+        Fire::at(FILE, entry)
+            .function_constants(head_constants(head_dim))
+            .apply(Grid::of(
+                tiled_grid(op, shape.q_heads, shape.rows)?,
+                [SDPA_THREADS, 1, 1],
+            )),
+        &args,
+    )
+}
+
+/// Causal rows, each read on to its `ceiling` where that lies past its own
+/// key (a picture's rows to its last): over a pool stored as it was written.
+#[allow(clippy::too_many_arguments)]
+pub fn ceiled(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    plan: &DecodePlan,
+    ceiling: Tensor,
+    pool: &KvPool,
+    window: Option<u32>,
+    head_dim: u32,
+    sm_scale: f32,
+    o: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "attn.paged";
+    dtype_dispatch!(OP, q.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, pool.keys.dtype, { Bf16 => () });
+    if q8::enabled(pool, head_dim) {
+        return Err(refuse(
+            OP,
+            "no shader reads a q8 pool on to a row's ceiling",
+        ));
+    }
+    if ceiling.rows != q.rows || ceiling.width != 1 || ceiling.dtype != Dtype::I32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} ceilings beside {} rows; each row states one i32",
+                ceiling.rows, q.rows
+            ),
+        ));
+    }
+    let shape = Paged::of(OP, q, pool, window, Front::Causal, head_dim)?;
+    let mut args = vec![
+        q.arg(),
+        pool.keys.arg(),
+        pool.values.arg(),
+        o.arg_mut(),
+        stated(OP, shape.gqa)?.arg(),
+        plan.positions.arg(),
+        plan.request_of_token.arg(),
+        pool.page_indices.arg(),
+        pool.page_indptr.arg(),
+        pool.page_size.arg(),
+        stated(OP, shape.kv_heads)?.arg(),
+        sm_scale.arg(),
+        plan.mask.arg(),
+        plan.mask_stride.arg(),
+        plan.mask_enabled.arg(),
+        shape.window.arg(),
+        ceiling.arg(),
+        stated(OP, shape.rows)?.arg(),
+    ];
+    args.extend(pool.page_args());
+    ctx.fire(
+        Fire::at(FILE, SDPA_CEILED[shape.at]).apply(Grid::of(
+            tiled_grid(OP, shape.q_heads, shape.rows)?,
             [SDPA_THREADS, 1, 1],
         )),
         &args,
@@ -1113,13 +1211,13 @@ pub fn merge_lse(
     merge::merge_lse(ctx, o1, lse1, o2, lse2, heads, head_dim, o, lse)
 }
 
-pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32) -> Result<(), Error> {
+pub fn logit_softcap(ctx: &Ctx<'_>, x: Tensor, cap: f32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "elemwise.softcap";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "logit_softcap_bfloat16" });
     ctx.fire(
         Fire::at("attn/logit_softcap.metal", entry)
             .apply(Grid::of(elementwise(OP, x.width, x.rows)?, [256, 1, 1])),
-        &[x.arg(), x.arg_mut(), cap.arg()],
+        &[x.arg(), y.arg_mut(), cap.arg()],
     )
 }
 

@@ -235,6 +235,7 @@ impl ResidencyPlanner {
         if !on_grow && passed {
             self.dump_stall();
         }
+        self.ask_device_again();
         // A waiter served or gone lacks nothing now.
         self.report_short();
         self.say_long_waits(cause);
@@ -484,8 +485,7 @@ impl ResidencyPlanner {
         }
         let kv_out = self.port.device_out();
         let idle = self.port.reclaimable_idle();
-        let (rs_free, rs_total) = self.port.rs_stats();
-        let rs_held = rs_total.sub(rs_free);
+        let rs_held = self.port.rs_held();
         format!(
             "kv: out={kv_out} resident={kv_resident} not_resident={kv_away} idle={idle} \
              unnamed={}; state: held=({},{}) resident=({},{}) not_resident=({},{}) unnamed=({},{})",
@@ -699,8 +699,9 @@ impl ResidencyPlanner {
         else {
             return;
         };
-        // A reader's end gives room back and plans again: a wait on it.
-        if self.port.readers_hold() {
+        // A reader's end gives room back and plans again, and so does the
+        // device's answer: a wait on it.
+        if self.port.readers_hold() || self.port.asking() {
             return;
         }
         // Every tier full with nothing runnable: no step can come, and the
@@ -1270,6 +1271,7 @@ impl ResidencyPlanner {
                     // in one step: it waits for the gate, which moves as
                     // those ahead of it finish.
                     if rise.is_none()
+                        && !self.bind_refused_here(key, run)
                         && self.port.guest_room_free(run, pieces)
                         && (singles == 0
                             || self.port.guest_room_free(

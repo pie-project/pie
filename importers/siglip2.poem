@@ -1,6 +1,8 @@
 # How a release of SigLIP or SigLIP 2 is read onto the program
 # `models/siglip2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   base_patch16_224  google/siglip2-base-patch16-224@75de2d55
 
 load("../models/siglip2.poem", "config")
 load("./lib/codec.poem", "flattened", "read_wb", "told")

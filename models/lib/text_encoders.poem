@@ -8,9 +8,17 @@
 # deployment's precisions hold them. Each field is named as the importers
 # read it.
 
-load("//lib/elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "relu", "residual_add")
 load("//lib/mlp.poem", "gating", "glu", "quick_gelu")
 load("//lib/nn.poem", "layernorm", "rmsnorm")
+
+def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
+    """A prompt as the text reading `reading` writes it, for a guest to
+    make a denoiser input of (`meta["conditions"]`): tokenized by the
+    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
+    ids, its `output` read out: every row, or the row of its last token
+    (`rows = "end"`), where a CLIP pools."""
+    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
 
 def clip_layer(hidden, heads, head_dim, inter, eps, kv, quick = True):
     """CLIP causal text encoder layer over paged kv rows of the dtype `kv`,
@@ -72,7 +80,7 @@ def clip_encoder(
     def forward(s, arm):
         plan = ops.attn.plan(arm, heads, heads, head_dim, None)
         pos = ops.gather.embed(arm.positions(), s.pos_embed, max_pos)
-        y = residual_add(pos, s.embed(arm.tokens()))
+        y = residual_add(pos, s.embed(arm.tokens(lanes = 1)))
         penult = None
         for i, layer in enumerate(s.layers):
             y = layer(y, arm, plan)
@@ -94,10 +102,11 @@ def clip_encoder(
 
     return module(s, forward)
 
-def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, max_distance = 128.0):
+def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, max_distance = 128.0, gated = True):
     """T5 bidirectional encoder layer: unscaled self-attention under the
-    relative-position bucket bias and a GeGLU FFN. It holds its own bias
-    table (`s.rel_bias`) of `buckets` buckets out to `max_distance` where
+    relative-position bucket bias and a GeGLU FFN (T5 v1.1's), or where not
+    `gated` T5 v1.0's ReLU FFN (`wi`). It holds its own bias table
+    (`s.rel_bias`) of `buckets` buckets out to `max_distance` where
     `buckets` is given, and reads the table it is called with where not."""
     inner = heads * head_dim
     s = struct(
@@ -108,8 +117,9 @@ def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, ma
         o = linear(inner, hidden, group = "proj"),
         rel_bias = weight([buckets, heads]) if buckets != None else None,
         ffn_norm = rmsnorm(hidden, eps = eps),
-        wi_0 = linear(hidden, inter, group = "proj"),
-        wi_1 = linear(hidden, inter, group = "proj"),
+        wi_0 = linear(hidden, inter, group = "proj") if gated else None,
+        wi_1 = linear(hidden, inter, group = "proj") if gated else None,
+        wi = None if gated else linear(hidden, inter, group = "proj"),
         wo = linear(inter, hidden, group = "proj"),
     )
 
@@ -129,21 +139,25 @@ def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = None, ma
         )
         y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
         x = s.ffn_norm(y)
-        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
+        if gated:
+            act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
+        else:
+            act = relu(s.wi(x))
         return residual_add(s.wo(act), y)
 
     return module(s, forward)
 
-def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_tokens, eps, per_layer = False, embed_dtype = None):
+def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_tokens, eps, per_layer = False, embed_dtype = None, gated = True):
     """T5 text encoder (`t5_layer`) outputting its final norm's rows as
     `hidden`: layer 0's bias table (`s.rel_bias`, out to 128 tokens) shared
     by every layer, or each layer's own where `per_layer` (UMT5). Its token
-    table is of the group `proj`, or held at `embed_dtype` where given."""
+    table is of the group `proj`, or held at `embed_dtype` where given; its
+    FFNs are T5 v1.1's GeGLU, or T5 v1.0's ReLU where not `gated`."""
     s = struct(
         embed = embed(vocab, hidden, embed_dtype) if embed_dtype != None else embed(vocab, hidden, group = "proj"),
         rel_bias = None if per_layer else weight([buckets, heads]),
         layers = [
-            t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = buckets if per_layer else None)
+            t5_layer(hidden, heads, head_dim, inter, max_tokens, eps, buckets = buckets if per_layer else None, gated = gated)
             for _ in range(layers)
         ],
         final_norm = rmsnorm(hidden, eps = eps),
@@ -154,7 +168,7 @@ def t5_encoder(vocab, hidden, heads, head_dim, inter, layers, buckets, max_token
         table = None
         if s.rel_bias != None:
             table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, max_tokens, buckets, 128.0, True)
-        y = s.embed(arm.tokens())
+        y = s.embed(arm.tokens(lanes = 1, most = max_tokens))
         for layer in s.layers:
             y = layer(y, arm, rows, table)
         out = s.final_norm(y)

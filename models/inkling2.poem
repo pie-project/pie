@@ -25,7 +25,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "res
 load("./lib/mlp.poem", "gating")
 load("./lib/nn.poem", "moe", "rmsnorm")
 load("./lib/norm.poem", "l2_clip", "rmsnorm_no_scale")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Inkling 2's tokenizer: Inkling's split over its own 199998 merges'
 # vocabulary, then 60 added tokens, each pinned where the release spells
@@ -326,6 +326,7 @@ def inkling2(c, packed = False):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes of the release, each its dimensions.
@@ -373,7 +374,7 @@ def config(size = "mini", layers = None, experts = None, packed = False, kv_dtyp
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "inkling2")
     if layers != None:
         c = amended(c, loop_end = min(c.loop_end, layers))
     if experts != None:

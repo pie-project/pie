@@ -21,7 +21,11 @@
 //! the engine thread: the stream waits on the device for a word past the
 //! ring's pieces, the last job the landing thread finished, which that
 //! thread writes into the mapped ring ([`HostTier::gate`]); no host function
-//! blocks and no driver thread waits. A move costs the engine thread what
+//! blocks and no driver thread waits. The landing thread in turn waits for a
+//! copy by a word of its piece's the stream writes behind it, and calls
+//! nothing of the driver's: a launch onto a full stream holds the driver's
+//! lock until the stream moves on, which it may only do past the landing
+//! thread's word. A move costs the engine thread what
 //! enqueueing it does, as it did when the ring held whole moves. Each
 //! landing-thread job waits only for copies enqueued on the swap stream
 //! before every stream wait for it, so the two never wait on each other.
@@ -128,7 +132,8 @@ impl Ring {
     /// ring pinned later would take page-locked memory after ready, under
     /// whatever the device was sized to leave.
     pub fn pin(size: RingSize) -> Result<Ring> {
-        // The pieces, and a page past them for the landing thread's word.
+        // The pieces, and a page past them for the landing thread's word
+        // and one a piece.
         let bytes = size.bytes() + PIECE_GRAIN;
         let len = usize::try_from(bytes).unwrap_or(usize::MAX);
         pin_ring(len)
@@ -153,20 +158,47 @@ impl Ring {
     }
 }
 
-/// An event a landing thread waits on: the runtime's events are safe to
-/// wait on from any thread, and only the landing thread touches this one.
-struct Waiting(Event);
+/// A copy through a piece of the ring: done once the piece's word, at the
+/// host address `word`, is `stamp`. The next copy through the piece follows
+/// what waits for this one, so the word holds until then.
+struct Copied {
+    word: usize,
+    stamp: u32,
+}
 
-// SAFETY: a CUDA event may be waited on and destroyed from any thread of the
-// process; the job that carries it is the only holder once it is sent.
-unsafe impl Send for Waiting {}
+impl Copied {
+    /// Waits for the copy with no call into the driver, or answers the
+    /// fault of `device`, which would never do it.
+    fn settle(&self, device: i32) -> Result<()> {
+        // SAFETY: the word is the ring's own, aligned, and lives as long as
+        // the tier (the ring drops after the landing thread is joined).
+        let word = unsafe { &*(self.word as *const AtomicU32) };
+        let mut nap = COPY_NAP;
+        while word.load(Ordering::Acquire) != self.stamp {
+            if let Some(code) = crate::device::health::faulted(device) {
+                return Err(Fault::Device {
+                    call: "cuStreamWriteValue32_v2",
+                    code,
+                });
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(COPY_NAP_MOST);
+        }
+        Ok(())
+    }
+}
+
+/// The landing thread's sleeps between looks at a copy's word: the first,
+/// and the longest they grow to.
+const COPY_NAP: std::time::Duration = std::time::Duration::from_micros(10);
+const COPY_NAP_MOST: std::time::Duration = std::time::Duration::from_micros(160);
 
 /// One piece for the landing thread: once the copy `after` follows has
 /// landed (if any), each `(ring address, tier address, bytes)` moved into
 /// the tier (`to_tier`) or out of it into the ring.
 struct Job {
     id: u64,
-    after: Option<Waiting>,
+    after: Option<Copied>,
     to_tier: bool,
     moves: Vec<(usize, usize, usize)>,
     /// A move between the tier and the slot file, done on the landing
@@ -234,7 +266,7 @@ enum Piece {
     /// A move to the host: the landing thread's job that moves it out.
     Landing(u64),
     /// A move to the device: the copy out of it on the swap stream.
-    Read(Event),
+    Read(Copied),
 }
 
 /// The host tier: pageable chunks, the staging ring, and the landing
@@ -254,6 +286,9 @@ pub struct HostTier {
     turn: usize,
     /// The last job id handed out.
     next: u64,
+    /// The last stamp handed to a copy: never 0 where a piece's word starts,
+    /// until they wrap.
+    stamp: u32,
     /// The last job writing into each chunk: one a read waits for.
     writing: Vec<u64>,
     /// The last host<->disk job on each aligned block of the slot file: a
@@ -308,6 +343,11 @@ impl HostTier {
         let word = ring.0.host() as usize + (piece * pieces) as usize;
         // SAFETY: the word lies in the ring's page past its pieces, aligned.
         unsafe { &*(word as *const AtomicU32) }.store(0, Ordering::Release);
+        for piece in 1..=pieces as usize {
+            // SAFETY: as above; a ring's pieces are far fewer than a page's
+            // words ([`staging_ring`]).
+            unsafe { &*((word + piece * 4) as *const AtomicU32) }.store(0, Ordering::Release);
+        }
         let shared = Arc::new(Shared {
             landed: Mutex::new(Landed::default()),
             moved: Condvar::new(),
@@ -334,6 +374,7 @@ impl HostTier {
             held: (0..pieces).map(|_| Piece::Free).collect(),
             turn: 0,
             next: 0,
+            stamp: 0,
             writing: vec![0; chunks as usize],
             disk_writing: std::collections::HashMap::new(),
             committed: (0..chunks).map(|_| AtomicBool::new(false)).collect(),
@@ -381,9 +422,23 @@ impl HostTier {
         crate::device::ctx::wait_value(swap, word, id as u32)
     }
 
+    /// Has `swap` stamp the piece in turn's word behind the copy it has just
+    /// enqueued.
+    fn copied(&mut self, swap: *mut core::ffi::c_void) -> Result<Copied> {
+        self.stamp = self.stamp.wrapping_add(1);
+        let RingSize { piece, pieces } = self.ring.size();
+        // The words past the landing thread's own.
+        let at = piece * pieces + (1 + self.turn as u64) * 4;
+        crate::device::ctx::write_value(swap, self.ring.0.device() + at, self.stamp)?;
+        Ok(Copied {
+            word: self.ring.0.host() as usize + at as usize,
+            stamp: self.stamp,
+        })
+    }
+
     fn job(
         &mut self,
-        after: Option<Event>,
+        after: Option<Copied>,
         to_tier: bool,
         moves: Vec<(usize, usize, usize)>,
     ) -> Result<u64> {
@@ -391,7 +446,7 @@ impl HostTier {
         let id = self.next;
         let job = Job {
             id,
-            after: after.map(Waiting),
+            after,
             disk: None,
             to_tier,
             moves,
@@ -556,8 +611,7 @@ impl HostTier {
                     self.gate(swap, id)?;
                 }
                 crate::device::copy_batch(swap, true, &copies)?;
-                let landed = Event::new()?;
-                landed.record(swap)?;
+                let landed = self.copied(swap)?;
                 let id = self.job(Some(landed), true, moves)?;
                 for &(_, _, tier, len) in &spans {
                     let chunk_bytes = self.chunk_bytes.max(1);
@@ -579,9 +633,7 @@ impl HostTier {
                 let id = self.job(after, false, moves)?;
                 self.gate(swap, id)?;
                 crate::device::copy_batch(swap, false, &copies)?;
-                let read = Event::new()?;
-                read.record(swap)?;
-                Piece::Read(read)
+                Piece::Read(self.copied(swap)?)
             };
             self.turn = (self.turn + 1) % self.held.len();
         }
@@ -647,17 +699,9 @@ impl Drop for HostTier {
 }
 
 /// The landing thread: each job, once the copy it follows landed, moved
-/// between the ring and the tier, in order.
-fn land(jobs: &Receiver<Job>, shared: &Shared, ordinal: i32) {
-    if let Err(why) = crate::device::ctx::bind_thread(ordinal) {
-        let what = format!("the host tier's landing thread bound no device: {why}");
-        tracing::warn!("{what}");
-        // Every job finishes, moving nothing, so no stream waits forever.
-        while let Ok(job) = jobs.recv() {
-            shared.finish(job.id, Some(what.clone()));
-        }
-        return;
-    }
+/// between the ring and the tier, in order. It calls nothing of the driver's
+/// (see the module's head).
+fn land(jobs: &Receiver<Job>, shared: &Shared, device: i32) {
     while let Ok(job) = jobs.recv() {
         if let Some((base, mv)) = job.disk {
             // A slot file that faults fails this move alone, told by name:
@@ -682,7 +726,10 @@ fn land(jobs: &Receiver<Job>, shared: &Shared, ordinal: i32) {
             shared.finish(job.id, None);
             continue;
         }
-        let settled = job.after.as_ref().map_or(Ok(()), |after| after.0.settle());
+        let settled = job
+            .after
+            .as_ref()
+            .map_or(Ok(()), |after| after.settle(device));
         let fault = match settled {
             Err(why) => Some(format!("a host tier move did not land: {why}")),
             Ok(()) => {
@@ -690,7 +737,6 @@ fn land(jobs: &Receiver<Job>, shared: &Shared, ordinal: i32) {
                 None
             }
         };
-        drop(job.after);
         shared.finish(job.id, fault);
     }
 }
@@ -893,6 +939,64 @@ mod tests {
             .expect("the slot file opens")
             .expect("it holds slots");
         (device, tier, std::sync::Arc::new(file), dir)
+    }
+
+    /// A stream that waits behind a move to the tier fills up while the move
+    /// is on its way: the launch that finds it full returns, since the
+    /// landing thread needs nothing the launch holds.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_full_stream_behind_a_move_drains() {
+        use crate::device::{alloc::Buffer, ctx, graph::Event, rt};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let (device, mut tier, _file, dir) = tier_and_file("full");
+        let (swap, main) = (device.swap_stream(), device.stream());
+        let slot = Buffer::zeroed(64 << 10).expect("a slot");
+        let held = crate::device::Pinned::mapped_uninit(4096).expect("a word");
+        let word = held.host() as usize;
+        // SAFETY: the word is this test's own, aligned, and outlives the
+        // thread below, which is joined.
+        let open =
+            move |value| unsafe { &*(word as *const AtomicU32) }.store(value, Ordering::Release);
+        open(0);
+        // The first copy waits for the word, so every move is on its way
+        // while `main` fills; the ring's pieces are taken twice over. The
+        // thread that opens it calls nothing of the driver's, which another
+        // test's launch may hold.
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            open(1);
+        });
+        ctx::wait_value(swap, held.device(), 1).unwrap();
+        for turn in 0..4u64 {
+            let landed = tier
+                .to_host(swap, &[(slot.ptr(), turn * (64 << 10), 64 << 10)])
+                .unwrap()
+                .expect("bytes moved");
+            landed.wait(main).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (at, stream) = (slot.ptr() as usize, main as usize);
+        std::thread::spawn(move || {
+            ctx::bind_thread(0).unwrap();
+            for _ in 0..8192 {
+                // SAFETY: inside the slot, which outlives the stream's work.
+                let code = unsafe { rt::cudaMemsetAsync(at as *mut _, 0, 64, stream as *mut _) };
+                assert_eq!(code, rt::cudaError::cudaSuccess);
+            }
+            let done = Event::new().unwrap();
+            done.record(stream as *mut _).unwrap();
+            done.settle().unwrap();
+            tx.send(()).unwrap();
+        });
+        opener.join().unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the stream drained");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A slow disk write holds no engine-thread call: enqueueing the move

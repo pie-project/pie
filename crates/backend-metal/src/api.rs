@@ -252,7 +252,11 @@ fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     match fault {
         Fault::Deviceless | Fault::Device { .. } => Error::Device(fault.to_string()),
@@ -313,7 +317,9 @@ fn fault(fault: Fault) -> Error {
             room,
             detail: why,
         },
-        Fault::Residency(_) | Fault::RingShort { .. } => Error::Impossible(fault.to_string()),
+        Fault::Residency(_) | Fault::RingShort { .. } | Fault::SpanPast { .. } => {
+            Error::Impossible(fault.to_string())
+        }
     }
 }
 
@@ -356,6 +362,11 @@ pub const FIRE_CEILING: engine::load::FireCeiling = engine::load::FireCeiling {
     page_size: Some(PAGE_SIZE),
     context: engine::load::ContextRule::Fits,
 };
+
+/// The tokens offered a load whose clips' program states no most a lane: what
+/// a video of 81 frames of 832x480 takes (32,760), and a quarter more. The
+/// fit narrows it to the device's room.
+const UNBOUNDED_CLIP_TOKENS: u32 = 40_960;
 
 /// The budgets a load at [`FIRE_CEILING`] and no adapter seats starts from.
 pub(crate) fn ceiling_budgets() -> LoadBudgets {
@@ -412,6 +423,7 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 
@@ -431,13 +443,14 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
         .max_patches
         .unwrap_or_else(|| {
             if trace.facts.split_picture_rows {
-                return DERIVED_PATCH_CEILING;
+                return DERIVED_PATCH_CEILING.max(trace.stated_patches().unwrap_or(0));
             }
             let block = trace.facts.image_block.unwrap_or(1);
             budgets
                 .max_tokens
                 .saturating_mul(block.saturating_pow(2))
                 .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
@@ -465,29 +478,6 @@ fn patch_bytes(
         poem_ir::Dtype::U8 => Ok(patches.to_vec()),
         _ => Err("a media submission against a plan whose pixel rows are not u8 bytes"),
     }
-}
-
-fn voxel_bytes(
-    payload: &[f32],
-    element: poem_ir::Dtype,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    match element {
-        poem_ir::Dtype::Bf16 => Ok(payload
-            .iter()
-            .flat_map(|&v| bf16_bits(v).to_le_bytes())
-            .collect()),
-        poem_ir::Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
-        _ => Err(
-            "a voxel submission against a plan whose voxel element is neither `bf16` \
-                  nor `f32`, which is the pair every VAE in this catalog computes in",
-        ),
-    }
-}
-
-fn bf16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let rounding = 0x7fff + ((bits >> 16) & 1);
-    ((bits + rounding) >> 16) as u16
 }
 
 /// The adapter an instance bound with `seeds` lands, by its content: two
@@ -883,6 +873,7 @@ impl Engine for Metal {
                 "this metal engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        engine::load::refuse_f16_compute("metal", &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
@@ -912,7 +903,7 @@ impl Engine for Metal {
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
         };
 
-        let (memory, caches) = {
+        let (memory, caches, one_buffer) = {
             let device = crate::device::Context::bind().map_err(fault)?;
             (
                 device.load_memory(),
@@ -920,6 +911,7 @@ impl Engine for Metal {
                 device
                     .hold_resident(std::iter::empty(), true)
                     .map_err(fault)?,
+                crate::store::pool::part_cap(&device),
             )
         };
         // Dense weights always live in device memory, and so does every
@@ -982,6 +974,21 @@ impl Engine for Metal {
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
         let mut budgets = budgets;
+        // A pass its program states is never cut (a guided pair at the
+        // largest picture) is one fire, and so is a picture of the one size
+        // its program reads: the top offered holds them, and narrows below
+        // as any other. A narrower fire asked is kept.
+        if budgets.max_tokens >= FIRE_CEILING.tokens {
+            let pass =
+                crate::voxels::uncut_pass(&trace.inputs).max(crate::voxels::whole_pictures(&trace));
+            let pass = u32::try_from(pass).unwrap_or(u32::MAX);
+            // A clip whose program states no most a lane is read whole too:
+            // its fire is as wide as the room leaves, to this top.
+            let unbounded =
+                (trace.inputs.iter()).any(|input| input.rows == Some(poem_ir::RowCount::Unbounded));
+            let clip = if unbounded { UNBOUNDED_CLIP_TOKENS } else { 0 };
+            budgets.max_tokens = budgets.max_tokens.max(pass).max(clip);
+        }
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
         // refuses, and the widest fire halves until it fits, once at load
@@ -989,6 +996,13 @@ impl Engine for Metal {
         let asked = budgets.max_tokens;
         let fit_patches = budgets.max_patches.is_none() && !trace.facts.split_picture_rows;
         let mut cut: Option<engine::chunk::FitShort> = None;
+        // What a fitted voxel load's span lays past what its fit counts (the
+        // kernel scratch plane, the token inputs), taken off the fit's room
+        // once a load laid it past one buffer.
+        let mut uncounted = 0u64;
+        // The most fitted voxel rows may take, once the state lacked room
+        // beside those of the fit before.
+        let mut most_voxels = u64::MAX;
         // A fitted load admits the fire beside at least one page. The final
         // pool fits the context beside the ruled span. A stated pool is held whole.
         let least_sequence = demand(page_size.max(1)).map_err(fault)?;
@@ -1000,9 +1014,14 @@ impl Engine for Metal {
             charge.admit()
         };
         let mut shell = loop {
-            let (mut prepared, patch_rows) = loop {
-                let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
-                let mut fitted = poem_compiler::fit_voxels(
+            let (mut prepared, patch_rows, voxels) = loop {
+                // What a fire may lay beside the weights and one sequence:
+                // the frame caches a load fits (no stated slots) take the
+                // other half, and the span lies in one buffer.
+                let beside = accounting(weights, 0).pool.saturating_sub(kv_pool.get());
+                let room = if slots == 0 { beside / 2 } else { beside };
+                let room = room.min(most_voxels);
+                let (mut fitted, voxels) = crate::voxels::fit(
                     &trace,
                     poem_compiler::Budgets {
                         tokens: bake_budgets(&budgets, &trace),
@@ -1015,8 +1034,15 @@ impl Engine for Metal {
                         ),
                     },
                     &DeviceProfile::default(),
-                    room,
-                );
+                    room.min(one_buffer.saturating_sub(uncounted)),
+                    beside / 4,
+                    u64::from(frames_in_flight.max(1)),
+                    MIN_FITTED_FORWARD_TOKENS,
+                )
+                .map_err(fault)?;
+                budgets.max_tokens = fitted.tokens.max_tokens;
+                budgets.max_lanes = fitted.tokens.max_lanes;
+                budgets.buckets.clone_from(&fitted.tokens.buckets);
                 let slots = match slots {
                     0 => poem_compiler::fit_frame_slots(
                         &trace,
@@ -1056,7 +1082,7 @@ impl Engine for Metal {
                     || fire_admission(prepared.arena_bytes()).is_ok()
                     || (!fits && fire_admission(0).is_err())
                 {
-                    break (prepared, patch_rows);
+                    break (prepared, patch_rows, voxels);
                 }
                 tracing::warn!(
                     "the arena scratch for {} forward tokens ({} bytes) does not fit beside the \
@@ -1102,10 +1128,39 @@ impl Engine for Metal {
                     }
                     break shell;
                 }
-                Err(Fault::FitShort(short)) if narrower < budgets.max_tokens => {
-                    cut = Some(short);
+                // The rows, not the tokens, fill the room: fitted again to
+                // what leaves the state its own, before any fire narrows.
+                Err(
+                    Fault::FitShort(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    })
+                    | Fault::DoesNotFit { needed, room, .. },
+                ) if voxels > 0 && voxels <= most_voxels => {
+                    // A segment more: the span ends on a whole one.
+                    let lacked = needed.saturating_sub(room) + crate::store::pool::SEGMENT_BYTES;
+                    most_voxels = voxels.saturating_sub(lacked);
+                    tracing::warn!(lacked, "the voxel rows cut to leave the state its room");
+                }
+                Err(
+                    Fault::FitShort(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    })
+                    | Fault::DoesNotFit { needed, room, .. },
+                ) if narrower < budgets.max_tokens => {
+                    cut = Some(engine::chunk::FitShort {
+                        room,
+                        least: needed,
+                    });
                     budgets.max_tokens = narrower;
                     budgets.buckets.retain(|&rows| rows <= narrower);
+                }
+                Err(Fault::SpanPast { over, .. })
+                    if budgets.max_voxels.is_none() && uncounted < one_buffer =>
+                {
+                    uncounted += over.max(uncounted);
+                    tracing::warn!(uncounted, "the voxel rows cut to a span one buffer holds");
                 }
                 Err(Fault::FitShort(_) | Fault::DoesNotFit { .. })
                     if fit_patches && patch_rows > PATCH_LATTICE_FLOOR =>
@@ -1123,6 +1178,20 @@ impl Engine for Metal {
                 }
                 Err(other) => {
                     let mut error = fault(other);
+                    // The budget its least takes: fitted voxel rows are at
+                    // their floor here, and the pool ends on whole segments.
+                    if let Error::DoesNotFit {
+                        needed,
+                        room,
+                        detail,
+                    } = &mut error
+                        && let Some(budget) = residency.device.budget
+                    {
+                        let least = budget
+                            + needed.saturating_sub(*room)
+                            + crate::store::pool::SEGMENT_BYTES;
+                        detail.push_str(&format!("; a budget of {least} bytes holds it"));
+                    }
                     if let Error::DoesNotFit { detail, .. } = &mut error
                         && memory.system_wide
                         && memory.used > 0
@@ -1220,7 +1289,7 @@ impl Engine for Metal {
                 max_lanes: budgets.max_lanes,
                 max_tokens: budgets.max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 prefill_rows: shell
                     .neural_engine()
                     .map_or(0, crate::ane::Ane::prefill_rows),
@@ -1229,13 +1298,17 @@ impl Engine for Metal {
                     &budgets, &trace,
                 )))
                 .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    &trace,
+                    &bake_budgets(&budgets, &trace),
+                ))
+                .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth: 0,
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
-                max_voxel_rows: shell.voxel_limits().1,
                 mask_bits: 0,
             },
             has_lora: true,
@@ -1261,6 +1334,8 @@ impl Engine for Metal {
             // A piece carries each picture's whole tower input and routes
             // the rows it holds.
             picture_row_cuts: true,
+            // (no shader reads a q8 pool on to a row's ceiling)
+            picture_ceilings: !shell.tuning().kv_q8(),
             bidirectional_attention: true,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -1271,6 +1346,8 @@ impl Engine for Metal {
             guest_cost: engine::GuestCost::default(),
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // Each ring is laid at its own size (`capacity + 1` cells).
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: engine::stated_frames(shell.frames_in_flight())?,
             steps: engine::StatedSteps::default(),
@@ -1650,6 +1727,7 @@ impl engine::Programs for Metal {
                 binding.device_resolved,
                 &binding.channels,
                 &binding.instance_slots,
+                binding.instance_chunks,
                 &binding.ring_slots,
                 &binding.scratch,
                 &binding.pair,
@@ -1712,7 +1790,15 @@ impl engine::Channels for Metal {
         }
         let shape = channel_shape(registration);
         self.loaded_mut()?
-            .register_shared_channel(registration.id, shape, &registration.slots)
+            .register_shared_channel(
+                registration.id,
+                shape,
+                &engine::RingSlots {
+                    channel: 0,
+                    slots: registration.slots.clone(),
+                    chunks: registration.chunks,
+                },
+            )
             .map_err(fault)?;
         Ok(RegisteredChannel {
             id: registration.id,
@@ -1855,6 +1941,16 @@ impl engine::Tiers for Metal {
         self.loaded_mut()?.copy_slots(copy).map_err(fault)
     }
 
+    fn move_record(
+        &mut self,
+        domain: engine::MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<()> {
+        let shell = self.loaded_mut()?;
+        shell.move_record(domain, from, to).map_err(fault)
+    }
+
     fn read(&mut self, slots: &[(engine::chunk::ShapeId, Vec<u32>)]) -> EngineResult<Vec<u8>> {
         let _ = slots;
         Err(no_host_slots())
@@ -1920,25 +2016,30 @@ impl Metal {
                 })?);
             }
         }
-        let mut voxel_payloads: Vec<Vec<u8>> = Vec::with_capacity(submission.voxels.len());
-        if !submission.voxels.is_empty() && self.loaded_mut()?.voxel_element().is_none() {
+        if !submission.voxels.is_empty() && !self.loaded_mut()?.seats_voxels() {
             return Err(Error::Invalid(
                 "this step submits VAE clips and the loaded plan states no voxel row; a \
                  model with no autoencoder has nothing to decode them with"
                     .into(),
             ));
         }
-        let voxel_element = self
-            .loaded_mut()?
-            .voxel_element()
-            .unwrap_or(poem_ir::Dtype::Bf16);
+        // Each row's payload at the element of the input it names; a
+        // channel-fed row carries none.
+        let loaded = self.loaded_mut()?;
+        let mut voxel_payloads: Vec<Vec<u8>> = Vec::with_capacity(submission.voxels.len());
         for row in &submission.voxels {
-            voxel_payloads.push(voxel_bytes(&row.payload, voxel_element).map_err(|why| {
-                Error::Unsupported {
-                    verb: why,
-                    engine: "metal",
-                }
-            })?);
+            if row.payload.is_empty() {
+                voxel_payloads.push(Vec::new());
+                continue;
+            }
+            let (_, bytes) = poem_exec::feeds::voxel_payload(
+                loaded.voxel_inputs(),
+                row.input,
+                &row.payload,
+                row.voxels(),
+            )
+            .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+            voxel_payloads.push(bytes);
         }
         let clips: Vec<crate::serve::Clips<'_>> = submission
             .voxels
@@ -1948,6 +2049,7 @@ impl Metal {
                 lane: row.lane,
                 boxes: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
 
@@ -1963,6 +2065,10 @@ impl Metal {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                ends: &row.ends,
+                marks: &row.marks,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 
@@ -2509,6 +2615,7 @@ mod told {
             buckets: asked.buckets.clone(),
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         for top in [1024, 512, 64] {
             let served = crate::top::bounded(&baked, top);

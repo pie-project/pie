@@ -157,9 +157,18 @@ impl Shell {
         })
     }
 
+    /// Whether the load seats a voxel axis.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<poem_ir::Dtype> {
-        self.voxels.as_ref().map(|store| store.seat().dtype)
+    pub fn seats_voxels(&self) -> bool {
+        self.voxels.is_some()
+    }
+
+    /// The voxel inputs the load reads, by id.
+    #[must_use]
+    pub fn voxel_inputs(&self) -> Vec<poem_exec::feeds::Seat> {
+        self.voxels
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.seat().inputs)
     }
 
     #[must_use]
@@ -554,6 +563,20 @@ impl Shell {
             None => self.rs_ahead.remove(&dst),
         };
         self.pools.copy_slot(self.device.stream(), src, dst)
+    }
+
+    /// Moves a record within the device ([`crate::store::Pools::move_record`]):
+    /// what a fold left ahead of the runtime's count goes with it, from its
+    /// old key to its new, and stays under neither key it no longer has.
+    pub fn move_record(&mut self, from: &[u32], to: &[u32]) -> crate::Result<()> {
+        let (old, new) = self.pools.move_record(self.device.stream(), from, to)?;
+        if old != new {
+            match self.rs_ahead.remove(&old) {
+                Some(at) => self.rs_ahead.insert(new, at),
+                None => self.rs_ahead.remove(&new),
+            };
+        }
+        Ok(())
     }
 
     /// Copies whole slots of `shape`, `(src, dst)`, on the stream ahead of

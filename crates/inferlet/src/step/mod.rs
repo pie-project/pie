@@ -140,14 +140,23 @@ pub struct Logprob {
 
 /// What a prompt is: its tokens, the pictures its spans hold (in the order
 /// they sit in `tokens`), the row of `tokens` each one's run starts at, and
-/// where its messages end (each a checkpoint).
-#[derive(Clone, Copy)]
+/// where its messages end (each a checkpoint), and what binds the inputs
+/// its lane reads ([`LaneInputs`]).
+#[derive(Clone)]
 pub struct Prompt<'a> {
     pub tokens: &'a [u32],
-    pub images: &'a [media::Image],
+    pub images: &'a [media::Picture],
     pub at: &'a [u32],
     pub ends: &'a [u32],
+    pub inputs: Option<LaneInputs>,
 }
+
+/// What binds a lane's own inputs (those its program reads besides tokens)
+/// on each pass a run builds: `(pass, lane, start, rows)`, the lane's rows
+/// from row `start` of the sequence. A decode pass is built once and
+/// fired again, so it is bound once, for its first row. None binds nothing:
+/// a program whose lane reads an input is then refused by the host.
+pub type LaneInputs = std::rc::Rc<dyn Fn(&ForwardPass, u32, u32, u32) -> Result<()>>;
 
 /// The channels a pass's knobs are seeded in: the temperature as its
 /// reciprocal (`sampler::inverse_temperature`).
@@ -272,7 +281,8 @@ async fn take_logprob(
 
 /// The prompt's own logprobs: rows `0..prompt.len() - 1` prefilled and read
 /// out, row `i` scored against token `i + 1` — its logprob under the raw
-/// logits, its rank, and the `top` likeliest tokens' — in passes of at most
+/// logits (the logit itself in a logits `mode`: no processor reads a prompt
+/// row), its rank, and the `top` likeliest tokens' — in passes of at most
 /// the runtime's readout rows. The last prompt token is left for the pass
 /// that samples after it.
 async fn score_prompt(
@@ -280,7 +290,9 @@ async fn score_prompt(
     pipe: &Pipeline,
     prompt: &[i32],
     top: u32,
+    mode: LogprobsMode,
     ends: &[u32],
+    inputs: Option<&LaneInputs>,
 ) -> Result<Vec<Logprob>> {
     let vocab = model::output_vocab_size();
     let rows = prompt.len().saturating_sub(1) as u32;
@@ -310,9 +322,17 @@ async fn score_prompt(
         fwd.release_on_drop();
         fwd.embed(&toks, &embed_indptr)?;
         fwd.state(&[ws], StateGeometry::folding())?;
+        if let Some(bind) = inputs {
+            bind(&fwd, 0, base as u32, len)?;
+        }
         fwd.readout(&readout)?;
         fwd.epilogue(move || {
-            let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+            let logits = reshape(intrinsics::output(0, "logits"), [len, vocab]);
+            let lp = if mode.logits() {
+                logits
+            } else {
+                log_softmax(logits)
+            };
             let chosen = scalar_gather(&lp, targets.take());
             // Rank 1 is the likeliest: one more than the tokens likelier.
             let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
@@ -413,6 +433,9 @@ pub struct Run {
     sampling: Sampling,
     present: Vec<f32>,
     guided: bool,
+    inputs: Option<LaneInputs>,
+    /// The prompt's rows: where the decode's first row sits.
+    prompt_rows: u32,
     /// Tokens this run may still sample past the prompt's, as decode fires.
     budget: usize,
     first: First,
@@ -434,21 +457,36 @@ pub struct Run {
 /// prompt in pieces and refuses only the piece that crosses: those before it
 /// run on the device for nothing, with every other request behind them. Every
 /// prefill here asks this first. The tokens generated after the prompt are not
-/// counted: they run as far as the sequence goes.
+/// counted: [`answer_room`] says how many there may be.
 ///
 /// # Errors
 ///
 /// It does not fit. The refusal leads with the code the host's own refusal
 /// leads with (`[context_length_exceeded]`, `runtime::planner::lead_code`),
-/// which the gateway answers as a 400 for the context length.
+/// which a chat route answers as a 400 (`compat::ApiError`).
 pub fn prompt_fits(tokens: usize) -> Result<()> {
-    fits(tokens, model::max_sequence_tokens())
+    answer_room(tokens).map(|_| ())
 }
 
-/// [`prompt_fits`] a sequence of `most` tokens, 0 where no engine bounds one.
-fn fits(tokens: usize, most: u32) -> Result<()> {
-    if most == 0 || tokens <= most as usize {
-        return Ok(());
+/// The most tokens generated after a prompt of `tokens`: each but the last
+/// is fed back into the prompt's sequence, so an answer that reaches this
+/// many has filled it, and ends there for its length.
+///
+/// # Errors
+///
+/// The prompt itself does not fit ([`prompt_fits`]).
+pub fn answer_room(tokens: usize) -> Result<usize> {
+    room(tokens, model::max_sequence_tokens())
+}
+
+/// [`answer_room`] in a sequence of `most` tokens, 0 where no engine bounds
+/// one.
+fn room(tokens: usize, most: u32) -> Result<usize> {
+    if most == 0 {
+        return Ok(usize::MAX);
+    }
+    if let Some(left) = (most as usize).checked_sub(tokens) {
+        return Ok(left + 1);
     }
     Err(format!(
         "[context_length_exceeded] the prompt is {tokens} tokens, past the {most} tokens \
@@ -475,6 +513,7 @@ pub async fn prefill(
     max_tokens: usize,
     mask: Option<&[u32]>,
 ) -> Result<Run> {
+    let inputs = prompt.inputs.clone();
     let (images, at, ends, prompt) = (prompt.images, prompt.at, prompt.ends, prompt.tokens);
     if max_tokens == 0 {
         return Err("a generation samples at least one token".into());
@@ -515,7 +554,18 @@ pub async fn prefill(
     // Scored, every prompt row but the last is prefilled by the scoring
     // passes, and only the last token is left to sample after.
     let prompt_logprobs = match sampling.prompt_logprobs {
-        Some(top) => score_prompt(&ws, &pipe, &prompt_i32, top, ends).await?,
+        Some(top) => {
+            score_prompt(
+                &ws,
+                &pipe,
+                &prompt_i32,
+                top,
+                sampling.logprobs_mode,
+                ends,
+                inputs.as_ref(),
+            )
+            .await?
+        }
         None => Vec::new(),
     };
     let base = prompt_logprobs.len();
@@ -554,14 +604,17 @@ pub async fn prefill(
     fwd.embed(&toks, &embed_indptr)?;
     if !images.is_empty() {
         let spans: Vec<media::At> = (images.iter().zip(at))
-            .map(|(image, &at)| media::At {
+            .map(|(picture, &at)| media::At {
                 token_offset: at,
-                span: media::Span::Image(image),
+                span: picture.span(),
             })
             .collect();
         fwd.media(0, &spans)?;
     }
     fwd.state(&[&ws], StateGeometry::folding())?;
+    if let Some(bind) = &inputs {
+        bind(&fwd, 0, base as u32, n - base as u32)?;
+    }
     fwd.epilogue(move || {
         let carried_on = carried_on
             .map(|(tok_in, hist)| (tok_in.traced(), hist.map(|(c, p)| (c.traced(), p.traced()))));
@@ -607,6 +660,8 @@ pub async fn prefill(
         sampling,
         present,
         guided,
+        inputs,
+        prompt_rows: n,
         budget: max_tokens - 1,
         first,
         decode: None,
@@ -668,6 +723,9 @@ fn build_decode(run: &mut Run) -> Result<()> {
     fwd.release_on_drop();
     fwd.embed(&tok_in, &lane1)?;
     fwd.state(&[&run.ws], StateGeometry::folding())?;
+    if let Some(bind) = &run.inputs {
+        bind(&fwd, 0, run.prompt_rows, 1)?;
+    }
     fwd.epilogue(move || {
         sampler::decode_with(
             vocab,
@@ -825,6 +883,15 @@ pub fn stopped(error: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_fills_the_sequence_and_takes_one_token_more() {
+        assert_eq!(room(900, 1000), Ok(101));
+        assert_eq!(room(1000, 1000), Ok(1));
+        assert_eq!(room(1001, 0), Ok(usize::MAX));
+        let past = room(1001, 1000).unwrap_err();
+        assert!(past.starts_with("[context_length_exceeded] ") && past.contains("1000"));
+    }
 
     #[test]
     fn a_scored_row_reads_its_own_slice_of_the_flat_alternatives() {

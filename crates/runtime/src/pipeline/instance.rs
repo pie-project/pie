@@ -90,26 +90,78 @@ pub struct LaneFacts {
     pub switches: Vec<(String, String)>,
     pub group: Option<u32>,
     pub inputs: Vec<::engine::fire::InputFeed>,
+    /// The clips its voxel inputs carry.
+    pub clips: Vec<[u32; 3]>,
+    /// The patch its reading's token grid reads, where it reads one: what
+    /// links its token rows to its clips.
+    pub patch: Option<[u32; 3]>,
 }
 
 impl LaneFacts {
-    pub fn stamp(lanes: &[LaneFacts], req: &mut crate::engine::FireRequest) {
-        for (lane, facts) in req.lanes.iter_mut().zip(lanes) {
+    /// Stamps each lane's group, inputs and clips on `req`, whatever else
+    /// its rows are: one rule for every pass. A lane may embed tokens (or
+    /// read kv) and carry clips at once. Where its reading reads a token
+    /// grid, that grid lays a patch of its clips on each of its first token
+    /// rows, so the lane's rows must hold its clips' patches, and a lane
+    /// that does not is refused by name. A lane whose reading reads no
+    /// token grid (a text beside a picture it attends to by other means)
+    /// has rows and clips that state nothing of each other.
+    ///
+    /// # Errors
+    ///
+    /// A lane whose token grid lays more patches than it has rows.
+    pub fn stamp(lanes: &[LaneFacts], req: &mut crate::engine::FireRequest) -> Result<(), String> {
+        for (at, (lane, facts)) in req.lanes.iter_mut().zip(lanes).enumerate() {
             lane.group = facts.group;
             lane.inputs = facts.inputs.clone();
+            if facts.clips.is_empty() {
+                continue;
+            }
+            if let Some(p) = facts.patch {
+                let patches: u64 = (facts.clips.iter())
+                    .map(|clip| {
+                        (0..3)
+                            .map(|d| u64::from(clip[d] / p[d].max(1)))
+                            .product::<u64>()
+                    })
+                    .sum();
+                let rows = u64::from(lane.rows());
+                if patches > rows {
+                    return Err(format!(
+                        "lane {at} carries {rows} rows and its clips {:?} hold {patches} patches \
+                         of {p:?}; its reading's token grid lays a patch on each of the lane's \
+                         first rows, so the lane's rows hold its clips' patches",
+                        facts.clips
+                    ));
+                }
+            }
+            if !req.voxels.iter().any(|voxels| voxels.lane as usize == at) {
+                req.voxels.push(::engine::fire::StepVoxels {
+                    lane: at as u32,
+                    clips: facts.clips.clone(),
+                    payload: Vec::new(),
+                    input: 0,
+                });
+            }
         }
+        Ok(())
     }
 }
 
+/// A lane whose rows the host counts: its tokens, or its inputs' rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatLane {
+pub struct CountedLane {
     pub rows: u32,
     pub clips: Vec<[u32; 3]>,
 }
 
+/// A pass whose rows the host counts: a float pass (its lanes carry no
+/// state), or a sequence pass that binds no geometry (its lanes read a
+/// recurrent state and embed nothing), whose fire folds one slot of each
+/// state.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FloatPass {
-    pub lanes: Vec<FloatLane>,
+pub struct CountedPass {
+    pub lanes: Vec<CountedLane>,
     pub embed: bool,
 }
 
@@ -131,6 +183,24 @@ pub struct StateBinding {
     /// With `parents`, the slot past the search's last row: its depth, which
     /// the bind lays its group's page lists for (`state-geometry.parents-end`).
     pub parents_end: Option<u32>,
+}
+
+impl StateBinding {
+    /// Whether it states where its lanes' rows land: their positions,
+    /// slots, lengths, fold or beams. One that states none leaves the host
+    /// to count its rows ([`CountedPass`]).
+    pub fn states_geometry(&self) -> bool {
+        [
+            self.positions,
+            self.slots,
+            self.kv_len,
+            self.fold,
+            self.parents,
+            self.parents_end,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
 }
 
 #[derive(Default)]
@@ -206,7 +276,7 @@ pub struct BoundForwardPass {
     pub host_geometry: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     pub host_shadow: crate::pipeline::fire::shadow::HostShadow,
     pub facts: Vec<LaneFacts>,
-    pub float: Option<FloatPass>,
+    pub counted: Option<CountedPass>,
     pub(crate) closed: bool,
 }
 

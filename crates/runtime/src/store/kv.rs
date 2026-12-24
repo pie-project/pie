@@ -3181,20 +3181,62 @@ impl KvStore {
         self.recycle_backings(freed, epoch);
         // What no fire in flight reads is free now, not at a next fire.
         self.retire_idle();
-        if let Some(tracker) = self.pool.vm_tracker().cloned() {
-            let idle = self.table.unused_cache_device_page_ids_along(&ancestors);
-            if !idle.is_empty() {
-                tracker.note_unpin(
-                    ::engine::wire::PageKind::Kv,
-                    &idle,
-                    ::engine::wire::UnpinMode::Droppable,
-                );
-            }
-        }
+        self.state_idle(&ancestors);
         self.flat.remove(&ws);
         self.vm_suspended.remove(&ws);
         self.scopes.remove(&ws);
         self.note_cached();
+    }
+
+    /// Tells a shard that keeps its own tiers which pages of `nodes` only the
+    /// cache holds now: it may drop them.
+    fn state_idle(&self, nodes: &[NodeId]) {
+        let Some(tracker) = self.pool.vm_tracker() else {
+            return;
+        };
+        let idle = self.table.unused_cache_device_page_ids_along(nodes);
+        if !idle.is_empty() {
+            tracker.note_unpin(
+                ::engine::wire::PageKind::Kv,
+                &idle,
+                ::engine::wire::UnpinMode::Droppable,
+            );
+        }
+    }
+
+    /// Holds `run`, cached pages on the device, for what maps it, with the
+    /// pins the shard owes before a fire may read it. `None` where one is in
+    /// a move.
+    pub fn hold_run(
+        &mut self,
+        run: &[TriePageLocation],
+    ) -> Option<(ReaderPin, Vec<::engine::wire::ShardMutation>)> {
+        let last = run.last()?;
+        let mut ids = Vec::with_capacity(run.len());
+        for &at in run {
+            match self.table.backing_at(&at) {
+                Ok(KvPageBacking::Resident(id)) if !self.table.page_location_pinned(at) => {
+                    ids.push(id);
+                }
+                _ => return None,
+            }
+        }
+        self.table.pin(last.node);
+        let pin = ReaderPin {
+            nodes: vec![last.node],
+            outside: false,
+        };
+        Some((pin, self.pool.vm_repin_or_ops(&ids)))
+    }
+
+    /// Lets go of what [`Self::hold_run`] held: what nothing maps is idle
+    /// cache again, and the shard is told so.
+    pub fn put_down(&mut self, pin: ReaderPin) {
+        let nodes: Vec<NodeId> = (pin.nodes.iter())
+            .flat_map(|&node| self.table.ancestor_chain(node))
+            .collect();
+        self.release_reader(pin);
+        self.state_idle(&nodes);
     }
 
     fn keep_sealed_prefix(&mut self, ws: WorkingSetId) {

@@ -9,6 +9,13 @@ pub struct Budget {
     /// reads more is refused. [`crate::arena::readouts_per_lane`] sizes it
     /// to what a trace's drafting asks.
     pub readouts_per_lane: u32,
+    /// The most rows one lane reads out by itself: a float lane (an
+    /// encoder's) reads out every row it carries, as many as the program
+    /// states a lane binding its input carries. The readout planes are
+    /// carved for at least these, so the load serves the largest lane its
+    /// program states alone. [`crate::arena::lane_readouts`] sizes it; 0
+    /// where the program states none.
+    pub lane_readouts: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,9 +118,14 @@ impl PatchLadder {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoxelLadder {
+    /// The fire's widest voxel value rows, of any class.
     pub max_voxels: u32,
     pub buckets: Vec<u32>,
     pub max_clips: u32,
+    /// Each class's own widest voxel value rows, by class, where a load
+    /// fits each class to its own cost (`with_class_rows`): a class of
+    /// none (0, or past the list) carves at `max_voxels`.
+    pub class_rows: Vec<u32>,
 }
 
 impl VoxelLadder {
@@ -123,6 +135,7 @@ impl VoxelLadder {
             max_voxels,
             buckets: Vec::new(),
             max_clips,
+            class_rows: Vec::new(),
         }
     }
 
@@ -144,14 +157,26 @@ impl VoxelLadder {
         })
     }
 
-    /// This ladder at `max_voxels`, its clips no more than its rows.
+    /// This ladder at `max_voxels` for every class, its clips no more than
+    /// its rows.
     #[must_use]
     pub fn at(mut self, max_voxels: u32) -> VoxelLadder {
         self.max_voxels = max_voxels;
+        self.class_rows.clear();
         if max_voxels > 0 {
             self.max_clips = self.max_clips.clamp(1, max_voxels);
         }
         self
+    }
+
+    /// This ladder at each class's own widest voxel value rows (`rows`, by
+    /// class; 0 for a class of no voxels), the fire's the widest of them.
+    #[must_use]
+    pub fn with_class_rows(self, rows: Vec<u32>) -> VoxelLadder {
+        let widest = rows.iter().copied().max().unwrap_or(0);
+        let mut ladder = self.at(widest);
+        ladder.class_rows = rows;
+        ladder
     }
 
     #[must_use]
@@ -191,6 +216,7 @@ impl Budget {
             buckets: Vec::new(),
             max_adapters: 0,
             readouts_per_lane: crate::arena::READOUTS_PER_LANE,
+            lane_readouts: 0,
         }
     }
 }
@@ -315,34 +341,97 @@ impl Default for DeviceProfile {
     }
 }
 
-/// The most voxel rows whose working set `bytes_at` keeps within `room`, the
-/// voxel ceiling a load derives where none is stated. Past the rows the
-/// tokens' working set hides, it grows about linearly in the ceiling: two
-/// probes aim, and a few steps settle.
-pub fn voxels_within(room: u64, floor: u32, bytes_at: impl Fn(u32) -> u64) -> u32 {
-    let floor = floor.max(1);
-    let mut probe = floor.max(1 << 12);
-    let mut voxels = loop {
-        let (low, high) = (bytes_at(probe), bytes_at(probe.saturating_mul(2)));
-        if high > room || probe >= 1 << 30 {
-            break match high.checked_sub(low) {
-                Some(slope) if slope > 0 && room > low => {
-                    let more = ((room - low) / slope).saturating_mul(u64::from(probe));
-                    u32::try_from(u64::from(probe).saturating_add(more)).unwrap_or(u32::MAX)
-                }
-                _ => probe,
-            };
+/// A voxel load's token top, split jointly with its voxel classes' rows:
+/// of the token rungs `rungs` (ascending), the widest whose fire leaves
+/// each class whose tokens are patches of its voxels the rows its patches
+/// need (`holds(tokens)`); the narrowest where none does. Wider rungs leave
+/// less room and need more, so the widest that holds is found by halving.
+/// A load of no patchified class holds at every rung, and takes its widest
+/// as a load fitting tokens first does.
+pub fn split_tokens_and_voxels(rungs: &[u32], mut holds: impl FnMut(u32) -> bool) -> Option<u32> {
+    let (&first, _) = rungs.split_first()?;
+    let (mut lo, mut hi) = (0usize, rungs.len());
+    let mut best = first;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if holds(rungs[mid]) {
+            best = rungs[mid];
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
-        if high > low {
-            let more = ((room - high) / (high - low)).saturating_mul(u64::from(probe));
-            break u32::try_from((u64::from(probe) * 2).saturating_add(more)).unwrap_or(u32::MAX);
-        }
-        probe *= 2;
-    };
-    while voxels > floor && bytes_at(voxels) > room {
-        voxels = (voxels - voxels / 8).max(floor);
     }
-    voxels
+    Some(best)
+}
+
+/// The probes [`scale_within`] bisects its scale with: the scale it finds
+/// is within `2^-SCALE_PROBES` of the widest that fits.
+pub const SCALE_PROBES: u32 = 12;
+
+/// The widest common scale `s` in (0, 1] of a load's fitted voxel classes'
+/// rows whose working set `bytes_at(s)` keeps within `room`, the cost
+/// monotone in `s`: 1 where they fit together as fitted, else bisected over
+/// [`SCALE_PROBES`] probes, the widest probe that fits (0 where none does,
+/// each class then at its floor).
+pub fn scale_within(room: u64, bytes_at: impl Fn(f64) -> u64) -> f64 {
+    if bytes_at(1.0) <= room {
+        return 1.0;
+    }
+    let (mut fits, mut over) = (0.0f64, 1.0f64);
+    for _ in 0..SCALE_PROBES {
+        let mid = (fits + over) / 2.0;
+        if bytes_at(mid) <= room {
+            fits = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fits
+}
+
+/// The steps of a doubling of voxel rows [`voxels_within`] weighs: its rows
+/// lie on one grid, each `2^(1/16)` (4.4%) past the last.
+const VOXEL_STEPS: u32 = 16;
+
+/// The most voxel rows [`voxels_within`] weighs.
+const MOST_VOXELS: u32 = 1 << 30;
+
+/// The most voxel rows whose working set `bytes_at` keeps within `room`, the
+/// voxel ceiling a load derives where none is stated; `floor` where not even
+/// those fit. The rows are the widest of one grid from `floor` (each step
+/// [`VOXEL_STEPS`] to a doubling) that fits, found by bisection: a working set
+/// that grows with its rows gives a room more rows, never fewer, and two
+/// rooms a few hundred MiB apart rows a step apart at most.
+pub fn voxels_within(room: u64, floor: u32, bytes_at: impl Fn(u32) -> u64) -> u32 {
+    let floor = floor.clamp(1, MOST_VOXELS);
+    let rows = |step: u32| -> u32 {
+        let rows = f64::from(floor) * (f64::from(step) / f64::from(VOXEL_STEPS)).exp2();
+        // (the grid's own rows, so a room's answer is one of them)
+        (rows.round() as u32).clamp(floor, MOST_VOXELS)
+    };
+    let fits = |step: u32| bytes_at(rows(step)) <= room;
+    // The last step: the grid's first at the most rows weighed.
+    let last = {
+        let doublings = (f64::from(MOST_VOXELS) / f64::from(floor)).log2();
+        (doublings * f64::from(VOXEL_STEPS)).ceil() as u32
+    };
+    if !fits(0) {
+        return floor;
+    }
+    if fits(last) {
+        return rows(last);
+    }
+    // `low` fits, `high` does not.
+    let (mut low, mut high) = (0, last);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    rows(low)
 }
 
 /// The state slots a load asks for: `stated`; else 0 where the model's only
@@ -386,8 +475,24 @@ pub fn fit_frame_slots(
     slots
 }
 
-fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
-    use poem_ir::{CacheRow, Conv, Def, Operation};
+/// What a backend whose state scans fold in f32 stores each cache row of
+/// `trace` at: a state row in f32, but integers and the frames a convolution
+/// carries as the program declares them.
+#[must_use]
+pub fn f32_states(trace: &poem_ir::Trace) -> Vec<poem_ir::Dtype> {
+    use poem_ir::{CacheRow, Dtype};
+    (trace.caches.iter())
+        .zip(frame_caches(trace))
+        .map(|(row, framed)| match row {
+            CacheRow::State { dtype, .. } if framed || *dtype == Dtype::I32 => *dtype,
+            _ => Dtype::F32,
+        })
+        .collect()
+}
+
+/// Which cache rows of `trace` hold the frames a convolution carries.
+fn frame_caches(trace: &poem_ir::Trace) -> Vec<bool> {
+    use poem_ir::{Conv, Def, Operation};
     let mut framed = vec![false; trace.caches.len()];
     for node in &trace.nodes {
         let cache = match &node.op {
@@ -403,12 +508,14 @@ fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
             *seen = true;
         }
     }
-    let states: Vec<bool> = trace
-        .caches
-        .iter()
-        .zip(&framed)
-        .filter(|(row, _)| matches!(row, CacheRow::State { .. }))
-        .map(|(_, framed)| *framed)
+    framed
+}
+
+fn frame_caches_only(trace: &poem_ir::Trace) -> bool {
+    let states: Vec<bool> = (trace.caches.iter())
+        .zip(frame_caches(trace))
+        .filter(|(row, _)| matches!(row, poem_ir::CacheRow::State { .. }))
+        .map(|(_, framed)| framed)
         .collect();
     !states.is_empty() && states.iter().all(|framed| *framed)
 }

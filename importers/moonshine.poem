@@ -1,10 +1,30 @@
 # How a release of the Moonshine family is read onto the program
 # `models/moonshine.poem` makes: Transformers' safetensors.
 
+load("../models/moonshine.poem", "config")
 load("./lib/codec.poem", "read_expr", "told")
 
-def read_hf(b, s):
-    """Transformers' `MoonshineForConditionalGeneration`."""
+def halved(heads, head_dim, rotary_dim):
+    """The rows of a query or key projection that lay each head's rotary
+    pairs as the program turns them, `(i, i + rotary_dim / 2)`, from the
+    release's interleaved `(2i, 2i + 1)` (Transformers' Moonshine rotates
+    interleaved): each pair's first dims, then their second, then the dims
+    past the rotary ones. A query and its key reordered alike score alike."""
+    rows = []
+    for h in range(heads):
+        at = h * head_dim
+        rows += [at + 2 * i for i in range(rotary_dim // 2)]
+        rows += [at + 2 * i + 1 for i in range(rotary_dim // 2)]
+        rows += [at + d for d in range(rotary_dim, head_dim)]
+    return rows
+
+def read_hf(b, s, c):
+    """Transformers' `MoonshineForConditionalGeneration`, of the
+    dimensions `c`."""
+    rows = halved(c.heads, c.head_dim, c.rotary_dim)
+
+    def turned(proj, name):
+        read_expr(b, proj, name, lambda: src(name).gather(0, rows))
     def biased(proj, stem):
         b.read(proj.w, stem + ".weight")
         b.read(proj.bias, stem + ".bias")
@@ -24,8 +44,8 @@ def read_hf(b, s):
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "model.encoder.layers.{}.{}".format(l, leaf)
         b.read(layer.ln1.w, p("input_layernorm.weight"))
-        b.read(layer.q, p("self_attn.q_proj.weight"))
-        b.read(layer.k, p("self_attn.k_proj.weight"))
+        turned(layer.q, p("self_attn.q_proj.weight"))
+        turned(layer.k, p("self_attn.k_proj.weight"))
         b.read(layer.v, p("self_attn.v_proj.weight"))
         b.read(layer.out, p("self_attn.o_proj.weight"))
         b.read(layer.ln2.w, p("post_attention_layernorm.weight"))
@@ -37,8 +57,8 @@ def read_hf(b, s):
     for l, layer in enumerate(s.decoder.layers):
         p = lambda leaf: "model.decoder.layers.{}.{}".format(l, leaf)
         b.read(layer.ln1.w, p("input_layernorm.weight"))
-        b.read(layer.self_q, p("self_attn.q_proj.weight"))
-        b.read(layer.self_k, p("self_attn.k_proj.weight"))
+        turned(layer.self_q, p("self_attn.q_proj.weight"))
+        turned(layer.self_k, p("self_attn.k_proj.weight"))
         b.read(layer.self_v, p("self_attn.v_proj.weight"))
         b.read(layer.self_o, p("self_attn.o_proj.weight"))
         b.read(layer.ln2.w, p("post_attention_layernorm.weight"))
@@ -52,7 +72,9 @@ def read_hf(b, s):
     b.read(s.decoder.final_norm.w, "model.decoder.norm.weight")
 
 def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
     if s.tokenizer != None:
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
@@ -60,6 +82,6 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
-            extra = read_hf,
+            extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

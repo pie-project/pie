@@ -22,6 +22,32 @@ thread_local! {
     static KERNELS: RefCell<(HashSet<usize>, Vec<&'static crate::kernels_cuda::jit::Kernel>)> =
         RefCell::new((HashSet::new(), Vec::new()));
     static CALLS: RefCell<RecordedCalls> = RefCell::new((HashSet::new(), Vec::new()));
+    static FIRE_ROWS: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+}
+
+/// The row counts this walk's fires launch at (the load's buckets): a
+/// launcher asking what a fire of fewer rows than its walk's takes asks it
+/// of these alone. Unstated, every count may launch. [`end`] forgets them.
+pub fn fire_rows(rows: impl IntoIterator<Item = u32>) {
+    let mut rows: Vec<u32> = rows.into_iter().collect();
+    rows.sort_unstable();
+    rows.dedup();
+    FIRE_ROWS.with(|cell| *cell.borrow_mut() = Some(rows));
+}
+
+/// The row counts up to `m` a fire of a walk at `m` rows may launch at,
+/// ascending, `m` last: the stated [`fire_rows`] below it, or every count.
+#[must_use]
+pub fn rows_upto(m: u32) -> Vec<u32> {
+    FIRE_ROWS.with(|cell| match &*cell.borrow() {
+        Some(rows) => rows
+            .iter()
+            .copied()
+            .filter(|&rows| rows > 0 && rows < m)
+            .chain([m])
+            .collect(),
+        None => (1..=m).collect(),
+    })
 }
 
 /// A deferred `(op, kernel, arg_widths)` launch site recorded during a
@@ -92,6 +118,70 @@ pub fn validate_footprint(fp: &Footprint) -> Result<(), crate::kernels_cuda::Err
         let _ = fp;
         Ok(())
     }
+}
+
+/// Lays the context's local memory for the most a thread of any kernel `fp`
+/// resolved asks, before what is free is read for the pool and arming. A
+/// kernel's launch past the context's reservation makes the driver grow it
+/// for every thread the device runs at once, out of what is free and
+/// counted by nothing (`gdn_chunked_fla`'s 1488 B a thread against the
+/// 1024 B laid took 66 MiB at the first fire that scanned), so the most is
+/// laid as the walk ends. `late`: a walk after the load read the card's
+/// room, whose growth is taken unseen and said by name.
+#[cfg(not(feature = "rocm"))]
+pub fn reserve_local(fp: &Footprint, late: bool) -> crate::error::Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let mut needs = Vec::with_capacity(fp.kernels.len());
+        for kernel in &fp.kernels {
+            if let Some(Ok(resolved)) = kernel.try_resolved() {
+                needs.push((
+                    kernel.name,
+                    crate::program::compile::function_local(resolved.function)?,
+                ));
+            }
+        }
+        reserve_most(needs, late)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (fp, late);
+        Ok(())
+    }
+}
+
+/// Grows the context's local memory to the most of `needs` (who asks, the
+/// bytes a thread), where it is past what is laid; `late` says by name what
+/// that took of what is free.
+#[cfg(all(feature = "cuda", not(feature = "rocm")))]
+pub(crate) fn reserve_most<'a>(
+    needs: impl IntoIterator<Item = (&'a str, u64)>,
+    late: bool,
+) -> crate::error::Result<()> {
+    let have = crate::program::compile::stack_reserved()?;
+    let Some((who, need)) = crate::program::compile::most_local(needs, have) else {
+        return Ok(());
+    };
+    let before = crate::device::free_bytes();
+    crate::program::compile::reserve_spill(who, need)?;
+    let taken = before
+        .zip(crate::device::free_bytes())
+        .map_or(0, |(before, after)| before.saturating_sub(after));
+    if late {
+        tracing::warn!(
+            "`{who}` asks {need} B of local memory a thread, past the {have} B this load laid \
+             before it sized its pool: the driver took {} MiB more of what is free, which \
+             neither the pool nor arming counted",
+            taken >> 20
+        );
+    } else {
+        tracing::info!(
+            "local memory laid for {need} B a thread (`{who}`, the most of the load's kernels; \
+             {have} B before): {} MiB of the card",
+            taken >> 20
+        );
+    }
+    Ok(())
 }
 
 /// A launch a walk passed over (a kernel, a library's product): counted,
@@ -184,6 +274,7 @@ pub fn begin() {
 #[must_use]
 pub fn end() -> Footprint {
     ACTIVE.with(|active| active.set(false));
+    FIRE_ROWS.with(|cell| *cell.borrow_mut() = None);
     let mut fp = crate::kernels_cuda::jit::device::sizing_take();
     fp.kernels = KERNELS.with(|cell| {
         let mut guard = cell.borrow_mut();

@@ -466,7 +466,7 @@ fn values(domain: &Domain) -> String {
 #[must_use]
 pub fn render(region: &Region, vars: &[Var]) -> Option<String> {
     let space = space(vars);
-    if Region::full(&space).is_subset(region, &space) {
+    if Region::full(&space).is_subset(region) {
         return None;
     }
     if region.is_empty() {

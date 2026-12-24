@@ -424,6 +424,21 @@ impl ParamPack {
     }
 }
 
+/// The slab a pack's step plans are pooled in, one a stream.
+pub(crate) const STEP_PLAN_POOL: &str = "poem.step_plan.pool";
+
+/// What a pack's `configure` states a call asks
+/// ([`LoadedPacks::stated_scratch`]): its scratch slab's bytes and its step
+/// plans' pool's, and whether it takes the call at all (`taken`: a
+/// `configure` declining it states none, and the call finds no kernel).
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StatedScratch {
+    pub(crate) scratch: u64,
+    pub(crate) step_plan_pool: u64,
+    pub(crate) taken: bool,
+}
+
 /// Number of concurrent per-stream `step_prepare` plan slots carved inside
 /// `ctx.scratch_stream("poem.step_plan.pool")` so multi-window / alternating
 /// layers reuse prepared plans while unseen serving keys never decline on late
@@ -528,6 +543,11 @@ pub struct LoadedPacks {
     /// Cached primitive `configure(call, dev)` launch plans keyed by [`PrimitivePlanKey`].
     #[cfg(feature = "device")]
     primitive_plans: std::sync::RwLock<HashMap<PrimitivePlanKey, Option<ConcreteLaunchPlan>>>,
+    /// What a spec's `configure` states a call asks ([`Self::stated_scratch`]),
+    /// by the spec and the call as `configure` reads it: a load's fit asks
+    /// the same call at the same rows at every rung and share it weighs.
+    #[cfg(feature = "device")]
+    stated_scratches: std::sync::Mutex<HashMap<(usize, String), StatedScratch>>,
     /// Counter of `attn.paged` calls dispatched through Tier-1 `.poem` `PoemConfigure`.
     attn_paged_dispatches: std::sync::atomic::AtomicU64,
     /// Persistent zeroed device slabs keyed by `spec_idx`.
@@ -593,6 +613,8 @@ impl Default for LoadedPacks {
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            stated_scratches: std::sync::Mutex::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -607,6 +629,78 @@ impl Default for LoadedPacks {
 }
 
 impl LoadedPacks {
+    /// Each pattern's and spec's slot names, and the spec each primitive
+    /// symbol's `configure` is (`self.specs` indexed): what dispatch and the
+    /// load's stated scratch look a call up by.
+    fn index_specs(&mut self, patterns: &[PatternSpec]) {
+        for p in patterns {
+            self.slots
+                .entry(p.symbol.clone())
+                .or_insert_with(|| SlotNames {
+                    ins: p.ins.clone(),
+                    outs: p.outs.clone(),
+                    attrs: p.attrs.clone(),
+                });
+        }
+        for (idx, spec) in self.specs.iter().enumerate() {
+            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
+                self.slots
+                    .entry(spec.symbol.clone())
+                    .or_insert_with(|| SlotNames {
+                        ins: spec.ins.clone(),
+                        outs: spec.outs.clone(),
+                        attrs: spec.attrs.clone(),
+                    });
+            }
+            if !spec.symbol.starts_with("fused.")
+                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
+            {
+                self.primitive_specs
+                    .entry(spec.symbol.clone())
+                    .or_insert(idx);
+            }
+        }
+        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
+        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
+        self.slots
+            .entry("attn.paged".to_owned())
+            .or_insert_with(|| SlotNames {
+                ins: vec!["q".into(), "kv".into(), "sinks".into(), "ceiling".into()],
+                outs: vec!["out".into(), "lse".into()],
+                attrs: vec![
+                    "head_dim".into(),
+                    "q_heads".into(),
+                    "kv_heads".into(),
+                    "window".into(),
+                    "causal".into(),
+                    "sm_scale".into(),
+                    "softcap".into(),
+                    "max_lanes".into(),
+                    "k_page_stride_elems".into(),
+                    "v_page_stride_elems".into(),
+                    "is_decode".into(),
+                    "hnd_layout".into(),
+                    "has_mask".into(),
+                    "chunk_floor_tokens".into(),
+                    "ahead".into(),
+                ],
+            });
+    }
+
+    /// The packs `specs` state on a device `device` describes, indexed as a
+    /// load indexes them and loading nothing: what a test asks their
+    /// `configure` the scratch of, with no device bound.
+    #[cfg(all(test, feature = "device"))]
+    pub(crate) fn stating(specs: &[KernelSpec], device: DeviceMeta) -> Self {
+        let mut packs = Self {
+            specs: specs.to_vec(),
+            device,
+            ..Self::default()
+        };
+        packs.index_specs(&[]);
+        packs
+    }
+
     /// Loads every Layer-1 binary, v6 `.poem` `configure(call, dev)` CUDA source,
     /// and Layer-2 `.so` plugin referenced by `trace.covers` once at `load()`,
     /// allocates all persistent `ZeroedSlab` and deduplicated `shared_plan_key`
@@ -735,6 +829,8 @@ impl LoadedPacks {
             seq_kv_meta_cursor: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(feature = "device")]
             primitive_plans: std::sync::RwLock::new(HashMap::new()),
+            #[cfg(feature = "device")]
+            stated_scratches: std::sync::Mutex::new(HashMap::new()),
             attn_paged_dispatches: std::sync::atomic::AtomicU64::new(0),
             zeroed_slabs: HashMap::new(),
             step_plans: HashMap::new(),
@@ -745,62 +841,7 @@ impl LoadedPacks {
             tuning: device.ctx().tuning(),
             device: meta,
         };
-        for p in patterns {
-            packs
-                .slots
-                .entry(p.symbol.clone())
-                .or_insert_with(|| SlotNames {
-                    ins: p.ins.clone(),
-                    outs: p.outs.clone(),
-                    attrs: p.attrs.clone(),
-                });
-        }
-        for (idx, spec) in specs.iter().enumerate() {
-            if !spec.ins.is_empty() || !spec.outs.is_empty() || !spec.attrs.is_empty() {
-                packs
-                    .slots
-                    .entry(spec.symbol.clone())
-                    .or_insert_with(|| SlotNames {
-                        ins: spec.ins.clone(),
-                        outs: spec.outs.clone(),
-                        attrs: spec.attrs.clone(),
-                    });
-            }
-            if !spec.symbol.starts_with("fused.")
-                && matches!(spec.impl_, KernelImpl::PoemConfigure(_))
-            {
-                packs
-                    .primitive_specs
-                    .entry(spec.symbol.clone())
-                    .or_insert(idx);
-            }
-        }
-        // Canonical slot names fallback for direct primitive `attn.paged` PoemConfigure dispatch
-        // until `attn.poem` declares `ins`/`outs`/`attrs` directly.
-        packs
-            .slots
-            .entry("attn.paged".to_owned())
-            .or_insert_with(|| SlotNames {
-                ins: vec!["q".into(), "kv".into(), "sinks".into()],
-                outs: vec!["out".into(), "lse".into()],
-                attrs: vec![
-                    "head_dim".into(),
-                    "q_heads".into(),
-                    "kv_heads".into(),
-                    "window".into(),
-                    "causal".into(),
-                    "sm_scale".into(),
-                    "softcap".into(),
-                    "max_lanes".into(),
-                    "k_page_stride_elems".into(),
-                    "v_page_stride_elems".into(),
-                    "is_decode".into(),
-                    "hnd_layout".into(),
-                    "has_mask".into(),
-                    "chunk_floor_tokens".into(),
-                    "ahead".into(),
-                ],
-            });
+        packs.index_specs(patterns);
 
         // Collect all unique spec indices referenced by covers in `trace`.
         let mut referenced_specs: std::collections::BTreeSet<usize> = Default::default();
@@ -1442,6 +1483,89 @@ impl LoadedPacks {
         self.primitive_specs.contains_key(symbol)
     }
 
+    /// The scratch the pack's `configure` states for `call` (an op's
+    /// [`crate::dispatch::pack_call::pack_call`]) where each of its values
+    /// holds the rows `rows` names: what a fire at those rows asks of the
+    /// pack's scratch slab, and of its step plans' pool (`STEP_PLAN_SLOTS`
+    /// of its plan's bytes, aligned, where it prepares one). 0 where no
+    /// pack's configure takes the call.
+    #[cfg(feature = "device")]
+    pub(crate) fn stated_scratch(
+        &self,
+        trace: &Trace,
+        call: &BoundCall,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
+        let Some(&idx) = self.primitive_specs.get(call.symbol.as_str()) else {
+            return StatedScratch::default();
+        };
+        self.stated_spec_scratch(idx, trace, call, rows)
+    }
+
+    /// [`Self::stated_scratch`] of a cover's realization (`cand`) where it
+    /// binds a pack whose `configure` takes its call: what a fire of the
+    /// cover at `rows` asks of the same two slabs. 0 where it binds none.
+    #[cfg(feature = "device")]
+    pub(crate) fn stated_cover_scratch(
+        &self,
+        trace: &Trace,
+        cand: &poem_ir::Realization,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
+        let (Binding::Pack(bid), Some(call)) = (cand.binding, cand.call.as_ref()) else {
+            return StatedScratch::default();
+        };
+        self.stated_spec_scratch(bid.0 as usize, trace, call, rows)
+    }
+
+    /// What spec `idx`'s `configure` states `call` asks at `rows`.
+    #[cfg(feature = "device")]
+    fn stated_spec_scratch(
+        &self,
+        idx: usize,
+        trace: &Trace,
+        call: &BoundCall,
+        rows: &dyn Fn(ValueId) -> u32,
+    ) -> StatedScratch {
+        let Some(KernelImpl::PoemConfigure(cfg)) = self.specs.get(idx).map(|spec| &spec.impl_)
+        else {
+            return StatedScratch::default();
+        };
+        let bucket = call.outs.iter().flatten().next().map_or(1, |&v| rows(v));
+        let mut snap = snapshot_of_trace(
+            trace,
+            call,
+            self.slots.get(&call.symbol),
+            bucket,
+            &|v, _| rows(v),
+        );
+        populate_tuning_snapshot(&self.tuning, &mut snap.tuning);
+        let key = (idx, snapshot_key(&snap));
+        let memo =
+            |memo: std::sync::MutexGuard<'_, HashMap<_, StatedScratch>>| memo.get(&key).copied();
+        if let Some(stated) = self.stated_scratches.lock().ok().and_then(memo) {
+            return stated;
+        }
+        let stated =
+            poem::star::pattern::eval_configure_variants(cfg, &snap, &dev_snapshot(&self.device))
+                .ok()
+                .flatten()
+                .map_or_else(StatedScratch::default, |plan| StatedScratch {
+                    scratch: plan.scratch_bytes,
+                    step_plan_pool: plan.step_prepare.as_ref().map_or(0, |prep| {
+                        prep.plan_bytes
+                            .max(64)
+                            .next_multiple_of(256)
+                            .saturating_mul(STEP_PLAN_SLOTS as u64)
+                    }),
+                    taken: true,
+                });
+        if let Ok(mut memo) = self.stated_scratches.lock() {
+            memo.insert(key, stated);
+        }
+        stated
+    }
+
     #[must_use]
     pub fn has_attn_paged(&self) -> bool {
         self.primitive_specs.contains_key("attn.paged")
@@ -1717,6 +1841,9 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
+            if works_on_unread_output(run, spec, call, self.slots.get(&call.symbol), &plan) {
+                return Ok(false);
+            }
 
             #[cfg(feature = "rocm")]
             if plan_requires_cuda_only(&plan) {
@@ -2738,7 +2865,7 @@ impl LoadedPacks {
             let pool_bytes = stride.saturating_mul(STEP_PLAN_SLOTS);
             if stride >= aligned
                 && pool_bytes > 0
-                && let Ok(base) = ctx.scratch_stream(op, "poem.step_plan.pool", pool_bytes)
+                && let Ok(base) = ctx.scratch_stream(op, STEP_PLAN_POOL, pool_bytes)
                 && !base.is_null()
             {
                 let slot = {
@@ -3102,6 +3229,9 @@ impl LoadedPacks {
             let Some(plan) = plan_opt else {
                 return Ok(false);
             };
+            if works_on_unread_output(run, spec, call, self.slots.get(&call.symbol), &plan) {
+                return Ok(false);
+            }
             #[cfg(feature = "rocm")]
             if plan_requires_cuda_only(&plan) {
                 return Ok(false);
@@ -4891,6 +5021,47 @@ pub(crate) fn build_call_snapshot_from_trace(
     slots: Option<&SlotNames>,
     bucket_rows: u32,
 ) -> poem::star::pattern::CallSnapshot {
+    let bucket = bucket_rows.max(1);
+    snapshot_of_trace(trace, call, slots, bucket_rows, &|_, shape| {
+        shape_rows(shape, bucket)
+    })
+}
+
+/// A call as `configure` reads it, every field in one order: what one
+/// `configure` of it answers is all of it (the device is the packs').
+#[cfg(feature = "device")]
+fn snapshot_key(snap: &poem::star::pattern::CallSnapshot) -> String {
+    fn sorted<V: std::fmt::Debug>(map: &HashMap<String, V>) -> Vec<(&String, &V)> {
+        let mut entries: Vec<_> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
+    format!(
+        "{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        snap.symbol,
+        snap.alt,
+        snap.bucket_rows,
+        snap.fan,
+        sorted(&snap.cols),
+        sorted(&snap.rows),
+        sorted(&snap.backing_rows),
+        sorted(&snap.strides),
+        sorted(&snap.dtypes),
+        sorted(&snap.attrs),
+        sorted(&snap.tuning),
+    )
+}
+
+/// [`build_call_snapshot_from_trace`] with each value's rows as `rows_of`
+/// names them (by the value and its shape).
+#[cfg(feature = "device")]
+fn snapshot_of_trace(
+    trace: &Trace,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    bucket_rows: u32,
+    rows_of: &dyn Fn(ValueId, &[poem_ir::Dim]) -> u32,
+) -> poem::star::pattern::CallSnapshot {
     let fan = call
         .outs
         .iter()
@@ -4924,7 +5095,7 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
-            let r = shape_rows(shape, snap.bucket_rows);
+            let r = rows_of(*vid, shape);
             snap.dtypes.insert(name.clone(), *dtype);
             snap.rows.insert(name.clone(), r);
             snap.cols.insert(name.clone(), w);
@@ -5010,7 +5181,7 @@ pub(crate) fn build_call_snapshot_from_trace(
             && let poem_ir::Ty::Tensor { dtype, shape } = &decl.ty
         {
             let w = shape_cols(shape);
-            let r = shape_rows(shape, snap.bucket_rows);
+            let r = rows_of(*vid, shape);
             snap.dtypes.entry(name.clone()).or_insert(*dtype);
             snap.rows.entry(name.clone()).or_insert(r);
             snap.cols.entry(name.clone()).or_insert(w);
@@ -5071,7 +5242,6 @@ fn populate_tuning_snapshot(
             ("mla_wgmma", t.mla_wgmma),
             ("mla_dense_short", t.mla_dense_short),
             ("norm_emit", t.norm_emit),
-            ("attn_res_fused_norm", t.attn_res_fused_norm),
             ("fa2_live", t.fa2_live),
             ("selected_mma", t.selected_mma),
             ("index_mma", t.index_mma),
@@ -5198,6 +5368,44 @@ fn populate_tuning_snapshot(
             out.insert(k.to_owned(), BoundAttr::U32(v));
         }
     }
+}
+
+#[cfg(feature = "device")]
+/// Whether `plan` would work in place on an output that is not its input: a
+/// pair the kernel declares `inplace` that the arena keeps apart (another way
+/// of serving the span writes its result apart), whose input no launch binds.
+/// The output then holds what an earlier fire left there, so the call is
+/// declined and served another way.
+fn works_on_unread_output(
+    run: &Run<'_>,
+    spec: &poem_ir::KernelSpec,
+    call: &BoundCall,
+    slots: Option<&SlotNames>,
+    plan: &poem_ir::ConcreteLaunchPlan,
+) -> bool {
+    let bound = |names: Option<&Vec<String>>, values: &[Option<ValueId>], slot: &str| {
+        let at = names
+            .and_then(|names| names.iter().position(|name| name == slot))
+            .or_else(|| slot.parse().ok())?;
+        values.get(at).copied().flatten()
+    };
+    spec.inplace.iter().any(|(out, input)| {
+        let (Some(o), Some(i)) = (
+            bound(slots.map(|s| &s.outs), &call.outs, out),
+            bound(slots.map(|s| &s.ins), &call.ins, input),
+        ) else {
+            return false;
+        };
+        run.resolvable(o)
+            && run.resolvable(i)
+            && run.tensor(o).ptr != run.tensor(i).ptr
+            && !plan.passes.iter().any(|pass| {
+                matches!(pass, PassOp::Launch(pass) if pass.args.iter().any(|arg| {
+                    matches!(arg, LaunchArg::InPtr { slot, .. } | LaunchArg::InWidePtr { slot }
+                        if slot == input)
+                }))
+            })
+    })
 }
 
 #[cfg(feature = "device")]

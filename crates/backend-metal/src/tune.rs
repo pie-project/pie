@@ -3,6 +3,7 @@
 //! searched end to end on the served models.
 
 pub(crate) mod dense;
+pub(crate) mod gdn;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -582,7 +583,12 @@ pub struct Outcome {
 
 /// Serve `artifact` under the profile `file`: a prompt, then steps at each
 /// lane count, timed once the Neural Engine's programs are ready.
-fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<Serving, String> {
+fn serve(
+    artifact: &Path,
+    row: &poem_compiler::catalog::Deployment,
+    device: &str,
+    file: &str,
+) -> Result<Serving, String> {
     use poem::{Platform, Request};
     let slots = *LANES.iter().max().expect("lanes") as u32;
     let dir = std::env::temp_dir().join(format!("pie-tune-{}", std::process::id()));
@@ -590,11 +596,10 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let path = crate::chip::user_path(&dir, device);
     std::fs::create_dir_all(path.parent().expect("a parent")).map_err(|e| e.to_string())?;
     std::fs::write(&path, file).map_err(|e| e.to_string())?;
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
+    let contract = row
+        .contract(&source, Platform::Metal)
         .map_err(|e| e.to_string())?;
     drop(source);
     let mut shell = crate::Shell::load(crate::Boot {
@@ -707,10 +712,13 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
 
 /// A hash of the fused trace and compiled plan a load under `text` runs:
 /// two files with the same plan serve the same.
-fn plan_of(deployment: &str, text: &str, cores: Option<u32>) -> Option<u64> {
+fn plan_of(
+    row: &poem_compiler::catalog::Deployment,
+    text: &str,
+    cores: Option<u32>,
+) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let profile = crate::chip::registry().load_user(text, "plan").ok()?;
-    let row = poem_compiler::catalog::deployment(deployment)?;
     let catalog = poem_compiler::fuse::flags::on(&profile, &crate::catalog());
     let trace = poem_compiler::fuse::select::annotate_specs(
         row.trace(poem::Platform::Metal),
@@ -752,7 +760,7 @@ fn patch_ladder(trace: &poem_ir::Trace) -> Option<poem_compiler::PatchLadder> {
 }
 
 struct Metal<'a> {
-    models: &'a [(PathBuf, String)],
+    models: &'a [(PathBuf, poem_compiler::catalog::Deployment)],
     device: &'a str,
     base: &'a Profile,
     facts: &'a profile::Facts,
@@ -770,7 +778,7 @@ impl Bench for Metal<'_> {
     }
 
     fn models(&self) -> Vec<String> {
-        self.models.iter().map(|(_, d)| d.clone()).collect()
+        self.models.iter().map(|(_, d)| d.to_string()).collect()
     }
 
     fn file(&self, entries: &[(String, String)]) -> Result<String, String> {
@@ -936,7 +944,7 @@ pub fn run(
     profiles: Option<&Path>,
     cache: &Path,
     refit: bool,
-    models: &[(PathBuf, String)],
+    models: &[(PathBuf, poem_compiler::catalog::Deployment)],
     mix: search::Mix,
     say: &mut dyn FnMut(&str),
 ) -> Result<Outcome, String> {
@@ -1032,7 +1040,7 @@ pub fn run(
             });
         }
     } else {
-        let names: Vec<&str> = models.iter().map(|(_, d)| d.as_str()).collect();
+        let names = bench.models();
         say(&format!(
             "searching {} decisions end to end on {}",
             knobs.len(),
@@ -1450,15 +1458,14 @@ pub struct CheckBench<'a> {
 pub fn check_bench<'a>(
     profiles: Option<&'a Path>,
     artifact: &'a Path,
-    deployment: &str,
+    row: &poem_compiler::catalog::Deployment,
 ) -> Result<CheckBench<'a>, String> {
     use poem::Platform;
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
     let model = engine::load::model_class(&trace).to_owned();
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
+    let contract = row
+        .contract(&source, Platform::Metal)
         .map_err(|e| e.to_string())?;
     Ok(CheckBench {
         artifact,
@@ -1648,6 +1655,41 @@ impl engine::load::check::Loaded for CheckLoad<'_> {
 mod tests {
     use super::*;
 
+    /// One name is sold with several core counts: what one measured is
+    /// neither filed nor taken as another's.
+    #[test]
+    fn another_core_count_s_rates_are_not_taken() {
+        use profile::rates::Now;
+        const DEVICE: &str = "Apple M5";
+        let home = std::env::temp_dir().join(format!("pie-tune-cores-{}", std::process::id()));
+        let path = crate::chip::user_path(&home, DEVICE);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the user's directory");
+        let keyed = profile::rates::Rates {
+            launch_ns: Some(4321),
+            measured_on: Some(crate::stored::measured_on(DEVICE, Some(8))),
+            measured_by: Some(vec![(
+                "launch_ns".to_string(),
+                crate::stored::by("launch_ns", &["ssm/conv1d.metal"]),
+            )]),
+            ..Default::default()
+        };
+        let how = crate::rates::provenance(DEVICE);
+        std::fs::write(&path, engine::rates::saved_text(None, &keyed, &how)).unwrap();
+        let taken = |cores| {
+            let facts = crate::chip::facts(10, Some(cores), 4, true);
+            let (chip, _) = crate::chip::resolve_keyed(DEVICE, &facts, Some(&home));
+            chip.tuned().rates.launch_ns
+        };
+        assert_eq!(taken(8), Some(4321));
+        assert_eq!(taken(10), None);
+        let filed = |cores| crate::stored::Keys::of(DEVICE, Some(cores)).filed(DEVICE);
+        assert_eq!(
+            (&*filed(8), &*filed(10)),
+            ("apple-m5-8-core", "apple-m5-10-core")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Keyed rates a load stored are still taken by the next load after a
     /// tune, and the tuned decision stands beside them.
     #[test]
@@ -1658,7 +1700,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("the user's directory");
         let keyed = profile::rates::Rates {
             launch_ns: Some(4321),
-            measured_on: Some(crate::stored::measured_on(DEVICE)),
+            measured_on: Some(crate::stored::measured_on(DEVICE, Some(32))),
             measured_by: Some(vec![(
                 "launch_ns".to_string(),
                 crate::stored::by("launch_ns", &["ssm/conv1d.metal"]),

@@ -488,7 +488,9 @@ fn decode(get: &HashMap<String, String>) -> Result<bool, String> {
         std::fs::canonicalize(need("checkpoint")?).map_err(|e| format!("--checkpoint: {e}"))?;
     let t0 = std::time::Instant::now();
     // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
-    let contract = poem_compiler::catalog::contract_for(&trace, &ckpt)?;
+    let contract = reading
+        .deployment()?
+        .contract_at(&ckpt, poem_ir::Platform::Cerebras)?;
     let landed =
         std::cell::RefCell::new(backend_cerebras::prepare::land(&trace, &contract, &ckpt)?);
     let of =
@@ -757,7 +759,9 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
             let ckpt = std::fs::canonicalize(c).map_err(|e| format!("--checkpoint: {e}"))?;
             let t0 = std::time::Instant::now();
             // (a stamped artifact's own planes, or a raw checkpoint's through the import contract)
-            let contract = poem_compiler::catalog::contract_for(&trace, &ckpt)?;
+            let contract = reading
+                .deployment()?
+                .contract_at(&ckpt, poem_ir::Platform::Cerebras)?;
             let landed = backend_cerebras::prepare::land(&trace, &contract, &ckpt)?;
             let of =
                 |name: &str, count: usize| backend_cerebras::prepare::plane(&landed, name, count);

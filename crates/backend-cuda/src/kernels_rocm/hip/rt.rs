@@ -522,6 +522,21 @@ pub unsafe fn hipLaunchHostFunc(stream: Stream, func: HostFn, data: *mut c_void)
     }
 }
 
+/// Writes `value` to the 32-bit word at `ptr` (device-visible) once what
+/// `stream` has before it is done.
+pub unsafe fn hipStreamWriteValue32(
+    stream: Stream,
+    ptr: *mut c_void,
+    value: u32,
+    flags: c_uint,
+) -> HipError {
+    match sys::api() {
+        // SAFETY: forwarded unchanged; the caller holds HIP's contract.
+        Ok(api) => unsafe { (api.hip.hipStreamWriteValue32)(stream, ptr, value, flags) },
+        Err(_) => hipErrorNotInitialized,
+    }
+}
+
 /// Holds `stream` until the 32-bit word at `ptr` (device-visible) meets
 /// `value` under `flags` and `mask`.
 pub unsafe fn hipStreamWaitValue32(

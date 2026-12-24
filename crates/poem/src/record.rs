@@ -62,6 +62,15 @@ pub struct Recorder {
     /// have been read: they are only ever appended, and only an op's value
     /// is restated, so the first is the first for good.
     firsts: Rc<RefCell<Firsts>>,
+
+    /// The values a program's numbers are (`x - 1.0`'s `1.0`): an op over
+    /// a tensor and a number lands at the tensor's dtype, as torch's scalar
+    /// operands retype nothing.
+    numbers: Rc<RefCell<std::collections::HashSet<ValueId>>>,
+
+    /// The dtype each weight's products compute in (their activations'),
+    /// by the weight's name: a weight is read dequantized to one.
+    computes: Rc<RefCell<std::collections::HashMap<String, Dtype>>>,
 }
 
 /// [`Recorder::firsts`]: the values read so far, and the first of each
@@ -119,11 +128,15 @@ impl Recorder {
                 cover_hints: Vec::new(),
                 banks: Vec::new(),
                 drafting,
+                whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
             })),
             once: Rc::default(),
             pattern: false,
             firsts: Rc::default(),
+            numbers: Rc::default(),
+            computes: Rc::default(),
         }
     }
 
@@ -131,6 +144,34 @@ impl Recorder {
         let mut rec = Self::new("pattern", Platform::Cuda, Vec::new());
         rec.pattern = true;
         rec
+    }
+
+    /// Notes that a product reads `w` computing in `dtype`. A weight is read
+    /// dequantized to one compute dtype, so a product computing in another
+    /// than the one before it is refused by the weight's name.
+    pub(crate) fn computes_in(&self, w: &Weight, dtype: Dtype) {
+        let before = *self
+            .computes
+            .borrow_mut()
+            .entry(w.name.clone())
+            .or_insert(dtype);
+        assert!(
+            before == dtype,
+            "`{}` is read by a product computing in {before:?} and by one computing in \
+             {dtype:?}; a weight is read at one compute dtype",
+            w.name,
+        );
+    }
+
+    /// Marks `id` a program's number.
+    pub(crate) fn mark_number(&self, id: ValueId) {
+        self.numbers.borrow_mut().insert(id);
+    }
+
+    /// Whether `id` is a program's number ([`Recorder::mark_number`]).
+    #[must_use]
+    pub(crate) fn is_number(&self, id: ValueId) -> bool {
+        self.numbers.borrow().contains(&id)
     }
 
     #[must_use]
@@ -403,6 +444,111 @@ impl Recorder {
         refined
     }
 
+    /// The voxel rows a grid `id` boxes, as a share of the fire's voxel
+    /// input (the input grid's 1/1, a derived grid its source's times its
+    /// rule's [`poem_ir::GridRule::row_scale`]), and whether each clip keeps
+    /// the input's frames on it. `None` for any other table.
+    pub(crate) fn grid_share(&self, id: ValueId) -> Option<((u64, u64), bool)> {
+        let t = self.inner.borrow();
+        match &t.values.get(id.0 as usize)?.def {
+            poem_ir::Def::Input(RuntimeInput::Grid) => Some(((1, 1), true)),
+            poem_ir::Def::Merge(arms) => {
+                let (first, _) = arms.first()?;
+                let share = self.grid_share(*first)?;
+                arms.iter()
+                    .all(|(v, _)| self.grid_share(*v) == Some(share))
+                    .then_some(share)
+            }
+            poem_ir::Def::Op(n) => match &t.nodes.get(*n as usize)?.op {
+                poem_ir::Operation::Conv(poem_ir::Conv::Grid { grid, rule, .. }) => {
+                    let (num, den) = rule.row_scale();
+                    let ((n, d), frames) = self.grid_share(*grid)?;
+                    let keeps = match *rule {
+                        poem_ir::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        } => {
+                            let back = if causal_t { 0 } else { pad_back[0] };
+                            k[0] == 1 && stride[0] == 1 && pad[0] == 0 && back == 0
+                        }
+                        poem_ir::GridRule::Upsample { factor, .. } => factor[0] == 1,
+                        poem_ir::GridRule::Shuffle { r, trim_t } => r[0] == 1 && trim_t == 0,
+                        poem_ir::GridRule::Unshuffle { r } => r[0] == 1,
+                        poem_ir::GridRule::AvgDown { factor } => factor[0] == 1,
+                    };
+                    Some(((n * u64::from(num), d * u64::from(den)), frames && keeps))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// What grid `id` divides each extent of the fire's voxel grid by: the
+    /// input grid's `[1, 1, 1]`, a derived grid its source's times each
+    /// rule's stride, where every rule on the way divides any extent its
+    /// stride divides exactly (a strided conv that pads so, an unshuffle).
+    /// Any other grid, or rule, is refused by name.
+    pub(crate) fn grid_divisor(&self, id: ValueId) -> Result<[u32; 3], String> {
+        let t = self.inner.borrow();
+        match &t.values.get(id.0 as usize).map(|decl| &decl.def) {
+            Some(poem_ir::Def::Input(RuntimeInput::Grid)) => Ok([1, 1, 1]),
+            Some(poem_ir::Def::Merge(arms)) => {
+                let arms: Vec<ValueId> = arms.iter().map(|(v, _)| *v).collect();
+                drop(t);
+                let first = self.grid_divisor(*arms.first().ok_or("a merge of no grids")?)?;
+                for arm in &arms[1..] {
+                    if self.grid_divisor(*arm)? != first {
+                        return Err("a merge of grids divided apart".to_string());
+                    }
+                }
+                Ok(first)
+            }
+            Some(poem_ir::Def::Op(n)) => match t.nodes.get(*n as usize).map(|node| &node.op) {
+                Some(poem_ir::Operation::Conv(poem_ir::Conv::Grid { grid, rule, .. })) => {
+                    let (grid, rule) = (*grid, *rule);
+                    let step = match rule {
+                        poem_ir::GridRule::Conv {
+                            k,
+                            stride,
+                            pad,
+                            pad_back,
+                            causal_t,
+                        } => {
+                            let back = [
+                                if causal_t { 0 } else { pad_back[0] },
+                                pad_back[1],
+                                pad_back[2],
+                            ];
+                            // `(n + pad + back - k) / s + 1` is `n / s` for every `n`
+                            // `s` divides where `0 <= pad + back + s - k < s`.
+                            let exact = (0..3).all(|a| {
+                                let span =
+                                    i64::from(pad[a]) + i64::from(back[a]) + i64::from(stride[a])
+                                        - i64::from(k[a]);
+                                stride[a] > 0 && (0..i64::from(stride[a])).contains(&span)
+                            });
+                            exact.then_some(stride)
+                        }
+                        poem_ir::GridRule::Unshuffle { r } => (!r.contains(&0)).then_some(r),
+                        _ => None,
+                    };
+                    let step = step.ok_or_else(|| {
+                        format!("a grid made by {rule:?}, which divides no extent exactly")
+                    })?;
+                    drop(t);
+                    let below = self.grid_divisor(grid)?;
+                    Ok([below[0] * step[0], below[1] * step[1], below[2] * step[2]])
+                }
+                _ => Err(format!("value {} is no grid", id.0)),
+            },
+            _ => Err(format!("value {} is no grid", id.0)),
+        }
+    }
+
     /// Lift a declared weight into a [`Value`] so broadcasting ops (`add`, `mul`,
     /// `select`, ...) can read weight rows `[W]` or scalars `[1]` directly.
     pub fn weight_value(&self, w: &Weight) -> Value {
@@ -464,21 +610,36 @@ impl Recorder {
         }
     }
 
+    /// States the token rows `over` holds for as a pass no fire may cut,
+    /// `lanes` of them read whole together, each at most `most` rows where
+    /// stated ([`poem_ir::Trace::whole_tokens`]).
+    pub fn whole_tokens(&self, over: poem_ir::Guard, lanes: u32, most: Option<u32>) {
+        let mut p = self.inner.borrow_mut();
+        let stated = poem_ir::WholeTokens { over, lanes, most };
+        if !p.whole_tokens.contains(&stated) {
+            p.whole_tokens.push(stated);
+        }
+    }
+
+    /// States the patch rows one fire's pictures carry at most
+    /// ([`poem_ir::Trace::patches`]).
+    pub fn patches(&self, rows: poem_ir::RowCount) {
+        self.inner.borrow_mut().patches = Some(rows);
+    }
+
     /// The guest input `name` as stated: a read stated alike is the same
     /// input, one stated otherwise another, which no reading may read beside it.
     pub fn guest(
         &self,
-        name: &str,
+        stated: poem_ir::GuestInput,
         dtype: Dtype,
         axis: InputAxis,
         width: u32,
-        rows: Option<poem_ir::RowCount>,
     ) -> Value {
         let id = {
             let mut p = self.inner.borrow_mut();
             let alike = |p: &Trace, id: usize| {
-                p.inputs[id].name == name
-                    && p.inputs[id].rows == rows
+                p.inputs[id] == stated
                     && p.values.iter().any(|v| {
                         v.def
                             == Def::Input(RuntimeInput::Guest {
@@ -492,10 +653,7 @@ impl Recorder {
             match (0..p.inputs.len()).find(|&id| alike(&p, id)) {
                 Some(id) => id,
                 None => {
-                    p.inputs.push(poem_ir::GuestInput {
-                        name: name.to_string(),
-                        rows,
-                    });
+                    p.inputs.push(stated);
                     p.inputs.len() - 1
                 }
             }
@@ -567,12 +725,15 @@ impl Recorder {
             self.output("attn.scores.pages", &pages, None);
         }
         self.once.borrow_mut().clear();
-        let mut plan = Rc::try_unwrap(self.inner)
+        let plan = Rc::try_unwrap(self.inner)
             .unwrap_or_else(|_| panic!("a Value outlived its trace"))
             .into_inner();
         if let Some(why) = unguarded_read(&plan) {
             panic!("`{}` did not trace to a valid plan: {why}", plan.name);
         }
+        // The readings a program states in any order: each row axis's ops
+        // run as one stretch where their dependencies allow.
+        let mut plan = poem_ir::units::gather(plan);
         if let Err(faults) = poem_ir::check(&plan) {
             let mut msg = format!("`{}` did not trace to a valid plan:", plan.name);
             for fault in &faults {
@@ -597,6 +758,20 @@ impl Recorder {
         Rc::try_unwrap(self.inner)
             .unwrap_or_else(|_| panic!("a Value outlived its trace"))
             .into_inner()
+    }
+
+    /// The writes landing in `id`'s column, each at its node with the node's
+    /// guard ([`poem_ir::deps::column_writes`]). What the fire is handed (an
+    /// input, a weight) lands before every node, at -1, under no node's
+    /// guard.
+    fn column_writes(&self, id: ValueId, sink: &mut Vec<(i64, Option<Guard>)>) {
+        let trace = self.inner.borrow();
+        let mut writes = Vec::new();
+        poem_ir::deps::column_writes(&trace, id, &mut writes);
+        sink.extend(writes.into_iter().map(|w| match w {
+            Some((at, guard)) => (i64::from(at), Some(guard.clone())),
+            None => (-1, None),
+        }));
     }
 
     fn guard(&self, id: ValueId) -> Guard {
@@ -878,6 +1053,31 @@ impl Value {
     #[must_use]
     pub fn merge(arms: Vec<Value>) -> Value {
         assert!(arms.len() >= 2, "a merge wants at least two arms");
+        let writes: Vec<Vec<(i64, Option<Guard>)>> = (arms.iter())
+            .map(|a| {
+                let mut sink = Vec::new();
+                a.rec.column_writes(a.id, &mut sink);
+                sink
+            })
+            .collect();
+        let first: Vec<i64> = (writes.iter())
+            .map(|w| w.iter().map(|(at, _)| *at).min().unwrap_or(-1))
+            .collect();
+        let arms: Vec<Value> = (arms.iter().enumerate())
+            .map(|(i, arm)| {
+                let cond = arm.cond();
+                let overwrites = writes[i].iter().any(|(at, guard)| {
+                    guard.as_ref().is_some_and(|g| !g.implies(&cond))
+                        && (arms.iter().enumerate())
+                            .any(|(j, other)| other.id != arm.id && first[j] < *at)
+                });
+                if overwrites {
+                    arm.confined()
+                } else {
+                    arm.clone()
+                }
+            })
+            .collect();
         let rec = arms[0].rec.clone();
         let ty = arms[0].ty.clone();
         let joined = arms.iter().map(|a| (a.id, a.cond())).collect::<Vec<_>>();
@@ -905,6 +1105,17 @@ impl Value {
             id,
             over: Some(cond),
             ty,
+        }
+    }
+
+    /// This value as an arm of a merge, copied over its own rows: the merge
+    /// lands every arm in one column in place, and the copy writes no row of
+    /// another arm where the value, or what it is written in place over,
+    /// was computed over rows past its own after another arm held them.
+    fn confined(&self) -> Value {
+        match &self.ty {
+            Ty::Tensor { dtype, .. } => crate::ops::elemwise::cast(self, *dtype),
+            _ => self.clone(),
         }
     }
 

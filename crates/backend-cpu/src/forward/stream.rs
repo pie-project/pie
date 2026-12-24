@@ -157,6 +157,30 @@ impl Forward {
         Ok(self.stream_capture(step, &[])?.0)
     }
 
+    /// A served stream step: [`Forward::stream`] continuing this forward's caches, its rows at
+    /// `positions` (one a token row, as the fire states them), its lanes reading out the token
+    /// rows `readout` rather than every row. A row of a lane whose word appends to no cache
+    /// leaves the caches as they are; one that appends writes its row at its position.
+    pub fn stream_served(
+        &mut self,
+        step: &StreamStep<'_>,
+        readout: &[i32],
+        positions: &[i32],
+    ) -> Result<Vec<Output>, String> {
+        let given: Vec<Captured> = (self.trace.values.iter().enumerate())
+            .filter(|(_, decl)| matches!(decl.def, Def::Input(RuntimeInput::ReadoutRows)))
+            .map(|(id, _)| Captured {
+                node: usize::MAX,
+                input: true,
+                value: ValueId(id as u32),
+                rows: readout.len(),
+                width: 1,
+                values: Values::I32(readout.to_vec()),
+            })
+            .collect();
+        Ok(self.stream_run(step, &[], &given, None, Some(positions))?.0)
+    }
+
     /// [`Forward::stream`], capturing each of `nodes`' inputs and outputs: the op-level oracle.
     /// A node its guard keeps from every lane captures nothing.
     pub fn stream_capture(
@@ -164,7 +188,7 @@ impl Forward {
         step: &StreamStep<'_>,
         nodes: &[usize],
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
-        self.stream_run(step, nodes, &[], None)
+        self.stream_run(step, nodes, &[], None, None)
     }
 
     /// The values `wanted` as one stream step makes them, running only the nodes they need, with
@@ -177,7 +201,7 @@ impl Forward {
         given: &[Captured],
         wanted: &[ValueId],
     ) -> Result<Vec<Captured>, String> {
-        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted))?;
+        let (_, mut caps) = self.stream_run(step, &[], given, Some(wanted), None)?;
         caps.retain(|c| !c.input);
         Ok(caps)
     }
@@ -277,6 +301,7 @@ impl Forward {
         nodes: &[usize],
         given: &[Captured],
         wanted: Option<&[ValueId]>,
+        served: Option<&[i32]>,
     ) -> Result<(Vec<Output>, Vec<Captured>), String> {
         let need = wanted.map(|w| self.slice(given, w));
         let mut captured: Vec<Captured> = Vec::new();
@@ -301,10 +326,19 @@ impl Forward {
         };
         let (n, lanes) = (rows.token.len(), step.lanes.len());
         let mut vals: Vec<Option<Held>> = self.weights.clone();
-        // a stream step holds no cache across steps: a prefill's pages are this step's rows
-        for lane in &mut self.lanes {
-            lane.k.clear();
-            lane.v.clear();
+        match served {
+            // a served step continues its caches, its rows where the fire puts them
+            Some(at) if at.len() == n => positions = at.to_vec(),
+            Some(at) => {
+                return Err(format!("{} positions for a step of {n} rows", at.len()));
+            }
+            // a stream step holds no cache across steps: a prefill's pages are this step's rows
+            None => {
+                for lane in &mut self.lanes {
+                    lane.k.clear();
+                    lane.v.clear();
+                }
+            }
         }
         for (id, decl) in self.trace.values.iter().enumerate() {
             let Def::Input(input) = &decl.def else {
@@ -346,6 +380,29 @@ impl Forward {
                     let packed = (rows.token.iter())
                         .filter(|&&l| select.holds(rows.words[l]))
                         .count() as i32;
+                    let mut v = vec![0, packed];
+                    v.resize(lanes + 1, packed);
+                    ints(lanes + 1, 1, v)
+                }
+                // one group: every selected lane's clip at the grid `down` divides
+                RuntimeInput::Geometry {
+                    kind: GeomKind::GroupIndptrAt { select, down },
+                    ..
+                } => {
+                    let mut packed = 0i32;
+                    for (l, lane) in step.lanes.iter().enumerate() {
+                        let Some(clip) = lane.clip.filter(|_| select.holds(rows.words[l])) else {
+                            continue;
+                        };
+                        if (0..3).any(|a| down[a] == 0 || clip[a] % down[a] != 0) {
+                            return Err(format!(
+                                "lane {l}'s clip of extent {clip:?} does not divide into the \
+                                 grid its model reads group bounds at, each extent divided by \
+                                 {down:?}"
+                            ));
+                        }
+                        packed += (0..3).map(|a| clip[a] / down[a]).product::<u32>() as i32;
+                    }
                     let mut v = vec![0, packed];
                     v.resize(lanes + 1, packed);
                     ints(lanes + 1, 1, v)
@@ -1049,6 +1106,34 @@ impl Run<'_> {
                     let rows = xs.rows;
                     return self.put(x_out, rows, v);
                 }
+                if form == RopeForm::InterleavedTiled {
+                    // adjacent pairs, channel `k` of a block at the angle `k mod block/2`
+                    for t in 0..xs.rows {
+                        for head in 0..xs.width / hd {
+                            let base = t * xs.width + head * hd;
+                            let mut first = 0;
+                            for (axis, &block) in dims.iter().enumerate() {
+                                let block = block as usize;
+                                let turn = |k: usize| {
+                                    let freq = f64::from(thetas[axis])
+                                        .powf(-2.0 * (k % (block / 2)) as f64 / block as f64);
+                                    let angle = f64::from(pos.v[t * pos.width + axis]) * freq;
+                                    (angle.sin() as f32, angle.cos() as f32)
+                                };
+                                for k in (0..block).step_by(2) {
+                                    let (lo, hi) = (base + first + k, base + first + k + 1);
+                                    let (a, b) = (xs.v[lo], xs.v[hi]);
+                                    let ((s0, c0), (s1, c1)) = (turn(k), turn(k + 1));
+                                    v[lo] = a.mul_add(c0, -(b * s0));
+                                    v[hi] = b.mul_add(c1, a * s1);
+                                }
+                                first += block;
+                            }
+                        }
+                    }
+                    let rows = xs.rows;
+                    return self.put(x_out, rows, v);
+                }
                 for t in 0..xs.rows {
                     for head in 0..xs.width / hd {
                         let base = t * xs.width + head * hd;
@@ -1071,8 +1156,8 @@ impl Run<'_> {
                                     RopeForm::Split => {
                                         (first_channel + within, first_channel + block / 2 + within)
                                     }
-                                    RopeForm::SplitLadder => {
-                                        return Err("an axial rope in the split-ladder form".into());
+                                    RopeForm::SplitLadder | RopeForm::InterleavedTiled => {
+                                        unreachable!("turned above")
                                     }
                                 };
                                 let (a, b) = (xs.v[base + lo], xs.v[base + hi]);
@@ -1251,35 +1336,46 @@ impl Run<'_> {
                 let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
                 let g = clips(self.ints(grid)?.v);
                 let (c, rows) = (qs.width, qs.rows);
-                let mut out = vec![0.0f32; rows * c];
+                // each voxel row's keys: the rows of its segment of its clip
+                let mut keys = vec![None; rows];
                 for clip in &g {
-                    let plane = clip.h * clip.w;
-                    for r in clip.off..clip.off + clip.rows() {
+                    for (r, key) in keys
+                        .iter_mut()
+                        .enumerate()
+                        .take(clip.off + clip.rows())
+                        .skip(clip.off)
+                    {
                         let (b, e) = segment
                             .bounds(
                                 [clip.t as u32, clip.h as u32, clip.w as u32],
                                 (r - clip.off) as u32,
                             )
                             .ok_or("a voxel row outside its clip")?;
-                        let (b, e) = (clip.off + b as usize, clip.off + e as usize);
-                        let _ = plane;
-                        let scores: Vec<f32> = (b..e)
-                            .map(|j| dot(qs.row(r), ks.row(j)) * sm_scale)
-                            .collect();
-                        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                        let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
-                        let den: f32 = wts.iter().sum();
-                        let o_row = &mut out[r * c..(r + 1) * c];
-                        for (wt, j) in wts.iter().zip(b..e) {
-                            for (acc, x) in o_row.iter_mut().zip(vs.row(j)) {
-                                *acc += wt * x;
-                            }
-                        }
-                        for x in o_row.iter_mut() {
-                            *x /= den;
-                        }
+                        *key = Some((clip.off + b as usize, clip.off + e as usize));
                     }
                 }
+                let widest = keys.iter().flatten().map(|&(b, e)| e - b).max();
+                let mut out = vec![0.0f32; rows * c];
+                let fill = |(): &mut (), r: usize, o_row: &mut [f32]| {
+                    let Some((b, e)) = keys[r] else {
+                        return;
+                    };
+                    let scores: Vec<f32> = (b..e)
+                        .map(|j| dot(qs.row(r), ks.row(j)) * sm_scale)
+                        .collect();
+                    let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                    let den: f32 = wts.iter().sum();
+                    for (wt, j) in wts.iter().zip(b..e) {
+                        for (acc, x) in o_row.iter_mut().zip(vs.row(j)) {
+                            *acc += wt * x;
+                        }
+                    }
+                    for x in o_row.iter_mut() {
+                        *x /= den;
+                    }
+                };
+                super::par::rows(&mut out, c, 2 * c * widest.unwrap_or(0), || (), fill);
                 self.put(o, rows, out)
             }
             // each channel of a clip over its group's channels, scored over the clip's rows
@@ -1435,36 +1531,46 @@ impl Run<'_> {
                 let hd = head_dim as usize;
                 let heads = qs.width / hd;
                 let group = heads / (kv_heads as usize).max(1);
-                let mut out = vec![0.0; qs.rows * qs.width];
+                // each query row's group bounds: its own queries' and its keys'
+                let mut bounds = vec![None; qs.rows];
                 for g in 0..qi.v.len().saturating_sub(1) {
                     let (q0, q1) = (qi.v[g] as usize, qi.v[g + 1] as usize);
                     let (k0, k1) = (ki.v[g] as usize, ki.v[g + 1] as usize);
-                    for t in q0..q1.min(qs.rows) {
-                        for h in 0..heads {
-                            let qh = &qs.row(t)[h * hd..(h + 1) * hd];
-                            let kh = h / group.max(1);
-                            let scores: Vec<f32> = (k0..k1)
-                                .map(|s| {
-                                    let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
-                                        let d = (s - k0) as i64 - (t - q0) as i64;
-                                        tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
-                                    });
-                                    dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
-                                })
-                                .collect();
-                            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                            let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
-                            let row = &mut out[t * qs.width + h * hd..][..hd];
-                            for (s, score) in (k0..k1).zip(&scores) {
-                                let w = (score - max).exp() / sum;
-                                for (o, v) in row.iter_mut().zip(&vs.row(s)[kh * hd..(kh + 1) * hd])
-                                {
-                                    *o += w * v;
-                                }
+                    for at in bounds.iter_mut().take(q1.min(qs.rows)).skip(q0) {
+                        *at = Some((q0, k0, k1));
+                    }
+                }
+                let keys = bounds.iter().flatten().map(|&(_, k0, k1)| k1 - k0).max();
+                let mut out = vec![0.0; qs.rows * qs.width];
+                let fill = |(): &mut (), t: usize, out_t: &mut [f32]| {
+                    let Some((q0, k0, k1)) = bounds[t] else {
+                        return;
+                    };
+                    for h in 0..heads {
+                        let qh = &qs.row(t)[h * hd..(h + 1) * hd];
+                        let kh = h / group.max(1);
+                        let scores: Vec<f32> = (k0..k1)
+                            .map(|s| {
+                                let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
+                                    let d = (s - k0) as i64 - (t - q0) as i64;
+                                    tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
+                                });
+                                dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
+                            })
+                            .collect();
+                        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let sum: f32 = scores.iter().map(|s| (s - max).exp()).sum();
+                        let row = &mut out_t[h * hd..][..hd];
+                        for (s, score) in (k0..k1).zip(&scores) {
+                            let w = (score - max).exp() / sum;
+                            for (o, v) in row.iter_mut().zip(&vs.row(s)[kh * hd..(kh + 1) * hd]) {
+                                *o += w * v;
                             }
                         }
                     }
-                }
+                };
+                let work = 2 * qs.width * keys.unwrap_or(0);
+                super::par::rows(&mut out, qs.width, work, || (), fill);
                 let rows = qs.rows;
                 self.put(o, rows, out)
             }
@@ -1497,7 +1603,7 @@ impl Run<'_> {
                 pad,
                 dilation,
                 depthwise,
-                time_pad: poem_ir::TimePad::Zero,
+                pad_mode,
                 cache: None,
                 y_grid,
                 y,
@@ -1521,52 +1627,71 @@ impl Run<'_> {
                     ));
                 }
                 let rows = total(&og);
-                let mut out = vec![0.0f32; rows * cout];
-                let mut patch = vec![0.0f32; taps * cin];
+                // each output row's clip and its row in it
+                let mut of = vec![None; rows];
                 for (l, o) in og.iter().enumerate() {
-                    let i = ig[l];
                     for r in 0..o.rows() {
-                        let (t, h, wd) = o.unravel(r);
-                        patch.iter_mut().for_each(|p| *p = 0.0);
-                        for tap in 0..taps {
-                            let (kt, kh, kw) = (
-                                tap / (k[1] * k[2]) as usize,
-                                (tap / k[2] as usize) % k[1] as usize,
-                                tap % k[2] as usize,
-                            );
-                            let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
-                                (o * s as usize + kk * d as usize) as i64 - i64::from(p)
-                            };
-                            let (it, ih, iw) = (
-                                at(t, stride[0], kt, dilation[0], pad[0]),
-                                at(h, stride[1], kh, dilation[1], pad[1]),
-                                at(wd, stride[2], kw, dilation[2], pad[2]),
-                            );
-                            if it < 0
-                                || ih < 0
-                                || iw < 0
-                                || it >= i.t as i64
-                                || ih >= i.h as i64
-                                || iw >= i.w as i64
-                            {
-                                continue;
-                            }
-                            let src = i.ravel(it as usize, ih as usize, iw as usize);
-                            patch[tap * cin..(tap + 1) * cin].copy_from_slice(xs.row(src));
-                        }
-                        let dst = &mut out[(o.off + r) * cout..(o.off + r + 1) * cout];
-                        for (nn, d) in dst.iter_mut().enumerate() {
-                            let acc = if depthwise {
-                                (0..taps)
-                                    .map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn])
-                                    .sum()
-                            } else {
-                                dot(ws.row(nn), &patch)
-                            };
-                            *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                        if let Some(at) = of.get_mut(o.off + r) {
+                            *at = Some((l, r));
                         }
                     }
                 }
+                let mut out = vec![0.0f32; rows * cout];
+                let fill = |patch: &mut Vec<f32>, row: usize, dst: &mut [f32]| {
+                    let Some((l, r)) = of[row] else {
+                        return;
+                    };
+                    let (o, i) = (og[l], ig[l]);
+                    let (t, h, wd) = o.unravel(r);
+                    patch.iter_mut().for_each(|p| *p = 0.0);
+                    for tap in 0..taps {
+                        let (kt, kh, kw) = (
+                            tap / (k[1] * k[2]) as usize,
+                            (tap / k[2] as usize) % k[1] as usize,
+                            tap % k[2] as usize,
+                        );
+                        let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
+                            (o * s as usize + kk * d as usize) as i64 - i64::from(p)
+                        };
+                        // Past an edge: the edge voxel where its axis
+                        // replicates, else nothing (a zero).
+                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| {
+                            if (0..n as i64).contains(&at) {
+                                Some(at as usize)
+                            } else if mode == poem_ir::PadMode::Replicate && n > 0 {
+                                Some(at.clamp(0, n as i64 - 1) as usize)
+                            } else {
+                                None
+                            }
+                        };
+                        let (Some(it), Some(ih), Some(iw)) = (
+                            inside(at(t, stride[0], kt, dilation[0], pad[0]), i.t, pad_mode[0]),
+                            inside(at(h, stride[1], kh, dilation[1], pad[1]), i.h, pad_mode[1]),
+                            inside(at(wd, stride[2], kw, dilation[2], pad[2]), i.w, pad_mode[2]),
+                        ) else {
+                            continue;
+                        };
+                        let src = i.ravel(it, ih, iw);
+                        patch[tap * cin..(tap + 1) * cin].copy_from_slice(xs.row(src));
+                    }
+                    for (nn, d) in dst.iter_mut().enumerate() {
+                        let acc = if depthwise {
+                            (0..taps)
+                                .map(|tap| ws.row(nn)[tap] * patch[tap * cin + nn])
+                                .sum()
+                        } else {
+                            dot(ws.row(nn), patch)
+                        };
+                        *d = acc + b.as_ref().map_or(0.0, |b| b.v[nn]);
+                    }
+                };
+                super::par::rows(
+                    &mut out,
+                    cout,
+                    cout * ws.width,
+                    || vec![0.0f32; taps * cin],
+                    fill,
+                );
                 self.put(y, rows, out)
             }
             Conv::GroupNorm {
@@ -1641,6 +1766,62 @@ impl Run<'_> {
                         };
                         let src = ig[l].ravel(ti, h / f[1], w / f[2]);
                         out[(o.off + r) * c..(o.off + r + 1) * c].copy_from_slice(xs.row(src));
+                    }
+                }
+                self.put(y, rows, out)
+            }
+            // each frame's plane resampled bilinearly, torch's source index per axis
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => {
+                let xs = self.floats(x)?;
+                let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                let c = xs.width;
+                let rows = total(&og);
+                let mut out = vec![0.0f32; rows * c];
+                let taps = |n_in: usize, n_out: usize, o: usize| -> (usize, usize, f32) {
+                    let src = if align_corners {
+                        if n_out > 1 {
+                            o as f32 * (n_in - 1) as f32 / (n_out - 1) as f32
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        ((o as f32 + 0.5) * n_in as f32 / n_out as f32 - 0.5).max(0.0)
+                    };
+                    let lo = (src as usize).min(n_in - 1);
+                    (lo, (lo + 1).min(n_in - 1), src - lo as f32)
+                };
+                for (l, o) in og.iter().enumerate() {
+                    let i = ig[l];
+                    if i.t != o.t {
+                        return Err(format!(
+                            "`conv.resize_bilinear` resamples planes, not frames: lane {l} \
+                             has {} frames for {}",
+                            i.t, o.t
+                        ));
+                    }
+                    if i.h == 0 || i.w == 0 {
+                        continue;
+                    }
+                    for r in 0..o.rows() {
+                        let (t, h, w) = o.unravel(r);
+                        let (h0, h1, a) = taps(i.h, o.h, h);
+                        let (w0, w1, b) = taps(i.w, o.w, w);
+                        let (x00, x01) = (xs.row(i.ravel(t, h0, w0)), xs.row(i.ravel(t, h0, w1)));
+                        let (x10, x11) = (xs.row(i.ravel(t, h1, w0)), xs.row(i.ravel(t, h1, w1)));
+                        for (col, d) in out[(o.off + r) * c..(o.off + r + 1) * c]
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            let top = x00[col] + (x01[col] - x00[col]) * b;
+                            let bottom = x10[col] + (x11[col] - x10[col]) * b;
+                            *d = top + (bottom - top) * a;
+                        }
                     }
                 }
                 self.put(y, rows, out)

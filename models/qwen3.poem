@@ -20,7 +20,7 @@ load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "amended", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # Qwen 3's native context, which YaRN stretches (its card: factor 4 over
@@ -145,7 +145,7 @@ def qwen3(c, yarn = None, drafters = None):
         parts = parts,
         exclusive = [list(parts.keys())] if len(parts) > 1 else [],
         precisions = precisions,
-        meta = {"draft": {"depth": 1}} if parts else {},
+        meta = published(c, {"draft": {"depth": 1}} if parts else {}),
         # Over FP8, e4m3 activations in 1x128 blocks, as the FP8 releases' configs
         # state; over NVFP4, bf16.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
@@ -172,11 +172,15 @@ SIZES = {
 # Thinking one): 4B's widths turning at theta 5e6.
 SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"0p6b": "qwen3", "14b": "qwen3", "1p7b": "qwen3", "32b": "qwen3", "4b": "qwen3", "4b_2507": "qwen3_instruct", "8b": "qwen3"}
+
 def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides)
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter

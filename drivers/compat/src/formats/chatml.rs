@@ -81,7 +81,7 @@ impl ToolSyntax {
 
 /// Where the ChatML releases differ, as a route's `args` state
 /// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// default_system, default_tools_system, trims, later_systems }`.
+/// think_default, default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -94,6 +94,11 @@ pub struct Variant {
     /// A thinking request's cue ends inside an open `<think>\n`; without it
     /// (Qwen3-Next) the model opens its own block.
     pub think_cue: bool,
+    /// A request that says neither thinks (not Qwen 3.5's smallest, which
+    /// think only where asked to).
+    pub think_default: bool,
+    /// The template refuses a request that asks not to think (Qwen3.8 Max).
+    pub always_thinks: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
@@ -123,7 +128,7 @@ const NANBEIGE_TOOLS: &str = "你是一位工具函数调用专家，你会得�
 /// A format's name, and what it reads as.
 type Named = (&'static str, fn() -> Variant);
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[Named] = &[
     ("qwen25", || Variant {
         default_system: Some(QWEN.into()),
@@ -157,16 +162,19 @@ const FORMATS: &[Named] = &[
         vision: Some(Vision::qwen()),
         ..qwen35()
     }),
-    // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
-    ("qwen38", || Variant {
-        preserve_thinking: true,
-        reasoning_effort: true,
+    ("qwen35_small", || Variant {
+        think_default: false,
+        vision: Some(Vision::qwen()),
         ..qwen35()
     }),
-    // Ornith 1.5's too.
+    // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
+    ("qwen38", qwen38),
     ("qwen38_max", || Variant {
+        always_thinks: true,
+        ..qwen38()
+    }),
+    ("ornith15", || Variant {
         preserve_thinking: true,
-        tools: ToolSyntax::Json,
         ..qwen35()
     }),
     ("nanbeige43", || Variant {
@@ -185,12 +193,22 @@ fn qwen35() -> Variant {
         tools: ToolSyntax::Xml,
         reasoning_effort: false,
         think_cue: true,
+        think_default: true,
+        always_thinks: false,
         thinks: true,
         default_system: None,
         default_tools_system: None,
         trims: true,
         later_systems: true,
         vision: None,
+    }
+}
+
+fn qwen38() -> Variant {
+    Variant {
+        preserve_thinking: true,
+        reasoning_effort: true,
+        ..qwen35()
     }
 }
 
@@ -215,8 +233,8 @@ impl Variant {
     /// The variant `args` states. Refused by name: what this driver
     /// does not read, and a block cued or preserved by a template that knows
     /// none.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("ChatML", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("ChatML", model, args)?;
         let mut variant = args.format(FORMATS)?();
         if let Some(tools) = args.take("tools") {
             variant.tools = ToolSyntax::of_arg(&tools)?;
@@ -226,6 +244,7 @@ impl Variant {
             (variant.think_cue, variant.preserve_thinking) = (false, false);
         }
         args.flag("think_cue", &mut variant.think_cue)?;
+        args.flag("think_default", &mut variant.think_default)?;
         args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
         args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
         args.flag("trims", &mut variant.trims)?;
@@ -961,37 +980,39 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_args_and_refused_by_name() {
+    fn a_variant_is_read_from_the_model_and_args_and_refused_by_name() {
         use serde_json::json;
         let pictured = Variant {
             vision: Some(Vision::qwen()),
             ..qwen35()
         };
-        assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(pictured));
-        let over =
-            json!({"format": "qwen38", "tools": "json", "reasoning_effort": false, "trims": true});
+        let model = |format: &str| json!({ "format": format });
+        assert_eq!(Variant::stated(&model("qwen35"), &json!({})), Ok(pictured));
+        let over = json!({"reasoning_effort": false, "trims": true});
         assert_eq!(
-            Variant::of_args(&over),
-            Variant::of_args(&json!({"format": "qwen38_max"}))
+            Variant::stated(&model("qwen38"), &over),
+            Variant::stated(&model("ornith15"), &json!({}))
         );
         // A template told it knows no block cues and keeps none.
-        let none = Variant::of_args(&json!({"format": "qwen38", "thinks": false})).unwrap();
+        let none = Variant::stated(&model("qwen38"), &json!({"thinks": false})).unwrap();
         assert!(!none.think_cue && !none.preserve_thinking);
-        for args in [Value::Null, json!({}), json!({"tools": "json"})] {
-            let why = Variant::of_args(&args).unwrap_err();
-            assert!(why.contains("needs `args.format`"), "{why}");
+        for meta in [Value::Null, json!({}), json!({"tools": "json"})] {
+            let why = Variant::stated(&meta, &json!({})).unwrap_err();
+            assert!(why.contains("states its `format`"), "{why}");
         }
+        let why = Variant::stated(&model("qwen35"), &json!({"format": "qwen38"})).unwrap_err();
+        assert!(why.contains("stated by its meta"), "{why}");
         for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
-            let mut args = json!({"format": "qwen35"});
+            let mut args = json!({});
             args[key] = value;
-            let why = Variant::of_args(&args).unwrap_err();
+            let why = Variant::stated(&model("qwen35"), &args).unwrap_err();
             assert!(why.contains(key), "{why}");
         }
         for tools in [serde_json::json!("yaml"), true.into()] {
-            let why = Variant::of_args(&json!({"format": "qwen35", "tools": tools})).unwrap_err();
+            let why = Variant::stated(&model("qwen35"), &json!({ "tools": tools })).unwrap_err();
             assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
         }
-        assert!(Variant::of_args(&serde_json::json!([1])).is_err());
+        assert!(Variant::stated(&model("qwen35"), &serde_json::json!([1])).is_err());
     }
 
     #[test]
@@ -1018,9 +1039,9 @@ mod tests {
     }
 
     /// Qwen 3.5's template but for `args`.
-    fn stated(specials: Specials, mut args: Value) -> Result<Template, String> {
-        args["format"] = "qwen35".into();
-        Template::new(encode, specials, Variant::of_args(&args)?)
+    fn stated(specials: Specials, args: Value) -> Result<Template, String> {
+        let model = serde_json::json!({"format": "qwen35"});
+        Template::new(encode, specials, Variant::stated(&model, &args)?)
     }
 
     /// What `write` writes, its tokens as text.

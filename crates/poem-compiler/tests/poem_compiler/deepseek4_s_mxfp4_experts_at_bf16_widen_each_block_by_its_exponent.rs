@@ -7,7 +7,7 @@
 //! other weight here is read through the banks' reader.
 
 use crate::release_values::{
-    Held, Scratch, bf16, bytes, e2m1, e8m0, imported_of, plane, seed_any, seed_exponents,
+    Held, Scratch, bf16, bytes, e2m1, e8m0, imported_of, plane, seed, seed_any, seed_exponents,
     write_sparse,
 };
 
@@ -143,4 +143,37 @@ fn deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         }
     }
     assert_eq!(got.len(), 2 * i);
+}
+
+/// The same release cut to half its experts (`experts=8`): its hash table
+/// names experts up to 15, so each id must land folded modulo 8, never an
+/// expert the cut dropped.
+#[test]
+fn deepseek4_s_hash_table_folds_onto_a_cut_bank() {
+    const KEPT: u64 = EXPERTS / 2;
+    let dir = Scratch::new("deepseek4-hash-cut");
+    let file = dir.0.join("model.safetensors");
+    write_sparse(&file, &release());
+    let table = "layers.0.ffn.gate.tid2eid";
+    // Little-endian i64 ids 0..EXPERTS, one a row slot.
+    seed(&file, table, |i| {
+        if i % 8 == 0 { (i / 8 % 16) as u8 } else { 0 }
+    });
+    let program = crate::programs::sized(
+        "deepseek4.poem",
+        NARROW,
+        &format!("deepseek4(size=narrow, experts={KEPT})"),
+    );
+    let sink = imported_of(
+        program,
+        poem::Dtype::Bf16,
+        &dir.0,
+        &["layers.0.mlp.tid2eid"],
+    );
+    let got = plane(&sink, "layers.0.mlp.tid2eid");
+    assert_eq!(got.len() as u64, VOCAB * TOP_K * 8);
+    for (k, id) in got.chunks(8).enumerate() {
+        let id = i64::from_le_bytes(id.try_into().unwrap());
+        assert_eq!(id, (k % 16) as i64 % KEPT as i64, "id {k}");
+    }
 }

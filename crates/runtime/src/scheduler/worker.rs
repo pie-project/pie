@@ -104,13 +104,42 @@ pub(crate) fn notify_owner_away(pid: ProcessId) {
 /// `completion` settles, having submitted nothing since: no frame on
 /// `engine` waits on the lane until it submits again
 /// ([`super::frame::FramePolicy::on_lane_waits`]).
-pub(crate) fn notify_lane_waits(engine: usize, lane: ProcessId, completion: WorkItemCompletion) {
+pub(crate) fn notify_lane_waits(
+    engine: usize,
+    lane: ProcessId,
+    completion: WorkItemCompletion,
+    suspended: bool,
+) {
     if completion.is_settled() {
         return;
     }
     if let Ok(handle) = crate::scheduler::scheduler_handle(engine) {
-        let _ = handle.send(SchedulerItem::LaneWaits { lane, completion });
+        let _ = handle.send(SchedulerItem::LaneWaits {
+            lane,
+            completion,
+            suspended,
+        });
     }
+}
+
+/// `pid`'s guest runs again after every task of it waited: its lanes are
+/// waited for again ([`super::frame::FramePolicy::on_guest_runs`]).
+pub(crate) fn notify_guest_runs(pid: ProcessId) {
+    broadcast(|| SchedulerItem::GuestRuns(pid));
+}
+
+/// Asks `handle`'s scheduler to give `pid`'s held fires back
+/// ([`BatchScheduler::give_back_held`]).
+pub(crate) fn ask_give_back(
+    handle: &SchedulerHandle,
+    pid: ProcessId,
+    engine: EngineId,
+) -> Option<tokio::sync::oneshot::Receiver<usize>> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    handle
+        .send(SchedulerItem::GiveBackHeld(pid, engine, reply))
+        .ok()?;
+    Some(answer)
 }
 
 pub(crate) fn notify_process_resume(pid: ProcessId) {
@@ -200,6 +229,17 @@ pub(crate) struct PendingRequest {
     /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
     /// its process is no victim until the fire lands or goes.
     pub(crate) room_held: Option<crate::planner::RoomHeldFire>,
+    /// Waiting in a held batch behind a held fire, or given back, and not
+    /// held for room itself ([`crate::planner::FireBehindHeld`]): dropped as
+    /// it is posted, or as a refusal of its own holds it for room; never
+    /// held beside `room_held`.
+    pub(crate) behind_held: Option<crate::planner::FireBehindHeld>,
+    /// Since when it is refused for room, gone again whole or not: a batch
+    /// refused so past [`crate::planner::HELD_WHILE`] goes again cut.
+    pub(crate) held_since: Option<Instant>,
+    /// What it gives back while its process is away
+    /// ([`super::FireGiveBack`]); none, and it is never taken out.
+    pub(crate) give_back: Option<Arc<super::FireGiveBack>>,
 }
 
 impl PendingRequest {
@@ -235,6 +275,9 @@ impl PendingRequest {
             frame,
             lora_program,
             room_held: None,
+            behind_held: None,
+            held_since: None,
+            give_back: None,
         }
     }
 
@@ -304,6 +347,11 @@ enum SchedulerItem {
     AdmissionQueued(ProcessId),
     AdmissionDequeued(ProcessId),
     ProcessResume(ProcessId),
+    /// The process's fires held for room are taken out, their leases given
+    /// back ([`super::give_back_held`]): how many.
+    GiveBackHeld(ProcessId, EngineId, tokio::sync::oneshot::Sender<usize>),
+    /// The process's guest runs again after every task of it waited.
+    GuestRuns(ProcessId),
     /// The process waits on something the frame's firing would free (a
     /// raise of the activation rung): its lanes go out of the frame
     /// ([`super::frame::FramePolicy::on_owner_waits`]).
@@ -315,10 +363,12 @@ enum SchedulerItem {
     /// ([`super::frame::FramePolicy::on_owner_away`]).
     OwnerAway(ProcessId),
     /// The lane's process waits on the output of the fire the completion
-    /// settles ([`super::frame::FramePolicy::on_lane_waits`]).
+    /// settles ([`super::frame::FramePolicy::on_lane_waits`]); `suspended`
+    /// where its whole guest waits, none of its tasks running on.
     LaneWaits {
         lane: ProcessId,
         completion: WorkItemCompletion,
+        suspended: bool,
     },
     FrameTruncate {
         lane: ProcessId,
@@ -860,6 +910,9 @@ struct PendingLaunchBatch {
     /// Refused so, its steps as the engine was handed them: the lanes its
     /// requests go again by (`batch::restore_lanes`).
     unfired: Vec<crate::engine::StepFire>,
+    /// Sent back by the lane behind fires sent back before, the fires that
+    /// wait behind them ([`super::lane::LaunchRefusal::behind`]).
+    behind: Vec<u64>,
     /// Pipeline wave slot (`WaveSlot(0)` when `P = 1`, `0..W` when `P > 1`).
     wave_slot: ::engine::wire::WaveSlot,
     /// Per-lane step classification carried for `CohortScheduler` settlement/fault tracking.
@@ -877,7 +930,8 @@ struct HeldForPlacement {
     )]
     requests: Vec<Box<PendingRequest>>,
     /// Fired again one by one: refused again after the move landed, so
-    /// only the fires the engine still refuses alone fail.
+    /// only the fires the engine still refuses alone fail; or one fire
+    /// refused the pool's room alone, which goes alone until it lands.
     solo: bool,
     /// The planner was asked for the free chunks its move lacks.
     funding: bool,
@@ -891,6 +945,13 @@ struct HeldForPlacement {
     /// When it was held for room: it goes again after [`ROOM_RETRY`]
     /// whatever moved, so a wake that never came holds nothing for good.
     held_at: Option<Instant>,
+    /// Fires refused together for the pool's room (chunks or kv pages):
+    /// they may go again one by one ([`BatchScheduler::release_held`]).
+    for_room: bool,
+    /// Taken out by its process's eviction, every fire its process's, their
+    /// leases given back ([`BatchScheduler::give_back_held`]): it goes
+    /// again only once they are granted again, the process resident.
+    away: bool,
 }
 
 /// How long a fire held for room waits before it goes again unwoken.
@@ -912,6 +973,74 @@ impl HeldForPlacement {
             .iter()
             .any(|request| request.pipeline_id == Some(pipeline))
     }
+
+    /// Whether it holds, among what waits behind its fires, a launch or a
+    /// copy of `pipeline`.
+    fn holds_later(&self, pipeline: ProcessId) -> bool {
+        self.later.iter().any(|item| match item {
+            QueuedItem::Launch(launch) => launch.pipeline_id == Some(pipeline),
+            QueuedItem::PreLaunchCopy { pipeline_id, .. } => *pipeline_id == Some(pipeline),
+            _ => false,
+        })
+    }
+
+    /// Whether `request` waits behind a fire it holds, or one waiting
+    /// behind those, of a kv set it names (another pipeline's of the set,
+    /// a closed one's): one with a lower id. The ids are one counter over
+    /// every pipeline, so a fire waits on a set only for lower ids, and no
+    /// two wait for each other.
+    fn holds_set_before(&self, request: &PendingRequest) -> bool {
+        let later = self.later.iter().filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(&*launch.request),
+            _ => None,
+        });
+        self.requests
+            .iter()
+            .map(|held| &**held)
+            .chain(later)
+            .any(|held| {
+                held.logical_fire_id < request.logical_fire_id
+                    && sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set))
+            })
+    }
+
+    /// Whether a fire it holds, or one waiting behind those, must go before
+    /// `request`: one with a lower id, of its pipeline or of a kv set it
+    /// names. What a waiting batch holds in `later` counts as what it
+    /// holds; only lower ids count, so a batch never waits on one that
+    /// waits on it (the ids are one counter over every pipeline). Asked by
+    /// a batch's release and by each launch it releases alike.
+    fn holds_earlier(&self, request: &PendingRequest) -> bool {
+        let later = self.later.iter().filter_map(|item| match item {
+            QueuedItem::Launch(launch) => Some(&*launch.request),
+            _ => None,
+        });
+        self.requests
+            .iter()
+            .map(|held| &**held)
+            .chain(later)
+            .any(|held| {
+                held.logical_fire_id < request.logical_fire_id
+                    && ((held.pipeline_id.is_some() && held.pipeline_id == request.pipeline_id)
+                        || sets_of(held).any(|set| sets_of(request).any(|theirs| theirs == set)))
+            })
+    }
+
+    /// Whether `request` waits behind a fire it holds: of its pipeline, or
+    /// earlier of a kv set it names.
+    fn holds_before(&self, request: &PendingRequest) -> bool {
+        request
+            .pipeline_id
+            .is_some_and(|pipeline| self.holds(pipeline) || self.holds_later(pipeline))
+            || self.holds_set_before(request)
+    }
+}
+
+/// The kv sets the lanes of `request` name.
+fn sets_of(
+    request: &PendingRequest,
+) -> impl Iterator<Item = crate::store::kv::page_table::WorkingSetId> + '_ {
+    request.request.lanes.iter().filter_map(|lane| lane.ws)
 }
 
 enum ControlSlotState {
@@ -1001,21 +1130,50 @@ struct QueueScan {
     /// behind its copy.
     untracked: Vec<u64>,
     riding: HashSet<Option<ProcessId>>,
-    /// The pipelines with a framed launch queued: an unframed one behind it
-    /// does not ride ahead of it.
+    /// The pipelines with a framed launch queued, or an unframed one passed
+    /// over: an unframed one behind it does not ride ahead of it.
     framed_ahead: HashSet<ProcessId>,
+    /// The kv sets of the unframed launches passed over, each with the
+    /// lowest id passed: a launch of another pipeline on the set with a
+    /// higher id does not ride ahead of it (it reads what that one
+    /// writes). Empty until one is passed over.
+    passed_sets: HashMap<crate::store::kv::page_table::WorkingSetId, u64>,
     drain_eligible: Vec<u64>,
     /// The rider batch is one fire fired alone ([`QueuedLaunch::solo`]).
     solo: bool,
 }
 
 impl QueueScan {
+    /// Notes `request` passed over: its pipeline's later launches and its
+    /// sets' later ones do not ride ahead of it.
+    fn pass(&mut self, request: &PendingRequest) {
+        if let Some(pipeline) = request.pipeline_id {
+            self.framed_ahead.insert(pipeline);
+        }
+        for set in sets_of(request) {
+            let lowest = self.passed_sets.entry(set).or_insert(u64::MAX);
+            *lowest = (*lowest).min(request.logical_fire_id);
+        }
+    }
+
+    /// Whether `request` names a set a launch with a lower id passed over
+    /// names.
+    fn behind_passed(&self, request: &PendingRequest) -> bool {
+        !self.passed_sets.is_empty()
+            && sets_of(request).any(|set| {
+                self.passed_sets
+                    .get(&set)
+                    .is_some_and(|&lowest| lowest < request.logical_fire_id)
+            })
+    }
+
     fn clear(&mut self) {
         self.queued_ids.clear();
         self.blocked_lanes.clear();
         self.untracked.clear();
         self.riding.clear();
         self.framed_ahead.clear();
+        self.passed_sets.clear();
         self.solo = false;
         self.drain_eligible.clear();
     }
@@ -1387,6 +1545,7 @@ impl BatchScheduler {
                 progress = true;
                 Self::enqueue_item(
                     &mut pending,
+                    &mut held_for_placement,
                     &mut terminated_processes,
                     &mut in_flight_control,
                     &instances,
@@ -1406,8 +1565,14 @@ impl BatchScheduler {
                 &mut refused_once,
                 engine_id,
             );
-            Self::hold_behind(&mut held_for_placement, &mut pending);
-            progress |= Self::release_held(&mut held_for_placement, &mut pending, engine_id);
+            progress |= Self::reject_ended_held(&mut held_for_placement, &terminated_processes);
+            Self::hold_behind(&mut held_for_placement, &mut pending, engine_id);
+            progress |= Self::release_held(
+                &mut held_for_placement,
+                &mut pending,
+                engine_id,
+                in_flight_launches.front().map(|batch| batch.started),
+            );
             progress |= Self::retire_ready_control(&mut in_flight_control, &mut pending);
             // A step's tokens stay within the pool's activation rung (SPEC
             // decision 6): smaller while the system is critical.
@@ -1744,6 +1909,7 @@ impl BatchScheduler {
             if let Some(item) = item {
                 Self::enqueue_item(
                     &mut pending,
+                    &mut held_for_placement,
                     &mut terminated_processes,
                     &mut in_flight_control,
                     &instances,

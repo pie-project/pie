@@ -238,6 +238,7 @@ impl ForwardHybrid for Banks {
             None,
             None,
             None,
+            None,
         );
         let act = match (&self.gate, &self.up, &self.gate_up) {
             (Some(gate), Some(up), None) => {

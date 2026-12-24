@@ -691,10 +691,27 @@ impl Ctx {
             crate::kernels_cuda::sizing::counted();
             return Ok(());
         }
+        let fresh = kernel.try_resolved().is_none();
         let resolved = match kernel.resolve() {
             Ok(resolved) => resolved,
             Err(why) => return Err(unfireable(op, kernel, &why)),
         };
+        // A kernel no walk resolved, first resolved at its launch, has its
+        // local memory laid before it fires, and said by name where that
+        // grows what the load laid.
+        #[cfg(not(feature = "rocm"))]
+        if fresh {
+            crate::program::compile::function_local(resolved.function)
+                .and_then(|need| {
+                    crate::kernels_cuda::sizing::reserve_most([(kernel.name, need)], true)
+                })
+                .map_err(|why| Error::Backend {
+                    op,
+                    detail: format!("`{}`: {why}", kernel.name),
+                })?;
+        }
+        #[cfg(feature = "rocm")]
+        let _ = fresh;
 
         if let Some(why) = mismatch(&resolved.params, args) {
             return Err(refuse(op, format!("`{}`: {why}", kernel.name)));

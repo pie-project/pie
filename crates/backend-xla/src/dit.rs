@@ -17,6 +17,8 @@ pub struct Clips<'a> {
     pub lane: u32,
     pub clips: &'a [[u32; 3]],
     pub payload: &'a [u8],
+    /// The voxel input `payload` feeds.
+    pub input: u32,
 }
 
 impl Clips<'_> {
@@ -41,8 +43,8 @@ pub type Pixels = (Vec<f32>, Vec<[u32; 3]>);
 
 #[derive(Debug, Clone)]
 struct VoxelSeat {
-    widths: Vec<u32>,
-    dtype: Dtype,
+    /// Each voxel input, by id: staged at its own width and element.
+    inputs: Vec<Seat>,
     token_patch: Option<[u32; 3]>,
 }
 
@@ -68,6 +70,8 @@ pub struct Feed<'a> {
     pub group: Option<u32>,
     pub inputs: &'a [InputCell<'a>],
     pub clips: Option<Clips<'a>>,
+    /// Every record of the lane's clips: one a voxel input it lays.
+    pub shots: &'a [Clips<'a>],
     /// A kv-less lane's stated mask, over its attention group's rows.
     pub mask: Option<&'a engine::fire::Masking>,
 }
@@ -172,26 +176,18 @@ impl Dit {
                 value.0
             )));
         }
-        let mut voxel: Option<VoxelSeat> = None;
-        for (seat, _) in dit.feeds.inputs.iter().filter(|(seat, _)| seat.voxel()) {
-            let have = voxel.get_or_insert_with(|| VoxelSeat {
-                widths: Vec::new(),
-                dtype: seat.dtype,
-                token_patch: None,
-            });
-            if !have.widths.contains(&seat.width) {
-                have.widths.push(seat.width);
-            }
-            have.dtype = seat.dtype;
-        }
+        let inputs = poem_exec::feeds::voxel_inputs(trace);
+        let mut voxel = (!inputs.is_empty()).then_some(VoxelSeat {
+            inputs,
+            token_patch: None,
+        });
         let mut grid = false;
         for decl in &trace.values {
             match decl.def {
                 Def::Input(RuntimeInput::TokenGrid { p }) => {
                     voxel
                         .get_or_insert_with(|| VoxelSeat {
-                            widths: Vec::new(),
-                            dtype: Dtype::Bf16,
+                            inputs: Vec::new(),
                             token_patch: None,
                         })
                         .token_patch = Some(p);
@@ -202,13 +198,9 @@ impl Dit {
         }
         if grid && voxel.is_none() {
             voxel = Some(VoxelSeat {
-                widths: Vec::new(),
-                dtype: Dtype::Bf16,
+                inputs: Vec::new(),
                 token_patch: None,
             });
-        }
-        if let Some(seat) = voxel.as_mut() {
-            seat.widths.sort_unstable();
         }
         dit.voxel = voxel;
 
@@ -226,12 +218,10 @@ impl Dit {
         Ok(dit)
     }
 
+    /// The voxel inputs the plan reads, by id.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.voxel
-            .as_ref()
-            .filter(|seat| !seat.widths.is_empty())
-            .map(|seat| seat.dtype)
+    pub fn voxel_inputs(&self) -> &[Seat] {
+        self.voxel.as_ref().map_or(&[], |seat| &seat.inputs)
     }
 
     #[must_use]
@@ -280,25 +270,26 @@ impl Dit {
             if !tables.token_grid.is_empty() {
                 staged.bindings.token_grid = Some(inputs.i32s(handles, &tables.token_grid, 4));
             }
-            if tables.channels > 0 {
-                let dtype = self.voxel.as_ref().map_or(Dtype::Bf16, |seat| seat.dtype);
-                staged.bindings.voxels = Some(inputs.raw(
-                    handles,
-                    dtype,
-                    composition.voxel_rows(),
-                    tables.channels,
-                    tables.payload,
-                ));
-            }
-            staged.clip_slots = Some(inputs.i32s(handles, &tables.slots, 1));
-            staged.pixels = pixels;
             key.push_str(&format!(
-                "vox{}x{}c{}t{};",
+                "vox{}x{}t{}",
                 composition.voxel_rows(),
                 composition.clips(),
-                tables.channels,
                 u8::from(!tables.token_grid.is_empty())
             ));
+            for fed in tables.fed {
+                key.push_str(&format!("i{}c{}{:?}", fed.id, fed.width, fed.dtype));
+                let tensor = inputs.raw(
+                    handles,
+                    fed.dtype,
+                    composition.voxel_rows(),
+                    fed.width,
+                    fed.payload,
+                );
+                staged.bindings.voxels.push((fed.id, tensor));
+            }
+            key.push(';');
+            staged.clip_slots = Some(inputs.i32s(handles, &tables.slots, 1));
+            staged.pixels = pixels;
         } else {
             for (at, feed) in feeds.iter().enumerate() {
                 if feed.clips.is_some() {
@@ -436,8 +427,14 @@ impl Dit {
             groups.resize(lane_count as usize, -1);
             staged.bindings.group_of_lane = Some(inputs.i32s(handles, &groups, 1));
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
-                let packed = poem_exec::fire::pack(select, lanes, &groups, rows)
+            let boxes = |source: u32| {
+                (feeds.get(source as usize))
+                    .and_then(|feed| feed.clips)
+                    .map_or_else(Vec::new, |clips| clips.clips.to_vec())
+            };
+            (self.feeds.check_clips(lanes, &boxes)).map_err(poem_exec::Error::Fire)?;
+            for &packing in &self.feeds.selections {
+                let packed = poem_exec::fire::pack(packing, lanes, &groups, rows, &boxes)
                     .map_err(poem_exec::Error::Fire)?;
                 let lane_table = |table: &[i32]| -> Vec<i32> {
                     let mut out = table.to_vec();
@@ -455,7 +452,7 @@ impl Dit {
                     lane_indptr: inputs.i32s(handles, &lane_table(&packed.lane_indptr), 1),
                     permutation: inputs.i32s(handles, &row_table(&packed.permutation), 1),
                 };
-                staged.bindings.packings.push((select, bindings));
+                staged.bindings.packings.push((packing, bindings));
                 packings.push(packed);
             }
             key.push_str(&format!("pk{};", self.feeds.selections.len()));
@@ -544,7 +541,7 @@ impl Dit {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     program(format!(
                         "no packing of selection {select:?} was staged for this fire"
@@ -580,64 +577,57 @@ impl Dit {
                 "a lane carries clips and this plan declares no voxel axis".to_string(),
             ));
         };
-        if composition.voxel_classes().present_in_order().count() > 1 {
-            return Err(program(
-                "the clips of one fire fall in two classes, and a spatial launch runs over the \
-                 whole voxel rectangle (one voxel class per fire)"
-                    .to_string(),
-            ));
-        }
         let lanes = composition.lanes();
         let clips_total = composition.clips() as usize;
         let voxels_total = composition.voxel_rows() as usize;
-        let elem = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(0) as usize;
-        let mut channels = 0u32;
+        // Each voxel input the fire's lanes lay: its own rows, at its own
+        // width and element.
+        let mut fed: Vec<FedVoxels> = Vec::new();
         for row in lanes {
-            let Some(shot) = feeds.get(row.source as usize).and_then(|feed| feed.clips) else {
+            let Some(feed) = feeds.get(row.source as usize) else {
                 continue;
             };
-            if shot.payload.is_empty() {
-                continue;
+            for shot in feed.shots.iter().filter(|shot| !shot.payload.is_empty()) {
+                let named = (seat.inputs.iter())
+                    .find(|input| input.id == shot.input)
+                    .filter(|input| shot.payload.len() as u64 == shot.voxels() * input.row_bytes());
+                let Some(named) = named else {
+                    return Err(program(format!(
+                        "lane {}'s voxel payload is not one row per voxel of its clips of a \
+                         voxel input the plan reads (it names guest input {})",
+                        row.source, shot.input
+                    )));
+                };
+                let row_bytes = named.row_bytes() as usize;
+                let at = match fed.iter().position(|held| held.id == named.id) {
+                    Some(at) => at,
+                    None => {
+                        fed.push(FedVoxels {
+                            id: named.id,
+                            width: named.width,
+                            dtype: named.dtype,
+                            payload: vec![0u8; voxels_total * row_bytes],
+                        });
+                        fed.len() - 1
+                    }
+                };
+                let first = row.voxel_offset as usize * row_bytes;
+                fed[at].payload[first..first + shot.payload.len()].copy_from_slice(shot.payload);
             }
-            let voxels = shot.voxels() as usize;
-            let per_row = shot.payload.len().checked_div(voxels).unwrap_or(0);
-            let width = u32::try_from(per_row / elem.max(1)).unwrap_or(u32::MAX);
-            if elem == 0
-                || voxels == 0
-                || per_row * voxels != shot.payload.len()
-                || per_row % elem != 0
-                || !seat.widths.contains(&width)
-            {
-                return Err(program(format!(
-                    "lane {}'s voxel payload is not one input row per voxel of its clips at a \
-                     width the plan reads ({:?})",
-                    row.source, seat.widths
-                )));
-            }
-            if channels != 0 && channels != width {
-                return Err(program(format!(
-                    "lane {} feeds a voxel input of another width than an earlier lane of the \
-                     fire (one voxel class per fire)",
-                    row.source
-                )));
-            }
-            channels = width;
         }
-        if channels == 0 && !seat.widths.is_empty() {
+        if fed.is_empty() && !seat.inputs.is_empty() {
             return Err(program(
                 "the fire's clips carry no voxel payload and feed no voxel input, and this plan \
                  reads its voxels off the input"
                     .to_string(),
             ));
         }
-        let row_bytes = channels as usize * elem;
         let mut grid = vec![0i32; clips_total * 4];
         let mut token_grid = if seat.token_patch.is_some() {
             vec![0i32; clips_total * 4]
         } else {
             Vec::new()
         };
-        let mut payload = vec![0u8; voxels_total * row_bytes];
         let mut slots = vec![0i32; clips_total];
         for row in lanes {
             let Some(feed) = feeds.get(row.source as usize) else {
@@ -652,9 +642,11 @@ impl Dit {
                     row.source
                 )));
             }
-            if !shot.payload.is_empty() {
-                let at = row.voxel_offset as usize * row_bytes;
-                payload[at..at + shot.payload.len()].copy_from_slice(shot.payload);
+            if feed.shots.iter().any(|other| other.clips != shot.clips) {
+                return Err(program(format!(
+                    "lane {}: its records lay other clips",
+                    row.source
+                )));
             }
             let mut voxel_row = i64::from(row.voxel_offset);
             let mut token_row = i64::from(row.row_offset);
@@ -699,17 +691,33 @@ impl Dit {
             }
         }
 
-        let voxel_class = composition
-            .voxel_classes()
-            .present_in_order()
-            .next()
-            .map(|class| class as usize);
-        let export = voxel_class
-            .and_then(|class| self.pixels.iter().find(|p| p.classes.contains(class)))
-            .or_else(|| (self.pixels.len() == 1).then(|| &self.pixels[0]));
-        let pixels = export.map(|export| {
+        // Each lane's pixels come back from its own class's export: the one
+        // its class reads out (a lone export serves every class). A fire
+        // whose classes read out two exports is refused: one plane a fire.
+        let export_of = |class: u32| {
+            self.pixels
+                .iter()
+                .position(|p| p.classes.contains(class as usize))
+                .or_else(|| (self.pixels.len() == 1).then_some(0))
+        };
+        let mut export: Option<usize> = None;
+        for row in lanes.iter().filter(|row| row.clips > 0) {
+            match (export, export_of(row.class)) {
+                (Some(have), Some(own)) if have != own => {
+                    return Err(program(format!(
+                        "lane {}'s class reads its pixels out of another plane than an earlier \
+                         lane of the fire's (one pixels plane a fire)",
+                        row.source
+                    )));
+                }
+                (None, own) => export = own,
+                _ => {}
+            }
+        }
+        let pixels = export.map(|at| {
+            let export = &self.pixels[at];
             let mut lane_clips = vec![(0u32, 0u32); feeds.len()];
-            for row in lanes {
+            for row in lanes.iter().filter(|row| export_of(row.class) == Some(at)) {
                 if let Some(slot) = lane_clips.get_mut(row.source as usize) {
                     *slot = (row.clip_offset, row.clips);
                 }
@@ -724,8 +732,7 @@ impl Dit {
             VoxelTables {
                 grid,
                 token_grid,
-                payload,
-                channels,
+                fed,
                 slots,
             },
             pixels,
@@ -733,11 +740,19 @@ impl Dit {
     }
 }
 
+/// A voxel input a fire's lanes lay, and its rows.
+struct FedVoxels {
+    id: u32,
+    width: u32,
+    dtype: Dtype,
+    payload: Vec<u8>,
+}
+
 struct VoxelTables {
     grid: Vec<i32>,
     token_grid: Vec<i32>,
-    payload: Vec<u8>,
-    channels: u32,
+    /// Each voxel input the fire is fed, in the order first laid.
+    fed: Vec<FedVoxels>,
     slots: Vec<i32>,
 }
 

@@ -12,6 +12,7 @@
 load("//lib/elemwise.poem", "copy", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
+load("//lib/schedules.poem", "epsilon_velocity")
 load("//lib/vae.poem", "group_norm")
 
 def embedder(in_dim, out_dim):
@@ -119,18 +120,36 @@ def spatial_transformer(ch, depth, head_dim, context_dim, groups, eps):
 
     return module(s, forward)
 
-def unet(c, head_dims, mid_depth, add_embed_in = None):
+def unet_grid(channels):
+    """The latents each side of a picture the UNet of stages `channels` reads
+    is a multiple of: it halves the grid below each stage but its last, and
+    reads its groups' bounds at each stage's grid, which only a side that
+    many halvings divide reaches exactly."""
+    return 1 << (len(channels) - 1)
+
+def unet(c, head_dims, mid_depth, betas, add_embed_in = None, latents = None, context = None, pair = False):
     """UNet2DConditionModel denoiser of the dimensions `c` states
     (`channels`, `transformer_depths`, `layers_per_block`, `time_dim`,
     `context_dim`, `latent_ch`, `unet_groups`, `unet_eps`), its stages'
     attention heads `head_dims` wide and its mid transformer `mid_depth`
-    deep (at the last stage's head width). Where `add_embed_in` is given, its
-    `latents` rows carry that many micro-conditioning columns between the
-    latent and the timestep, embedded (`s.add_embed`) and added to the
-    timestep's embedding. It reads the text context as the `context` stream
-    and outputs `velocity`."""
+    deep (at the last stage's head width). It reads the text context as the
+    `context` stream, the flow's `latents` and each lane's `timestep`, and
+    outputs the `velocity` of the noise it predicts under `betas`
+    (`epsilon_velocity`). Where `add_embed_in` is given, a micro-conditioning
+    of that width is embedded (`s.add_embed`) and added to the timestep's
+    embedding: SDXL's, each lane's `pooled` text embedding beside the
+    256-wide sinusoids of its time ids, the `image_size` (`[height, width]`
+    pixels) it is made at, uncropped, at that size. Where `latents` is
+    given, it states what a lane reads (`most(n)`, `made_for(n)`); where
+    `context`, its prompt is
+    that many rows (`rows = n`); a guided `pair` (the conditional beside the
+    unconditional) is denoised in one pass that is never cut, as two lanes
+    of each."""
     shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
+    # (diffusers pads 1 on each side; on the even extents a UNet takes, the
+    # far pad is never read, and padding the near side alone keeps the
+    # out rows a quarter of the in)
+    shape_down = conv([3, 3], [2, 2], [1, 1], pad_back = [0, 0, 0])
     chs = c.channels
     depths = c.transformer_depths
     n_stages = len(chs)
@@ -203,12 +222,14 @@ def unet(c, head_dims, mid_depth, add_embed_in = None):
         ctx_in = arm.on(fact.switch("stream", "context"))
         img_in = arm.on(~fact.switch("stream", "context"))
 
-        vg_csr = img_in.group_indptr()
         cg_perm = ctx_in.row_permutation()
         cg_csr = ctx_in.group_indptr()
 
         # Project all text cross-attention K/V on the Tokens unit before entering the Voxel UNet.
-        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim)
+        # (a guided pair is denoised in one pass: its two lanes, each its
+        # picture's latents beside its prompt's `context` rows)
+        pass_lanes = 2 if pair else 1
+        ctx = ctx_in.input("context", dtype.bf16, "row", c.context_dim, rows = context, lanes = pass_lanes if context != None else None)
 
         def project_kvs(st):
             if st == None:
@@ -224,49 +245,73 @@ def unet(c, head_dims, mid_depth, add_embed_in = None):
         up_kvs = [[project_kvs(a) for a in stage_a] for stage_a in s.up_attn]
 
         grid = img_in.grid()
-        cond = add_embed_in if add_embed_in != None else 0
-        packed = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch + cond + 1)
-        lat, t_bf16 = ops.gather.split_cols(packed, c.latent_ch)
+        lanes = img_in.request_of_token()
+        t = img_in.input("timestep", dtype.f32, "lane", 1)
+        temb = s.time_embed(sinusoid(t, chs[0], 10000.0, True, 1.0).cast(dtype.bf16))
         if add_embed_in != None:
-            add_cond, t_bf16 = ops.gather.split_cols(t_bf16, add_embed_in)
-        temb = s.time_embed(sinusoid(t_bf16.cast(dtype.f32), chs[0], 10000.0, True, 1.0).cast(dtype.bf16))
-        if add_embed_in != None:
-            temb = ops.elemwise.add(temb, s.add_embed(add_cond))
-        emb = ops.elemwise.silu(temb)
+            ids = 256
+            size = img_in.input("image_size", dtype.f32, "lane", 2)
+            pooled = img_in.input("pooled", dtype.bf16, "lane", add_embed_in - 6 * ids)
+            h, w = ops.gather.split_cols(size, 1)
+            crop = h * 0.0
+            # (original size, crop's top-left, target size)
+            times = [sinusoid(x, ids, 10000.0, True, 1.0).cast(dtype.bf16) for x in [h, w, crop, crop, h, w]]
+            temb = ops.elemwise.add(temb, s.add_embed(ops.gather.concat_cols([pooled] + times)))
+        # (each lane's embedding and timestep on each of its voxels, through
+        # its unpatched token rows: the timestep as two bf16 columns, its
+        # bf16 and what that leaves, so a whole step's count lands exact)
+        cells = img_in.token_grid([1, 1, 1])
+        t = ops.gather.rows(t, lanes)
+        hi = t.cast(dtype.bf16)
+        lo = (t - hi.cast(dtype.f32)).cast(dtype.bf16)
+        rows = ops.gather.concat_cols([ops.gather.rows(ops.elemwise.silu(temb), lanes).cast(dtype.bf16), hi, lo])
+        emb_rows, t = ops.gather.split_cols(ops.conv.unpatchify(rows, cells, [1, 1, 1], grid), c.time_dim)
+        hi, lo = ops.gather.split_cols(t, 1)
+        t = hi.cast(dtype.f32) + lo.cast(dtype.f32)
 
-        x = s.conv_in(lat, grid, shape3)[0]
-        skips = [x]
-        stage_embs = [emb]
+        def predict(lat):
+            g, emb = grid, emb_rows
+            x = s.conv_in(lat.cast(dtype.bf16), g, shape3)[0]
+            skips = [x]
+            stage_embs = [emb]
+            # (each group's latent rows at each stage's grid, the up path's
+            # stage reading its down path twin's)
+            stage_csrs = []
 
-        for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
-            for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                x = res(x, grid, emb)
-                if attn != None:
-                    x = attn(x, grid, kvs, vg_csr, cg_csr)
-                skips.append(x)
-            if dnc != None:
-                emb, _ = ops.conv.avg_down(emb, grid, [1, 2, 2], 4)
-                x, grid = dnc(x, grid, shape_down)
-                skips.append(x)
-                stage_embs.append(emb)
+            for stage_r, stage_a, stage_kv, dnc in zip(s.down_res, s.down_attn, down_kvs, s.down_conv):
+                csr = img_in.group_indptr_at(g)
+                stage_csrs.append(csr)
+                for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
+                    x = res(x, g, emb)
+                    if attn != None:
+                        x = attn(x, g, kvs, csr, cg_csr)
+                    skips.append(x)
+                if dnc != None:
+                    emb, _ = ops.conv.avg_down(emb, g, [1, 2, 2], 4)
+                    x, g = dnc(x, g, shape_down)
+                    skips.append(x)
+                    stage_embs.append(emb)
 
-        x = s.mid_res0(x, grid, emb)
-        x = s.mid_attn(x, grid, mid_kvs, vg_csr, cg_csr)
-        x = s.mid_res1(x, grid, emb)
+            x = s.mid_res0(x, g, emb)
+            x = s.mid_attn(x, g, mid_kvs, stage_csrs[-1], cg_csr)
+            x = s.mid_res1(x, g, emb)
 
-        for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
-            u_emb = stage_embs[n_stages - 1 - i]
-            for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
-                x = ops.gather.concat_cols([x, skips.pop()])
-                x = res(x, grid, u_emb)
-                if attn != None:
-                    x = attn(x, grid, kvs, vg_csr, cg_csr)
-            if upc != None:
-                x, grid = ops.conv.upsample_nearest(x, grid, [1, 2, 2], False)
-                x = upc(x, grid, shape3)[0]
+            for i, (stage_r, stage_a, stage_kv, upc) in enumerate(zip(s.up_res, s.up_attn, up_kvs, s.up_conv)):
+                u_emb = stage_embs[n_stages - 1 - i]
+                for res, attn, kvs in zip(stage_r, stage_a, stage_kv):
+                    x = ops.gather.concat_cols([x, skips.pop()])
+                    x = res(x, g, u_emb)
+                    if attn != None:
+                        x = attn(x, g, kvs, stage_csrs[n_stages - 1 - i], cg_csr)
+                if upc != None:
+                    x, g = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
+                    x = upc(x, g, shape3)[0]
 
-        out = s.conv_out(s.conv_norm_out(x, grid, True), grid, shape3)[0]
-        output("velocity", out, grid = grid)
-        return out
+            return s.conv_out(s.conv_norm_out(x, g, True), g, shape3)[0]
+
+        z = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents, lanes = pass_lanes if latents != None else None).cast(dtype.f32)
+        velocity = epsilon_velocity(z, t, betas, predict)
+        output("velocity", velocity, grid = grid)
+        return velocity
 
     return module(s, forward)

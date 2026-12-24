@@ -632,6 +632,8 @@ mod tests {
                     cover_hints: Vec::new(),
                     banks: Vec::new(),
                     drafting: Default::default(),
+                    whole_tokens: Vec::new(),
+                    patches: None,
                     ragged_axes: Vec::new(),
                 },
                 inputs: 0,
@@ -654,6 +656,8 @@ mod tests {
             self.trace.inputs.push(crate::GuestInput {
                 name: format!("in{}", self.inputs - 1),
                 rows: None,
+                lanes: None,
+                grid: None,
             });
             self.value(Def::Input(which))
         }

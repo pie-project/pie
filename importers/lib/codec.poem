@@ -244,17 +244,51 @@ def codes(name):
         fail("`{}` is read as MXFP8 codes, e4m3, and is stored {}".format(name, stored(name)))
     return src(name)
 
+def cublas_tiled(name):
+    """Whether the exponents of the MXFP8 codes `name` are stored in cuBLAS's
+    tiled order: ComfyUI's, whose quantized file states each layer it
+    quantized and how (`_quantization_metadata`, a layer named without its
+    `.weight`, read of the file holding `name`), and lays an MXFP8 layer's
+    exponents in those tiles."""
+    stated = text_attribute("_quantization_metadata", of = name)
+    if stated == None or not name.endswith(".weight"):
+        return False
+    layer = name[:-len(".weight")]
+    for at, how in json.decode(stated).get("layers", {}).items():
+        if (layer == at or layer.endswith("." + at)) and how.get("format") == "mxfp8":
+            return True
+    return False
+
+def untiled(name, rows, blocks):
+    """The exponents `name` of `rows` by `blocks` stored in cuBLAS's tiled
+    order (a 128-row by 4-block tile at a time, each tile 32 rows of four
+    4-byte runs, the rows 32 apart, the edge tiles padded whole), read in
+    row order."""
+    held = [-(-rows // 128) * 128, -(-blocks // 4) * 4]
+    if shape(name) != held:
+        fail("`{}` is stored {}; {} rows of {} exponents tile as {}, whole 128x4 tiles".format(name, shape(name), rows, blocks, held))
+    tiles = [held[0] // 128, held[1] // 4, 32, 4, 4]
+    e = src(name).permute(tiles, [0, 3, 2, 1, 4], stored(name)).transmute(held, stored(name))
+    if held[0] != rows:
+        e = e.slice(0, 0, rows)
+    if held[1] != blocks:
+        e = e.slice(1, 0, blocks)
+    return e
+
 def exponents(name, rows = None):
     """The e8m0 exponents of the codes `name`, one a 32 of each row, as
-    stored (bytes) read as e8m0; `rows`, if given, the rows kept, in order."""
+    stored (bytes) read as e8m0, in row order where they are stored in
+    cuBLAS's tiled order (`cublas_tiled`); `rows`, if given, the rows kept,
+    in order."""
     beside = exponents_of(name)
     if beside == None:
         fail("`{}` holds MXFP8 codes whose exponents are stored beside it (`_scale_inv` or `.weight_scale`), and the checkpoint holds none".format(name))
     dims = shape(name)
     want = dims[:-1] + [dims[-1] // 32]
-    if dims[-1] % 32 != 0 or shape(beside) != want or stored(beside) not in [raw(dtype.u8), E8M0]:
+    tiled = len(dims) == 2 and cublas_tiled(name)
+    if dims[-1] % 32 != 0 or (not tiled and shape(beside) != want) or stored(beside) not in [raw(dtype.u8), E8M0]:
         fail("`{}` is stored {} {}; the exponents of `{}` {} are one byte a 1x32 block, {}".format(beside, stored(beside), shape(beside), name, dims, want))
-    e = src(beside)
+    e = untiled(beside, want[0], want[-1]) if tiled else src(beside)
     if rows != None:
         e = e.gather(0, rows)
         want = [len(rows)] + want[1:]
@@ -876,18 +910,25 @@ def named(m, path):
             x = getattr(x, part)
     return True
 
-def fused(reads, legs, name, axis = 0, rows = None):
+def fused(reads, legs, name, axis = 0, rows = None, cut = False):
     """The weights `legs` from the one tensor `name` a release stores them
     in, each the next run along `axis` (its rows, a bank's 1), or of `rows`
     (that axis's indices, in the order the legs take them): read as it is
     where the compiler joins them so, else each leg its run of it."""
+    # A bank joined along another axis than its experts' is cut to the
+    # legs' first experts where `cut` (`-a experts=`) and the release holds
+    # more.
+    cut = cut and reads.reads_weights and axis != 0 and shape(name)[0] > legs[0].shape[0]
+    whole = cut_rows(src(name), name, legs[0].shape[0], cut)
     j = joined(legs[0].name)
     if j != None and j.legs == [leg.name for leg in legs]:
         w = join(legs, j.name, axis = axis)
-        if rows == None:
+        if rows == None and not cut:
             reads.read(w, name)
+        elif rows == None:
+            reads.read_expr(w, whole)
         else:
-            reads.read_expr(w, src(name).gather(axis, rows))
+            reads.read_expr(w, whole.gather(axis, rows))
         return
     if kind(name) != None:
         fail("`{}` is stored {} and joins `{}`, which the compiler does not join; no reading here takes a run of it apart".format(name, kind(name), [leg.name for leg in legs]))
@@ -895,9 +936,9 @@ def fused(reads, legs, name, axis = 0, rows = None):
     for leg in legs:
         width = leg.shape[axis]
         if rows == None:
-            reads.read_expr(leg, src(name).slice(axis, at, width))
+            reads.read_expr(leg, whole.slice(axis, at, width))
         else:
-            reads.read_expr(leg, src(name).gather(axis, rows[at:at + width]))
+            reads.read_expr(leg, whole.gather(axis, rows[at:at + width]))
         at += width
 
 def leg_names(rows, path, l, bank):
@@ -1064,6 +1105,76 @@ def read_tensor(b, w, name, part = None):
         return
     b.read(w, name)
 
+def cuts_layers(m):
+    """Whether the program `m` is a miniature of a release's first layers:
+    `-a layers=` stated. Its depth is then not the release's, so whatever
+    the release stores after its last layer (a draft layer) lies past the
+    release's depth, not the model's."""
+    return "layers" in m.args
+
+def layer_after(at, draft, layers, cut):
+    """The index of the layer a release stores after its last (a draft
+    head's), `at(i, leaf)` the name of a layer's tensor and `draft` a leaf
+    only that layer holds (beside the `input_layernorm.weight` every layer
+    holds): `layers`, the model's depth, or under `cut` (`cuts_layers`) the
+    first index from there holding `draft`, walked while the release holds
+    a layer there: the release's own depth. A release with no draft head
+    names the index past its last layer, never an ordinary layer, so its
+    reader refuses the draft's tensors by name (or, the part optional,
+    finds the release holds none of it)."""
+    if not cut:
+        return layers
+    for i in range(layers, layers + (1 << 20)):
+        if has(at(i, draft)) or not has(at(i, "input_layernorm.weight")):
+            return i
+    fail("the release's layers run past {} from {}".format(1 << 20, layers))
+
+def cuts_experts(m):
+    """Whether the program `m` is a miniature of a release's first experts:
+    `-a experts=` stated. Only then is a bank, router or id table holding more
+    experts than the model declares cut to them; else it is read whole, and
+    refused where the model's count is not the release's."""
+    return "experts" in m.args
+
+def cut_rows(e, name, rows, cut):
+    """`e`, read from the tensor `name`, cut to its first `rows` along its
+    leading axis where `cut` (`cuts_experts`) and the release holds more;
+    else whole."""
+    return e.slice(0, 0, rows) if cut and shape(name)[0] > rows else e
+
+def read_cut(b, w, name, cut, part = None):
+    """The weight `w` from the tensor `name`: under `cut` (`cuts_experts`),
+    its leading axis cut to `w`'s (a miniature's first experts read from a
+    whole release's router or bank)."""
+    if not b.reads_weights:
+        notes_leaf(b, w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None and part != None:
+        return
+    if cut and shape(name)[0] > w.shape[0]:
+        b.read_expr(w, cut_rows(src(name), name, w.shape[0], cut))
+    else:
+        b.read(w, name)
+
+def read_ids(b, w, name, experts, router, cut, part = None):
+    """The table `w` of expert ids from `name`: under `cut`
+    (`cuts_experts`), where the release routes more experts than the
+    miniature keeps (its `router`'s rows), each id folded modulo `experts`,
+    naming only the experts it keeps."""
+    if not b.reads_weights:
+        notes_leaf(b, w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None and part != None:
+        return
+    if cut and shape(router)[0] > experts:
+        b.read_expr(w, src(name).rem(experts))
+    else:
+        b.read(w, name)
+
 def read_wb(b, x, stem, quantized = None):
     """The weight `x.w` from `stem.weight` and its bias `x.bias` from
     `stem.bias`, each as stored; `x.w` through `codec.weight` where
@@ -1087,10 +1198,11 @@ def read_expr(b, w, names, expr, part = None):
         return
     b.read_expr(w, expr())
 
-def read_fused(b, legs, name, axis = 0, rows = None, part = None):
+def read_fused(b, legs, name, axis = 0, rows = None, part = None, cut = False):
     """The weights `legs` from the one tensor `name` they are stored joined
     in, along `axis` (or that axis's indices `rows`, in the order the legs
-    take them): `codec.fused`."""
+    take them), under `cut` (`cuts_experts`) its first experts:
+    `codec.fused`."""
     if not b.reads_weights:
         for w in legs:
             notes_leaf(b, w, name)
@@ -1099,7 +1211,7 @@ def read_fused(b, legs, name, axis = 0, rows = None, part = None):
         return
     if part != None and [w for w in legs if w == None]:
         return
-    fused(b, legs, name, axis = axis, rows = rows)
+    fused(b, legs, name, axis = axis, rows = rows, cut = cut)
 
 # How a format reads a stored tensor as the plan's shape: flat under another
 # shape, or a depthwise convolution bank with its unit axis squeezed out.

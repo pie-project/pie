@@ -77,6 +77,7 @@ fn budgets() -> Budgets {
         max_voxels: 256,
         buckets: vec![64, 256],
         max_clips: 4,
+        class_rows: Vec::new(),
     })
 }
 
@@ -208,6 +209,7 @@ fn a_voxel_plan_against_no_voxel_ceiling_is_refused_by_name() {
         max_voxels: 32,
         buckets: vec![16, 48],
         max_clips: 2,
+        class_rows: Vec::new(),
     });
     assert!(matches!(
         compile_axes(&trace, &past, &DeviceProfile::default()),

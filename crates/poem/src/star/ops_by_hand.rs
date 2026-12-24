@@ -151,6 +151,7 @@ pub(crate) static OPS: &[Op] = &[
             "extent",
             "log_scaling",
             "ahead",
+            "ceiling",
         ],
         call: |a, heap| {
             let q: Value = a.next()?;
@@ -171,6 +172,7 @@ pub(crate) static OPS: &[Op] = &[
             let extent: Option<u32> = a.next()?;
             let log_scaling: Option<(u32, f32)> = a.next()?;
             let ahead: Option<u32> = a.next()?;
+            let ceiling: Option<Value> = a.next()?;
             let opts = ops::attn::PagedOpts {
                 window,
                 lse: lse.unwrap_or(false),
@@ -178,6 +180,7 @@ pub(crate) static OPS: &[Op] = &[
                 causal: causal.unwrap_or(true),
                 ahead,
                 floor: floor.as_ref(),
+                ceiling: ceiling.as_ref(),
                 selection: selection.as_ref(),
                 ratio,
                 per_head: per_head.unwrap_or(false),
@@ -452,6 +455,55 @@ pub(crate) static OPS: &[Op] = &[
 ];
 
 pub(crate) static INPUTS: &[Op] = &[
+    // (`lanes`, the lanes one pass that is never cut carries of it, and
+    // `grid`, the `[h, w]` every picture of it is, are the package's to
+    // state or not, past the rows)
+    Op {
+        module: "inputs",
+        name: "input",
+        params: &[
+            "inputs", "name", "dtype", "axis", "width", "rows", "lanes", "grid",
+        ],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let name: String = a.next()?;
+            let dtype: Dtype = a.next()?;
+            let axis: poem_ir::InputAxis = a.next()?;
+            let width: u32 = a.next()?;
+            let rows: Option<poem_ir::RowCount> = a.next()?;
+            let lanes: Option<u32> = a.next()?;
+            let grid: Option<[u32; 2]> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.input", || {
+                    let stated = poem_ir::GuestInput {
+                        name,
+                        rows,
+                        lanes,
+                        grid,
+                    };
+                    inputs.input_passed(stated, dtype, axis, width)
+                })?,
+            )
+        },
+    },
+    // (`lanes`, the lanes one pass of them no fire may cut carries, and
+    // `most`, the rows a lane of it reads at most, are the package's to
+    // state or not)
+    Op {
+        module: "inputs",
+        name: "tokens",
+        params: &["inputs", "lanes", "most"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let lanes: Option<u32> = a.next()?;
+            let most: Option<u32> = a.next()?;
+            result(
+                heap,
+                dsl("inputs.tokens", || inputs.tokens_passed(lanes, most))?,
+            )
+        },
+    },
     Op {
         module: "inputs",
         name: "route_hints",

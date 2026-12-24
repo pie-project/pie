@@ -161,3 +161,91 @@ fn a_frame_is_capped_to_the_blocks_the_engine_reads_of_one_picture() {
     };
     assert_eq!(fixed.capped(1).unwrap(), fixed);
 }
+
+#[test]
+fn a_page_is_cut_and_spelled_as_the_processors_cut_and_spell_it() {
+    let granite = vision_of("turns/granite_docling").unwrap();
+    let tiles = granite.tiles.clone().unwrap();
+    let unlimited = vision_of("turns/unlimited_ocr").unwrap().tiles.unwrap();
+    // `(columns, rows)` of transformers' `GraniteDoclingImageProcessor`
+    // (the release's config) and `UnlimitedOcrImageProcessor`.
+    for (h, w, cut, by_unlimited) in [
+        (2200, 1700, (3, 4), Some((3, 4))),
+        (900, 1600, (7, 4), Some((7, 4))),
+        (512, 512, (1, 1), None),
+        (500, 400, (4, 5), None),
+        (1024, 1024, (2, 2), Some((2, 2))),
+        (3000, 9000, (9, 3), Some((9, 3))),
+        (1200, 4000, (10, 3), Some((10, 3))),
+        (800, 2400, (6, 2), Some((3, 1))),
+        (100, 6000, (16, 1), Some((32, 1))),
+        (6000, 100, (1, 16), Some((1, 32))),
+        (1754, 1240, (2, 3), Some((2, 3))),
+        (4000, 6000, (9, 6), Some((6, 4))),
+        (2200, 3400, (6, 4), Some((6, 4))),
+        (640, 640, (1, 1), None),
+        (641, 300, (1, 2), Some((1, 2))),
+        (1080, 1920, (7, 4), Some((7, 4))),
+    ] {
+        assert_eq!(tiles.grid(h, w), Some(cut), "{h} x {w}");
+        assert_eq!(unlimited.grid(h, w), by_unlimited, "{h} x {w}");
+    }
+    // The processor's `replace_image_token`, one pad a run.
+    let spelled = |rows: u32, columns: u32| {
+        let mut text = String::new();
+        for (r, c) in (0..rows).flat_map(|r| (0..columns).map(move |c| (r, c))) {
+            let (before, after) = Spelling::cell("<fake_token_around_image>", r, c, rows, columns);
+            text += &format!("{before}<image>{after}");
+        }
+        if rows * columns > 1 {
+            text += &format!("{}<image>{}", granite.prefix, granite.suffix);
+        }
+        text
+    };
+    assert_eq!(
+        spelled(1, 1),
+        "<fake_token_around_image><row_1_col_1><image>\n"
+    );
+    assert_eq!(
+        spelled(2, 3),
+        "<fake_token_around_image><row_1_col_1><image><fake_token_around_image><row_1_col_2>\
+         <image><fake_token_around_image><row_1_col_3><image>\n<fake_token_around_image>\
+         <row_2_col_1><image><fake_token_around_image><row_2_col_2><image>\
+         <fake_token_around_image><row_2_col_3><image>\n\n<fake_token_around_image>\
+         <global-img><image><fake_token_around_image>"
+    );
+}
+
+/// Unlimited-OCR's run of a page of 2 x 3 tiles, as the release's `infer`
+/// tokenizes and its model fills it: the tiles' 20 rows of 30 blocks and a
+/// newline, then the base view's 16 rows of 16 and a newline, then the
+/// separator.
+#[test]
+fn a_page_s_tiles_and_its_whole_are_one_mosaic() {
+    let mosaic = Mosaic::of(2, 3, (10, 10), (16, 16));
+    let (tiles, base) = (20 * (3 * 10 + 1), 16 * (16 + 1) + 1);
+    assert_eq!(mosaic.rows, tiles + base);
+    // Tile (1, 2) starts on the mosaic's eleventh row, its third tile.
+    assert_eq!(mosaic.laid[5], (10 * 31 + 20, 31));
+    assert_eq!(mosaic.laid[6], (tiles, 17));
+    assert_eq!(mosaic.row_ends.len(), 20 + 16);
+    assert_eq!(mosaic.row_ends[..2], [30, 61]);
+    assert_eq!(mosaic.row_ends[20], tiles + 16);
+    assert_eq!(mosaic.ends, [tiles + base - 1]);
+}
+
+#[test]
+fn a_picture_is_cropped_as_moondream_s_select_tiling_crops_it() {
+    let crops = vision_of("turns/moondream2").unwrap().crops.unwrap();
+    assert_eq!(crops.window(), 266);
+    // `select_tiling(h - 112, w - 112, 266, 12)`, as the release reckons it.
+    for ((h, w), tiling) in [
+        ((480, 640), (2, 4)),
+        ((2304, 1792), (3, 3)),
+        ((378, 378), (1, 1)),
+        ((1000, 3000), (2, 5)),
+        ((4000, 300), (1, 1)),
+    ] {
+        assert_eq!(crops.tiling(h, w), tiling, "{h} x {w}");
+    }
+}

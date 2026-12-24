@@ -398,6 +398,18 @@ impl Run<'_> {
                     *vocab,
                     &mut self.tensor(*y),
                 ),
+                // A ROCm build holds no PTQ1_0 bank as stored
+                // (`UNREAD_STORED`): its tables come widened.
+                #[cfg(not(feature = "rocm"))]
+                None if self.tensor(*table).dtype == poem_ir::Dtype::Ptq1_0 => {
+                    crate::kernels_cuda::gather::embed_ptq1_0(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        self.tensor(*table),
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
                 None if self.tensor(*table).rows < *vocab => {
                     {
                         let tbl = self.tensor(*table);
@@ -1066,7 +1078,7 @@ impl Run<'_> {
                 {
                     crate::kernels_cuda::elemwise::posenc::group_first(
                         self.ctx(),
-                        self.tensor(*x),
+                        self.fire_wide(*x),
                         self.tensor(*csr),
                         self.tensor(*groups),
                         self.tensor(*lanes),
@@ -1300,7 +1312,9 @@ impl Run<'_> {
                         &mut self.tensor(*y),
                     );
                 }
-                let wide_x = self.lane_shaped(*x);
+                // The rows name the fire's rows (a lane's, its readouts'),
+                // whichever window gathers them.
+                let wide_x = self.lane_shaped(*x) || self.indexed_fire_wide(*x);
                 let wide = if wide_x {
                     self.fire_wide(*x)
                 } else {

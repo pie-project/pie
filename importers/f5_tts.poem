@@ -1,12 +1,20 @@
 # How a release of F5-TTS is read onto the program `models/f5_tts.poem`
-# makes: the release's EMA state_dict, all under `ema_model.transformer.`.
+# makes: the release's EMA state_dict, all under `ema_model.transformer.`,
+# beside its vocoder's (Vocos, `charactr/vocos-mel-24khz`, its
+# `pytorch_model.bin`: `backbone.*`, `head.out.*`). The release's
+# directory of a size (`F5TTS_v1_Base`) is read with Vocos's
+# `pytorch_model.bin` beside it, those two files alone.
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
 load("../models/f5_tts.poem", "config")
 load("./lib/codec.poem", "read_wb", "told")
+load("./lib/vocos.poem", "has_vocos", "read_vocos")
 
 PREFIX = "ema_model.transformer."
+
+# The release's state of each size (`SIZES`), its EMA checkpoint.
+STATES = {"base": "model_1250000.safetensors"}
 
 def read_conv(b, cv, stem):
     name = stem + ".weight"
@@ -50,17 +58,19 @@ def read_release(b, s, c):
         read_wb(b, blk.ff2, bp + "ff.ff.2")
     read_wb(b, s.dit.norm_out, pfx + "norm_out.linear")
     read_wb(b, s.dit.proj_out, pfx + "proj_out")
+    read_vocos(b, s.vocoder)
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions)."""
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["vocab.txt"])
+    b.read_files([STATES[m.args.get("size", "base")], "pytorch_model.bin"])
     return [
         checkpoint(
             "hf",
             told = told,
-            recognizes = lambda ckpt: has(PREFIX + "proj_out.weight") and has(PREFIX + "text_embed.text_embed.weight"),
+            recognizes = lambda ckpt: has(PREFIX + "proj_out.weight") and has(PREFIX + "text_embed.text_embed.weight") and has_vocos(),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]

@@ -41,7 +41,13 @@ pub(crate) const MODULES: &[&str] = &[
 ];
 
 #[cfg(test)]
-pub(crate) const NOT_GENERATED: &[&str] = &["recorder", "on", "partition"];
+pub(crate) const NOT_GENERATED: &[&str] = &[
+    "recorder",
+    "on",
+    "partition",
+    "input_passed",
+    "tokens_passed",
+];
 
 pub(crate) static OPS: &[Op] = &[
     Op {
@@ -857,6 +863,39 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("conv.group_norm", || {
                     ops::conv::group_norm(&x, &grid, groups, &weight, &bias, eps, silu)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "upsample_grid",
+        params: &["grid", "factor", "keep_first_frame"],
+        call: |a, heap| {
+            let grid: Value = a.next()?;
+            let factor: [u32; 3] = a.next()?;
+            let keep_first_frame: bool = a.next()?;
+            result(
+                heap,
+                dsl("conv.upsample_grid", || {
+                    ops::conv::upsample_grid(&grid, factor, keep_first_frame)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "resize_bilinear",
+        params: &["x", "grid", "to_grid", "align_corners"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let to_grid: Value = a.next()?;
+            let align_corners: bool = a.next()?;
+            result(
+                heap,
+                dsl("conv.resize_bilinear", || {
+                    ops::conv::resize_bilinear(&x, &grid, &to_grid, align_corners)
                 })?,
             )
         },
@@ -2035,6 +2074,7 @@ pub(crate) static OPS: &[Op] = &[
         name: "moe_route",
         params: &[
             "logits", "experts", "top_k", "routing", "bias", "scale", "hint", "ids", "table",
+            "groups",
         ],
         call: |a, heap| {
             let logits: Value = a.next()?;
@@ -2046,6 +2086,7 @@ pub(crate) static OPS: &[Op] = &[
             let hint: Option<Value> = a.next()?;
             let ids: Option<Value> = a.next()?;
             let table: Option<Weight> = a.next()?;
+            let groups: Option<(u32, u32)> = a.next()?;
             result(
                 heap,
                 dsl("linear.moe_route", || {
@@ -2059,6 +2100,7 @@ pub(crate) static OPS: &[Op] = &[
                         hint.as_ref(),
                         ids.as_ref(),
                         table.as_ref(),
+                        groups,
                     )
                 })?,
             )
@@ -2436,15 +2478,6 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
-        name: "tokens",
-        params: &["inputs"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            result(heap, dsl("inputs.tokens", || inputs.tokens())?)
-        },
-    },
-    Op {
-        module: "inputs",
         name: "positions",
         params: &["inputs"],
         call: |a, heap| {
@@ -2485,11 +2518,12 @@ pub(crate) static INPUTS: &[Op] = &[
     Op {
         module: "inputs",
         name: "pixels",
-        params: &["inputs", "width"],
+        params: &["inputs", "width", "rows"],
         call: |a, heap| {
             let inputs: Input = a.next()?;
             let width: u64 = a.next()?;
-            result(heap, dsl("inputs.pixels", || inputs.pixels(width))?)
+            let rows: Option<poem_ir::RowCount> = a.next()?;
+            result(heap, dsl("inputs.pixels", || inputs.pixels(width, rows))?)
         },
     },
     Op {
@@ -2533,6 +2567,15 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "picture_ends",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.picture_ends", || inputs.picture_ends())?)
+        },
+    },
+    Op {
+        module: "inputs",
         name: "patch_positions",
         params: &["inputs"],
         call: |a, heap| {
@@ -2541,6 +2584,24 @@ pub(crate) static INPUTS: &[Op] = &[
                 heap,
                 dsl("inputs.patch_positions", || inputs.patch_positions())?,
             )
+        },
+    },
+    Op {
+        module: "inputs",
+        name: "patch_places",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.patch_places", || inputs.patch_places())?)
+        },
+    },
+    Op {
+        module: "inputs",
+        name: "run_segments",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.run_segments", || inputs.run_segments())?)
         },
     },
     Op {
@@ -2626,6 +2687,19 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "group_indptr_at",
+        params: &["inputs", "grid"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            let grid: Value = a.next()?;
+            result(
+                heap,
+                dsl("inputs.group_indptr_at", || inputs.group_indptr_at(&grid))?,
+            )
+        },
+    },
+    Op {
+        module: "inputs",
         name: "lane_indptr",
         params: &["inputs"],
         call: |a, heap| {
@@ -2652,25 +2726,6 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.grid", || inputs.grid())?)
-        },
-    },
-    Op {
-        module: "inputs",
-        name: "input",
-        params: &["inputs", "name", "dtype", "axis", "width", "rows"],
-        call: |a, heap| {
-            let inputs: Input = a.next()?;
-            let name: String = a.next()?;
-            let dtype: Dtype = a.next()?;
-            let axis: poem_ir::InputAxis = a.next()?;
-            let width: u32 = a.next()?;
-            let rows: Option<poem_ir::RowCount> = a.next()?;
-            result(
-                heap,
-                dsl("inputs.input", || {
-                    inputs.input(&name, dtype, axis, width, rows)
-                })?,
-            )
         },
     },
     Op {

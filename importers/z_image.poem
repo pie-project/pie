@@ -2,6 +2,8 @@
 # makes: a diffusers pipeline (`dit.`, `te.`, `vae.`), or, for a model of the
 # transformer alone, a bare transformer. Each weight is read under its
 # canonical name, the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   turbo  Tongyi-MAI/Z-Image-Turbo@f332072a
 
 load("./lib/codec.poem", "told")
 load("../models/z_image.poem", "config")

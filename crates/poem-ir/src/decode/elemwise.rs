@@ -1090,8 +1090,7 @@ pub struct ResBlendMatch {
 }
 
 /// Decodes a pure-math `res_blend` prefix for any candidate count `N = blocks.len() + 1 >= 1`.
-#[must_use]
-pub fn decode_res_blend_prefix(nodes: &[crate::Node]) -> Option<(usize, ResBlendMatch)> {
+fn decode_res_blend_prefix(nodes: &[crate::Node]) -> Option<(usize, ResBlendMatch)> {
     use crate::Operation;
     if nodes.len() < 19 {
         return None;

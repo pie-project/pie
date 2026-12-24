@@ -15,6 +15,8 @@ pub mod seat;
 pub mod sizing;
 pub mod source;
 pub mod ssm;
+pub mod ssm_slots;
+pub mod ssm_walk;
 pub mod stored;
 pub mod synth;
 pub mod tally;

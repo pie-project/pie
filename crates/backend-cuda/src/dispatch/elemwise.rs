@@ -1014,6 +1014,7 @@ impl Run<'_> {
                         RopeForm::Neox => 1u32,
                         RopeForm::Split => 2u32,
                         RopeForm::SplitLadder => 3u32,
+                        RopeForm::InterleavedTiled => 4u32,
                     };
                     if self.try_elemwise_primitive(
                         "elemwise.rope_axes",
@@ -1050,6 +1051,11 @@ impl Run<'_> {
                             RopeForm::Neox => elemwise::rope::RopeForm::Neox,
                             RopeForm::Split => elemwise::rope::RopeForm::Split,
                             RopeForm::SplitLadder => elemwise::rope::RopeForm::SplitLadder,
+                            RopeForm::InterleavedTiled => {
+                                return Err(crate::kernels_cuda::Error::Unsupported {
+                                    op: "elemwise.rope_axes",
+                                });
+                            }
                         },
                         *rotary_dim,
                         *head_dim,

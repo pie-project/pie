@@ -14,7 +14,9 @@ use crate::store::kv::{Facts, Geometry, Paging, SpaceFacts};
 
 const GRANT_INT_BYTES: u64 = 1 << 20;
 
-const GRANT_FLOAT_BYTES: u64 = 64 << 20;
+/// The least float room of a latent plan, whose bound
+/// ([`latent_float_bytes`]) counts one launch shape alone.
+const LATENT_FLOAT_BYTES: u64 = 64 << 20;
 
 /// The most float workspace a captured prefill plan reading `facts` asks
 /// over `shapes`, each a body's (rows, lanes) carve: each shape's ask is
@@ -23,8 +25,8 @@ const GRANT_FLOAT_BYTES: u64 = 64 << 20;
 /// lane's rows, and a split shows only below half the grid in tiles, so the
 /// widest rung over the most lanes can ask less than a middle rung over
 /// fewer (on an L40S a 512-row rung of Qwen3-0.6B splits over 256 lanes on
-/// 128-row tiles, 132 MiB of partials, half that over 128 lanes, and over
-/// 512 lanes its 16-row tiles run unsplit and ask nothing).
+/// 128-row tiles, and over 512 lanes its 16-row tiles run unsplit and ask
+/// nothing).
 fn prefill_float_bytes(
     facts: &SpaceFacts,
     page_size: u32,
@@ -63,11 +65,14 @@ fn prefill_float_bytes(
     Ok((most as u64).next_multiple_of(ALIGN) + 2 * ALIGN)
 }
 
-/// A floor on the decode room, well past what the decode grid uses: the token
-/// budget is fitted against it (`serve::load`), and the later state-slot fit
-/// does not follow a smaller room.
-fn graph_float_bytes(facts: &SpaceFacts, sms: u32) -> u64 {
-    let padded = u64::from(2 * sms.max(1)) / u64::from(facts.kv_heads.max(1)).max(1);
+/// The most an eager plan's split asks, and well past what the decode grid
+/// uses: a split plan's work items never pass the grid's share of a key head,
+/// each a tile of rows across the query heads. The token budget is fitted
+/// against it (`serve::load`), and the later state-slot fit does not follow a
+/// smaller room.
+fn graph_float_bytes(facts: &SpaceFacts, sms: u32, ctas_per_sm: u32) -> u64 {
+    let grid = u64::from(ctas_per_sm.max(2)) * u64::from(sms.max(1));
+    let padded = (grid / u64::from(facts.kv_heads.max(1))).max(1);
     let tile = if facts.head_dim >= 256 { 64 } else { 128 };
     let heads = u64::from(facts.q_heads);
     let v = heads * padded * tile * u64::from(facts.head_dim) * 4;
@@ -146,11 +151,15 @@ fn plan_floats(
             seat.map(|seat| {
                 Ok(match seat.kind {
                     StructKind::AttnPlan => prefill(seat.reading, seat.rows_a_lane)?
-                        .max(graph_float_bytes(&seat.reading, device.num_sm))
+                        .max(graph_float_bytes(
+                            &seat.reading,
+                            device.num_sm,
+                            toggles.prefill_ctas_per_sm,
+                        ))
                         .max(decode_float_bytes(&seat.reading, budget.max_lanes)),
-                    StructKind::MlaPlan => latent_float_bytes(seat.reading.head_dim, device.num_sm),
-                }
-                .max(GRANT_FLOAT_BYTES))
+                    StructKind::MlaPlan => latent_float_bytes(seat.reading.head_dim, device.num_sm)
+                        .max(LATENT_FLOAT_BYTES),
+                })
             })
             .transpose()
         })
@@ -187,6 +196,48 @@ pub fn attention_workspace_bytes(
     Ok(per_stream
         .values()
         .fold(own, |sum, floats| sum.saturating_add(*floats)))
+}
+
+/// What the widest score table of `trace`'s sparse indices comes to for a
+/// fire of `rows` rows at `context`: a kernel ranking a row's keys lays a
+/// score for each the context holds, for every row of the fire at once, and
+/// the tables of a stream's indices share one slab. At a long context it is
+/// a fire's largest scratch by far (4 MiB a row at 1M tokens), so the fire
+/// top is weighed against it.
+#[must_use]
+pub fn index_scores_bytes(trace: &poem_ir::Trace, rows: u32, context: u32) -> u64 {
+    trace
+        .nodes
+        .iter()
+        .filter_map(|node| match node.op {
+            poem_ir::Operation::Attn(poem_ir::Attn::IndexTopk {
+                heads,
+                ratio,
+                score,
+                ..
+            }) => Some(score_table_bytes(score, heads, ratio, rows, context)),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// One index's score table: a score a block of `ratio` keys, each head's
+/// own where the heads rank apart. ROCm's kernel lays one a key.
+fn score_table_bytes(
+    score: poem_ir::IndexScore,
+    heads: u32,
+    ratio: u32,
+    rows: u32,
+    context: u32,
+) -> u64 {
+    let blocks = u64::from(context.div_ceil(ratio.max(1)));
+    let scores = match score {
+        poem_ir::IndexScore::BlockMax => blocks * u64::from(heads),
+        _ if cfg!(feature = "rocm") => u64::from(context),
+        _ => blocks,
+    };
+    u64::from(rows) * scores * size_of::<f32>() as u64
 }
 
 const ALIGN: u64 = 256;
@@ -299,6 +350,8 @@ struct RsAt {
 }
 
 const AXES: u64 = 3;
+/// A patch row's place: `(row, col, rows, cols)`.
+const PLACE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSeat {
@@ -315,6 +368,8 @@ struct PatchAt {
     routes: u64,
     positions: u64,
     grids: u64,
+    places: u64,
+    runs: u64,
     seat: PatchSeat,
 }
 
@@ -325,6 +380,8 @@ pub struct PatchHandles {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    pub places: Tensor,
+    pub runs: Tensor,
 }
 
 pub use poem_exec::feeds::Seat;
@@ -1001,6 +1058,8 @@ pub struct Inputs {
     mrope_bytes: u64,
     marks: Option<u64>,
     marks_bytes: u64,
+    ends: Option<u64>,
+    ends_bytes: u64,
     seats: Vec<SeatAt>,
     lane_of_row: u64,
     group_of_lane: u64,
@@ -1208,6 +1267,7 @@ impl Inputs {
         patch: Option<PatchSeat>,
         mrope: bool,
         marks: bool,
+        ends: bool,
         seats: &[Seat],
         selections: usize,
         masked: bool,
@@ -1412,10 +1472,13 @@ impl Inputs {
             routes: take(seat.rows * 4),
             positions: take(seat.rows * AXES * 4),
             grids: take(seat.images * AXES * 4),
+            places: take(seat.rows * PLACE * 4),
+            runs: take((seat.images + 1) * 4),
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
         let marks = marks.then(|| take(rows * 4));
+        let ends = ends.then(|| take(rows * 4));
         let runs = runs.max(1);
         let floats_of = plan_floats(
             budget,
@@ -1507,6 +1570,8 @@ impl Inputs {
             mrope_bytes: if mrope.is_some() { rows * AXES * 4 } else { 0 },
             marks,
             marks_bytes: if marks.is_some() { rows * 4 } else { 0 },
+            ends,
+            ends_bytes: if ends.is_some() { rows * 4 } else { 0 },
             seats,
             lane_of_row,
             group_of_lane,
@@ -2016,6 +2081,7 @@ impl Inputs {
         self.seats.iter().map(|at| at.seat).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_patches(
         &mut self,
         stream: *mut core::ffi::c_void,
@@ -2024,6 +2090,8 @@ impl Inputs {
         routes: &[i32],
         positions: &[i32],
         grids: &[i32],
+        places: &[i32],
+        runs: &[i32],
     ) -> Result<PatchHandles> {
         let Some(at) = self.patch else {
             return Err(crate::error::Fault::Ceiling {
@@ -2038,6 +2106,8 @@ impl Inputs {
             (routes.len() as u64 * 4, at.seat.rows * 4),
             (positions.len() as u64 * 4, at.seat.rows * AXES * 4),
             (grids.len() as u64 * 4, at.seat.images * AXES * 4),
+            (places.len() as u64 * 4, at.seat.rows * PLACE * 4),
+            (runs.len() as u64 * 4, (at.seat.images + 1) * 4),
         ];
         for (need, have) in owed {
             if need > have {
@@ -2055,6 +2125,8 @@ impl Inputs {
         self.store
             .stage(stream, at.positions, bytes_of(positions))?;
         self.store.stage(stream, at.grids, bytes_of(grids))?;
+        self.store.stage(stream, at.places, bytes_of(places))?;
+        self.store.stage(stream, at.runs, bytes_of(runs))?;
         let rows = (payload.len() as u64)
             .checked_div(at.seat.row_bytes)
             .unwrap_or(0) as u32;
@@ -2077,6 +2149,13 @@ impl Inputs {
                 AXES as u32,
                 Dtype::I32,
             ),
+            places: Tensor::new(
+                base + at.places,
+                (places.len() / PLACE as usize) as u32,
+                PLACE as u32,
+                Dtype::I32,
+            ),
+            runs: i32s(base + at.runs, runs.len() as u32),
         })
     }
 
@@ -2109,6 +2188,26 @@ impl Inputs {
             AXES as u32,
             Dtype::I32,
         ))
+    }
+
+    /// Each token row's last key (`inputs.picture_ends()`), `[rows]` i32.
+    pub fn stage_picture_ends(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        ends: &[i32],
+    ) -> Result<Tensor> {
+        let need = ends.len() as u64 * 4;
+        let have = self.ends_bytes;
+        let Some(at) = self.ends.filter(|_| need <= have) else {
+            return Err(crate::error::Fault::Ceiling {
+                what: "bytes of the picture ends this load reserved",
+                need,
+                have,
+            });
+        };
+        let base = self.store.ptr();
+        self.store.stage(stream, at, bytes_of(ends))?;
+        Ok(Tensor::new(base + at, ends.len() as u32, 1, Dtype::I32))
     }
 
     /// Each token row's image mark (`inputs.image_marks()`), `[rows]` i32.
@@ -2591,6 +2690,98 @@ mod rows_fit_tests {
     }
 }
 
+#[cfg(all(test, not(feature = "rocm")))]
+mod plan_floats_tests {
+    use super::{Budget, Device, Facts, SpaceFacts, Toggles, plan_floats};
+    use crate::kernels_cuda::attn::plan::{Live, prefill};
+    use crate::store::kv::ScheduleFacts;
+
+    /// What a plan is granted holds every eager split of its fires, with no
+    /// floor beside it: a floor a stream would charge a program for each
+    /// stream its attention forks onto.
+    #[test]
+    fn a_grant_holds_every_eager_split() {
+        let device = Device {
+            num_sm: 84,
+            ..Device::L40S
+        };
+        for (q_heads, kv_heads, head_dim, window) in [
+            (8, 4, 256, Some(1024)),
+            (16, 8, 128, None),
+            (32, 32, 128, None),
+            (8, 1, 256, None),
+        ] {
+            for ctas in [1, 2, 8] {
+                let toggles = Toggles {
+                    prefill_ctas_per_sm: ctas,
+                    ..Toggles::default()
+                };
+                let reading = SpaceFacts {
+                    head_dim,
+                    kv_heads,
+                    q_heads,
+                    window,
+                };
+                let facts = Facts {
+                    rows: Vec::new(),
+                    plans: vec![Some(ScheduleFacts {
+                        kind: poem_ir::StructKind::AttnPlan,
+                        reading,
+                        rows_a_lane: false,
+                    })],
+                };
+                let budget = Budget::new(64, 2048);
+                let granted = plan_floats(&budget, 64, 16, &facts, &device, toggles)
+                    .expect("a grant")[0]
+                    .expect("the plan's");
+                for lanes in [1u32, 2, 7, 64] {
+                    for rows in [1u32, 15, 32] {
+                        for pages in [1i32, 64, 8192] {
+                            let table = |each: i32| -> Vec<i32> {
+                                (0..=lanes as i32).map(|at| at * each).collect()
+                            };
+                            let (rows_at, pages_at) = (table(rows as i32), table(pages));
+                            let asked = prefill::plan(
+                                "attn.plan_prefill",
+                                &prefill::Request {
+                                    qo_indptr: &rows_at,
+                                    kv_indptr: &pages_at,
+                                    total_num_rows: rows * lanes,
+                                    batch_size: lanes,
+                                    lane_offset: 0,
+                                    live: Live {
+                                        requests: lanes,
+                                        lane_offset: 0,
+                                        row_offset: 0,
+                                        rows: rows * lanes,
+                                    },
+                                    num_qo_heads: q_heads,
+                                    num_kv_heads: kv_heads,
+                                    head_dim,
+                                    page_size: 16,
+                                    enable_cuda_graph: false,
+                                    window_left: window.map(|w| w - 1),
+                                    ctas_per_sm: ctas,
+                                },
+                                &device,
+                                usize::MAX,
+                                usize::MAX,
+                            )
+                            .expect("a plan")
+                            .float_bytes as u64;
+                            assert!(
+                                asked <= granted,
+                                "{q_heads}/{kv_heads}x{head_dim}, {ctas} a unit, {rows} rows x \
+                                 {lanes} lanes over {pages} pages: {asked} of {granted}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod claim_tests {
     use super::Free;
@@ -2690,5 +2881,22 @@ mod mask_seat_tests {
             MaskSeat::of(Some(1 << 16), 4096, 8, context, 16).rows(context),
             16
         );
+    }
+}
+
+#[cfg(test)]
+mod index_scores_tests {
+    use super::score_table_bytes;
+    use poem_ir::IndexScore;
+
+    /// A sparse-attention model declaring a 1M-token context: its 4096-row
+    /// fires rank over 16 GiB of scores, half of a 32 GB card.
+    #[test]
+    fn a_fires_scores_grow_with_the_context_it_ranks_over() {
+        let table =
+            |score, heads, ratio, rows| score_table_bytes(score, heads, ratio, rows, 1 << 20);
+        assert_eq!(table(IndexScore::Pooled, 32, 1, 4096), 16 << 30);
+        assert_eq!(table(IndexScore::Pooled, 32, 1, 1024), 4 << 30);
+        assert_eq!(table(IndexScore::BlockMax, 4, 128, 1024), 128 << 20);
     }
 }

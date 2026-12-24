@@ -61,7 +61,7 @@ fn resolve_artifact_and_deployment(
     weights: &Path,
     arch: Option<&str>,
     args: &[String],
-) -> Result<(PathBuf, String)> {
+) -> Result<(PathBuf, runtime::catalog::Deployment)> {
     let arch = arch
         .map(|file| {
             runtime::arch::parse_args(args)
@@ -83,7 +83,7 @@ fn resolve_artifact_and_deployment(
             artifact.display()
         )
     })?;
-    let deployment = tune::served_as(&artifact, &arch, "cuda").map_err(|why| anyhow!("{why}"))?;
+    let deployment = tune::served(&artifact, &arch, "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 
@@ -132,6 +132,7 @@ pub fn run(
 
     let (artifact, deployment) =
         resolve_artifact_and_deployment(&args.weights, args.arch.as_deref(), &args.args)?;
+    let named = deployment.to_string();
 
     let cfg_profile = cfg_doc
         .as_ref()
@@ -192,14 +193,14 @@ pub fn run(
                 "{}",
                 serde_json::json!({
                     "ok": true,
-                    "deployment": deployment,
+                    "deployment": named,
                     "steps": steps.len(),
                     "out": out_path.display().to_string(),
                 })
             );
         } else {
             println!(
-                "✓ wrote {} teacher-forced steps ({deployment}) to {}",
+                "✓ wrote {} teacher-forced steps ({named}) to {}",
                 steps.len(),
                 out_path.display()
             );

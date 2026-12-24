@@ -4,6 +4,12 @@
 # one), ModelOpt's NVFP4 and FP8, Qwen3-Next's fused GDN projections, and
 # llama.cpp's GGUF. Each weight is
 # read under its canonical name, the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   d0p8b           Qwen/Qwen3.5-0.8B@2fc06364
+#   d4b             Qwen/Qwen3.5-4B@851bf6e8
+#   3p8_27b         Qwen/Qwen3.8-27B@37561816
+#   next_80b_a3b    Qwen/Qwen3-Next-80B-A3B-Instruct@9c7f2fbe
+#   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
 load("./lib/codec.poem", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed", "told")

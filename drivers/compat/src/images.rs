@@ -1,15 +1,20 @@
-//! OpenAI's `/v1/images/generations`: a prompt in, `n` pictures out as
-//! base64 PNGs (`b64_json`).
+//! `/v1/images/generations` and `/v1/images/edits`: a prompt in,
+//! and the pictures it edits, `n` pictures out as base64 PNGs (`b64_json`).
 //!
-//! Beyond OpenAI's fields a request may name the sampler's `seed` (0 by
-//! default; picture `i` is seeded `seed + i`), its `steps` and `guidance`,
-//! and `trace: true`, which returns what the sampler handed the host.
-//! `response_format: "url"` is refused: nothing here hosts a file.
+//! An edit's pictures are its references: the files of its form (`image[]`,
+//! or `image`), or, in a JSON body, `images`, each `{"image_url": ...}`, a
+//! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
+//! refused: nothing here repaints a region. Beyond the API's own fields a request
+//! may name the sampler's `seed` (0 by default; picture `i` is seeded
+//! `seed + i`), its `steps` and `guidance`, and `trace: true`, which returns
+//! what the sampler handed the host. `response_format: "url"` is refused:
+//! nothing here hosts a file.
 
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
-use crate::image::to_base64;
+use crate::image::{Picture, to_base64};
+use crate::multipart::{Form, Part, Source};
 
 /// The most pictures one request makes, as OpenAI's DALL·E 2 allows.
 pub const MAX_IMAGES: u32 = 10;
@@ -26,6 +31,19 @@ pub struct ImageRequest {
     pub steps: Option<u32>,
     pub guidance: Option<f32>,
     pub trace: bool,
+    /// Whether the request names its `size` (`auto` names none).
+    pub sized: bool,
+    /// The pictures it edits, in order.
+    pub references: Vec<Reference>,
+}
+
+/// A picture a request edits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reference {
+    /// Named in its JSON: bytes, or a URL to fetch.
+    Picture(Picture),
+    /// A file of its form, where its bytes sit in the body.
+    Part(Part),
 }
 
 fn invalid(message: impl Into<String>, param: &str) -> ApiError {
@@ -66,11 +84,42 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     if !(1..=MAX_IMAGES).contains(&n) {
         return Err(invalid(format!("`n` must be 1 to {MAX_IMAGES}"), "n"));
     }
+    let sized = !matches!(body.get("size"), None | Some(Value::Null))
+        && body.get("size").and_then(Value::as_str) != Some("auto");
     let (width, height) = match body.get("size") {
         None | Some(Value::Null) => DEFAULT_SIZE,
         Some(Value::String(s)) => size(s)
             .ok_or_else(|| invalid(format!("`size` is `WIDTHxHEIGHT`, not `{s}`"), "size"))?,
         Some(_) => return Err(invalid("`size` must be a string", "size")),
+    };
+    if !matches!(body.get("mask"), None | Some(Value::Null)) {
+        return Err(invalid(
+            "a `mask` is not served: the pictures are references the prompt edits",
+            "mask",
+        ));
+    }
+    let references = match body.get("images") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(images)) => images
+            .iter()
+            .map(|image| {
+                let url = match image.get("image_url") {
+                    Some(Value::String(url)) => Some(url.as_str()),
+                    Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+                    _ => None,
+                };
+                let url = url.ok_or_else(|| {
+                    invalid(
+                        "each of `images` is `{\"image_url\": ...}`, a `data:` or http(s) URL",
+                        "images",
+                    )
+                })?;
+                crate::image::url(url)
+                    .map(Reference::Picture)
+                    .map_err(|why| invalid(why, "images"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(invalid("`images` must be an array", "images")),
     };
     match body.get("response_format").and_then(Value::as_str) {
         None | Some("b64_json") => {}
@@ -118,7 +167,59 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         steps: uint(body, "steps")?,
         guidance,
         trace,
+        sized,
+        references,
     })
+}
+
+/// The form fields read as numbers, as a JSON body states them.
+const NUMBERS: [&str; 4] = ["n", "seed", "steps", "guidance"];
+
+/// An edit sent as `multipart/form-data` of `content_type`: its text fields
+/// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
+/// boolean), its files `image[]` (or `image`) its references, in order.
+pub fn parse_form<S: Source + ?Sized>(
+    content_type: &str,
+    body: &S,
+) -> Result<ImageRequest, ApiError> {
+    let form = Form::parse(content_type, body)?;
+    let mut fields = Map::new();
+    let mut references = Vec::new();
+    for part in &form.parts {
+        match part.name.as_str() {
+            "image" | "image[]" => {
+                if part.len == 0 {
+                    return Err(invalid("an `image` of the form is empty", "image"));
+                }
+                references.push(Reference::Part(part.clone()));
+            }
+            "mask" => {
+                return Err(invalid(
+                    "a `mask` is not served: the pictures are references the prompt edits",
+                    "mask",
+                ));
+            }
+            name => {
+                let text = form.text_of(part)?;
+                let text = text.trim();
+                let value = match name {
+                    _ if NUMBERS.contains(&name) => text
+                        .parse::<serde_json::Number>()
+                        .map_or_else(|_| Value::String(text.into()), Value::Number),
+                    "trace" => match text {
+                        "true" => Value::Bool(true),
+                        "false" => Value::Bool(false),
+                        other => Value::String(other.into()),
+                    },
+                    _ => Value::String(text.into()),
+                };
+                fields.insert(name.into(), value);
+            }
+        }
+    }
+    let mut req = parse(&Value::Object(fields))?;
+    req.references = references;
+    Ok(req)
 }
 
 /// A 400 for a request that names no `steps`, of a model that states no count
@@ -135,13 +236,13 @@ pub fn steps_required() -> ApiError {
 /// this deployment carries (`max`, `model.max-pass-rows()`), or more in one
 /// lane than a lane's seat holds (`seat`, `model.max-sequence-tokens()`; 0:
 /// unbounded), naming the figures: a request too large for the deployment,
-/// not a server fault.
+/// not a server fault. (Its driver names the size that is drawn.)
 pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiError> {
     if total > max {
         return Err(invalid(
             format!(
                 "this `size` denoises {total} rows in one pass; this deployment carries at \
-                 most {max}: ask for a smaller `size`"
+                 most {max}"
             ),
             "size",
         ));
@@ -150,7 +251,7 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
         return Err(invalid(
             format!(
                 "this `size` denoises {widest} rows in one picture; a sequence of this \
-                 deployment holds at most {seat}: ask for a smaller `size`"
+                 deployment holds at most {seat}"
             ),
             "size",
         ));
@@ -158,13 +259,120 @@ pub fn rows_fit(total: u32, widest: u32, max: u32, seat: u32) -> Result<(), ApiE
     Ok(())
 }
 
-/// The reply: each PNG as `b64_json`, and the trace where one was asked for.
-pub fn body(created: u64, pngs: &[Vec<u8>], trace: Option<Value>) -> String {
+/// A 400 for a pass one group of which (a prompt's lanes: its latent and
+/// the references read beside it) binds more pictures or clips than one
+/// fire of this deployment carries (`most`, `model.max-pass-clips()`; 0:
+/// unbounded), naming both: its driver fires a request's groups apart past
+/// the seat, so only a group alone past it is refused.
+pub fn clips_fit(clips: u32, most: u32) -> Result<(), ApiError> {
+    if most > 0 && clips > most {
+        return Err(ApiError::openai(
+            format!(
+                "this request denoises {clips} pictures or clips at once (its output and the \
+                 references read beside it); this deployment carries at most {most} in one \
+                 pass: a larger memory budget serves it, as do fewer references where it has any"
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// The largest picture a model's meta states (`largest`): its latents, its
+/// pixels, the source stating it, and whether its release's code refuses a
+/// larger one (`enforced`) or it is its makers' word, past which a
+/// deployment serves what its rows hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Largest<'a> {
+    pub latents: u32,
+    pub pixels: u64,
+    pub source: &'a str,
+    pub enforced: bool,
+}
+
+/// A 400 for a size whose `voxels` latents a lane are past the `most` the
+/// model's `reading` reads a lane (its `latents` input's `most`), naming
+/// both: a request too large for the model, not a server fault (its driver
+/// names the size that is drawn). `largest` is the largest picture its meta
+/// states: the model's own bound where its release's code refuses past it,
+/// else this deployment's seat is.
+pub fn voxels_fit(
+    reading: &str,
+    voxels: u32,
+    most: u32,
+    largest: Option<Largest<'_>>,
+) -> Result<(), ApiError> {
+    if voxels <= most {
+        return Ok(());
+    }
+    let bound = match largest {
+        // The deployment seats less than the release documents: the room
+        // its card leaves past the model's token top.
+        Some(Largest {
+            latents,
+            pixels,
+            source,
+            enforced,
+        }) if most < latents => format!(
+            "this deployment's `{reading}` seats at most {most}, what its card's room leaves \
+             past the model's token top (the {} {latents}, a picture of {}: {source})",
+            if enforced {
+                "release documents"
+            } else {
+                "makers state"
+            },
+            picture(pixels)
+        ),
+        // Its makers' largest refuses nothing: what this deployment lays
+        // a lane for does.
+        Some(Largest {
+            latents,
+            pixels,
+            source,
+            enforced: false,
+        }) => format!(
+            "this deployment's `{reading}` seats at most {most}, what it lays a lane for (its \
+             makers state {latents}, a picture of {}: {source}; its release refuses none \
+             larger)",
+            picture(pixels)
+        ),
+        Some(Largest { source, .. }) => format!(
+            "this model's `{reading}` reads at most {most} (its largest picture, as {source} \
+             states it)"
+        ),
+        None => format!("this model's `{reading}` reads at most {most}"),
+    };
+    Err(invalid(
+        format!("this `size` is {voxels} latents a picture; {bound}"),
+        "size",
+    ))
+}
+
+/// `pixels` as a picture's size: its side where it is a square's, else
+/// its megapixels.
+fn picture(pixels: u64) -> String {
+    let side = pixels.isqrt();
+    if side * side == pixels {
+        format!("{side}x{side} pixels")
+    } else {
+        format!("{:.1} megapixels", pixels as f64 / 1e6)
+    }
+}
+
+/// The reply: each PNG as `b64_json`, the `size` drawn (`WIDTHxHEIGHT`: the
+/// request's, or what a request naming none is drawn at), and the trace
+/// where one was asked for.
+pub fn body(
+    created: u64,
+    pngs: &[Vec<u8>],
+    (width, height): (u32, u32),
+    trace: Option<Value>,
+) -> String {
     let data: Vec<Value> = pngs
         .iter()
         .map(|png| json!({"b64_json": to_base64(png)}))
         .collect();
-    let mut reply = json!({"created": created, "data": data});
+    let mut reply = json!({"created": created, "data": data, "size": format!("{width}x{height}")});
     if let Some(trace) = trace {
         reply["trace"] = trace;
     }
@@ -192,6 +400,76 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_past_the_latents_a_reading_reads_is_refused_naming_both() {
+        assert_eq!(voxels_fit("denoise", 16384, 16384, None), Ok(()));
+        let message = |refused: Result<(), ApiError>| {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.status, 400);
+            assert_eq!(refused.body["error"]["param"], "size");
+            refused.body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        // past the release's own bound: it names the release's source
+        let largest = |enforced| {
+            Some(Largest {
+                latents: 16384,
+                pixels: 1048576,
+                source: "the card",
+                enforced,
+            })
+        };
+        let release = message(voxels_fit("vae.decode", 16641, 16384, largest(true)));
+        assert!(
+            [
+                "16641",
+                "16384",
+                "vae.decode",
+                "the card",
+                "largest picture"
+            ]
+            .iter()
+            .all(|f| release.contains(f)),
+            "{release}"
+        );
+        // past what this deployment seats, under the release's: it names
+        // both, the deployment's room first
+        let seated = message(voxels_fit("vae.decode", 9000, 8192, largest(true)));
+        assert!(
+            [
+                "9000",
+                "8192",
+                "16384",
+                "1024x1024 pixels",
+                "the card",
+                "this deployment",
+                "token top"
+            ]
+            .iter()
+            .all(|f| seated.contains(f)),
+            "{seated}"
+        );
+        // past its makers' largest, which its release does not refuse: the
+        // deployment's seat bounds it, named as its, not the model's
+        let sized = message(voxels_fit("denoise", 25600, 16384, largest(false)));
+        assert!(
+            [
+                "25600",
+                "16384",
+                "this deployment",
+                "makers state",
+                "1024x1024 pixels",
+                "refuses none larger"
+            ]
+            .iter()
+            .all(|f| sized.contains(f)),
+            "{sized}"
+        );
+        assert!(!sized.contains("this model's"), "{sized}");
+    }
+
+    #[test]
     fn what_cannot_be_served_is_refused() {
         let param = |body: Value| parse(&body).unwrap_err().body["error"]["param"].clone();
         assert_eq!(param(json!({})), "prompt");
@@ -207,5 +485,61 @@ mod tests {
             "output_format"
         );
         assert_eq!(param(json!({"prompt": "x", "trace": 1})), "trace");
+        assert_eq!(
+            param(json!({"prompt": "x", "images": [{"file_id": "f"}]})),
+            "images"
+        );
+        assert_eq!(
+            param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
+            "mask"
+        );
+    }
+
+    #[test]
+    fn an_edit_reads_its_pictures_from_json_or_its_form() {
+        let req = parse(&json!({
+            "prompt": "make it red",
+            "images": [{"image_url": "data:image/png;base64,AAEC"}, {"image_url": "https://x/y.png"}],
+        }))
+        .unwrap();
+        assert!(!req.sized);
+        assert_eq!(
+            req.references,
+            [
+                Reference::Picture(Picture::Bytes(vec![0, 1, 2])),
+                Reference::Picture(Picture::Remote("https://x/y.png".into())),
+            ]
+        );
+
+        let form = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nmake it red\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n512x384\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"seed\"\r\n\r\n7\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\n",
+            "Content-Type: image/png\r\n\r\nPNG1\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"b.png\"\r\n\r\nPNG22\r\n",
+            "--b--\r\n",
+        );
+        let req = parse_form("multipart/form-data; boundary=b", form.as_bytes()).unwrap();
+        assert_eq!(
+            (req.prompt.as_str(), req.width, req.height, req.seed),
+            ("make it red", 512, 384, 7)
+        );
+        assert!(req.sized);
+        let lens: Vec<u64> = (req.references.iter())
+            .map(|r| match r {
+                Reference::Part(part) => part.len,
+                Reference::Picture(_) => 0,
+            })
+            .collect();
+        assert_eq!(lens, [4, 5]);
+
+        let masked = concat!(
+            "--b\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"mask\"; filename=\"m.png\"\r\n\r\nM\r\n",
+            "--b--\r\n",
+        );
+        let refused = parse_form("multipart/form-data; boundary=b", masked.as_bytes()).unwrap_err();
+        assert_eq!(refused.body["error"]["param"], "mask");
     }
 }

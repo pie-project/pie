@@ -504,6 +504,11 @@ impl CohortScheduler {
         let idx = self.cohort_index_for_lane(pipeline);
         self.cohorts[idx].unpost(pipeline, fire);
     }
+
+    pub(crate) fn landed(&mut self, pipeline: ProcessId, fire: u64) {
+        let idx = self.cohort_index_for_lane(pipeline);
+        self.cohorts[idx].landed(pipeline, fire);
+    }
 }
 
 macro_rules! forward_all {
@@ -534,6 +539,7 @@ forward_all!(
     on_owner_waits(owner: ProcessId),
     on_owner_unblocked(owner: ProcessId),
     on_owner_away(owner: ProcessId),
+    on_guest_runs(owner: ProcessId),
     on_bind_enqueued(pid: Option<ProcessId>),
     on_bind_completed(pid: Option<ProcessId>),
 );
@@ -544,9 +550,14 @@ impl CohortScheduler {
         self.cohorts[idx].on_lane_park(lane, seq);
     }
 
-    pub(crate) fn on_lane_waits(&mut self, lane: ProcessId, completion: WorkItemCompletion) {
+    pub(crate) fn on_lane_waits(
+        &mut self,
+        lane: ProcessId,
+        completion: WorkItemCompletion,
+        suspended: bool,
+    ) {
         let idx = self.cohort_index_for_lane(lane);
-        self.cohorts[idx].on_lane_waits(lane, completion);
+        self.cohorts[idx].on_lane_waits(lane, completion, suspended);
     }
 
     pub(crate) fn on_frame_truncated(&mut self, lane: ProcessId, seq: u64, submitted: u32) {

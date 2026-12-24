@@ -59,12 +59,6 @@ pub enum GridRule {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimePad {
-    Zero,
-    Replicate,
-}
-
 /// A 3-d convolution's geometry; the weight is `[C_out, kt*kh*kw*C_in]`,
 /// tap-major (tap `(it*kh + ih)*kw + iw` outer, input channel inner).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +68,7 @@ pub struct Conv3d {
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [poem_ir::PadMode; 3],
 }
 
 impl Conv3d {

@@ -20,8 +20,8 @@ pub use descriptor::{
 };
 pub use fallback::{Serve, answers as fallback_answers, fragmentable, max_runs};
 pub use packing::{
-    GroupMask, GuestRows, LaneFacts, LaneMask, Packed, group_mask, group_of_lane, groups_of,
-    guest_rows, pack,
+    GroupMask, GuestRows, LaneFacts, LaneMask, Packed, PackingKey, group_mask, group_of_lane,
+    groups_of, guest_rows, pack,
 };
 pub use sink::{At, Cursor, EagerSink, EventId, Sink};
 pub use walk::{Filter, Phases, Regions, Units, walk, walk_phases, walk_regions};
@@ -147,6 +147,20 @@ pub enum Fault {
         at: u32,
         expected: u32,
     },
+    /// A clip whose extent a grid the lane's nodes read group bounds at
+    /// leaves a remainder of ([`crate::feeds::Feeds::check_clips`]).
+    IndivisibleClip {
+        lane: u32,
+        extent: [u32; 3],
+        down: [u32; 3],
+    },
+    /// A lane of a selection whose group bounds are read on voxel rows, its
+    /// clips not following its group's before it.
+    UnlaidSelection {
+        mask: u32,
+        value: u32,
+        lane: u32,
+    },
     MaskRows {
         lane: u32,
         stated: usize,
@@ -180,9 +194,28 @@ impl Fault {
             | Self::ClipGeometry { lane, .. }
             | Self::PatchGeometry { lane, .. }
             | Self::MaskRows { lane, .. }
-            | Self::MaskPatches { lane, .. } => Some(*lane),
+            | Self::MaskPatches { lane, .. }
+            | Self::IndivisibleClip { lane, .. } => Some(*lane),
             _ => None,
         }
+    }
+}
+
+impl Fault {
+    /// Whether the fault is a number its lane's request states that the
+    /// model cannot take (a clip or patch box its grid does not divide, a
+    /// mask past its rows): the request's own to change, where every other
+    /// lane fault is this load's.
+    #[must_use]
+    pub const fn requests_own(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipGeometry { .. }
+                | Self::PatchGeometry { .. }
+                | Self::MaskRows { .. }
+                | Self::MaskPatches { .. }
+                | Self::IndivisibleClip { .. }
+        )
     }
 }
 
@@ -307,6 +340,18 @@ impl fmt::Display for Fault {
                  run of the fire: a selected lane begins at row {at} where the previous one \
                  ended at {expected}, so their packed rectangle would overlap rows another \
                  class owns"
+            ),
+            Self::IndivisibleClip { lane, extent, down } => write!(
+                f,
+                "lane {lane}'s {}x{}x{} clip does not divide into the grid its model reads \
+                 group bounds at, each extent divided by {down:?}: ask for a size each of whose \
+                 extents those divide",
+                extent[0], extent[1], extent[2]
+            ),
+            Self::UnlaidSelection { mask, value, lane } => write!(
+                f,
+                "lane {lane}, selected by fact mask {mask:#x} = {value:#x}, is read as voxel rows \
+                 in its group's order, and its clips do not follow its group's before it"
             ),
             Self::NoPatchBucket { patches, top } => write!(
                 f,

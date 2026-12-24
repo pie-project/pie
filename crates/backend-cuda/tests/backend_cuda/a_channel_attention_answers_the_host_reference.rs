@@ -107,7 +107,9 @@ fn a_channel_attention_answers_the_host_reference() {
     let trace = trace_hybrid("channels", &Channels, Platform::Cuda);
     let want = host(&trace, &clips);
     let source = ztensor::Source::open(&container).expect("the container opens");
-    let contract = poem::import::Builder::new(&source, 1, Platform::Cuda).build();
+    let contract = poem::import::Builder::new(&source, 1, Platform::Cuda)
+        .build()
+        .expect("the contract builds");
     drop(source);
     let mut shell = Shell::load(Boot {
         voxels: Some(VoxelLadder::new(4 * 24 * 24, 4)),
@@ -133,6 +135,7 @@ fn a_channel_attention_answers_the_host_reference() {
             lane: 0,
             clips: std::slice::from_ref(clip),
             payload,
+            input: 0,
         }];
         let answered = shell.fire_voxels(&lanes, &fired).expect("the step fires");
         got.extend(answered.iter().flat_map(|(o, _)| o.clone()));

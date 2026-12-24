@@ -8,7 +8,7 @@
 # field in the model's state.
 
 load("../models/deepseek4.poem", "config")
-load("./lib/codec.poem", "mxfp4_widened", "read_expr", "read_tensor", landed = "land", "notes_leaf", "told")
+load("./lib/codec.poem", "cuts_experts", "mxfp4_widened", "read_cut", "read_expr", "read_ids", "read_tensor", landed = "land", "notes_leaf", "told")
 
 # How a DeepSeek-V4 checkpoint is read. V4.1-Flash: its per-expert release
 # layout, MLX's stacked one, or an artifact DSpark's head is overlaid onto.
@@ -48,9 +48,11 @@ def mxfp4_bank(b, w, parts):
     else:
         b.read_expr(w, concat(0, [src(part).transmute([1, rows, cols], encoding(w.dtype)) for part in parts]))
 
-def reader(b, part = None):
+def reader(b, part = None, cut = False):
     """`b`'s reads of a weight, of the part `part` where one is given: noted,
-    not read, while the reads are probed; skipped where the part is cut."""
+    not read, while the reads are probed; skipped where the part is cut.
+    Under `cut` (`cuts_experts`) its routers, biases and id tables are a
+    release's first experts'."""
 
     def probed(w, names, prefix = False):
         notes_leaf(b, w, names)
@@ -94,7 +96,13 @@ def reader(b, part = None):
     def expr(w, names, value):
         read_expr(b, w, names, value, part = part)
 
-    return struct(read = read, widened = widened, read_over = read_over, bank = bank, concat_rows = concat_rows, expr = expr)
+    def first(w, name):
+        read_cut(b, w, name, cut, part = part)
+
+    def ids(w, name, experts, router):
+        read_ids(b, w, name, experts, router, cut, part = part)
+
+    return struct(read = read, widened = widened, read_over = read_over, bank = bank, concat_rows = concat_rows, expr = expr, first = first, ids = ids)
 
 def owned(b):
     """Reads of the planes an artifact already holds: each weight as the
@@ -114,7 +122,7 @@ def owned(b):
         if all([leg in legs for leg in j.legs]):
             b.read_own(join([legs[leg] for leg in j.legs], j.name, axis = j.axis))
 
-    return struct(read = own, widened = own, read_over = own, bank = lambda w, names: own(w))
+    return struct(read = own, widened = own, read_over = own, bank = lambda w, names: own(w), first = own)
 
 # V4-Flash and V4-Pro.
 
@@ -274,12 +282,12 @@ def release_layer(rd, w, at):
         if ix.compressor != None:
             compressor_reads(rd, ix.compressor, n("attn.indexer.compressor"))
     f = w.mlp
-    rd.read(f.router, n("ffn.gate.weight"))
-    if f.tid2eid != None:
-        rd.read(f.tid2eid, n("ffn.gate.tid2eid"))
-    else:
-        rd.read(f.bias, n("ffn.gate.bias"))
     num_experts = f.down.shape[0]
+    rd.first(f.router, n("ffn.gate.weight"))
+    if f.tid2eid != None:
+        rd.ids(f.tid2eid, n("ffn.gate.tid2eid"), num_experts, n("ffn.gate.weight"))
+    else:
+        rd.first(f.bias, n("ffn.gate.bias"))
     expert = lambda e, leg: n("ffn.experts.{}.{}.weight".format(e, leg))
     rd.bank(f.gate_up.gate, [expert(e, "w1") for e in range(num_experts)])
     rd.bank(f.gate_up.up, [expert(e, "w3") for e in range(num_experts)])
@@ -288,8 +296,8 @@ def release_layer(rd, w, at):
     rd.read(f.shared.up, n("ffn.shared_experts.w3.weight"))
     rd.read(f.shared.down, n("ffn.shared_experts.w2.weight"))
 
-def release(b, s):
-    rd = reader(b)
+def release(b, s, cut):
+    rd = reader(b, cut = cut)
     rd.read(s.embed, "embed.weight")
     rd.read(s.head, "head.weight")
     rd.read(s.final_norm.w, "norm.weight")
@@ -298,7 +306,7 @@ def release(b, s):
         release_layer(rd, w, "layers.{}.".format(l))
     mtp = s.mtp
     if mtp != None:
-        hd = reader(b, "mtp")
+        hd = reader(b, "mtp", cut)
         hd.read(mtp.enorm.w, "mtp.0.enorm.weight")
         hd.read(mtp.hnorm.w, "mtp.0.hnorm.weight")
         hd.read(mtp.e_proj, "mtp.0.e_proj.weight")
@@ -317,12 +325,12 @@ def unsupported_gguf():
         extra = lambda b, s: fail("DeepSeek-V4's GGUF format is not supported; import it from the safetensors release"),
     )
 
-def flash_checkpoints(b, s):
+def flash_checkpoints(b, s, cut):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         # Its hyper-connections, whose head V4.1 drops: ESM-C's table is
         # `embed.weight` too.
-        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and has("hc_head_base"), extra = release),
+        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and has("hc_head_base"), extra = lambda b, s: release(b, s, cut)),
         checkpoint(
             "hf",
             told = told,
@@ -372,8 +380,8 @@ def v41_block(rd, w, n, mlx):
             rd.read(ix.k_norm.w, n("attn.indexer.k_norm.weight"))
 
     f = w.mlp
-    rd.read(f.router, n("ffn.gate.weight"))
-    rd.read(f.bias, n("ffn.gate.e_score_correction_bias" if mlx else "ffn.gate.bias"))
+    rd.first(f.router, n("ffn.gate.weight"))
+    rd.first(f.bias, n("ffn.gate.e_score_correction_bias" if mlx else "ffn.gate.bias"))
     num_experts = f.down.shape[0]
     expert = lambda e, leg: n("ffn.experts.{}.{}.weight".format(e, leg))
     if mlx:
@@ -396,10 +404,10 @@ def v41_block(rd, w, n, mlx):
         rd.read_over(e.q_weight, n("engram.q_weight"), lambda x: x.bias(-1.0))
         rd.read_over(e.k_weight, n("engram.k_weight"), lambda x: x.bias(-1.0))
 
-def read_v41(b, s, mlx, onto = False):
+def read_v41(b, s, mlx, cut, onto = False):
     # Onto an artifact, the trunk is the artifact's own and only the head
     # is read (from its overlay).
-    rd = owned(b) if onto else reader(b)
+    rd = owned(b) if onto else reader(b, cut = cut)
     rd.read(s.embed, "model.embed_tokens.weight" if mlx else "embed.weight")
     rd.read(s.head, "lm_head.weight" if mlx else "head.weight")
     rd.read(s.final_norm.w, "model.norm.weight" if mlx else "norm.weight")
@@ -420,7 +428,7 @@ def read_v41(b, s, mlx, onto = False):
     ds = s.dspark
     if ds != None and not mlx:
         mtp = "aux.mtp" if onto or (not has("mtp.0.main_proj.weight") and has("aux.mtp.0.main_proj.weight")) else "mtp"
-        hd = reader(b, "dspark")
+        hd = reader(b, "dspark", cut)
         hd.read(ds.main_proj, mtp + ".0.main_proj.weight")
         hd.read(ds.main_norm.w, mtp + ".0.main_norm.weight")
         for st_idx, w in enumerate(ds.stages):
@@ -430,24 +438,24 @@ def read_v41(b, s, mlx, onto = False):
         hd.read(ds.markov_embed, "{}.{}.markov_head.embed.weight".format(mtp, last))
         hd.read(ds.markov_head, "{}.{}.markov_head.head.weight".format(mtp, last))
 
-def v41_checkpoints(b, s):
+def v41_checkpoints(b, s, cut):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         # Its hyper-connections, without V4's head of them: ESM-C's table is
         # `embed.weight` too.
-        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and not has("hc_head_base"), extra = lambda b, s: read_v41(b, s, False)),
+        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and not has("hc_head_base"), extra = lambda b, s: read_v41(b, s, False, cut)),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
-            extra = lambda b, s: read_v41(b, s, True),
+            extra = lambda b, s: read_v41(b, s, True, cut),
         ),
         # An artifact with DSpark's head overlaid (`pie model import --aux`).
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("aux.mtp.0.main_proj.weight") and not has("embed.weight"),
-            extra = lambda b, s: read_v41(b, s, False, onto = True),
+            extra = lambda b, s: read_v41(b, s, False, cut, onto = True),
         ),
         unsupported_gguf(),
     ]
@@ -458,8 +466,8 @@ def stacked(w, names):
     """The bank `w` as its experts' planes `names`, each a row of it."""
     return lambda: concat(0, [src(name).transmute([1, w.shape[1], w.shape[2]], encoding(w.dtype)) for name in names])
 
-def huggingface(b, s):
-    rd = reader(b)
+def huggingface(b, s, cut):
+    rd = reader(b, cut = cut)
     rd.read(s.embed, "model.embed_tokens.weight")
     rd.read(s.final_norm.w, "model.norm.weight")
     for l, w in enumerate(s.layers):
@@ -484,20 +492,20 @@ def huggingface(b, s):
             rd.read(f.down, n("mlp.down_proj.weight"))
             continue
         num_experts = f.down.shape[0]
-        rd.read(f.router, n("mlp.gate.weight"))
-        rd.read(f.bias, n("mlp.gate.e_score_correction_bias"))
+        rd.first(f.router, n("mlp.gate.weight"))
+        rd.first(f.bias, n("mlp.gate.e_score_correction_bias"))
         for leg, half in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
             names = [n("mlp.experts.{}.{}.weight".format(e, half)) for e in range(num_experts)]
             rd.expr(leg, names, stacked(leg, names))
 
-def base_checkpoints(b, s):
+def base_checkpoints(b, s, cut):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.hc_attn_base"),
-            extra = huggingface,
+            extra = lambda b, s: huggingface(b, s, cut),
         ),
         unsupported_gguf(),
     ]
@@ -506,8 +514,9 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions, `config(**m.args).variant` which of the family's)."""
     variant = config(**m.args).variant
+    cut = cuts_experts(m)
     if variant == "v4_base":
-        return base_checkpoints(b, s)
+        return base_checkpoints(b, s, cut)
     if variant == "v41":
-        return v41_checkpoints(b, s)
-    return flash_checkpoints(b, s)
+        return v41_checkpoints(b, s, cut)
+    return flash_checkpoints(b, s, cut)

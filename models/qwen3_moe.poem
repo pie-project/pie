@@ -15,7 +15,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "attention", "rmsnorm")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # The dtypes a release keeps its planes at, its tables at the compute dtype
@@ -96,6 +96,7 @@ def qwen3_moe(c, experts = None):
         # Over the FP8 releases, e4m3 activations in 1x128 blocks; over an NVFP4
         # export's routed experts, NVFP4 ones, its attention's bf16.
         acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
+        meta = published(c),
     )
 
 def moe(layers, hidden, q_heads, kv_heads, experts, inter, theta):
@@ -122,11 +123,15 @@ SIZES = {
     "coder_480b_a35b": moe(62, 6144, 96, 8, 160, 2560, 10000000.0),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"235b_a22b": "qwen3", "235b_a22b_2507": "qwen3_instruct", "30b_a3b": "qwen3", "30b_a3b_2507": "qwen3_instruct", "coder_30b_a3b": "qwen3_coder", "coder_480b_a35b": "qwen3_coder"}
+
 def config(size = "30b_a3b", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides)
+    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "30b_a3b", layers = None, experts = None, **overrides):
     """Qwen 3 MoE of the size `size` names (`SIZES`), `layers` deep and

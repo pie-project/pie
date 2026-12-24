@@ -34,9 +34,29 @@ interface model {
 
     // The rows a lane binding an input carries: exactly `n`, or the fewest
     // multiple of `n` holding the guest's own; the guest zero-pads to them.
+    // `patches-plus`: a voxel input's clips' patches and `rows` rows after
+    // them, which the program makes; the guest binds the clip alone, of
+    // exactly `patches` patches where the model states them. `most`: at
+    // most `n` a lane, the most the model serves (a voxel input's clips'
+    // voxels, a row input's rows); more are refused by the input's name.
+    // `multiple-up-to`: both, the fewest multiple of `multiple` holding the
+    // guest's own, and at most `most` a lane.
     variant row-count {
         exact(u32),
         multiple(u32),
+        patches-plus(rows-past-patches),
+        most(u32),
+        multiple-up-to(multiple-up-to),
+    }
+
+    record multiple-up-to {
+        multiple: u32,
+        most: u32,
+    }
+
+    record rows-past-patches {
+        rows: u32,
+        patches: option<u32>,
     }
 
     // One input the model reads from its guest: `width` values of `dtype`
@@ -84,6 +104,9 @@ interface model {
     // The most rows one pass may bind, across all its lanes. Static.
     max-pass-rows: func() -> u32;
 
+    // The voxel clips one fire binds, 0 for no bound.
+    max-pass-clips: func() -> u32;
+
     // The most blocks (one token each) one picture's run may carry: the
     // engine's patch limit over a block's patches and, where no fire may
     // hold part of a picture, its widest fire. 0 when nothing bounds it.
@@ -100,7 +123,7 @@ interface model {
     kv-page-size: func() -> u32;
 
     // Tokens one sequence may hold before a fire growing it is refused:
-    // the engine's context in whole KV pages, the least across engines; 0
+    // the engine's context, the least across engines; 0
     // when no engine sets one.
     max-sequence-tokens: func() -> u32;
 

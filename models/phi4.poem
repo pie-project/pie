@@ -11,7 +11,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # Phi-4's: cl100k's byte-level BPE, padded with reserved tokens to its table.
 CL100K_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -102,6 +102,7 @@ def phi4(c):
         s,
         forward,
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes: Phi-4 14B (`microsoft/phi-4`), full RoPE and an untied head;
@@ -195,11 +196,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"14b": "phi4", "mini_3p8b": "phi4_mini"}
+
 def config(size = "14b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "14b", layers = None, kv_dtype = None, **overrides):
     """Phi-4 of the size `size` names (`SIZES`), `layers` deep where given

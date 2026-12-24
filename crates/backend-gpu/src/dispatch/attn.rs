@@ -408,13 +408,8 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
             } => {
-                let seg_frames = match segment {
-                    poem_ir::VoxelSegment::Clip => 0i32,
-                    poem_ir::VoxelSegment::Frames(n) => i32::try_from(*n).unwrap_or(i32::MAX),
-                };
                 let self_qkv = q == k && k == v;
-                if (matches!(segment, poem_ir::VoxelSegment::Clip)
-                    || matches!(segment, poem_ir::VoxelSegment::Frames(n) if *n > 0))
+                if let Some(seg_frames) = segment.code()
                     && self.try_attn_primitive(
                         "attn.voxel",
                         vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
@@ -446,14 +441,7 @@ impl<B: GpuApi> Run<'_, B> {
                     tk,
                     tv,
                     self.tensor(*grid),
-                    match segment {
-                        poem_ir::VoxelSegment::Clip => {
-                            crate::kernels_slang::attn::voxel::Segment::Clip
-                        }
-                        poem_ir::VoxelSegment::Frames(n) => {
-                            crate::kernels_slang::attn::voxel::Segment::Frames(*n)
-                        }
-                    },
+                    *segment,
                     *sm_scale,
                     self.tensor(*o),
                     self.grid_base(*grid, *q),
@@ -500,6 +488,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Ok(())
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 mask,
                 q,
@@ -522,6 +511,7 @@ impl<B: GpuApi> Run<'_, B> {
             ),
 
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -575,6 +565,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 mask,
                 q,
@@ -609,6 +600,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *o,
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,
@@ -775,6 +767,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 mask,
                 q,
@@ -804,6 +797,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Some(*lse),
             ),
             Attn::Paged {
+                ceiling: _,
                 ahead: None,
                 q,
                 plan,

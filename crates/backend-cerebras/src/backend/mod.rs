@@ -246,6 +246,7 @@ impl Engine for CerebrasEngine {
                 "this cerebras engine already has a model loaded".into(),
             ));
         }
+        engine::load::refuse_f16_compute("cerebras", &request.trace)?;
         crate::chip::calibrate().map_err(Error::Load)?;
         let LoadRequest {
             trace,
@@ -522,23 +523,22 @@ impl Engine for CerebrasEngine {
                     ring_pages.map_or(paging.pages_per_slot, |_| model_context / page_size.max(1)),
                     |(_, pages, _)| pages,
                 ),
-                // (whole pages: the runtime grants a sequence its last page whole)
                 max_context: wafer_pages.map_or(
                     paging
-                        .context()
+                        .admits(budgets.max_context)
                         .min(model_context / page_size.max(1) * page_size.max(1)),
                     |(_, p, s)| p * s,
                 ),
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: budgets.max_tokens,
+                max_plane_readouts: 0,
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
                 dispatch_depth,
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: 0,
-                max_voxel_rows: 0,
                 mask_bits: 0,
             },
             has_lora: false,
@@ -556,6 +556,7 @@ impl Engine for CerebrasEngine {
             windowed_state: !self.windows.is_empty(),
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: facts.trace().facts.clone(),
@@ -565,6 +566,7 @@ impl Engine for CerebrasEngine {
             guest_cost: engine::GuestCost::default(),
             // No `beam_list`: a beam group's bind is refused by name.
             host_ops: engine::HostOps::NONE,
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             // one frame at a time: no run-ahead
             frames_in_flight: 1,

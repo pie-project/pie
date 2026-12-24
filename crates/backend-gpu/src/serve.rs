@@ -720,6 +720,12 @@ pub struct Media<'a> {
     pub grids: &'a [i32],
 
     pub token_positions: &'a [i32],
+
+    /// Each span, its run of the lane; empty, each its own.
+    pub runs: &'a [u32],
+
+    /// Each payload row, its still's place; empty where none is placed.
+    pub places: &'a [i32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1453,6 +1459,9 @@ pub struct Shell<B: Serve> {
 
     pub handles: Handles<B>,
     trace: Trace,
+    /// Per value of `trace`: a selection's packing table, or made of them
+    /// alone ([`poem_ir::packing_rowed`]).
+    packing_rowed: Vec<bool>,
     compiled: CompiledModel,
 
     budgets: Budgets,
@@ -1548,6 +1557,8 @@ pub struct Shell<B: Serve> {
     readouts: Vec<ReadoutPlane>,
     feeds: poem_exec::feeds::Feeds,
     voxel_seat: Option<crate::inputs::VoxelSeat>,
+    /// Each voxel input, by id.
+    voxel_inputs: Vec<poem_exec::feeds::Seat>,
     pixels: Vec<PixelPlane>,
     pub pixel_out: Vec<B::Buffer>,
 }
@@ -1555,7 +1566,10 @@ pub struct Shell<B: Serve> {
 /// What a trace may ask of this backend beyond the ops every backend runs: no
 /// kernel here runs relative-position or channel attention, and no stage fills
 /// a fire's image marks.
-const SERVES: &[poem_exec::Feature] = &[poem_exec::Feature::SegmentPool];
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::PatchPlaces,
+];
 
 impl<B: Serve> Shell<B> {
     pub fn load(boot: Boot<'_, B>) -> Result<Shell<B>> {
@@ -1824,6 +1838,7 @@ impl<B: Serve> Shell<B> {
             B::chunk_bytes(boot.device),
         )?;
         let rows = crate::store::Rows::plan(&boot.trace, &recipe, &facts, rs_layout.as_deref())?;
+        let beside_rings = poem_compiler::chunk::windowed_throughout(&boot.trace);
         // The tables a plain token-id gather alone reads stream by their
         // rows through weight slots of the pool; they stay on the host.
         let row_shapes = crate::store::rows::RowsShape::of(
@@ -1922,34 +1937,25 @@ impl<B: Serve> Shell<B> {
 
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
 
-        let voxel_seat = budgets.voxels.as_ref().map(|ladder| {
-            let mut channels = 0u64;
-            let mut dtype = None;
-            for decl in &boot.trace.values {
-                let poem_ir::Def::Input(RuntimeInput::Guest {
-                    axis: poem_ir::InputAxis::Voxel,
-                    width,
-                    ..
-                }) = &decl.def
-                else {
-                    continue;
-                };
-                channels = channels.max(u64::from(*width));
-                if let Ty::Tensor { dtype: d, .. } = &decl.ty {
-                    dtype = Some(*d);
-                }
-            }
-            crate::inputs::VoxelSeat {
+        // Each voxel input, by id: staged at its own width and element.
+        let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
+        let voxel_seat = budgets
+            .voxels
+            .as_ref()
+            .map(|ladder| crate::inputs::VoxelSeat {
                 rows: u64::from(ladder.max_voxels),
                 clips: u64::from(ladder.max_clips),
-                channels: channels.max(1),
-                dtype: dtype.unwrap_or(Dtype::Bf16),
+                row_bytes: (voxel_inputs.iter())
+                    .map(poem_exec::feeds::Seat::row_bytes)
+                    .max()
+                    .unwrap_or(0)
+                    .max(1),
+                inputs: (voxel_inputs.len() as u64).max(1),
                 token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
                     poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
                     _ => None,
                 }),
-            }
-        });
+            });
         // An arm's inputs store for fires of a budget: where each input lies,
         // and its bytes.
         let binding = device.max_buffer();
@@ -2519,6 +2525,11 @@ impl<B: Serve> Shell<B> {
                     counts,
                     binding,
                 )?;
+                let pick = engine::load::holding_top(&rungs, pick, boot.trace.facts.picture_rows)
+                    .map_err(|why| Fault::Device {
+                    call: "the fire top",
+                    why,
+                })?;
                 tracing::info!(
                     "{}; one reservation binds at most {} MiB ({})",
                     crate::top::line_of(
@@ -3232,6 +3243,14 @@ impl<B: Serve> Shell<B> {
             boot.slots,
             asked.pages_per_slot,
         )?
+        // A load windowed in every kv row pages its lanes by a kv list of
+        // no bytes beside the rings.
+        .paged_beside_rings(poem_compiler::chunk::BesideRings::of(
+            beside_rings,
+            u64::from(boot.slots) * u64::from(asked.pages_per_slot),
+            total,
+            boot.slots.saturating_mul(asked.pages_per_slot),
+        ))
         .with_rs(rs_bytes, rs_tokens, asked.pages_per_slot)?
         .with_guests(B::CHANNEL_CELLS)?;
         let layout = match rows.buffer {
@@ -3372,6 +3391,7 @@ impl<B: Serve> Shell<B> {
             pipelines,
             asks,
             handles,
+            packing_rowed: poem_ir::packing_rowed(&boot.trace),
             trace: boot.trace,
             compiled,
             budgets,
@@ -3417,6 +3437,7 @@ impl<B: Serve> Shell<B> {
             readouts,
             feeds,
             voxel_seat,
+            voxel_inputs,
             pixels: pixels
                 .into_iter()
                 .map(|(plane, output, width, classes, _, chain)| PixelPlane {
@@ -5879,9 +5900,16 @@ impl<B: Serve> Shell<B> {
         self.weighed.as_ref()
     }
 
+    /// The voxel inputs the load reads, by id.
     #[must_use]
-    pub fn voxel_element(&self) -> Option<Dtype> {
-        self.voxel_seat.map(|seat| seat.dtype)
+    pub fn voxel_inputs(&self) -> &[poem_exec::feeds::Seat] {
+        &self.voxel_inputs
+    }
+
+    /// Whether the load seats a voxel axis.
+    #[must_use]
+    pub fn seats_voxels(&self) -> bool {
+        self.voxel_seat.is_some()
     }
 
     /// Whether lanes of `class` capture: the class writes a score row.
@@ -7084,7 +7112,7 @@ impl<B: Serve> Shell<B> {
         arm: usize,
         composition: &Composition,
         lanes: &'a [Seated<'a, B>],
-        clips_of: &[Option<&Clips<'_>>],
+        shots_of: &[Vec<&Clips<'_>>],
     ) -> Result<Vec<InputCopy<'a, B>>> {
         let mut copies = Vec::new();
         if self.feeds.inputs.is_empty() {
@@ -7100,8 +7128,9 @@ impl<B: Serve> Shell<B> {
                 let Some((_, cell)) = seated.inputs.iter().find(|(feed, _)| feed.id == seat.id)
                 else {
                     if voxel
-                        && clips_of[row.source as usize]
-                            .is_some_and(|tile| !tile.payload.is_empty())
+                        && shots_of[row.source as usize]
+                            .iter()
+                            .any(|tile| tile.input == seat.id && !tile.payload.is_empty())
                     {
                         continue;
                     }
@@ -7123,7 +7152,9 @@ impl<B: Serve> Shell<B> {
                 };
                 let bytes = cells * seat.row_bytes();
                 let seated_at = if voxel {
-                    self.inputs[arm].voxel_payload()
+                    (self.voxel_inputs.iter())
+                        .position(|input| input.id == seat.id)
+                        .and_then(|index| self.inputs[arm].voxel_payload(index))
                 } else {
                     self.inputs[arm].seat(seat.id)
                 };
@@ -7574,19 +7605,27 @@ impl<B: Serve> Shell<B> {
             media_of[at] = Some(shot);
         }
 
+        // Each lane's clips (its first record), and every record it
+        // submits: one a voxel input it lays from the host, each over the
+        // same clips.
         let mut clips_of: Vec<Option<&Clips<'_>>> = vec![None; lanes.len()];
+        let mut shots_of: Vec<Vec<&Clips<'_>>> = vec![Vec::new(); lanes.len()];
         for tile in clips {
             let at = tile.lane as usize;
             if self.voxel_seat.is_none()
                 || at >= lanes.len()
                 || tile.boxes.is_empty()
-                || clips_of[at].is_some()
+                || clips_of[at].is_some_and(|first| {
+                    first.boxes != tile.boxes
+                        || shots_of[at].iter().any(|held| held.input == tile.input)
+                })
             {
                 return Err(program(
                     "serve::prepare",
                     format!(
                         "lane {} submits {} VAE clip(s), and this load seats {} voxel row \
-                         for a {}-lane fire; a lane's clips are one record",
+                         for a {}-lane fire; a lane's clips are one record, each voxel \
+                         input it lays one payload over them",
                         tile.lane,
                         tile.boxes.len(),
                         if self.voxel_seat.is_some() { "a" } else { "no" },
@@ -7594,7 +7633,8 @@ impl<B: Serve> Shell<B> {
                     ),
                 ));
             }
-            clips_of[at] = Some(tile);
+            clips_of[at].get_or_insert(tile);
+            shots_of[at].push(tile);
         }
         let submitted: Vec<FireLane> = lanes
             .iter()
@@ -7622,7 +7662,8 @@ impl<B: Serve> Shell<B> {
         let mut voxel_grid: Vec<i32> = Vec::new();
         let mut voxel_slots: Vec<i32> = Vec::new();
         let mut voxel_token_grid: Vec<i32> = Vec::new();
-        let mut voxel_payload: Vec<u8> = Vec::new();
+        let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
+        let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         let composition = compose_axes(&self.compiled, &self.budgets, &submitted)?;
         let descriptor = FireDescriptor::of(&composition);
         let rows = composition.rows();
@@ -7908,6 +7949,7 @@ impl<B: Serve> Shell<B> {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             });
             kv_less.push(seated.kv_less);
 
@@ -8430,6 +8472,8 @@ impl<B: Serve> Shell<B> {
         let mut patch_routes: Vec<i32> = Vec::new();
         let mut patch_positions: Vec<i32> = Vec::new();
         let mut patch_grids: Vec<i32> = Vec::new();
+        let mut patch_places: Vec<i32> = Vec::new();
+        let mut run_segments: Vec<i32> = Vec::new();
         if patch_rows > 0 {
             let seat = self.patch_seat.expect(
                 "a composition with patch rows came out of budgets with a patch ladder, and \
@@ -8449,6 +8493,8 @@ impl<B: Serve> Shell<B> {
                 patch_rows
             ];
             let mut per_image: Vec<u32> = vec![0; composition.images() as usize];
+            patch_places = vec![-1i32; patch_rows * 4];
+            let mut runs = vec![None; composition.images() as usize];
             for row in composition.lanes() {
                 let Some(shot) = media_of[row.source as usize] else {
                     continue;
@@ -8471,8 +8517,13 @@ impl<B: Serve> Shell<B> {
                 patch_grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
                 for (i, &rows) in shot.rows.iter().enumerate() {
                     per_image[row.image_offset as usize + i] = rows;
+                    runs[row.image_offset as usize + i] =
+                        shot.runs.get(i).map(|&run| (row.source, run));
                 }
+                let at_places = row.patch_offset as usize * 4;
+                patch_places[at_places..at_places + shot.places.len()].copy_from_slice(shot.places);
             }
+            run_segments = engine::fire::run_segments(&per_image, &runs);
 
             patch_segments = Vec::with_capacity(per_image.len() + 1);
             let mut at = 0i32;
@@ -8698,9 +8749,15 @@ impl<B: Serve> Shell<B> {
                 .collect();
             let group_of_lane = poem_exec::fire::group_of_lane(composition.lanes(), &facts);
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
+            let boxes = |source: u32| {
+                (clips_of.get(source as usize).copied().flatten())
+                    .map_or_else(Vec::new, |clips| clips.boxes.to_vec())
+            };
+            (self.feeds.check_clips(composition.lanes(), &boxes))
+                .map_err(|fault| Fault::from(poem_exec::Error::Fire(fault)))?;
+            for &key in &self.feeds.selections {
                 packings.push(
-                    poem_exec::fire::pack(select, composition.lanes(), &group_of_lane, rows)
+                    poem_exec::fire::pack(key, composition.lanes(), &group_of_lane, rows, &boxes)
                         .map_err(|fault| Fault::from(poem_exec::Error::Fire(fault)))?,
                 );
             }
@@ -8712,8 +8769,6 @@ impl<B: Serve> Shell<B> {
             let seat = self
                 .voxel_seat
                 .expect("a clip fire is refused without a voxel seat");
-            let row_bytes = elem(seat.dtype) * seat.channels;
-            voxel_payload = vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
@@ -8742,17 +8797,39 @@ impl<B: Serve> Shell<B> {
                 if patch.is_some() && token_row > row.row_offset + row.rows {
                     return Err(token_refusal(row.source));
                 }
-                if !tile.payload.is_empty() {
+                // Each voxel input a host record lays, in its own rows at
+                // its own width and element.
+                for shot in shots_of[row.source as usize]
+                    .iter()
+                    .filter(|t| !t.payload.is_empty())
+                {
+                    let Some(k) =
+                        (self.voxel_inputs.iter()).position(|input| input.id == shot.input)
+                    else {
+                        return Err(program(
+                            "serve::prepare",
+                            format!(
+                                "lane {} lays voxel input {}, which the plan does not read",
+                                row.source, shot.input
+                            ),
+                        ));
+                    };
+                    let row_bytes = self.voxel_inputs[k].row_bytes();
+                    let payload = &mut voxel_payloads[k];
+                    if payload.is_empty() {
+                        *payload =
+                            vec![0u8; composition.voxel_rows() as usize * row_bytes as usize];
+                    }
                     let at = u64::from(row.voxel_offset) * row_bytes;
-                    let end = at + tile.payload.len() as u64;
-                    if end > voxel_payload.len() as u64 {
+                    let end = at + shot.payload.len() as u64;
+                    if end > payload.len() as u64 {
                         return Err(Fault::Ceiling {
                             what: "voxel payload bytes",
                             need: end,
-                            have: voxel_payload.len() as u64,
+                            have: payload.len() as u64,
                         });
                     }
-                    voxel_payload[at as usize..end as usize].copy_from_slice(tile.payload);
+                    payload[at as usize..end as usize].copy_from_slice(shot.payload);
                 }
             }
         }
@@ -8795,6 +8872,8 @@ impl<B: Serve> Shell<B> {
                     routes: &patch_routes,
                     positions: &patch_positions,
                     grids: &patch_grids,
+                    places: &patch_places,
+                    runs: &run_segments,
                 }),
                 mrope_positions: self.states_mrope.then_some(mrope_positions.as_slice()),
                 group_of_lane: &group_of_lane,
@@ -8803,7 +8882,8 @@ impl<B: Serve> Shell<B> {
                     grid: &voxel_grid,
                     token_grid: &voxel_token_grid,
                     slots: &voxel_slots,
-                    payload: &voxel_payload,
+                    inputs: &voxel_ids,
+                    payloads: &voxel_payloads,
                 }),
                 capture: &capture_table,
                 ring_lanes: ring.as_ref().map_or(&[], |staged| staged.lanes.as_slice()),
@@ -8819,7 +8899,7 @@ impl<B: Serve> Shell<B> {
         let group_masks =
             self.inputs[arm].stage_group_masks(&self.device, &self.handles, &group_masks)?;
         windows.bind(&self.handles, bound.windows)?;
-        let input_copies = self.feed_inputs(arm, &composition, lanes, &clips_of)?;
+        let input_copies = self.feed_inputs(arm, &composition, lanes, &shots_of)?;
         let mut merge_lands: Vec<MergeLand> = Vec::new();
         for (at_lane, row) in composition.lanes().iter().enumerate() {
             let seated = &lanes[row.source as usize];
@@ -8968,6 +9048,10 @@ impl<B: Serve> Shell<B> {
             patch_positions: patch_seats.map(|seats| seats.positions),
 
             patch_grids: patch_seats.map(|seats| seats.grids),
+
+            patch_places: patch_seats.map(|seats| seats.places),
+
+            run_segments: patch_seats.map(|seats| seats.runs),
 
             mrope_positions: bound.mrope_positions,
             geometry,
@@ -9384,6 +9468,7 @@ impl<B: Serve> Shell<B> {
                 self.weights.gathered(),
                 self.weights.host(),
             )
+            .with_packing_rowed(&self.packing_rowed)
             .with_cache(
                 &self.row_caches,
                 &self.expert_caches,
@@ -9472,6 +9557,8 @@ pub struct Clips<'a> {
     pub lane: u32,
     pub boxes: &'a [[u32; 3]],
     pub payload: &'a [u8],
+    /// The voxel input a host `payload` feeds.
+    pub input: u32,
 }
 
 pub struct StepView<'a, B: Serve> {
@@ -10578,7 +10665,7 @@ impl<B: Serve> Shell<B> {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     program(
                         "serve::mask",
@@ -10662,9 +10749,9 @@ struct Counting<'a> {
 }
 
 impl poem_exec::fire::Sink for Counting<'_> {
-    fn region_begin(&mut self, region: &poem_compiler::Region) {
+    fn region_begin(&mut self, index: u32, region: &poem_compiler::Region) {
         self.began = self.names.dispatched();
-        self.cursor.region_begin(region);
+        self.cursor.region_begin(index, region);
     }
 
     fn region_end(&mut self, region: &poem_compiler::Region) {
@@ -10722,6 +10809,8 @@ struct NamingLane<B: Serve> {
     media: Option<NamingMedia>,
     boxes: Vec<[u32; 3]>,
     payload: Vec<u8>,
+    /// The voxel input `payload` feeds.
+    voxel_input: u32,
     inputs: Vec<(engine::fire::InputFeed, InputCell<B>)>,
     /// The score rows the class writes: a capturing lane named reads them
     /// all, so its fire names every kernel a capture asks for.
@@ -10834,6 +10923,8 @@ fn lane_views<B: Serve>(
                 positions: &shot.positions,
                 grids: &shot.grids,
                 token_positions: &[],
+                runs: &[],
+                places: &[],
             })
         })
         .collect();
@@ -10845,6 +10936,7 @@ fn lane_views<B: Serve>(
             lane: at as u32,
             boxes: &lane.boxes,
             payload: &lane.payload,
+            input: lane.voxel_input,
         })
         .collect();
     (seated, media, clips)
@@ -11976,8 +12068,13 @@ impl<B: Serve> Shell<B> {
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
             .sum();
+        // The voxel input the class reads, at its own row.
+        let voxel_input = (self.feeds.inputs.iter())
+            .find(|(input, readers)| input.voxel() && readers.contains(class))
+            .map(|(input, _)| *input);
         let payload = clip.map_or_else(Vec::new, |seat| {
-            vec![0u8; (voxels * elem(seat.dtype) * seat.channels) as usize]
+            let row_bytes = voxel_input.map_or(seat.row_bytes, |input| input.row_bytes());
+            vec![0u8; (voxels * row_bytes) as usize]
         });
         let mut inputs = Vec::new();
         for (seat, readers) in &self.feeds.inputs {
@@ -12032,6 +12129,7 @@ impl<B: Serve> Shell<B> {
             media,
             boxes,
             payload,
+            voxel_input: voxel_input.map_or(0, |input| input.id),
             inputs,
             reads: self
                 .readouts

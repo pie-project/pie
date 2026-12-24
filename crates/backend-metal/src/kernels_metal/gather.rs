@@ -59,8 +59,10 @@ pub fn embed_tabled(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_bfloat16" });
     nonzero(OP, "the row count this embedding table states", vocab)?;
+    // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     debug_assert_eq!(
-        ids.rows, y.rows,
+        ids.rows * ids.width.max(1),
+        y.rows,
         "the token ids handed over are the rows this gather lands"
     );
     let [rows_at, block_rows, hits, counting] = row_args(ctx, OP, rows)?;
@@ -126,6 +128,19 @@ pub fn embed_vocab_shard(
             stated(OP, rank.saturating_mul(local))?.arg(),
         ],
     )
+}
+
+/// Which of the 1, 2, 4 and 8-byte instances of a kernel that only moves
+/// elements moves `dtype`'s: their bits, whatever they mean. A packed
+/// element (under a byte, or a block's) is refused by name.
+fn moved(op: &'static str, dtype: Dtype) -> Result<usize, Error> {
+    match dtype.elem().map(|_| dtype.bits()) {
+        Some(8) => Ok(0),
+        Some(16) => Ok(1),
+        Some(32) => Ok(2),
+        Some(64) => Ok(3),
+        _ => Err(Error::DtypeUnsupported { op, dtype }),
+    }
 }
 
 /// The row-table arguments of `embed.metal`: the address table, its rows a
@@ -340,6 +355,14 @@ pub fn split_qkv(
     )
 }
 
+/// The fire [`split_rows`] launches for bf16 rows: what a load builds for
+/// a product whose split it lands at some row counts and copies at others
+/// (`linear::gemm::Out::Split`).
+#[must_use]
+pub fn split_rows_bf16_fire() -> Fire {
+    Fire::at("gather/deinterleave.metal", "split_rows_b16")
+}
+
 pub fn split_rows(
     ctx: &Ctx<'_>,
     x: Tensor,
@@ -348,10 +371,13 @@ pub fn split_rows(
     right: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_rows";
-    let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "split_rows_bfloat16",
-        F32 => "split_rows_float32",
-    });
+    // A cut moves its elements' bits, whatever they mean.
+    let entry = [
+        "split_rows_b8",
+        "split_rows_b16",
+        "split_rows_b32",
+        "split_rows_b64",
+    ][moved(OP, x.dtype)?];
     // Either half may be empty, the row it cuts not.
     nonzero(OP, "the row this cut halves", x.width)?;
     debug_assert_eq!(
@@ -419,10 +445,12 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
 
 pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
-    let entry = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "select_slice_bfloat16",
-        F32 => "select_slice_float32",
-    });
+    let entry = [
+        "select_slice_b8",
+        "select_slice_b16",
+        "select_slice_b32",
+        "select_slice_b64",
+    ][moved(OP, x.dtype)?];
     nonzero(OP, "slice width", width)?;
     debug_assert_eq!(
         y.width, width,
@@ -709,6 +737,47 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
         F32 => "row_scatter_float32",
     });
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
+}
+
+/// Each lane's rows of `x`, the segments `csr` bounds, pooled to one f32 row
+/// of `y` (`poem_ir::Pooling::code`); zeros for a lane of none.
+pub fn segment_pool(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    csr: Tensor,
+    pooling: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.segment_pool";
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "segment_pool_bfloat16",
+        F32 => "segment_pool_float32",
+    });
+    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 || y.width != x.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "i32 bounds pool {} columns to as many f32 ones, and these are {:?} bounds and \
+                 {} columns of {:?}",
+                x.width, csr.dtype, y.width, y.dtype
+            ),
+        ));
+    }
+    ctx.fire(
+        Fire::at("gather/rows.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, y.width, y.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            x.arg(),
+            csr.arg(),
+            y.arg_mut(),
+            stated(OP, x.width)?.arg(),
+            stated(OP, x.rows)?.arg(),
+            stated(OP, csr.rows)?.arg(),
+            stated(OP, pooling)?.arg(),
+        ],
+    )
 }
 
 fn fold_extent(op: &'static str, x: Tensor, side: u32) -> Result<(u32, u32), Error> {

@@ -10,7 +10,7 @@ use inferlet::pieces::{Encoded, Mark, Pieces, Span};
 use crate::vision::Vision;
 
 /// A request rendered to tokens.
-pub struct Prompt<P = media::Image> {
+pub struct Prompt<P = media::Picture> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
@@ -64,7 +64,7 @@ pub fn build_encoded(
     let encoded = nonempty(encoded, || inferlet::model::role("bos"))?;
     Ok(Prompt {
         tokens: encoded.tokens,
-        images,
+        images: images.into_iter().map(media::Picture::from).collect(),
         at: encoded.media,
         ends: encoded.ends,
         prefix,

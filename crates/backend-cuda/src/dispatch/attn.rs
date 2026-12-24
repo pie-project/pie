@@ -9,19 +9,9 @@ use crate::kernels_cuda::attn::fa2;
 use crate::kernels_cuda::attn::paged;
 use crate::kernels_cuda::attn::{self, index, mla, plan, selected};
 use poem_exec::{DispatchAttn, KernelError};
-#[cfg(feature = "device")]
-use poem_ir::VoxelSegment;
 use poem_ir::{Attn, IndexScore, Operation, StructKind};
 
 use crate::run::{Run, StructSlot};
-
-#[cfg(feature = "rocm")]
-fn segment(segment: VoxelSegment) -> voxel::Segment {
-    match segment {
-        VoxelSegment::Clip => voxel::Segment::Lane,
-        VoxelSegment::Frames(n) => voxel::Segment::Frames(n),
-    }
-}
 
 impl DispatchAttn for Run<'_> {
     fn dispatch(&mut self, op: &Attn) -> Result<(), KernelError> {
@@ -52,12 +42,30 @@ impl Run<'_> {
             outs: outs.into(),
             attrs: attrs.into(),
         };
-        packs
-            .try_dispatch_primitive(self, &call, meta)
-            .map_err(|e| crate::kernels_cuda::Error::Backend {
+        self.try_attn_call(op, &call, meta)
+    }
+
+    /// `call` (an op's [`super::pack_call`]) on the loaded pack; `Ok(false)`
+    /// where none takes it.
+    #[cfg(feature = "device")]
+    fn try_attn_call(
+        &mut self,
+        op: &'static str,
+        call: &poem_ir::BoundCall,
+        meta: crate::plugins::PrimitiveMeta,
+    ) -> Result<bool, crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Ok(false);
+        };
+        if !packs.has_primitive(op) {
+            return Ok(false);
+        }
+        packs.try_dispatch_primitive(self, call, meta).map_err(|e| {
+            crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{e}"),
-            })
+            }
+        })
     }
 
     /// Where a capturing lane's rows lie: its reader's, through the fire's
@@ -131,15 +139,11 @@ impl Run<'_> {
                     let v_t = self.tensor(*v);
                     let o_t = self.tensor(*o);
                     let g_t = self.tensor(*grid);
-                    let seg_frames: i32 = match *how {
-                        VoxelSegment::Clip => 0,
-                        VoxelSegment::Frames(0) => -1,
-                        VoxelSegment::Frames(n) => i32::try_from(n).unwrap_or(-1),
-                    };
+                    let seg_frames = how.code();
                     let aligned16 = [q_t.ptr, k_t.ptr, v_t.ptr, o_t.ptr]
                         .iter()
                         .all(|p| p.is_multiple_of(16));
-                    if seg_frames >= 0
+                    if let Some(seg_frames) = seg_frames
                         && g_t.dtype == dtype::Dtype::I32
                         && g_t.width == 4
                         && g_t.rows > 0
@@ -173,7 +177,7 @@ impl Run<'_> {
                         self.tensor(*k),
                         self.tensor(*v),
                         self.tensor(*grid),
-                        segment(*how),
+                        *how,
                         *sm_scale,
                         &mut self.tensor(*o),
                         self.grid_base(*grid, *q),
@@ -201,15 +205,11 @@ impl Run<'_> {
                     if q_t.rows == 0 || g_t.rows == 0 {
                         return Ok(());
                     }
-                    if self.try_attn_primitive(
+                    let call = super::pack_call::attn_call(op, &|v| self.tensor(v).rows)
+                        .expect("a channel attention binds a pack call");
+                    if self.try_attn_call(
                         OP,
-                        vec![Some(*q), Some(*k), Some(*v), Some(*grid)],
-                        vec![Some(*o)],
-                        vec![
-                            poem_ir::BoundAttr::U32(*head_dim),
-                            poem_ir::BoundAttr::U32(q_t.rows),
-                            poem_ir::BoundAttr::U32(g_t.rows),
-                        ],
+                        &call,
                         crate::plugins::PrimitiveMeta {
                             grid_bases: [self.grid_base(*grid, *q), 0],
                             unwindowed: true,
@@ -243,30 +243,13 @@ impl Run<'_> {
                 {
                     let q_t = self.tensor(*q);
                     let g_t = self.tensor(*grid);
-                    let (chunk, left) = chunks.map_or((0, 0), |c| (c.size, c.left));
+                    let call = super::pack_call::attn_call(op, &|v| self.tensor(v).rows)
+                        .expect("a relative-position attention binds a pack call");
                     if q_t.rows > 0
                         && g_t.rows > 0
-                        && self.try_attn_primitive(
+                        && self.try_attn_call(
                             OP,
-                            vec![
-                                Some(*q),
-                                Some(*k),
-                                Some(*v),
-                                Some(*grid),
-                                Some(*rel_k),
-                                Some(*bias_u),
-                                Some(*bias_v),
-                            ],
-                            vec![Some(*o)],
-                            vec![
-                                poem_ir::BoundAttr::U32(*heads),
-                                poem_ir::BoundAttr::F32(*sm_scale),
-                                poem_ir::BoundAttr::F32(*base),
-                                poem_ir::BoundAttr::U32(chunk),
-                                poem_ir::BoundAttr::U32(left),
-                                poem_ir::BoundAttr::U32(q_t.rows),
-                                poem_ir::BoundAttr::U32(g_t.rows),
-                            ],
+                            &call,
                             crate::plugins::PrimitiveMeta {
                                 grid_bases: [self.grid_base(*grid, *q), 0],
                                 unwindowed: true,
@@ -420,6 +403,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -524,6 +508,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ceiling: None,
                 ahead: None,
                 q,
                 plan,
@@ -613,6 +598,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ceiling,
                 ahead,
                 q,
                 plan,
@@ -650,6 +636,11 @@ impl Run<'_> {
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
+                // (ROCm's packs know no ceiling)
+                #[cfg(feature = "rocm")]
+                if ceiling.is_some() {
+                    return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
+                }
                 if mask_supported
                     && use_poem_paged
                     && let Some(packs) = self.loaded_packs()
@@ -696,31 +687,21 @@ impl Run<'_> {
                             || (self.mask_indptr().is_some()
                                 && (!is_decode || self.mask_origin().is_some()));
                         let has_mask = mask_bits_ptr != 0 && mask_ready;
-                        if mask_ready {
-                            let call = poem_ir::BoundCall {
-                                symbol: "attn.paged".to_owned(),
-                                alt: 0,
-                                ins: vec![Some(*q), Some(*cache), None].into(),
-                                outs: vec![Some(*o), None].into(),
-                                attrs: vec![
-                                    poem_ir::BoundAttr::U32(*head_dim),
-                                    poem_ir::BoundAttr::U32(q_heads),
-                                    poem_ir::BoundAttr::U32(*kv_heads),
-                                    poem_ir::BoundAttr::U32(window.unwrap_or(0)),
-                                    poem_ir::BoundAttr::Bool(*causal),
-                                    poem_ir::BoundAttr::F32(*sm_scale),
-                                    poem_ir::BoundAttr::F32(0.0),
-                                    poem_ir::BoundAttr::U32(max_lanes),
-                                    poem_ir::BoundAttr::U32(k_stride),
-                                    poem_ir::BoundAttr::U32(v_stride),
-                                    poem_ir::BoundAttr::Bool(is_decode),
-                                    poem_ir::BoundAttr::Bool(hnd_layout),
-                                    poem_ir::BoundAttr::Bool(has_mask),
-                                    poem_ir::BoundAttr::U32(chunk_floor_tokens),
-                                    ahead.map_or(poem_ir::BoundAttr::None, poem_ir::BoundAttr::U32),
-                                ]
-                                .into(),
-                            };
+                        if mask_ready
+                            && let Some(call) = super::pack_call::paged_call(
+                                op,
+                                super::pack_call::Paged {
+                                    q_heads,
+                                    max_lanes,
+                                    k_stride,
+                                    v_stride,
+                                    is_decode,
+                                    hnd_layout,
+                                    has_mask,
+                                    chunk_floor_tokens,
+                                },
+                            )
+                        {
                             match packs.try_dispatch_attn_paged(
                                 self,
                                 &call,
@@ -740,8 +721,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                // (the arms below know no bound ahead of a row)
-                if self.is_device_planned(*plan) || ahead.is_some() {
+                // (the arms below know no bound ahead of a row, nor a ceiling)
+                if self.is_device_planned(*plan) || ahead.is_some() || ceiling.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -851,6 +832,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ceiling: None,
                 ahead,
                 q,
                 plan,
@@ -917,7 +899,7 @@ impl Run<'_> {
                                 let call = poem_ir::BoundCall {
                                     symbol: "attn.paged".to_owned(),
                                     alt: 0,
-                                    ins: vec![Some(*q), Some(*cache), None].into(),
+                                    ins: vec![Some(*q), Some(*cache), None, None].into(),
                                     outs: vec![Some(*o), Some(*lse)].into(),
                                     attrs: vec![
                                         poem_ir::BoundAttr::U32(*head_dim),
@@ -2354,30 +2336,36 @@ impl Run<'_> {
                 )
             }
             #[cfg(not(feature = "rocm"))]
-            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
-                self.ctx(),
-                op,
-                codes,
-                scales,
-                crate::kernels_cuda::linear::affine::OffsetKind::Post,
-                biases,
-                poem_ir::Dtype::Bf16,
-                n,
-                k,
-                crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
-            ),
+            Some((codes, scales, biases)) => {
+                let (offset, factor) = crate::kernels_cuda::linear::affine::form_of(op, codes)?;
+                crate::kernels_cuda::linear::dequant::decoded_plane(
+                    self.ctx(),
+                    op,
+                    codes,
+                    scales,
+                    offset,
+                    biases,
+                    factor,
+                    n,
+                    k,
+                    crate::kernels_cuda::linear::moe::GroupSeat::RESIDENT,
+                )
+            }
             #[cfg(feature = "rocm")]
-            Some((codes, scales, biases)) => crate::kernels_cuda::linear::dequant::decoded_plane(
-                self.ctx(),
-                op,
-                codes,
-                scales,
-                crate::kernels_cuda::linear::affine::OffsetKind::Post,
-                biases,
-                poem_ir::Dtype::Bf16,
-                n,
-                k,
-            ),
+            Some((codes, scales, biases)) => {
+                let (offset, factor) = crate::kernels_cuda::linear::affine::form_of(op, codes)?;
+                crate::kernels_cuda::linear::dequant::decoded_plane(
+                    self.ctx(),
+                    op,
+                    codes,
+                    scales,
+                    offset,
+                    biases,
+                    factor,
+                    n,
+                    k,
+                )
+            }
             None => Ok(self.tensor(w)),
         }
     }

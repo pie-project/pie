@@ -11,14 +11,18 @@
 # encoders' projections are the group `proj`, or `dense` where their width
 # is no multiple of 64; the patch embedding, the pooling head and the text
 # head are `dense` and the token table `table`, both held at the compute
-# dtype whatever the import's target. It is given pixels; it states
-# no media.
+# dtype whatever the import's target.
+#
+# Its vision reading is given a picture's pixels in [-1, 1], which is the
+# release's normalization exactly (mean and std 0.5 each channel); its
+# `meta` states the size a picture is read at and the filter it is
+# resampled by, as the release's processor sizes it.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/norm.poem", "l2_normalize")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
 # spaces (each a `▁`), no prefix space, bytes falling back.
@@ -32,8 +36,9 @@ GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
         "<bos>": 2,
         "<unk>": 3,
     },
-    # Its post-processor ends a text with `<eos>` and begins it with nothing.
-    roles = {"eos": "<eos>"},
+    # Its post-processor ends a text with `<eos>` and begins it with nothing;
+    # the release pads a text with `<pad>` to 64 rows.
+    roles = {"eos": "<eos>", "pad": "<pad>"},
 )
 # SigLIP's tokenizer: a SentencePiece unigram, a prefix space always, a
 # character no piece spells falling back to its bytes. Its normalizer
@@ -49,8 +54,9 @@ SIGLIP_TOKENIZER = tokenizer.unigram(
         "</s>": 1,
         "<unk>": 2,
     },
-    # Its post-processor ends a text with `</s>` and begins it with nothing.
-    roles = {"eos": "</s>"},
+    # Its post-processor ends a text with `</s>` and begins it with nothing;
+    # the release pads a text with `</s>` to 64 rows.
+    roles = {"eos": "</s>", "pad": "</s>"},
 )
 
 def siglip_layer(dim, inter, hd, eps):
@@ -106,7 +112,9 @@ def map_head(dim, inter, hd, eps):
     def forward(s, y, segs):
         probe_rows = (fill_like(y, 0.0) + s.probe).cast(y.dtype)
         a = ops.attn.dense(s.q(probe_rows), s.k(y), s.v(y), segs, hd, sm_scale)
-        h = residual_add(s.o(a), probe_rows)
+        # The release's residual is the attention's output, the probe not
+        # added back.
+        h = s.o(a)
         return residual_add(s.fc2(gelu_tanh(s.fc1(s.ln(h)))), h)
 
     return module(s, forward)
@@ -129,7 +137,15 @@ def vision_encoder(c, n_layers):
     def forward(s, arm):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         segs = arm.lane_indptr()
-        pixels = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # A lane reads one picture of the release's size, as its processor
+        # resizes every picture to it, cut to the whole patches its stem
+        # reads: its kernel its stride, unpadded, so 384 at 14 a patch is
+        # read as 27 patches, 378 pixels, and the guest cuts the last 6
+        # (its meta's `patch`). One of another size, its patches read at the
+        # table's flat index, is refused. The grid states its voxels, the
+        # most a lane reads.
+        side = c.image_size // c.patch * c.patch
+        pixels = arm.input("pixels", dtype.bf16, "voxel", 3, grid = [side, side])
         y = s.patch_embed(ops.conv.patchify(pixels, grid, patch, tgrid))
         y = residual_add(ops.gather.embed(arm.positions(), s.pos_embed, positions), y)
         for layer in s.layers:
@@ -157,7 +173,7 @@ def text_encoder(c, n_layers):
         perm = arm.row_permutation()
         segs = arm.lane_indptr()
         y = residual_add(
-            s.tok_embed(arm.tokens()),
+            s.tok_embed(arm.tokens(lanes = 1)),
             ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos),
         )
         for layer in s.layers:
@@ -191,10 +207,24 @@ def siglip2(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
+    # The context it serves: the rows of the text encoder's position table,
+    # past which the release refuses a text. Its config states no length. A
+    # text shorter is padded to the whole of it, as the towers were trained.
+    # How a picture is sized: stretched to the release's square.
+    meta = {
+        "context": c.max_pos,
+        "image": {
+            "resize": {"height": c.image_size, "width": c.image_size},
+            "filter": c.resample,
+            "patch": c.patch,
+        },
+    }
+
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = published(c, meta),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -210,6 +240,7 @@ SIZES = {
         v_layers = 12,
         patch = 16,
         image_size = 224,
+        resample = "bilinear",
         grid_side = 14,
         t_hidden = 768,
         t_inter = 3072,
@@ -231,6 +262,7 @@ SIZES = {
         v_layers = 27,
         patch = 14,
         image_size = 384,
+        resample = "bilinear",
         grid_side = 27,
         t_hidden = 1152,
         t_inter = 4304,
@@ -252,6 +284,7 @@ SIZES = {
         v_layers = 27,
         patch = 14,
         image_size = 384,
+        resample = "bicubic",
         grid_side = 27,
         t_hidden = 1152,
         t_inter = 4304,
@@ -269,7 +302,7 @@ def config(size = "base_patch16_224", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides)
+    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides, format = "siglip")
 
 def model(size = "base_patch16_224", layers = None, **overrides):
     """SigLIP 2 of the size `size` names (`SIZES`), `layers` deep where it

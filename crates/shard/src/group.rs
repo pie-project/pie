@@ -114,6 +114,12 @@ pub struct StageRoster {
 pub struct ShardCapacity {
     pub shard_id: u32,
     pub target_capacity_pages: u32,
+    /// [`engine::CapacityUpdate::guest_chunks`].
+    pub guest_chunks: u32,
+    /// [`engine::CapacityUpdate::guest_open`].
+    pub guest_open: u32,
+    /// [`engine::CapacityUpdate::refused_at`].
+    pub refused_at: Option<u32>,
     pub pinned_pages: u32,
     pub max_fire_tokens: u32,
     pub pressure: f32,
@@ -254,6 +260,30 @@ impl ShardGroupCapacity {
             .map(|c| c.target_capacity_pages)
             .min()
             .unwrap_or(0)
+    }
+    /// The guest chunks the effective target is net of: the fewest any
+    /// shard nets out, so no shard's guest is counted off its target twice.
+    #[must_use]
+    pub fn effective_guest_chunks(&self) -> u32 {
+        self.per_shard
+            .values()
+            .map(|c| c.guest_chunks)
+            .min()
+            .unwrap_or(0)
+    }
+    /// The guest chunks open on the shard that holds the most.
+    #[must_use]
+    pub fn guest_open(&self) -> u32 {
+        self.per_shard
+            .values()
+            .map(|c| c.guest_open)
+            .max()
+            .unwrap_or(0)
+    }
+    /// Where the shard refused earliest ends ([`engine::CapacityUpdate::refused_at`]).
+    #[must_use]
+    pub fn refused_at(&self) -> Option<u32> {
+        self.per_shard.values().filter_map(|c| c.refused_at).min()
     }
     #[must_use]
     pub fn effective_max_fire_tokens(&self) -> u32 {
@@ -736,13 +766,16 @@ impl ShardGroup {
                 let cb = {
                     let mut g = ev_ref.lock().unwrap();
                     match &ev {
-                        ShardEvent::CapacityChanged { target_capacity_pages, pinned_pages, max_fire_tokens, pressure, host_room } => {
+                        ShardEvent::CapacityChanged { target_capacity_pages, guest_chunks, guest_open, refused_at, pinned_pages, max_fire_tokens, pressure, host_room } => {
                             let _ = g.capacity.update(ShardCapacity {
-                                shard_id, target_capacity_pages: *target_capacity_pages, pinned_pages: *pinned_pages,
+                                shard_id, target_capacity_pages: *target_capacity_pages, guest_chunks: *guest_chunks, guest_open: *guest_open, refused_at: *refused_at, pinned_pages: *pinned_pages,
                                 max_fire_tokens: *max_fire_tokens, pressure: *pressure, host_room: *host_room,
                             });
                             let agg = CapacityUpdate {
                                 target_capacity_pages: g.capacity.effective_capacity_pages(),
+                                guest_chunks: g.capacity.effective_guest_chunks(),
+                                guest_open: g.capacity.guest_open(),
+                                refused_at: g.capacity.refused_at(),
                                 pinned_pages: g.capacity.effective_pinned_pages(),
                                 max_fire_tokens: g.capacity.effective_max_fire_tokens(),
                                 pressure: g.capacity.max_pressure(),
@@ -939,8 +972,19 @@ impl ShardGroup {
                     min_bound(loaded.caps.limits.max_patch_rows, lim.max_patch_rows);
                 loaded.caps.limits.max_clips =
                     min_bound(loaded.caps.limits.max_clips, lim.max_clips);
-                loaded.caps.limits.max_voxel_rows =
-                    min_bound(loaded.caps.limits.max_voxel_rows, lim.max_voxel_rows);
+                // Each voxel class carries what every rank's rung holds.
+                for (class, theirs) in loaded
+                    .caps
+                    .classes
+                    .classes
+                    .iter_mut()
+                    .zip(&f.loaded.caps.classes.classes)
+                {
+                    class.voxel_rows = match (class.voxel_rows, theirs.voxel_rows) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
                 loaded.caps.limits.mask_bits = match (loaded.caps.limits.mask_bits, lim.mask_bits) {
                     (0, x) | (x, 0) => x,
                     (x, y) => x.min(y),
@@ -2736,6 +2780,8 @@ mod tests {
                     caches: vec![],
                     banks: vec![],
                     drafting: Default::default(),
+                    whole_tokens: Vec::new(),
+                    patches: None,
                     ragged_axes: vec![],
                     cover_hints: vec![],
                     covers: vec![],

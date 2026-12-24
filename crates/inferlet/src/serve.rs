@@ -54,6 +54,19 @@ impl Request {
     }
 }
 
+/// The byte a `%xx` escape's two digits spell, where both are hex digits:
+/// read from the bytes, so a digit that is part of a wider character, or a
+/// sign (`%+a`), spells none.
+#[must_use]
+pub fn hex_byte(high: u8, low: u8) -> Option<u8> {
+    let digit = |d: u8| {
+        d.is_ascii_hexdigit()
+            .then(|| char::from(d).to_digit(16))
+            .flatten()
+    };
+    u8::try_from(digit(high)? * 16 + digit(low)?).ok()
+}
+
 /// `text` with its `%xx` escapes and `+` decoded.
 fn decode(text: &str) -> String {
     let bytes = text.as_bytes();
@@ -62,12 +75,12 @@ fn decode(text: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => match u8::from_str_radix(&text[i + 1..i + 3], 16) {
-                Ok(b) => {
+            b'%' if i + 2 < bytes.len() => match hex_byte(bytes[i + 1], bytes[i + 2]) {
+                Some(b) => {
                     out.push(b);
                     i += 2;
                 }
-                Err(_) => out.push(b'%'),
+                None => out.push(b'%'),
             },
             b => out.push(b),
         }
@@ -186,5 +199,25 @@ impl SseStream {
     #[must_use]
     pub fn finish(self) -> Response {
         BodyStream::finish(self.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// An escape is two hex digits read from the bytes: a `%` before a
+    /// wider character, a sign, a short end or a non-digit stays as it is,
+    /// and none panics.
+    #[test]
+    fn an_escape_is_two_hex_digits() {
+        let decode = super::decode;
+        assert_eq!(decode("%C3%A9"), "é");
+        assert_eq!(decode("a+b%2Bc"), "a b+c");
+        assert_eq!(decode("%a\u{e9}"), "%a\u{e9}");
+        assert_eq!(decode("%+a"), "% a");
+        assert_eq!(decode("%-a"), "%-a");
+        assert_eq!(decode("%\u{e9}"), "%\u{e9}");
+        assert_eq!(decode("x%"), "x%");
+        assert_eq!(decode("x%4"), "x%4");
+        assert_eq!(decode("%4g"), "%4g");
     }
 }

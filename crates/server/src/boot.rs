@@ -145,7 +145,13 @@ pub(crate) fn load_model_engines(
     let arch = m.arch()?;
     let resolved_model = weights::resolve(&m.weights, Some(&arch))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
-    served_program(m, &arch, resolved_model.path(), platform_of(backend))?;
+    served_program(
+        m,
+        &arch,
+        resolved_model.path(),
+        platform_of(backend),
+        unread_stored(backend, is_cpu),
+    )?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -380,8 +386,10 @@ fn load(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
-    // A route's driver that is not there is refused before any weight is read.
+    // A route's driver or a policy that is not there is refused before any
+    // weight is read or kernel timed.
     let routes = translate::configured_routes(user_cfg)?;
+    let policy = translate::configured_policy(user_cfg)?;
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
     // load).
@@ -391,7 +399,7 @@ fn load(
     tracing::info!("{}", runtime::catalog::programs_source());
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, builtins, routes),
+        Engine::None => return load_without_engine(user_cfg, builtins, routes, policy),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -420,7 +428,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, builtins, engines, metadata, routes)
+    let config = translate::build(user_cfg, builtins, engines, metadata, routes, policy)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -438,6 +446,7 @@ fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     routes: Vec<runtime::inferlet::routes::Routed>,
+    policy: Option<translate::Policy>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
     let arch = m.arch()?;
@@ -455,7 +464,13 @@ fn load_without_engine(
     } else {
         kind.as_str()
     };
-    let deployment = served_program(m, &arch, &artifact, platform_of(backend))?;
+    let deployment = served_program(
+        m,
+        &arch,
+        &artifact,
+        platform_of(backend),
+        unread_stored(backend, kind == config::EngineKind::Cpu),
+    )?;
     let config = translate::build_without_engine(
         user_cfg,
         builtins,
@@ -463,6 +478,7 @@ fn load_without_engine(
         &deployment,
         metadata,
         routes,
+        policy,
     )
     .context("translating to bootstrap::Config")?;
     Ok(Loaded {
@@ -492,9 +508,10 @@ fn served_program(
     arch: &runtime::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem_ir::Platform>,
+    unread: &[poem_ir::Dtype],
 ) -> Result<String> {
     runtime::catalog::clear_program();
-    let served = runtime::catalog::serve_program(arch, checkpoint, platform)
+    let served = runtime::catalog::serve_program(arch, checkpoint, platform, unread)
         .map_err(|why| anyhow!("model {:?}: {why}", m.name))?;
     tracing::info!(
         model = m.name,
@@ -507,6 +524,23 @@ fn served_program(
         "the architecture serves the artifact as stored"
     );
     Ok(served.name)
+}
+
+/// The stored formats the engine `backend` has no kernel for, though the
+/// platform it lowers for reads them as stored: a PTQ1_0 ternary bank on the
+/// CPU engine (served on CUDA's platform), and what the CUDA engine says of
+/// this build ([`backend_cuda::UNREAD_STORED`]). Such a weight is held
+/// widened.
+#[cfg_attr(not(feature = "backend-cuda"), allow(unused_variables))]
+fn unread_stored(backend: &str, cpu: bool) -> &'static [poem_ir::Dtype] {
+    if cpu {
+        return &[poem_ir::Dtype::Ptq1_0];
+    }
+    #[cfg(feature = "backend-cuda")]
+    if backend == "cuda" {
+        return backend_cuda::UNREAD_STORED;
+    }
+    &[]
 }
 
 /// The platform whose planes the backend `backend` reads.
@@ -625,4 +659,20 @@ fn group_engine(e: &config::EngineConfig, group_idx: usize, engine_idx: usize) -
             e.device.len(),
         )
     })
+}
+
+#[cfg(test)]
+mod a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it {
+    use super::unread_stored;
+    use poem_ir::Dtype;
+
+    /// The CPU engine, though served on CUDA's platform, holds a PTQ1_0
+    /// bank widened; the CUDA engine as its build says, other engines not.
+    #[test]
+    fn a_ternary_bank_is_held_widened_where_the_engine_has_no_kernel_for_it() {
+        assert!(unread_stored("cuda", true).contains(&Dtype::Ptq1_0));
+        assert!(unread_stored("metal", false).is_empty());
+        #[cfg(feature = "backend-cuda")]
+        assert_eq!(unread_stored("cuda", false), backend_cuda::UNREAD_STORED);
+    }
 }

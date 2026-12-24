@@ -350,3 +350,101 @@ pub fn act_x_wt(
         Err(crate::kernels_cuda::jit::runtimeless(op))
     }
 }
+
+/// The slab hipBLASLt's products take their workspace in, one a stream
+/// (`linear/dense.rs`).
+pub(crate) const LT_WORKSPACE: &str = "linear.lt_workspace";
+
+/// The slabs a stream that runs products lays whatever its products' widths
+/// (`widest`, `products`, which no ROCm slab here reads): hipBLASLt's workspace at
+/// `workspace_mb`. rocBLAS's own workspace is sized by the call that asks
+/// it, which no trace states; the walk lays it.
+#[must_use]
+pub(crate) fn stream_slabs(
+    workspace_mb: u32,
+    widest: u64,
+    products: &[(u32, u64)],
+    run: u64,
+) -> [(&'static str, u64, crate::dispatch::Laid); 1] {
+    let _ = (widest, products, run);
+    // (hipBLASLt's workspace is taken by the lane: `scratch_shared`)
+    [(
+        LT_WORKSPACE,
+        u64::from(workspace_mb) << 20,
+        crate::dispatch::Laid::Shared,
+    )]
+}
+
+/// The slabs a kernel runs in pieces of whatever is laid of them: none on
+/// ROCm.
+pub(crate) const ADAPTIVE: &[&str] = &[];
+
+/// The run the unfused leg's products are laid at a stream, and the least
+/// it is halved to: no ROCm kernel runs a product in pieces of a slab
+/// ([`ADAPTIVE`]), so neither sizes one; stated as CUDA states them.
+pub(crate) const UNFUSED_BYTES: usize = 256 << 20;
+/// See [`UNFUSED_BYTES`].
+pub(crate) const ANCHOR_WORKING_BYTES: u64 = 16 << 20;
+
+/// The slabs a product of `m` rows over a `[n, k]` plane of 128-wide FP8
+/// blocks lays a stream: its rows' e4m3 codes and their block scales
+/// (`act_quant::quantized_codes`), and the f32 partials of the most K
+/// slices a tile splits into (`act_quant::fp8_partials`, at most eight).
+#[must_use]
+pub(crate) fn fp8_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 3] {
+    let (m, n, k) = (u64::from(m), u64::from(n), u64::from(k));
+    [
+        ("linear.act_quant_codes", (m * k).max(16)),
+        ("linear.act_quant_scales", (m * (k / 128) * 4).max(16)),
+        ("linear.fp8_partials", 8 * m * n * 4),
+    ]
+}
+
+/// The slabs a product of `m` rows over a `[n, k]` MXFP8 plane lays a
+/// stream: its rows' e4m3 codes and their 32-wide blocks' exponents
+/// (`act_quant::matmul_fp8b32_lanes`).
+#[must_use]
+pub(crate) fn mx_slabs(m: u32, n: u32, k: u32) -> [(&'static str, u64); 2] {
+    let _ = n;
+    let (m, k) = (u64::from(m), u64::from(k));
+    [
+        ("linear.act_quant_codes", (m * k).max(16)),
+        ("linear.act_quant_scales", (m * (k / 32)).max(16)),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::act_x_wt;
+    use crate::kernels_cuda::error::Error;
+    use crate::kernels_cuda::jit::Ctx;
+    use crate::kernels_cuda::tensor::Tensor;
+    use dtype::Dtype;
+
+    /// ROCm has no verified f16 product: an f16 projection is refused by the
+    /// op's name before anything is enqueued (the plan a load compiles
+    /// fails there), never run through the bf16 one.
+    #[test]
+    #[allow(unsafe_code)]
+    fn an_f16_product_is_refused_by_name() {
+        // SAFETY: the refusal comes before any fire, so the null stream is
+        // never handed to the runtime.
+        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
+        let act = Tensor::new(0, 4, 32, Dtype::F16);
+        let w = Tensor::new(0, 16, 32, Dtype::F16);
+        let mut y = Tensor::new(0, 4, 16, Dtype::F16);
+        let refused = act_x_wt(&ctx, "linear.matmul", act, w, None, &mut y)
+            .expect_err("an f16 product is refused");
+        assert!(
+            matches!(
+                refused,
+                Error::DtypeUnsupported {
+                    op: "linear.matmul",
+                    dtype: Dtype::F16
+                }
+            ),
+            "{refused}"
+        );
+        assert_eq!(refused.to_string(), "`linear.matmul` has no F16 kernel");
+    }
+}

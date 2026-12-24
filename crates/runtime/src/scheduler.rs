@@ -3,12 +3,14 @@ pub mod cohort;
 pub(crate) mod dispatch;
 pub(crate) mod fire_plan;
 pub(crate) mod frame;
+pub(crate) mod give_back;
 pub mod lane;
 pub(crate) mod probe;
 pub(crate) mod stats;
 pub mod worker;
 
 pub use frame::FrameStamp;
+pub(crate) use give_back::FireGiveBack;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -495,6 +497,7 @@ pub(crate) fn reset() {
     GROUPS.lock().unwrap().clear();
     FRAME_SIZE.store(0, Ordering::Relaxed);
     HOST_COVER.store(0, Ordering::Relaxed);
+    RING_CELLS.store(0, Ordering::Relaxed);
     FRAME_CEILING.store(0, Ordering::Relaxed);
     frame::reset();
     probe::host_submit().reset();
@@ -531,9 +534,13 @@ pub fn configured_submit_depth() -> usize {
 /// of cover, 256 requests of 1024 in / 256 out on Gemma-4-31B held 378 of
 /// 525 seals with the device idle; at three, 17. 0 until measured (the
 /// prewarm's registrations compile the same code at any capacity, and the
-/// warm run itself runs at depth 1).
+/// warm run itself runs at depth 1). Held to what the engines' rings hold
+/// at the frame size and depth of now ([`most_cover`]), whatever was set:
+/// no channel a request takes ([`channel_capacity`]) is past a ring.
 pub fn host_cover() -> usize {
-    HOST_COVER.load(Ordering::Relaxed)
+    HOST_COVER
+        .load(Ordering::Relaxed)
+        .min(most_cover().unwrap_or(0))
 }
 
 /// Sets the measured cover (bootstrap, before ready).
@@ -542,6 +549,34 @@ pub fn set_host_cover(cover: usize) {
 }
 
 static HOST_COVER: AtomicUsize = AtomicUsize::new(0);
+
+/// The most cells one channel's ring holds on every engine of the load
+/// (the least an engine states, [`::engine::Capabilities::ring_cells`]);
+/// `None` where none states a bound.
+pub fn ring_cells() -> Option<u32> {
+    match RING_CELLS.load(Ordering::Relaxed) {
+        0 => None,
+        cells => u32::try_from(cells).ok(),
+    }
+}
+
+/// Sets the engines' bound on a ring (bootstrap, before any channel).
+pub fn set_ring_cells(cells: Option<u32>) {
+    RING_CELLS.store(cells.map_or(0, |c| c as usize), Ordering::Relaxed);
+}
+
+static RING_CELLS: AtomicUsize = AtomicUsize::new(0);
+
+/// The most cover a request's channel fits the engines' rings with at the
+/// frame size and dispatch depth of now
+/// ([`::engine::runahead::Runahead::most_cover`]): `None` where the frames
+/// in flight alone do not fit, `usize::MAX` where no engine bounds a ring.
+pub fn most_cover() -> Option<usize> {
+    ::engine::runahead::Runahead::unstaged(
+        u8::try_from(configured_dispatch_depth()).unwrap_or(u8::MAX),
+    )
+    .most_cover(configured_frame_size(), ring_cells())
+}
 
 pub fn set_dispatch_depth(depth: usize) {
     frame::set_dispatch_depth(depth);
@@ -559,6 +594,12 @@ pub enum ReconfigureRefused {
         asked: usize,
         ceiling: usize,
     },
+    /// A frame size whose frames in flight alone take more cells than the
+    /// engines' rings hold.
+    PastRing {
+        asked: usize,
+        cells: u32,
+    },
 }
 
 impl std::fmt::Display for ReconfigureRefused {
@@ -573,6 +614,12 @@ impl std::fmt::Display for ReconfigureRefused {
                 f,
                 "a frame size of {asked} is past the load's {ceiling}, which its \
                  run-ahead window was laid for; load at the larger frame size"
+            ),
+            Self::PastRing { asked, cells } => write!(
+                f,
+                "a frame size of {asked} at {} frames in flight takes more than the {cells} \
+                 cells the engines' channel rings hold",
+                configured_dispatch_depth()
             ),
         }
     }
@@ -595,6 +642,17 @@ pub fn reconfigure(frame_size: usize) -> Result<(), ReconfigureRefused> {
             asked: frame_size,
             ceiling,
         });
+    }
+    if let Some(cells) = ring_cells() {
+        let frames = ::engine::runahead::Runahead::unstaged(
+            u8::try_from(configured_dispatch_depth()).unwrap_or(u8::MAX),
+        );
+        if frames.most_cover(frame_size, Some(cells)).is_none() {
+            return Err(ReconfigureRefused::PastRing {
+                asked: frame_size,
+                cells,
+            });
+        }
     }
     set_frame_size(frame_size);
     Ok(())
@@ -699,6 +757,7 @@ pub(crate) fn submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
     rs_copy: Option<::engine::StateCopy>,
     frame: Option<FrameStamp>,
     lora_program: bool,
+    give_back: Option<Arc<FireGiveBack>>,
 ) -> Result<()> {
     let prelaunch_copy = (!copy_src.is_empty()).then_some(::engine::KvCopy {
         src: handle.device_domain(),
@@ -718,7 +777,24 @@ pub(crate) fn submit_prebuilt_tracked_async_with_kv_and_rs_copy_on(
         rs_copy,
         frame,
         lora_program,
+        give_back,
     )
+}
+
+/// Takes `pid`'s fires held for room on `engine` back out of their
+/// batches, with what its pipelines queued behind them, their leases and
+/// touches given back ([`FireGiveBack`]); they go again once it is resident
+/// again, and fail as any queued fire if it ends first. How many fires,
+/// answered once their leases are given back; 0 at once where none is
+/// held, or where one of them cannot give its lease back.
+pub(crate) async fn give_back_held(engine: usize, pid: ProcessId) -> usize {
+    let Ok(handle) = scheduler_handle(engine) else {
+        return 0;
+    };
+    let Some(answer) = worker::ask_give_back(&handle, pid, engine) else {
+        return 0;
+    };
+    answer.await.unwrap_or(0)
 }
 
 /// The times the engine lanes slept on their queues (nothing queued, nothing

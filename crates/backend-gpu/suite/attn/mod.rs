@@ -1,4 +1,5 @@
 mod kv_append;
+mod packing_bounds;
 mod pool;
 mod rel_pos;
 mod ring;

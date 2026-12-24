@@ -672,13 +672,24 @@ pub(crate) fn bind_context() -> Result<(), Fault> {
     Ok(())
 }
 
+/// The driver initialised; `None` where it does not load on this machine or
+/// refuses.
+pub(crate) fn driver_up() -> Option<()> {
+    // SAFETY: probing for the library only tries to load it; no symbol from
+    // it is called. (`init` panics where it does not load.)
+    if !unsafe { dr::is_culib_present() } {
+        return None;
+    }
+    cudarc::driver::result::init().ok()
+}
+
 #[must_use]
 pub fn arch() -> Option<&'static str> {
     use dr::CUdevice_attribute as Attr;
 
     static ARCH: OnceLock<Option<String>> = OnceLock::new();
     ARCH.get_or_init(|| {
-        cudarc::driver::result::init().ok()?;
+        driver_up()?;
         let mut ordinal: i32 = 0;
 
         // SAFETY: `ordinal` is a local out-pointer.

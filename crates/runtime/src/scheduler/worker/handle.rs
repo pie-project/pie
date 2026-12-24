@@ -205,20 +205,21 @@ impl SchedulerHandle {
         prelaunch_state_copy: Option<StateCopy>,
         frame: Option<FrameStamp>,
         lora_program: bool,
+        give_back: Option<std::sync::Arc<crate::scheduler::FireGiveBack>>,
     ) -> Result<()> {
-        self.send(SchedulerItem::Launch {
-            pending: PendingRequest::direct(
-                request,
-                instance_id,
-                completion,
-                Some(process_id),
-                Some(pipeline_id),
-                prelaunch_copy,
-                prelaunch_state_copy,
-                frame,
-                lora_program,
-            ),
-        })
+        let mut pending = PendingRequest::direct(
+            request,
+            instance_id,
+            completion,
+            Some(process_id),
+            Some(pipeline_id),
+            prelaunch_copy,
+            prelaunch_state_copy,
+            frame,
+            lora_program,
+        );
+        pending.give_back = give_back;
+        self.send(SchedulerItem::Launch { pending })
     }
 
     pub fn frame_truncate(&self, lane: ProcessId, seq: u64, submitted: u32) -> Result<()> {
@@ -373,7 +374,7 @@ impl SchedulerHandle {
                 planner.wait_idle_room(pid, run, pieces, singles),
             )
             .await
-            .map_err(|why| why.to_string())
+            .map_err(|why| why.coded())
         };
         let suspend = |run: u32, pieces: u32, singles: u32| {
             holds()
@@ -392,7 +393,7 @@ impl SchedulerHandle {
                 planner.wait_bind_room(pid, run, pieces, singles),
             )
             .await
-            .map_err(|why| why.to_string())
+            .map_err(|why| why.coded())
         };
         // However the bind ends, the pool no longer counts its need.
         let leave = move || {
@@ -418,6 +419,12 @@ impl SchedulerHandle {
             settle,
         )
         .await?;
+        if let Some(tracker) = crate::store::vm::tracker(engine) {
+            tracker.guest_held_by(
+                crate::store::vm::GuestItem::Instance(bound.instance_id),
+                pid,
+            );
+        }
         Ok((registered, bound))
     }
 

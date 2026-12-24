@@ -500,7 +500,7 @@ impl<B: GpuApi> Run<'_, B> {
                 }
                 crate::kernels_slang::conv::rule::group_first(
                     self.ctx,
-                    self.tensor(*x),
+                    self.uncut(*x),
                     self.tensor(*csr),
                     self.tensor(*groups),
                     self.tensor(*lanes),

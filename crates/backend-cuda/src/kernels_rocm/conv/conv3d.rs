@@ -22,19 +22,13 @@ const MFMA_TILE: [u32; 2] = [64, 64];
 const MFMA_BLOCK: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimePad {
-    Zero,
-    Replicate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv3d {
     pub k: [u32; 3],
     pub stride: [u32; 3],
     pub pad: [u32; 3],
     pub pad_back: [u32; 3],
     pub causal_t: bool,
-    pub time_pad: TimePad,
+    pub pad_mode: [poem_ir::PadMode; 3],
 }
 
 impl Conv3d {
@@ -46,7 +40,7 @@ impl Conv3d {
             pad: [0, pad[0], pad[1]],
             pad_back: [0, pad[0], pad[1]],
             causal_t: false,
-            time_pad: TimePad::Zero,
+            pad_mode: [poem_ir::PadMode::Zero; 3],
         }
     }
 
@@ -213,7 +207,7 @@ pub fn conv3d_on(
         ph: stated(OP, conv.pad[1])?,
         pw: stated(OP, conv.pad[2])?,
         causal: i32::from(conv.causal_t),
-        replicate: i32::from(conv.time_pad == TimePad::Replicate),
+        replicate: poem_ir::PadMode::replicating(conv.pad_mode).cast_signed(),
         lanes,
         rows_out,
         x_base: stated(OP, bases[0])?,

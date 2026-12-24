@@ -141,7 +141,9 @@ fn a_windowed_attention_pools_its_queries() {
     for pool in [false, true] {
         let trace = trace_hybrid("windowed", &Windowed { pool }, Platform::Cuda);
         let source = ztensor::Source::open(&container).expect("the container opens");
-        let contract = poem::import::Builder::new(&source, 1, Platform::Cuda).build();
+        let contract = poem::import::Builder::new(&source, 1, Platform::Cuda)
+            .build()
+            .expect("the contract builds");
         drop(source);
         let max_voxels: u32 = 4 * 16 * 16;
         let mut shell = Shell::load(Boot {
@@ -169,11 +171,13 @@ fn a_windowed_attention_pools_its_queries() {
                 lane: 0,
                 clips: &boxes[..1],
                 payload: &payloads[0],
+                input: 0,
             },
             Clips {
                 lane: 1,
                 clips: &boxes[1..],
                 payload: &payloads[1],
+                input: 0,
             },
         ];
         let answered = shell.fire_voxels(&lanes, &fired).expect("the step fires");

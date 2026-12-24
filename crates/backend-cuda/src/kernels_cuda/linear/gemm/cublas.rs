@@ -14,6 +14,7 @@
 //! algorithm with it, else the product then its epilogue on the row
 //! skeleton.
 
+use super::{ANCHOR_PRODUCTS, ANCHOR_ZERO_BIAS, LT_WORKSPACE, UNFUSED_BYTES};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,13 +72,20 @@ fn streamed(ctx: &Ctx, epi: &Epilogue, w: u64, m: i32, n: i32, k: i32) -> Option
             }
             let stated = skinny_rows(&tuning, rows, cols, depth).is_some();
             // Where the device's measured product times are laid (a served
-            // load's), they choose among the candidates, the tile rule's
-            // stated first; unmeasured, the stated one serves, noted.
+            // load's), they choose among the candidates that sum in the
+            // tile rule's stated one's order; unmeasured, the stated one
+            // serves, noted.
             let Some(routes) = ctx.routes() else {
                 return stated.then_some(Skeleton::Skinny);
             };
             let listed = candidates(&tuning, rows, cols, depth, stated);
-            let codes: Vec<u32> = listed.iter().map(|c| c.code).collect();
+            let codes: Vec<_> = listed
+                .iter()
+                .map(|c| crate::kernels_cuda::linear::routes::Candidate {
+                    code: c.code,
+                    reduction: c.serves.reduction(),
+                })
+                .collect();
             let shape = crate::kernels_cuda::linear::routes::Shape {
                 kind: crate::kernels_cuda::linear::routes::Kind::Plain,
                 rows: cols,
@@ -238,6 +246,7 @@ pub(crate) fn act_x_wt(
         let status = gemm_ex(
             handle,
             call,
+            BF16,
             cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         );
         // SAFETY: as above.
@@ -298,6 +307,7 @@ pub(crate) fn act_x_wt(
     let status = gemm_ex(
         handle,
         call,
+        BF16,
         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
     );
     if status != cublasStatus_t::CUBLAS_STATUS_SUCCESS {
@@ -315,13 +325,13 @@ pub(crate) fn act_x_wt(
 /// serves is one the routes may later serve on cuBLASLt
 /// (`routes_by_body`): its cuBLASLt workspace is sized too, the slab alone,
 /// asking cuBLASLt for no plan or heuristic of a product the walk does not
-/// run on it. True where it sized it.
-fn size_lt_leg(ctx: &Ctx, op: &'static str, skeleton: Skeleton) -> Result<bool, Error> {
+/// run on it.
+fn size_lt_leg(ctx: &Ctx, op: &'static str, skeleton: Skeleton) -> Result<(), Error> {
     if !(crate::kernels_cuda::sizing::active()
         && matches!(skeleton, Skeleton::Skinny)
         && ctx.routes().is_some())
     {
-        return Ok(false);
+        return Ok(());
     }
     let tuning = ctx.tuning();
     let want = with_device(|device| {
@@ -329,7 +339,7 @@ fn size_lt_leg(ctx: &Ctx, op: &'static str, skeleton: Skeleton) -> Result<bool, 
         device.lt.workspace_bytes
     });
     ctx.scratch_stream(op, LT_WORKSPACE, want)?;
-    Ok(true)
+    Ok(())
 }
 
 /// The cuBLASLt workspace a product runs with: the stream's slab of `want`
@@ -363,14 +373,18 @@ pub(crate) fn anchored(
     if m <= 0 || n <= 0 || k <= 0 || epi.plain() || ins.len() > MAX_INS || outs.len() > MAX_OUTS {
         return Ok(false);
     }
+    // Which leg serves a product turns on its rows (the streamed
+    // skeletons' row bounds), and a fire's rows are not the walk's: a walk
+    // lays the unfused legs' slabs wherever a fire of its composition may
+    // reach them, whatever leg the walk itself takes.
+    if crate::kernels_cuda::sizing::active()
+        && let Some(rows) = unfused_rows(ctx, epi, outs.len(), m, n, k)
+    {
+        size_unfused_leg(ctx, op, epi, rows, n)?;
+    }
     if let Some(skeleton) = streamed(ctx, epi, w, m, n, k) {
         skeleton.fire(ctx, epi, w, act, ins, outs, paging, m, n, k)?;
-        // The unfused leg's products, where the routes serve it on cuBLASLt.
-        if size_lt_leg(ctx, op, skeleton)?
-            && let Some(row_bytes) = unfused_row_bytes(epi, n)
-        {
-            ctx.scratch_stream(op, ANCHOR_PRODUCTS, unfused_run(row_bytes, m) * row_bytes)?;
-        }
+        size_lt_leg(ctx, op, skeleton)?;
         return Ok(true);
     }
     if let [out] = outs
@@ -674,9 +688,6 @@ fn biased_on_lt(
     Ok(true)
 }
 
-/// A bias of zeros, one a column: the twin's, its products already biased.
-const ANCHOR_ZERO_BIAS: &str = "linear.anchor_zero_bias";
-
 /// `y = act . w^T` as `epi` reads its products: rounded to bf16, or its f32
 /// sums.
 #[allow(clippy::too_many_arguments)]
@@ -698,9 +709,6 @@ fn product(
     }
 }
 
-/// The most scratch the unfused leg's products take at once.
-const UNFUSED_BYTES: usize = 256 << 20;
-
 /// The bytes a row of the unfused leg's products takes, where the row
 /// skeleton carries the leg.
 fn unfused_row_bytes(epi: &Epilogue, n: i32) -> Option<usize> {
@@ -713,10 +721,105 @@ fn unfused_run(row_bytes: usize, m: i32) -> usize {
     (UNFUSED_BYTES / row_bytes).clamp(1, m as usize)
 }
 
-/// The plane an anchored region's unfused leg lands its products in.
-const ANCHOR_PRODUCTS: &str = "linear.anchor_products";
+/// The bytes a row of the bias twin's products takes, where its leg
+/// carries `epi`: cuBLASLt's product and bias, then the rest of `epi` on
+/// the row skeleton over a zero bias.
+fn biased_row_bytes(epi: &Epilogue, n: i32) -> Option<usize> {
+    epi.twin()
+        .filter(|(twin, _)| epi.parts() == 1 && RowLeg::of(twin, n.unsigned_abs()).is_some())
+        .map(|_| n as usize * 2)
+}
 
-fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublasStatus_t {
+/// The rows of the unfused legs' slabs a walk of `m` rows of `epi` lays:
+/// `m` where some row count a fire of it may launch at, up to `m`
+/// ([`sizing::rows_upto`]), is past what the streamed skeletons serve and
+/// cuBLASLt plans no product of it whole (`on_lt`'s plan, for an epilogue
+/// cuBLASLt carries); else none.
+///
+/// [`sizing::rows_upto`]: crate::kernels_cuda::sizing::rows_upto
+fn unfused_rows(ctx: &Ctx, epi: &Epilogue, outs: usize, m: i32, n: i32, k: i32) -> Option<i32> {
+    let lt_shape = outs == 1 && epi.parts() == 1 && epi.lt().is_some();
+    let workspace = (ctx.tuning().gemm_workspace_mb() as usize) << 20;
+    let upto = u32::try_from(m).unwrap_or(0);
+    crate::kernels_cuda::sizing::rows_upto(upto)
+        .into_iter()
+        .filter_map(|rows| i32::try_from(rows).ok())
+        .any(|rows| {
+            !streams(ctx, epi, rows, n, k)
+                && !(lt_shape
+                    && with_device(|device| {
+                        device.configure(workspace);
+                        device.plans(rows, n, k)
+                    }))
+        })
+        .then_some(m)
+}
+
+/// Whether [`streamed`] serves `rows` of `epi` on a streamed skeleton
+/// whatever routes a served load lays: a row count the routes choose for
+/// may go to cuBLASLt.
+fn streams(ctx: &Ctx, epi: &Epilogue, rows: i32, n: i32, k: i32) -> bool {
+    let tuning = ctx.tuning();
+    let skinny = Skeleton::Skinny.covers(epi, rows, n, k, &tuning);
+    let sms = ctx.multiprocessors().unwrap_or(1).max(1);
+    let wide = u32::try_from(n).unwrap_or(0) / 64 >= (sms / 2).max(1);
+    if (12..=crate::kernels_cuda::linear::skeleton::ROWS_M as i32).contains(&rows) && skinny && wide
+    {
+        return true;
+    }
+    if u32::try_from(rows).is_ok_and(|r| r <= tuning.gemm_streamed_until())
+        && [Skeleton::Gemv, Skeleton::Rows]
+            .iter()
+            .any(|s| s.covers(epi, rows, n, k, &tuning))
+    {
+        return true;
+    }
+    ctx.routes().is_none()
+        && skinny
+        && u32::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(epi.parts()))
+            .is_some_and(|cols| {
+                skinny_rows(&tuning, rows.unsigned_abs(), cols, k.unsigned_abs()).is_some()
+            })
+}
+
+/// A size-only walk's ask of the unfused legs' slabs for `m` rows of `epi`:
+/// the products of whichever leg carries it, and the bias twin's zero bias.
+fn size_unfused_leg(
+    ctx: &Ctx,
+    op: &'static str,
+    epi: &Epilogue,
+    m: i32,
+    n: i32,
+) -> Result<(), Error> {
+    let biased = biased_row_bytes(epi, n);
+    let products = [unfused_row_bytes(epi, n), biased]
+        .into_iter()
+        .flatten()
+        .map(|row_bytes| unfused_run(row_bytes, m) * row_bytes)
+        .max();
+    if let Some(bytes) = products {
+        ctx.scratch_stream(op, ANCHOR_PRODUCTS, bytes)?;
+    }
+    if let Some(row_bytes) = biased {
+        ctx.scratch_stream_zeroed(op, ANCHOR_ZERO_BIAS, row_bytes)?;
+    }
+    Ok(())
+}
+
+/// How a product's operands and its result are stored: `(a and b, c)`.
+type Planes = (cudaDataType, cudaDataType);
+
+/// bf16 operands landing bf16.
+const BF16: Planes = (cudaDataType::CUDA_R_16BF, cudaDataType::CUDA_R_16BF);
+
+fn gemm_ex(
+    handle: cublasHandle_t,
+    call: Call,
+    (ab, c): Planes,
+    algo: cublasGemmAlgo_t,
+) -> cublasStatus_t {
     let alpha = 1.0f32;
     let beta = 0.0f32;
     if crate::kernels_cuda::sizing::active() {
@@ -727,8 +830,8 @@ fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublas
         // SAFETY: `handle` is a live cuBLAS handle (a `Ctx`'s, or the arena's
         // borrowed one) and `alpha`/`beta` are host f32 locals, as the default
         // pointer mode and the 32F compute type take. `call` names an `m x k`
-        // act, an `n x k` weight and an `m x n` y, all bf16: the caller's
-        // tensors, or the arena's slabs allocated at those sizes.
+        // act, an `n x k` weight stored `ab` and an `m x n` y stored `c`: the
+        // caller's tensors, or the arena's slabs allocated at those sizes.
         unsafe {
             cublasGemmEx(
                 handle,
@@ -739,14 +842,14 @@ fn gemm_ex(handle: cublasHandle_t, call: Call, algo: cublasGemmAlgo_t) -> cublas
                 call.k,
                 std::ptr::from_ref(&alpha).cast(),
                 dev(call.w),
-                cudaDataType::CUDA_R_16BF,
+                ab,
                 call.k,
                 dev(call.act),
-                cudaDataType::CUDA_R_16BF,
+                ab,
                 call.k,
                 std::ptr::from_ref(&beta).cast(),
                 dev_mut(call.y),
-                cudaDataType::CUDA_R_16BF,
+                c,
                 call.n,
                 cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 algo,
@@ -769,7 +872,12 @@ pub(crate) fn act_x_wt_f32(
 ) -> Result<(), Error> {
     let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
     let call = Call { act, w, y, m, n, k };
-    let status = gemm_ex_f32(handle, call);
+    let status = gemm_ex(
+        handle,
+        call,
+        (cudaDataType::CUDA_R_16BF, cudaDataType::CUDA_R_32F),
+        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+    );
     if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
         Ok(())
     } else {
@@ -780,45 +888,53 @@ pub(crate) fn act_x_wt_f32(
     }
 }
 
-/// `call`'s product landing f32 (`call.y` an `m x n` f32 plane) on
-/// `handle`'s stream: an anchored region's products where it reads them as
-/// they are summed.
-fn gemm_ex_f32(handle: cublasHandle_t, call: Call) -> cublasStatus_t {
-    let (alpha, beta) = (1.0f32, 0.0f32);
-    if crate::kernels_cuda::sizing::active() {
-        // A size-only walk (`crate::kernels_cuda::sizing`) runs no product.
-        crate::kernels_cuda::sizing::counted();
-        cublasStatus_t::CUBLAS_STATUS_SUCCESS
+/// `y = act . w^T` over f16 operands landing f16, one cuBLAS call as torch
+/// runs a half product (`at::cuda::blas::gemm<at::Half>`: `cublasGemmEx` on
+/// `CUDA_R_16F` planes, `CUBLAS_COMPUTE_32F`, `CUBLAS_GEMM_DEFAULT_TENSOR_OP`).
+/// Its products sum in f32 and land rounded to f16 once; the handle takes
+/// the default math mode for it, as torch's default
+/// `allow_fp16_reduced_precision_reduction = True` leaves it (a split's
+/// partials may then sum in f16), and is set back at once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn act_x_wt_f16(
+    ctx: &Ctx,
+    op: &'static str,
+    act: u64,
+    w: u64,
+    y: u64,
+    m: i32,
+    n: i32,
+    k: i32,
+) -> Result<(), Error> {
+    use cudarc::cublas::sys::{cublasMath_t, cublasSetMathMode};
+    if m <= 0 || n <= 0 || k <= 0 {
+        return Ok(());
+    }
+    let handle: cublasHandle_t = ctx.cublas(op)?.cast::<cublasContext>();
+    // SAFETY: `handle` is this context's live cuBLAS handle.
+    unsafe { cublasSetMathMode(handle, cublasMath_t::CUBLAS_DEFAULT_MATH) };
+    let status = gemm_ex(
+        handle,
+        Call { act, w, y, m, n, k },
+        (cudaDataType::CUDA_R_16F, cudaDataType::CUDA_R_16F),
+        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    );
+    // SAFETY: as above.
+    unsafe {
+        cublasSetMathMode(
+            handle,
+            cublasMath_t::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+        )
+    };
+    if status == cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        Ok(())
     } else {
-        // SAFETY: `handle` is a live cuBLAS handle bound to the caller's stream;
-        // the operands are device rows of the call's extents.
-        unsafe {
-            cublasGemmEx(
-                handle,
-                cublasOperation_t::CUBLAS_OP_T,
-                cublasOperation_t::CUBLAS_OP_N,
-                call.n,
-                call.m,
-                call.k,
-                std::ptr::from_ref(&alpha).cast(),
-                dev(call.w),
-                cudaDataType::CUDA_R_16BF,
-                call.k,
-                dev(call.act),
-                cudaDataType::CUDA_R_16BF,
-                call.k,
-                std::ptr::from_ref(&beta).cast(),
-                dev_mut(call.y),
-                cudaDataType::CUDA_R_32F,
-                call.n,
-                cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )
-        }
+        Err(refuse(
+            op,
+            format!("`cublasGemmEx` answered {status:?} at M={m} N={n} K={k}"),
+        ))
     }
 }
-
-const LT_WORKSPACE: &str = "linear.lt_workspace";
 
 struct LtCtx {
     handle: lt::cublasLtHandle_t,
@@ -1276,6 +1392,9 @@ struct Device {
     tiles: HashMap<(i32, i32, i32), Option<Tile>>,
     /// The candidates of a decode product, by shape (`candidates`).
     listed: HashMap<(u32, u32, u32, bool), Arc<Vec<Candidate>>>,
+    /// Whether cuBLASLt plans a product of the shape (`plans`): a walk
+    /// asks it of the row counts its fires may launch at.
+    planned: HashMap<(i32, i32, i32), bool>,
 }
 
 /// An epilogue as the heuristic cache keys it.
@@ -1301,6 +1420,7 @@ fn with_device<R>(f: impl FnOnce(&mut Device) -> R) -> R {
                 lt_picks: HashMap::new(),
                 tiles: HashMap::new(),
                 listed: HashMap::new(),
+                planned: HashMap::new(),
             }))
         }))
     };
@@ -1319,7 +1439,25 @@ impl Device {
             self.epilogues.clear();
             self.tiles.clear();
             self.listed.clear();
+            self.planned.clear();
         }
+    }
+
+    /// Whether cuBLASLt plans a product of `m x n x k` ([`Device::plan_for`]),
+    /// its plan not kept: a walk asks it of the row counts its fires may
+    /// launch at.
+    fn plans(&mut self, m: i32, n: i32, k: i32) -> bool {
+        if self.plans.contains_key(&(m, n, k)) {
+            return true;
+        }
+        if !self.lt.ensure() {
+            return false;
+        }
+        let (handle, workspace) = (self.lt.handle, self.lt.workspace_bytes);
+        *self
+            .planned
+            .entry((m, n, k))
+            .or_insert_with(|| build_lt_plan(handle, workspace, m, n, k).is_some())
     }
 
     fn plan_for(&mut self, call: Call) -> Option<Arc<LtPlan>> {
@@ -1465,6 +1603,18 @@ const LT_CANDIDATES: usize = 2;
 enum Serves {
     Skinny,
     Lt(lt::cublasLtMatmulHeuristicResult_t),
+}
+
+impl Serves {
+    /// The order it sums K in: the skinny skeleton's own; a cuBLASLt
+    /// algorithm's is cuBLASLt's, stated nowhere.
+    fn reduction(&self) -> crate::kernels_cuda::linear::routes::Reduction {
+        use crate::kernels_cuda::linear::routes::Reduction;
+        match self {
+            Serves::Skinny => Reduction::Stated("skinny"),
+            Serves::Lt(_) => Reduction::Opaque,
+        }
+    }
 }
 
 /// One kernel that can serve a decode product, under its code.
@@ -1654,6 +1804,126 @@ fn clear_lt_pick(m: u32, n: u32, k: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A walk lays the unfused leg's products where a fire of fewer rows
+    /// than its own may fall to that leg, whatever leg the walk takes, and
+    /// none where no fire of its composition reaches the leg.
+    #[test]
+    fn a_walk_lays_the_unfused_legs_products_where_a_fire_may_reach_them() {
+        use crate::kernels_cuda::linear::skeleton::{
+            Anchored, Contraction, Input, Layout, Pointwise, Quant,
+        };
+        use dtype::Dtype;
+        use poem_loop::{Binary, Op, Region, Shape};
+        if !crate::device::present() {
+            eprintln!("skipping: no CUDA device on this machine");
+            return;
+        }
+        let _dev = crate::device::Context::bind(0, None).expect("bind cuda device 0");
+        // A product scaled by a column: cuBLASLt has no such epilogue.
+        let scaled = Epilogue::interned(&Anchored {
+            epilogue: Some(Pointwise {
+                region: Region {
+                    width: 8,
+                    params: vec![Shape::Row, Shape::Row],
+                    ops: vec![Op::Binary(Binary::Mul, 0, 1)],
+                    results: vec![2],
+                    rounds: vec![(2, Dtype::Bf16)],
+                },
+                inputs: vec![Input::Column],
+            }),
+            ..Anchored::plain(Contraction {
+                n: 8,
+                k: 8,
+                layout: Layout::Dense,
+                quant: Quant::Plain(Dtype::Bf16),
+                acc: Some(Dtype::Bf16),
+            })
+        })
+        .expect("a scale");
+        assert!(scaled.lt().is_none(), "cuBLASLt lands no scale");
+        // SAFETY: a size-only walk launches nothing on the stream.
+        let ctx = unsafe { Ctx::on(core::ptr::null_mut()) };
+        let laid = |m: i32, n: i32| {
+            crate::kernels_cuda::sizing::begin();
+            // Aligned stand-in addresses: a walk reads none of them.
+            let at = 1 << 12;
+            let served = anchored(
+                &ctx,
+                "test",
+                scaled,
+                at,
+                at,
+                &[In::column(at)],
+                &[at],
+                None,
+                m,
+                n,
+                n,
+            );
+            let footprint = crate::kernels_cuda::sizing::end();
+            assert!(served.expect("walked"), "{m} rows walk");
+            footprint
+                .slabs
+                .iter()
+                .find(|(name, _)| *name == ANCHOR_PRODUCTS)
+                .map_or(0, |(_, bytes)| *bytes)
+        };
+        // One row: every fire of it streams, and none reaches the leg.
+        assert_eq!(laid(1, 384), 0, "a gemv composition lays no products");
+        // Fires launch at the load's buckets alone: a walk served streamed
+        // whose fewer bucket rows are streamed too lays nothing.
+        let at_buckets = |m: i32, n: i32, buckets: &[u32]| {
+            crate::kernels_cuda::sizing::begin();
+            crate::kernels_cuda::sizing::fire_rows(buckets.iter().copied());
+            let at = 1 << 12;
+            let served = anchored(
+                &ctx,
+                "test",
+                scaled,
+                at,
+                at,
+                &[In::column(at)],
+                &[at],
+                None,
+                m,
+                n,
+                n,
+            );
+            let footprint = crate::kernels_cuda::sizing::end();
+            assert!(served.expect("walked"), "{m} rows walk");
+            footprint
+                .slabs
+                .iter()
+                .any(|(name, _)| *name == ANCHOR_PRODUCTS)
+        };
+        for n in [384, 1024, 4096] {
+            for m in 2..=64 {
+                if streams(&ctx, scaled, 1, n, n) && streams(&ctx, scaled, m, n, n) {
+                    let bm = u32::try_from(m).expect("rows");
+                    assert!(
+                        !at_buckets(m, n, &[1, bm]),
+                        "{m} x {n} at buckets 1 and {m}"
+                    );
+                }
+            }
+        }
+        // A walk served streamed over rows some fewer of which are not.
+        for n in [384, 1024, 4096] {
+            for m in 17..=64 {
+                if streamed(&ctx, scaled, 0, m, n, n).is_some()
+                    && (1..m).any(|rows| !streams(&ctx, scaled, rows, n, n))
+                {
+                    let row_bytes = unfused_row_bytes(scaled, n).expect("a row leg");
+                    let got = laid(m, n);
+                    assert!(
+                        got >= row_bytes,
+                        "{m} x {n}: {got} bytes laid, a row takes {row_bytes}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn tile_and_skinny_rows_are_invariant_to_lt_pick() {

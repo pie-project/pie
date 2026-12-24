@@ -829,6 +829,17 @@ pub mod dr {
             hip::hipStreamWaitValue32(stream, addr as *mut c_void, value, flags, u32::MAX)
         })
     }
+    pub unsafe fn cuStreamWriteValue32_v2(
+        stream: CUstream,
+        addr: CUdeviceptr,
+        value: u32,
+        flags: c_uint,
+    ) -> CUresult {
+        // SAFETY: the caller's contract for a device-visible word at `addr`.
+        CUresult::of(unsafe {
+            hip::hipStreamWriteValue32(stream, addr as *mut c_void, value, flags)
+        })
+    }
     pub unsafe fn cuGraphGetNodes(
         graph: CUgraph,
         nodes: *mut CUgraphNode,

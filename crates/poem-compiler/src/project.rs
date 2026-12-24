@@ -1642,6 +1642,8 @@ fn extract_stage_trace(
         inputs: b.new_inputs,
         banks: b.new_banks,
         drafting: whole.drafting.clone(),
+        whole_tokens: whole.whole_tokens.clone(),
+        patches: whole.patches,
         ragged_axes: whole.ragged_axes.clone(),
         cover_hints: new_cover_hints,
         covers: Vec::new(),

@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use poem::pattern::{Attr, Template};
-use poem_ir::{Def, Guard, Operands, Operation, Trace, ValueId};
+use poem_ir::{Def, Dtype, Guard, Operands, Operation, Trace, ValueId};
 
 use super::Match;
 use crate::tree::{self, Tree};
@@ -353,6 +353,8 @@ pub(super) fn matched_with(
     let mut found = None;
     extend(trace, uses, shape, 0, at, start, &mut |binding| {
         let ok = escapes_nothing(uses, shape, binding)
+            && binds_its_dtypes(trace, shape, binding)
+            && meets_as_written(trace, shape, binding)
             && keeps_order(trace, binding)
             && mixed_guard_refusal(trace, uses, binding).is_none()
             && admits(&Match {
@@ -588,8 +590,104 @@ pub(super) fn mixed_guard_refusal(
     None
 }
 
-/// A value the pattern computes but does not export is gone once fused, so
-/// nothing outside the match may read it.
+fn tensor_dtype(ty: &poem_ir::Ty) -> Option<poem_ir::Dtype> {
+    match ty {
+        poem_ir::Ty::Tensor { dtype, .. } => Some(*dtype),
+        poem_ir::Ty::Struct(_) => None,
+    }
+}
+
+/// Whether the match binds the dtypes its template states. A template's
+/// holes state theirs, and a kernel takes others where it has a variant for
+/// them, so a stated float dtype renames as the holes bind it: the holes
+/// stated at one float dtype bind one float dtype together (`x` and `y` at
+/// F32, or both at bf16), and each value the match writes (each export, the
+/// plane its kernel writes) stated at it binds that one too. A hole of an
+/// integer dtype (a page, a pick) binds exactly it, and a written value at
+/// a dtype no hole states binds exactly it.
+fn binds_its_dtypes(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
+    let p = &shape.template.trace;
+    let bound = |pv: usize| {
+        let tv = b.values[pv]?;
+        Some((
+            tensor_dtype(&p.values[pv].ty)?,
+            tensor_dtype(&trace.values[tv.0 as usize].ty)?,
+        ))
+    };
+    let float = |d: Dtype| matches!(d, Dtype::F32 | Dtype::F16 | Dtype::Bf16);
+    let mut renamed: Vec<(Dtype, Dtype)> = Vec::new();
+    for pv in (0..p.values.len()).filter(|&pv| shape.kinds[pv] == Kind::Any) {
+        let Some((stated, have)) = bound(pv) else {
+            continue;
+        };
+        if !float(stated) || !float(have) {
+            if have != stated {
+                return false;
+            }
+            continue;
+        }
+        match renamed.iter().find(|(from, _)| *from == stated) {
+            Some(&(_, to)) if to != have => return false,
+            Some(_) => {}
+            None => renamed.push((stated, have)),
+        }
+    }
+    shape.template.exports.iter().all(|export| {
+        let Some((stated, have)) = bound(export.0 as usize) else {
+            return true;
+        };
+        let to = (renamed.iter())
+            .find(|(from, _)| *from == stated)
+            .map_or(stated, |&(_, to)| to);
+        have == to
+    })
+}
+
+/// Whether each matched element-wise op's operands meet as its template's
+/// do: where the template's meet at one last extent (`x[.., W]` with
+/// `lo[W]`), the trace's meet at one too; where the template broadcasts
+/// (`W` with `[1]`), whatever the op admits. Where the template's are both
+/// rows, the trace's are both rows, or neither is: a kernel written for two
+/// rows reads one vector every row shares past its end. A template's one column meets
+/// any (a reduction over a placeholder head is one column wide in the
+/// template). Local to one op, so a template's one placeholder width
+/// compares nothing across ops.
+fn meets_as_written(trace: &Trace, shape: &Shape, b: &Binding) -> bool {
+    use poem_ir::ops::elemwise::Elemwise;
+    let operands = |t: &Trace, n: usize| match &t.nodes[n].op {
+        Operation::Elemwise(Elemwise::Binary { x, y, .. }) => vec![*x, *y],
+        Operation::Elemwise(Elemwise::Select { cond, a, b, .. }) => vec![*cond, *a, *b],
+        _ => Vec::new(),
+    };
+    let last = |t: &Trace, v: ValueId| match &t.values[v.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => shape.last().cloned(),
+        poem_ir::Ty::Struct(_) => None,
+    };
+    let rowed = |t: &Trace, v: ValueId| match &t.values[v.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => {
+            (shape.first()).is_some_and(|dim| !matches!(dim, poem_ir::Dim::Const(_)))
+        }
+        poem_ir::Ty::Struct(_) => false,
+    };
+    let p = &shape.template.trace;
+    b.nodes.iter().enumerate().all(|(pn, tn)| {
+        let Some(tn) = *tn else { return true };
+        let (stated, bound) = (operands(p, pn), operands(trace, tn));
+        stated.len() != bound.len()
+            || (0..stated.len()).all(|i| {
+                (i + 1..stated.len()).all(|j| {
+                    let s = (last(p, stated[i]), last(p, stated[j]));
+                    s.0.is_none()
+                        || s.0 != s.1
+                        || s.0 == Some(poem_ir::Dim::Const(1))
+                        || (last(trace, bound[i]) == last(trace, bound[j])
+                            && (!(rowed(p, stated[i]) && rowed(p, stated[j]))
+                                || rowed(trace, bound[i]) == rowed(trace, bound[j])))
+                })
+            })
+    })
+}
+
 fn escapes_nothing(uses: &Uses, shape: &Shape, b: &Binding) -> bool {
     let held = &uses.held;
     let matched: Vec<usize> = b.nodes.iter().flatten().copied().collect();

@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/positions.poem", "resized_table_rows")
 load("./lib/sizes.poem", "sized")
 
 def conv_transpose_2d(in_ch, out_ch, factor):
@@ -49,11 +50,11 @@ def fusion_layer(ch, has_res1):
         proj = conv3d(ch, ch, 1, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, x, skip, grid):
+    def forward(s, x, skip, grid, to_grid):
         h = ops.elemwise.add(x, s.res1(skip, grid)) if s.res1 != None else x
         h = s.res2(h, grid)
-        h, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-        return (s.proj(h, grid, shape1)[0], grid)
+        h = ops.conv.resize_bilinear(h, grid, to_grid, True)
+        return (s.proj(h, to_grid, shape1)[0], to_grid)
 
     return module(s, forward)
 
@@ -93,13 +94,16 @@ def dpt_neck_and_head(c):
         r3, g3 = s.resize3(s.reassemble_proj[3](f3, grid, shape1)[0], grid, shape_down)
         s3 = s.convs[3](r3, g3, shape3)[0]
 
-        p, gp = s.fusion[0](s3, None, g3)
-        p, gp = s.fusion[1](p, s2, grid)
-        p, gp = s.fusion[2](p, s1, g1)
-        p, gp = s.fusion[3](p, s0, g0)
+        # each stage resized to the next skip's plane, the last to twice its own
+        p, gp = s.fusion[0](s3, None, g3, grid)
+        p, gp = s.fusion[1](p, s2, gp, g1)
+        p, gp = s.fusion[2](p, s1, gp, g0)
+        p, gp = s.fusion[3](p, s0, gp, ops.conv.upsample_grid(g0, [1, 2, 2], False))
 
+        # the head reads the patch grid's pixels
         out = s.head_conv1(p, gp, shape3)[0]
-        out, g_out = ops.conv.upsample_nearest(out, gp, [1, 2, 2], False)
+        g_out = ops.conv.upsample_grid(grid, [1, c.patch, c.patch], False)
+        out = ops.conv.resize_bilinear(out, gp, g_out, True)
         out = relu(s.head_conv2(out, g_out, shape3)[0])
         depth = relu(s.head_conv3(out, g_out, shape1)[0])
         output("depth", depth, grid = g_out)
@@ -113,11 +117,20 @@ def patch_stem(c):
         proj = conv3d(3, c.hidden, c.patch * c.patch, dtype.bf16, bias = dtype.f32),
     )
 
-    def forward(s, arm):
-        grid = arm.grid()
+    def forward(s, arm, table):
+        # A lane's picture becomes its patches, a row each, each at its own
+        # position: the backbone's table, learned over its `grid_side`
+        # square, resized bicubically to the picture's patch grid as the
+        # release interpolates it (at the table's own grid, its own rows).
+        tgrid = arm.token_grid([1, c.patch, c.patch])
         x = arm.input("pixels", dtype.bf16, "voxel", 3)
-        y, grid = s.proj(x, grid, shape_p)
-        output("patches", y, grid = grid)
+        v, vgrid = s.proj(x, arm.grid(), shape_p)
+        y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
+        cells = ops.conv.cells(tgrid, arm.positions(), 0)
+        _, row, col, _, gh, gw = ops.gather.split_cols(cells, [1, 1, 1, 1, 1, 1])
+        pos = resized_table_rows(table, c.grid_side, 1, row, col, gh, gw).cast(y.dtype)
+        y = residual_add(pos, y)
+        output("patches", y)
         return y
 
     return module(s, forward)
@@ -173,8 +186,10 @@ def dinov2_backbone(c, n_layers):
         pos = arm.positions()
         is_cls = ops.gather.reshape(pos.cast(dtype.f32).eq(0.0), [1])
         cls_row = (fill_like(y, 0.0) + s.cls_token).cast(y.dtype)
+        # The CLS row at the table's first position; the patches carry
+        # theirs from the patch reading.
+        cls_row = residual_add(ops.gather.embed(fill_like(pos.cast(dtype.f32), 0.0).cast(dtype.i32), s.pos_embed, max_pos), cls_row)
         y = is_cls.select(cls_row.cast(dtype.f32), y.cast(dtype.f32)).cast(y.dtype)
-        y = residual_add(ops.gather.embed(pos, s.pos_embed, max_pos), y)
         taps = []
         for idx, layer in enumerate(s.layers):
             y = layer(y, g)
@@ -203,7 +218,7 @@ def depth_anything2(c, layers = None):
     def forward(s, inputs):
         switch("reading", ["patch", "dpt", "encode"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.stem(reading("patch"))
+        s.stem(reading("patch"), s.encoder.pos_embed)
         s.dpt(reading("dpt"))
         s.encoder(reading("encode"))
 

@@ -830,13 +830,12 @@ __global__ __launch_bounds__(256) void group_norm_apply(const bf16* __restrict__
     const int col = static_cast<int>(e - static_cast<long long>(row) * c);
     voxels::Lane box;
     const int l = voxels::lane_of(grid, lanes, row + base, box);
-    float v = 0.f;
-    if (l >= 0) {
-        const int group = col / (c / groups);
-        const float2 st = stats[l * groups + group];
-        v = fmaf((to_f32(x[e]) - st.x) * st.y, weight[col], bias[col]);
-        if constexpr (SILU) v = v / (1.f + __expf(-v));
-    }
+    // A row of no clip may be the next class's first: left as it is.
+    if (l < 0) return;
+    const int group = col / (c / groups);
+    const float2 st = stats[l * groups + group];
+    float v = fmaf((to_f32(x[e]) - st.x) * st.y, weight[col], bias[col]);
+    if constexpr (SILU) v = v / (1.f + __expf(-v));
     y[e] = from_f32<bf16>(v);
 }
 

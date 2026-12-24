@@ -93,7 +93,7 @@ impl ChatProtocol {
 
     /// A failure of the server's own (the host's, a model's load) in this
     /// protocol's error shape: overloaded where the host had no room just
-    /// now ([`crate::error::exhausted`]).
+    /// now ([`crate::error::shortage`]).
     pub fn server(&self, message: impl Into<String>) -> ApiError {
         match self {
             Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {
@@ -219,6 +219,24 @@ pub fn sse_start(stream: &mut ChatStream, prompt_tokens: usize) -> Vec<SseEvent>
         Inner::OpenAiResponses(s) => s.start(),
         Inner::OpenAiCompletions(s) => s.start(),
         Inner::OpenAiChat(_) | Inner::Gemini(_) | Inner::Silent => Vec::new(),
+    }
+}
+
+/// A stream that fails once open ends with `error` as its API streams one:
+/// the error's body as a frame of its own (the chat and completion APIs
+/// whose frames carry no event name), the body under an `error` event (the
+/// messages API), or the Responses API's `error` event in the stream's
+/// sequence. Its status went out with the
+/// stream's first frame; the frame says what failed and whether another try
+/// may land (an overloaded error), where a stream dropped says nothing.
+pub fn sse_error(stream: &mut ChatStream, error: &ApiError) -> Vec<SseEvent> {
+    match &mut stream.0 {
+        Inner::OpenAiResponses(s) => s.error(error),
+        Inner::Anthropic(_) => vec![SseEvent::event("error", error.body.clone())],
+        Inner::OpenAiChat(_) | Inner::OpenAiCompletions(_) | Inner::Gemini(_) => {
+            vec![SseEvent::data(error.body.clone())]
+        }
+        Inner::Silent => Vec::new(),
     }
 }
 

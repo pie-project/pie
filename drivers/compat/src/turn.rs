@@ -25,7 +25,7 @@ use crate::prompt::Prompt;
 use crate::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Finish, Finished, Host, Incoming, Logprob,
     SseEvent, Token, ToolCall, emit_json, parse_chat, parse_chat_pictured, sse_content, sse_done,
-    sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
+    sse_error, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
     sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 use join::join_all;
@@ -142,7 +142,9 @@ pub async fn serve<R: Read>(
     let mut out = out.into_inner();
     host.prefix_tokens = prefix.get();
     match outcomes {
-        // A stream begun and failed is dropped: the client's is aborted.
+        // A stream begun and failed ends with the error's frame, which its
+        // choice sent ([`sse_error`]): its status is out already.
+        Err(_) if out.stream.is_some() => out.finish(),
         Err(error) => error.into(),
         Ok(outcomes) if protocol.streams(&req) => {
             out.send(sse_done(&protocol, &req, &host, &outcomes));
@@ -378,6 +380,9 @@ async fn generate<R: Read>(
         read,
     } = opened;
     let prompt_len = prompt.tokens.len();
+    // Ahead of the stream's first frame, so a prompt past the context is
+    // refused by its status; an answer that fills the context ends there.
+    let room = step::answer_room(prompt_len).map_err(|why| protocol.server(why))?;
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
         out: out_,
@@ -402,7 +407,7 @@ async fn generate<R: Read>(
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
-    let budget = req.max_tokens;
+    let budget = req.max_tokens.min(room);
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
         // Nothing is left to generate.
@@ -423,6 +428,7 @@ async fn generate<R: Read>(
             && s.prompt_logprobs.is_none()
             && prompt.images.is_empty())
         .then(|| step::drafter(&pipe))
+        .transpose()?
         .flatten();
         let mut generation = match draft {
             Some(draft) => {
@@ -444,6 +450,7 @@ async fn generate<R: Read>(
                         images: &prompt.images,
                         at: &prompt.at,
                         ends: &prompt.ends,
+                        inputs: None,
                     },
                     s,
                     budget,
@@ -535,7 +542,14 @@ async fn generate<R: Read>(
     if let Err(e) = ran {
         match step::stopped(&e) {
             Some(reason) => stop_reason = Some(reason),
-            None => return Err(protocol.server(e)),
+            None => {
+                let error = protocol.server(e);
+                if let Some(s) = sink.stream.as_mut() {
+                    let frames = sse_error(s, &error);
+                    sink.send(frames);
+                }
+                return Err(error);
+            }
         }
     }
     let cached_tokens = inferlet::session::cached_tokens() as usize;

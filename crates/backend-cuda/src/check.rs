@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use engine::load::CheckFire;
 use engine::load::check::{Bench, Dissection, Fired, Loaded, Run, Shell, Weighed};
 
-use crate::tune::{Shape, load, patches};
+use crate::tune::{Shape, load, patches, voxels};
 
 /// The lanes a served CUDA load is asked (`pie serve`'s); its tokens are
 /// left to the engine (its fire top on the card).
@@ -29,17 +29,21 @@ const PAGE: u32 = engine::load::CUDA_PAGE_SIZE;
 /// with the user's profiles.
 pub struct Check {
     artifact: PathBuf,
-    deployment: String,
+    deployment: poem_compiler::catalog::Deployment,
     profiles: Option<PathBuf>,
 }
 
-/// The check bench of `artifact` (its deployment named), the user's
+/// The check bench of `artifact` served as `deployment`, the user's
 /// profiles under `profiles`.
 #[must_use]
-pub fn bench(artifact: &Path, deployment: &str, profiles: Option<&Path>) -> Check {
+pub fn bench(
+    artifact: &Path,
+    deployment: &poem_compiler::catalog::Deployment,
+    profiles: Option<&Path>,
+) -> Check {
     Check {
         artifact: artifact.to_path_buf(),
-        deployment: deployment.to_owned(),
+        deployment: deployment.clone(),
         profiles: profiles.map(Path::to_path_buf),
     }
 }
@@ -60,6 +64,7 @@ impl Bench for Check {
         let (shell, trace) = load(&self.artifact, &self.deployment, knobs, |trace| {
             let mut budget = poem_compiler::Budget::new(SERVED_LANES, 0);
             budget.readouts_per_lane = poem_compiler::arena::readouts_per_lane(trace);
+            budget.lane_readouts = poem_compiler::arena::lane_readouts(trace);
             Shape {
                 // A slot a lane: a decode-shaped rung's check fires a lane
                 // a slot.
@@ -267,7 +272,7 @@ pub fn summarize_logits(
 #[allow(clippy::too_many_arguments)]
 pub fn teacher_forced_logits(
     artifact: &Path,
-    deployment: &str,
+    row: &poem_compiler::catalog::Deployment,
     tokens: &[u32],
     prefill: usize,
     top_k: usize,
@@ -282,22 +287,10 @@ pub fn teacher_forced_logits(
         return Err("teacher_forced_logits requires at least one token".into());
     }
     let prefill = prefill.clamp(1, tokens.len());
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(poem::Platform::Cuda);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    // Read as serving reads a canonical artifact: lowered for the platform,
-    // so a joined param resolves to the legs the file stores.
-    let served = row.program();
-    let contract = served
-        .program
-        .import_own(
-            &source,
-            poem::Platform::Cuda,
-            &served.knobs,
-            &row.lowering(poem::Platform::Cuda),
-            row.deploy.tp,
-        )
+    let contract = row
+        .contract(&source, poem::Platform::Cuda)
         .map_err(|e| e.to_string())?;
     drop(source);
     let target =
@@ -309,13 +302,14 @@ pub fn teacher_forced_logits(
     let context = (tokens.len() as u32).next_multiple_of(PAGE).max(256);
     let mut budget = poem_compiler::Budget::new(1, (prefill as u32).max(64));
     budget.readouts_per_lane = poem_compiler::arena::readouts_per_lane(&trace);
+    budget.lane_readouts = poem_compiler::arena::lane_readouts(&trace);
     let knobs = crate::Knobs {
         profiles: profiles.map(Path::to_path_buf),
         measuring: engine::rates::Measuring::of(measure),
         ..crate::Knobs::default()
     };
     let mut shell = crate::Shell::load(crate::Boot {
-        voxels: None,
+        voxels: voxels(&trace, 1),
         trace: trace.clone(),
         contract: &contract,
         checkpoint: artifact,

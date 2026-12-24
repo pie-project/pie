@@ -26,7 +26,7 @@ use starlark_derive::{starlark_module, starlark_value};
 use starlark::values::dict::AllocDict;
 use starlark::values::list::{AllocList, ListRef, UnpackList};
 
-use crate::star::media::Media;
+use crate::star::media::{Image, Media};
 
 use crate::args::KV_DTYPE;
 use crate::star::formats::PartReads;
@@ -52,6 +52,10 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
+    /// The dtype its release computes in where it states one
+    /// (`dtype.f16`): a weight stating no dtype, under no target, is held
+    /// at it.
+    pub(crate) compute: V,
     /// The model's parts: each part's name and the field (or fields) of
     /// its state it is, which a deployment may serve without.
     pub(crate) parts: V,
@@ -92,6 +96,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             forward: self.forward.freeze(freezer)?,
             checkpoints: self.checkpoints.freeze(freezer)?,
             kv: self.kv.freeze(freezer)?,
+            compute: self.compute.freeze(freezer)?,
             parts: self.parts.freeze(freezer)?,
             media: self.media.freeze(freezer)?,
             exclusive: self.exclusive.freeze(freezer)?,
@@ -117,6 +122,7 @@ where
             "forward" => Some(self.forward.to_value()),
             "checkpoints" => Some(self.checkpoints.to_value()),
             "kv" => Some(self.kv.to_value()),
+            "compute" => Some(self.compute.to_value()),
             "parts" => Some(self.parts.to_value()),
             "media" => Some(self.media.to_value()),
             "exclusive" => Some(self.exclusive.to_value()),
@@ -134,6 +140,7 @@ where
             "acts".into(),
             "args".into(),
             "checkpoints".into(),
+            "compute".into(),
             "drafting".into(),
             "exclusive".into(),
             "forward".into(),
@@ -172,6 +179,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] kv: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] compute: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] parts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] media: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
@@ -229,6 +237,17 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 kv.get_type()
             );
         }
+        let compute = compute.into_option().unwrap_or_else(Value::new_none);
+        if !compute.is_none()
+            && !compute
+                .downcast_ref::<DtypeValue>()
+                .is_some_and(|d| crate::compute_dtype(d.0) == Some(d.0))
+        {
+            anyhow::bail!(
+                "`program(..., compute = ...)`: `compute` is a dtype a product computes in \
+                 (`dtype.bf16`, `dtype.f16`, `dtype.f32`), not {compute}"
+            );
+        }
         let callable =
             |v: Value<'v>| v.get_type() == "function" || v.get_type() == "builtin_function";
         if !callable(forward) {
@@ -265,6 +284,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             forward,
             checkpoints,
             kv,
+            compute,
             parts,
             media,
             exclusive,
@@ -792,6 +812,8 @@ pub struct Program {
     order: Vec<String>,
     model: OwnedFrozenValue,
     tokenizers: BTreeMap<String, (TokenizerSpec, Vec<String>)>,
+    /// The checkpoint's files its import reads, where it names them.
+    files: Option<Vec<String>>,
     parts: PartReads,
     /// Each part's place in the state, and the groups served one at most.
     declared: Declared,
@@ -982,7 +1004,7 @@ impl Program {
             .as_deref()
             .map(|file| imported_by(file, source))
             .transpose()?;
-        let (tokenizers, read) = stated_of(&key, &model, &built, importer.as_ref(), None)?;
+        let (tokenizers, read, files) = stated_of(&key, &model, &built, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model_of(&model).state.to_value();
@@ -1101,6 +1123,7 @@ impl Program {
             order,
             model,
             tokenizers,
+            files,
             parts,
             declared,
             weightless,
@@ -1251,6 +1274,15 @@ impl Program {
         )
     }
 
+    /// The checkpoint's files its import reads (`b.read_files([...])` in
+    /// `checkpoints`), each relative to the checkpoint's directory: none
+    /// beside them is read. `None` where it names none: every container of
+    /// the directory is.
+    #[must_use]
+    pub fn checkpoint_files(&self) -> Option<&[String]> {
+        self.files.as_deref()
+    }
+
     /// The model's tokenizers: each field of its state that holds one, by the
     /// field's name, with the paths `checkpoints(b, s)` reads it from (none
     /// when it states none, so the checkpoint's source must be given apart).
@@ -1334,6 +1366,17 @@ impl Program {
             .map(|d| d.0)
     }
 
+    /// The dtype the model's release computes in (`program(..., compute =
+    /// ...)`), if it states one.
+    #[must_use]
+    pub fn compute(&self) -> Option<Dtype> {
+        self.frozen_model()
+            .compute
+            .to_value()
+            .downcast_ref::<DtypeValue>()
+            .map(|d| d.0)
+    }
+
     /// The trace named `name` the model records on `platform` under
     /// `knobs`: its kv kept at the knob's dtype, else the model's own, else
     /// bf16; its weights that state no dtype at the knob's compute dtype,
@@ -1381,7 +1424,14 @@ impl Program {
                 .map(|Media::Image(image)| image)
                 .next();
             traced.facts.image_block = image.as_ref().map(|image| image.block);
-            traced.facts.split_picture_rows = image.is_some_and(|image| image.split_rows);
+            traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
+            traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
+            traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
+                matches!(
+                    decl.def,
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::PictureEnds)
+                )
+            });
             unstretched(&self.entry, knobs.yarn)?;
             Ok(traced)
         })
@@ -1577,6 +1627,7 @@ impl Program {
             *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
                 fields,
                 read: BTreeMap::new(),
+                files: None,
             });
         });
         let _reading = Reading;
@@ -1634,7 +1685,7 @@ impl Program {
                 for read in reads {
                     read.onto(&mut built)?;
                 }
-                Ok(built.build())
+                built.build()
             };
             let missed = |e: starlark::Error| match formats::missed() {
                 Some(name) => crate::import::Error::Missing(name),
@@ -1989,7 +2040,7 @@ impl Program {
     /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
-        let (_, parts) = stated_of(
+        let (_, parts, _) = stated_of(
             &self.entry,
             &self.model,
             &self.built,
@@ -2475,6 +2526,7 @@ impl Program {
     fn resolved(&self, knobs: &Knobs) -> Knobs {
         Knobs {
             kv: Some(knobs.kv.or_else(|| self.kv()).unwrap_or(Dtype::Bf16)),
+            compute: knobs.compute.or_else(|| self.compute()),
             ..knobs.clone()
         }
     }
@@ -2777,7 +2829,7 @@ fn stated_of(
     built: &Args,
     importer: Option<&OwnedFrozenValue>,
     src: Option<&ztensor::Source>,
-) -> anyhow::Result<(Tokenizers, PartReads)> {
+) -> anyhow::Result<(Tokenizers, PartReads, Option<Vec<String>>)> {
     use crate::star::formats;
     let frozen = model_of(model);
     let fields = tokenizer_fields(model);
@@ -2788,6 +2840,7 @@ fn stated_of(
                 .map(|(name, _, spec)| (name, (spec, Vec::new())))
                 .collect(),
             BTreeMap::new(),
+            None,
         ));
     }
     /// What a probe sets while it runs, cleared after.
@@ -2817,6 +2870,7 @@ fn stated_of(
         *i.borrow_mut() = Some(crate::star::tokenizers::Importing {
             fields: fields.iter().map(|(n, v, _)| (n.clone(), *v)).collect(),
             read: BTreeMap::new(),
+            files: None,
         });
     });
     let _probing = Probing;
@@ -2909,9 +2963,9 @@ fn stated_of(
     let parts = formats::PROBING
         .with(|p| p.borrow_mut().take())
         .expect("the probe holds its parts until it ends");
-    let mut paths = crate::star::tokenizers::IMPORTING
+    let (mut paths, files) = crate::star::tokenizers::IMPORTING
         .with(|i| i.borrow_mut().take())
-        .map(|i| i.read)
+        .map(|i| (i.read, i.files))
         .unwrap_or_default();
     let declared = declared_parts(model);
     if let Some(part) = parts.keys().find(|p| !declared.parts.contains_key(*p)) {
@@ -2927,7 +2981,7 @@ fn stated_of(
             (name, (spec, read))
         })
         .collect();
-    Ok((tokenizers, parts))
+    Ok((tokenizers, parts, files))
 }
 
 /// The acted precisions a model states it computes over
@@ -3537,6 +3591,7 @@ fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
         forward: m.forward.to_value(),
         checkpoints: m.checkpoints.to_value(),
         kv: m.kv.to_value(),
+        compute: m.compute.to_value(),
         parts: m.parts.to_value(),
         media: m.media.to_value(),
         exclusive: m.exclusive.to_value(),
@@ -3827,7 +3882,7 @@ fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
 /// (`declare`'s planes), `None` for a dtype stored by no such groups.
 fn affine_group(dtype: Dtype) -> Option<u64> {
     match dtype {
-        Dtype::U4g32 | Dtype::U2g32 => Some(32),
+        Dtype::U4g32 | Dtype::U2g32 | Dtype::I4g32 | Dtype::I8g32 => Some(32),
         Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => Some(64),
         Dtype::U2g128 => Some(128),
         _ => None,

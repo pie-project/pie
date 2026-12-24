@@ -406,6 +406,12 @@ impl Bits {
                             select: self.select(select)?,
                         }
                     }
+                    crate::value::GeomKind::GroupIndptrAt { select, down } => {
+                        crate::value::GeomKind::GroupIndptrAt {
+                            select: self.select(select)?,
+                            down,
+                        }
+                    }
                     crate::value::GeomKind::LaneIndptr { select } => {
                         crate::value::GeomKind::LaneIndptr {
                             select: self.select(select)?,
@@ -586,6 +592,8 @@ mod tests {
             ],
             banks: vec![],
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: vec![],
         }
     }
@@ -630,6 +638,8 @@ mod tests {
             cover_hints: vec![],
             banks: vec![],
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: vec![],
         }
     }

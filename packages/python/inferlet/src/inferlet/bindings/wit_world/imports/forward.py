@@ -50,7 +50,12 @@ class MediaSpan_Audio:
     value: media.Audio
 
 
-MediaSpan = Union[MediaSpan_Image, MediaSpan_Audio]
+@dataclass
+class MediaSpan_Stills:
+    value: media.StillsRun
+
+
+MediaSpan = Union[MediaSpan_Image, MediaSpan_Audio, MediaSpan_Stills]
 """
 One attached media span, borrowed: the pass reads the payload out and
 the guest keeps its handle, so one decoded image may feed two passes.
@@ -181,6 +186,13 @@ class ForwardPass:
         raise NotImplementedError
     def group(self, lane: int, id: int) -> None:
         """
+        A pass is of the kind its lanes read: it reads kv, and embeds,
+        where any lane does. A lane reading neither beside lanes that do
+        (a decoder's memory beside its tokens, one group) rides the pass:
+        beside kv lanes it binds a working set, geometry and embed rows
+        (ids its program never reads); in a cacheless pass its `embed`
+        span is empty and its inputs state its rows.
+        
         Put lane `lane` in this pass's attention group `id`: lanes naming
         one group attend each other's rows; a lane naming none attends its
         own. Set before `program`.

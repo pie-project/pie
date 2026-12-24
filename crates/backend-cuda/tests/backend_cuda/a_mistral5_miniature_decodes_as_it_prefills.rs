@@ -3,7 +3,8 @@
 //! row), sparse NoPE attention over its indexer's picks, dense and routed
 //! feed-forwards. Two lanes prefilled and decoded together answer each
 //! step as a fresh prefill of its prefix does; a prompt prefilled in two
-//! fires answers as one; and a lane resuming a prefix another lane wrote
+//! fires answers as one (its indexer keeping every key, so no pick a
+//! rounding turns stands between the two); and a lane resuming a prefix another lane wrote
 //! (its kv pages shared, its state forked at the prefix's page boundary,
 //! as a prefix cache hit resumes) answers as the whole prompt.
 //!
@@ -28,9 +29,49 @@ use crate::common::miniature::{self, CONTEXT, drift, finite};
 const ENTRY: &str = "mistral5(experts=16,gdp_heads=4,heads=4,hidden=256,index_heads=2,\
                      index_top_k=8,inter=512,latent=256,layers=6,moe_inter=256,\
                      shared_inter=256,size=nano).poem";
+/// The same blocks, the indexer keeping every key of a prompt. A fire of
+/// sixteen rows or fewer runs its dense products on another kernel than a
+/// wider one, and the two round apart: enough to turn a sparse pick whose
+/// score stands that near the next key's.
+const DENSE: &str = "mistral5(experts=16,gdp_heads=4,heads=4,hidden=256,index_heads=2,\
+                     index_top_k=64,inter=512,latent=256,layers=6,moe_inter=256,\
+                     shared_inter=256,size=nano).poem";
 const PAGE: u32 = 16;
 /// Bf16 compute over picks (experts, keys) a rounding can turn.
 const TOLERANCE: f32 = 0.1;
+
+/// On the bare defaults (no branches, skinny products anchored) the
+/// miniature answers as its ops do with no kernel of the catalog: its
+/// shared expert's anchor once left a bf16 + bf16 residual sum written to
+/// the F32 stream bare, and a bf16 kernel took it.
+#[test]
+fn a_mistral5_miniature_on_the_defaults_answers_as_its_ops_do() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let trace = miniature::traced(
+        "mistral5.poem",
+        ENTRY,
+        &[],
+        poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
+    );
+    let answer = |tag: &str, no_kernels: bool| {
+        let knobs = backend_cuda::Knobs {
+            chip: Some(backend_cuda::chip::profile("")),
+            no_kernels,
+            ..backend_cuda::Knobs::default()
+        };
+        let (mut shell, _scratch) = miniature::load_with(&trace, tag, 1, knobs);
+        shell.open(0).expect("the slot opens");
+        let prompt: Vec<u32> = (0..13).map(|t| (t * 11 + 5) % 1000).collect();
+        miniature::fire(&mut shell, &trace, &[(0, &prompt)]).remove(0)
+    };
+    let fused = answer("mistral5-defaults", false);
+    let ops = answer("mistral5-ops", true);
+    let d = drift(&fused, &ops);
+    eprintln!("defaults against its ops: drift {d}");
+    assert!(d <= TOLERANCE, "the defaults answer {d} away from the ops");
+}
 
 #[test]
 fn a_mistral5_miniature_decodes_as_it_prefills() {
@@ -74,17 +115,26 @@ fn a_mistral5_miniature_decodes_as_it_prefills() {
     eprintln!("decode against prefill: worst drift {worst}");
 
     // A prompt in two fires (a chunked prefill) answers as one.
-    shell.open(2).expect("the slot opens");
-    miniature::fire(&mut shell, &trace, &[(2, &a[..21])]);
-    let chunked = miniature::fire(&mut shell, &trace, &[(2, &a[21..])]);
-    shell.open(3).expect("the slot opens");
-    let whole = miniature::fire(&mut shell, &trace, &[(3, &a)]);
-    let d = drift(&chunked[0], &whole[0]);
-    eprintln!("chunked prefill against whole: drift {d}");
-    assert!(
-        d <= TOLERANCE,
-        "a prompt in two fires answers {d} away from one"
-    );
+    {
+        let dense = miniature::traced(
+            "mistral5.poem",
+            DENSE,
+            &[],
+            poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
+        );
+        let (mut whole_keys, _scratch) = miniature::load(&dense, "mistral5-dense", 2);
+        whole_keys.open(0).expect("the slot opens");
+        miniature::fire(&mut whole_keys, &dense, &[(0, &a[..21])]);
+        let chunked = miniature::fire(&mut whole_keys, &dense, &[(0, &a[21..])]);
+        whole_keys.open(1).expect("the slot opens");
+        let whole = miniature::fire(&mut whole_keys, &dense, &[(1, &a)]);
+        let d = drift(&chunked[0], &whole[0]);
+        eprintln!("chunked prefill against whole: drift {d}");
+        assert!(
+            d <= TOLERANCE,
+            "a prompt in two fires answers {d} away from one"
+        );
+    }
 
     // A prefix of two pages written by slot 0; slot 1 resumes it from a
     // fork of slot 0's state at its end and its pages, beside slot 0

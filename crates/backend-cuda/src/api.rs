@@ -283,7 +283,11 @@ fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     // A program overreaching its attachment refuses every lane it spans.
     if let Fault::Overreach {
@@ -477,7 +481,20 @@ pub(crate) fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
+}
+
+/// The voxel ladder a load of `trace` under `budgets` seats, where the
+/// trace reads a voxel axis: its rung derived from the load's room where no
+/// budget states one. Every load of a trace seats it so, served or checked.
+pub fn voxel_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<poem_compiler::VoxelLadder> {
+    poem_compiler::VoxelLadder::of(
+        trace,
+        budgets.max_voxels,
+        budgets.max_clips,
+        budgets.max_lanes,
+    )
 }
 
 pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder> {
@@ -498,7 +515,11 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
                 0 => DEFAULT_FORWARD_TOKENS,
                 tokens => tokens,
             };
-            tokens.min(DERIVED_PATCH_CEILING)
+            // What the program states one fire's pictures carry, where it
+            // states more.
+            tokens
+                .min(DERIVED_PATCH_CEILING)
+                .max(trace.stated_patches().unwrap_or(0))
         })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
@@ -780,6 +801,9 @@ impl Engine for Cuda {
             steps,
             contract,
         } = request;
+        // A product computing in f16 reads f16 weights only: there is no
+        // kernel dequantizing another storage to f16.
+        engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
@@ -856,12 +880,7 @@ impl Engine for Cuda {
         // A declared context is cut to the load's room where the load reads
         // it, past this process's context and modules (`Shell::stage`).
         let patches = patch_ladder(&trace, &budgets);
-        let voxels = poem_compiler::VoxelLadder::of(
-            &trace,
-            budgets.max_voxels,
-            budgets.max_clips,
-            budgets.max_lanes,
-        );
+        let voxels = voxel_ladder(&trace, &budgets);
         let budget = bake_budgets(&budgets, &trace);
         let mut staged = Shell::stage(Boot {
             trace,
@@ -1017,11 +1036,16 @@ impl Engine for Cuda {
                 max_page_refs: paging
                     .pages_per_slot
                     .saturating_mul(shell.budget().max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
                 prefill_lanes: shell.prefill_lanes(),
                 max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
                     .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    shell.trace(),
+                    shell.budget(),
+                ))
+                .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 // A lane's replayed rows are spans of its buffer and a beam's
                 // resolve through its group's list (`crate::kernels_cuda::ssm::Carry`):
@@ -1032,7 +1056,6 @@ impl Engine for Cuda {
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
-                max_voxel_rows: shell.voxel_limits().1,
                 mask_bits: shell.mask_bits(),
             },
             has_lora: true,
@@ -1049,7 +1072,12 @@ impl Engine for Cuda {
             rs_verbs: true,
             windowed_state,
             rs_snapshots: shell.rs_snapshots(),
-            picture_row_cuts: false,
+            // A fire routes the rows it holds of a picture, its tower input
+            // whole: a model whose text reads its pictures causally
+            // (`split_rows`) has them cut across fires.
+            picture_row_cuts: true,
+            // (ROCm's packs know no ceiling)
+            picture_ceilings: cfg!(not(feature = "rocm")),
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -1060,6 +1088,9 @@ impl Engine for Cuda {
             guest_cost: engine::GuestCost::default(),
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // The full/empty bytes are cut `MAX_RING` apart per slot: a ring
+            // of more cells would address its neighbour's (`program::endpoint`).
+            ring_cells: Some(crate::kernels_cuda::runtime::channel::MAX_RING),
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: u32::from(
                 engine::runahead::Runahead::of(frames_in_flight).frames_in_flight,
@@ -1711,6 +1742,51 @@ impl Tiers for Cuda {
         self.landed = Some(sink);
     }
 
+    /// A record is one unit across its shapes, named by its first piece
+    /// (its ring's first where it has rings, else its state's): its pieces
+    /// are laid out rings first, then state, as a lane names them, and it
+    /// moves whole, what is kept under its old name going with it
+    /// ([`crate::serve::Shell::move_record`]).
+    fn move_record(
+        &mut self,
+        domain: MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> EngineResult<()> {
+        use crate::store::layout::{FIXED, RING};
+        if !matches!(
+            domain,
+            MemoryDomain::Device {
+                reach: DeviceReach::Peer,
+                ..
+            }
+        ) {
+            return Err(Error::Unsupported {
+                verb: "move_record outside the device",
+                engine: "cuda",
+            });
+        }
+        let laid = |pieces: &[(engine::chunk::ShapeId, Vec<u32>)]| -> EngineResult<Vec<u32>> {
+            if let Some((shape, _)) = pieces
+                .iter()
+                .find(|(shape, _)| *shape != FIXED && *shape != RING)
+            {
+                return Err(Error::Invalid(format!(
+                    "a record moved names shape {shape}, which no record of this load spans"
+                )));
+            }
+            Ok([RING, FIXED]
+                .into_iter()
+                .filter_map(|id| pieces.iter().find(|(shape, _)| *shape == id))
+                .flat_map(|(_, slots)| slots.iter().copied())
+                .collect())
+        };
+        let (from, to) = (laid(from)?, laid(to)?);
+        let shell = self.loaded_mut()?;
+        shell.take_refs();
+        shell.move_record(&from, &to).map_err(fault)
+    }
+
     fn copy(&mut self, copy: &engine::chunk::SlotCopy) -> EngineResult<()> {
         use crate::store::Tier;
         use crate::store::layout::{FIXED, LIST, RING, WINDOW};
@@ -2245,6 +2321,7 @@ impl Cuda {
         // A lane's list kind says what its list table holds: its pages, or
         // the working set's mapped pages its program's page indexes address
         // (a device-geometry instance's lane).
+        let pages_kv = shell.pages_kv();
         let placed: Vec<bool> = submission
             .lanes
             .iter()
@@ -2267,9 +2344,12 @@ impl Cuda {
                     } else {
                         table(lane, LIST).unwrap_or(&[])
                     },
-                    held: table(lane, LIST)
-                        .filter(|_| !placed[at])
-                        .map(|_| lane.kv.held),
+                    // Where the host places its rows it states where they
+                    // start: with the lane's page list, or, on a load that
+                    // holds no pages, by its ledger alone.
+                    held: (table(lane, LIST).is_some() || !pages_kv)
+                        .then_some(lane.kv.held)
+                        .filter(|_| !placed[at]),
                     folded: lane.kv.folded,
                     readable: lane.kv.readable,
                     set: lane.kv.set,
@@ -2336,21 +2416,26 @@ impl Cuda {
         }
         let mut voxel_bytes: Vec<Vec<u8>> = Vec::new();
         if !submission.voxels.is_empty() {
-            let Some(element) = shell.voxel_element() else {
+            if !shell.seats_voxels() {
                 return Err(fault(crate::error::Fault::from(poem_exec::Error::Fire(
                     poem_exec::fire::Fault::Vaeless {
                         lane: submission.voxels[0].lane,
                     },
                 ))));
-            };
+            }
             voxel_bytes.reserve(submission.voxels.len());
+            let inputs = shell.voxel_inputs();
             for row in &submission.voxels {
-                voxel_bytes.push(crate::voxels::input_bytes(&row.payload, element).map_err(
-                    |why| Error::Unsupported {
-                        verb: why,
-                        engine: "cuda",
-                    },
-                )?);
+                // A channel feeds its rows on the device: no host payload.
+                if row.payload.is_empty() {
+                    voxel_bytes.push(Vec::new());
+                    continue;
+                }
+                // Each row is staged at the element of the input it names.
+                let (_, bytes) =
+                    poem_exec::feeds::voxel_payload(&inputs, row.input, &row.payload, row.voxels())
+                        .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+                voxel_bytes.push(bytes);
             }
         }
         let voxels: Vec<crate::serve::Clips<'_>> = submission
@@ -2361,6 +2446,7 @@ impl Cuda {
                 lane: row.lane,
                 clips: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
         let media: Vec<crate::serve::Media<'_>> = submission
@@ -2376,6 +2462,9 @@ impl Cuda {
                 grids: &row.grids,
                 token_positions: &row.token_positions,
                 marks: &row.marks,
+                ends: &row.ends,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 
@@ -2566,6 +2655,8 @@ mod tests {
             cover_hints: Vec::new(),
             banks: Vec::new(),
             drafting: Default::default(),
+            whole_tokens: Vec::new(),
+            patches: None,
             ragged_axes: Vec::new(),
         }
     }
@@ -2574,6 +2665,23 @@ mod tests {
     fn api_every_case() {
         a_tower_plan_derives_a_ladder_from_nothing_but_its_own_declaration();
         a_stated_ceiling_wins_and_still_gets_its_rungs();
+        a_program_s_stated_patches_raise_the_derived_ceiling();
+    }
+
+    /// A program stating the patch rows one fire's pictures carry
+    /// (`inputs.pixels(w, rows = most(n))`) is laid to them; one stating
+    /// fewer, or none, keeps the derived 4096.
+    fn a_program_s_stated_patches_raise_the_derived_ceiling() {
+        let stated = |rows| Trace {
+            patches: rows,
+            ..trace_with(vec![Dim::Patches])
+        };
+        let top = |rows| {
+            (patch_ladder(&stated(rows), &LoadBudgets::default()).expect("a ladder")).max_patches
+        };
+        assert_eq!(top(Some(poem_ir::RowCount::Most(55_296))), 55_296);
+        assert_eq!(top(Some(poem_ir::RowCount::Most(1024))), 4096);
+        assert_eq!(top(None), 4096);
     }
 
     fn a_tower_plan_derives_a_ladder_from_nothing_but_its_own_declaration() {

@@ -432,17 +432,22 @@ pub struct FireBindings {
     pub patch_routes: Option<Tensor>,
     pub patch_positions: Option<Tensor>,
     pub patch_grids: Option<Tensor>,
+    pub patch_places: Option<Tensor>,
+    pub run_segments: Option<Tensor>,
     pub mrope_positions: Option<Tensor>,
     /// Each token row's image mark, `[rows]` i32, where the trace reads it.
     pub image_marks: Option<Tensor>,
+    /// Each token row's last key, `[rows]` i32, where the trace reads it.
+    pub picture_ends: Option<Tensor>,
     pub grid: Option<Tensor>,
     pub token_grid: Option<Tensor>,
-    pub voxels: Option<Tensor>,
+    /// Each voxel input the fire feeds, by id.
+    pub voxels: Vec<(u32, Tensor)>,
     pub clip_lanes: Option<Tensor>,
 
     pub lane_of_row: Tensor,
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, crate::inputs::PackingHandles)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
 
     pub group_masks: Vec<crate::inputs::GroupMaskHandles>,
     pub inputs: Vec<InputBinding>,
@@ -749,6 +754,10 @@ pub struct Run<'c> {
     /// seated `Dim::Readouts` probe value whose row count sets the readout span.
     readout_rowed: (&'c [bool], Option<ValueId>),
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a class window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The generated kernels the trace's `fused.region`s / `SynthRegion` covers fire.
     regions: &'c crate::synth::Regions,
 
@@ -848,6 +857,7 @@ impl<'c> Run<'c> {
             tapping: None,
             expert: &[],
             readout_rowed: (&[], None),
+            packing_rowed: &[],
             regions: &crate::synth::NONE,
             packs: None,
             resolving_builtins: false,
@@ -947,6 +957,12 @@ impl<'c> Run<'c> {
     #[must_use]
     pub fn readout_rowed(mut self, held: (&'c [bool], Option<ValueId>)) -> Self {
         self.readout_rowed = held;
+        self
+    }
+
+    #[must_use]
+    pub fn packing_rowed(mut self, held: &'c [bool]) -> Self {
+        self.packing_rowed = held;
         self
     }
 
@@ -2099,18 +2115,11 @@ impl<'c> Run<'c> {
         // A selection's packing tables are indexed by group, or by the
         // selection's own lanes in packing order, never by the fire's lanes:
         // a class window's lane offset does not slice them (as the kv
-        // indptr it shares a shape with is sliced).
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices
-                        | GeomKind::GroupOfLane
-                        | GeomKind::GroupIndptr { .. }
-                        | GeomKind::LaneIndptr { .. },
-                    ..
-                })
-        ) {
+        // indptr it shares a shape with is sliced), nor what is made of them
+        // alone, row for row (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return handle;
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -2284,17 +2293,17 @@ impl<'c> Run<'c> {
     pub(crate) fn packing(
         &self,
         at: usize,
-        select: poem_ir::Selection,
+        key: poem_exec::fire::PackingKey,
     ) -> crate::inputs::PackingHandles {
         self.fire
             .packings
             .iter()
-            .find(|(have, _)| *have == select)
+            .find(|(have, _)| *have == key)
             .map(|(_, tables)| *tables)
             .unwrap_or_else(|| {
                 panic!(
-                    "value {at} reads the packing tables of selection {select:?}, which this \
-                     fire staged none of; the load carves one per selection the plan reads"
+                    "value {at} reads the packing tables of {key:?}, which this fire staged \
+                     none of; the load carves one per selection the plan reads"
                 )
             })
     }
@@ -2345,6 +2354,24 @@ impl<'c> Run<'c> {
             &self.values[id.0 as usize].ty,
             Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Lanes | Dim::Readouts))
         )
+    }
+
+    /// Whether `id` is laid over the fire's token rows as a row index
+    /// names them: from the fire's first row, as `readout_rows` counts
+    /// every lane's rows, so a window that starts past it reads `id` from
+    /// the fire's first row and not its own. A gathered window's rows are
+    /// its own, and so are a readout-rowed or expert value's.
+    pub(crate) fn indexed_fire_wide(&self, id: ValueId) -> bool {
+        #[cfg(feature = "device")]
+        if self.expert_shaped(id) {
+            return false;
+        }
+        self.window().gathered.is_none()
+            && !self.readout_rowed_shaped(id)
+            && matches!(
+                &self.values[id.0 as usize].ty,
+                Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Tokens))
+            )
     }
 
     pub(crate) fn voxel_shaped(&self, id: ValueId) -> bool {
@@ -2490,24 +2517,37 @@ impl<'c> Run<'c> {
                 RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
                 RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
                 RuntimeInput::ImageMarks => self.fire.image_marks.is_some(),
+                RuntimeInput::PictureEnds => self.fire.picture_ends.is_some(),
                 RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
+                RuntimeInput::PatchPlaces => self.fire.patch_places.is_some(),
+                RuntimeInput::RunSegments => self.fire.run_segments.is_some(),
                 RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
                 RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
                 RuntimeInput::Grid => self.fire.grid.is_some(),
                 RuntimeInput::TokenGrid { .. } => self.fire.token_grid.is_some(),
                 RuntimeInput::Guest {
+                    id,
                     axis: poem_ir::InputAxis::Voxel,
                     ..
-                } => self.fire.voxels.is_some(),
+                } => self.fire.voxels.iter().any(|(fed, _)| fed == id),
                 RuntimeInput::RowPermutation { select } => {
-                    self.fire.packings.iter().any(|(have, _)| *have == *select)
+                    let key = poem_exec::fire::PackingKey::of(*select);
+                    self.fire.packings.iter().any(|(have, _)| *have == key)
                 }
                 RuntimeInput::Guest { id, .. } => self.fire.inputs.iter().any(|b| b.id == *id),
                 RuntimeInput::Geometry { kind } => match kind {
                     GeomKind::RequestOfToken => true,
                     GeomKind::GroupOfLane => self.fire.group_of_lane.is_some(),
                     GeomKind::GroupIndptr { select } | GeomKind::LaneIndptr { select } => {
-                        self.fire.packings.iter().any(|(have, _)| *have == *select)
+                        let key = poem_exec::fire::PackingKey::of(*select);
+                        self.fire.packings.iter().any(|(have, _)| *have == key)
+                    }
+                    GeomKind::GroupIndptrAt { select, down } => {
+                        let key = poem_exec::fire::PackingKey {
+                            select: *select,
+                            down: Some(*down),
+                        };
+                        self.fire.packings.iter().any(|(have, _)| *have == key)
                     }
                     _ => self.fire.geometry.get(self.table_of(*kind)).is_some_and(
                         |seat| match kind {
@@ -2522,6 +2562,7 @@ impl<'c> Run<'c> {
                             GeomKind::RequestOfToken
                             | GeomKind::GroupOfLane
                             | GeomKind::GroupIndptr { .. }
+                            | GeomKind::GroupIndptrAt { .. }
                             | GeomKind::LaneIndptr { .. } => true,
                         },
                     ),
@@ -2607,6 +2648,12 @@ impl<'c> Run<'c> {
                      stream for"
                 )
             }),
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.unwrap_or_else(|| {
+                panic!(
+                    "value {at} reads this fire's picture ends, which this load reserved no \
+                     stream for"
+                )
+            }),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, and no lane of it \
@@ -2615,6 +2662,12 @@ impl<'c> Run<'c> {
             }),
             Def::Input(RuntimeInput::ImageGrids) => self.fire.patch_grids.unwrap_or_else(|| {
                 panic!("value {at} reads this fire's image grids, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's patch places, which no lane of it submitted")
+            }),
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's run segments, which no lane of it submitted")
             }),
             Def::Input(RuntimeInput::PatchPositions) => {
                 self.fire.patch_positions.unwrap_or_else(|| {
@@ -2644,23 +2697,31 @@ impl<'c> Run<'c> {
                 })
             }
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
-                ..
+                dtype,
             }) => {
-                let fed = self.fire.voxels.unwrap_or_else(|| {
-                    panic!("value {at} reads this fire's voxel input, which no lane of it fed")
-                });
+                let fed = (self.fire.voxels.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "value {at} reads this fire's voxel input {id}, which no lane of it \
+                             fed"
+                        )
+                    });
                 assert_eq!(
-                    fed.width, *width,
-                    "value {at} reads a {width}-wide voxel input and this fire fed a {}-wide \
-                     one: the clips ran in another class",
-                    fed.width
+                    (fed.width, fed.dtype),
+                    (*width, *dtype),
+                    "value {at} reads voxel input {id} as {width}-wide {dtype:?} and this fire \
+                     staged it otherwise",
                 );
                 fed
             }
             Def::Input(RuntimeInput::RowPermutation { select }) => {
-                self.packing(at, *select).permutation
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))
+                    .permutation
             }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id),
             Def::Input(RuntimeInput::Geometry { kind }) => {
@@ -2674,10 +2735,21 @@ impl<'c> Run<'c> {
                         });
                     }
                     GeomKind::GroupIndptr { select } => {
-                        return self.packing(at, *select).group_indptr;
+                        return self
+                            .packing(at, poem_exec::fire::PackingKey::of(*select))
+                            .group_indptr;
+                    }
+                    GeomKind::GroupIndptrAt { select, down } => {
+                        let key = poem_exec::fire::PackingKey {
+                            select: *select,
+                            down: Some(*down),
+                        };
+                        return self.packing(at, key).group_indptr;
                     }
                     GeomKind::LaneIndptr { select } => {
-                        return self.packing(at, *select).lane_indptr;
+                        return self
+                            .packing(at, poem_exec::fire::PackingKey::of(*select))
+                            .lane_indptr;
                     }
                     _ => {}
                 }
@@ -2695,6 +2767,7 @@ impl<'c> Run<'c> {
                     GeomKind::WriteOffset { .. } => seat.write_offset,
                     GeomKind::GroupOfLane
                     | GeomKind::GroupIndptr { .. }
+                    | GeomKind::GroupIndptrAt { .. }
                     | GeomKind::LaneIndptr { .. } => unreachable!("the D2 tables return early"),
                 };
                 bound.unwrap_or_else(|| {
@@ -2913,23 +2986,19 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        if !matches!(
-            handle.dtype,
+        // A ternary bank keeps its dtype and logical width: its kernel reads
+        // its blocks' bytes off the contraction it walks.
+        let stored = match handle.dtype {
             poem_ir::Dtype::U2g16k
-                | poem_ir::Dtype::I3g16k
-                | poem_ir::Dtype::U4g32k
-                | poem_ir::Dtype::U5g32k
-                | poem_ir::Dtype::I6g16k
-        ) {
-            return None;
-        }
+            | poem_ir::Dtype::I3g16k
+            | poem_ir::Dtype::U4g32k
+            | poem_ir::Dtype::U5g32k
+            | poem_ir::Dtype::I6g16k => poem_ir::Dtype::U8,
+            poem_ir::Dtype::Ptq1_0 => poem_ir::Dtype::Ptq1_0,
+            _ => return None,
+        };
         let seated = self.cut(id, handle);
-        Some(Tensor::new(
-            seated.ptr,
-            seated.rows,
-            seated.width,
-            poem_ir::Dtype::U8,
-        ))
+        Some(Tensor::new(seated.ptr, seated.rows, seated.width, stored))
     }
 
     /// Whether `id` is backed by a single dense (non-quantized, non-tiled,

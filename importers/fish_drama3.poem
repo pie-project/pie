@@ -4,18 +4,34 @@
 # `audio_decoder*`. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
+load("../models/fish_drama3.poem", "config")
 load("./lib/codec.poem", "dequantized", "kept", "land", "read_bank", "read_expr", "read_tensor", "told")
 
-def read_mtp(b, ml, pfx, emb_leaf):
+def neox_order(c):
+    """A head's channels with its turned ones, which the release turns in
+    adjacent pairs, put in halves (the even, then the odd): the order the
+    program turns them in. q.k is the same in either order."""
+    r = c.rotary_dim
+    return list(range(0, r, 2)) + list(range(1, r, 2)) + list(range(r, c.head_dim))
+
+def read_mtp(b, ml, pfx, emb_leaf, c):
     t = lambda w, leaf: read_tensor(b, w, pfx + "." + leaf, part = "audio")
+    hd = c.head_dim
+    order = neox_order(c)
+    q_w = c.q_heads * hd
+    turned = lambda heads, base: [base + h * hd + i for h in range(heads) for i in order]
+    # Rows: every head's query, then every head's gate, key and value; the
+    # query's and key's turned channels reordered.
+    qkv_rows = turned(c.q_heads, 0) + list(range(q_w, 2 * q_w)) + turned(c.kv_heads, 2 * q_w) + list(range(2 * q_w + c.kv_heads * hd, 2 * q_w + 2 * c.kv_heads * hd))
+    rows = lambda w, leaf, idx: (lambda name: read_expr(b, w, name, lambda: src(name).gather(0, idx), part = "audio"))(pfx + "." + leaf)
     t(ml.cb_embed, emb_leaf)
     t(ml.enorm.w, "enorm.weight")
     t(ml.hnorm.w, "hnorm.weight")
     t(ml.eh_proj, "eh_proj.weight")
     t(ml.attn_norm.w, "transformer_layer.attention_norm.weight")
-    t(ml.wqkv, "transformer_layer.attention.wqkv.weight")
-    t(ml.q_norm.w, "transformer_layer.attention.q_norm.weight")
-    t(ml.k_norm.w, "transformer_layer.attention.k_norm.weight")
+    rows(ml.wqkv, "transformer_layer.attention.wqkv.weight", qkv_rows)
+    rows(ml.q_norm.w, "transformer_layer.attention.q_norm.weight", order)
+    rows(ml.k_norm.w, "transformer_layer.attention.k_norm.weight", order)
     t(ml.wo, "transformer_layer.attention.wo.weight")
     t(ml.ffn_norm.w, "transformer_layer.ffn_norm.weight")
     t(ml.ffn.gate, "transformer_layer.feed_forward.w1.weight")
@@ -23,7 +39,7 @@ def read_mtp(b, ml, pfx, emb_leaf):
     t(ml.ffn.up, "transformer_layer.feed_forward.w3.weight")
     t(ml.final_norm.w, "final_layernorm.weight")
 
-def read_release(b, s):
+def read_release(b, s, c):
     read_tensor(b, s.embed, "model.language_model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.language_model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
@@ -69,18 +85,22 @@ def read_release(b, s):
     if ad != None:
         read_tensor(b, ad.codebook_embeddings, "audio_decoder.codebook_embeddings.weight", part = "audio")
         for i, ml in enumerate(ad.shared):
-            read_mtp(b, ml, "audio_decoder_mtp_shared.layers.{}".format(i), "semantic_embedding.weight")
+            read_mtp(b, ml, "audio_decoder_mtp_shared.layers.{}".format(i), "semantic_embedding.weight", c)
         for i, ml in enumerate(ad.mtp):
-            read_mtp(b, ml, "audio_decoder_mtp.layers.{}".format(i), "codebook_embedding.weight")
+            read_mtp(b, ml, "audio_decoder_mtp.layers.{}".format(i), "codebook_embedding.weight", c)
+        for i, head in enumerate(ad.heads):
+            read_tensor(b, head, "audio_decoder_mtp.heads.{}.weight".format(i), part = "audio")
 
 def checkpoints(b, s, m):
-    """The formats a release of the family is read in, onto the model `m`."""
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
-            extra = read_release,
+            extra = lambda b, s: read_release(b, s, c),
         ),
     ]

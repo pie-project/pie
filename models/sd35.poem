@@ -15,18 +15,10 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
-load("./lib/text_encoders.poem", "clip_encoder", "t5_encoder")
+load("./lib/sizes.poem", "sized", "published")
+load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
-
-def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
-    """A prompt as the text reading `reading` writes it, for a guest to
-    make a denoiser input of (`meta["conditions"]`): tokenized by the
-    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
-    ids, its `output` read out: every row, or the row of its last token
-    (`rows = "end"`), where a CLIP pools."""
-    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep or pooled CLIP conditioning."""
@@ -213,7 +205,7 @@ def denoiser(c):
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
         img = residual_add(img, ops.gather.embed(table_rows(arm, arm.token_grid(patch)), s.pos_embed, pos_len).on(~text))
 
@@ -271,7 +263,7 @@ def sd35(c, kv = dtype.bf16):
             readout = "split",
         ),
         te3 = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8),
         # A miniature's encoders embed too few rows to spell the releases' pieces.
         tokenizer = CLIP_L_TOKENIZER if c.clip1_vocab >= 49408 else None,
         tokenizer_2 = CLIP_G_TOKENIZER if c.clip2_vocab >= 49408 else None,
@@ -302,11 +294,23 @@ def sd35(c, kv = dtype.bf16):
     )
     reads_text = s.tokenizer != None and s.tokenizer_2 != None and s.tokenizer_3 != None
     meta = {
+        # The largest picture it serves, in pixels, and the code that
+        # enforces it.
+        # (`enforced`: its release's code refuses a larger one; else it is
+        # its makers' word, and a deployment serves past it what it holds)
+        "largest": {"pixels": latents_read(c) * 8 * 8, "source": LARGEST_SOURCE, "enforced": True},
+        "sampling": c.sampling,
         "latent": {
             "channels": c.latent_ch,
             "spatial_compression": 8,
+            # (a picture's side in pixels is a multiple of this: 8 pixels
+            # a latent, its denoiser's patch of latents)
+            "size_multiple": 8 * c.patch,
             "temporal_compression": 1,
             "first_frames": 1,
+            # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+            # beside the unconditional where `guidance` is past 1)
+            "guidance": "cfg",
         },
     }
     if reads_text:
@@ -327,14 +331,31 @@ def sd35(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        meta = meta,
+        meta = published(c, meta),
     )
+
+def latents_read(c):
+    """The most latents a lane reads: its release's code enforces the
+    picture's patch grid within the `pos_max`² position table, each side at
+    most `pos_max` patches (sd3.5@8565799a mmditx.py:814-822, `assert h <=
+    self.pos_embed_max_size`; diffusers@64e6f041 embeddings.py:343-350), a
+    patch `patch` latents a side. Stability states Medium "capable of
+    generating images ranging between 0.25 and 2 megapixel resolution", a
+    recommendation, not a bound: 6144x6144 for Medium (384), 3072x3072 for
+    Large (192)."""
+    side = c.pos_max * c.patch
+    return side * side
+
+LARGEST_SOURCE = "Stability-AI/sd3.5@8565799a mmditx.py:814-822 (each side at most pos_embed_max_size patches, enforced)"
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Stable Diffusion 3.5 Large: a 38-block MMDiT over CLIP-L, OpenCLIP bigG and
     # T5-XXL.
     "large": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 28, "guidance": 3.5},
         layers = 38,
         vocab = 32128,
         dim = 2432,
@@ -387,6 +408,9 @@ SIZES = {
     # Stable Diffusion 3.5 Medium: a 24-block MMDiT-X, dual image attention on its
     # first 13, over CLIP-L, OpenCLIP bigG and T5-XXL.
     "medium": struct(
+        # What a request naming none of it is sampled at, as its release
+        # samples one (a guidance it leaves at 1, unguided, stated by none).
+        sampling = {"steps": 40, "guidance": 4.5},
         layers = 24,
         vocab = 32128,
         dim = 1536,
@@ -438,11 +462,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"large": "plain", "medium": "plain"}
+
 def config(size = "large", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides)
+    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "large", kv_dtype = None, **overrides):
     """Stable Diffusion 3.5 of the size `size` names (`SIZES`), its text encoders' kv rows

@@ -45,6 +45,17 @@ jobs:
         run: cargo clippy --no-deps --all-targets $(bash scripts/ci/members.sh pie-server-node pie-server-py) -- -D warnings
       - name: cargo clippy (CUDA crate, cuda feature)
         run: cargo clippy --no-deps --all-targets -p backend-cuda --features cuda -- -D warnings
+      - name: cargo clippy (CUDA crate, rocm feature)
+        run: cargo clippy --no-deps --all-targets -p backend-cuda --no-default-features --features rocm -- -D warnings
+      # The GPU crates' device halves, and the servers that link them.
+      - name: cargo clippy (GPU crate, its kernel and probe features)
+        run: cargo clippy --no-deps --all-targets -p backend-gpu --features spirv,wgsl,probe -- -D warnings
+      - name: cargo clippy (GPU crates, vulkan feature)
+        run: cargo clippy --no-deps --all-targets -p backend-vulkan --features vulkan -- -D warnings
+      - name: cargo clippy (GPU crates, wgpu feature)
+        run: cargo clippy --no-deps --all-targets -p backend-wgpu --features wgpu -- -D warnings
+      - name: cargo clippy (servers, vulkan and wgpu features)
+        run: cargo clippy --no-deps --all-targets -p server -p tune -p pie-server -p pie-worker --features server/vulkan,server/wgpu,tune/vulkan,tune/wgpu,pie-server/vulkan,pie-server/wgpu,pie-worker/vulkan,pie-worker/wgpu -- -D warnings
       - name: cargo clippy (servers, no engine)
         run: cargo clippy --no-deps --all-targets -p pie-server-node -p pie-server-py --no-default-features -- -D warnings
       # The server an app embeds: no gateway or controller links.

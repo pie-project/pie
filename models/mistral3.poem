@@ -14,15 +14,15 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/pixtral.poem", "image", "vision_tower")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # Mistral's Tekken: byte-level BPE over 131072 ids, its control tokens
-# first, the image's among them. Its split is the one the release's
-# `tokenizer.json` states, which differs by release: Ministral's states
-# Tekken's own, Mistral Small 3.1's and Devstral's cl100k's. Mistral Small
-# 3.1's `tekken.json` states Tekken's own, so some texts tokenize here (and
-# in Transformers, which reads the same file) otherwise than in
-# mistral-common.
+# first, the image's among them. Its split is the one the release's file
+# states, which differs by release: Ministral's `tokenizer.json` and
+# Devstral's `tekken.json`, the one it has, state Tekken's own, Mistral Small
+# 3.1's `tokenizer.json` cl100k's. Mistral Small 3.1's `tekken.json` states
+# Tekken's own, so some texts tokenize here (and in Transformers, which reads
+# the same file) otherwise than in mistral-common.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 131072,
     prefer_whole_token = True,
@@ -134,6 +134,7 @@ def mistral3(c):
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
+        meta = published(c),
     )
 
 # The sizes: Mistral Small 3.1 24B
@@ -192,11 +193,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"devstral_small_24b": "devstral", "ministral_8b": "v3_tight", "small_3p1_24b": "mistral_small_3p1"}
+
 def config(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where

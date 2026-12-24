@@ -84,6 +84,8 @@ pub enum SegmentError {
 #[derive(Clone, Debug)]
 pub struct Segments {
     segment_chunks: u32,
+    /// The chunks a run may lie across: whole segments, one at least.
+    run_chunks: u32,
     total_chunks: u32,
     state: Vec<SegmentState>,
     used: Vec<u32>,
@@ -103,6 +105,7 @@ impl Segments {
         );
         let mut segments = Self {
             segment_chunks,
+            run_chunks: segment_chunks,
             total_chunks,
             state: vec![SegmentState::Uncommitted; count as usize],
             used: vec![0; count as usize],
@@ -112,6 +115,26 @@ impl Segments {
             segments.set_state(segment, SegmentState::Committed);
         }
         segments
+    }
+
+    /// These, a run lying across `run_chunks` of them where that is more
+    /// than a segment's (`engine::chunk::ChunkFacts::run_chunks`).
+    #[must_use]
+    pub fn with_runs(mut self, run_chunks: u32) -> Self {
+        self.run_chunks = run_chunks.max(self.segment_chunks);
+        self
+    }
+
+    pub fn run_chunks(&self) -> u32 {
+        self.run_chunks
+    }
+
+    /// The physical chunks a run lies inside, range by range.
+    pub fn run_ranges(&self) -> impl Iterator<Item = Range<u32>> + '_ {
+        (0..self.total_chunks.div_ceil(self.run_chunks)).map(|at| {
+            let start = at * self.run_chunks;
+            start..start.saturating_add(self.run_chunks).min(self.total_chunks)
+        })
     }
 
     pub fn count(&self) -> u32 {

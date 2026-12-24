@@ -29,6 +29,14 @@ fn opened(path: &Path) -> Result<ztensor::Source, Error> {
 
 /// The containers `paths` as one name space: any formats this build reads.
 fn opened_all(paths: &[PathBuf]) -> Result<ztensor::Source, Error> {
+    if let Some((model, beside)) = crate::file::read::release_and_beside(paths) {
+        // A release's own files are the model; a container a user wrote
+        // beside them is read for the names they lack.
+        let beside = (beside.iter())
+            .map(|path| opened(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        return ztensor::Source::beside(opened_all(&model)?, beside).map_err(Error::from);
+    }
     #[cfg(feature = "import")]
     return ztensor_compat::index_all(paths)
         .or_else(|_| ztensor::Source::open_all(paths))
@@ -85,6 +93,55 @@ pub fn open(path: &Path) -> Result<ztensor::Source, Error> {
     } else {
         source
     })
+}
+
+/// The checkpoint in the directory `dir` as one source of the files `files`
+/// alone (each relative to `dir`), its configuration attached: what an import
+/// naming the files it reads opens (a release shipping several checkpoints
+/// beside each other, their tensors named alike).
+pub fn open_files(dir: &Path, files: &[String]) -> Result<ztensor::Source, Error> {
+    let containers = named_files(dir, files)?;
+    let source = opened_all(&containers).map_err(|why| {
+        Error::Checkpoint(format!(
+            "cannot open {} under {} as one tensor name space: {why}",
+            files.join(", "),
+            dir.display()
+        ))
+    })?;
+    let config = dir.join("config.json");
+    Ok(if config.is_file() {
+        source.with_attribute(CONFIG, json_file(&config)?)
+    } else {
+        source
+    })
+}
+
+/// The checkpoint at `path` as a program reads it: of a directory, the files
+/// `files` its import names alone ([`open_files`]), where it names them;
+/// else all of it ([`open`]).
+pub fn open_read(path: &Path, files: Option<&[String]>) -> Result<ztensor::Source, Error> {
+    match files {
+        Some(files) if path.is_dir() => open_files(path, files),
+        _ => open(path),
+    }
+}
+
+/// The files `files` under `dir`, each refused by name where it lacks.
+pub(crate) fn named_files(dir: &Path, files: &[String]) -> Result<Vec<PathBuf>, Error> {
+    files
+        .iter()
+        .map(|file| {
+            let path = dir.join(file);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(Error::Checkpoint(format!(
+                    "the import reads `{file}`, which {} does not hold",
+                    dir.display()
+                )))
+            }
+        })
+        .collect()
 }
 
 fn containers(path: &Path) -> Result<Vec<PathBuf>, Error> {

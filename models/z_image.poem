@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -40,7 +40,9 @@ def vae_decoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        z = arm.input("latents", dtype.bf16, "voxel", c.channels)
+        # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
+        side = c.vae_tile // c.spatial_compression
+        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side))
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
         z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
@@ -75,7 +77,7 @@ def vae_encoder(c, shift):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("pixels", dtype.bf16, "voxel", rgb)
+        x = arm.input("pixels", dtype.bf16, "voxel", rgb, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile))
         h = s.conv_in(x, grid, shape3)[0]
         for block in s.down:
             h, grid = block(h, grid)
@@ -348,7 +350,10 @@ def denoiser(c, tap):
             mask = unmasked(),
         )
         grid, tgrid = img.grid(), img.token_grid(patch_box)
-        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = padded_rows), grid, patch_box, tgrid)
+        # A lane's latents: the largest picture's at most, its patches
+        # padded as its context is.
+        latent_rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), multiple = 32)
+        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = latent_rows), grid, patch_box, tgrid)
 
         cap = ctx.input("context", dtype.bf16, "row", c.cap_width, rows = padded_rows)
         cap = s.cap_embed(s.cap_norm(cap))
@@ -442,20 +447,72 @@ def z_image(c, tap = "", kv = dtype.bf16):
         forward,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
-        meta = {
+        meta = published(c, {
+            # Its release cuts the prompt at 512 tokens (diffusers@64e6f041
+            # pipelines/z_image/pipeline_z_image.py:207, :229-235) and pads
+            # it, but masks the pads in its encoder (:240-244) and keeps only
+            # the prompt's own rows (:249): read as unpadded.
+            "text": {"max_tokens": 512, "cut": "end", "pad": "none"},
+            # The largest picture it serves, in pixels, and the documentation
+            # that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "source": c.largest_source, "enforced": False},
+            "sampling": c.sampling,
             "latent": {
                 "channels": c.channels,
                 "spatial_compression": c.spatial_compression,
+                # (a picture's side in pixels is a multiple of this: `spatial_compression` pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": c.spatial_compression * c.patch,
                 "temporal_compression": 1,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
+                # Its release's tiled decode, past what one fire seats.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_tile_source,
+                },
+                # And its tiled encode, the same tiles, blended over the
+                # latents of those pixels.
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_encode_tile_source,
+                },
             },
-        },
+        }),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions: Turbo, with
 # its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps.
 SIZES = {
     "turbo": struct(
+        # What a request naming none is sampled at: its release's eight steps, a
+        # step a forward of its denoiser (its card's diffusers example asks for
+        # nine, which its pipeline runs as eight forwards), unguided.
+        sampling = {"steps": 8},
+        # Its largest picture, 2048 a side: the release states none; its
+        # sibling base model's range does (Tongyi-MAI/Z-Image@26f23eda
+        # README.md:189).
+        largest = 2048 * 2048,
+        largest_source = "Tongyi-MAI/Z-Image@26f23eda README.md:189, the base model's range to 2048; the Turbo release states none",
+        # Its release's tiled decode (its VAE, AutoencoderKL of `sample_size`
+        # 1024, Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json): tiles of
+        # its sample size, 1024 pixels, 3/4 of one apart (an overlap factor
+        # of 0.25), each blended over the 256 they overlap into the tiles
+        # above and left of it, then cropped to 768 (diffusers 0.43.0
+        # models/autoencoders/autoencoder_kl.py:133-140, :378-380, :404).
+        vae_tile = 1024,
+        vae_tile_stride = 768,
+        vae_tile_blend = 1024 // 4,
+        vae_tile_source = "Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json (sample_size 1024); diffusers 0.43.0 models/autoencoders/autoencoder_kl.py:133-140,378-380,404 (AutoencoderKL.tiled_decode)",
+        vae_encode_tile_source = "Tongyi-MAI/Z-Image-Turbo@f332072aa vae/config.json (sample_size 1024); diffusers 0.43.0 models/autoencoders/autoencoder_kl.py:133-140,158-162,271-273,296 (AutoencoderKL._tiled_encode)",
         layers = 35,
         vocab = 151936,
         taps = True,
@@ -498,11 +555,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"turbo": "z_image"}
+
 def config(size = "turbo", kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Z-Image", SIZES, size, overrides = overrides)
+    return sized("Z-Image", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows

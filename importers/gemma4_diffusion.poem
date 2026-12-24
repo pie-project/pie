@@ -3,7 +3,7 @@
 # 4's are (`./lib/experts.poem`).
 
 load("../models/gemma4_diffusion.poem", "config")
-load("./lib/codec.poem", "read_tensor", "told")
+load("./lib/codec.poem", "cuts_experts", "read_tensor", "told")
 load("./lib/experts.poem", "read_routed")
 
 # A DiffusionGemma checkpoint is laid out as Hugging Face safetensors under
@@ -11,7 +11,7 @@ load("./lib/experts.poem", "read_routed")
 
 TRUNK = "model.decoder."
 
-def read_hf(b, s, c):
+def read_hf(b, s, c, cut):
     read = lambda w, name: read_tensor(b, w, name)
     at = lambda leaf: TRUNK + leaf
     read(s.embed, at("embed_tokens.weight"))
@@ -38,7 +38,7 @@ def read_hf(b, s, c):
         read(w.mlp.gate, n("mlp.gate_proj.weight"))
         read(w.mlp.up, n("mlp.up_proj.weight"))
         read(w.mlp.down, n("mlp.down_proj.weight"))
-        read_routed(b, w.moe, n, c.hidden)
+        read_routed(b, w.moe, n, c.hidden, cut)
         read(w.scalar, n("layer_scalar"))
     sc = s.self_cond
     read(sc.pre_norm.w, at("self_conditioning.pre_norm.weight"))
@@ -56,6 +56,6 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has(TRUNK + "self_conditioning.pre_norm.weight"),
-            extra = lambda b, s: read_hf(b, s, c),
+            extra = lambda b, s: read_hf(b, s, c, cuts_experts(m)),
         ),
     ]

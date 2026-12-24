@@ -44,6 +44,13 @@ pub struct FireLimits {
     /// 0: as many as `max_tokens`.
     #[serde(default)]
     pub max_readouts: u32,
+    /// The most rows every lane of one fire reads out together, a float
+    /// lane's every row included, where the load's program carves a plane
+    /// at its readouts ceiling (`poem_compiler::arena::plane_readouts`: a
+    /// vocab-wide head over every row the fire reads out). 0: it carves
+    /// none, and a float lane's rows are bounded by the fire's tokens alone.
+    #[serde(default)]
+    pub max_plane_readouts: u32,
     /// The most buffered recurrent rows one fire's lanes replay, summed over
     /// every lane, a decode lane's (`lane_carried`'s none) included: what
     /// the engine's staged replay table holds a fire (0: no bound past each
@@ -68,10 +75,6 @@ pub struct FireLimits {
     /// Stated from the engine's voxel seat.
     #[serde(default)]
     pub max_clips: u32,
-    /// The most voxel rows one fire's lanes carry (0: no bound).
-    /// Stated from the engine's voxel seat.
-    #[serde(default)]
-    pub max_voxel_rows: u32,
     /// The most attention-mask bits one fire's lanes stage, summed: a lane
     /// stating a mask stages `rows x (held - folded + rows)` of them
     /// ([`crate::fire::Lane::mask`]). The runtime steps no more than this
@@ -128,6 +131,12 @@ pub struct Capabilities {
     #[serde(default)]
     pub picture_row_cuts: bool,
 
+    /// The engine's attention reads a picture's rows on to its last
+    /// (`attn.paged`'s `ceiling`). A model whose pictures read so
+    /// ([`poem_ir::Facts::picture_ceilings`]) has them refused elsewhere.
+    #[serde(default)]
+    pub picture_ceilings: bool,
+
     #[serde(default)]
     pub bidirectional_attention: bool,
 
@@ -177,6 +186,16 @@ pub struct Capabilities {
     /// request's depth is what the runtime asks for; this is what the
     /// engine runs.
     pub frames_in_flight: u32,
+
+    /// The most cells one channel's ring holds on this engine (a channel of
+    /// capacity `c` takes `c + 1`), where its rings are cut to a fixed
+    /// stride; `None` where each ring is laid at its own size. The runtime
+    /// opens no channel past it: the host cover, and with it the capacity
+    /// a request's channels take ([`crate::runahead::Runahead::most_cover`]),
+    /// is held to what fits, and a guest's own channel past it is refused
+    /// by name at its pipeline's open.
+    #[serde(default)]
+    pub ring_cells: Option<u32>,
 
     /// The mixed fires (prompt rows beside one-row decode lanes) the load
     /// serves without building a program: the runtime's cutter composes no
@@ -372,12 +391,12 @@ mod mixed_lanes {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 0,
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: 0,
-                max_voxel_rows: 0,
                 mask_bits: 0,
             },
         )

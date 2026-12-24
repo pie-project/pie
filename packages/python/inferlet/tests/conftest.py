@@ -50,7 +50,16 @@ def _make_model() -> types.ModuleType:
     m.OutputDecl = OutputDeclStub
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
-    m.RowCount = RowCountExactStub | RowCountMultipleStub
+    m.RowCount_PatchesPlus = RowCountPatchesPlusStub
+    m.RowCount_Most = RowCountMostStub
+    m.RowCount_MultipleUpTo = RowCountMultipleUpToStub
+    m.RowCount = (
+        RowCountExactStub
+        | RowCountMultipleStub
+        | RowCountPatchesPlusStub
+        | RowCountMostStub
+        | RowCountMultipleUpToStub
+    )
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
     m.meta = lambda: "{}"
@@ -75,6 +84,21 @@ class RowCountExactStub:
 @dataclass
 class RowCountMultipleStub:
     value: int
+
+
+@dataclass
+class RowCountPatchesPlusStub:
+    value: object
+
+
+@dataclass
+class RowCountMostStub:
+    value: int
+
+
+@dataclass
+class RowCountMultipleUpToStub:
+    value: object
 
 
 @dataclass
@@ -430,6 +454,7 @@ def _make_forward() -> types.ModuleType:
     m.StateGeometry = StateGeometry
     m.MediaSpan_Image = lambda v: ("image", v)
     m.MediaSpan_Audio = lambda v: ("audio", v)
+    m.MediaSpan_Stills = lambda v: ("stills", v)
     m.MediaAt = lambda at, span: (at, span)
 
     def submit(on, slots) -> None:
@@ -569,6 +594,13 @@ def _make_media() -> types.ModuleType:
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
     m.Audio = AudioStub
+    m.Strided = lambda offset, stride: (offset, stride)
+    m.Place = lambda row, col: (row, col)
+    m.Lay_At = lambda value: ("at", value)
+    m.Lay_Placed = lambda value: ("placed", value)
+    m.LaidStill = lambda still, laid: (still, laid)
+    m.StillsRun = lambda rows, stills, row_ends, ends: (rows, stills, row_ends, ends)
+    m.stills_digest = lambda run: b"\x03\x04"
     return m
 
 

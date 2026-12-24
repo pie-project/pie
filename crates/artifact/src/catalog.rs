@@ -469,11 +469,14 @@ fn importers() -> Vec<PathBuf> {
 /// is a container of tensors the program binds by name, each laid out for
 /// `platform` at load: arguments that read fewer of them (fewer layers)
 /// serve, and a tensor the program reads and the file lacks is refused by
-/// name. A release is read through the program's own import.
+/// name; a weight stored at a format in `unread`, which the serving engine
+/// has no kernel for as stored, is held widened. A release is read through
+/// the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
+    unread: &[poem::Dtype],
 ) -> Result<Deployment, Refused> {
     let kv = arch.kv()?;
     let program = arch.open()?;
@@ -483,7 +486,8 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
-    let src = checkpoint::file::snapshot::open(checkpoint)
+    // A release is read as its import reads it: the files it names alone.
+    let src = checkpoint::file::snapshot::open_read(checkpoint, program.checkpoint_files())
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
         let formats = checkpoint::file::formats::artifact_formats(&src)
@@ -494,7 +498,9 @@ pub fn serve_program(
                  the boot names none"
             ))
         })?;
-        Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+        Deployment::of_canonical(
+            program, &name, &src, &formats, None, kv, 1, 1, platform, unread,
+        )?
     } else {
         Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };

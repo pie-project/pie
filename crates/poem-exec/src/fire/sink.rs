@@ -5,7 +5,9 @@ use poem_compiler::{Lowering, Region};
 pub use poem_compiler::EventId;
 
 pub trait Sink {
-    fn region_begin(&mut self, region: &Region);
+    /// The template's region `index` (its place in `CompiledModel::template`)
+    /// begins.
+    fn region_begin(&mut self, index: u32, region: &Region);
 
     fn region_end(&mut self, region: &Region);
 
@@ -28,7 +30,7 @@ pub trait Sink {
 pub struct EagerSink;
 
 impl Sink for EagerSink {
-    fn region_begin(&mut self, _region: &Region) {}
+    fn region_begin(&mut self, _index: u32, _region: &Region) {}
     fn region_end(&mut self, _region: &Region) {}
     fn run(&mut self, _run: u32, _runs: u32) {}
     fn cond_begin(&mut self, _lowering: &Lowering) {}
@@ -68,7 +70,10 @@ impl<'a> Cursor<'a> {
 }
 
 impl Sink for Cursor<'_> {
-    fn region_begin(&mut self, _region: &Region) {
+    fn region_begin(&mut self, index: u32, _region: &Region) {
+        // (a region's slabs are keyed by its template index: the ledger
+        // counts them there)
+        assert_eq!(self.at, index, "the cursor's region is the template's");
         self.place.region.set(self.at);
         self.place.run.set(0);
         self.at += 1;

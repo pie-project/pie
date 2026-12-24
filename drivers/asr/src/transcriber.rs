@@ -1,5 +1,11 @@
-//! A speech model built on Whisper's encoder, as its program states it: a
-//! clip's log-mel (the host's, by `audio.decode`) through `audio.conv`, its
+//! The bound model's speech program, chosen by its meta and its readings:
+//! a CTC head over the encoder's rows (`meta.ctc`, [`crate::ctc`]), a
+//! transducer (`meta.transducer`, [`crate::transducer`]), a decoder that
+//! attends the encoder's rows as its memory ([`crate::attended`]), or a
+//! language model the encoder's rows are spoken into ([`Spliced`]).
+//!
+//! The latter is a speech model built on Whisper's encoder, as its program
+//! states it: a clip's log-mel (the host's, by `audio.decode`) through `audio.conv`, its
 //! frame rows through `audio.encode`, and those rows spoken into the `text`
 //! reading in place of the audio tokens' embeddings, which then writes the
 //! transcript. Everything of the family — the encoder's chunks and windows,
@@ -13,10 +19,120 @@
 
 use crate::format::unsent;
 use inferlet::eta::prelude::*;
+use inferlet::lane::{Lane, one};
 use inferlet::media::Audio;
 use inferlet::model;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+
+/// The bound model's speech program.
+pub enum Transcriber {
+    Spliced(Box<Spliced>),
+    Attended(crate::attended::Attended),
+    Ctc(crate::ctc::Ctc),
+    Transducer(crate::transducer::Transducer),
+}
+
+impl Transcriber {
+    /// The bound model's: a transducer or a CTC head where its meta states
+    /// one (`transducer`, `ctc`), else a decoder over memory where its
+    /// `decode` reading has a `memory` stream, else the encoder's rows
+    /// spoken into its `text` reading. `chunks_a_pass` is the latter's,
+    /// where the route says it.
+    pub fn bind(chunks_a_pass: Option<usize>) -> Result<Transcriber> {
+        let meta = model::meta_value()?;
+        if let Some(rules) = meta.get("transducer") {
+            return crate::transducer::Transducer::bind(rules.clone()).map(Transcriber::Transducer);
+        }
+        if let Some(spelling) = meta.get("ctc") {
+            return crate::ctc::Ctc::bind(spelling.clone()).map(Transcriber::Ctc);
+        }
+        if model::lane_of(&[("reading", "decode"), ("stream", "memory")]).is_ok() {
+            return crate::attended::Attended::bind().map(Transcriber::Attended);
+        }
+        Spliced::bind(chunks_a_pass).map(|s| Transcriber::Spliced(Box::new(s)))
+    }
+
+    /// The longest clip, in whole seconds, one pass of this deployment
+    /// hears: the audio rows its program reads a lane (`rows = most(n)`),
+    /// as this deployment seats them, or, through a stem of its own, the
+    /// voxels its stem's input seats of `clip` ([`crate::ear::seated_seconds`]);
+    /// none where it states no most. A spliced model's stem hears a chunk
+    /// at a time, its seat bounding a pass's chunks alone ([`pass_chunks`]).
+    pub fn seated_seconds(&self, clip: &Audio) -> Option<usize> {
+        match self {
+            Transcriber::Spliced(s) => match s.spoken.input("audio").ok()?.rows {
+                Some(model::RowCount::Most(most)) => Some(s.meta.audio.seconds_of(most)),
+                _ => None,
+            },
+            _ => crate::ear::seated_seconds(clip),
+        }
+    }
+
+    /// The longest clip, in whole seconds, one pass hears and still fits
+    /// the engine's context (`model::max_sequence_tokens`) with its prompt
+    /// and the transcript it may write: a model that splices its audio
+    /// into its text's sequence; none for a decoder whose memory is a
+    /// stream of its own, or where the engine sets no context.
+    ///
+    /// # Errors
+    ///
+    /// `clip` does not fit beside the prompt at all.
+    pub fn context_seconds(
+        &self,
+        clip: &Audio,
+        context: &str,
+        language: Option<&str>,
+        max_tokens: Option<usize>,
+    ) -> std::result::Result<Option<usize>, String> {
+        match self {
+            Transcriber::Spliced(s) => s.context_seconds(clip, context, language, max_tokens),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the model is told a language: a CTC head or a transducer
+    /// hears what it hears.
+    pub fn takes_language(&self) -> bool {
+        matches!(self, Transcriber::Spliced(_) | Transcriber::Attended(_))
+    }
+
+    /// The English name of the language `code` (or name) names, if the
+    /// model knows it.
+    pub fn language(&self, code: &str) -> Option<String> {
+        match self {
+            Transcriber::Ctc(_) | Transcriber::Transducer(_) => None,
+            Transcriber::Spliced(s) => s.meta.transcribe.language(code).map(str::to_string),
+            Transcriber::Attended(a) => {
+                let spelling = &a.meta.transcribe;
+                let code = spelling.language(code)?;
+                spelling.languages.get(code).map(|l| l.name.clone())
+            }
+        }
+    }
+
+    /// The transcript of `clip`, as [`Spliced::transcribe`] writes it; a
+    /// decoder over memory reads no `context`, and a CTC head or a
+    /// transducer takes each step's best.
+    pub async fn transcribe(
+        &self,
+        clip: &Audio,
+        language: Option<&str>,
+        context: &str,
+        sampling: Sampling,
+        on_text: &mut dyn FnMut(&str),
+    ) -> Result<Heard> {
+        match self {
+            Transcriber::Spliced(s) => {
+                s.transcribe(clip, language, context, sampling, on_text)
+                    .await
+            }
+            Transcriber::Attended(a) => a.transcribe(clip, language, sampling, on_text).await,
+            Transcriber::Ctc(c) => c.transcribe(clip, on_text).await,
+            Transcriber::Transducer(t) => t.transcribe(clip, on_text).await,
+        }
+    }
+}
 
 /// What the model's `meta` states of its hearing and its transcripts.
 #[derive(Clone, Debug, Deserialize)]
@@ -26,14 +142,22 @@ pub struct Meta {
 }
 
 /// The encoder's geometry.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Hearing {
+    /// Samples a second, and samples a log-mel frame steps.
+    pub rate: usize,
+    pub hop: usize,
     /// Log-mel frames a convolution chunk reads.
     pub chunk: usize,
     /// Rows an attention window reads.
     pub window: usize,
-    /// The stride-2 convolutions a chunk passes.
-    pub convs: u32,
+    /// The convolutions a chunk passes, each `[kernel, stride, padding]`
+    /// over its frames.
+    pub convs: Vec<crate::ear::Conv>,
+    /// Chunks one convolution pass takes, as the program states its
+    /// convolution input; one where unstated.
+    #[serde(default)]
+    pub chunks_a_pass: Option<usize>,
 }
 
 /// The turn a clip sits in, and how the model answers it.
@@ -52,6 +176,8 @@ pub struct Spelling {
     pub unknown_language: Option<String>,
     /// The tokens that end the answer.
     pub stops: Vec<String>,
+    /// The most tokens an answer writes, as the release caps it.
+    pub cap: crate::cap::Cap,
     /// The languages it names, by ISO-639-1 code.
     pub languages: BTreeMap<String, String>,
 }
@@ -59,7 +185,7 @@ pub struct Spelling {
 impl Meta {
     /// The bound model's.
     pub fn bound() -> Result<Meta> {
-        let meta = model::meta_value();
+        let meta = model::meta_value()?;
         serde_json::from_value(meta).map_err(|why| {
             format!("the model states no transcription in its meta (`audio`, `transcribe`): {why}")
         })
@@ -118,9 +244,19 @@ impl Spelling {
 }
 
 impl Hearing {
-    /// The frames left of `len` after the stride-2 convolutions.
+    /// The frames left of `len` after the convolutions.
     fn after_convs(&self, len: usize) -> usize {
-        (0..self.convs).fold(len, |l, _| (l - 1) / 2 + 1)
+        crate::ear::after_convs(&self.convs, len)
+    }
+
+    /// Log-mel frames a second of audio makes.
+    fn frames_a_second(&self) -> usize {
+        (self.rate / self.hop.max(1)).max(1)
+    }
+
+    /// The whole seconds of audio `most` audio rows hold.
+    pub fn seconds_of(&self, most: u32) -> usize {
+        most as usize / self.audio_tokens(self.frames_a_second()).max(1)
     }
 
     /// Audio tokens a clip of `frames` log-mel frames is heard as.
@@ -144,53 +280,6 @@ fn position(at: usize, width: usize) -> Vec<f32> {
     row
 }
 
-/// A lane of reading `reading`, on `stream` if it has one.
-struct Lane {
-    reading: &'static str,
-    stream: Option<&'static str>,
-    decl: model::LaneDecl,
-}
-
-impl Lane {
-    fn of(reading: &'static str, stream: Option<&'static str>) -> Result<Lane> {
-        let mut switches = vec![("reading", reading)];
-        switches.extend(stream.map(|s| ("stream", s)));
-        let decl = model::lane_of(&switches)
-            .map_err(|why| format!("this model has no `{reading}` lane: {why}"))?;
-        Ok(Lane {
-            reading,
-            stream,
-            decl,
-        })
-    }
-
-    fn input(&self, axis: model::InputAxis) -> Result<&model::InputDecl> {
-        self.decl
-            .inputs
-            .iter()
-            .find(|i| i.axis == axis)
-            .ok_or_else(|| format!("the `{}` lane takes no {axis:?} input", self.reading))
-    }
-
-    fn width(&self, name: &str) -> Result<u32> {
-        self.decl
-            .outputs
-            .iter()
-            .find(|o| o.name == name)
-            .map(|o| o.width)
-            .ok_or_else(|| format!("the `{}` lane writes no `{name}`", self.reading))
-    }
-
-    fn pass(&self) -> Result<ForwardPass> {
-        let pass = ForwardPass::new();
-        pass.switch(0, "reading", self.reading)?;
-        if let Some(stream) = self.stream {
-            pass.switch(0, "stream", stream)?;
-        }
-        Ok(pass)
-    }
-}
-
 /// One pass of a voxel reading over the clip `x`, `rows` rows read out.
 async fn voxels(
     lane: &Lane,
@@ -199,25 +288,27 @@ async fn voxels(
     rows: u32,
     pipe: &Pipeline,
 ) -> Result<Vec<f32>> {
-    let width = lane.width(output)?;
-    let pass = lane.pass()?;
-    pass.input(0, &lane.input(model::InputAxis::Voxel)?.name, &x)?;
-    let out = Channel::new([rows, width], dtype::f32);
-    pass.epilogue(move || out.put(intrinsics::output_rows(0, output, rows)));
-    pass.submit(pipe)
-        .with_context(|| format!("the `{}` pass", lane.reading))?;
-    out.take_host::<Vec<f32>>().await
+    encoded(lane, model::InputAxis::Voxel, output, x, rows, pipe).await
 }
 
-fn one(text: &str) -> Result<u32> {
-    match model::encode(text).as_slice() {
-        [id] => Ok(*id),
-        ids => Err(format!("`{text}` encodes to {ids:?}, not one marker")),
-    }
+/// One fire of `lane` over `x`, bound to its `axis` input, `rows` rows of
+/// `output` read out.
+pub(crate) async fn encoded(
+    lane: &Lane,
+    axis: model::InputAxis,
+    output: &str,
+    x: Channel,
+    rows: u32,
+    pipe: &Pipeline,
+) -> Result<Vec<f32>> {
+    let input = lane.input_on(axis)?.name.clone();
+    let mut out = lane.fire(&[(&input, &x)], &[(output, rows)], pipe).await?;
+    Ok(out.remove(0))
 }
 
-/// The bound model's transcriber: its readings, its meta and its markers.
-pub struct Transcriber {
+/// A transcriber speaking the encoder's rows into the text reading: its
+/// readings, its meta and its markers.
+pub struct Spliced {
     pub meta: Meta,
     conv: Lane,
     encode: Lane,
@@ -227,9 +318,33 @@ pub struct Transcriber {
     stops: Vec<u32>,
     /// The answer's marker, where it is one token.
     mark: Option<u32>,
-    /// Chunks a convolution pass takes, `[count][mels][chunk]`: the
-    /// engine's voxel rung must hold them.
+    /// Chunks a convolution pass takes, `[count][mels][chunk]`, before
+    /// the stem's seat ([`pass_chunks`]).
     chunks_a_pass: usize,
+}
+
+/// The chunks of `chunk` voxels each one convolution pass takes: the
+/// least of the route's `asked`, the program's `stated` and the whole
+/// chunks the stem's input `name` seats a lane (`seat` voxels), one where
+/// none says; refused where the seat holds no chunk. The stem hears each
+/// chunk alone, so its seat bounds a pass, never the clip.
+pub fn pass_chunks(
+    asked: Option<usize>,
+    stated: Option<usize>,
+    seat: Option<(&str, u64)>,
+    chunk: u64,
+) -> Result<usize> {
+    let mut chunks = asked.into_iter().chain(stated).min().unwrap_or(1).max(1);
+    if let Some((name, voxels)) = seat {
+        let fits = voxels / chunk.max(1);
+        if fits == 0 {
+            return Err(format!(
+                "input `{name}` is seated {voxels} voxels a lane, short of one chunk's {chunk}"
+            ));
+        }
+        chunks = chunks.min(fits as usize);
+    }
+    Ok(chunks)
 }
 
 /// What the model heard: its language and transcript, and their tokens.
@@ -237,18 +352,31 @@ pub struct Heard {
     pub language: Option<String>,
     pub text: String,
     pub tokens: Vec<u32>,
+    /// Whether a pass stopped for want of room ([`capped`]), not at its
+    /// end: its transcript may stop short of its audio.
+    pub capped: bool,
 }
 
-impl Transcriber {
-    /// The bound model's, `chunks_a_pass` chunks to a convolution pass.
-    pub fn bind(chunks_a_pass: usize) -> Result<Transcriber> {
+/// Whether a pass that wrote `written` tokens of the `most` it had room
+/// for stopped for want of room: it wrote them all and no stop, where the
+/// room is not the request's own `max_tokens` (`asked`, where it says
+/// one) but the release's cap, the context or a position table.
+#[must_use]
+pub fn capped(written: usize, most: usize, asked: Option<usize>) -> bool {
+    written >= most && asked.is_none_or(|asked| most < asked)
+}
+
+impl Spliced {
+    /// The bound model's, `chunks_a_pass` chunks to a convolution pass
+    /// where the route says, else as many as its meta states.
+    pub fn bind(chunks_a_pass: Option<usize>) -> Result<Spliced> {
         let meta = Meta::bound()?;
         let spelling = &meta.transcribe;
-        Ok(Transcriber {
-            conv: Lane::of("audio.conv", None)?,
-            encode: Lane::of("audio.encode", None)?,
-            text: Lane::of("text", Some("text"))?,
-            spoken: Lane::of("text", Some("audio"))?,
+        Ok(Spliced {
+            conv: Lane::of("audio.conv")?,
+            encode: Lane::of("audio.encode")?,
+            text: Lane::on("text", Some("text"))?,
+            spoken: Lane::on("text", Some("audio"))?,
             pad: one(&spelling.pad)?,
             stops: spelling
                 .stops
@@ -256,22 +384,30 @@ impl Transcriber {
                 .map(|s| one(s))
                 .collect::<Result<_>>()?,
             mark: one(spelling.mark()).ok(),
-            chunks_a_pass: chunks_a_pass.max(1),
+            chunks_a_pass: pass_chunks(chunks_a_pass, meta.audio.chunks_a_pass, None, 1)?,
             meta,
         })
     }
 
     /// The encoder's rows for `clip`'s log-mel, `[rows][out]`.
     async fn hear(&self, clip: &Audio, pipe: &Pipeline) -> Result<(Vec<f32>, usize)> {
-        let hearing = self.meta.audio;
+        let hearing = &self.meta.audio;
         let (chunk, mels) = (hearing.chunk, clip.mels() as usize);
         let frames = clip.frames() as usize;
         let width = self.conv.width("features")? as usize;
         let full = frames / chunk;
         let tail = frames % chunk;
+        let input = self.conv.input_on(model::InputAxis::Voxel)?;
+        let seat = input.rows.and_then(model::RowCount::most).map(|most| {
+            (
+                input.name.as_str(),
+                u64::from(most) * u64::from(input.width),
+            )
+        });
+        let a_pass = pass_chunks(Some(self.chunks_a_pass), None, seat, (mels * chunk) as u64)?;
         let mut pieces: Vec<(usize, usize)> = (0..full)
-            .step_by(self.chunks_a_pass)
-            .map(|c| ((full - c).min(self.chunks_a_pass), chunk))
+            .step_by(a_pass)
+            .map(|c| ((full - c).min(a_pass), chunk))
             .collect();
         if tail > 0 {
             pieces.push((1, tail));
@@ -284,7 +420,7 @@ impl Transcriber {
             } else {
                 Channel::seeded([mels as u32, len as u32, 1], dtype::f32)
             };
-            x.set_audio(clip, start as u32, len as u32, count as u32)?;
+            x.set_audio(clip, start as u32, len as u32, count as u32, false)?;
             let steps = hearing.after_convs(len);
             let out = voxels(&self.conv, "features", x, (count * steps) as u32, pipe).await?;
             for (i, step) in out.chunks_exact(width).enumerate() {
@@ -321,6 +457,43 @@ impl Transcriber {
         Ok((heard, total))
     }
 
+    /// See [`Transcriber::context_seconds`]. A second's rows are left
+    /// spare for a clip's partial last chunk, and a slot past the
+    /// transcript, as [`Spliced::transcribe`] reserves it; where no piece
+    /// fits beside the whole cap, a clip that fits is heard whole
+    /// ([`Cap::seconds_beside`](crate::cap::Cap::seconds_beside)).
+    fn context_seconds(
+        &self,
+        clip: &Audio,
+        context: &str,
+        language: Option<&str>,
+        max_tokens: Option<usize>,
+    ) -> std::result::Result<Option<usize>, String> {
+        let room = model::max_sequence_tokens() as usize;
+        if room == 0 {
+            return Ok(None);
+        }
+        let (head, tail) = self.frame(context, language);
+        let audio = &self.meta.audio;
+        let per_second = audio.audio_tokens(audio.frames_a_second());
+        let rows = audio.audio_tokens(clip.frames() as usize);
+        let cap = max_tokens.map_or(self.meta.transcribe.cap, crate::cap::Cap::Most);
+        cap.seconds_beside(room, head.len() + tail.len(), per_second, rows)
+    }
+
+    /// The prompt's tokens before and after the clip's: the request's
+    /// `context` in the head, and the answer's opening where `language`
+    /// is said.
+    fn frame(&self, context: &str, language: Option<&str>) -> (Vec<u32>, Vec<u32>) {
+        let spelling = &self.meta.transcribe;
+        let head = model::encode(&spelling.head.replace("{context}", context));
+        let mut tail = spelling.tail.clone();
+        if let Some(name) = language {
+            tail.push_str(&spelling.answer.replace("{language}", name));
+        }
+        (head, model::encode(&tail))
+    }
+
     /// The transcript of `clip`. `language` is the name the model gives
     /// it, where the request says it; `context` the request's prompt. Each
     /// piece of the transcript goes to `on_text` as it is written.
@@ -336,16 +509,16 @@ impl Transcriber {
         let pipe = Pipeline::new();
         let (heard, audio_tokens) = self.hear(clip, &pipe).await?;
 
-        let head = model::encode(&spelling.head.replace("{context}", context));
-        let mut tail = spelling.tail.clone();
-        if let Some(name) = language {
-            tail.push_str(&spelling.answer.replace("{language}", name));
-        }
-        let tail = model::encode(&tail);
+        let (head, tail) = self.frame(context, language);
         let n = (head.len() + audio_tokens + tail.len()) as u32;
+        let most = sampling
+            .max_tokens
+            .unwrap_or_else(|| spelling.cap.tokens(clip.seconds(), n as usize));
+        // Within the context: a long prompt leaves a clip what room is left.
+        let most = crate::cap::within(most, model::max_sequence_tokens() as usize, n as usize);
 
         let ws = WorkingSet::new();
-        ws.reserve(n + sampling.max_tokens as u32 + 1)
+        ws.reserve(n + most as u32 + 1)
             .context("reserve KV slots")?;
         let kv = Kv {
             text: &self.text,
@@ -364,7 +537,7 @@ impl Transcriber {
 
         let mut out: Vec<u32> = Vec::new();
         let mut sent = String::new();
-        for step in 0..sampling.max_tokens {
+        for step in 0..most {
             let token = next.take_host::<i32>().await? as u32;
             if self.stops.contains(&token) {
                 break;
@@ -377,7 +550,7 @@ impl Transcriber {
                 on_text(piece);
                 sent.push_str(piece);
             }
-            if step + 1 == sampling.max_tokens {
+            if step + 1 == most {
                 break;
             }
             next = kv
@@ -386,6 +559,7 @@ impl Transcriber {
             at += 1;
         }
         pipe.close();
+        let capped = capped(out.len(), most, sampling.max_tokens);
 
         let raw = model::decode(&out).map_err(|e| format!("decode: {e:?}"))?;
         let (language, text) = spelling.split(&raw, language);
@@ -398,6 +572,7 @@ impl Transcriber {
             language,
             text,
             tokens,
+            capped,
         })
     }
 }
@@ -407,7 +582,9 @@ impl Transcriber {
 pub struct Sampling {
     /// 0 for the argmax.
     pub temperature: f32,
-    pub max_tokens: usize,
+    /// The most tokens a pass writes, where the route states it; else the
+    /// model's `meta.transcribe.cap`.
+    pub max_tokens: Option<usize>,
     pub seed: u32,
 }
 
@@ -445,7 +622,7 @@ impl Kv<'_> {
             pass.embed(&toks, &indptr)?;
         }
         if let Some(rows) = audio {
-            let input = lane.input(model::InputAxis::Row)?;
+            let input = lane.input_on(model::InputAxis::Row)?;
             let x = Channel::from_shaped([tokens.len() as u32, input.width], rows);
             pass.input(0, &input.name, &x)?;
         }
@@ -488,11 +665,65 @@ impl Kv<'_> {
 mod tests {
     use super::*;
 
+    /// qwen3_asr on an L40S served the net's seat: `mel` at 608661 voxels
+    /// a lane, 47 chunks of a second at 128 bands, where it states 500. A
+    /// pass takes 47 chunks; a seat of 30 chunks, 30; the clip is bound by
+    /// its text's rows alone, a 60 s clip one piece.
+    #[test]
+    fn a_stems_seat_bounds_a_pass_never_the_clip() {
+        let chunk = 128 * 100;
+        let seat = |voxels| Some(("mel", voxels));
+        assert_eq!(
+            pass_chunks(None, Some(500), seat(608_661), chunk).unwrap(),
+            47
+        );
+        assert_eq!(
+            pass_chunks(None, Some(30), seat(30 * chunk), chunk).unwrap(),
+            30
+        );
+        assert_eq!(
+            pass_chunks(Some(900), Some(500), seat(30 * chunk), chunk).unwrap(),
+            30
+        );
+        assert_eq!(pass_chunks(Some(900), Some(500), None, chunk).unwrap(), 500);
+        assert_eq!(
+            pass_chunks(Some(10), Some(500), seat(608_661), chunk).unwrap(),
+            10
+        );
+        assert_eq!(pass_chunks(None, None, None, chunk).unwrap(), 1);
+        let short = pass_chunks(None, Some(500), seat(chunk - 1), chunk).unwrap_err();
+        assert!(short.to_string().contains("input `mel`"), "{short}");
+
+        let clip = vec![0.5f32; 60 * 16_000];
+        let read = |start: usize, len: usize| Ok(clip[start..start + len].to_vec());
+        let span = crate::cut::Span {
+            rate: 16_000,
+            largest: None,
+            seated: Some(1200.0),
+            context: None,
+        };
+        assert_eq!(span.pieces(clip.len(), read).unwrap().len(), 1);
+    }
+
+    /// A pass that wrote all the tokens its room held, and no stop, stopped
+    /// for want of room, unless the request's own `max_tokens` was it.
+    #[test]
+    fn a_pass_filling_its_room_without_a_stop_stopped_for_want_of_it() {
+        // Qwen3-ASR's release cap, 512 a pass, filled.
+        assert!(capped(512, 512, None));
+        assert!(!capped(300, 512, None));
+        // The request's own 1000: finished as it asked.
+        assert!(!capped(1000, 1000, Some(1000)));
+        // Whisper's position table leaves 444 of the 1000 asked.
+        assert!(capped(444, 444, Some(1000)));
+    }
+
     /// Qwen3-ASR's, as `models/qwen3_asr.poem` states it.
     fn meta() -> Meta {
         serde_json::from_value(serde_json::json!({
             "audio": {"rate": 16000, "mels": 128, "n_fft": 400, "hop": 160,
-                      "chunk": 100, "window": 104, "convs": 3},
+                      "chunk": 100, "window": 104, "largest": 1200,
+                      "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]]},
             "transcribe": {
                 "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
                 "pad": "<|audio_pad|>",
@@ -500,6 +731,7 @@ mod tests {
                 "answer": "language {language}<asr_text>",
                 "unknown_language": "None",
                 "stops": ["<|im_end|>", "<|endoftext|>"],
+                "cap": {"most": 512},
                 "languages": {"en": "English", "zh": "Chinese", "fr": "French",
                               "fil": "Filipino", "tl": "Filipino"},
             },
@@ -552,5 +784,15 @@ mod tests {
         assert_eq!(h.audio_tokens(100), 13);
         assert_eq!(h.audio_tokens(250), 13 * 2 + h.after_convs(50));
         assert_eq!(h.audio_tokens(0), 0);
+    }
+
+    /// 15190 seated rows are 1168 s at 13 a second, of the release's 1200
+    /// s (15600 rows): the cutter bounds a piece by the lesser.
+    #[test]
+    fn seated_rows_are_whole_seconds_of_audio() {
+        let h = meta().audio;
+        assert_eq!(h.seconds_of(15190), 1168);
+        assert_eq!(h.seconds_of(15600), 1200);
+        assert!(h.audio_tokens(1168 * 100) <= 15190);
     }
 }

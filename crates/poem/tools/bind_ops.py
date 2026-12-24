@@ -37,6 +37,7 @@ PARAMS = {
     "Option<&Weight>": ("Option<Weight>", "{}.as_ref()"),
     "Option<&Predicate>": ("Option<Predicate>", "{}.as_ref()"),
     "Option<(u32, f32)>": ("Option<(u32, f32)>", "{}"),
+    "Option<(u32, u32)>": ("Option<(u32, u32)>", "{}"),
     "[u32; 2]": ("[u32; 2]", "{}"),
     "[u32; 3]": ("[u32; 3]", "{}"),
     "Option<poem_ir::RowCount>": ("Option<poem_ir::RowCount>", "{}"),
@@ -84,6 +85,7 @@ RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, 
 # results are of types this does not spell, or their packages' spelling keeps
 # an order or a default the op's own signature does not.
 BY_HAND = {
+    "inputs::input",
     "attn::kv_append",
     "attn::paged",
     "conv::conv3d",
@@ -95,6 +97,7 @@ BY_HAND = {
     "gather::split_qkv_padded",
     "gather::transpose",
     "inputs::readout_attention",
+    "inputs::tokens",
     "inputs::route_hints",
     "linear::einsum",
     "linear::matmul",
@@ -118,7 +121,7 @@ NOT_BOUND = {
 
 # The `Input` methods this does not bind: `on` and `partition` are bound by
 # hand in `src/star/forward.rs`, `recorder` not at all.
-NOT_GENERATED = ["recorder", "on", "partition"]
+NOT_GENERATED = ["recorder", "on", "partition", "input_passed", "tokens_passed"]
 
 
 def split(params):

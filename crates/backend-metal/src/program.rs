@@ -30,20 +30,18 @@ use crate::store::Pools;
 
 /// A ring's facts at `channel_slot`-byte `Channel` slots, `per_chunk` a
 /// chunk: cells packed whole a slot, or, where a cell is past a slot, one
-/// contiguous run. `None` where the run would not fit
-/// a chunk: the engine keeps that ring.
+/// contiguous run, whole chunks where it passes one.
 #[must_use]
 pub fn ring_facts(
     channel: u32,
     shape: ChannelShape,
     channel_slot: u64,
-    per_chunk: u32,
 ) -> Option<engine::RingFacts> {
     let stride = shape.cell_stride() as u64;
     let (slots, contiguous) = match shape.ring_slots(channel_slot) {
         Some(slots) => (slots, false),
         None => (
-            held::ring_run(shape.cell_count(), stride, channel_slot, per_chunk)?,
+            held::ring_run(shape.cell_count(), stride, channel_slot)?,
             true,
         ),
     };
@@ -148,6 +146,9 @@ pub struct Plane {
     /// program states ([`Self::program_rows`]), never the frame shape; a
     /// program stating more than these is refused at registration.
     span_rows: u32,
+    /// The most rows one fire carries: its token top, or its voxel seat's
+    /// rows ([`Plane::set_fire_rows`]).
+    fire_rows: u32,
     /// The bytes a capturing lane's score rows take
     /// (`crate::serve::CaptureLayout`): state of each instance of a program
     /// that reads them out, held in its `Instance` slots after its tables;
@@ -214,6 +215,7 @@ impl Plane {
             arms: 1,
             rows: 1,
             span_rows: 1,
+            fire_rows: u32::MAX,
             capture: 0,
             beam_bounds: (0, 1),
             beam_max_lanes: 0,
@@ -232,13 +234,14 @@ impl Plane {
     /// does not grow with the lanes' scratch.
     fn pair_sets(&self, program: &Program, extents: &Extents) -> Result<Vec<(usize, usize, u64)>> {
         let rows = self.rows_for(program, extents)?;
+        let lanes = self.pair_lanes(program);
         let channels = u32::try_from(program.plan.package.channels.len()).unwrap_or(u32::MAX);
         let mut sets = Vec::new();
         for (stage, plan) in program.compiled.plans.iter().enumerate() {
             if !session::launches(&program.compiled, stage) || !plan.needs.grouped_valid {
                 continue;
             }
-            let bytes = launch::Batch::bytes_for(plan, channels, self.lanes, rows);
+            let bytes = launch::Batch::bytes_for(plan, channels, lanes, rows);
             for arm in 0..self.arms {
                 sets.push((stage, arm, bytes));
             }
@@ -285,17 +288,17 @@ impl Plane {
         let instance = self.instance_sets(program, extents)?;
         let state =
             guest::guest_state(&pair, &instance, self.resident_of(program), room_of(pools)?);
-        // A place lies in one run of a segment's chunks: a run past a segment
+        // A place lies in one run of a buffer's chunks: a run past a buffer
         // can never be opened, compaction or not, so it is refused here by
         // name rather than asked of the pool (where a restore would wait on
-        // it for good: a beam of 32 on an M5, a run of 57 past a segment's 35).
-        let segment = pools.chunk_facts().segment_chunks;
-        if state.run > segment {
+        // it for good: a beam of 32 on an M5, a run of 57 where one held 35).
+        let most = pools.chunk_facts().run_chunks;
+        if state.run > most {
             let chunk = pools.chunk_bytes();
             let mut why = format!(
                 "program {program_id}'s guest state at these extents takes a run of {} chunks of \
-                 {chunk} bytes (its scratch {} bytes, resident {}), past a segment's {segment}: \
-                 a run never spans segments",
+                 {chunk} bytes (its scratch {} bytes, resident {}), past the {most} one \
+                 buffer of the pool holds",
                 state.run, state.scratch, state.resident
             );
             // A beam group's width is named, not a width it would fit at: its
@@ -398,7 +401,7 @@ impl Plane {
                 step: Step::Registered(existing),
             });
         }
-        let stated = Self::stated_rows(&registration.launch);
+        let stated = Self::port_rows(&registration.launch).unwrap_or(1);
         if stated > self.span_rows {
             return Err(Fault::program(
                 "program::plane",
@@ -501,6 +504,7 @@ impl Plane {
         let id = InstanceId(self.next_instance);
         let held = OwnSlots {
             instance: pooled.instance.to_vec(),
+            chunks: pooled.chunks,
             rings: pooled.rings.to_vec(),
         };
         let own = own_runs(pools, &held, scratch)?;
@@ -1008,10 +1012,25 @@ impl Plane {
         self.span_rows = rows.max(self.rows);
     }
 
-    /// The readout rows `program` states a lane: its readout port's rows,
+    pub fn set_fire_rows(&mut self, rows: u32) {
+        self.fire_rows = rows.max(1);
+    }
+
+    /// The lanes a batch set of `program` is laid for: a fire's most, and,
+    /// where its rows are its outputs' (every lane reads them all), no more
+    /// than carry that many rows in one fire.
+    fn pair_lanes(&self, program: &Program) -> u32 {
+        let package = &program.plan.package;
+        match Self::port_rows(package) {
+            Some(_) => self.lanes,
+            None => (self.fire_rows / Self::stated_rows(package)).clamp(1, self.lanes),
+        }
+    }
+
+    /// The readout rows `program`'s ports state a lane: its readout port's,
     /// else its embedded rows (its `EmbedIndptr` boundaries less one), as
-    /// the DSL counts the rows a pass reads; one where it states neither.
-    fn stated_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> u32 {
+    /// the DSL counts the rows a pass reads.
+    fn port_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> Option<u32> {
         use eta_ir::registry::Port;
         let numel = |port: Port| -> Option<u32> {
             let binding = package.ports.iter().find(|binding| binding.port == port)?;
@@ -1024,8 +1043,19 @@ impl Plane {
         };
         numel(Port::Readout)
             .or_else(|| numel(Port::EmbedIndptr).map(|n| n.saturating_sub(1)))
-            .unwrap_or(1)
-            .max(1)
+            .map(|rows| rows.max(1))
+    }
+
+    /// The rows `program` reads a lane: its ports', else the most of its
+    /// outputs' (a denoiser's rows, which land in no readout plane), as the
+    /// runtime prices its binds; one where nothing states any.
+    fn stated_rows(package: &eta_compiler::codegen::launch::LaunchPackage) -> u32 {
+        Self::port_rows(package).unwrap_or_else(|| {
+            (package.values.iter())
+                .filter(|value| value.output.is_some())
+                .filter_map(|value| value.shape.first().copied())
+                .fold(1, u32::max)
+        })
     }
 
     /// The readout rows an instance of `program` is laid and priced for:
@@ -1060,6 +1090,9 @@ impl Plane {
     /// [`Plane::lay_pair`].
     fn plan_pair(&mut self, device: &Context, pair: u64, id: InstanceId) -> Result<()> {
         let empty = crate::device::Buffer::zeroed(device, 0)?;
+        let lanes = (self.instances.get(&id))
+            .and_then(|bound| self.programs.get(&bound.program_id))
+            .map_or(self.lanes, |program| self.pair_lanes(program));
         let Some(bound) = self.instances.get_mut(&id) else {
             return Ok(());
         };
@@ -1073,7 +1106,7 @@ impl Plane {
             for arm in 0..self.arms {
                 self.batches.insert(
                     (pair, stage, arm),
-                    launch::Batch::plan(prepared, self.lanes, &empty)?,
+                    launch::Batch::plan(prepared, lanes, &empty)?,
                 );
             }
         }
@@ -1187,7 +1220,7 @@ impl Plane {
         id: ChannelId,
         shape: ChannelShape,
         pools: &Pools,
-        slots: &[u32],
+        ring: &engine::RingSlots,
     ) -> Result<()> {
         if self.channels.contains_key(&id) {
             return Err(Fault::program(
@@ -1200,21 +1233,19 @@ impl Plane {
             ));
         }
         self.channels
-            .insert(id, Arc::new(SharedRing::open(shape, pools, slots)?));
+            .insert(id, Arc::new(SharedRing::open(shape, pools, ring)?));
         Ok(())
     }
 
     /// What an instance of `id` holds in `Instance` and `Channel` slots of
     /// `instance_slot` and `channel_slot` bytes: tables past a slot take a
-    /// run of instance slots, refused past a chunk; a ring whose cell is
-    /// past a slot takes a run of channel slots, and a ring larger than a
-    /// chunk is not listed (its bind is refused, `held::Cells`).
+    /// run of instance slots, or of whole chunks past one; a ring whose cell is
+    /// past a slot takes a run of channel slots, or of whole chunks where it
+    /// is larger than one (`RingSlots::chunks`).
     pub fn facts(&self, id: ProgramId, pools: &Pools) -> Result<engine::ProgramFacts> {
         use crate::store::layout::{CHANNEL, INSTANCE};
         let instance_slot = pools.slot_bytes(INSTANCE)?;
-        let instance_per_chunk = pools.slots_per_chunk(INSTANCE)?;
         let channel_slot = pools.slot_bytes(CHANNEL)?;
-        let channel_per_chunk = pools.slots_per_chunk(CHANNEL)?;
         let program = self
             .programs
             .get(&id)
@@ -1232,16 +1263,6 @@ impl Plane {
             self.arms,
         );
         let layout = held::TableLayout::of(&sizes, instance_slot);
-        if layout.slots > instance_per_chunk {
-            return Err(Fault::program(
-                "program::plane",
-                format!(
-                    "program {id}'s launch tables take {} instance slots, more than a chunk \
-                     holds ({instance_per_chunk})",
-                    layout.slots
-                ),
-            ));
-        }
         let instance = engine::Footprint {
             bytes: sizes.iter().sum(),
             slots: layout.slots,
@@ -1255,7 +1276,7 @@ impl Plane {
             .enumerate()
             .filter_map(|(channel, declared)| {
                 let shape = ChannelShape::of(declared);
-                ring_facts(channel as u32, shape, channel_slot, channel_per_chunk)
+                ring_facts(channel as u32, shape, channel_slot)
             })
             .collect();
         Ok(engine::ProgramFacts {
@@ -1361,10 +1382,7 @@ impl Plane {
                 // Its own state claimed where the rebind names it, before a
                 // table is pointed or laid there: onto another live
                 // instance's is refused by name, the instance as it stood.
-                let held = OwnSlots {
-                    instance: instance.clone(),
-                    rings: rings.clone(),
-                };
+                let held = bound.held.moved(instance, rings);
                 let scratch_place = if matches!(scratch, engine::ScratchPlace::None) {
                     &bound.scratch_place
                 } else {
@@ -1432,7 +1450,13 @@ impl Plane {
                 .channels
                 .get(id)
                 .ok_or_else(|| Fault::program("program::plane", format!("no channel {id}")))?
-                .retarget(pools, slots),
+                .retarget(
+                    pools,
+                    &engine::RingSlots {
+                        slots: slots.clone(),
+                        ..engine::RingSlots::default()
+                    },
+                ),
         }
     }
 
@@ -2218,11 +2242,36 @@ fn parked_fire(id: InstanceId) -> Fault {
 #[derive(Debug, Clone)]
 struct OwnSlots {
     instance: Vec<u32>,
+    /// The run of chunks of tables larger than one.
+    chunks: Option<(u32, u32)>,
     rings: Vec<engine::program::RingSlots>,
 }
 
+impl OwnSlots {
+    /// These where a rebind names `instance` and `rings`. What lies in a run
+    /// of chunks stands, the rebind naming it no place: it is still this
+    /// instance's to claim.
+    fn moved(&self, instance: &[u32], rings: &[engine::program::RingSlots]) -> OwnSlots {
+        let named = |ring: &engine::program::RingSlots| {
+            let channel = ring.channel;
+            (rings.iter())
+                .any(|to| to.channel == channel && (to.chunks.is_some() || !to.slots.is_empty()))
+        };
+        let stand = (self.rings.iter()).filter(|ring| ring.chunks.is_some() && !named(ring));
+        OwnSlots {
+            instance: instance.to_vec(),
+            chunks: self.chunks,
+            rings: (rings.iter())
+                .filter(|to| to.chunks.is_some() || !to.slots.is_empty())
+                .chain(stand)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// The pool-global byte runs an instance's own state takes: each of its
-/// `Instance` slots, each `Channel` slot of a ring it holds itself, and its
+/// `Instance` slots, each `Channel` slot or chunk of a ring it holds itself, and its
 /// scratch's pieces. The pair's state is its group's, claimed apart
 /// ([`Claims::claim_with_pair`]), and a registered channel's ring the
 /// channel's, not claimed. One pool byte space: segment [`POOL`].
@@ -2243,6 +2292,14 @@ fn own_runs(pools: &Pools, held: &OwnSlots, scratch: &engine::ScratchPlace) -> R
         for &slot in held.rings.iter().flat_map(|ring| &ring.slots) {
             runs.push(run(pools.slot_offset(CHANNEL, slot)?, channel_bytes));
         }
+    }
+    let rings = held.rings.iter().filter_map(|ring| ring.chunks);
+    for (first, chunks) in rings.chain(held.chunks) {
+        let place = engine::ScratchPlace::Chunks {
+            run: chunks,
+            pieces: vec![first],
+        };
+        runs.extend(pair_runs(pools, &place)?);
     }
     for piece in pools.guest_pieces(scratch)? {
         runs.push(run(piece.global, piece.bytes));
@@ -2394,6 +2451,7 @@ mod tests {
                 &ids,
                 session::Pooled {
                     pools: &pools,
+                    chunks: None,
                     instance: &instance,
                     rings: &rings,
                 },
@@ -2424,6 +2482,48 @@ mod tests {
     }
 
     mod scratch;
+
+    /// A ring in a run of whole chunks stands, its cells as written, through
+    /// a rebind that names slots and gives it none.
+    #[test]
+    fn a_chunk_held_ring_stands_through_a_rebind_of_no_slots() {
+        let context = Context::bind().expect("a Metal device");
+        let pools = Pools::guests_only(&context, CHUNK, GUEST_CHUNKS).expect("a pool");
+        let shape = ChannelShape {
+            capacity: 1,
+            numel: (CHUNK / 4) as usize,
+            dtype: eta_ir::types::Dtype::I32,
+        };
+        let run = shape.cell_count() as u32;
+        let ring = engine::RingSlots {
+            chunks: Some((3, run)),
+            ..Default::default()
+        };
+        let mut plane = Plane::new();
+        let id = ChannelId(1);
+        plane
+            .register_channel(id, shape, &pools, &ring)
+            .expect("a ring in chunks opens");
+        let cell = vec![7u8; shape.cell_stride()];
+        let held_ring = plane.channels[&id].clone();
+        held_ring.write_cell(1, &cell).expect("a cell");
+        plane
+            .rebind_slots(&pools, &engine::Rebind::Channel { id, slots: vec![] })
+            .expect("it stands where it lies");
+        let mut read = vec![0u8; cell.len()];
+        held_ring
+            .with_cells(|cells| cells.read(1, &mut read))
+            .expect("the cell");
+        assert_eq!(read, cell);
+
+        let held = OwnSlots {
+            instance: vec![],
+            chunks: Some((9, 1)),
+            rings: vec![ring.clone()],
+        };
+        let moved = held.moved(&[], &[engine::RingSlots::default()]);
+        assert_eq!((moved.chunks, moved.rings), (Some((9, 1)), vec![ring]));
+    }
 
     #[test]
     fn a_wide_grouped_bind_keeps_each_lanes_own_cells() {
@@ -2486,6 +2586,7 @@ mod tests {
                     &ids,
                     session::Pooled {
                         pools: &pools,
+                        chunks: None,
                         instance: &instance,
                         rings: &rings,
                     },

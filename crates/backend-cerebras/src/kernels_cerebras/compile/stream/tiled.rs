@@ -610,7 +610,11 @@ impl L<'_> {
                 ..
             }) => {
                 if *segment != poem_ir::VoxelSegment::Clip {
-                    return Err(refuse(t, at, "attn.voxel over blocks of frames"));
+                    return Err(refuse(
+                        t,
+                        at,
+                        "attn.voxel over blocks of frames or frame-causal",
+                    ));
                 }
                 for x in [q, k, v] {
                     self.avail(*x)?;

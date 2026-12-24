@@ -4,6 +4,7 @@ pub mod canon;
 pub mod check;
 pub mod cover;
 pub mod decode;
+pub mod deps;
 pub mod distributed;
 pub mod fact;
 pub mod guard;
@@ -11,11 +12,13 @@ pub mod kernel;
 pub mod lane;
 pub mod operands;
 pub mod ops;
+pub mod packing;
 pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
 pub mod tree;
+pub mod units;
 pub mod value;
 
 pub use check::classes::{
@@ -32,9 +35,9 @@ pub use decode::{
     ResBlendMatch, RmsnormGatedMatch, RmsnormMatch, SinkMatch, SinusoidMatch, decode_add_bias,
     decode_gated_residual_add, decode_glu, decode_glu_prefix, decode_layernorm,
     decode_layernorm_prefix, decode_norm_gate, decode_norm_gate_prefix, decode_res_blend,
-    decode_res_blend_prefix, decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated,
-    decode_rmsnorm_gated_prefix, decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink,
-    decode_sink_prefix, decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
+    decode_residual_add, decode_rmsnorm, decode_rmsnorm_gated, decode_rmsnorm_gated_prefix,
+    decode_rmsnorm_ops_prefix, decode_rmsnorm_prefix, decode_sink, decode_sink_prefix,
+    decode_sinusoid, decode_sinusoid_prefix, gdn_gates_of, gdn_gates_of_slices,
 };
 pub use distributed::{GlobalAnalysis, PortId, PortKind, PortRoute, ProjectedTrace};
 pub use fact::{Builtin, Fact, Facts, MAX_SCALAR_INTERVALS, ScalarAxis, ScalarField, SwitchDecl};
@@ -49,10 +52,11 @@ pub use operands::{Operands, Part, Slot};
 pub use ops::{
     ActQuant, Attn, BinaryOp, Blocks, Chunks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
-    NormWeight, Operation, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp, Relative,
-    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, Tiling, TimePad, Turn, UnaryOp,
-    VoxelSegment, Yarn,
+    NormWeight, Operation, PadMode, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp,
+    Relative, RopeForm, RopeFreqs, RouteGroups, RouteScore, Sampling, Ssm, TapKind, Tiling, Turn,
+    UnaryOp, VoxelSegment, Yarn,
 };
+pub use packing::packing_rowed;
 pub use poem_ir_macros::Op;
 pub use regime::{
     PrepareKind, PrepareSpec, RegimeArm, RegimePred, RegimeSplit, validate_regime_splits,
@@ -61,7 +65,7 @@ pub use request::Request;
 pub use trace::{
     BankDecl, BankKind, BlockDrafter, CacheRow, CoverHint, ExpertSlots, GuestInput, InputDecl,
     KvRows, LaneClass, LaneClasses, Node, Output, OutputDecl, Param, ParamLayout, ParamPlacement,
-    Platform, RaggedAxisDecl, RowCount, Split, Trace, gate_up_row,
+    Platform, RaggedAxisDecl, RowCount, Split, Trace, WholePass, WholeTokens, gate_up_row,
 };
 pub use value::{
     AxisId, BIASES, Def, Dim, Dtype, GLOBAL_SCALES, GeomKind, INPUT_SCALES, InputAxis,

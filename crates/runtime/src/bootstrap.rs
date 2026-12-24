@@ -232,6 +232,8 @@ pub struct EngineConfig {
     pub rs_snapshots: u32,
     /// [`::engine::Capabilities::picture_row_cuts`].
     pub picture_row_cuts: bool,
+    /// [`::engine::Capabilities::picture_ceilings`].
+    pub picture_ceilings: bool,
     /// What a guest stage's cost is held to
     /// ([`::engine::Capabilities::guest_cost`]).
     pub guest_cost: ::engine::GuestCost,
@@ -239,6 +241,10 @@ pub struct EngineConfig {
     /// ([`::engine::Capabilities::frames_in_flight`]): the scheduler's
     /// dispatch depth and a beam group's pool's `F`.
     pub frames_in_flight: u32,
+    /// The most cells one channel's ring holds
+    /// ([`::engine::Capabilities::ring_cells`]): the host cover and every
+    /// channel a request takes are held to it.
+    pub ring_cells: Option<u32>,
     pub device_geometry_port_mask: eta_ir::registry::PortMask,
     /// The host ops the engine serves ([`::engine::Capabilities::host_ops`]):
     /// a program needing another is refused at its bind.
@@ -504,6 +510,23 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     crate::scheduler::set_frame_size(scheduler.frame_size as usize);
     crate::scheduler::set_frame_ceiling(scheduler.frame_size as usize);
     crate::scheduler::set_dispatch_depth(engine_frames as usize);
+    // The engines' rings, the least any states: no channel a request takes
+    // is past it, so frames in flight that alone are past it stop the boot
+    // here, not every request after it.
+    let ring_cells = engine_configs.iter().filter_map(|d| d.ring_cells).min();
+    crate::scheduler::set_ring_cells(ring_cells);
+    if let Some(cells) = ring_cells
+        && crate::scheduler::most_cover().is_none()
+    {
+        let frame = crate::scheduler::configured_frame_size();
+        anyhow::bail!(
+            "the engines' channel rings hold {cells} cells, and {engine_frames} frames in \
+             flight of {frame} rows each take {} with no cover past them (a channel of \
+             frames x rows + 1, and its ring one cell more): lower `[runtime] frame_size` \
+             (now {frame}) or `[runtime] frame_dispatch_depth` (now {engine_frames})",
+            engine_frames as usize * frame + 2
+        );
+    }
     // No count stands for memory: a newcomer is admitted once its first
     // ask, what it holds at its first step, passes the planner's capacity
     // gate at the order's last place (`ResidencyPlanner::admits`). A
@@ -549,6 +572,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             state_size: d0.map_or(0, |d| d.chunks.record_bytes),
             buffer_page_size: 0,
             window_state,
+            ring_cut: d0.and_then(|d| d.chunks.ring_cut()),
         };
         if caps.has_state() {
             caps.buffer_page_size = kv_page_size as u32;
@@ -606,15 +630,31 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     let float_lanes = engine_configs
         .first()
         .is_some_and(|engine| engine.classes.classes.iter().any(|class| !class.reads_kv));
-    let classes = engine_configs
+    let mut classes = engine_configs
         .first()
         .map(|engine| engine.classes.clone())
         .unwrap_or_default();
-    if engine_configs
-        .iter()
-        .any(|engine| engine.classes != classes)
-    {
-        anyhow::bail!("the engines of one model run different classes; they run different traces");
+    // One trace's classes on every engine; a voxel class carries what every
+    // engine's rung holds, each engine fitting its own.
+    let unrunged = |classes: &poem_ir::LaneClasses| {
+        let mut classes = classes.clone();
+        for class in &mut classes.classes {
+            class.voxel_rows = None;
+        }
+        classes
+    };
+    for engine in &engine_configs {
+        if unrunged(&engine.classes) != unrunged(&classes) {
+            anyhow::bail!(
+                "the engines of one model run different classes; they run different traces"
+            );
+        }
+        for (class, theirs) in classes.classes.iter_mut().zip(&engine.classes.classes) {
+            class.voxel_rows = match (class.voxel_rows, theirs.voxel_rows) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
     }
     model::register(
         name.clone(),
@@ -963,6 +1003,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                     codegen_backend: None,
                     pp_stages: 1,
                     picture_row_cuts: d.picture_row_cuts,
+                    picture_ceilings: d.picture_ceilings,
                 },
                 d.engine_backend,
                 d.chunks.eager_rungs,
@@ -1086,6 +1127,15 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     {
         Ok((cover, timed)) => {
             crate::scheduler::set_host_cover(cover);
+            if crate::scheduler::host_cover() < cover {
+                tracing::warn!(
+                    cover,
+                    held = crate::scheduler::host_cover(),
+                    ring_cells = ?crate::scheduler::ring_cells(),
+                    "the host cover is held to what a channel ring holds: a request's \
+                     channel would be past it"
+                );
+            }
             if timed {
                 measured.push("host cover".to_string());
             }
@@ -1124,11 +1174,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 /// round's counters' growth over it alone, and the cover from two rounds'
 /// difference (a decode frame's marginal cost: the prompt fire and every
 /// fixed cost cancel, as in the beam rule's T(256) - T(32)), until two
-/// successive differences give the same cover (or a round would pass the
-/// engines' context). The cover is the largest any difference gave: a
-/// difference spanning few frames swings with the turnaround's noise, and a
-/// cover too small leaves the device idle where one too large costs only
-/// window.
+/// successive differences agree ([`settled_cover`]). A difference spanning
+/// few frames swings with the turnaround's noise: one busy turnaround of
+/// 18 ms gave 35 beside three of 1. Where none agree before a round would
+/// pass the engines' context, [`unsettled_cover`]'s, kept nowhere.
 /// The host cover: read from `cache` (`<cache>/cover/<key>.json`) where an
 /// earlier boot measured it under the same key, else measured
 /// ([`measure_host_cover`]) and written there. The key names what the cover
@@ -1174,7 +1223,8 @@ async fn host_cover(
         .map(|(cache, built)| (cache, cover_key(cache, &built.hash, context)));
     let stored = keyed
         .as_ref()
-        .and_then(|(cache, (key, path))| stored_cover(cache, key, path));
+        .and_then(|(cache, (key, path))| stored_cover(cache, key, path))
+        .filter(|&cover| fits_the_ring(cover));
     match cover_choice(skipped, keyed.is_some(), stored) {
         CoverChoice::Stored(cover) => Ok((cover, false)),
         CoverChoice::Estimate(why) => Ok((cover_estimate(why), false)),
@@ -1185,11 +1235,17 @@ async fn host_cover(
                     false,
                 ));
             };
-            let (cover, frame_us, turnaround_us) = measure_host_cover(sampler, context).await?;
+            let (cover, frame_us, turnaround_us, settled) =
+                measure_host_cover(sampler, context).await?;
+            if !settled {
+                return Ok((cover, true));
+            }
             if let Some((cache, (key, path))) = &keyed {
+                // Kept as served: a cover past the rings is held to them.
+                let kept = cover.min(crate::scheduler::most_cover().unwrap_or(0));
                 let held = serde_json::json!({
                     "key": key,
-                    "cover": cover,
+                    "cover": kept,
                     "frame_us": frame_us,
                     "turnaround_us": turnaround_us,
                 });
@@ -1202,6 +1258,23 @@ async fn host_cover(
             Ok((cover, true))
         }
     }
+}
+
+/// Whether a kept cover fits the engines' rings at this load's frame size
+/// and depth ([`crate::scheduler::most_cover`]); one past them is measured
+/// anew, said by name.
+fn fits_the_ring(cover: usize) -> bool {
+    let fits = crate::scheduler::most_cover().is_some_and(|most| cover <= most);
+    if !fits {
+        tracing::info!(
+            cover,
+            most = ?crate::scheduler::most_cover(),
+            ring_cells = ?crate::scheduler::ring_cells(),
+            "a kept host cover is past what a channel ring holds at this load's frame size \
+             and depth: measured anew"
+        );
+    }
+    fits
 }
 
 /// What a boot's host cover is: a stored one wherever one is held under its
@@ -1242,7 +1315,7 @@ fn cover_key(
         _ => sampler.to_string(),
     };
     let key = format!(
-        "{}|{}|sampler {sampler}|frame {}|depth {}|context {context}",
+        "{COVER_KEY_VERSION}|{}|{}|sampler {sampler}|frame {}|depth {}|context {context}",
         cache.engines,
         cache.deployment,
         crate::scheduler::configured_frame_size().max(1),
@@ -1254,6 +1327,11 @@ fn cover_key(
     let path = cache.dir.join("cover").join(format!("{name:016x}.json"));
     (key, path)
 }
+
+/// The first part of every cover's key: what measured it. A cover kept under
+/// another (one measured before two differences had to agree, `cover v1`
+/// unnamed) is found by no boot and carried by no export.
+pub const COVER_KEY_VERSION: &str = "cover v2";
 
 /// The cover held under `key`: the home's file at `path`, else one
 /// committed for the engines' devices.
@@ -1406,32 +1484,60 @@ async fn warm_run(sampler: &program::Program, input: serde_json::Value) -> Resul
     }
 }
 
+/// The cover the warm runs measured, its frame's and turnaround's times,
+/// and whether two differences agreed on it (else it is kept nowhere).
 async fn measure_host_cover(
     sampler: &program::Program,
     context: usize,
-) -> Result<(usize, f64, f64)> {
+) -> Result<(usize, f64, f64, bool)> {
     let depth = crate::scheduler::configured_dispatch_depth();
     crate::scheduler::set_dispatch_depth(1);
     let measured = warm_runs(sampler, context).await;
     crate::scheduler::set_dispatch_depth(depth);
-    let (cover, frame_us, turnaround_us) = measured?;
+    let (cover, frame_us, turnaround_us, settled) = measured?;
     tracing::info!(
         cover,
         frame_us,
         turnaround_us,
         frames_in_flight = depth,
+        settled,
         "the host cover, measured at load: a guest turnaround over one frame's device time"
     );
-    Ok((cover, frame_us, turnaround_us))
+    Ok((cover, frame_us, turnaround_us, settled))
+}
+
+/// The cover two successive differences of the warm runs agree on, the
+/// last two of `covers`: at most one apart, the larger. A ratio near a
+/// whole number measures 3, 4, 3, 4 and settles at 4; too small a cover
+/// idles the device between frames (at one frame of cover 378 of 525 seals
+/// waited on an idle device, at three 17), too large costs only window. A
+/// lone busy turnaround (35 beside 1) agrees with neither neighbour.
+fn settled_cover(covers: &[usize]) -> Option<usize> {
+    match covers {
+        [.., a, b] if a.abs_diff(*b) <= 1 => Some(*a.max(b)),
+        _ => None,
+    }
+}
+
+/// The cover where no two successive differences agreed before the
+/// engines' context: the lower median of those measured. Which of them kept
+/// the ring fed the warm runs do not show (they run at one frame in
+/// flight), so neither a lone high one nor a lone low one decides.
+fn unsettled_cover(covers: &[usize]) -> usize {
+    let mut sorted = covers.to_vec();
+    sorted.sort_unstable();
+    sorted
+        .get(sorted.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(1)
 }
 
 /// [`measure_host_cover`]'s runs, at the dispatch depth it set.
-async fn warm_runs(sampler: &program::Program, context: usize) -> Result<(usize, f64, f64)> {
+async fn warm_runs(sampler: &program::Program, context: usize) -> Result<(usize, f64, f64, bool)> {
     program::load(sampler).await?;
     let frame = crate::scheduler::configured_frame_size().max(1);
     let mut tokens = frame;
-    let mut last: Option<usize> = None;
-    let mut most = 0usize;
+    let mut covers: Vec<usize> = Vec::new();
     // the previous round's growth: fires, device us, turnarounds, turnaround us
     let mut prev: Option<(u64, u64, u64, u64)> = None;
     loop {
@@ -1492,11 +1598,20 @@ async fn warm_runs(sampler: &program::Program, context: usize) -> Result<(usize,
                 cover,
                 "a warm run of the `warm` inferlet, measuring the host cover"
             );
-            most = most.max(cover);
-            if last == Some(cover) || past_context {
-                break Ok((most, frame_us, turnaround_us));
+            covers.push(cover);
+            if let Some(settled) = settled_cover(&covers) {
+                break Ok((settled, frame_us, turnaround_us, true));
             }
-            last = Some(cover);
+            if past_context {
+                let cover = unsettled_cover(&covers);
+                tracing::info!(
+                    ?covers,
+                    cover,
+                    "no two successive warm runs agreed on the host cover before the \
+                     engines' context: the lower median of what they gave, kept nowhere"
+                );
+                break Ok((cover, frame_us, turnaround_us, false));
+            }
         } else if past_context {
             anyhow::bail!("the engines' context of {context} holds no second warm run");
         }
@@ -1857,6 +1972,8 @@ mod tests {
             reads_state: false,
             embeds: false,
             wide: false,
+            voxel_rows: None,
+            whole: None,
             outputs: outputs
                 .iter()
                 .map(|name| OutputDecl {
@@ -1888,6 +2005,67 @@ mod tests {
             classes: vec![class(0, true, &["logits"]), class(1, true, &["hidden"])],
         };
         assert!(super::decodes_at_defaults(&facts, &decodes));
+    }
+
+    /// The covers the warm runs' differences gave on boots of ours, in
+    /// order: each settles where two successive ones agree, never at a lone
+    /// busy turnaround's. The first five took 35, 54, 24, 19 and 4 as the
+    /// largest any gave; 35 and 54 opened channels past a 64-cell ring.
+    #[test]
+    fn two_successive_differences_settle_the_cover_not_the_largest() {
+        use super::{settled_cover, unsettled_cover};
+        let settles =
+            |covers: &[usize]| (1..=covers.len()).find_map(|n| settled_cover(&covers[..n]));
+        assert_eq!(settles(&[35, 0, 1, 1]), Some(1));
+        assert_eq!(settles(&[54, 0, 1, 1]), Some(1));
+        assert_eq!(settles(&[0, 24, 0, 1, 1]), Some(1));
+        assert_eq!(settles(&[1, 19, 0, 1, 1]), Some(1));
+        assert_eq!(settles(&[0, 4, 1, 2, 0, 1, 1]), Some(2));
+        // a ratio near a whole number: the larger of two one apart
+        assert_eq!(settles(&[3, 4, 3, 4]), Some(4));
+        assert_eq!(settles(&[0, 1]), Some(1));
+        assert_eq!(settles(&[35, 1, 9]), None);
+        assert_eq!(unsettled_cover(&[35, 1, 9]), 9);
+        assert_eq!(unsettled_cover(&[35, 1]), 1);
+    }
+
+    /// A kept cover past a 64-cell ring at two frames in flight of two rows
+    /// (29 at most) is measured anew; one within it serves; an engine
+    /// stating no bound holds any.
+    #[test]
+    fn a_kept_cover_past_the_ring_is_measured_anew() {
+        crate::scheduler::set_ring_cells(Some(64));
+        assert!(!super::fits_the_ring(35));
+        assert!(super::fits_the_ring(29));
+        crate::scheduler::set_ring_cells(None);
+        assert!(super::fits_the_ring(35));
+    }
+
+    /// A cover kept before covers had to settle is found by no boot.
+    #[test]
+    fn a_cover_of_the_last_version_is_found_by_no_boot() {
+        use super::{COVER_KEY_VERSION, CoverCache, cover_key, stored_cover};
+        let dir = std::env::temp_dir().join(format!("pie-cover-version-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = CoverCache {
+            dir: dir.clone(),
+            engines: "engine|a device".to_string(),
+            deployment: "m".to_string(),
+            committed: Vec::new(),
+            sampler_builtin: None,
+        };
+        let hash = crate::inferlet::program::ProgramHash::of(b"sampler");
+        let (key, path) = cover_key(&cache, &hash, 64);
+        assert!(key.starts_with(&format!("{COVER_KEY_VERSION}|engine|a device|m|")));
+        let old = key
+            .trim_start_matches(&format!("{COVER_KEY_VERSION}|"))
+            .to_string();
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("the cover dir");
+        let held =
+            serde_json::json!({"key": old, "cover": 35, "frame_us": 1.0, "turnaround_us": 2.0});
+        std::fs::write(&path, held.to_string()).expect("the cover writes");
+        assert_eq!(stored_cover(&cache, &key, &path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

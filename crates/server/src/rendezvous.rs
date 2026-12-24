@@ -129,7 +129,7 @@ impl Drop for EpWatchGuard {
 }
 
 fn spawn_ep_peer_watch<S>(
-    mut stream: S,
+    stream: S,
     peer_label: String,
     clean_shutdown: Arc<AtomicBool>,
 ) -> Result<tokio::sync::oneshot::Sender<()>>
@@ -139,42 +139,58 @@ where
     let rt = remote_io_runtime().map_err(anyhow::Error::from)?;
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     rt.spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        // `read_msg` is not cancel safe: raced against the ping tick, a frame
+        // half read when the tick fires is lost and the next read misframes,
+        // which reads as the peer gone. The frames are read on their own.
+        let (frames_tx, mut frames) =
+            tokio::sync::mpsc::channel::<std::io::Result<EpWatchFrame>>(4);
+        let read = tokio::spawn(async move {
+            loop {
+                let frame = read_msg::<_, EpWatchFrame>(&mut reader).await;
+                let ended = frame.is_err();
+                if frames_tx.send(frame).await.is_err() || ended {
+                    return;
+                }
+            }
+        });
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = &mut stop_rx => {
-                    let _ = write_msg(&mut stream, &EpWatchFrame::CleanShutdown).await;
-                    return;
+                    let _ = write_msg(&mut writer, &EpWatchFrame::CleanShutdown).await;
+                    break;
                 }
                 _ = tick.tick() => {
-                    if write_msg(&mut stream, &EpWatchFrame::Ping).await.is_err() {
+                    if write_msg(&mut writer, &EpWatchFrame::Ping).await.is_err() {
                         if !clean_shutdown.load(Ordering::Acquire) {
                             shard::group::trigger_fatal_shard_fault(format!(
                                 "EP peer {peer_label} control link write failed"
                             ));
                         }
-                        return;
+                        break;
                     }
                 }
-                msg = read_msg::<_, EpWatchFrame>(&mut stream) => {
-                    match msg {
-                        Ok(EpWatchFrame::Ping) => {
-                            let _ = write_msg(&mut stream, &EpWatchFrame::Pong).await;
+                frame = frames.recv() => {
+                    match frame {
+                        Some(Ok(EpWatchFrame::Ping)) => {
+                            let _ = write_msg(&mut writer, &EpWatchFrame::Pong).await;
                         }
-                        Ok(EpWatchFrame::Pong) => {}
-                        Ok(EpWatchFrame::CleanShutdown) | Err(_) => {
+                        Some(Ok(EpWatchFrame::Pong)) => {}
+                        Some(Ok(EpWatchFrame::CleanShutdown) | Err(_)) | None => {
                             if !clean_shutdown.load(Ordering::Acquire) {
                                 shard::group::trigger_fatal_shard_fault(format!(
                                     "EP peer {peer_label} disconnected"
                                 ));
                             }
-                            return;
+                            break;
                         }
                     }
                 }
             }
         }
+        read.abort();
     });
     Ok(stop_tx)
 }
@@ -312,6 +328,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
                 knobs: backend_cuda::Knobs {
                     profiles: Some(profiles_path.clone()),
                     measuring: engine::rates::Measuring::of(false),
+                    guest_code: Some(runtime::engine::load::guest_code),
                     ..backend_cuda::Knobs::default()
                 },
                 cache_dir: Some(cfg.cache_dir.clone()),

@@ -8,14 +8,26 @@ WGPU_MAX_WORKGROUP_MEM = 16384
 def _wgpu_ok(dev, bufs, smem):
     return dev.max_storage_buffers >= bufs and dev.max_smem >= smem and smem <= WGPU_MAX_WORKGROUP_MEM
 
-def _wgpu_words(dt, width):
-    if dt == dtype.bf16:
-        if width % 2 != 0:
-            return 0
-        return width // 2
-    if dt == dtype.f32 or dt == dtype.i32:
-        return width
+def _wgpu_elem_bytes(dt):
+    if dt == dtype.bf16 or dt == dtype.f16 or dt == dtype.i16 or dt == dtype.u16:
+        return 2
+    if dt == dtype.f32 or dt == dtype.i32 or dt == dtype.u32:
+        return 4
+    if dt == dtype.u8 or dt == dtype.i8 or dt == dtype.e4m3 or dt == dtype.e5m2 or dt == dtype.e8m0 or dt == dtype.bool:
+        return 1
+    if dt == dtype.i64 or dt == dtype.u64:
+        return 8
     return 0
+
+# `width` elements of `dt` as the 4-byte words a row move moves, their
+# bits whatever they mean; -1 where they are not whole words.
+def _wgpu_words(dt, width):
+    b = width * _wgpu_elem_bytes(dt)
+    if b <= 0 and width != 0:
+        return -1
+    if b % 4 != 0:
+        return -1
+    return b // 4
 
 # 1. gather.rows
 def _wgpu_gather_rows(call, dev):
@@ -57,7 +69,8 @@ kernel(
 def _wgpu_gather_slice(call, dev):
     if not _wgpu_ok(dev, 2, 0):
         return None
-    if call.dtype("x") != dtype.bf16 or call.dtype("y") != dtype.bf16:
+    dt = call.dtype("x")
+    if call.dtype("y") != dt:
         return None
     rows = call.rows("y")
     width = call.attr("width", call.cols("y"))
@@ -65,11 +78,11 @@ def _wgpu_gather_slice(call, dev):
     x_width = call.cols("x")
     if rows <= 0 or width <= 0 or offset < 0 or call.cols("y") != width or offset + width > x_width:
         return None
-    if x_width % 2 != 0 or offset % 2 != 0 or width % 2 != 0:
+    stride_w = _wgpu_words(dt, x_width)
+    start_w = _wgpu_words(dt, offset)
+    slice_w = _wgpu_words(dt, width)
+    if stride_w <= 0 or start_w < 0 or slice_w <= 0:
         return None
-    stride_w = x_width // 2
-    start_w = offset // 2
-    slice_w = width // 2
     return launch(
         source = "gather/rows.slang",
         entry = "gather_rows_select_words",
@@ -86,7 +99,7 @@ kernel(
     outs = ["y"],
     attrs = ["offset", "width"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_gather_slice),
+        variant(configure = _wgpu_gather_slice),
     ],
 )
 
@@ -447,8 +460,6 @@ def _wgpu_split_cols(call, dev):
         )
     if not _wgpu_ok(dev, 3, 0):
         return None
-    if dt != dtype.bf16 and dt != dtype.f32:
-        return None
     if w0 + w1 != x_w:
         return None
     lw = _wgpu_words(dt, w0)
@@ -471,8 +482,7 @@ kernel(
     outs = ["o0", "o1", "o2"],
     attrs = ["aligned16"],
     variants = [
-        variant(when = {"x.dtype": dtype.bf16}, configure = _wgpu_split_cols),
-        variant(when = {"x.dtype": dtype.f32}, configure = _wgpu_split_cols),
+        variant(configure = _wgpu_split_cols),
     ],
 )
 
@@ -611,7 +621,7 @@ def _wgpu_group_first(call, dev):
         entry = "conv_cells_group_first",
         grid = [(y_rows + 63) // 64, 1, 1],
         block = [64, 1, 1],
-        args = [IN("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("x"), call.rows("groups"), csr_rows - 1, y_rows],
+        args = [IN_WIDE("x"), IN("csr"), IN("groups"), IN("lanes"), OUT("y"), y_w, call.rows("groups"), csr_rows - 1, y_rows],
     )
 
 kernel(

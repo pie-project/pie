@@ -9,18 +9,19 @@
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
 # read onto it by `importers/pi0.poem`.
 
-load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm")
 load("./lib/sizes.poem", "sized")
 
 # PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
-# and segmentation tokens, its ends and image placeholder pinned where
-# PaliGemma's processor spells them, `<bos>` before a text as it adds it.
+# and segmentation tokens and its ends, `<bos>` before a text as it adds it.
 # `lerobot/pi0_base` ships no tokenizer: PaliGemma's `tokenizer.json` is set
-# beside its weights.
+# beside its weights. Its ids are the 257152 rows of the token table; the
+# file's `<image>` past them (257152) is no id of this model's: its release
+# embeds a picture's rows beside the prompt's (lerobot `embed_prefix`,
+# openpi `Pi0.embed_prefix`), and its prompt holds no `<image>`.
 TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 257153,
+    vocab = 257152,
     prepend = "none",
     unk_id = 3,
     specials = {
@@ -28,11 +29,11 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<eos>": 1,
         "<bos>": 2,
         "<unk>": 3,
-        "<image>": 257152,
     },
     roles = {"bos": "<bos>"},
 )
 
+PI = 3.141592653589793
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
@@ -133,7 +134,8 @@ def joint_layer(c):
         v = merge([s.vlm_v(vn), s.exp_v(an)])
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        plan = ops.attn.plan(inputs, c.q_heads, c.kv_heads, hd, None)
+        o = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.kv_heads, sm_scale, mask = inputs.whole_mask(), causal = False)
 
         o_vlm, o_act = o.on(~is_act), o.on(is_act)
         y_vlm = residual_add(s.vlm_o(o_vlm), y_vlm)
@@ -183,7 +185,7 @@ def pi0(c):
         state_emb = ops.gather.rows(s.state_proj(act_arm.input("state", dense_dt, "lane", c.state_dim)), act_lanes)
         act_emb = s.action_in_proj(act_arm.input("actions", dense_dt, "row", c.action_dim))
         t = act_arm.input("timestep", dtype.f32, "lane", 1)
-        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 2.0 * PI / c.min_period, span = eh // 2 - 1).cast(dense_dt)
         time_emb = ops.gather.rows(t_freq, act_lanes)
         act_time = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
         is_state = act_arm.input("is_state", dtype.f32, "row", 1)

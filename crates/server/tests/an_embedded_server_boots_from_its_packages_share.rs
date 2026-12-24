@@ -66,7 +66,16 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     ))?;
 
     // The stated directory alone is looked in, though this checkout's holds
-    // one; and the binary holds no model: the boot names the place.
+    // one: the policy first, before the model or a weight is.
+    let Err(why) = Server::embed(&artifact, &settings) else {
+        panic!("a share with no policy booted");
+    };
+    let why = format!("{why:#}");
+    let missing = share.join("policies").join("default.wasm");
+    assert!(why.contains(&missing.display().to_string()), "{why}");
+
+    // And the binary holds no model: the boot names the place.
+    std::fs::write(&missing, policy_testing::component("default"))?;
     let Err(why) = Server::embed(&artifact, &settings) else {
         panic!("a share with no models booted");
     };
@@ -80,15 +89,6 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
         models.join("lib/checkpoints.poem"),
         include_str!("../../../importers/lib/codec.poem"),
     )?;
-    // Nor a policy.
-    let Err(why) = Server::embed(&artifact, &settings) else {
-        panic!("a share with no policy booted");
-    };
-    let why = format!("{why:#}");
-    let missing = share.join("policies").join("default.wasm");
-    assert!(why.contains(&missing.display().to_string()), "{why}");
-
-    std::fs::write(&missing, policy_testing::component("default"))?;
     let server = Server::embed(&artifact, &settings)?;
     server.open_session()?;
     server.shutdown();

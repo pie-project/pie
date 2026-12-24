@@ -20,6 +20,9 @@ pub fn artifact_formats(src: &ztensor::Source) -> Result<BTreeMap<String, Dtype>
             continue;
         }
         let Some(term) = tensor.term() else {
+            if let Some(dtype) = tensor.layout().and_then(termless) {
+                formats.insert(name.to_string(), dtype);
+            }
             continue;
         };
         let spelled = Dtype::ALL
@@ -31,4 +34,15 @@ pub fn artifact_formats(src: &ztensor::Source) -> Result<BTreeMap<String, Dtype>
         }
     }
     Ok(formats)
+}
+
+/// The format a block laid out at `layout` (`gguf.ptq1_0/2`) stores, where
+/// its layout states no type: a codebook block the type grammar cannot spell
+/// (PTQ1_0's base-3 trits) is named by its layout alone.
+fn termless(layout: &str) -> Option<Dtype> {
+    let block = layout.strip_prefix("gguf.")?.strip_suffix("/2")?;
+    Dtype::ALL
+        .iter()
+        .copied()
+        .find(|d| !d.placed() && d.gguf_block() == Some(block))
 }

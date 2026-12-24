@@ -374,6 +374,10 @@ pub struct RsStore {
     refs: HashMap<RsSlotId, u32>,
     working_sets: GenMap<RsWsMarker, RsEntry>,
     vm_suspended: HashMap<RsWorkingSetId, VmSuspendedRs>,
+    /// The slots of suspended sets a fire on its way still reads (another
+    /// set's, folded on from them), each with its set and how often the sets
+    /// suspended with it name it: suspended once that fire settles.
+    suspending: HashMap<RsSlotId, (RsWorkingSetId, u32)>,
     seq: u64,
     /// Unsettled fires by seq, with the slots each writes and reads.
     inflight: BTreeMap<u64, Touch>,
@@ -381,6 +385,14 @@ pub struct RsStore {
     last_touch: HashMap<u32, u64>,
     /// By slot number, how many times unsettled fires' touches name it.
     pending_touch: HashMap<u32, u32>,
+    /// Fires held out of the engine while their process is away
+    /// ([`Self::park_fire`]), by seq: nothing on the card reads or writes
+    /// what they touch until they go again.
+    parked_seqs: HashSet<u64>,
+    /// By slot number, how many of its touches are parked fires'.
+    parked_touch: HashMap<u32, u32>,
+    /// By set, how many of its device folds are parked fires'.
+    parked_folds: HashMap<RsWorkingSetId, u32>,
     /// Checkpoints: hidden forks no process holds.
     checkpoints: HashMap<Hash256, RsCheckpoint>,
     /// Slots a suspend or restore has between its prepare and commit.
@@ -707,10 +719,14 @@ impl RsStore {
             refs: HashMap::new(),
             working_sets: GenMap::new(),
             vm_suspended: HashMap::new(),
+            suspending: HashMap::new(),
             seq: 0,
             inflight: BTreeMap::new(),
             last_touch: HashMap::new(),
             pending_touch: HashMap::new(),
+            parked_seqs: HashSet::new(),
+            parked_touch: HashMap::new(),
+            parked_folds: HashMap::new(),
             checkpoints: HashMap::new(),
             moving: HashSet::new(),
             moved: std::sync::Arc::new(tokio::sync::Notify::new()),
@@ -1382,6 +1398,7 @@ impl RsStore {
     /// Releases `ws`, returning how many slots it was the last holder of.
     pub fn release_working_set(&mut self, ws: RsWorkingSetId) -> usize {
         self.vm_suspended.remove(&ws);
+        self.suspending.retain(|_, (of, _)| *of != ws);
         let Some(entry) = self.working_sets.remove(ws) else {
             return 0;
         };
@@ -2542,6 +2559,19 @@ impl RsStore {
         self.units(held)
     }
 
+    /// What every set and checkpoint holds on the device: where records share
+    /// their room with kv, not what [`Self::capacity`] is past
+    /// [`Self::available`], which others' chunks lower as well.
+    pub fn held_by_all(&self) -> RsUnits {
+        let held: BTreeSet<_> = self
+            .working_sets
+            .iter()
+            .flat_map(|(_, entry)| Self::slots(entry))
+            .filter(|&id| !self.is_host(id))
+            .collect();
+        self.units(held)
+    }
+
     /// The device slots of `working_sets` that a holder outside them shares
     /// too (a checkpoint, kept or still being taken; another set forked from
     /// the same state), each once. A write to one copies it to a fresh slot
@@ -2676,11 +2706,19 @@ impl RsStore {
                 out.wbuf += s.wpages.len() as u32;
             }
         }
-        out
+        // Suspended by the time it is asked for, or not: the room is lent.
+        let leaving = self
+            .suspending
+            .iter()
+            .filter(|(_, (ws, _))| working_sets.contains(ws));
+        let leaving = self.units(leaving.map(|(&id, _)| id));
+        out.add(leaving)
     }
 
     /// Suspends `working_sets` via `VmMemory` (`Unpin(Preserve)`): releases their
     /// device credits while keeping logical record / buffer IDs in `VmPool`.
+    /// What a fire on its way still reads goes once that fire settles, and
+    /// is counted here: unpinned before, the fire is refused.
     pub fn vm_suspend(&mut self, working_sets: &HashSet<RsWorkingSetId>) -> RsUnits {
         let mut within_counts: HashMap<RsSlotId, u32> = HashMap::new();
         for &ws in working_sets {
@@ -2691,6 +2729,7 @@ impl RsStore {
             }
         }
         let mut seen = HashSet::new();
+        let mut leaving = Vec::new();
         let mut freed = RsUnits::default();
         for &ws in working_sets {
             let Some(entry) = self.working_sets.get(ws) else {
@@ -2700,7 +2739,9 @@ impl RsStore {
             for id in Self::slots(entry) {
                 let within = within_counts.get(&id).copied().unwrap_or(0);
                 if self.ref_count(id) == within && seen.insert(id) {
-                    if self.slots.owns(id) {
+                    if self.touched_on_card(id) {
+                        leaving.push((id, (ws, within)));
+                    } else if self.slots.owns(id) {
                         susp.slots.push(id);
                     } else if self.wpages.owns(id) {
                         susp.wpages.push(id);
@@ -2722,7 +2763,37 @@ impl RsStore {
                 dst.wpages.extend(susp.wpages);
             }
         }
-        freed
+        let left = self.units(leaving.iter().map(|&(id, _)| id));
+        self.suspending.extend(leaving);
+        freed.add(left)
+    }
+
+    /// Suspends those of `settled`, slots no fire on its way touches any
+    /// more, that [`Self::vm_suspend`] left for a fire to read.
+    fn suspend_settled(&mut self, settled: &[RsSlotId]) {
+        for id in settled {
+            let Some((ws, within)) = self.suspending.remove(id) else {
+                continue;
+            };
+            let named = self
+                .working_sets
+                .get(ws)
+                .is_some_and(|entry| Self::slots(entry).any(|of| of == *id));
+            if !named || self.ref_count(*id) != within {
+                continue;
+            }
+            let dst = self.vm_suspended.entry(ws).or_default();
+            if self.slots.owns(*id) {
+                self.slots.vm_suspend(&[*id]);
+                dst.slots.push(*id);
+            } else if self.wpages.owns(*id) {
+                self.wpages.vm_suspend(&[*id]);
+                dst.wpages.push(*id);
+            } else if self.pages.owns(*id) {
+                self.pages.vm_suspend(&[*id]);
+                dst.pages.push(*id);
+            }
+        }
     }
 
     /// Transfers granted device credits onto VM-suspended RS slots/buffers and
@@ -2754,6 +2825,9 @@ impl RsStore {
                 grant.wpages.len(),
             ));
         }
+        // Not gone yet, and wanted again: it stays.
+        self.suspending
+            .retain(|_, (ws, _)| !working_sets.contains(ws));
         let dummy_s: Vec<_> = grant.slots.drain(..slots.len()).collect();
         let dummy_p: Vec<_> = grant.pages.drain(..pages.len()).collect();
         let dummy_w: Vec<_> = grant.wpages.drain(..wpages.len()).collect();
@@ -3256,14 +3330,91 @@ impl RsStore {
     }
 
     fn touch_ids(&mut self, seq: u64, ids: impl IntoIterator<Item = RsSlotId>) {
+        let parked = self.parked_seqs.contains(&seq);
         for id in ids {
             let entry = self.last_touch.entry(id.0).or_insert(0);
             *entry = (*entry).max(seq);
             *self.pending_touch.entry(id.0).or_insert(0) += 1;
+            if parked {
+                *self.parked_touch.entry(id.0).or_insert(0) += 1;
+            }
         }
     }
 
+    /// Whether a fire the card may still run reads or writes `id`: one
+    /// unsettled and not parked ([`Self::park_fire`]).
+    fn touched_on_card(&self, id: RsSlotId) -> bool {
+        let pending = self.pending_touch.get(&id.0).copied().unwrap_or(0);
+        let parked = self.parked_touch.get(&id.0).copied().unwrap_or(0);
+        pending > parked
+    }
+
+    /// The fires published under `seqs`, folding `folds` by a count the
+    /// device computes, are held out of the engine while their process is
+    /// away: a suspend moves what they touch as though they had settled,
+    /// and waits for no fold of theirs. They still hold what they touch
+    /// against reuse, and touch it again once [`Self::unpark_fire`] takes
+    /// them back, under the same ids, which a restore brings back.
+    pub fn park_fire(&mut self, seqs: &[u64], folds: &[RsWorkingSetId]) {
+        for &seq in seqs {
+            let Some(touch) = self.inflight.get(&seq) else {
+                continue;
+            };
+            if !self.parked_seqs.insert(seq) {
+                continue;
+            }
+            for id in touch.writes.iter().chain(&touch.reads) {
+                *self.parked_touch.entry(id.0).or_insert(0) += 1;
+            }
+        }
+        for &ws in folds {
+            *self.parked_folds.entry(ws).or_insert(0) += 1;
+        }
+    }
+
+    /// Takes back what [`Self::park_fire`] parked: the fires go to the
+    /// engine again. A seq that settled meanwhile is gone already.
+    pub fn unpark_fire(&mut self, seqs: &[u64], folds: &[RsWorkingSetId]) {
+        for &seq in seqs {
+            self.unpark_seq(seq);
+        }
+        for ws in folds {
+            if let Some(count) = self.parked_folds.get_mut(ws) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.parked_folds.remove(ws);
+                }
+            }
+        }
+    }
+
+    fn unpark_seq(&mut self, seq: u64) {
+        if !self.parked_seqs.remove(&seq) {
+            return;
+        }
+        let Some(touch) = self.inflight.get(&seq) else {
+            return;
+        };
+        for id in touch.writes.iter().chain(&touch.reads) {
+            if let Some(count) = self.parked_touch.get_mut(&id.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.parked_touch.remove(&id.0);
+                }
+            }
+        }
+    }
+
+    /// Device folds of `ws` a fire the card may still run has open.
+    fn folds_on_card(&self, ws: RsWorkingSetId) -> u32 {
+        let parked = self.parked_folds.get(&ws).copied().unwrap_or(0);
+        self.working_sets
+            .get(ws)
+            .map_or(0, |entry| entry.device_folds.saturating_sub(parked))
+    }
+
     fn settle_seq(&mut self, seq: u64) {
+        self.unpark_seq(seq);
         let Some(touch) = self.inflight.remove(&seq) else {
             return;
         };
@@ -3279,6 +3430,7 @@ impl RsStore {
             }
         }
         if !settled.is_empty() {
+            self.suspend_settled(&settled);
             self.unpin_idle_checkpoint_slots(&settled);
         }
     }
@@ -3333,12 +3485,7 @@ pub async fn device_folds_settled(store: &std::sync::Mutex<RsStore>, sets: &[RsW
         notified.as_mut().enable();
         let unsettled = {
             let store = store.lock().unwrap();
-            sets.iter().any(|&ws| {
-                store
-                    .working_sets
-                    .get(ws)
-                    .is_some_and(|entry| entry.device_folds > 0)
-            })
+            sets.iter().any(|&ws| store.folds_on_card(ws) > 0)
         };
         if !unsettled {
             return;

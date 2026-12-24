@@ -1,0 +1,554 @@
+//! The pictures an edit hands the model: its `reference` stream's.
+//!
+//! A model that reads references states a `denoise` stream named
+//! `reference`, a lane a picture, grouped with its prompt's and its target's
+//! lanes. The lane binds the picture's latent as `latents` and its place
+//! among the request's pictures, `0..`, as an input of the stream's own
+//! name: how that place sets the picture's positions apart from the target's
+//! is the model's. A model that states no such stream refuses a picture by
+//! name.
+//!
+//! Each picture is laid out as the model's meta states (`reference`): shrunk
+//! by Lanczos under `max_pixels` where it is larger, its sides floored, then
+//! its centre cut to whole multiples of `multiple` a side (by default the
+//! latent's `spatial_compression`) ([`Layout::fit`]). A model that lays a
+//! lone picture out otherwise states how (`reference.alone`): fitted under
+//! its `max_pixels` and `max_side`, set centred on the canvas of its sides
+//! rounded up to the multiple (each held to `min_side`..`max_side`, the
+//! fit shrunk until the canvas holds under the pixels), the canvas past it
+//! the picture mirrored about its edges (`mirror`); an edit of no size then
+//! makes the canvas and answers the picture's window of it
+//! ([`Layout::fit_alone`]). It is read by the `vae.encode` reading into the
+//! latent `[1, h, w, channels]` its lane binds, in `[-1, 1]` as the frames
+//! seam puts it: past what one fire of it seats, a tile at a time where the
+//! model's meta states its release's tiled encode ([`encode`]).
+
+use compat::ApiError;
+use compat::image::Picture;
+use compat::images::{ImageRequest, Reference};
+use inferlet::latent::prelude::*;
+use inferlet::media::{Filter, Frames, MirrorEdge};
+use serde_json::Value;
+
+use crate::{Failed, MORE_MEMORY, lane, on, tile, video};
+
+/// The stream a picture is read in, and the input its place is bound as.
+pub const STREAM: &str = "reference";
+
+/// How a picture is laid out before the model reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The most pixels a picture keeps; a larger one is shrunk under it.
+    pub max_pixels: Option<u64>,
+    /// What each side is cut (or, alone, padded) to a whole multiple of.
+    pub multiple: u32,
+    /// How a lone picture is laid out, where the model states it apart.
+    pub alone: Option<Alone>,
+}
+
+/// A lone picture's canvas: fitted under `max_pixels` (the canvas's) and
+/// `max_side`, each side of the canvas held to `min_side..=max_side`, the
+/// canvas past the picture mirrored by `mirror`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alone {
+    pub max_pixels: u64,
+    pub min_side: u32,
+    pub max_side: u32,
+    pub mirror: MirrorEdge,
+}
+
+/// Where a picture of a size goes: resized to `resize` first where it
+/// states one, then placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fitted {
+    pub resize: Option<(u32, u32)>,
+    pub place: Place,
+}
+
+/// How a (resized) picture is placed in what the model reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Cut to the window `(left, top, width, height)` of it.
+    Cut(u32, u32, u32, u32),
+    /// Set at `(left, top)` of a `width` x `height` canvas, mirrored past
+    /// its edges by the edge stated.
+    Mirrored(u32, u32, u32, u32, MirrorEdge),
+}
+
+impl Layout {
+    /// The layout the model's meta states (`reference`), its `multiple` by
+    /// default `compression`, the latent's pixels a cell. One stated
+    /// unreadably is refused by name.
+    pub fn of(meta: Option<&Value>, compression: u32) -> std::result::Result<Layout, String> {
+        let int =
+            |at: Option<&Value>, key: &str| at.and_then(|m| m.get(key)).and_then(Value::as_u64);
+        let alone = match meta.and_then(|m| m.get("alone")) {
+            None => None,
+            Some(stated) => {
+                let need = |key: &str| {
+                    int(Some(stated), key)
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| format!("`reference.alone` states no `{key}`: {stated}"))
+                };
+                let side = |key: &str| {
+                    need(key).and_then(|n| {
+                        u32::try_from(n).map_err(|_| format!("`reference.alone.{key}` is {n}"))
+                    })
+                };
+                let (max_pixels, min_side, max_side) =
+                    (need("max_pixels")?, side("min_side")?, side("max_side")?);
+                let mirror = match stated.get("mirror").and_then(Value::as_str) {
+                    Some("reflect") => MirrorEdge::Reflect,
+                    Some("symmetric") => MirrorEdge::Symmetric,
+                    _ => {
+                        return Err(format!(
+                            "`reference.alone.mirror` is \"reflect\" or \"symmetric\": {stated}"
+                        ));
+                    }
+                };
+                let alone = Alone {
+                    max_pixels,
+                    min_side,
+                    max_side,
+                    mirror,
+                };
+                if alone.min_side > alone.max_side {
+                    return Err(format!("`reference.alone` holds no side: {stated}"));
+                }
+                Some(alone)
+            }
+        };
+        Ok(Layout {
+            max_pixels: int(meta, "max_pixels").filter(|&n| n > 0),
+            multiple: int(meta, "multiple")
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(compression.max(1)),
+            alone,
+        })
+    }
+
+    /// Where a `width` x `height` picture goes: past `max_pixels`, scaled by
+    /// `sqrt(max_pixels / pixels)`, each side floored; then its centre cut to
+    /// whole multiples. A side shorter than one multiple is refused.
+    pub fn fit(&self, width: u32, height: u32) -> std::result::Result<Fitted, String> {
+        let pixels = u64::from(width) * u64::from(height);
+        let resize = self.max_pixels.filter(|&max| pixels > max).map(|max| {
+            let scale = (max as f64 / pixels as f64).sqrt();
+            let side = |v: u32| ((f64::from(v) * scale) as u32).max(1);
+            (side(width), side(height))
+        });
+        let (w, h) = resize.unwrap_or((width, height));
+        let m = self.multiple;
+        let (cw, ch) = (w / m * m, h / m * m);
+        if cw == 0 || ch == 0 {
+            return Err(format!(
+                "a picture of {width}x{height} is under the {m} pixels a side this model reads"
+            ));
+        }
+        Ok(Fitted {
+            resize,
+            place: Place::Cut((w - cw) / 2, (h - ch) / 2, cw, ch),
+        })
+    }
+
+    /// Where a lone `width` x `height` picture goes, as `alone` states:
+    /// scaled by the least of 1, `sqrt(max_pixels / pixels)` and
+    /// `max_side / longer side`, its sides rounded (half to even); the
+    /// canvas each side rounded up to the multiple and held to the sides;
+    /// while the canvas passes `max_pixels` the scale shrinks by 0.5%. The
+    /// picture is set at the canvas's centre (its offsets floored), mirrored
+    /// past its edges: about the edge, not its pixel, where its shorter side
+    /// is no longer than a multiple (a reflection past a side's length
+    /// reads it twice).
+    pub fn fit_alone(&self, alone: &Alone, width: u32, height: u32) -> Fitted {
+        let (w, h) = (f64::from(width), f64::from(height));
+        let mut scale = 1f64
+            .min((alone.max_pixels as f64 / (w * h)).sqrt())
+            .min(f64::from(alone.max_side) / w.max(h));
+        let m = self.multiple;
+        loop {
+            let side = |v: f64| ((v * scale).round_ties_even() as u32).max(1);
+            let fit = (side(w), side(h));
+            let canvas = |v: u32| v.next_multiple_of(m).clamp(alone.min_side, alone.max_side);
+            let (cw, ch) = (canvas(fit.0), canvas(fit.1));
+            if u64::from(cw) * u64::from(ch) <= alone.max_pixels {
+                let mirror = if fit.0.min(fit.1) > m {
+                    alone.mirror
+                } else {
+                    MirrorEdge::Symmetric
+                };
+                let left = cw.saturating_sub(fit.0) / 2;
+                let top = ch.saturating_sub(fit.1) / 2;
+                return Fitted {
+                    resize: (fit != (width, height)).then_some(fit),
+                    place: Place::Mirrored(left, top, cw, ch, mirror),
+                };
+            }
+            scale *= 0.995;
+        }
+    }
+}
+
+/// The pictures an edit reads, laid out, and for a lone picture set on a
+/// canvas, its window `(left, top, width, height)` of the canvas.
+pub struct Pictures {
+    pub frames: Vec<Frames>,
+    pub window: Option<(u32, u32, u32, u32)>,
+}
+
+/// The model's `reference` lane of `denoise`, refused by name where it
+/// states none.
+pub fn lane_of_model() -> std::result::Result<model::LaneDecl, ApiError> {
+    let stated = model::switch("stream").is_some_and(|s| s.values.iter().any(|v| v == STREAM));
+    let refused = || {
+        ApiError::openai(
+            format!(
+                "this model reads no reference pictures: its `denoise` states no `{STREAM}` stream"
+            ),
+            Some("image"),
+        )
+    };
+    let decl = stated
+        .then(|| lane("denoise", STREAM).ok())
+        .flatten()
+        .ok_or_else(refused)?;
+    if !decl.inputs.iter().any(|i| i.name == "latents") {
+        return Err(refused());
+    }
+    Ok(decl)
+}
+
+/// The request's pictures, decoded (a clip's first frame) and laid out as
+/// the model reads them; `body` is the request's, which a form's files are
+/// slices of.
+pub async fn pictures(
+    req: &ImageRequest,
+    body: &inferlet::serve::Blob,
+) -> std::result::Result<Pictures, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let layout = Layout::of(
+        inferlet::model::meta_value()?.get(STREAM),
+        space.spatial_compression,
+    )?;
+    let refused =
+        |i: usize, why: String| ApiError::openai(format!("image {i}: {why}"), Some("image"));
+    let alone = layout.alone.filter(|_| req.references.len() == 1);
+    let mut out = Pictures {
+        frames: Vec::with_capacity(req.references.len()),
+        window: None,
+    };
+    for (i, reference) in req.references.iter().enumerate() {
+        let blob = match reference {
+            Reference::Part(part) => part.blob(body).map_err(|e| refused(i, e.0))?,
+            Reference::Picture(Picture::Bytes(bytes)) => {
+                inferlet::frames::Blob::from_bytes(bytes, "")
+            }
+            Reference::Picture(Picture::Remote(url)) => {
+                let bytes = compat::fetch::get(url)
+                    .await
+                    .map_err(|why| refused(i, why))?;
+                inferlet::frames::Blob::from_bytes(&bytes, "")
+            }
+        };
+        let mut frames = Frames::decode(&blob).map_err(|e| refused(i, e))?;
+        if frames.count() > 1 {
+            frames = frames.frame(0).map_err(|e| refused(i, e))?;
+        }
+        let fitted = match &alone {
+            Some(alone) => layout.fit_alone(alone, frames.width(), frames.height()),
+            None => layout
+                .fit(frames.width(), frames.height())
+                .map_err(|why| refused(i, why))?,
+        };
+        if let Some((w, h)) = fitted.resize {
+            frames = frames
+                .resize(w, h, Filter::Lanczos)
+                .map_err(|e| refused(i, e))?;
+        }
+        let (w, h) = (frames.width(), frames.height());
+        match fitted.place {
+            Place::Cut(_, _, cw, ch) if (cw, ch) == (w, h) => {}
+            Place::Cut(left, top, cw, ch) => {
+                frames = frames
+                    .crop(left as i32, top as i32, cw, ch, (0, 0, 0))
+                    .map_err(|e| refused(i, e))?;
+            }
+            Place::Mirrored(_, _, cw, ch, _) if (cw, ch) == (w, h) => {}
+            Place::Mirrored(left, top, cw, ch, edge) => {
+                frames = frames
+                    .mirror(left, top, cw, ch, edge)
+                    .map_err(|e| refused(i, e))?;
+                out.window = Some((left, top, w, h));
+            }
+        }
+        out.frames.push(frames);
+    }
+    Ok(out)
+}
+
+/// What one fire of the model's encode (`vae`) seats of a picture's pixels
+/// (its program's `pixels` input's most), and the tiling its meta states
+/// past it, in latents of `sc` pixels.
+fn encode_seat(
+    vae: &model::LaneDecl,
+    sc: u32,
+) -> std::result::Result<(Option<u32>, Option<tile::Tiling>), Failed> {
+    let one_fire = (vae.inputs.iter())
+        .filter(|i| i.name == "pixels")
+        .find_map(|i| i.rows.and_then(model::RowCount::most));
+    let tiling = tile::Tiling::encoding(&inferlet::model::meta_value()?, sc)?;
+    Ok((one_fire, tiling))
+}
+
+/// Why an encode seating `seat` pixels a fire reads a picture of `pixels`
+/// neither whole nor a tile (`tiling`, `sc` pixels a latent) a fire; `None`
+/// where it reads it either way, or nothing bounds it.
+fn unseated(
+    seat: Option<u32>,
+    tiling: Option<tile::Tiling>,
+    sc: u32,
+    pixels: u32,
+) -> Option<String> {
+    let (tiling, most) = tiling.zip(seat)?;
+    (!tiling.seats(most, pixels, sc * sc)).then(|| {
+        format!(
+            "this deployment seats {most} pixels an encode, less than a tile of {}",
+            tiling.latents() * sc * sc
+        )
+    })
+}
+
+/// The refusal of the request's `i`th picture (as laid out), where this
+/// deployment's encode reads it neither whole nor a tile a fire: no size
+/// would, more memory would. Asked before anything is encoded or denoised.
+pub fn refusal(i: usize, picture: &Frames) -> std::result::Result<Option<ApiError>, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let sc = space.spatial_compression.max(1);
+    let (one_fire, tiling) = encode_seat(&lane("vae.encode", "latents")?, sc)?;
+    let (width, height) = (picture.width(), picture.height());
+    Ok(unseated(one_fire, tiling, sc, width * height).map(|why| {
+        video::invalid(
+            format!(
+                "image {i}: this deployment encodes no reference picture of {width}x{height} \
+                 ({why}); {MORE_MEMORY}"
+            ),
+            "image",
+        )
+    }))
+}
+
+/// A picture's latent, `[1, h, w, channels]`, filled by a `vae.encode`
+/// pass on `pipe`; past what one fire of it seats, where the model's meta
+/// states its release's tiled encode (`latent.encode_tile`), a tile a fire
+/// ([`tile`]).
+pub async fn encode(pipe: &Pipeline, picture: &Frames) -> std::result::Result<Channel, Failed> {
+    let space = model::latent()?.ok_or("this model states no latent space")?;
+    let (sc, c) = (space.spatial_compression.max(1), space.channels);
+    let (width, height) = (picture.width(), picture.height());
+    let (lh, lw) = (height / sc, width / sc);
+    let vae = lane("vae.encode", "latents")?;
+    let (one_fire, tiling) = encode_seat(&vae, sc)?;
+    if let Some(refused) = unseated(one_fire, tiling, sc, width * height) {
+        return Err(refused.into());
+    }
+    let all = Channel::seeded([1, height * width * 3], dtype::f32);
+    all.set_frames(picture)?;
+    if let (Some(tiling), Some(most)) = (tiling, one_fire)
+        && height * width > most
+    {
+        // Its tile is the largest one fire seats, the release's at least.
+        let tiling = tiling.seated(most / (sc * sc), lh, lw);
+        return encode_tiled(pipe, &tiling, all, [height, width], [sc, c], vae.state).await;
+    }
+    let pass = ForwardPass::new();
+    on(&pass, 0, "vae.encode", "latents")?;
+    let ws = WorkingSet::new();
+    if vae.state {
+        pass.state(&[&ws], StateGeometry::default())?;
+    }
+    let pixels = Channel::new([1, height, width, 3], dtype::f32).queued();
+    pass.input(0, "pixels", &pixels)?;
+    pass.prologue(move || {
+        pixels.put(reshape(all.read(), [1, height, width, 3]));
+    });
+    let latent = Channel::new([1, lh, lw, c], dtype::f32).queued();
+    pass.epilogue(move || {
+        pixels.take();
+        latent.put(reshape(
+            intrinsics::output_rows(0, "pixels", lh * lw),
+            [1, lh, lw, c],
+        ));
+    });
+    pass.submit(pipe)?;
+    Ok(latent)
+}
+
+/// `encode` a tile a fire: each tile's pixels encoded alone, its latents
+/// read back, blended into the tile above it and the one left of it, and
+/// cropped to its stride, as the release's `tiled_encode` does.
+async fn encode_tiled(
+    pipe: &Pipeline,
+    tiling: &tile::Tiling,
+    all: Channel,
+    [height, width]: [u32; 2],
+    [sc, c]: [u32; 2],
+    stateful: bool,
+) -> std::result::Result<Channel, Failed> {
+    let (lh, lw) = (height / sc, width / sc);
+    let mut latent = tile::Pixels {
+        frames: 1,
+        height: lh as usize,
+        width: lw as usize,
+        colours: c as usize,
+        values: vec![0.0; (lh * lw * c) as usize],
+    };
+    let mut above: Option<Vec<tile::Pixels>> = None;
+    for row in tiling.tiles(lh, lw) {
+        let mut encoded = Vec::with_capacity(row.len());
+        for t in &row {
+            let ws = WorkingSet::new();
+            let pass = ForwardPass::new();
+            on(&pass, 0, "vae.encode", "latents")?;
+            if stateful {
+                pass.state(&[&ws], StateGeometry::default())?;
+            }
+            let (ph, pw) = (t.height * sc, t.width * sc);
+            let (top, left) = (t.top * sc, t.left * sc);
+            // The tile's pixels, by index: a seed the prologue reads.
+            let cells = Channel::from(
+                (top..top + ph)
+                    .flat_map(|y| (left..left + pw).map(move |x| y * width + x))
+                    .collect::<Vec<u32>>(),
+            );
+            let pixels = Channel::new([1, ph, pw, 3], dtype::f32).queued();
+            pass.input(0, "pixels", &pixels)?;
+            pass.prologue(move || {
+                pixels.put(reshape(
+                    gather(reshape(all.read(), [height * width, 3]), cells.read()),
+                    [1, ph, pw, 3],
+                ));
+            });
+            let rows = t.height * t.width;
+            let out = Channel::new([rows, c], dtype::f32);
+            pass.epilogue(move || {
+                pixels.take();
+                out.put(intrinsics::output_rows(0, "pixels", rows));
+            });
+            pass.submit(pipe)?;
+            encoded.push(tile::Pixels {
+                frames: 1,
+                height: t.height as usize,
+                width: t.width as usize,
+                colours: c as usize,
+                values: out.take_host::<Vec<f32>>().await?,
+            });
+            out.release();
+            cells.release();
+        }
+        above = Some(tile::blend_row(
+            tiling,
+            &row,
+            above.as_deref(),
+            encoded,
+            &mut latent,
+        ));
+    }
+    all.release();
+    Ok(Channel::from_shaped([1, lh, lw, c], latent.values))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_shrunk_under_the_stated_pixels_and_its_centre_cut_to_the_multiple() {
+        let layout = Layout::of(
+            Some(&serde_json::json!({"max_pixels": 1048576, "multiple": 16})),
+            8,
+        )
+        .unwrap();
+        // Under the pixels: cut alone, its centre kept.
+        assert_eq!(
+            layout.fit(1000, 750),
+            Ok(Fitted {
+                resize: None,
+                place: Place::Cut(4, 7, 992, 736)
+            })
+        );
+        // Over: scaled by sqrt(1048576 / 3000000), each side floored.
+        assert_eq!(
+            layout.fit(2000, 1500),
+            Ok(Fitted {
+                resize: Some((1182, 886)),
+                place: Place::Cut(7, 3, 1168, 880)
+            })
+        );
+        assert_eq!(
+            layout.fit(512, 512).unwrap().place,
+            Place::Cut(0, 0, 512, 512)
+        );
+        assert!(layout.fit(10, 512).unwrap_err().contains("16"));
+        // Stating nothing: the latent's cell, no limit.
+        let plain = Layout::of(None, 8).unwrap();
+        assert_eq!(
+            plain,
+            Layout {
+                max_pixels: None,
+                multiple: 8,
+                alone: None,
+            }
+        );
+        assert_eq!(plain.fit(4100, 3).ok(), None);
+        assert_eq!(plain.fit(4100, 9).unwrap().place, Place::Cut(2, 0, 4096, 8));
+    }
+
+    #[test]
+    fn a_lone_picture_is_set_mirrored_on_the_canvas_of_its_sides_rounded_up() {
+        let stated = serde_json::json!({
+            "max_pixels": 1048576,
+            "multiple": 16,
+            "alone": {"max_pixels": 4194304, "min_side": 64, "max_side": 4096, "mirror": "reflect"},
+        });
+        let layout = Layout::of(Some(&stated), 8).unwrap();
+        let alone = layout.alone.unwrap();
+        // Under the pixels: kept, set centred on the canvas a multiple holds.
+        assert_eq!(
+            layout.fit_alone(&alone, 1000, 750),
+            Fitted {
+                resize: None,
+                place: Place::Mirrored(4, 1, 1008, 752, MirrorEdge::Reflect)
+            }
+        );
+        assert_eq!(
+            layout.fit_alone(&alone, 512, 640).place,
+            Place::Mirrored(0, 0, 512, 640, MirrorEdge::Reflect)
+        );
+        // Over: scaled under the canvas's pixels, sides rounded half to even
+        // (sqrt(4194304 / 9000000) is 2048 / 3000: 2048 a side).
+        assert_eq!(
+            layout.fit_alone(&alone, 3000, 3000),
+            Fitted {
+                resize: Some((2048, 2048)),
+                place: Place::Mirrored(0, 0, 2048, 2048, MirrorEdge::Reflect)
+            }
+        );
+        // A canvas held to its least side; a side no longer than a multiple
+        // is mirrored about its edge.
+        assert_eq!(
+            layout.fit_alone(&alone, 10, 100).place,
+            Place::Mirrored(27, 6, 64, 112, MirrorEdge::Symmetric)
+        );
+        for (alone, named) in [
+            (serde_json::json!({"max_pixels": 1}), "`min_side`"),
+            (
+                serde_json::json!({"max_pixels": 1, "min_side": 1, "max_side": 1, "mirror": "wrap"}),
+                "`reference.alone.mirror`",
+            ),
+        ] {
+            let why = Layout::of(Some(&serde_json::json!({ "alone": alone })), 8).unwrap_err();
+            assert!(why.contains(named), "{alone}: {why}");
+        }
+    }
+}

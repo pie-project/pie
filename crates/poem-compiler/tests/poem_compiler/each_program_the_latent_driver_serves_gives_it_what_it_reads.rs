@@ -1,52 +1,68 @@
 //! A program the latent driver serves (`drivers/README.md`) gives it what it runs on: a latent
-//! space, the `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions
-//! make of it, and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
+//! space (and the waveform it decodes to, for sound; one that compresses time, for video), the
+//! `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions make of it,
+//! and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
 
 use std::collections::BTreeSet;
 
 use poem::star::{Knobs, Program, Source};
-use poem_ir::Platform;
+use poem_ir::{Def, GeomKind, InputAxis, Platform, RowCount, RuntimeInput};
 
 /// What the driver binds of a denoiser's lanes.
-const BOUND: [&str; 6] = [
+const BOUND: [&str; 9] = [
     "latents",
     "timestep",
     "target_timestep",
     "guidance",
+    "image_size",
     "context",
     "length",
+    "seconds_start",
+    "seconds_total",
 ];
 
-/// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s,
-/// the `given` positions' and a `reference` picture's.
-const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
+/// What the lanes the driver denoises by never read: the `schedule` reading's, `vae.encode`'s
+/// (a picture's or a sound's), the `given` positions' and a `reference` picture's.
+const ELSEWHERE: [&str; 6] = [
+    "steps",
+    "latent_cells",
+    "pixels",
+    "audio",
+    "positions",
+    "reference",
+];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 9] = [
+const SERVED: [&str; 13] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
+    "flux3(size=klein)",
     "krea2(size=12b)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
+    "sd15(size=base)",
+    "sd35(size=large)",
+    "sdxl(size=base_1p0)",
     "z_image(size=turbo)",
 ];
+
+/// The sound families it serves (`/v1/audio/generations`).
+const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
+
+/// The video families it serves (`/v1/videos/generations`).
+const FILMED: [&str; 1] = ["wan2(size=t2v_1p3b)"];
 
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 11] = [
-    "flux3(size=klein)",
+const APART: [&str; 6] = [
     "hunyuan_video(size=13b)",
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
     "ltx2(size=2p5)",
-    "sd15(size=base)",
-    "sd35(size=large)",
-    "sdxl(size=base_1p0)",
-    "wan2(size=t2v_1p3b)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
 ];
@@ -115,7 +131,7 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
 
 #[test]
 fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
-    for entry in SERVED {
+    for entry in SERVED.into_iter().chain(SOUNDED).chain(FILMED) {
         let program = opened(entry);
         let latent = meta(&program)["latent"].clone();
         for fact in ["channels", "spatial_compression", "first_frames"] {
@@ -124,7 +140,25 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
                 "{entry}: no `latent.{fact}`"
             );
         }
-        assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
+        let audio = meta(&program)["audio"].clone();
+        if SOUNDED.contains(&entry) {
+            for fact in ["sample_rate", "channels"] {
+                assert!(
+                    audio[fact].as_i64().is_some_and(|n| n >= 1),
+                    "{entry}: no `audio.{fact}`"
+                );
+            }
+        } else if FILMED.contains(&entry) {
+            assert!(
+                latent["temporal_compression"]
+                    .as_i64()
+                    .is_some_and(|n| n > 1),
+                "{entry} films"
+            );
+        } else {
+            assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
+            assert!(audio.is_null(), "{entry} draws pictures");
+        }
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
@@ -136,6 +170,17 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
             reads("text");
         }
         stated_as_it_has(entry, &program);
+        assert!(
+            meta(&program)["format"].as_str().is_some(),
+            "{entry}: its meta states the `format` its prompts are written in"
+        );
+        let embedded = trace.inputs.iter().any(|i| i.name == "guidance");
+        assert_eq!(
+            latent["guidance"].as_str(),
+            Some(if embedded { "embedded" } else { "cfg" }),
+            "{entry}: its `latent.guidance` is `embedded` where its denoiser reads `guidance`, \
+             else `cfg`"
+        );
         for reading in ["denoise", "vae.decode", "schedule"] {
             reads(reading);
         }
@@ -193,7 +238,178 @@ fn each_program_stating_conditions_names_what_it_has() {
         }
     }
     stating.sort();
-    assert_eq!(stating, ["flux.poem", "sd35.poem"]);
+    assert_eq!(
+        stating,
+        ["flux.poem", "sd15.poem", "sd35.poem", "sdxl.poem"]
+    );
+}
+
+/// Every program stating a latent space states how its release guides it (`latent.guidance`),
+/// never left to a default the driver would refuse at load: `embedded` exactly where its
+/// denoiser reads `guidance`, else `cfg` or `none`.
+#[test]
+fn each_latent_program_states_how_its_release_guides_it() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .map(|name| (name, true))
+        .chain(
+            SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO)
+                .map(|e| (e.to_string(), false)),
+        )
+        .chain([("minimax_h3(size=image)".to_string(), false)]);
+    for (entry, file) in entries {
+        // (a file that opens to no program at its defaults is no latent program's)
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            assert!(file, "`{entry}` opens");
+            continue;
+        };
+        // (a `latent` that is no latent space, as speech's flow states
+        // one, states its guidance where its own sampling does)
+        let latent = meta(&program)["latent"].clone();
+        if latent["channels"].is_null() {
+            continue;
+        }
+        let trace = program
+            .trace(&entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let embedded = trace.inputs.iter().any(|i| i.name == "guidance");
+        let guidance = latent["guidance"].as_str();
+        assert!(
+            if embedded {
+                guidance == Some("embedded")
+            } else {
+                matches!(guidance, Some("cfg" | "none"))
+            },
+            "{entry}: its `latent.guidance` is `embedded` where its denoiser reads `guidance`, \
+             else `cfg` or `none`; it states {guidance:?}"
+        );
+        if file {
+            stating.push(entry);
+        }
+    }
+    stating.sort();
+    assert_eq!(
+        stating,
+        [
+            "flux.poem",
+            "flux2.poem",
+            "flux3.poem",
+            "hunyuan3_image.poem",
+            "hunyuan_video.poem",
+            "kandinsky_sr.poem",
+            "krea2.poem",
+            "ltx2.poem",
+            "minimax_h3.poem",
+            "p_image.poem",
+            "qwen_image.poem",
+            "sd15.poem",
+            "sd35.poem",
+            "sdxl.poem",
+            "stable_audio.poem",
+            "wan2.poem",
+            "z_image.poem",
+        ]
+    );
+}
+
+/// Every latent program reading its prompt through `text` (not through `conditions`, whose
+/// encodings each state their own `tokens`) states how its release reads one, never left to a
+/// default the driver would refuse when it reads the meta: `text.max_tokens` a count or `none`,
+/// `text.pad` a `multiple` or `none`.
+#[test]
+fn each_latent_program_states_how_its_release_reads_a_prompt() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .map(|name| (name, true))
+        .chain(
+            (SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO))
+            .map(|e| (e.to_string(), false)),
+        )
+        .chain([("minimax_h3(size=image)".to_string(), false)]);
+    for (entry, file) in entries {
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            assert!(file, "`{entry}` opens");
+            continue;
+        };
+        let meta = meta(&program);
+        if meta["latent"]["channels"].is_null() || !conditions(&program).is_empty() {
+            continue;
+        }
+        let trace = program
+            .trace(&entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        if trace.facts.check("reading", "text").is_err() {
+            continue;
+        }
+        let text = &meta["text"];
+        let max = &text["max_tokens"];
+        assert!(
+            max.as_u64().is_some_and(|n| n > 0) || max.as_str() == Some("none"),
+            "{entry}: its `text.max_tokens` is a count or `none`, not {max}"
+        );
+        let cut = &text["cut"];
+        assert!(
+            if max.is_u64() {
+                matches!(cut.as_str(), Some("end" | "prompt"))
+            } else {
+                cut.is_null()
+            },
+            "{entry}: a `text.max_tokens` count states its `text.cut`, `end` or `prompt`; \
+             `none` states none: it states {cut}"
+        );
+        let pad = &text["pad"];
+        assert!(
+            pad.as_str() == Some("none") || pad["multiple"].as_u64().is_some_and(|n| n > 0),
+            "{entry}: its `text.pad` is a `multiple` or `none`, not {pad}"
+        );
+        if file {
+            stating.push(entry);
+        }
+    }
+    stating.sort();
+    assert_eq!(
+        stating,
+        [
+            "flux2.poem",
+            "flux3.poem",
+            "hunyuan3_image.poem",
+            "hunyuan_video.poem",
+            "krea2.poem",
+            "ltx2.poem",
+            "minimax_h3.poem",
+            "p_image.poem",
+            "qwen_image.poem",
+            "stable_audio.poem",
+            "wan2.poem",
+            "z_image.poem",
+        ]
+    );
 }
 
 #[test]
@@ -201,4 +417,405 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
         opened(entry);
     }
+}
+
+/// A size a program states its release samples a plain request at (`sampling.size`) is one it
+/// serves: whole latents, none past what a lane of its `latents` reads at most, so that a
+/// plain request is never the one refused.
+#[test]
+fn each_stated_size_is_one_the_program_reads() {
+    let mut stating = Vec::new();
+    for entry in SERVED
+        .iter()
+        .chain(&SOUNDED)
+        .chain(&FILMED)
+        .chain(&APART)
+        .chain(&["minimax_h3(size=image)"])
+    {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let Some(size) = meta.pointer("/sampling/size") else {
+            continue;
+        };
+        let side = |key: &str| {
+            size[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{entry}: {size}"))
+        };
+        let (width, height) = (side("width"), side("height"));
+        let f = meta["latent"]["spatial_compression"]
+            .as_u64()
+            .expect("a picture's compression");
+        assert!(
+            width % f == 0 && height % f == 0,
+            "{entry}: its stated {width}x{height} is no whole latent of {f} pixels"
+        );
+        let cells = u32::try_from((width / f) * (height / f)).expect("cells");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for input in trace.inputs.iter().filter(|i| i.name == "latents") {
+            let most = input.rows.and_then(RowCount::most);
+            assert!(
+                most.is_none_or(|most| cells <= most),
+                "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
+                 its `latents` reads"
+            );
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(
+        stating,
+        [
+            "p_image(size=oss)",
+            "sd15(size=base)",
+            "ltx2(size=2p5)",
+            "minimax_h3(size=image)",
+        ]
+    );
+}
+
+/// A video denoiser the driver's samplers bind as they bind a picture's: one lane a stream.
+const VIDEO: [&str; 1] = ["minimax_h3(size=fl2va)"];
+
+/// Every denoiser a sampler drives reads its `timestep` one value a lane: a lane is one
+/// stream, so a stream timed apart from another is a lane of its own, not a column of one.
+#[test]
+fn each_denoiser_reads_one_timestep_a_lane() {
+    for entry in SERVED.iter().chain(&APART).chain(&VIDEO) {
+        let trace = opened(entry)
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for decl in &trace.values {
+            let Def::Input(RuntimeInput::Guest {
+                id, axis, width, ..
+            }) = decl.def
+            else {
+                continue;
+            };
+            if trace.inputs[id as usize].name == "timestep" {
+                assert_eq!(
+                    (axis, width),
+                    (InputAxis::Lane, 1),
+                    "{entry}: `timestep` is read {width} wide on {axis:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
+/// latent frames, and each stream of `decode_streams` a lane of its ids beside the clip's, a
+/// value of the `stream` switch its `vae.decode` reading reads.
+#[test]
+fn each_video_decoder_reads_the_streams_its_meta_appends() {
+    for entry in VIDEO {
+        let program = opened(entry);
+        let latent = meta(&program)["latent"].clone();
+        assert!(
+            latent["decode_frames"].as_u64().is_some_and(|n| n > 0),
+            "{entry}: no `latent.decode_frames` in {latent}"
+        );
+        let streams = latent["decode_streams"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{entry}: no `latent.decode_streams` in {latent}"));
+        assert!(!streams.is_empty(), "{entry}: its decode appends no stream");
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        trace
+            .facts
+            .check("reading", "vae.decode")
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        for (name, rows) in streams {
+            assert!(
+                rows.as_u64().is_some_and(|n| n > 0),
+                "{entry}: `{name}` appends {rows}"
+            );
+            trace
+                .facts
+                .check("stream", name)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        }
+    }
+}
+
+/// Each FLUX.2 release reads a prompt padded out to 512 rows, [dev]'s as [klein]'s: the
+/// model states it (`text.pad`), never left unstated.
+#[test]
+fn each_flux2_size_reads_its_prompt_padded_to_512_rows() {
+    for entry in [
+        "flux2(size=dev).poem",
+        "flux2(size=klein_4b).poem",
+        "flux2(size=klein_9b).poem",
+    ] {
+        assert_eq!(
+            meta(&opened(entry))["text"],
+            serde_json::json!({"max_tokens": 512, "cut": "end", "pad": {"multiple": 512}}),
+            "{entry}"
+        );
+    }
+}
+
+/// Krea 2's release cuts a prompt's own ids before writing its template's 5-token suffix whole,
+/// 546 ids in all: the model states the cut on the prompt.
+#[test]
+fn krea2_cuts_its_prompt_before_its_template_s_suffix() {
+    assert_eq!(
+        meta(&opened("krea2(size=12b)"))["text"],
+        serde_json::json!({"max_tokens": 546, "cut": "prompt", "pad": "none"})
+    );
+}
+
+/// qwen_image's one attention a lane's stated mask reaches reads its prompt's rows alone, as
+/// queries and as keys: the driver states a mask over the text rows (causal) and none over a
+/// picture's, whose rows attend their whole group unmasked, so no mask of a group's every row by
+/// every row is ever laid.
+#[test]
+fn qwen_image_states_its_mask_over_its_text_rows_alone() {
+    let entry = "qwen_image(size=2p1)";
+    let trace = opened(entry)
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let text = (trace.facts.table.iter())
+        .position(|fact| {
+            *fact
+                == poem_ir::Fact::Switch {
+                    name: "stream".into(),
+                    value: "context".into(),
+                }
+        })
+        .expect("qwen_image switches its `context` stream");
+    let bit = 1u32 << text;
+    let select = |id: poem_ir::ValueId| match &trace.values[id.0 as usize].def {
+        Def::Input(RuntimeInput::Geometry {
+            kind: poem_ir::GeomKind::GroupIndptr { select },
+        }) => *select,
+        other => panic!("{entry}: a ragged attention's bounds are {other:?}"),
+    };
+    // (whether a selection holds the text rows: 1, none of them: 0)
+    let reads_text = |s: poem_ir::Selection| (s.mask & bit != 0).then_some(s.value & bit != 0);
+    let mut stated = 0;
+    for node in &trace.nodes {
+        let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
+            q_indptr,
+            kv_indptr,
+            mask,
+            ..
+        }) = &node.op
+        else {
+            continue;
+        };
+        let (q, kv) = (
+            reads_text(select(*q_indptr)),
+            reads_text(select(*kv_indptr)),
+        );
+        if *mask == poem_ir::RaggedMask::Stated {
+            stated += 1;
+            assert_eq!(
+                (q, kv),
+                (Some(true), Some(true)),
+                "{entry}: its stated mask reaches past its text rows"
+            );
+        } else {
+            assert_eq!(
+                q,
+                Some(false),
+                "{entry}: an unmasked attention's queries hold text rows"
+            );
+        }
+    }
+    assert!(
+        stated > 0,
+        "{entry}: no attention reads its lanes' stated mask"
+    );
+}
+
+/// The multiple of a picture's side its program reads (`latent.size_multiple`, in pixels; a
+/// latent's, `spatial_compression`, where it states none) is the one its denoiser's grids need:
+/// each grid it reads group bounds at (`GroupIndptrAt`'s `down`) and each patch it cuts the
+/// latents into tokens by (`TokenGrid`'s `p`) divides each side of the latents, so that a size
+/// the driver names as drawn is one the host does not refuse as indivisible. A patch in time is
+/// the clip's frame grid's, apart.
+#[test]
+fn each_stated_size_multiple_is_the_one_its_grids_need() {
+    let lcm = |a: u32, b: u32| {
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        a / x * b
+    };
+    let mut stating = Vec::new();
+    for entry in SERVED.iter().chain(&SOUNDED).chain(&FILMED).chain(&APART) {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let mut grid = 1;
+        for decl in &trace.values {
+            if let Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { down, .. },
+            }) = &decl.def
+            {
+                assert_eq!(
+                    down[0], 1,
+                    "{entry}: a grid divided in time ({down:?}) is not stated"
+                );
+                assert_eq!(
+                    down[1], down[2],
+                    "{entry}: a grid divided unevenly ({down:?})"
+                );
+                grid = lcm(grid, down[1]);
+            }
+            if let Def::Input(RuntimeInput::TokenGrid { p }) = &decl.def {
+                assert_eq!(p[1], p[2], "{entry}: a patch cut unevenly ({p:?})");
+                grid = lcm(grid, p[1]);
+            }
+        }
+        let latent = &meta["latent"];
+        let f = latent["spatial_compression"].as_u64();
+        let stated = latent.get("size_multiple").map(|m| {
+            m.as_u64()
+                .unwrap_or_else(|| panic!("{entry}: `size_multiple` is pixels, not {m}"))
+        });
+        if grid == 1 {
+            assert!(
+                stated.is_none() || stated == f,
+                "{entry}: it states a size multiple {stated:?} its grids do not need"
+            );
+            continue;
+        }
+        let f = f.expect("a picture's compression");
+        assert_eq!(
+            stated,
+            Some(f * u64::from(grid)),
+            "{entry}: its denoiser reads grids of {grid} latents, of {f} pixels"
+        );
+        if let Some(size) = meta.pointer("/sampling/size") {
+            for key in ["width", "height"] {
+                let side = size[key].as_u64().expect("a side");
+                assert_eq!(
+                    side % (f * u64::from(grid)),
+                    0,
+                    "{entry}: its stated {size}"
+                );
+            }
+        }
+        stating.push(*entry);
+    }
+    assert_eq!(
+        stating,
+        [
+            "flux(size=dev)",
+            "flux(size=schnell)",
+            "flux2(size=dev).poem",
+            "flux2(size=klein_4b).poem",
+            "flux2(size=klein_9b).poem",
+            "flux3(size=klein)",
+            "krea2(size=12b)",
+            "p_image(size=oss)",
+            "sd15(size=base)",
+            "sd35(size=large)",
+            "sdxl(size=base_1p0)",
+            "z_image(size=turbo)",
+            "wan2(size=t2v_1p3b)",
+            "hunyuan_video(size=13b)",
+            "kandinsky_sr(size=2p0)",
+            "wan2(size=t2v_a14b)",
+            "wan2(size=ti2v_5b)",
+        ]
+    );
+}
+
+/// Those that answer a request naming no `steps` with a 400 naming it, each with why: no step
+/// count of its release's to state, or no request of the driver's to answer.
+const NO_STEPS: [(&str, &str); 8] = [
+    ("hunyuan3_image.poem", "no driver serves it"),
+    ("hunyuan3_image(size=80b_a13b)", "no driver serves it"),
+    (
+        "hunyuan_video.poem",
+        "the driver binds not its `pooled` inputs",
+    ),
+    (
+        "hunyuan_video(size=13b)",
+        "the driver binds not its `pooled` inputs",
+    ),
+    (
+        "kandinsky_sr.poem",
+        "its `denoise` states no `stream`: a 501",
+    ),
+    (
+        "kandinsky_sr(size=2p0)",
+        "its `denoise` states no `stream`: a 501",
+    ),
+    ("minimax_h3.poem", "its release states no step count"),
+    ("minimax_h3(size=fl2va)", "its release states no step count"),
+];
+
+/// Every latent program answers a request of a prompt alone with a step count, as the driver
+/// reads one where the request names none (`drivers/latent` `picture_sampling`, and its
+/// clips' the same): its schedule's pinned sigmas, else its release's `sampling.steps`. A
+/// new program stating neither fails here, not at a user's request; those that cannot are
+/// named, each with why ([`NO_STEPS`]). Its `sampling.size`, where stated, is a size.
+#[test]
+fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
+    let dir = crate::programs::models();
+    let entries = (std::fs::read_dir(&dir).expect("the models"))
+        .map(|file| {
+            file.expect("an entry")
+                .file_name()
+                .into_string()
+                .expect("UTF-8")
+        })
+        .filter(|name| name.ends_with(".poem"))
+        .chain(
+            SERVED
+                .iter()
+                .chain(&SOUNDED)
+                .chain(&FILMED)
+                .chain(&APART)
+                .chain(&VIDEO)
+                .map(ToString::to_string),
+        )
+        .chain(["minimax_h3(size=image)".to_string()]);
+    let mut without = Vec::new();
+    for entry in entries {
+        let Ok(program) = poem_compiler::catalog::open_spelled(&Source::dir(&dir), &entry) else {
+            continue;
+        };
+        let meta = meta(&program);
+        if meta["latent"]["channels"].is_null() {
+            continue;
+        }
+        let pinned = meta["schedule"]["pinned_sigmas"]
+            .as_array()
+            .is_some_and(|sigmas| !sigmas.is_empty());
+        let steps = meta["sampling"]["steps"].as_u64().filter(|&n| n > 0);
+        if let Some(size) = meta["sampling"].get("size") {
+            let side = |key: &str| size[key].as_u64().filter(|&v| v > 0);
+            assert!(
+                side("width").is_some() && side("height").is_some(),
+                "{entry}: `sampling.size` is a width and a height, not {size}"
+            );
+        }
+        if !pinned && steps.is_none() {
+            without.push(entry);
+        }
+    }
+    without.sort();
+    without.dedup();
+    let unnamed: Vec<&String> = (without.iter())
+        .filter(|entry| !NO_STEPS.iter().any(|(named, _)| named == entry))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "these answer a prompt alone with \"`steps` is required\": state their release's \
+         `sampling.steps`, or name them in `NO_STEPS` with why: {unnamed:?}"
+    );
+    // (one named that now states a count is named no longer)
+    let mut named: Vec<&str> = NO_STEPS.iter().map(|(entry, _)| *entry).collect();
+    named.sort_unstable();
+    assert_eq!(without, named);
 }

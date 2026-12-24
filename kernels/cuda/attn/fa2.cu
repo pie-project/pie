@@ -168,6 +168,23 @@ static_assert(sizeof(RaggedParams) == 312,
 static_assert(alignof(RaggedParams) == 8,
               "fa2_abi::PrefillRaggedParams mirrors an 8-byte-aligned BatchPrefillRaggedParams");
 
+// A ragged attention over f16 rows, as torch's half attention reads them
+// (`scaled_dot_product_attention`'s flash kernel on `at::Half`): the scores
+// summed and softmaxed in f32, the probabilities taken to f16 for the value
+// product, which sums in f32, and each output rounded to f16 once.
+template <::pie::attn::fa2::MaskMode MASK, std::uint32_t CTA_TILE_Q, std::uint32_t NUM_MMA_Q,
+          std::uint32_t NUM_MMA_KV, std::uint32_t NUM_MMA_D_QK, std::uint32_t NUM_MMA_D_VO,
+          std::uint32_t NUM_WARPS_Q, std::uint32_t NUM_WARPS_KV, class Variant>
+using HalfTraits =
+    ::pie::attn::fa2::KernelTraits<MASK, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
+                              NUM_WARPS_Q, NUM_WARPS_KV, POS_ENC, __half, __half, __half, float,
+                              IdType, Variant>;
+
+using RaggedHalfParams = ::pie::attn::fa2::BatchPrefillRaggedParams<__half, __half, __half, IdType>;
+
+static_assert(sizeof(RaggedHalfParams) == sizeof(RaggedParams),
+              "an f16 ragged attention's parameters are a bf16 one's");
+
 struct RaggedBiasParams : RaggedParams {
     const float* bias = nullptr;
     std::uint32_t max_len = 0;
@@ -341,7 +358,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void pie_fa2_prefill_paged(
     uint32_t kv_stride_page,
     int32_t window_left,
     float sm_scale,
-    float softcap) {
+    float softcap,
+    const int32_t* __restrict__ ceiling) {
     extern __shared__ uint8_t smem[];
     auto& smem_storage = reinterpret_cast<typename KTraits::SharedStoragePaged&>(smem);
     const auto* hdr = reinterpret_cast<const PieFa2PrefillPlan*>(step_plan_slab);
@@ -380,6 +398,7 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void pie_fa2_prefill_paged(
     params.q_indptr = reinterpret_cast<IdType_*>(meta->qo_indptr);
     params.maybe_mask_indptr = reinterpret_cast<int64_t*>(meta->mask_indptr);
     params.maybe_mask_origin = reinterpret_cast<uint32_t*>(meta->mask_origin);
+    params.maybe_ceiling = const_cast<int32_t*>(ceiling);
     params.maybe_q_rope_offset = nullptr;
     params.maybe_alibi_slopes = nullptr;
     params.group_size = uint_fastdiv(group);

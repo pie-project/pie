@@ -622,7 +622,10 @@ impl Shell {
             }
         }
 
+        // Each lane's clips (its first shot), and every shot it submits: one
+        // a voxel input it lays from the host, each over the same clips.
         let mut clips_of: Vec<Option<crate::voxels::Clips<'_>>> = vec![None; lanes.len()];
+        let mut shots_of: Vec<Vec<crate::voxels::Clips<'_>>> = vec![Vec::new(); lanes.len()];
         for shot in step.voxels {
             let at = shot.lane as usize;
             if at >= lanes.len() {
@@ -631,10 +634,14 @@ impl Shell {
                     what: "the lane index is past the submission",
                 });
             }
-            if clips_of[at].is_some() {
+            if let Some(first) = clips_of[at]
+                && (first.clips != shot.clips
+                    || shots_of[at].iter().any(|held| held.input == shot.input))
+            {
                 return Err(Fault::VoxelPayload {
                     lane: shot.lane,
-                    what: "a lane's clips are one submission",
+                    what: "a lane's clips are one submission, and each voxel input it lays \
+                           one payload over them",
                 });
             }
             if shot.clips.iter().any(|b| b.contains(&0)) {
@@ -643,7 +650,8 @@ impl Shell {
                     what: "a clip's box has a zero side",
                 });
             }
-            clips_of[at] = Some(*shot);
+            clips_of[at].get_or_insert(*shot);
+            shots_of[at].push(*shot);
         }
 
         let row_bytes = self.patch_seat.map_or(0, |seat| seat.row_bytes);
@@ -965,10 +973,21 @@ impl Shell {
         } else {
             let groups = poem_exec::fire::group_of_lane(composition.lanes(), &lane_facts);
             let mut packings = Vec::with_capacity(self.feeds.selections.len());
-            for &select in &self.feeds.selections {
-                let packed =
-                    poem_exec::fire::pack(select, composition.lanes(), &groups, composition.rows())
-                        .map_err(poem_exec::Error::Fire)?;
+            let boxes = |source: u32| {
+                (clips_of.get(source as usize).copied().flatten())
+                    .map_or_else(Vec::new, |shot| shot.clips.to_vec())
+            };
+            (self.feeds.check_clips(composition.lanes(), &boxes))
+                .map_err(poem_exec::Error::Fire)?;
+            for &key in &self.feeds.selections {
+                let packed = poem_exec::fire::pack(
+                    key,
+                    composition.lanes(),
+                    &groups,
+                    composition.rows(),
+                    &boxes,
+                )
+                .map_err(poem_exec::Error::Fire)?;
                 packings.push(packed);
             }
             (groups, packings)
@@ -1022,10 +1041,11 @@ impl Shell {
                         continue;
                     }
                     if seat.voxel()
-                        && clips_of
-                            .get(row.source as usize)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|shot| !shot.payload.is_empty())
+                        && shots_of.get(row.source as usize).is_some_and(|shots| {
+                            shots
+                                .iter()
+                                .any(|shot| shot.input == seat.id && !shot.payload.is_empty())
+                        })
                     {
                         continue;
                     }
@@ -1085,6 +1105,7 @@ impl Shell {
                         first: row.voxel_offset,
                         rows,
                         width: seat.width,
+                        input: seat.id,
                         cast,
                         bytes,
                         channel: feed.channel,
@@ -1107,13 +1128,12 @@ impl Shell {
                 });
             }
         }
-        let fed_width = voxel_feeds.first().map_or(0, |feed| feed.width);
-        if voxel_feeds.iter().any(|feed| feed.width != fed_width) {
-            return Err(Fault::VoxelPayload {
-                lane: voxel_feeds[0].lane,
-                what: "two lanes feed voxel inputs of two widths in one fire (M0: one voxel \
-                       class per fire)",
-            });
+        // Each voxel input a channel feeds: the fire stages each its own rows.
+        let mut fed: Vec<u32> = Vec::new();
+        for feed in &voxel_feeds {
+            if !fed.contains(&feed.input) {
+                fed.push(feed.input);
+            }
         }
         let voxel_tables = if composition.voxel_rows() == 0 {
             // Token rows reading their cells need a token grid even with no clips: one empty clip.
@@ -1133,13 +1153,6 @@ impl Shell {
                     what: "this load seats no voxel axis",
                 });
             };
-            if composition.voxel_classes().present_in_order().count() > 1 {
-                return Err(Fault::VoxelPayload {
-                    lane: clips_of.iter().position(Option::is_some).unwrap_or(0) as u32,
-                    what: "the clips of one fire fall in two classes, and a spatial launch \
-                           runs over the whole voxel rectangle (M0: one voxel class per fire)",
-                });
-            }
             // A clip's conv caches are State rows, read as every recurrent
             // row is: through the fire's lane table, which names each
             // lane's record. A clip names its lane.
@@ -1147,9 +1160,9 @@ impl Shell {
             crate::voxels::Tables::of(
                 &store.seat(),
                 composition.lanes(),
-                &clips_of,
+                &shots_of,
                 &lane_of,
-                fed_width,
+                &fed,
             )?
         };
 
@@ -1160,57 +1173,78 @@ impl Shell {
             composition.patch_rows(),
             composition.patch_bucket(),
         ) as usize;
-        let (patch_payload, patch_segments, patch_routes, patch_positions, patch_grids) =
-            if composition.patch_rows() == 0 {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            } else {
-                let stride = row_bytes as usize;
-                let mut payload = vec![0u8; patch_rows * stride];
-                let mut routes = vec![
-                    if self.drops_patch_rows {
-                        PATCH_ROUTE_DROP
+        let (
+            patch_payload,
+            patch_segments,
+            patch_routes,
+            patch_positions,
+            patch_grids,
+            patch_places,
+            run_segments,
+        ) = if composition.patch_rows() == 0 {
+            Default::default()
+        } else {
+            let stride = row_bytes as usize;
+            let mut payload = vec![0u8; patch_rows * stride];
+            let mut routes = vec![
+                if self.drops_patch_rows {
+                    PATCH_ROUTE_DROP
+                } else {
+                    0
+                };
+                patch_rows
+            ];
+            let mut positions = vec![0i32; patch_rows * MROPE_COORDS];
+            let fold = (self.patch_fold as usize).max(1);
+            let mut grids = vec![0i32; composition.images() as usize * MROPE_COORDS];
+            let mut per_image = vec![0u32; composition.images() as usize];
+            let mut places = vec![-1i32; patch_rows * 4];
+            let mut runs = vec![None; composition.images() as usize];
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                let at = row.patch_offset as usize * stride;
+                payload[at..at + shot.patches.len()].copy_from_slice(shot.patches);
+                let landed = (row.patch_offset as usize) / fold;
+                let live = shot.rows.iter().map(|rows| *rows as usize).sum::<usize>() / fold;
+                for (j, &route) in shot.routes.iter().take(live).enumerate() {
+                    routes[landed + j] = if route < 0 {
+                        route
                     } else {
-                        0
+                        route + row.row_offset as i32
                     };
-                    patch_rows
-                ];
-                let mut positions = vec![0i32; patch_rows * MROPE_COORDS];
-                let fold = (self.patch_fold as usize).max(1);
-                let mut grids = vec![0i32; composition.images() as usize * MROPE_COORDS];
-                let mut per_image = vec![0u32; composition.images() as usize];
-                for row in composition.lanes() {
-                    let Some(shot) = media_of[row.source as usize] else {
-                        continue;
-                    };
-                    let at = row.patch_offset as usize * stride;
-                    payload[at..at + shot.patches.len()].copy_from_slice(shot.patches);
-                    let landed = (row.patch_offset as usize) / fold;
-                    let live = shot.rows.iter().map(|rows| *rows as usize).sum::<usize>() / fold;
-                    for (j, &route) in shot.routes.iter().take(live).enumerate() {
-                        routes[landed + j] = if route < 0 {
-                            route
-                        } else {
-                            route + row.row_offset as i32
-                        };
-                    }
-                    let triples = row.patch_offset as usize * MROPE_COORDS;
-                    positions[triples..triples + shot.positions.len()]
-                        .copy_from_slice(shot.positions);
-                    let at_grids = row.image_offset as usize * MROPE_COORDS;
-                    grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
-                    for (i, &rows) in shot.rows.iter().enumerate() {
-                        per_image[row.image_offset as usize + i] = rows;
-                    }
                 }
-                let mut segments = Vec::with_capacity(per_image.len() + 1);
-                let mut at = 0i32;
+                let triples = row.patch_offset as usize * MROPE_COORDS;
+                positions[triples..triples + shot.positions.len()].copy_from_slice(shot.positions);
+                let at_grids = row.image_offset as usize * MROPE_COORDS;
+                grids[at_grids..at_grids + shot.grids.len()].copy_from_slice(shot.grids);
+                for (i, &rows) in shot.rows.iter().enumerate() {
+                    per_image[row.image_offset as usize + i] = rows;
+                    runs[row.image_offset as usize + i] =
+                        shot.runs.get(i).map(|&run| (row.source, run));
+                }
+                let at_places = row.patch_offset as usize * 4;
+                places[at_places..at_places + shot.places.len()].copy_from_slice(shot.places);
+            }
+            let run_segments = engine::fire::run_segments(&per_image, &runs);
+            let mut segments = Vec::with_capacity(per_image.len() + 1);
+            let mut at = 0i32;
+            segments.push(at);
+            for rows in per_image {
+                at += rows as i32;
                 segments.push(at);
-                for rows in per_image {
-                    at += rows as i32;
-                    segments.push(at);
-                }
-                (payload, segments, routes, positions, grids)
-            };
+            }
+            (
+                payload,
+                segments,
+                routes,
+                positions,
+                grids,
+                places,
+                run_segments,
+            )
+        };
         let rows = composition.rows();
 
         let mut seats: Vec<Seat> = Vec::with_capacity(lanes.len());
@@ -1225,6 +1259,8 @@ impl Shell {
         let mut tokens: Vec<i32> = Vec::with_capacity(rows as usize);
         let mut token_injects: Vec<crate::inputs::TokenInject> = Vec::new();
         let mut positions: Vec<i32> = Vec::with_capacity(rows as usize);
+        // Each row's own key, where the trace reads its last (`picture_ends`).
+        let mut picture_ends: Vec<i32> = Vec::new();
         let mut writes: Vec<Option<(i32, i32)>> = Vec::with_capacity(rows as usize);
         let mut slot_ids: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut fresh: Vec<u32> = Vec::new();
@@ -1328,8 +1364,10 @@ impl Shell {
                 tokens.len(),
                 "a lane's rows stand where the composition placed them"
             );
+            // A kv-less lane takes no seat: the slot it names is no record
+            // of its own, and holding no rows starts none.
             let begins = match seated.rs_reset {
-                RsReset::Inferred => have == 0,
+                RsReset::Inferred => !seated.kv_less && have == 0,
                 RsReset::Fresh => true,
                 RsReset::Held => false,
             };
@@ -1349,6 +1387,7 @@ impl Shell {
                 slot: lane.slot,
                 have,
                 rows: row.rows,
+                kv_less: seated.kv_less,
             });
             kv_less_seats.push(seated.kv_less);
             tables.push(match &device_pages[source] {
@@ -1493,9 +1532,12 @@ impl Shell {
             let (verb, folded) = match &seated.rs {
                 RsVerb::Fold => {
                     // A lane that folds its rows itself leaves nothing ahead:
-                    // a working set new to this record starts so.
-                    let slot = seated.rs_slot.unwrap_or(lane.slot);
-                    fold_held(&mut self.rs_ahead, slot, None, false);
+                    // a working set new to this record starts so. A kv-less
+                    // lane names no record, and leaves its slot's as it is.
+                    if !seated.kv_less {
+                        let slot = seated.rs_slot.unwrap_or(lane.slot);
+                        fold_held(&mut self.rs_ahead, slot, None, false);
+                    }
                     (RsMove::None, row.rows)
                 }
                 RsVerb::Buffer {
@@ -1708,6 +1750,9 @@ impl Shell {
                     writes.extend(std::iter::repeat_n(None, rows_here));
                 }
             }
+            if self.ends_seat {
+                picture_ends.extend((0..rows_here).map(|at| narrow(u64::from(have) + at as u64)));
+            }
             if !seated.kv_less {
                 let reach = have.saturating_add(row.rows);
                 let set = (seated.set, seated.readable);
@@ -1779,6 +1824,33 @@ impl Shell {
             }
             marks
         };
+        // A picture's rows read on to its last one's key: within the fire,
+        // whose own rows are all a recorded body carries.
+        if self.ends_seat {
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                let at = row.row_offset as usize;
+                for &[route, end] in shot.ends {
+                    if route < 0 || end < 0 {
+                        continue;
+                    }
+                    if route as u32 >= row.rows || end as u32 >= row.rows || end < route {
+                        return Err(Fault::program(
+                            "serve::prepare",
+                            format!(
+                                "lane {}'s picture reads on to its row {end} from row {route}, \
+                                 past this fire's {} rows of it: a fire holds a picture whole",
+                                row.source, row.rows
+                            ),
+                        ));
+                    }
+                    let own = picture_ends[at + route as usize];
+                    picture_ends[at + route as usize] = own + (end - route);
+                }
+            }
+        }
         super::btrace::mark("lanes");
         let page_size = u64::from(self.pools.paging().page_size).max(1);
         let kv_less = self.page_tables == 0;
@@ -2704,6 +2776,9 @@ impl Shell {
             if !image_marks.is_empty() {
                 image_marks.resize(carve_rows as usize, 0);
             }
+            if !picture_ends.is_empty() {
+                picture_ends.resize(carve_rows as usize, 0);
+            }
             if any_adapter {
                 pad_adapter_routes(&mut adapter_routes, carve_rows as usize);
             }
@@ -2851,8 +2926,11 @@ impl Shell {
             patch_routes,
             patch_positions,
             patch_grids,
+            patch_places,
+            run_segments,
             mrope_positions,
             image_marks,
+            picture_ends,
             packings,
             group_masks,
             input_feeds,
@@ -2983,7 +3061,7 @@ impl Shell {
         let packed = |select: poem_ir::Selection| {
             packings
                 .iter()
-                .find(|packed| packed.select == select)
+                .find(|packed| packed.key == poem_exec::fire::PackingKey::of(select))
                 .ok_or_else(|| {
                     Fault::program(
                         "serve::mask",
@@ -3117,6 +3195,7 @@ mod tests {
                     max_voxels: 1024,
                     buckets: vec![256, 1024],
                     max_clips: 4,
+                    class_rows: Vec::new(),
                 });
             let compiled = poem_compiler::compile_axes(
                 &trace,

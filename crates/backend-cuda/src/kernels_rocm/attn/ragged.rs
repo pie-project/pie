@@ -238,3 +238,17 @@ pub fn ragged(
         ],
     )
 }
+
+/// The named slabs a ragged attention over `rows` query rows, its tables
+/// spelling at most `groups` groups, lays: none, its kernel schedules its
+/// tiles from the tables it reads.
+#[must_use]
+pub(crate) fn stated_scratch(
+    rows: u32,
+    groups: u32,
+    group_size: u32,
+    head_dim: u32,
+) -> Vec<(&'static str, u64)> {
+    let _ = (rows, groups, group_size, head_dim);
+    Vec::new()
+}

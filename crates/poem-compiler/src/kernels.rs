@@ -985,6 +985,14 @@ mod tests {
                         call.attrs.insert("r3".into(), BoundAttr::U32(2));
                         call.attrs.insert("group".into(), BoundAttr::U32(4));
                     }
+                    "conv.resize_bilinear" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "y", Dtype::Bf16, 64, 32);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        set_slot(&mut call, "y_grid", Dtype::I32, 2, 4);
+                        call.attrs
+                            .insert("align_corners".into(), BoundAttr::Bool(true));
+                    }
                     "conv.max_down" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 32);
@@ -1042,8 +1050,7 @@ mod tests {
                         call.attrs.insert("ph".into(), BoundAttr::U32(0));
                         call.attrs.insert("pw".into(), BoundAttr::U32(0));
                         call.attrs.insert("causal".into(), BoundAttr::Bool(false));
-                        call.attrs
-                            .insert("replicate".into(), BoundAttr::Bool(false));
+                        call.attrs.insert("replicate".into(), BoundAttr::U32(0));
                         call.attrs.insert("dt".into(), BoundAttr::U32(1));
                         call.attrs.insert("dh".into(), BoundAttr::U32(1));
                         call.attrs.insert("dw".into(), BoundAttr::U32(1));
@@ -1942,6 +1949,9 @@ mod tests {
                             .insert("kv_keys_dtype".into(), BoundAttr::Str("bf16".into()));
                         call.attrs.insert("kv_cells".into(), BoundAttr::U32(1024));
                     }
+                    "fused.merge_lse" => {
+                        call.dtypes.insert("lse".into(), Dtype::F32);
+                    }
                     "fused.norm_gate" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 512);
                         set_slot(&mut call, "scale", Dtype::Bf16, 1, 512);
@@ -2168,9 +2178,10 @@ mod tests {
                         call.attrs.insert("tabled".into(), BoundAttr::Bool(false));
                     }
                     "fused.res_blend" => {
-                        for slot in ["prefix", "norm", "proj", "b0"] {
+                        for slot in ["prefix", "norm", "proj", "b0", "y"] {
                             set_slot(&mut call, slot, Dtype::Bf16, 16, 128);
                         }
+                        call.attrs.insert("blocks".into(), BoundAttr::U32(1));
                     }
                     "fused.message_mix" => {
                         for slot in ["h", "m", "forget", "gain"] {

@@ -89,6 +89,8 @@ def gpt2(c, layers = None):
         s,
         forward,
         precisions = precisions,
+        # The context it serves: the rows of its position table.
+        meta = {"context": c.max_position},
     )
 
 # The sizes: GPT-2 (`openai-community/gpt2`, 124M), Medium (355M), Large

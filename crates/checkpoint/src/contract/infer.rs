@@ -802,8 +802,8 @@ pub(crate) fn repack_spec(
     {
         return transposed_spec(ty, layout, to, rows, cols);
     }
-    if let RepackLayout::Bicubic { from } = layout {
-        return bicubic_spec(ty, from, to);
+    if let RepackLayout::Bicubic { from, antialias } = layout {
+        return bicubic_spec(ty, from, antialias, to);
     }
     let to_rank: usize = match layout {
         RepackLayout::MarlinMxfp4Weight | RepackLayout::MarlinMxfp4Scale => 3,
@@ -1000,7 +1000,12 @@ fn transposed_spec(
 
 /// A bicubic resize: `[batch, rows, cols]` planes of `from` (f32, bf16 or
 /// f16) landed as `[batch, to_rows, to_cols]` f32, no axis empty.
-fn bicubic_spec(ty: &TensorType, from: DType, to: &TensorType) -> Result<RepackSpec, Error> {
+fn bicubic_spec(
+    ty: &TensorType,
+    from: DType,
+    antialias: bool,
+    to: &TensorType,
+) -> Result<RepackSpec, Error> {
     let floats = matches!(from, DType::F32 | DType::Bf16 | DType::F16);
     if !floats
         || ty.rank() != 3
@@ -1022,7 +1027,7 @@ fn bicubic_spec(ty: &TensorType, from: DType, to: &TensorType) -> Result<RepackS
         )));
     }
     Ok(RepackSpec {
-        layout: RepackLayout::Bicubic { from },
+        layout: RepackLayout::Bicubic { from, antialias },
         batch: dim_u32(ty.shape[0], "Repack batch")?,
         source_rows: dim_u32(ty.shape[1], "Repack source rows")?,
         target_rows: dim_u32(to.shape[1], "Repack target rows")?,
@@ -1060,6 +1065,17 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
                 return Err(Error::Contract(format!(
                     "Cast transcodes {:?} as {:?} along rows of {width}, which is not a \
                      whole number of {block}-weight blocks",
+                    from.scheme, into.scheme
+                )));
+            }
+        }
+        (Encoding::Quant(from), Encoding::Quant(into)) if from.scheme.splits_to(into.scheme) => {
+            let group = i64::from(into.normalized_group_size());
+            let width = ty.shape.last().copied().unwrap_or(0);
+            if group <= 0 || width % group != 0 {
+                return Err(Error::Contract(format!(
+                    "Cast splits {:?} as {:?} along rows of {width}, which is not a \
+                     whole number of {group}-weight blocks",
                     from.scheme, into.scheme
                 )));
             }
@@ -1139,6 +1155,20 @@ fn infer_unary(ty: TensorType, op: UnaryOp) -> Result<TensorType, Error> {
             )));
         }
     };
+    let integer = matches!(
+        dtype,
+        DType::I64
+            | DType::I32
+            | DType::I16
+            | DType::I8
+            | DType::U64
+            | DType::U32
+            | DType::U16
+            | DType::U8
+    );
+    if matches!(op, UnaryOp::Rem(_)) && integer {
+        return Ok(ty);
+    }
     if !matches!(dtype, DType::F32 | DType::F16 | DType::Bf16) {
         return Err(Error::Contract(format!(
             "{op:?} requires F32, F16 or BF16 elements, got {dtype:?}"

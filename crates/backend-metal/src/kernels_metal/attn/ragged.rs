@@ -3,8 +3,15 @@ use dtype::Dtype;
 use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
+use crate::kernels_metal::tuning::Tuning;
 
 const FILE: &str = "attn/ragged.metal";
+
+/// The tensor-op forms' file: this attention's and the voxels' (`voxel`).
+pub(super) const NAX_FILE: &str = "attn/ragged_mpp.metal";
+
+/// The rows a simdgroup of the tensor-op form owns.
+pub(super) const NAX_ROWS: u32 = 16;
 
 const OP: &str = "attn.ragged";
 
@@ -37,16 +44,42 @@ impl RaggedMask {
             Self::Custom { .. } => "custom",
         }
     }
+
+    /// Its code in `attn/ragged_span.h`.
+    const fn code(&self) -> u32 {
+        match self {
+            Self::Segments => 0,
+            Self::RelativeBias { .. } => 1,
+            Self::Custom { .. } => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arm {
+    /// The tensor ops, as many simdgroups a head ([`nax_split`]).
+    Nax(u32),
     Tiled,
     Scalar,
 }
 
+/// The simdgroups that share a `head_dim`-wide head on the tensor-op form,
+/// so each one's share of the output stays in its registers. `None` where the
+/// form does not take it: a GPU without tensor ops, a width past four shares
+/// or of no whole vectors of four a share.
+#[must_use]
+pub fn nax_split(tuning: &Tuning, head_dim: u32) -> Option<u32> {
+    if !tuning.tensor_ops() || head_dim == 0 {
+        return None;
+    }
+    [1, 2, 4]
+        .into_iter()
+        .find(|split| head_dim <= split * 160 && head_dim.is_multiple_of(split * 4))
+}
+
 fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
     match arm {
+        Arm::Nax(_) => Ok(""),
         Arm::Tiled => match head_dim {
             64 => Ok("64"),
             128 => Ok("128"),
@@ -123,7 +156,8 @@ fn shape(
             ),
         ));
     }
-    if o.rows != rows || o.width != q.width {
+    // (the answer may be carved past the rows this launch lands)
+    if o.rows < rows || o.width != q.width {
         return Err(refuse(
             OP,
             format!(
@@ -222,6 +256,7 @@ fn mask_args(
 #[allow(clippy::too_many_arguments)]
 pub fn forward(
     ctx: &Ctx<'_>,
+    tuning: &Tuning,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -233,7 +268,9 @@ pub fn forward(
     mask: &RaggedMask,
     o: Tensor,
 ) -> Result<(), Error> {
-    let arm = if stamp(Arm::Tiled, head_dim).is_ok() {
+    let arm = if let Some(split) = nax_split(tuning, head_dim) {
+        Arm::Nax(split)
+    } else if stamp(Arm::Tiled, head_dim).is_ok() {
         Arm::Tiled
     } else {
         Arm::Scalar
@@ -266,6 +303,48 @@ pub fn fire(
     let kv_heads = i32::try_from(s.kv_heads).expect("a checked head count");
 
     match arm {
+        Arm::Nax(split) => {
+            let symbol = crate::kernels_metal::linear::qmm::symbol;
+            let entry = symbol(&format!("ragged_nax_d{head_dim}_{}", mask.suffix()));
+            let point = symbol(&format!(
+                "PIE_RAGGED_NAX_POINT(\"{entry}\",{head_dim},{split},{})",
+                mask.code()
+            ));
+            // The heads a threadgroup's four simdgroups hold together.
+            let heads = (1..=4 / split)
+                .rev()
+                .find(|n| s.q_heads.is_multiple_of(*n))
+                .unwrap_or(1);
+            let lanes = s.q_heads.checked_mul(32 * split).ok_or_else(|| {
+                refuse(
+                    OP,
+                    format!("the grid will not launch: {} query heads", s.q_heads),
+                )
+            })?;
+            let rows = i32::try_from(s.rows).expect("a checked row count");
+            ctx.fire(
+                Fire::at(NAX_FILE, entry).stamp(point).apply(Grid::of(
+                    [lanes, s.rows.div_ceil(NAX_ROWS), 1],
+                    [32 * split * heads, 1, 1],
+                )),
+                &[
+                    q.arg(),
+                    k.arg(),
+                    v.arg(),
+                    o.arg_mut(),
+                    q_indptr.arg(),
+                    kv_indptr.arg(),
+                    segments.arg(),
+                    kv_heads.arg(),
+                    sm_scale.arg(),
+                    m[0],
+                    m[1],
+                    rows.arg(),
+                    m[2],
+                    m[3],
+                ],
+            )
+        }
         Arm::Tiled => {
             let entry = leaked(format!("ragged_mma_bfloat16_d_{width}_{}", mask.suffix()));
             let lanes = s.q_heads.checked_mul(MMA_THREADS).ok_or_else(|| {

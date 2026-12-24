@@ -138,10 +138,18 @@ pub struct FireBindings {
 
     pub patch_grids: Option<Tensor>,
 
+    pub patch_places: Option<Tensor>,
+
+    pub run_segments: Option<Tensor>,
+
     pub mrope_positions: Option<Tensor>,
+    /// Each token row's last key, `[rows]` i32, where the trace reads it.
+    pub picture_ends: Option<Tensor>,
+    /// Each token row's image mark, `[rows]` i32, where the trace reads it.
+    pub image_marks: Option<Tensor>,
 
     pub group_of_lane: Option<Tensor>,
-    pub packings: Vec<(poem_ir::Selection, crate::inputs::PackingHandles)>,
+    pub packings: Vec<(poem_exec::fire::PackingKey, crate::inputs::PackingHandles)>,
     pub group_masks: Vec<crate::inputs::GroupMaskHandles>,
 
     pub inputs: Vec<(u32, Tensor)>,
@@ -412,6 +420,10 @@ pub struct Run<'c> {
     /// Per value, the nodes that read it.
     readers: &'c Readers,
 
+    /// Per value: a selection's packing table, or made of them alone
+    /// ([`poem_ir::packing_rowed`]); a window leaves these whole.
+    packing_rowed: &'c [bool],
+
     /// The register tile's input table the precast room holds, if one does.
     table: std::cell::Cell<Option<Laid>>,
 
@@ -640,6 +652,7 @@ impl<'c> Run<'c> {
             chain: std::cell::Cell::new(None),
             tiles: std::cell::Cell::new(None),
             readers,
+            packing_rowed: &[],
             table: std::cell::Cell::new(None),
             landed: std::cell::Cell::new(None),
             deferred: std::cell::Cell::new(None),
@@ -1882,6 +1895,14 @@ impl<'c> Run<'c> {
         self
     }
 
+    /// The packing tables of the trace, and what is made of them alone
+    /// ([`poem_ir::packing_rowed`]).
+    #[must_use]
+    pub(crate) fn with_packing_rowed(mut self, rowed: &'c [bool]) -> Self {
+        self.packing_rowed = rowed;
+        self
+    }
+
     /// The compiled regions the walk's place indexes.
     #[must_use]
     pub(crate) fn with_regions(mut self, regions: &'c [poem_compiler::Region]) -> Self {
@@ -1996,8 +2017,8 @@ impl<'c> Run<'c> {
         self.place.run.get()
     }
 
-    fn voxel_seat(&self, at: usize) -> Ran<crate::inputs::VoxelHandles> {
-        self.fire.voxels.ok_or_else(|| {
+    fn voxel_seat(&self, at: usize) -> Ran<&crate::inputs::VoxelHandles> {
+        self.fire.voxels.as_ref().ok_or_else(|| {
             run_fault(format!(
                 "value {at} reads the voxel axis, and no lane of this fire submitted a clip"
             ))
@@ -2017,15 +2038,19 @@ impl<'c> Run<'c> {
             })
     }
 
-    fn packing(&self, at: usize, select: poem_ir::Selection) -> Ran<crate::inputs::PackingHandles> {
+    fn packing(
+        &self,
+        at: usize,
+        key: poem_exec::fire::PackingKey,
+    ) -> Ran<crate::inputs::PackingHandles> {
         self.fire
             .packings
             .iter()
-            .find(|(have, _)| *have == select)
+            .find(|(have, _)| *have == key)
             .map(|(_, tables)| *tables)
             .ok_or_else(|| {
                 run_fault(format!(
-                    "value {at} reads a packing table keyed by {select:?}, and this load \
+                    "value {at} reads a packing table keyed by {key:?}, and this load \
                      carved {} selection(s)",
                     self.fire.packings.len()
                 ))
@@ -2103,6 +2128,14 @@ impl<'c> Run<'c> {
         self.fire.rs.clone()
     }
 
+    /// The band whose piece ids state row `id` is read through.
+    fn band_of(&self, id: ValueId) -> Option<usize> {
+        match &self.values[id.0 as usize].def {
+            Def::Cache(row) => self.caches.band_of.get(*row as usize).copied().flatten(),
+            _ => None,
+        }
+    }
+
     /// Where this window's prompt scans land the state as of rows inside a
     /// lane, when a lane of the fire snapshots.
     /// The snapshot table of the state `state` reads: its band's, each
@@ -2112,14 +2145,10 @@ impl<'c> Run<'c> {
         state: ValueId,
     ) -> Ran<Option<crate::kernels_metal::ssm::Snapshots>> {
         let lane0 = self.window()?.span.lane_offset;
-        let band = match &self.values[state.0 as usize].def {
-            Def::Cache(row) => self.caches.band_of.get(*row as usize).copied().flatten(),
-            _ => None,
-        };
         Ok(self
             .fire
             .rs_snap_bands
-            .get(band.unwrap_or(0))
+            .get(self.band_of(state).unwrap_or(0))
             .copied()
             .or(self.fire.rs_snaps)
             .map(|table| crate::kernels_metal::ssm::Snapshots { table, lane0 }))
@@ -2167,14 +2196,13 @@ impl<'c> Run<'c> {
         if self.window()?.gathered.is_some() {
             return self.compacted(id, handle);
         }
-        if matches!(
-            self.values[at].def,
-            Def::Input(RuntimeInput::Mask)
-                | Def::Input(RuntimeInput::Geometry {
-                    kind: GeomKind::Indices,
-                    ..
-                })
-        ) {
+        // A selection's packing tables are indexed by group, or by the
+        // selection's own lanes in packing order, never by the fire's lanes:
+        // a window's lane offset slices neither them nor what is made of
+        // them alone (a group's bounds scaled to a coarser grid).
+        if matches!(self.values[at].def, Def::Input(RuntimeInput::Mask))
+            || self.packing_rowed.get(at).copied().unwrap_or(false)
+        {
             return Ok(handle);
         }
         let Ty::Tensor { shape, .. } = &self.values[at].ty else {
@@ -2267,9 +2295,13 @@ impl<'c> Run<'c> {
         ) && self.arena.0.get(id.0 as usize).copied().flatten().is_some()
     }
 
-    /// The fire's clip slots cut to this window's clips, indexed as its grids index lanes.
-    pub(crate) fn clip_slots(&self) -> Ran<Option<Tensor>> {
-        let Some(slots) = self.fire.voxels.map(|voxels| voxels.slots) else {
+    /// The piece ids of state row `id` that each clip's lane carries, cut to
+    /// this window's clips, indexed as its grids index lanes.
+    pub(crate) fn clip_slots(&self, id: ValueId) -> Ran<Option<Tensor>> {
+        let (Some(voxels), Some(band)) = (&self.fire.voxels, self.band_of(id)) else {
+            return Ok(None);
+        };
+        let Some(&slots) = voxels.slots.get(band) else {
             return Ok(None);
         };
         let seated = self.window()?;
@@ -2326,12 +2358,27 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Whether `id`, a value the trace computes, holds an arena slot: one
+    /// the compiler cut (a split's half nothing reads) does not.
+    pub(crate) fn slotted(&self, id: ValueId) -> bool {
+        let at = id.0 as usize;
+        matches!(
+            self.values.get(at).map(|v| &v.def),
+            Some(Def::Op(_) | Def::Merge(_))
+        ) && self.arena.0.get(at).copied().flatten().is_some()
+    }
+
     fn whole(&self, id: ValueId) -> Ran<Tensor> {
         let at = id.0 as usize;
         Ok(match &self.values[at].def {
             Def::Input(RuntimeInput::Tokens) => self.fire.tokens,
             Def::Input(RuntimeInput::ReadoutRows) => self.fire.readout_rows,
             Def::Input(RuntimeInput::Positions) => self.fire.rotations,
+            Def::Input(RuntimeInput::PictureEnds) => self.fire.picture_ends.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's picture ends, which it staged none of"
+                ))
+            })?,
             Def::Input(RuntimeInput::Mask) => self.fire.tables.mask,
             Def::Input(RuntimeInput::AdapterRoutes) => {
                 self.fire.adapter_routes.ok_or_else(|| {
@@ -2354,10 +2401,11 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            Def::Input(RuntimeInput::ImageMarks) => Err(run_fault(format!(
-                "value {at} reads this fire's image marks, which this backend does not \
-                 stage; its load refuses a trace that reads them"
-            )))?,
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's image marks, which it staged none of"
+                ))
+            })?,
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.ok_or_else(|| {
                 run_fault(format!(
                     "value {at} reads where this fire's tower rows land, which no lane \
@@ -2377,6 +2425,16 @@ impl<'c> Run<'c> {
                     "value {at} reads this fire's image grids, which no lane of it submitted"
                 ))
             })?,
+            Def::Input(RuntimeInput::PatchPlaces) => self.fire.patch_places.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's patch places, which no lane of it submitted"
+                ))
+            })?,
+            Def::Input(RuntimeInput::RunSegments) => self.fire.run_segments.ok_or_else(|| {
+                run_fault(format!(
+                    "value {at} reads this fire's run segments, which no lane of it submitted"
+                ))
+            })?,
             Def::Input(RuntimeInput::MropePositions) => {
                 self.fire.mrope_positions.ok_or_else(|| {
                     run_fault(format!(
@@ -2386,7 +2444,8 @@ impl<'c> Run<'c> {
                 })?
             }
             Def::Input(RuntimeInput::RowPermutation { select }) => {
-                self.packing(at, *select)?.permutation
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .permutation
             }
             Def::Input(RuntimeInput::Grid) => self.voxel_seat(at)?.grid,
             Def::Input(RuntimeInput::TokenGrid { .. }) => {
@@ -2397,16 +2456,28 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
-            // The seat is as wide as the widest voxel input; each is fed at
-            // its own width.
+            // Each voxel input its own rectangle, read at its own width and
+            // element.
             Def::Input(RuntimeInput::Guest {
+                id,
                 axis: poem_ir::InputAxis::Voxel,
                 width,
-                ..
-            }) => Tensor {
-                width: *width,
-                ..self.voxel_seat(at)?.payload
-            },
+                dtype,
+            }) => {
+                let rows = (self.voxel_seat(at)?.payloads.iter())
+                    .find(|(fed, _)| fed == id)
+                    .map(|(_, rows)| *rows)
+                    .ok_or_else(|| {
+                        run_fault(format!(
+                            "value {at} reads voxel input {id}, which this fire seats none of"
+                        ))
+                    })?;
+                Tensor {
+                    width: *width,
+                    dtype: *dtype,
+                    ..rows
+                }
+            }
             Def::Input(RuntimeInput::Guest { id, .. }) => self.guest(at, *id)?,
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupOfLane,
@@ -2419,11 +2490,27 @@ impl<'c> Run<'c> {
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::GroupIndptr { select },
                 ..
-            }) => self.packing(at, *select)?.group_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .group_indptr
+            }
+            Def::Input(RuntimeInput::Geometry {
+                kind: GeomKind::GroupIndptrAt { select, down },
+                ..
+            }) => {
+                let key = poem_exec::fire::PackingKey {
+                    select: *select,
+                    down: Some(*down),
+                };
+                self.packing(at, key)?.group_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::LaneIndptr { select },
                 ..
-            }) => self.packing(at, *select)?.lane_indptr,
+            }) => {
+                self.packing(at, poem_exec::fire::PackingKey::of(*select))?
+                    .lane_indptr
+            }
             Def::Input(RuntimeInput::Geometry {
                 kind: GeomKind::RequestOfToken,
                 ..
@@ -2650,6 +2737,7 @@ impl<'c> Run<'c> {
             GeomKind::RequestOfToken
             | GeomKind::GroupOfLane
             | GeomKind::GroupIndptr { .. }
+            | GeomKind::GroupIndptrAt { .. }
             | GeomKind::LaneIndptr { .. } => None,
         };
         bound.ok_or_else(|| {
@@ -2769,6 +2857,42 @@ impl<'c> Run<'c> {
             .map_err(|fault| {
                 run_fault(format!(
                     "the precast plane this load reserved does not mint: {fault}"
+                ))
+            })
+    }
+
+    pub(crate) fn carried_frames(&self, rows: u32, width: u32) -> Ran<Option<Tensor>> {
+        self.table.set(None);
+        self.scratch
+            .frames(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the carried frames this load reserved do not mint: {fault}"
+                ))
+            })
+    }
+
+    pub(crate) fn channel_weights(&self, rows: u32, width: u32) -> Ran<Option<Tensor>> {
+        self.table.set(None);
+        self.scratch
+            .channels(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the channel weights this load reserved do not mint: {fault}"
+                ))
+            })
+    }
+
+    pub(crate) fn distances(&self, rows: u32, width: u32) -> Ran<Option<[Tensor; 2]>> {
+        self.table.set(None);
+        self.scratch
+            .distances(self.handles, rows, width)
+            .transpose()
+            .map_err(|fault| {
+                run_fault(format!(
+                    "the distance tables this load reserved do not mint: {fault}"
                 ))
             })
     }

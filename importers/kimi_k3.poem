@@ -4,6 +4,9 @@
 # compressed-tensors MXFP4 or bf16. A GGUF is refused by name: llama.cpp's
 # spelling of it is not read. Each weight is read under its canonical name,
 # the path of its field in the model's state.
+# Read against, by its config and every tensor's name and shape:
+#   2p8t      moonshotai/Kimi-K3@0352df43 (its experts held MXFP4)
+#   k3p1_pro  moonshotai/Kimi-K3.1-Pro@c51ef076 (its experts held MXFP4)
 
 load("../models/kimi_k3.poem", "config")
 load("./lib/codec.poem", "product", "squeezed", "told")

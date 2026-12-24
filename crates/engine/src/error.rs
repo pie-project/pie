@@ -1,5 +1,17 @@
 use std::fmt;
 
+/// The code a refusal leads with (`[invalid_request] ...`) whose cause is
+/// what the request states (a clip of a size the model cannot read, rows
+/// past an input's most): no retry lands it; the client reads it, however
+/// the text is wrapped on the way, as its own to change.
+pub const REQUEST_REFUSED: &str = "invalid_request";
+
+/// The resource an [`Error::Exhausted`] names where a fire's rows need a
+/// wider activation rung than stands and the pool cannot make the room
+/// for it: the fires it carries fit the rung standing apart, where
+/// together they do not.
+pub const FIRE_RUNG: &str = "fire_rung";
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -32,13 +44,16 @@ pub enum Error {
     /// by the shard's pool at the bind) found no room. What its takes open
     /// at most, in the shape they lay it: `runs`, each `(run, pieces)`,
     /// `pieces` runs of `run` adjacent chunks, and `singles` chunks of
-    /// their own; `free` chunks stood free. Nothing of it was taken: the
-    /// runtime waits for that room and binds again.
-    #[error("{}", guest_short(runs, *singles, *free))]
+    /// their own; `free` chunks stood free, and the best arrangement of the
+    /// pool lacks `lacks` more: more than the count says where the free ones
+    /// lie in pieces no move joins. Nothing of it was taken: the runtime
+    /// waits for that room and binds again.
+    #[error("{}", guest_short(runs, *singles, *free, *lacks))]
     GuestShort {
         runs: Vec<(u32, u32)>,
         singles: u32,
         free: u32,
+        lacks: u32,
     },
 
     #[error("impossible submission: {0}")]
@@ -99,7 +114,7 @@ pub enum Error {
     Claimed(crate::guest_claims::Refusal),
 }
 
-fn guest_short(runs: &[(u32, u32)], singles: u32, free: u32) -> String {
+fn guest_short(runs: &[(u32, u32)], singles: u32, free: u32, lacks: u32) -> String {
     let mut need: Vec<String> = runs
         .iter()
         .filter(|&&(_, pieces)| pieces > 0)
@@ -108,8 +123,16 @@ fn guest_short(runs: &[(u32, u32)], singles: u32, free: u32) -> String {
     if singles > 0 || need.is_empty() {
         need.push(format!("{singles} single chunks"));
     }
+    let chunks = runs.iter().fold(singles, |sum, &(run, pieces)| {
+        sum.saturating_add(run.saturating_mul(pieces))
+    });
+    let pieces = if free >= chunks {
+        format!(", in pieces: {lacks} more would hold it")
+    } else {
+        String::new()
+    };
     format!(
-        "a bind's guest state needs {} and {free} chunks stand free",
+        "a bind's guest state needs {} and {free} chunks stand free{pieces}",
         need.join(" and ")
     )
 }
@@ -151,6 +174,13 @@ impl Error {
             instance: None,
             reason: why.to_string(),
         }])
+    }
+
+    /// [`Error::lane`] where the cause is a number the request states that
+    /// the model cannot take (a clip its grid does not divide): its reason
+    /// leads with [`REQUEST_REFUSED`], the request's own to change.
+    pub fn request_lane(lane: u32, why: impl fmt::Display) -> Error {
+        Error::lane(lane, format!("[{REQUEST_REFUSED}] {why}"))
     }
 
     /// A refusal of the step's lanes `self` is, read at step `step` of a

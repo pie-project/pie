@@ -250,7 +250,11 @@ pub(crate) fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     match fault {
         Fault::Deviceless | Fault::Device { .. } | Fault::NoDevice { .. } => {
@@ -290,13 +294,14 @@ pub(crate) fn fault(fault: Fault) -> Error {
 
 const DEFAULT_STATE_SLOTS: u32 = 256;
 
-fn bake_budgets(budgets: &LoadBudgets) -> Budget {
+fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
     Budget {
         max_lanes: budgets.max_lanes,
         max_tokens: budgets.max_tokens,
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 
@@ -575,6 +580,7 @@ impl Engine for Xla {
                 "this xla engine already has a model loaded; one shell per engine".into(),
             ));
         }
+        engine::load::refuse_f16_compute("xla", &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
@@ -610,13 +616,14 @@ impl Engine for Xla {
             budgets.max_lanes,
         );
         let slots = poem_compiler::state_slots(budgets.slots, &trace, DEFAULT_STATE_SLOTS);
+        let budget = bake_budgets(&budgets, &trace);
         let shell = Shell::load_with(
             Boot {
                 patches,
                 trace,
                 contract: &contract,
                 checkpoint: &path,
-                budget: bake_budgets(&budgets),
+                budget: budget.clone(),
                 page_size: budgets.page_size,
                 context: budgets.max_context,
                 slots,
@@ -713,12 +720,15 @@ impl Engine for Xla {
                 max_lanes: budgets.max_lanes,
                 max_tokens: budgets.max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(budgets.max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
                 prefill_lanes: shell.prefill_lanes(),
-                max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(&bake_budgets(
-                    &budgets,
-                )))
+                max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(&budget))
+                    .unwrap_or(u32::MAX),
+                max_plane_readouts: u32::try_from(poem_compiler::arena::plane_readouts(
+                    shell.trace(),
+                    &budget,
+                ))
                 .unwrap_or(u32::MAX),
                 // Each lane's rung bounds what it replays.
                 replayed_rows: 0,
@@ -726,7 +736,6 @@ impl Engine for Xla {
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
-                max_voxel_rows: shell.voxel_limits().1,
                 mask_bits: 0,
             },
             has_lora: true,
@@ -744,6 +753,7 @@ impl Engine for Xla {
             windowed_state: shell.serves_windowed_state(),
             rs_snapshots: shell.snapshots(),
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: true,
             adapter_attachments: true,
             facts: shell.trace().facts.clone(),
@@ -754,6 +764,7 @@ impl Engine for Xla {
             // A beam group's finish reads its chosen beam's list
             // (`Engine::beam_list`, BEAM-PAGE-LISTS §6.6).
             host_ops: engine::HostOps { beam_list: true },
+            ring_cells: None,
             // the staging ring's slots less the one being written
             frames_in_flight: engine::stated_frames(
                 (shell.staging_facts().ring_slots as usize).saturating_sub(1),
@@ -1572,10 +1583,11 @@ impl engine::Tiers for Xla {
     }
 }
 
-/// Per lane its input cells (id, bytes in the input's element); per voxel row its payload.
+/// Per lane its input cells (id, bytes in the input's element); per voxel
+/// row the voxel input it feeds and its payload.
 struct LaneFeeds {
     cells: Vec<Vec<(u32, Vec<u8>)>>,
-    voxels: Vec<Vec<u8>>,
+    voxels: Vec<(u32, Vec<u8>)>,
 }
 
 /// `PIE_XLA_CAPTURE=<dir>` writes every submitted step there as JSON
@@ -1883,7 +1895,7 @@ impl Xla {
         };
         let shell = self.shell.as_ref();
         let mut cells: Vec<Vec<(u32, Vec<u8>)>> = vec![Vec::new(); lanes.len()];
-        let mut voxel_cells: Vec<Option<Vec<u8>>> = vec![None; lanes.len()];
+        let mut voxel_cells: Vec<Option<(u32, Vec<u8>)>> = vec![None; lanes.len()];
         for (at, lane) in lanes.iter().enumerate() {
             for feed in &lane.inputs {
                 let seat = shell
@@ -1917,7 +1929,7 @@ impl Xla {
                     ))
                 })?;
                 if seat.voxel() {
-                    voxel_cells[at] = Some(bytes);
+                    voxel_cells[at] = Some((feed.id, bytes));
                 } else {
                     cells[at].push((feed.id, bytes));
                 }
@@ -1936,20 +1948,20 @@ impl Xla {
                 );
                 continue;
             }
-            let Some(element) = shell.and_then(Shell::voxel_element) else {
+            let Some(shell) = shell else {
                 return Err(Error::Invalid(format!(
-                    "lane {} carries a voxel payload and this plan reads no voxel input",
+                    "lane {} carries a voxel payload and no plan is loaded",
                     row.lane
                 )));
             };
-            voxels.push(
-                crate::dit::payload_bytes(&row.payload, element).map_err(|why| {
-                    Error::Unsupported {
-                        verb: why,
-                        engine: "xla",
-                    }
-                })?,
-            );
+            let (_, bytes) = poem_exec::feeds::voxel_payload(
+                shell.voxel_inputs(),
+                row.input,
+                &row.payload,
+                row.voxels(),
+            )
+            .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))?;
+            voxels.push((row.input, bytes));
         }
 
         Ok(LaneFeeds { cells, voxels })
@@ -2513,10 +2525,11 @@ impl Xla {
             .voxels
             .iter()
             .zip(&fed.voxels)
-            .map(|(row, payload)| crate::serve::Clips {
+            .map(|(row, (input, payload))| crate::serve::Clips {
                 lane: row.lane,
                 clips: &row.clips,
                 payload,
+                input: *input,
             })
             .collect();
         // The readout stays on the device: guest passes read it there, and

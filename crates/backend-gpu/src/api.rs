@@ -768,7 +768,11 @@ pub fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
-        return Error::lane(lane, fault);
+        return if fault.requests_own() {
+            Error::request_lane(lane, fault)
+        } else {
+            Error::lane(lane, fault)
+        };
     }
     match fault {
         Fault::Deviceless | Fault::Device { .. } => Error::Device(fault.to_string()),
@@ -834,6 +838,7 @@ fn bake_budgets(budgets: &LoadBudgets, trace: &Trace) -> Budget {
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::readouts_per_lane(trace),
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     }
 }
 
@@ -851,7 +856,9 @@ pub fn patch_ladder(trace: &Trace, budgets: &LoadBudgets) -> Option<PatchLadder>
 
     let max_patches = budgets
         .max_patches
-        .unwrap_or_else(|| budgets.max_tokens.min(DERIVED_PATCH_CEILING))
+        .unwrap_or_else(|| {
+            (budgets.max_tokens.min(DERIVED_PATCH_CEILING)).max(trace.stated_patches().unwrap_or(0))
+        })
         .max(PATCH_LATTICE_FLOOR);
     let mut buckets = Vec::new();
     let mut rung = PATCH_LATTICE_FLOOR;
@@ -877,23 +884,6 @@ pub fn patch_bytes(
     match element {
         poem_ir::Dtype::U8 => Ok(patches.to_vec()),
         _ => Err("a media submission against a plan whose pixel rows are not u8 bytes"),
-    }
-}
-
-pub fn voxel_bytes(
-    payload: &[f32],
-    element: poem_ir::Dtype,
-) -> std::result::Result<Vec<u8>, &'static str> {
-    match element {
-        poem_ir::Dtype::Bf16 => Ok(payload
-            .iter()
-            .flat_map(|&v| {
-                let bits = v.to_bits();
-                (((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16).to_le_bytes()
-            })
-            .collect()),
-        poem_ir::Dtype::F32 => Ok(payload.iter().flat_map(|&v| v.to_le_bytes()).collect()),
-        _ => Err("a voxel payload against a plan whose voxel element is neither bf16 nor f32"),
     }
 }
 
@@ -1100,6 +1090,7 @@ where
                 B::KIND
             )));
         }
+        engine::load::refuse_f16_compute(B::KIND, &request.trace)?;
         let LoadRequest {
             trace,
             checkpoint,
@@ -1190,6 +1181,11 @@ where
         let (max_lanes, max_tokens) = (shell.budget().max_lanes, shell.budget().max_tokens);
         let max_readouts = u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
             .unwrap_or(u32::MAX);
+        let max_plane_readouts = u32::try_from(poem_compiler::arena::plane_readouts(
+            shell.trace(),
+            shell.budget(),
+        ))
+        .unwrap_or(u32::MAX);
         shell
             .seat_disk_kv(
                 disk_kv_budget,
@@ -1271,7 +1267,7 @@ where
                 max_lanes,
                 max_tokens,
                 max_page_refs: paging.pages_per_slot.saturating_mul(max_lanes),
-                max_context: paging.context(),
+                max_context: paging.admits(budgets.max_context),
                 // Where the platform states a bound on one submission, a
                 // prompt is cut to the widest laid rung whose step at the
                 // context is admitted under it (`crate::submit`).
@@ -1281,6 +1277,7 @@ where
                     .unwrap_or(0),
                 prefill_lanes: 0,
                 max_readouts,
+                max_plane_readouts,
                 // A fire's staged rs table holds as many carried tokens as
                 // its widest bucket's rows, every lane's summed, a decode
                 // lane's included (`inputs::rs_carry_ints`).
@@ -1293,7 +1290,6 @@ where
                 max_images: shell.patch_limits().0,
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
-                max_voxel_rows: shell.voxel_limits().1,
                 mask_bits: 0,
             },
             has_lora: true,
@@ -1313,6 +1309,7 @@ where
             // record a snapshot in pieces (CONTRACT-BC 16).
             rs_snapshots: shell.rs_snapshots(),
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             facts: shell.trace().facts.clone(),
@@ -1348,6 +1345,8 @@ where
             },
             // A beam group's page list (`beam_list`), read at a search's finish.
             host_ops: engine::HostOps { beam_list: true },
+            // Each ring is laid at its own size.
+            ring_cells: None,
             mixed_lanes: engine::MixedLanes::Any,
             frames_in_flight: engine::stated_frames(shell.frames_in_flight())?,
             steps: engine::StatedSteps::default(),
@@ -2260,22 +2259,29 @@ impl<B: Host> Gpu<B> {
                 })?);
             }
         }
-        let voxel_element = self.loaded()?.voxel_element();
-        if !submission.voxels.is_empty() && voxel_element.is_none() {
+        if !submission.voxels.is_empty() && !self.loaded()?.seats_voxels() {
             return Err(Error::Invalid(
                 "this step submits VAE clips and the loaded plan states no voxel row".into(),
             ));
         }
+        // Each row's payload at the element of the input it names; a
+        // channel-fed row carries none.
+        let loaded = self.loaded()?;
         let voxel_payloads = submission
             .voxels
             .iter()
             .map(|row| {
-                voxel_bytes(&row.payload, voxel_element.unwrap_or(poem_ir::Dtype::Bf16)).map_err(
-                    |why| Error::Unsupported {
-                        verb: why,
-                        engine: B::KIND,
-                    },
+                if row.payload.is_empty() {
+                    return Ok(Vec::new());
+                }
+                poem_exec::feeds::voxel_payload(
+                    loaded.voxel_inputs(),
+                    row.input,
+                    &row.payload,
+                    row.voxels(),
                 )
+                .map(|(_, bytes)| bytes)
+                .map_err(|why| Error::Invalid(format!("lane {}: {why}", row.lane)))
             })
             .collect::<EngineResult<Vec<_>>>()?;
         let clips: Vec<Clips<'_>> = submission
@@ -2286,6 +2292,7 @@ impl<B: Host> Gpu<B> {
                 lane: row.lane,
                 boxes: &row.clips,
                 payload,
+                input: row.input,
             })
             .collect();
 
@@ -2301,6 +2308,8 @@ impl<B: Host> Gpu<B> {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                runs: &row.runs,
+                places: &row.places,
             })
             .collect();
 

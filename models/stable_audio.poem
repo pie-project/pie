@@ -1,17 +1,24 @@
 # Stable Audio Open as a program: `model(size)` is the model of the size
 # `size` names (`SIZES`). A continuous-latent DiT with Fourier timing
-# conditioners and cross-attention over a text encoder's context, and the
-# Oobleck stereo VAE, each its own reading. The DiT layers' projections state
-# no dtype: the deployment's precisions hold them.
+# conditioners and cross-attention over T5-base's rows of the prompt, and
+# the Oobleck stereo VAE, each its own reading: `text` (T5), `denoise` (the
+# DiT, its lanes the streams `dit_backbone` names), `vae.encode`,
+# `vae.decode` and `schedule`. Its meta states its latent (64 channels a
+# frame of 2048 samples), the waveform it decodes to (44.1 kHz stereo), its
+# v-objective schedule and the release's sampling defaults. The DiT layers'
+# and T5's projections state no dtype: the deployment's precisions hold
+# them.
 
 load("./lib/elemwise.poem", "residual_add", _snake = "snake")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/audio_schedules.poem", "exponential_sigmas")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
+load("./lib/text_encoders.poem", "t5_encoder")
+load("./lib/text_tokenizers.poem", "T5_TOKENIZER")
 
 # Submodules: SnakeBeta activation, Oobleck residual unit, Oobleck stereo VAE
-# encoder & decoder (Voxel), Fourier timing conditioners, and DiT transformer
+# encoder & decoder (Voxel), Fourier number conditioners, and DiT transformer
 # with partial RoPE self-attention and GQA cross-attention (Token).
 
 def snake_beta(ch):
@@ -74,7 +81,7 @@ def oobleck_encoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch)
+        x = arm.input("audio", dtype.bf16, "voxel", c.audio_ch, rows = most(c.sample_size))
         x = s.first(x, grid, k7)[0]
         for blk in s.blocks:
             x, grid = blk(x, grid)
@@ -85,15 +92,19 @@ def oobleck_encoder(c):
     return module(s, forward)
 
 def oobleck_dec_block(c_in, c_out, stride, dilations):
-    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    # The transposed convolution (kernel `2 * stride`, `ceil(stride / 2)`
+    # cropped off each end) as its polyphase form: a 3-tap convolution to
+    # `stride * c_out` channels, phase `r` of frame `q` reading frames
+    # `q - 1 .. q + 1`, that a pixel shuffle spreads.
+    k3_up = conv([3, 1, 1], [1, 1, 1], [1, 0, 0])
     s = struct(
         snake = snake_beta(c_in),
-        up = conv3d(c_in, stride * c_out, 2, dtype.bf16, bias = dtype.f32),
+        up = conv3d(c_in, stride * c_out, 3, dtype.bf16, bias = dtype.f32),
         units = [oobleck_res_unit(c_out, d) for d in dilations],
     )
 
     def forward(s, x, grid):
-        x = s.up(s.snake(x), grid, k2_up)[0]
+        x = s.up(s.snake(x), grid, k3_up)[0]
         x, grid = ops.conv.pixel_shuffle(x, grid, [stride, 1, 1])
         for u in s.units:
             x = u(x, grid)
@@ -114,7 +125,7 @@ def oobleck_decoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("latent", dtype.bf16, "voxel", c.latent_dim)
+        x = arm.input("latents", dtype.bf16, "voxel", c.latent_dim, rows = most(c.sample_size // c.hop))
         x = s.first(x, grid, k7)[0]
         for blk in s.blocks:
             x, grid = blk(x, grid)
@@ -124,14 +135,18 @@ def oobleck_decoder(c):
 
     return module(s, forward)
 
-def number_embedder(fourier_dim, cond_dim):
+def number_embedder(fourier_dim, cond_dim, max_value):
+    """A number's embedding (the release's `NumberConditioner`): clamped to
+    `[0, max_value]` and scaled to `[0, 1]`, then `[x, sin(2 pi x w), cos(2
+    pi x w)]` projected."""
     s = struct(
         freqs = weight([fourier_dim], dtype.f32),
         proj = linear(2 * fourier_dim + 1, cond_dim, dtype.bf16, bias = True),
     )
 
     def forward(s, x):
-        # x is [lanes, 1] f32 scalar; build [x, sin(2*pi*x*w), cos(2*pi*x*w)].
+        # x is one f32 number a row.
+        x = x.max(0.0).min(max_value) * (1.0 / max_value)
         ang = ((iota_like(x, fourier_dim) * 0.0 + x) * s.freqs) * 6.283185307179586
         feat = ops.gather.concat_cols([x, ang.sin(), ang.cos()]).cast(dtype.bf16)
         return s.proj(feat)
@@ -156,36 +171,36 @@ def dit_layer(c, dt):
         ff2 = linear(c.ffn, dim, dt, bias = True),
     )
 
-    def forward(s, x, ctx, positions, lat_g, ctx_g):
+    def forward(s, x, ctx, positions, self_g, kv_g):
         qkv = s.self_qkv(s.pre_norm(x))
         q, rest = ops.gather.split_cols(qkv, dim)
         k, v = ops.gather.split_cols(rest, dim)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
         so = ops.attn.ragged(
-            ops.gather.pack_rows(q, lat_g.perm),
-            ops.gather.pack_rows(k, lat_g.perm),
-            ops.gather.pack_rows(v, lat_g.perm),
-            lat_g.csr,
-            lat_g.csr,
+            ops.gather.pack_rows(q, self_g.perm),
+            ops.gather.pack_rows(k, self_g.perm),
+            ops.gather.pack_rows(v, self_g.perm),
+            self_g.csr,
+            self_g.csr,
             hd,
             sm_scale,
             group_block_diagonal(),
         )
-        x = residual_add(s.self_out(ops.gather.unpack_rows(so, lat_g.perm)), x)
+        x = residual_add(s.self_out(ops.gather.unpack_rows(so, self_g.perm)), x)
 
         cq = s.cross_q(s.cross_norm(x))
         ck, cv = ops.gather.split_cols(s.cross_kv(ctx), kv_w)
         co = ops.attn.ragged(
-            ops.gather.pack_rows(cq, lat_g.perm),
-            ops.gather.pack_rows(ck, ctx_g.perm),
-            ops.gather.pack_rows(cv, ctx_g.perm),
-            lat_g.csr,
-            ctx_g.csr,
+            ops.gather.pack_rows(cq, self_g.perm),
+            ops.gather.pack_rows(ck, kv_g.perm),
+            ops.gather.pack_rows(cv, kv_g.perm),
+            self_g.csr,
+            kv_g.csr,
             hd,
             sm_scale,
             group_block_diagonal(),
         )
-        x = residual_add(s.cross_out(ops.gather.unpack_rows(co, lat_g.perm)), x)
+        x = residual_add(s.cross_out(ops.gather.unpack_rows(co, self_g.perm)), x)
 
         # Stable Audio GLU splits [value, gate] along channels (gate is the second half).
         up, gate = ops.gather.split_cols(s.ff1(s.ff_norm(x)), c.ffn)
@@ -194,9 +209,18 @@ def dit_layer(c, dt):
     return module(s, forward)
 
 def dit_backbone(c, dt):
+    """The release's DiT over one clip's streams, each a lane of its group:
+    `context`, the prompt's text rows (zero past its tokens) and after them
+    two rows the seconds' embeddings land on, the cross-attention context
+    the release concatenates; `global`, one row at the `timestep`, the
+    token the release prepends to the latents (its seconds' and timestep's
+    embedding, at position 0); and `latents`, the latent frames (positions
+    1 on). Each lane reads the clip's `seconds_start` and `seconds_total`.
+    The latents and the global row attend each other and cross-attend the
+    context. It reads out the latents' `velocity`."""
     s = struct(
-        sec_start = number_embedder(c.fourier_dim, c.cond_dim),
-        sec_total = number_embedder(c.fourier_dim, c.cond_dim),
+        sec_start = number_embedder(c.fourier_dim, c.cond_dim, c.seconds_max),
+        sec_total = number_embedder(c.fourier_dim, c.cond_dim, c.seconds_max),
         t_freqs = weight([c.fourier_dim], dtype.f32),
         t_fc1 = linear(2 * c.fourier_dim, c.dim, dtype.bf16, bias = True),
         t_fc2 = linear(c.dim, c.dim, dtype.bf16, bias = True),
@@ -212,32 +236,48 @@ def dit_backbone(c, dt):
     )
 
     def forward(s, arm):
-        is_ctx = fact.switch("stream", "context")
-        ctx_arm, lat_arm = arm.on(is_ctx), arm.on(~is_ctx)
-        ctx_g = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
-        lat_g = struct(perm = lat_arm.row_permutation(), csr = lat_arm.group_indptr())
-        lanes = lat_arm.request_of_token()
-        positions = lat_arm.positions()
+        # `latents` is the stream no fact names: a lane of another reading,
+        # which names no stream, is of it.
+        is_ctx, is_global = fact.switch("stream", "context"), fact.switch("stream", "global")
+        ctx_arm, self_arm = arm.on(is_ctx), arm.on(~is_ctx)
+        glob, lat = self_arm.on(is_global), self_arm.on(~is_global)
+        self_g = struct(perm = self_arm.row_permutation(), csr = self_arm.group_indptr())
+        kv_g = struct(perm = ctx_arm.row_permutation(), csr = ctx_arm.group_indptr())
 
-        t = lat_arm.input("t", dtype.f32, "lane", 1)
+        # The clip's seconds, embedded a lane, and laid on the rows of `on`.
+        lanes = arm.request_of_token()
+        s0 = s.sec_start(arm.input("seconds_start", dtype.f32, "lane", 1))
+        s1 = s.sec_total(arm.input("seconds_total", dtype.f32, "lane", 1))
+        rows = lambda e, on: ops.gather.rows(on(e), on(lanes)).cast(dtype.f32)
+
+        # The global row: the seconds' embeddings side by side, projected,
+        # plus the timestep's.
+        on_glob = lambda v: v.on(~is_ctx).on(is_global)
+        secs = ops.gather.concat_cols([rows(s0, on_glob), rows(s1, on_glob)]).cast(dtype.bf16)
+        gemb = s.global_fc2(ops.elemwise.silu(s.global_fc1(secs)))
+        t = glob.input("timestep", dtype.f32, "row", 1)
         ang = ((iota_like(t, c.fourier_dim) * 0.0 + t) * s.t_freqs) * 6.283185307179586
         t_feat = ops.gather.concat_cols([ang.cos(), ang.sin()]).cast(dtype.bf16)
         temb = s.t_fc2(ops.elemwise.silu(s.t_fc1(t_feat)))
+        global_row = residual_add(gemb, temb)
 
-        s0 = s.sec_start(lat_arm.input("seconds_start", dtype.f32, "lane", 1))
-        s1 = s.sec_total(lat_arm.input("seconds_total", dtype.f32, "lane", 1))
-        gemb = s.global_fc2(ops.elemwise.silu(s.global_fc1(ops.gather.concat_cols([s0, s1]))))
-        global_cond = ops.gather.rows(residual_add(gemb, temb), lanes)
+        # The context: the text rows, then seconds_start's and seconds_total's.
+        on_ctx = lambda v: v.on(is_ctx)
+        text = ctx_arm.input("context", dtype.bf16, "row", c.cond_dim, rows = c.prompt_tokens + 2)
+        at = ctx_arm.positions().cast(dtype.f32)
+        is_s0 = ops.gather.reshape(at.eq(float(c.prompt_tokens)), [1])
+        is_s1 = ops.gather.reshape(at.eq(float(c.prompt_tokens + 1)), [1])
+        kv_raw = is_s0.select(rows(s0, on_ctx), is_s1.select(rows(s1, on_ctx), text.cast(dtype.f32)))
+        ctx = s.cond_fc2(ops.elemwise.silu(s.cond_fc1(kv_raw.cast(dtype.bf16))))
 
-        ctx_raw = ctx_arm.input("context", dtype.bf16, "row", c.cond_dim)
-        ctx = s.cond_fc2(ops.elemwise.silu(s.cond_fc1(ctx_raw)))
-
-        z = lat_arm.input("latent", dtype.bf16, "row", c.latent_dim)
+        z = lat.input("latents", dtype.bf16, "row", c.latent_dim)
         z_res = residual_add(s.pre_conv(z), z)
-        x = residual_add(s.project_in(z_res), global_cond)
+        x = merge([global_row, s.project_in(z_res)])
+        shifted = lambda sub, by: (sub.positions().cast(dtype.f32) + by).cast(dtype.i32)
+        positions = merge([shifted(glob, 0.0), shifted(lat, 1.0)])
         for layer in s.layers:
-            x = layer(x, ctx, positions, lat_g, ctx_g)
-        out = s.project_out(x)
+            x = layer(x, ctx, positions, self_g, kv_g)
+        out = s.project_out(x.on(~is_global))
         out = residual_add(s.post_conv(out), out)
         output("velocity", out)
 
@@ -249,22 +289,54 @@ def stable_audio(c):
     # rows are kept at its kv dtype.
     dt = None
     s = struct(
+        te = t5_encoder(c.t5_vocab, c.cond_dim, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.prompt_tokens, c.t5_eps, gated = False),
         vae_enc = oobleck_encoder(c),
         vae_dec = oobleck_decoder(c),
         dit = dit_backbone(c, dt),
+        tokenizer = T5_TOKENIZER,
     )
 
     def forward(s, inputs):
-        switch("reading", ["dit", "vae.encode", "vae.decode", "schedule"])
-        switch("stream", ["tokens", "context"])
+        switch("reading", ["text", "denoise", "vae.encode", "vae.decode", "schedule"])
+        switch("stream", ["latents", "context", "global"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # The release scheduler's exponential sigmas, 256 wide.
         exponential_sigmas(reading("schedule"), 256, c.sigma_min, c.sigma_max)
-        s.dit(reading("dit"))
+        s.te(reading("text"))
+        s.dit(reading("denoise"))
         s.vae_enc(reading("vae.encode"))
         s.vae_dec(reading("vae.decode"))
 
-    return program(s, forward)
+    # Its latent is the VAE's frames over time, each `c.hop` samples of
+    # `c.audio_ch` channels at `c.sample_rate`; its DiT is the release's
+    # v-objective over k-diffusion's sigmas (`sigma_data` 1).
+    return program(
+        s,
+        forward,
+        meta = published(c, {
+            "latent": {
+                "channels": c.latent_dim,
+                "spatial_compression": 1,
+                "temporal_compression": c.hop,
+                "first_frames": c.hop,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "cfg",
+            },
+            "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch},
+            # The release's T5 tokenizer cuts a prompt at 128 tokens and pads
+            # it there (diffusers@64e6f041 pipelines/stable_audio/
+            # pipeline_stable_audio.py:147-152), masks the pads in its encoder
+            # (:173-177) and zeroes their rows (:241-243), which its `context`
+            # rows read as zeros: no pad token's row.
+            "text": {"max_tokens": c.prompt_tokens, "cut": "end", "pad": "none"},
+            "schedule": {"kind": "v", "shift": 1.0, "train_steps": 1, "sigma_data": 1.0},
+            # The release pipeline's defaults: 100 steps at guidance 7. Its
+            # scheduler is DPM-Solver++ 3M SDE; this samples the deterministic
+            # 2M over the same sigmas.
+            "sampling": {"steps": 100, "guidance": 7.0, "solver": "dpmpp_2m"},
+        }),
+    )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -272,7 +344,6 @@ SIZES = {
     # latent DiT and the Oobleck stereo VAE, 44.1 kHz.
     "open_1p0": struct(
         layers = 24,
-        vocab = 32128,
         dim = 1536,
         heads = 24,
         kv_heads = 12,
@@ -283,8 +354,24 @@ SIZES = {
         latent_dim = 64,
         fourier_dim = 128,
         theta = 10000.0,
-        eps = 1e-6,
+        eps = 1e-5,
+        # The text encoder, T5-base's (v1.0), and the rows of a prompt.
+        t5_vocab = 32128,
+        t5_heads = 12,
+        t5_head_dim = 64,
+        t5_inter = 3072,
+        t5_layers = 12,
+        t5_buckets = 32,
+        t5_eps = 1e-6,
+        prompt_tokens = 128,
+        # The seconds conditioners' range: `[0, 512]`.
+        seconds_max = 512.0,
         audio_ch = 2,
+        sample_rate = 44100,
+        hop = 2048,
+        # The clip it was trained on and serves at most, in samples (its
+        # release's `model_config.json`: `"sample_size": 2097152`, 47.5 s).
+        sample_size = 2097152,
         vae_channels = [128, 128, 256, 512, 1024, 2048],
         vae_strides = [2, 4, 4, 8, 8],
         vae_dilations = [1, 3, 9],
@@ -293,11 +380,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"open_1p0": "plain"}
+
 def config(size = "open_1p0", **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Stable Audio Open", SIZES, size, overrides = overrides)
+    return sized("Stable Audio Open", SIZES, size, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "open_1p0", **overrides):
     """Stable Audio Open of the size `size` names (`SIZES`)."""

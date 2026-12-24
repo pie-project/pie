@@ -18,7 +18,8 @@
 
 /// One lane's inputs to its composed table.
 pub struct RingLane<'a> {
-    /// The ring pages of the record the lane writes: (page id, address).
+    /// The ring pages of the record the lane writes: (page id, address),
+    /// [`UNMAPPED`] those of a piece it does not hold.
     pub ring: &'a [(i32, u64)],
     /// The lane's window-buffer slots from `base`: (page id, address).
     pub buffer: &'a [(i32, u64)],
@@ -72,6 +73,27 @@ pub struct Composed {
     /// earlier fire folded without a slot (its own rows past its ring): (slot
     /// address, ring page address, first row in the page, rows).
     pub refills: Vec<(u64, u64, u32, u32)>,
+}
+
+/// A ring page whose piece the record does not hold: its rows have not
+/// reached it, and the piece named in its place is the record's first.
+pub const UNMAPPED: (i32, u64) = (-1, 0);
+
+/// Page `n`'s ring page of `rings`: refused where its piece is not mapped,
+/// for the first piece's rows lie where it would be read and written.
+fn ring_page(rings: &[(i32, u64)], n: u32) -> crate::error::Result<(i32, u64)> {
+    let at = n as usize % rings.len();
+    match rings[at] {
+        UNMAPPED => Err(crate::error::Fault::program(
+            "serve::ring",
+            format!(
+                "page {n} of a windowed lane lies on ring page {at} of {}, in a piece its \
+                 record does not hold",
+                rings.len()
+            ),
+        )),
+        page => Ok(page),
+    }
 }
 
 /// The widest window's rows below `row` the fire's first row reads from:
@@ -152,21 +174,21 @@ pub fn compose(
         ));
     }
     for n in 0..pages {
-        let ring = lane.ring[(n % ring_pages) as usize];
+        let ring = || ring_page(lane.ring, n);
         // A page of the fire's own rows with no buffer slot: on the ring
         // where the lane writes it alone, else an own-row page, filled
         // first with the folded rows below the fire it holds.
         let mut own_page = |out: &mut Composed, sources: &mut Vec<Source>| {
             if direct {
                 out.direct += 1;
-                out.table.push(ring.0);
+                out.table.push(ring()?.0);
                 sources.push(Source::Ring);
                 return Ok(());
             }
             let (id, at) = own()?;
             out.own += 1;
             if n * page < lane.have {
-                out.fills.push((at, ring.1));
+                out.fills.push((at, ring()?.1));
             }
             out.table.push(id);
             sources.push(Source::At(at));
@@ -184,7 +206,7 @@ pub fn compose(
             out.table.push(null);
             sources.push(Source::Ring);
         } else if n < base_page && (n + 1) * page <= lane.have {
-            out.table.push(ring.0);
+            out.table.push(ring()?.0);
             sources.push(Source::Ring);
         } else if n < base_page {
             own_page(&mut out, &mut sources)?;
@@ -207,12 +229,8 @@ pub fn compose(
         let stop = ((n + 1) * page).min(held);
         if n >= base_page {
             let slot = lane.buffer[(n - base_page) as usize];
-            out.refills.push((
-                slot.1,
-                lane.ring[(n % ring_pages) as usize].1,
-                row % page,
-                stop - row,
-            ));
+            out.refills
+                .push((slot.1, ring_page(lane.ring, n)?.1, row % page, stop - row));
         }
         row = stop;
     }
@@ -236,9 +254,9 @@ pub fn compose(
             let stop = ((n + 1) * page).min(to);
             let from = match sources[n as usize] {
                 Source::At(from) => from,
-                Source::Ring => lane.ring[(n % ring_pages) as usize].1,
+                Source::Ring => ring_page(lane.ring, n)?.1,
             };
-            let dst = rings[(n % ring_pages) as usize].1;
+            let dst = ring_page(rings, n)?.1;
             out.snaps.push((dst, from, row % page, stop - row));
             row = stop;
         }
@@ -253,7 +271,7 @@ pub fn compose(
         let n = row / page;
         let stop = ((n + 1) * page).min(to);
         if let Source::At(at) = sources[n as usize] {
-            let ring = lane.ring[(n % ring_pages) as usize];
+            let ring = ring_page(lane.ring, n)?;
             if out
                 .table
                 .iter()
@@ -386,6 +404,28 @@ mod tests {
         // Rows [21, 41): pages 1 and 2 read; page 0 null.
         assert_eq!(c.table, vec![0, 101, 102]);
         assert!(c.fills.is_empty() && c.folds.is_empty());
+    }
+
+    #[test]
+    fn a_page_on_a_ring_piece_not_held_is_refused() {
+        // Three ring pages, the record's rows having reached two.
+        let mut ring = ring(3);
+        ring[2] = UNMAPPED;
+        let lane = |rows| RingLane {
+            ring: &ring,
+            buffer: &[],
+            base: 0,
+            have: 0,
+            rows,
+            folded: 0,
+            fold: rows,
+            alone: true,
+            snapshots: &[],
+        };
+        let mut own = || panic!("no own page");
+        assert!(compose(&lane(32), 16, 20, 0, &mut own).is_ok());
+        let why = compose(&lane(33), 16, 20, 0, &mut own).unwrap_err();
+        assert!(why.to_string().contains("ring page 2 of 3"), "{why}");
     }
 
     #[test]

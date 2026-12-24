@@ -2,35 +2,9 @@
 #include <metal_stdlib>
 using namespace metal;
 
-constexpr constant int kMaskNone = 0;
-constexpr constant int kMaskBias = 1;
-constexpr constant int kMaskCustom = 2;
+#include "ragged_span.h"
+
 constexpr constant int kDense = 3;
-
-// Segment s keeps (qi, ki), each within the segment, where bit qi * kv_len + ki of its
-// bits, from byte mask_indptr[s], is set.
-inline bool custom_keeps(const device uchar* bits, const device int* mask_indptr, int s,
-                         int qi, int ki, int kv_len) {
-  const ulong cell = ulong(qi) * ulong(kv_len) + ulong(ki);
-  return ((bits[size_t(mask_indptr[s]) + size_t(cell >> 3)] >> uint(cell & 7ul)) & 1u) != 0u;
-}
-
-inline int segment_of(const device int* indptr, int segments, int row) {
-  const int first = indptr[0];
-  const int total = indptr[segments];
-  if (row < first || row >= total) return -1;
-  int lo = 0;
-  int hi = segments - 1;
-  while (lo < hi) {
-    const int mid = (lo + hi + 1) >> 1;
-    if (indptr[mid] <= row) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return lo;
-}
 
 template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
 [[kernel]] void ragged_scalar(
@@ -84,6 +58,8 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS, int MASK>
 
   device T* out =
       o + (size_t(row) * size_t(num_q_heads) + size_t(head)) * size_t(head_dim);
+  // A row of no segment is another lane's, whose memory this may be.
+  if (segment < 0) return;
   if (end <= begin) {
 
     for (int d = tid; d < head_dim; d += THREADS) {
@@ -392,7 +368,8 @@ template <typename T, int D, int KT, int MASK>
     sub = sub_hi;
   }
 
-  if (!live) return;
+  // A row of no segment is another lane's, whose memory this may be.
+  if (my_segment < 0) return;
 
   device T* op = o + (size_t(my_row) * size_t(n_q_heads) + size_t(q_head)) * size_t(width);
   for (int n = 0; n < DF; n++) {

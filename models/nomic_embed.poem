@@ -15,7 +15,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "swiglu")
 load("./lib/pool.poem", "pooled_embedding")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "sized", "published")
 
 # BERT's uncased WordPiece (Nomic Embed's): 30522 ids, its five specials.
 BERT_TOKENIZER = tokenizer.wordpiece(
@@ -147,10 +147,18 @@ def nomic_embed(c):
     def precisions(target):
         return {"table": compute(target)}
 
+    # The context it serves, where it has a table: the rows of its learned position table, which
+    # are the tokens its release reads (its specials among them). Its
+    # config's `max_position_embeddings` counts the offset's rows past them
+    # too (`pos_offset`: XLM-R's and MPNet's positions start at the padding
+    # id plus one, `create_position_ids_from_input_ids`), and read as a
+    # context it held tokens its table has no row for.
+    meta = published(c) if c.rotary else dict(published(c), context = pos_len)
     return program(
         s,
         forward,
         precisions = precisions,
+        meta = meta,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -225,11 +233,15 @@ SIZES = {
     ),
 }
 
+# The chat format each size's release writes its prompts in, by its name
+# among the chat formats; the model publishes it in its meta.
+FORMATS = {"gte_multilingual_base": "gte", "snowflake_arctic_embed_l_v2p0": "arctic_v2", "text_v1p5": "nomic_v1p5"}
+
 def config(size = "text_v1p5", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("The Nomic-style embedder", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("The Nomic-style embedder", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size))
 
 def model(size = "text_v1p5", layers = None, kv_dtype = None, **overrides):
     """The Nomic-style embedder of the size `size` names (`SIZES`), `layers` deep where it

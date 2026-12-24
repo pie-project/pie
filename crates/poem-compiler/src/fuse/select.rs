@@ -15,7 +15,7 @@ use std::sync::Arc;
 use poem::pattern::Template;
 use poem_ir::{
     Binding, BindingId, BoundAttr, BoundCall, CacheRow, Def, KernelSpec, KernelStage, LayoutReq,
-    Operands, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
+    Operands, PatternAlt, PatternSpec, Realization, RealizeGuard, TensorReq, Trace, ValueId,
 };
 
 use super::Match;
@@ -92,6 +92,26 @@ impl CompiledCatalog {
     #[must_use]
     pub fn filtered(&self, keep: impl FnMut(&KernelSpec) -> bool) -> Self {
         self.keeping(keep)
+    }
+
+    /// This catalog without the alternatives `keep` fails.
+    #[must_use]
+    pub fn with_alts(mut self, mut keep: impl FnMut(&KernelSpec, &PatternAlt) -> bool) -> Self {
+        let mut at = Vec::with_capacity(self.alts.len());
+        let mut alts = Vec::with_capacity(self.alts.len());
+        for alt in std::mem::take(&mut self.alts) {
+            let pattern = &self.patterns[alt.pat_idx].alts[usize::from(alt.alt_idx)];
+            let kept = keep(&self.specs[alt.spec_idx], pattern);
+            at.push(kept.then_some(alts.len()));
+            if kept {
+                alts.push(alt);
+            }
+        }
+        for ids in self.by_anchor.values_mut() {
+            *ids = ids.iter().filter_map(|&id| at[id]).collect();
+        }
+        self.alts = alts;
+        self
     }
 
     /// The catalog [`CompiledCatalog::compile`] makes of the specs `keep`
@@ -876,6 +896,48 @@ optim(
             assert_eq!(node.guard, g, "node {n}");
         }
         assert!(!g.holds(1) && g.holds(0));
+    }
+
+    /// `y + x` over bf16 rows, the sum written at `out`.
+    /// `x + y` of x at `.0`, y at bf16, summed into `.1`.
+    struct ResidualAddModel(Dtype, Dtype);
+
+    impl ForwardHybrid for ResidualAddModel {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let x = inputs.input("x", self.0, poem_ir::InputAxis::Row, 64, None);
+            let y_in = inputs.input("y", Dtype::Bf16, poem_ir::InputAxis::Row, 64, None);
+            let y = ops::elemwise::copy(&y_in);
+            let (xf, yf) = (
+                ops::elemwise::cast(&x, Dtype::F32),
+                ops::elemwise::cast(&y, Dtype::F32),
+            );
+            let sum = ops::elemwise::cast(&ops::elemwise::add(&yf, &xf), self.1);
+            poem::output("sum", &sum, None);
+        }
+    }
+
+    #[test]
+    fn a_pack_binds_the_dtypes_its_template_states() {
+        let symbols = |x, out| {
+            let trace = trace_hybrid("star_e2e", &ResidualAddModel(x, out), Platform::Cuda);
+            let fused = annotate_specs(trace, &residual_norm_catalog(), &BTreeMap::new());
+            fused
+                .covers
+                .iter()
+                .flat_map(|c| &c.candidates)
+                .filter_map(|c| c.call.as_ref().map(|call| call.symbol.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(symbols(Dtype::Bf16, Dtype::Bf16), ["fused.residual_add"]);
+        // bf16 + bf16 into an F32 sum: the kernel would write bf16 rows.
+        assert!(symbols(Dtype::Bf16, Dtype::F32).is_empty());
+        // an f32 x beside a bf16 y, both stated at one dtype: the kernel
+        // reads them alike.
+        assert!(symbols(Dtype::F32, Dtype::Bf16).is_empty());
     }
 
     #[test]

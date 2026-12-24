@@ -43,7 +43,7 @@ pub struct Variant {
     pub vision: Option<Vision>,
 }
 
-/// What `args.format` names.
+/// What a model's `format` names.
 const FORMATS: &[(&str, Variant)] = &[
     ("gemma2", Variant::of(Format::Gemma2, false)),
     ("gemma3", Variant::of(Format::Gemma3, false)),
@@ -63,8 +63,8 @@ impl Variant {
 
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut args = Args::of("Gemma", args)?;
+    pub fn stated(model: &Value, args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("Gemma", model, args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
         // A miniature's square, which its pictures are read at.
@@ -381,7 +381,7 @@ mod tests {
     use serde_json::json;
 
     fn variant(format: &str) -> Variant {
-        Variant::of_args(&json!({"format": format})).unwrap()
+        Variant::stated(&json!({ "format": format }), &json!({})).unwrap()
     }
 
     #[test]
@@ -420,8 +420,10 @@ mod tests {
     #[test]
     fn a_thinking_tool_round_is_the_text_the_chat_template_crate_writes() {
         let text = |req: &ChatRequest, v: &str| {
-            let variant =
-                Variant::of_args(&json!({"format": "gemma4", "thought_cue": v == "quiet"}));
+            let variant = Variant::stated(
+                &json!({"format": "gemma4"}),
+                &json!({"thought_cue": v == "quiet"}),
+            );
             let (pieces, inside) = variant.unwrap().write(req, &[]).unwrap();
             (pieces.text(), inside)
         };

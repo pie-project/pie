@@ -36,7 +36,9 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 # Submodules: Qwen3.5-style gated GQA, GDN recurrence, routed MoE with
-# sigmoid-gated shared expert, and 10-codebook MTP audio decoder.
+# sigmoid-gated shared expert, and 10-codebook MTP audio decoder: a tower
+# over the trunk's rows, each layer mixing one code of the next frame into
+# its hidden, the last nine each reading out the next code by a head.
 
 def gated_attn(c):
     hd = c.head_dim
@@ -122,7 +124,7 @@ def decoder_layer(l, c):
 def audio_mtp_layer(c):
     a = c.audio
     hd = c.head_dim
-    qg_w = 2 * c.q_heads * hd
+    q_w = c.q_heads * hd
     kv_w = c.kv_heads * hd
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
@@ -131,22 +133,31 @@ def audio_mtp_layer(c):
         hnorm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         eh_proj = linear(2 * c.hidden, c.hidden, dtype.bf16),
         attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        wqkv = linear(c.hidden, qg_w + 2 * kv_w, dtype.bf16),
+        wqkv = linear(c.hidden, 2 * q_w + 2 * kv_w, dtype.bf16),
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
-        wo = linear(c.q_heads * hd, c.hidden, dtype.bf16),
+        wo = linear(q_w, c.hidden, dtype.bf16),
         kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
         ffn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         ffn = swiglu(c.hidden, a.inter, dtype.bf16),
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
     )
 
-    def forward(s, prev_h, cb_tok, arm, positions):
-        h = s.eh_proj(ops.gather.concat_cols([s.enorm(s.cb_embed(cb_tok)), s.hnorm(prev_h)]))
+    def forward(s, prev_h, code, weight, extra, arm, positions):
+        # The code's embedding where the frame is speech (`weight` 1), none
+        # where it is not (0); the first shared layer adds the frame's other
+        # codes, `extra`.
+        e = ops.gather.embed_weighted(code, weight, s.cb_embed, a.cb_vocab)
+        if extra != None:
+            e = residual_add(e, extra)
+        h = s.eh_proj(ops.gather.concat_cols([s.enorm(e), s.hnorm(prev_h)]))
         x = s.attn_norm(h)
-        qg, k, v = ops.gather.split_qkv(s.wqkv(x), qg_w, kv_w)
-        q, gate = ops.gather.split_q_gate(qg, hd)
+        # The release's rows: every head's query, then every head's gate,
+        # then key and value.
+        q, gate, k, v = ops.gather.split_cols(s.wqkv(x), [q_w, q_w, kv_w, kv_w])
         q, k = s.q_norm(q), s.k_norm(k)
+        # Each head's turned channels are read in halves (the release turns
+        # adjacent pairs; its importer reorders them, q.k unchanged).
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
         pages = arm.kv(s.kv)
         ops.attn.kv_append(k, v, pages, arm.write_page(s.kv), arm.write_offset(s.kv))
@@ -163,20 +174,44 @@ def audio_decoder(c):
         codebook_embeddings = embed(a.codebooks * a.cb_vocab, c.hidden, dtype.bf16),
         shared = [audio_mtp_layer(c) for _ in range(a.shared_layers)],
         mtp = [audio_mtp_layer(c) for _ in range(a.mtp_layers)],
+        heads = [linear(c.hidden, a.cb_vocab, dtype.bf16) for _ in range(a.mtp_layers)],
     )
 
     def forward(s, arm):
+        # A row per trunk row: its final hidden, the next frame's codes each
+        # layer embeds (`next_codes`, a column a layer: the shared layers'
+        # column 0, layer k's of the rest column k), weighted 1 where that
+        # frame is speech and 0 where not, and the codes 2.. of the row's own
+        # frame (their rows of the codebook table), weighted alike.
         h = arm.input("lm_hidden", dtype.bf16, "row", c.hidden)
-        tok = arm.tokens()
+        codes = ops.gather.split_cols(arm.input("next_codes", dtype.i32, "row", a.mtp_layers), [1] * a.mtp_layers)
+        weight = arm.input("code_weight", dtype.f32, "row", 1)
+        extra = ops.gather.embed_weighted(
+            arm.input("frame_codes", dtype.i32, "row", a.codebooks - 2),
+            arm.input("frame_weights", dtype.f32, "row", a.codebooks - 2),
+            s.codebook_embeddings,
+            a.codebooks * a.cb_vocab,
+        )
         positions = arm.positions()
-        h = residual_add(h, s.codebook_embeddings(tok))
-        for layer in s.shared:
-            h = layer(h, tok, arm, positions)
+        for i, layer in enumerate(s.shared):
+            h = layer(h, codes[0], weight, extra if i == 0 else None, arm, positions)
         for i, layer in enumerate(s.mtp):
-            h = layer(h, tok, arm, positions)
-            output("cb{}_logits".format(i + 1), ops.linear.lm_head(ops.gather.rows(h, arm.readout_rows()), layer.cb_embed))
+            h = layer(h, codes[i], weight, None, arm, positions)
+            output("cb{}_logits".format(i + 1), s.heads[i](ops.gather.rows(h, arm.readout_rows())))
 
     return module(s, forward)
+
+def backbone_in(ad, c, arm, y):
+    """The trunk's input rows `y` (its token embeddings) over a speech
+    frame: scaled by `embed_scale`, plus the frame's second code's row of
+    the codebook table (`codes`, its offset in), weighted `code_weights`
+    (`1/sqrt(2)` each for a speech frame; 1 and 0 for text)."""
+    a = c.audio
+    scale = arm.input("embed_scale", dtype.f32, "row", 1)
+    code = arm.input("codes", dtype.i32, "row", 1)
+    weight = arm.input("code_weights", dtype.f32, "row", 1)
+    y = (y.cast(dtype.f32) * scale).cast(y.dtype)
+    return residual_add(y, ops.gather.embed_weighted(code, weight, ad.codebook_embeddings, a.codebooks * a.cb_vocab))
 
 def fish_drama3(c):
     """The Fish Drama-3 model of dimensions `c`."""
@@ -198,6 +233,8 @@ def fish_drama3(c):
         else:
             lm_in = inputs
         y = s.embed(lm_in.tokens())
+        if s.audio_dec != None:
+            y = backbone_in(s.audio_dec, c, lm_in, y)
         positions = lm_in.positions()
         for layer in s.layers:
             y = layer(y, lm_in, positions)

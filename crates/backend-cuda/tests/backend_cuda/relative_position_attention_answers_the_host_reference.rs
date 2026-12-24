@@ -190,7 +190,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
             b.read_own(&w)
                 .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
         }
-        b.build()
+        b.build().expect("the contract builds")
     };
     drop(source);
 
@@ -219,6 +219,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
         lane: l,
         clips: &boxes[l as usize],
         payload: &payloads[l as usize],
+        input: 0,
     });
     let answered = shell
         .fire_voxels(&lanes, &clips)
@@ -307,4 +308,74 @@ fn relative_position_attention_answers_the_host_reference() {
         // both round the output to bf16: a unit in its last place
         assert!(worst <= 2e-3, "case {i}: max |err| {worst}");
     }
+}
+
+/// The voxel rows a load of `case` derives (`VoxelLadder` at 0 rows) when
+/// the card allows it `allowed` bytes.
+fn derived_rows(case: &Case, allowed: u64) -> u32 {
+    let dir = std::env::temp_dir().join(format!(
+        "pie-rel-pos-rung-{}-{}",
+        std::process::id(),
+        case.chunks.is_some()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let container = dir.join("rel_pos.zt");
+    write_checkpoint(&container, case, &draws(case, 1));
+    let trace = trace_hybrid("rel-pos", &RelPos(case), Platform::Cuda);
+    let source = ztensor::Source::open(&container).expect("the container opens");
+    let contract = {
+        let mut b = poem::import::Builder::new(&source, 1, Platform::Cuda);
+        let (c, h, hd) = (case.width() as u64, case.heads as u64, case.head_dim as u64);
+        for w in [
+            Weight::sym("rel_k", [c, c], Dtype::Bf16),
+            Weight::sym("bias_u", [h, hd], Dtype::F32),
+            Weight::sym("bias_v", [h, hd], Dtype::F32),
+        ] {
+            b.read_own(&w)
+                .unwrap_or_else(|why| panic!("`{}`: {why}", w.name));
+        }
+        b.build().expect("the contract builds")
+    };
+    drop(source);
+    let shell = Shell::load(Boot {
+        voxels: Some(VoxelLadder::new(0, 4)),
+        allowance: engine::Allowance {
+            budget: Some(allowed),
+        },
+        ..crate::common::boot(trace, &contract, &container, Budget::new(4, 16), 64, 4)
+    })
+    .expect("the attention loads");
+    let (_, rows) = shell.voxel_limits();
+    drop(shell);
+    let _ = std::fs::remove_dir_all(&dir);
+    rows
+}
+
+/// A whole-clip relative-position attention states two `[2·rows − 1, C]`
+/// f32 tables of scratch, more than its rows take of the arena; by chunks
+/// they span the window alone. Under one allowance, the whole-clip load's
+/// derived voxel rung is cut to what its tables leave room for, so it is
+/// the smaller of the two, though their arenas are alike.
+#[test]
+fn a_derived_voxel_rung_leaves_room_for_the_tables_its_attention_states() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let case = |chunks| Case {
+        heads: 8,
+        head_dim: 128,
+        clips: [37, 150],
+        chunks,
+    };
+    let allowed = 6 << 30;
+    let whole = derived_rows(&case(None), allowed);
+    let chunked = derived_rows(&case(Some((4, 14))), allowed);
+    eprintln!("derived voxel rows: whole clip {whole}, by chunks {chunked}");
+    assert!(whole > 0, "the whole-clip load seats a voxel rung");
+    assert!(
+        whole * 3 < chunked * 2,
+        "the whole-clip rung ({whole} rows) leaves no room for its tables beside \
+         the chunked one's ({chunked} rows)"
+    );
 }

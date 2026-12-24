@@ -105,6 +105,8 @@ pub struct PagedOpts<'a> {
     pub ahead: Option<u32>,
     /// Bounds each row's keys below.
     pub floor: Option<&'a Value>,
+    /// Each row's last key where past its own: a causal row reads on to it.
+    pub ceiling: Option<&'a Value>,
     /// Block selection, `ratio` keys a block, one run per kv head where
     /// `per_head`.
     pub selection: Option<&'a Value>,
@@ -126,6 +128,7 @@ impl Default for PagedOpts<'_> {
             causal: true,
             ahead: None,
             floor: None,
+            ceiling: None,
             selection: None,
             ratio: None,
             per_head: false,
@@ -154,6 +157,7 @@ pub fn paged(
         causal,
         ahead,
         floor,
+        ceiling,
         selection,
         ratio,
         per_head,
@@ -161,6 +165,10 @@ pub fn paged(
         extent,
         log_scaling,
     } = opts;
+    anyhow::ensure!(
+        causal || ceiling.is_none(),
+        "a ceiling lifts a causal row's bound; a row that is not causal states `ahead` instead"
+    );
     anyhow::ensure!(
         !(causal && ahead.is_some()),
         "a causal row reads no key ahead of its own, so it states no `ahead` (pass `causal = False`)"
@@ -175,6 +183,7 @@ pub fn paged(
     ins.extend(selection);
     ins.extend(bias);
     ins.extend(floor);
+    ins.extend(ceiling);
     r.push(
         Attn::Paged {
             q: q.id(),
@@ -184,6 +193,7 @@ pub fn paged(
             selection: selection.map(Value::id),
             bias: bias.map(Value::id),
             floor: floor.map(Value::id),
+            ceiling: ceiling.map(Value::id),
             window,
             head_dim,
             kv_heads,
@@ -831,8 +841,8 @@ pub fn voxel_over(
         v.ty()
     );
     anyhow::ensure!(
-        q.dtype() == Dtype::Bf16,
-        "`attn::voxel` reads bf16 rows, not {:?}",
+        matches!(q.dtype(), Dtype::Bf16 | Dtype::F16),
+        "`attn::voxel` reads bf16 or f16 rows, not {:?}",
         q.dtype()
     );
     anyhow::ensure!(

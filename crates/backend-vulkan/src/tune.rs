@@ -75,7 +75,12 @@ fn user_file(profiles: Option<&Path>, device: &str) -> Option<String> {
 }
 
 /// Serve `artifact` with `file` as the user's profile for `device`.
-fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<Serving, String> {
+fn serve(
+    artifact: &Path,
+    row: &poem_compiler::catalog::Deployment,
+    device: &str,
+    file: &str,
+) -> Result<Serving, String> {
     use poem::{Platform, Request};
     let slots = *LANES.iter().max().expect("lanes") as u32;
     let dir = std::env::temp_dir().join(format!("pie-tune-vulkan-{}", std::process::id()));
@@ -83,13 +88,11 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let path = crate::chip::SHELF.user_path(&dir, device);
     std::fs::create_dir_all(path.parent().expect("a parent")).map_err(|e| e.to_string())?;
     std::fs::write(&path, file).map_err(|e| e.to_string())?;
-    let row = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Vulkan);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    let contract =
-        poem::import::own_contract(&source, &trace.params, row.deploy.tp, Platform::Vulkan)
-            .map_err(|e| e.to_string())?;
+    let contract = row
+        .contract(&source, Platform::Vulkan)
+        .map_err(|e| e.to_string())?;
     drop(source);
     let boot = crate::api::DeviceBoot {
         profiles: Some(dir.clone()),
@@ -184,10 +187,9 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
 
 /// A fingerprint of the fused trace and plan a load under `text` runs, as
 /// `Shell::load` builds them.
-fn plan_of(deployment: &str, text: &str, cores: u32) -> Option<u64> {
+fn plan_of(row: &poem_compiler::catalog::Deployment, text: &str, cores: u32) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let chip = crate::chip::registry().load_user(text, "plan").ok()?;
-    let row = poem_compiler::catalog::deployment(deployment)?;
     let catalog = poem_compiler::fuse::flags::on(&chip, &crate::catalog());
     let trace = poem_compiler::fuse::select::annotate_specs(
         row.trace(poem::Platform::Vulkan),
@@ -211,7 +213,7 @@ fn plan_of(deployment: &str, text: &str, cores: u32) -> Option<u64> {
 }
 
 struct Vulkan<'a> {
-    models: &'a [(PathBuf, String)],
+    models: &'a [(PathBuf, poem_compiler::catalog::Deployment)],
     device: &'a str,
     base: &'a Profile,
     facts: &'a Facts,
@@ -229,7 +231,7 @@ impl Bench for Vulkan<'_> {
     }
 
     fn models(&self) -> Vec<String> {
-        self.models.iter().map(|(_, d)| d.clone()).collect()
+        self.models.iter().map(|(_, d)| d.to_string()).collect()
     }
 
     fn file(&self, entries: &[(String, String)]) -> Result<String, String> {
@@ -379,7 +381,7 @@ pub fn run(
     profiles: Option<&Path>,
     cache: &Path,
     refit: bool,
-    models: &[(PathBuf, String)],
+    models: &[(PathBuf, poem_compiler::catalog::Deployment)],
     mix: search::Mix,
     say: &mut dyn FnMut(&str),
 ) -> Result<Outcome, String> {
@@ -449,7 +451,7 @@ pub fn run(
             });
         }
     } else {
-        let names: Vec<&str> = models.iter().map(|(_, d)| d.as_str()).collect();
+        let names = bench.models();
         say(&format!(
             "searching {} decisions end to end on {}",
             knobs.len(),

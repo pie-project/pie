@@ -127,6 +127,18 @@ def tower_layer(c):
 
     return module(s, forward)
 
+def chunk_rows(c):
+    """The rows a log-mel chunk makes past the three stride-2 convolutions."""
+    n = c.audio_chunk
+    for _ in range(3):
+        n = (n + 2 - 3) // 2 + 1
+    return n
+
+def audio_rows(c):
+    """The rows of the longest clip a pass hears (`c.largest` seconds, 100
+    log-mel frames a second, in chunks)."""
+    return c.largest * 100 // c.audio_chunk * chunk_rows(c)
+
 def audio_convolver(c):
     """A clip of log-mel chunks, the bands down each and time across, through
     the three strided convolutions; then each time step's bands, projected,
@@ -140,7 +152,8 @@ def audio_convolver(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        x = arm.input("mel", dtype.bf16, "voxel", 1)
+        # A pass's chunks, each its bands by its frames.
+        x = arm.input("mel", dtype.bf16, "voxel", 1, rows = most(c.audio_conv_chunks * c.audio_mels * c.audio_chunk))
         for conv_layer in [s.conv1, s.conv2, s.conv3]:
             x, grid = conv_layer(x, grid)
             x = ops.elemwise.gelu(x, False)
@@ -163,7 +176,7 @@ def audio_encoder(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        y = arm.input("rows", dtype.bf16, "voxel", w)
+        y = arm.input("rows", dtype.bf16, "voxel", w, rows = most(audio_rows(c)))
         for layer in s.layers:
             y = layer(y, grid)
         y = s.norm_out(y)
@@ -227,8 +240,10 @@ def thinker(c):
     def forward(s, arm):
         positions = arm.positions()
         audio = fact.switch("stream", "audio")
-        y = s.embed(arm.tokens())
-        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y.on(~audio)])
+        y = s.embed(arm.on(~audio).tokens())
+        # A clip's audio rows go in one pass (they read one another): at
+        # most the longest clip's, as the encoder states them.
+        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out, rows = most(audio_rows(c)), lanes = 1), y])
         for layer in s.layers:
             y = layer(y, arm, positions)
         x = s.norm(y)
@@ -270,8 +285,10 @@ def qwen3_asr(c):
             "n_fft": 400,
             "hop": 160,
             "chunk": c.audio_chunk,
+            "chunks_a_pass": c.audio_conv_chunks,
+            "largest": c.largest,
             "window": c.audio_window,
-            "convs": 3,
+            "convs": [[3, 2, 1], [3, 2, 1], [3, 2, 1]],
         },
         "transcribe": {
             "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
@@ -280,6 +297,11 @@ def qwen3_asr(c):
             "answer": "language {language}<asr_text>",
             "unknown_language": "None",
             "stops": ["<|im_end|>", "<|endoftext|>"],
+            # Its release's `qwen_asr/inference/qwen3_asr.py`: the
+            # transformers backend's default,
+            # `Qwen3ASRModel.from_pretrained(..., max_new_tokens = 512)`, a
+            # chunk.
+            "cap": {"most": 512},
             "languages": LANGUAGES,
         },
     }
@@ -300,6 +322,13 @@ SIZES = {
         eps = 1e-6,
         audio_mels = 128,
         audio_chunk = 100,
+        # The chunks one convolution pass takes, each convolved alone: half a
+        # minute. (Its release's `"conv_chunksize": 500` answers the same and
+        # holds seventeen times the memory.)
+        audio_conv_chunks = 30,
+        # The longest clip one pass hears, in seconds: its release's
+        # `qwen_asr/inference/utils.py` `MAX_ASR_INPUT_SECONDS = 1200`.
+        largest = 1200,
         audio_channels = 480,
         audio_bands = 16,
         audio_width = 896,
@@ -323,6 +352,13 @@ SIZES = {
         eps = 1e-6,
         audio_mels = 128,
         audio_chunk = 100,
+        # The chunks one convolution pass takes, each convolved alone: half a
+        # minute. (Its release's `"conv_chunksize": 500` answers the same and
+        # holds seventeen times the memory.)
+        audio_conv_chunks = 30,
+        # The longest clip one pass hears, in seconds: its release's
+        # `qwen_asr/inference/utils.py` `MAX_ASR_INPUT_SECONDS = 1200`.
+        largest = 1200,
         audio_channels = 480,
         audio_bands = 16,
         audio_width = 1024,

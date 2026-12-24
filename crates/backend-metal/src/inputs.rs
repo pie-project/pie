@@ -11,6 +11,8 @@ use crate::store::kv::{Geometry, Paging};
 const ALIGN: u64 = 256;
 
 const AXES: u64 = 3;
+/// A patch row's place: `(row, col, rows, cols)`.
+const PLACE: u64 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct PatchSeat {
@@ -40,14 +42,26 @@ struct PackingAt {
 pub struct VoxelSeat {
     pub rows: u64,
     pub clips: u64,
-    pub channels: u64,
-    pub dtype: Dtype,
     pub token_patch: Option<[u32; 3]>,
+}
+
+/// One voxel input's rectangle: the rows a fire of the classes reading it
+/// carries at most, each at its own width and element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipRows {
+    pub rows: u64,
+    pub row_bytes: u64,
+}
+
+impl ClipRows {
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.rows * self.row_bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct VoxelAt {
-    payload: u64,
     grid: u64,
     token_grid: u64,
     slots: u64,
@@ -61,6 +75,8 @@ struct PatchAt {
     routes: u64,
     positions: u64,
     grids: u64,
+    places: u64,
+    runs: u64,
     seat: PatchSeat,
 }
 
@@ -201,6 +217,8 @@ pub struct Handles {
     pub mask_stride: u32,
     pub patches: Option<PatchHandles>,
     pub mrope_positions: Option<Tensor>,
+    pub picture_ends: Option<Tensor>,
+    pub image_marks: Option<Tensor>,
     pub rs_replay: Option<Tensor>,
     /// Each lane's carried rows among the extended rows
     /// (`crate::kernels_metal::ssm::Committed::ext_replay`).
@@ -219,12 +237,15 @@ pub struct Handles {
     pub voxels: Option<VoxelHandles>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct VoxelHandles {
-    pub payload: Tensor,
+    /// Each voxel input's rows, by id: its bytes, read at its own width and
+    /// element.
+    pub payloads: Vec<(u32, Tensor)>,
     pub grid: Tensor,
     pub token_grid: Option<Tensor>,
-    pub slots: Tensor,
+    /// Each band's piece ids, a row a clip (`Pools::bands`).
+    pub slots: Vec<Tensor>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -241,6 +262,8 @@ pub struct PatchHandles {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    pub places: Tensor,
+    pub runs: Tensor,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -269,6 +292,10 @@ pub struct Fire<'a> {
     pub patches: Option<PatchFire<'a>>,
     pub voxels: Option<VoxelFire<'a>>,
     pub mrope_positions: Option<&'a [i32]>,
+    /// Each token row's last key (`inputs.picture_ends()`).
+    pub picture_ends: Option<&'a [i32]>,
+    /// Each token row's image mark (`inputs.image_marks()`).
+    pub image_marks: Option<&'a [i32]>,
     pub rs_replay: Option<&'a [i32]>,
     pub rs_ext_replay: Option<&'a [i32]>,
     pub rs_commit: Option<&'a [i32]>,
@@ -292,7 +319,10 @@ pub struct VoxelFire<'a> {
     pub grid: &'a [i32],
     pub token_grid: &'a [i32],
     pub slots: &'a [i32],
-    pub payload: &'a [u8],
+    /// Each voxel input's id, in the seat's order, and the rows the host
+    /// lays in it (none where a channel feeds it or no lane does).
+    pub inputs: &'a [u32],
+    pub payloads: &'a [Vec<u8>],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -302,6 +332,8 @@ pub struct PatchFire<'a> {
     pub routes: &'a [i32],
     pub positions: &'a [i32],
     pub grids: &'a [i32],
+    pub places: &'a [i32],
+    pub runs: &'a [i32],
 }
 
 /// The most a fire's group masks take, one each of `ragged` packings: each
@@ -603,10 +635,15 @@ pub struct Inputs {
     packings: Vec<PackingAt>,
     seats: Vec<SeatAt>,
     voxels: Option<VoxelAt>,
+    /// Each voxel input's rectangle and where it lies, in the order of their
+    /// ids.
+    clips: Vec<(u64, ClipRows)>,
     mask_stride: u32,
     page_tables: Vec<TableAt>,
     patch: Option<PatchAt>,
     mrope: Option<u64>,
+    ends: Option<u64>,
+    marks: Option<u64>,
     rs_replay: u64,
     rs_ext_replay: u64,
     rs_commit: u64,
@@ -892,7 +929,10 @@ impl Inputs {
         gathered: usize,
         patch: Option<PatchSeat>,
         voxel: Option<VoxelSeat>,
+        clips: &[ClipRows],
         mrope: bool,
+        ends: bool,
+        marks: bool,
         seats: &[Seat],
         selections: usize,
         bands: &[u32],
@@ -961,6 +1001,8 @@ impl Inputs {
             routes: take(seat.rows * 4, Scales::WHOLE),
             positions: take(seat.rows * AXES * 4, Scales::WHOLE),
             grids: take(seat.images * AXES * 4, Scales::WHOLE),
+            places: take(seat.rows * PLACE * 4, Scales::WHOLE),
+            runs: take((seat.images + 1) * 4, Scales::WHOLE),
             seat,
         });
         let group_of_lane = if selections == 0 {
@@ -993,21 +1035,22 @@ impl Inputs {
                 }
             })
             .collect();
-        let voxels = voxel.map(|seat| {
-            let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
-            VoxelAt {
-                payload: take(seat.rows * seat.channels * element, Scales::WHOLE),
-                grid: take(seat.clips * 4 * 4, Scales::WHOLE),
-                token_grid: if seat.token_patch.is_some() {
-                    take(seat.clips * 4 * 4, Scales::WHOLE)
-                } else {
-                    0
-                },
-                slots: take(seat.clips * 4, Scales::WHOLE),
-                seat,
-            }
+        let voxels = voxel.map(|seat| VoxelAt {
+            grid: take(seat.clips * 4 * 4, Scales::WHOLE),
+            token_grid: if seat.token_patch.is_some() {
+                take(seat.clips * 4 * 4, Scales::WHOLE)
+            } else {
+                0
+            },
+            slots: take(seat.clips * width * 4, Scales::WHOLE),
+            seat,
         });
+        let clips: Vec<(u64, ClipRows)> = (clips.iter())
+            .map(|clip| (take(clip.bytes(), Scales::WHOLE), *clip))
+            .collect();
         let mrope = mrope.then(|| take(rows * AXES * 4, Scales::rows(AXES * 4)));
+        let ends = ends.then(|| take(rows * 4, Scales::rows(4)));
+        let marks = marks.then(|| take(rows * 4, Scales::rows(4)));
         let rs_replay = take(lanes * 4, Scales::lanes(4));
         let rs_ext_replay = take(lanes * 4, Scales::lanes(4));
         let rs_commit = take(lanes * 4, Scales::lanes(4));
@@ -1119,10 +1162,13 @@ impl Inputs {
             packings,
             seats,
             voxels,
+            clips,
             mask_stride,
             page_tables,
             patch,
             mrope,
+            ends,
+            marks,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1168,10 +1214,13 @@ impl Inputs {
             packings,
             seats,
             voxels,
+            clips,
             mask_stride: _,
             page_tables,
             patch,
             mrope,
+            ends,
+            marks,
             rs_replay,
             rs_ext_replay,
             rs_commit,
@@ -1231,16 +1280,18 @@ impl Inputs {
             at(field);
         }
         if let Some(VoxelAt {
-            payload,
             grid,
             token_grid,
             slots,
             seat: _,
         }) = voxels
         {
-            for field in [payload, grid, token_grid, slots] {
+            for field in [grid, token_grid, slots] {
                 at(field);
             }
+        }
+        for (field, _) in clips {
+            at(field);
         }
         for TableAt {
             indptr,
@@ -1268,14 +1319,16 @@ impl Inputs {
             routes,
             positions,
             grids,
+            places,
+            runs,
             seat: _,
         }) = patch
         {
-            for field in [payload, segments, routes, positions, grids] {
+            for field in [payload, segments, routes, positions, grids, places, runs] {
                 at(field);
             }
         }
-        if let Some(field) = mrope {
+        for field in [mrope, ends, marks].into_iter().flatten() {
             at(field);
         }
         let BeamAt {
@@ -1369,9 +1422,9 @@ impl Inputs {
     }
 
     #[must_use]
-    pub fn voxel_payload(&self) -> Option<(&Buffer, u64)> {
-        self.voxels
-            .map(|at| (self.store.view(), self.store.at(at.payload)))
+    /// Where the voxel input at `index` of their order lies.
+    pub fn voxel_payload(&self, index: usize) -> Option<(&Buffer, u64)> {
+        (self.clips.get(index)).map(|(at, _)| (self.store.view(), self.store.at(*at)))
     }
 
     #[must_use]
@@ -1402,19 +1455,23 @@ impl Inputs {
 
     /// What a fire of `rows` token rows over `lanes` lanes stages and its
     /// kernels read of these regions: each field's bytes those rows and
-    /// lanes take, from its start, in the span's buffer, and of the mask
+    /// lanes take, from its start, in the span's buffer, of the mask
     /// plane the `mask` bytes it stages (its rows at its own keys' stride,
-    /// [`crate::mask::stage`]). Only these are mapped for it
+    /// [`crate::mask::stage`]) and of each voxel input its rows in `voxels`,
+    /// by their order. Only these are mapped for it
     /// ([`crate::store::Pools::touch`]): a write past them finds no host run
     /// and is refused by name.
     #[must_use]
-    pub fn touched(&self, rows: u32, lanes: u32, mask: u64) -> Vec<(u64, u64)> {
+    pub fn touched(&self, rows: u32, lanes: u32, mask: u64, voxels: &[u32]) -> Vec<(u64, u64)> {
         let (rows, lanes) = (u64::from(rows), u64::from(lanes));
         self.laid
             .iter()
             .map(|&(at, bytes, scales)| {
                 let taken = if at == self.mask_planes {
                     mask
+                } else if let Some(k) = self.clips.iter().position(|&(clip, _)| clip == at) {
+                    let rows = voxels.get(k).copied().unwrap_or(0);
+                    u64::from(rows) * self.clips[k].1.row_bytes
                 } else {
                     scales.of(rows, lanes)
                 };
@@ -1579,6 +1636,9 @@ impl Inputs {
         };
 
         let stride = fire.mask.map_or(0, |staged| staged.stride);
+        // A fire of no mask binds a byte a row nothing reads, so a window cuts
+        // it as it does one of a mask.
+        let mask_row = crate::mask::row_bytes(stride).max(1);
         if u64::from(stride) > u64::from(self.mask_stride) {
             return Err(Fault::Ceiling {
                 what: "key positions in one mask row",
@@ -1637,6 +1697,12 @@ impl Inputs {
                         seat.rows * AXES,
                     ),
                     ("image grids", staged.grids.len() as u64, seat.images * AXES),
+                    (
+                        "patch places",
+                        staged.places.len() as u64,
+                        seat.rows * PLACE,
+                    ),
+                    ("run segments", staged.runs.len() as u64, seat.images + 1),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1651,6 +1717,8 @@ impl Inputs {
                 self.store.write(at.routes, bytes_of(staged.routes))?;
                 self.store.write(at.positions, bytes_of(staged.positions))?;
                 self.store.write(at.grids, bytes_of(staged.grids))?;
+                self.store.write(at.places, bytes_of(staged.places))?;
+                self.store.write(at.runs, bytes_of(staged.runs))?;
                 let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
                 let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(1);
                 let width = u32::try_from(seat.row_bytes.checked_div(element).unwrap_or(0))
@@ -1698,9 +1766,44 @@ impl Inputs {
                         AXES as u32,
                         Dtype::I32,
                     ),
+                    places: Tensor::new(
+                        handles.bind(
+                            self.store.view(),
+                            self.store.at(at.places),
+                            staged.places.len() as u64 * 4,
+                        )?,
+                        staged.places.len() as u32 / PLACE as u32,
+                        PLACE as u32,
+                        Dtype::I32,
+                    ),
+                    runs: i32s(
+                        handles,
+                        self.store.view(),
+                        self.store.at(at.runs),
+                        staged.runs.len() as u32,
+                    )?,
                 })
             }
         };
+
+        // A column of one i32 a token row, where the fire states it.
+        let mut row_column = |what, stated: Option<&[i32]>, at: Option<u64>| {
+            let (Some(stated), Some(at)) = (stated, at) else {
+                return Ok(None);
+            };
+            if stated.len() as u64 > u64::from(rows) {
+                return Err(Fault::Ceiling {
+                    what,
+                    need: stated.len() as u64,
+                    have: u64::from(rows),
+                });
+            }
+            self.store.write(at, bytes_of(stated))?;
+            let (view, at) = (self.store.view(), self.store.at(at));
+            i32s(handles, view, at, stated.len() as u32).map(Some)
+        };
+        let picture_ends = row_column("picture ends", fire.picture_ends, self.ends)?;
+        let image_marks = row_column("image marks", fire.image_marks, self.marks)?;
 
         let mrope_positions = match (fire.mrope_positions, self.mrope) {
             (None, _) | (_, None) => None,
@@ -1834,14 +1937,13 @@ impl Inputs {
             }
             (Some(staged), Some(at)) => {
                 let seat = at.seat;
-                let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(2);
                 let clips = (staged.grid.len() / 4) as u64;
                 for (what, have, ceiling) in [
                     ("voxel clips", clips, seat.clips),
                     (
-                        "voxel payload bytes",
-                        staged.payload.len() as u64,
-                        seat.rows * seat.channels * element,
+                        "voxel inputs",
+                        staged.inputs.len().max(staged.payloads.len()) as u64,
+                        self.clips.len() as u64,
                     ),
                     (
                         "voxel token grid",
@@ -1852,7 +1954,11 @@ impl Inputs {
                             0
                         },
                     ),
-                    ("voxel clip slots", staged.slots.len() as u64, seat.clips),
+                    (
+                        "voxel clip slots",
+                        staged.slots.len() as u64,
+                        clips * u64::from(self.bands.iter().sum::<u32>()),
+                    ),
                 ] {
                     if have > ceiling {
                         return Err(Fault::Ceiling {
@@ -1868,23 +1974,33 @@ impl Inputs {
                     self.store
                         .write(at.token_grid, bytes_of(staged.token_grid))?;
                 }
-                if !staged.payload.is_empty() {
-                    self.store.write(at.payload, staged.payload)?;
-                }
                 let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
-                let width = u32::try_from(seat.channels).unwrap_or(u32::MAX);
-                let voxel_rows = u32::try_from(seat.rows).unwrap_or(u32::MAX);
+                let mut payloads = Vec::with_capacity(staged.inputs.len());
+                for (k, (&id, &(first, clip))) in staged.inputs.iter().zip(&self.clips).enumerate()
+                {
+                    if let Some(payload) = staged.payloads.get(k).filter(|p| !p.is_empty()) {
+                        if payload.len() as u64 > clip.bytes() {
+                            return Err(Fault::Ceiling {
+                                what: "voxel payload bytes",
+                                need: payload.len() as u64,
+                                have: clip.bytes(),
+                            });
+                        }
+                        self.store.write(first, payload)?;
+                    }
+                    payloads.push((
+                        id,
+                        Tensor::new(
+                            handles.bind(self.store.view(), self.store.at(first), clip.bytes())?,
+                            u32::try_from(clip.rows).unwrap_or(u32::MAX),
+                            // Its bytes: read at its own width and element.
+                            u32::try_from(clip.row_bytes).unwrap_or(u32::MAX),
+                            Dtype::U8,
+                        ),
+                    ));
+                }
                 Some(VoxelHandles {
-                    payload: Tensor::new(
-                        handles.bind(
-                            self.store.view(),
-                            self.store.at(at.payload),
-                            seat.rows * seat.channels * element,
-                        )?,
-                        voxel_rows,
-                        width,
-                        seat.dtype,
-                    ),
+                    payloads,
                     grid: Tensor::new(
                         handles.bind(self.store.view(), self.store.at(at.grid), clips * 4 * 4)?,
                         clips32,
@@ -1905,7 +2021,13 @@ impl Inputs {
                             Dtype::I32,
                         )
                     }),
-                    slots: i32s(handles, self.store.view(), self.store.at(at.slots), clips32)?,
+                    slots: bands(
+                        handles,
+                        self.store.view(),
+                        self.store.at(at.slots),
+                        &self.bands,
+                        clips32,
+                    )?,
                 })
             }
         };
@@ -2063,12 +2185,10 @@ impl Inputs {
                 handles.bind(
                     self.store.view(),
                     self.store.at(self.mask_planes),
-                    u64::from(rows) * crate::mask::row_bytes(stride),
+                    u64::from(rows) * mask_row,
                 )?,
                 rows,
-                u32::try_from(crate::mask::row_bytes(stride))
-                    .unwrap_or(u32::MAX)
-                    .max(1),
+                u32::try_from(mask_row).unwrap_or(u32::MAX),
                 Dtype::U8,
             ),
             mask_enabled: Tensor::new(
@@ -2084,6 +2204,8 @@ impl Inputs {
             mask_stride: stride,
             patches,
             mrope_positions,
+            picture_ends,
+            image_marks,
             rs_replay: if rs_tables {
                 Some(i32s(
                     handles,
@@ -2286,6 +2408,7 @@ mod rung_tests {
             buckets: vec![8192],
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         let paging = Paging::of(16, 262_144, 512, 1 << 20).expect("paging");
         let inputs = Inputs::reserve(
@@ -2297,7 +2420,10 @@ mod rung_tests {
             0,
             None,
             None,
+            &[],
             true,
+            false,
+            false,
             &[],
             0,
             &[1],
@@ -2317,7 +2443,7 @@ mod rung_tests {
             heaps.len() as u64
         };
         let mask = crate::mask::row_bytes(inputs.mask_stride);
-        let touched = heaps(&inputs.touched(1, 1, mask));
+        let touched = heaps(&inputs.touched(1, 1, mask, &[]));
         let small: u64 = inputs
             .laid
             .iter()
@@ -2350,6 +2476,7 @@ mod rung_tests {
             buckets: vec![4],
             max_adapters: 0,
             readouts_per_lane: 1,
+            lane_readouts: 0,
         };
         let paging = Paging::of(16, 64, 4, 1).expect("paging");
         let mut inputs = Inputs::reserve(
@@ -2361,7 +2488,10 @@ mod rung_tests {
             0,
             None,
             None,
+            &[],
             false,
+            true,
+            true,
             &[],
             0,
             &[1],
@@ -2387,6 +2517,8 @@ mod rung_tests {
             patches: None,
             voxels: None,
             mrope_positions: None,
+            picture_ends: None,
+            image_marks: None,
             rs_replay: None,
             rs_ext_replay: None,
             rs_commit: None,
@@ -2408,5 +2540,33 @@ mod rung_tests {
             ),
             "{refused:?}"
         );
+
+        // One as wide as its rung stages each stated column in its place.
+        let bytes = inputs.store.bytes;
+        let mut host = vec![0u8; usize::try_from(bytes).unwrap()];
+        let held = std::ptr::NonNull::new(host.as_mut_ptr()).unwrap();
+        let view = crate::device::Buffer::zeroed(&device, bytes).unwrap();
+        inputs.store.place(view, 0);
+        inputs.store.host_at(vec![(0, bytes, held)]);
+        let (row, ends, marks) = (&wide[..4], [1, 1, 2, 3], [0, 1, 2, 0]);
+        let staged = inputs
+            .write(
+                &Handles::new(),
+                &Fire {
+                    tokens: row,
+                    positions: row,
+                    rotations: row,
+                    slot_of_row: row,
+                    request_of_token: row,
+                    picture_ends: Some(&ends),
+                    image_marks: Some(&marks),
+                    ..fire
+                },
+            )
+            .expect("the fire is staged");
+        assert!(staged.picture_ends.is_some() && staged.image_marks.is_some());
+        let read = |at: Option<u64>| &host[usize::try_from(at.unwrap()).unwrap()..][..16];
+        assert_eq!(read(inputs.ends), super::bytes_of(&ends));
+        assert_eq!(read(inputs.marks), super::bytes_of(&marks));
     }
 }

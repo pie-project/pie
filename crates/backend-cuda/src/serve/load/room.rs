@@ -121,9 +121,13 @@ pub(super) fn room_line(
     let held = match allowance.budget {
         // The ceiling is what other holders held at the load's start plus
         // the budget: past that, the card's bytes in use are this load's.
+        // What the budget has against it: this process's bytes as the
+        // driver attributes them (`device::own::charged`), else what the
+        // card holds past the ceiling's others.
         Some(budget) => format!(
             "{} MiB of it this process's context and modules, charged to the {} MiB budget",
-            mib(in_use.saturating_sub(ceiling.saturating_sub(budget))),
+            mib(crate::device::own::charged()
+                .unwrap_or_else(|| in_use.saturating_sub(ceiling.saturating_sub(budget)))),
             mib(budget)
         ),
         None => "no budget stated".to_owned(),
@@ -181,16 +185,20 @@ pub(super) fn beside(boot: &Boot<'_>, room: u64) -> Result<(u64, String)> {
 
 /// The token and lane budgets fitted to what the card has with the weights
 /// resident. What a fire's working set takes at those budgets (the
-/// activation arena, the attention workspaces, the decoded-weight tiles, the
-/// guests' programs and the readout indices) is held to half of the card
+/// activation arena, the attention workspaces, its sparse indices' scores,
+/// the decoded-weight tiles, the guests' programs and the readout indices) is held to half of the card
 /// past the weights, the half `bake` sizes the token budget against before
 /// the weights are down, and to what leaves one sequence beside it. The
 /// tile yields first, held to the widest plane fired at token rows (a plane
 /// past it is served by the fused-dequant arm), then the token budget
-/// halves toward its floor, then the lanes halve toward one, and what their
-/// cut frees grows the token budget back toward `asked`'s, the budget
-/// before `bake` cut it at the asked lanes; `Pools::fit_the_card` still
-/// refuses past that.
+/// takes the widest rung that fits ([`widest_fitting`]), never under
+/// `least` (the fit's floor: the rows the seated inputs' lane fires, a row
+/// for each lane, the pass no fire cuts), where the voxel fit seated any;
+/// else it halves toward its own floor as a token load's does ([`halved`]); then
+/// the lanes halve toward one,
+/// and what their cut frees grows the token budget back toward `asked`'s,
+/// the budget before `bake` cut it at the asked lanes; `Pools::fit_the_card`
+/// still refuses past that.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refit(
     boot: &mut Boot<'_>,
@@ -204,6 +212,7 @@ pub(super) fn refit(
     asked: &Budget,
     ceiling: u64,
     banks_beside: bool,
+    least: u32,
 ) -> Result<(CompiledModel, Budgets, Vec<u64>)> {
     let (free, total) = crate::store::device_memory()?;
     let live = crate::device::elastic::room_under(ceiling, free, total);
@@ -256,36 +265,31 @@ pub(super) fn refit(
     // does not compile is no fit.
     let working_at = |lanes: u32, tokens: u32, scoped: bool| -> Result<u64> {
         let budget = budget_at(lanes, tokens);
-        let lanes = budget.max_lanes;
         let Ok(compiled) = poem_compiler::compile_axes(&boot.trace, &budgets_at(&budget), profile)
         else {
             return Ok(u64::MAX);
         };
-        let tiles: u64 = tiles_of(
-            &decoded_weight_planes(&boot.trace, &compiled, table),
+        let attention = crate::inputs::attention_workspace_bytes(
+            &budget,
+            engine.fire_lanes_of(budget.max_lanes),
+            boot.page_size,
+            &facts,
+            &device.device(),
+            device.toggles(),
+            &schedule_streams(&boot.trace, &compiled),
+        )?;
+        let tiles = tiles_of(
+            &decoded_weight_planes(&boot.trace, &compiled, table_elements(table)),
             scoped,
-        )
-        .iter()
-        .map(|plane| crate::store::decoded_weight_reserve(*plane, 1))
-        .fold(0u64, u64::saturating_add);
-        Ok(compiled
-            .arena
-            .bytes
-            .saturating_add(crate::inputs::attention_workspace_bytes(
-                &budget,
-                engine.fire_lanes_of(budget.max_lanes),
-                boot.page_size,
-                &facts,
-                &device.device(),
-                device.toggles(),
-                &schedule_streams(&boot.trace, &compiled),
-            )?)
-            .saturating_add(tiles)
-            .saturating_add(
-                u64::from(lanes)
-                    .saturating_mul(u64::from(tokens))
-                    .saturating_mul(8),
-            ))
+        );
+        Ok(refit_working(
+            &boot.trace,
+            &compiled,
+            &budget,
+            boot.context,
+            &tiles,
+            attention,
+        ))
     };
     // What one sequence leaves a fire, and within it the
     // half the cache rows are owed when the floors can still reach it.
@@ -299,12 +303,27 @@ pub(super) fn refit(
             room
         })
     };
+    // A load whose inputs the voxel fit seats (`least` past 0) keeps the
+    // widest rung that fits, never under the rows a lane of its seats fires
+    // ([`widest_fitting`]); any other (a token load, the uniform fit's)
+    // halves its top toward the floor and grows it back only where its
+    // lanes were cut ([`halved`]).
     let floor = TOKENS_FLOOR.min(asked_tokens);
-    let fit = |owed: bool, scoped: bool| -> Result<Option<(u32, u32)>> {
-        let mut tokens = asked_tokens;
-        while tokens > floor && working_at(asked_lanes, tokens, scoped)? > room_at(tokens, owed)? {
-            tokens = crate::api::on_lattice(&engine, asked.max_tokens, tokens / 2).max(floor);
-        }
+    let seats_floor = floor.max(least).min(asked_tokens);
+    let rungs: Vec<u32> = (budget_at(asked_lanes, asked_tokens).buckets.into_iter())
+        .chain([seats_floor, asked_tokens])
+        .filter(|&rung| (seats_floor..=asked_tokens).contains(&rung))
+        .collect();
+    let fit = |owed: bool, scoped: bool, seats: bool| -> Result<Option<(u32, u32)>> {
+        let fits = |lanes: u32, tokens: u32| -> Result<bool> {
+            Ok(working_at(lanes, tokens, scoped)? <= room_at(tokens, owed)?)
+        };
+        let on = |rows: u32| crate::api::on_lattice(&engine, asked.max_tokens, rows);
+        let tokens = if seats {
+            widest_fitting(&rungs, |tokens| fits(asked_lanes, tokens))?
+        } else {
+            halved(asked_tokens, floor, on, |tokens| fits(asked_lanes, tokens))?
+        };
         let room = room_at(tokens, owed)?;
         // At these rows the workspace planned at every lane count already
         // (the loop above), so a refusal here has surfaced.
@@ -320,27 +339,46 @@ pub(super) fn refit(
         // passed over, and what the load reserved for (the activation span,
         // the guests' carve) is the chosen top's.
         let tokens = if lanes < asked_lanes {
-            widened(
-                tokens,
-                asked_tokens,
-                |rows| crate::api::on_lattice(&engine, asked.max_tokens, rows),
-                |wider| Ok(working_at(lanes, wider, scoped)? <= room_at(wider, owed)?),
-            )?
+            if seats {
+                widest_fitting(&rungs, |wider| fits(lanes, wider))?
+            } else {
+                widened(tokens, asked_tokens, on, |wider| fits(lanes, wider))?
+            }
         } else {
             tokens
         };
-        let room = room_at(tokens, owed)?;
-        Ok((working_at(lanes, tokens, scoped)? <= room).then_some((tokens, lanes)))
+        Ok(fits(lanes, tokens)?.then_some((tokens, lanes)))
     };
-    let planes = decoded_weight_planes(&boot.trace, &compiled, table);
+    // The tile stays whole while the half can be met with it; only one
+    // sequence is worth the fused-dequant arm.
+    let fitted = |seats: bool| -> Result<(bool, Option<(u32, u32)>)> {
+        Ok(match fit(true, false, seats)? {
+            Some(fitted) => (false, Some(fitted)),
+            None => (true, fit(false, true, seats)?),
+        })
+    };
+    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     if working_at(asked_lanes, asked_tokens, false)? <= room_at(asked_tokens, true)? {
         return Ok((compiled, budgets, tiles_of(&planes, false)));
     }
-    // The tile stays whole while the half can be met with it; only one
-    // sequence is worth the fused-dequant arm.
-    let (scoped, fitted) = match fit(true, false)? {
-        Some(fitted) => (false, Some(fitted)),
-        None => (true, fit(false, true)?),
+    // (a load whose seats' floor fits nowhere is served as the uniform fit
+    // would be, its top halved past what a lane of its seats fires, and
+    // says so: it starts where a token load's starts)
+    let (scoped, fitted) = match fitted(least > 0)? {
+        (_, None) if least > 0 => {
+            let halved = fitted(false)?;
+            if let (_, Some((tokens, _))) = halved
+                && tokens < least
+            {
+                tracing::warn!(
+                    "the fire top is cut to {tokens} rows once the weights are down, under the \
+                     {least} a lane of the inputs as seated fires: a request past what {tokens} \
+                     rows hold is refused"
+                );
+            }
+            halved
+        }
+        fitted => fitted,
     };
     if scoped {
         for (stream, plane) in planes.iter().enumerate() {
@@ -375,8 +413,24 @@ pub(super) fn refit(
     boot.budget = budget_at(lanes, tokens);
     let budgets = budgets_at(&boot.budget);
     let compiled = poem_compiler::compile_axes(&boot.trace, &budgets, profile)?;
-    let planes = decoded_weight_planes(&boot.trace, &compiled, table);
+    let planes = decoded_weight_planes(&boot.trace, &compiled, table_elements(table));
     Ok((compiled, budgets, tiles_of(&planes, scoped)))
+}
+
+/// The rows a fire over its room is cut to on the token rule: halving on the
+/// lattice (`on`, the rung at or below) from `top` toward `floor` while it
+/// does not `fit`.
+pub(super) fn halved(
+    top: u32,
+    floor: u32,
+    on: impl Fn(u32) -> u32,
+    mut fits: impl FnMut(u32) -> Result<bool>,
+) -> Result<u32> {
+    let mut tokens = top;
+    while tokens > floor && !fits(tokens)? {
+        tokens = on(tokens / 2).max(floor);
+    }
+    Ok(tokens)
 }
 
 /// The rows a fire whose lanes were cut grows back to: doubling on the
@@ -397,6 +451,63 @@ pub(super) fn widened(
         tokens = wider;
     }
     Ok(tokens)
+}
+
+/// A fire's working set as the refit sizes it, at `budget`: the arena of
+/// `compiled`, the attention workspace (`attention`, as the device states
+/// it), the index scores of a `context`, the decoded tiles (`tiles`, each
+/// plane's bytes), and the readout's indices (eight bytes a lane and row).
+pub(super) fn refit_working(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budget: &Budget,
+    context: u32,
+    tiles: &[u64],
+    attention: u64,
+) -> u64 {
+    let tiles = (tiles.iter())
+        .map(|plane| crate::store::decoded_weight_reserve(*plane, 1))
+        .fold(0u64, u64::saturating_add);
+    compiled
+        .arena
+        .bytes
+        .saturating_add(attention)
+        .saturating_add(crate::inputs::index_scores_bytes(
+            trace,
+            budget.max_tokens,
+            context,
+        ))
+        .saturating_add(tiles)
+        .saturating_add(super::readout_indices(budget.max_lanes, budget.max_tokens))
+}
+
+/// The widest of `rungs` (the lattice's, from the floor to the rung the
+/// load chose and reserved for, never past it) at which a fire `fits`,
+/// found by halving the span between the widest that fits and the
+/// narrowest that does not: a fire a few MiB over its room keeps a top a
+/// rung under the chosen one, not half of it. The narrowest where none
+/// fits, which the pool's own fit then refuses by name.
+pub(super) fn widest_fitting(
+    rungs: &[u32],
+    mut fits: impl FnMut(u32) -> Result<bool>,
+) -> Result<u32> {
+    let mut rungs = rungs.to_vec();
+    rungs.sort_unstable();
+    rungs.dedup();
+    let Some(&narrowest) = rungs.first() else {
+        return Ok(0);
+    };
+    // (`rungs[..held]` fit, `rungs[past..]` do not)
+    let (mut held, mut past) = (1, rungs.len());
+    while held < past {
+        let mid = held + (past - held) / 2;
+        if fits(rungs[mid])? {
+            held = mid + 1;
+        } else {
+            past = mid;
+        }
+    }
+    Ok(rungs.get(held - 1).copied().unwrap_or(narrowest))
 }
 
 pub(super) fn footprint(shell: &Shell, device_total: u64, free_before: u64) -> Footprint {
@@ -545,6 +656,44 @@ impl core::fmt::Display for Footprint {
     }
 }
 
+/// The bytes an element of each weight of `table` decodes to: two for a
+/// split plane read row-major, four for a ternary bank (two bf16 tiles
+/// stacked by row, its weights' leading bf16 and the rest of their fp16
+/// scale); none for any other row.
+pub(super) fn table_elements(table: &crate::run::WeightTable) -> impl Fn(usize) -> Option<u64> {
+    |w| match table.0.get(w).and_then(Option::as_ref)? {
+        crate::run::WeightRow::Planes {
+            repacked: false,
+            lanes: false,
+            ..
+        } => Some(2),
+        crate::run::WeightRow::Dense(t) if t.dtype == poem_ir::Dtype::Ptq1_0 => Some(4),
+        _ => None,
+    }
+}
+
+/// What [`table_elements`] can say of `trace`'s weights before any is
+/// down, at most: every weight stored in a format other than a float (or
+/// the repacked tile, which has kernels of its own) is a split plane, and
+/// a ternary bank its four bytes; none that the load decodes whole
+/// (`decode_dense`, [`crate::weights::decodes_at_load`]). A row the load
+/// lays in a matrix core's order (ROCm's) is counted too, so this is a
+/// bound, not the figure.
+pub(super) fn stated_elements(
+    trace: &poem_ir::Trace,
+    decode_dense: bool,
+) -> impl Fn(usize) -> Option<u64> {
+    move |w| match trace.params.get(w)?.dtype {
+        _ if decode_dense && crate::weights::decodes_at_load(trace.params.get(w)?) => None,
+        poem_ir::Dtype::F32
+        | poem_ir::Dtype::F16
+        | poem_ir::Dtype::Bf16
+        | poem_ir::Dtype::U4g64tiled => None,
+        poem_ir::Dtype::Ptq1_0 => Some(4),
+        _ => Some(2),
+    }
+}
+
 /// The widest plane one stream decodes to bf16 before a dense gemm, and the
 /// widest among those fired at token rows: the lm_head is fired at readout
 /// rows and is the widest plane of a text model by far.
@@ -559,10 +708,13 @@ pub(super) struct DecodedPlanes {
 /// two bytes an element; an embedding gathers from the codes and a repacked
 /// plane has its own kernels. A linear's plane is fired at the rows its
 /// output lands. Index 0 is the main stream, `n` the `n`th side stream.
+/// `element` is the bytes an element of weight `w` decodes to, `None` for
+/// one that decodes no tile: [`table_elements`] once the weights are down,
+/// [`stated_elements`] before.
 pub(super) fn decoded_weight_planes(
     trace: &poem_ir::Trace,
     compiled: &CompiledModel,
-    table: &crate::run::WeightTable,
+    element: impl Fn(usize) -> Option<u64>,
 ) -> Vec<DecodedPlanes> {
     use poem_ir::Operands;
 
@@ -574,20 +726,7 @@ pub(super) fn decoded_weight_planes(
         let poem_ir::Ty::Tensor { shape, .. } = &decl.ty else {
             return None;
         };
-        table
-            .0
-            .get(*w as usize)
-            .and_then(Option::as_ref)
-            .filter(|row| {
-                matches!(
-                    row,
-                    crate::run::WeightRow::Planes {
-                        repacked: false,
-                        lanes: false,
-                        ..
-                    }
-                )
-            })?;
+        let element = element(*w as usize)?;
         Some(
             shape
                 .iter()
@@ -595,7 +734,7 @@ pub(super) fn decoded_weight_planes(
                     poem_ir::Dim::Const(n) => *n,
                     _ => 1,
                 })
-                .fold(2u64, u64::saturating_mul),
+                .fold(element, u64::saturating_mul),
         )
     };
     let token_rows = |id: poem_ir::ValueId| -> bool {
@@ -719,4 +858,1591 @@ pub(super) fn decoded_weight_planes(
         }
     }
     planes
+}
+
+/// What each pack call a load's ledger ([`voxel_slabs`]) weighs states
+/// it asks, by where it is asked ([`Ask`]) and all of it a fire's rows
+/// change: its values' rows and the counts it carries. The trace, the call
+/// otherwise and the packs are one load's, so a call asked again at the
+/// same rows (at another rung, share or top the fit weighs) is answered
+/// without its `configure`, nor the call as `configure` reads it built.
+#[derive(Default)]
+pub(super) struct Asked {
+    #[cfg(feature = "device")]
+    stated:
+        std::sync::Mutex<std::collections::HashMap<(Ask, Vec<u32>), crate::plugins::StatedScratch>>,
+}
+
+/// Where the ledger asks a pack call: an op's own (by its node), a paged
+/// attention's at a lane bound (its node, the bound, the call's place
+/// among that bound's), a cover's realization (the cover, the candidate).
+#[cfg(feature = "device")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Ask {
+    Node(usize),
+    Paged(usize, u32, usize),
+    Cover(usize, usize),
+}
+
+#[cfg(feature = "device")]
+impl Asked {
+    /// What `call`, asked at `ask`, states at `rows`: `state`'s answer the
+    /// first time, the same answer after.
+    fn stated(
+        &self,
+        ask: Ask,
+        call: &poem_ir::BoundCall,
+        rows: &dyn Fn(poem_ir::ValueId) -> u32,
+        state: impl FnOnce() -> crate::plugins::StatedScratch,
+    ) -> crate::plugins::StatedScratch {
+        let mut at: Vec<u32> = (call.ins.iter().chain(call.outs.iter()))
+            .map(|value| value.map_or(u32::MAX, rows))
+            .collect();
+        at.extend(call.attrs.iter().filter_map(|attr| match attr {
+            poem_ir::BoundAttr::U32(n) => Some(*n),
+            _ => None,
+        }));
+        let key = (ask, at);
+        if let Some(stated) = (self.stated.lock().ok()).and_then(|memo| memo.get(&key).copied()) {
+            return stated;
+        }
+        let stated = state();
+        if let Ok(mut memo) = self.stated.lock() {
+            memo.insert(key, stated);
+        }
+        stated
+    }
+}
+
+/// What of a device its kernels' scratch is sized by: the workspace its
+/// products' cuBLASLt takes a stream (`workspace_mb`, MiB), and the walk
+/// its gated-delta scans take (`gdn`, [`crate::kernels_cuda::ssm_walk`]),
+/// and the run the unfused leg's products are laid at a stream
+/// (`anchor_run`, bytes: `gemm::UNFUSED_BYTES`, less only where a stated
+/// size would otherwise be lost).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Kernels {
+    pub(super) workspace_mb: u32,
+    pub(super) anchor_run: u64,
+    pub(super) gdn: crate::kernels_cuda::ssm_walk::GdnDevice,
+}
+
+/// The scratch a fire of `compiled` at `budgets`' ceilings asks over its
+/// voxel clips, by slab name, at the rows the arena carves its values, each
+/// name's slabs as many as a fire lays of it: what a size-only walk lays,
+/// so the one ledger the voxel fit counts before the walk and the boot
+/// holds the walk to ([`walk_past_ledger`]). Of the kernels a dispatch runs
+/// itself, each slab it names ([`crate::dispatch::stated_scratch`]), one for
+/// each region that asks it or one for each stream its regions run on
+/// ([`crate::dispatch::Laid`]), each at the most an op there asks; where it
+/// runs products, the slabs they ask one a stream whatever their rows
+/// ([`crate::kernels_cuda::linear::gemm::stream_slabs`], cuBLASLt's
+/// workspace at `kernels.workspace_mb`); and of the kernel packs, each op's pack
+/// call ([`crate::dispatch::pack_call::pack_call`]) as the pack's
+/// `configure` states it ([`crate::plugins::LoadedPacks::stated_scratch`]),
+/// one slab a stream holding every launch's in turn, so the most one launch
+/// asks; each at fires landing at most `snapshots` snapshot rows a lane,
+/// each gated-delta scan's planes of the walk `kernels.gdn` takes. Empty
+/// where `budgets` seat no voxel axis.
+pub(super) fn voxel_ledger(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+    kernels: Kernels,
+    snapshots: u32,
+    asked: &Asked,
+) -> std::collections::BTreeMap<&'static str, u64> {
+    let mut ledger = std::collections::BTreeMap::new();
+    for ((name, _, _), bytes) in
+        voxel_slabs(trace, compiled, budgets, packs, kernels, snapshots, asked)
+    {
+        let total = ledger.entry(name).or_insert(0u64);
+        *total = total.saturating_add(bytes);
+    }
+    ledger
+}
+
+/// [`voxel_ledger`]'s slabs each as its take keys it: by name, and by the
+/// region (its index) or the stream (its index) that lays it; each slab a
+/// kernel runs in pieces of (`gemm::ADAPTIVE`) at what it needs to work.
+pub(super) fn voxel_slabs(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+    kernels: Kernels,
+    snapshots: u32,
+    asked: &Asked,
+) -> std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64> {
+    if budgets.voxels.is_none() {
+        return std::collections::BTreeMap::new();
+    }
+    #[cfg(feature = "device")]
+    {
+        use crate::dispatch::Laid;
+        let carved =
+            poem_compiler::arena::value_rows(trace, &compiled.classes, &compiled.voxel_growth);
+        let rows = |value: poem_ir::ValueId| {
+            carved
+                .get(value.0 as usize)
+                .copied()
+                .flatten()
+                .map_or(0, |rows| {
+                    u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                })
+        };
+        let width = |value: poem_ir::ValueId| {
+            trace
+                .values
+                .get(value.0 as usize)
+                .and_then(|decl| decl.ty.row_shape())
+                .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(u32::MAX))
+        };
+        // (a value the load holds bf16 where its walk lands f32,
+        // `narrow::gdn_out_bf16`)
+        let narrowed = |value: poem_ir::ValueId| {
+            trace.values.get(value.0 as usize).is_some_and(|decl| {
+                matches!(
+                    decl.ty,
+                    poem_ir::Ty::Tensor {
+                        dtype: poem_ir::Dtype::Bf16,
+                        ..
+                    }
+                )
+            })
+        };
+        // A load that buffers its recurrences' rows runs each chunked scan
+        // over its fire's extended run, a lane's replayed rows ahead of its
+        // own (`store::rs::Buffers::rows_ext`, twice the fire's rows): its
+        // planes are laid at those rows.
+        let buffers = matches!(crate::store::rs::read(trace, 1), Ok(Some(_)));
+        let extended = |value: poem_ir::ValueId| crate::store::rs::Buffers::rows_ext(rows(value));
+        let runs_extended = |node: &poem_ir::Node| {
+            buffers
+                && matches!(
+                    node.op,
+                    poem_ir::Operation::Ssm(poem_ir::Ssm::GatedDelta { .. })
+                )
+                && !poem_compiler::regime::is_step_arm(trace, node)
+        };
+        // Each slab as its take keys it: by name, and by the region or the
+        // stream that lays it.
+        let mut slabs = std::collections::BTreeMap::<(&'static str, Laid, u32), u64>::new();
+        let mut lay = |name, laid, at, bytes: u64| {
+            let most = slabs.entry((name, laid, at)).or_insert(0);
+            *most = (*most).max(bytes);
+        };
+        // The streams a slab of one a stream is taken on: the main stream
+        // (a fire wider than the side streams run for runs every region on
+        // it), and each whose regions run a node `takes`.
+        let streams_taking = |takes: &dyn Fn(u32, &poem_ir::Operation) -> bool| {
+            let mut streams = std::collections::BTreeSet::from([0u32]);
+            for region in &compiled.regions {
+                if region.nodes.clone().any(|node| {
+                    trace
+                        .nodes
+                        .get(node as usize)
+                        .is_some_and(|n| takes(node, &n.op))
+                }) {
+                    streams.insert(region.stream);
+                }
+            }
+            streams
+        };
+        for (at, region) in compiled.regions.iter().enumerate() {
+            for node in region.nodes.clone() {
+                let Some(node) = trace.nodes.get(node as usize) else {
+                    continue;
+                };
+                let rows: &dyn Fn(poem_ir::ValueId) -> u32 = if runs_extended(node) {
+                    &extended
+                } else {
+                    &rows
+                };
+                let stated = crate::dispatch::stated_scratch(
+                    &node.op,
+                    rows,
+                    &width,
+                    &narrowed,
+                    budgets.tokens.max_lanes,
+                    snapshots,
+                    kernels.gdn,
+                );
+                for (name, bytes, laid) in stated {
+                    match laid {
+                        Laid::Region => {
+                            lay(name, laid, u32::try_from(at).unwrap_or(u32::MAX), bytes)
+                        }
+                        // (a fire wider than the side streams run for, or
+                        // a conditional body, runs every region on the main
+                        // stream, as lane 0: its slab is laid there too)
+                        Laid::Stream | Laid::Shared => {
+                            for stream in [0, region.stream] {
+                                lay(name, laid, stream, bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            // A region its fallback copies gathers its token rows into one
+            // slab of its own, at the most a fire holds.
+            let axis = compiled.axis_of(at);
+            if poem_exec::fire::fallback::answers(compiled, axis, region.nodes.clone())
+                .contains(&poem_compiler::Fallback::Copy)
+                && crate::window::copyable(trace, region)
+            {
+                let slotted = |id: poem_ir::ValueId| {
+                    !matches!(
+                        compiled.arena.placements.get(id.0 as usize),
+                        None | Some(poem_compiler::arena::Placement::Elided)
+                    )
+                };
+                let tokens = poem_compiler::arena::FireRows::ceilings(budgets).tokens;
+                let (name, bytes) = crate::dispatch::copy::stated_copy(
+                    trace,
+                    region,
+                    &slotted,
+                    u32::try_from(tokens).unwrap_or(u32::MAX),
+                );
+                lay(
+                    name,
+                    Laid::Region,
+                    u32::try_from(at).unwrap_or(u32::MAX),
+                    bytes,
+                );
+            }
+        }
+        // Each product's rows at the ceilings and its columns (its weight's
+        // rows, every part of them).
+        let shapes: Vec<(u32, u64)> = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                poem_ir::Operation::Linear(poem_ir::Linear::Matmul { act, y, .. }) => {
+                    Some((rows(*act), u64::from(width(*y))))
+                }
+                _ => None,
+            })
+            .collect();
+        let product_slabs = products(trace)
+            .map(|widest| {
+                crate::kernels_cuda::linear::gemm::stream_slabs(
+                    kernels.workspace_mb,
+                    widest,
+                    &shapes,
+                    kernels.anchor_run,
+                )
+            })
+            .into_iter()
+            .flatten();
+        let product_streams = streams_taking(&|_, op| matches!(op, poem_ir::Operation::Linear(_)));
+        for (name, bytes, laid) in product_slabs {
+            for &stream in &product_streams {
+                lay(name, laid, stream, bytes);
+            }
+        }
+        // A pack's slabs are one a stream, each the most any launch asks: of
+        // every op's pack call, every cover's pack-bound realization and
+        // every plain paged attention (prefill or decode), at the ceilings
+        // and at each token rung the lattice fires (a split's partials are
+        // widest at a narrow fire, not the top).
+        let ceilings = poem_compiler::arena::FireRows::ceilings(budgets);
+        let fires = std::iter::once(ceilings).chain(
+            (budgets.tokens.buckets.iter())
+                .filter(|&&bucket| bucket <= budgets.tokens.max_tokens)
+                .map(|&bucket| poem_compiler::arena::FireRows {
+                    tokens: u64::from(bucket),
+                    lanes: u64::from(bucket.min(budgets.tokens.max_lanes)),
+                    ..ceilings
+                }),
+        );
+        let mut stated_packs = Vec::<crate::plugins::StatedScratch>::new();
+        for fire in fires {
+            let rows = |value: poem_ir::ValueId| {
+                carved
+                    .get(value.0 as usize)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |rows| u32::try_from(rows.at(fire)).unwrap_or(u32::MAX))
+            };
+            // A paged attention of one shape at one bucket is asked once:
+            // every layer of it asks the same.
+            let mut paged = std::collections::BTreeSet::new();
+            poem::star::pattern::configure_scope(|| {
+                for (at, node) in trace.nodes.iter().enumerate() {
+                    if let Some(call) = crate::dispatch::pack_call::pack_call(&node.op, &rows) {
+                        stated_packs.push(asked.stated(Ask::Node(at), &call, &rows, || {
+                            packs.stated_scratch(trace, &call, &rows)
+                        }));
+                    }
+                    if let poem_ir::Operation::Attn(op @ poem_ir::Attn::Paged { q, o, .. }) =
+                        &node.op
+                        && paged.insert((rows(*o), width(*q), paged_shape(op)))
+                    {
+                        for lanes in lane_bounds(rows(*o)) {
+                            for (k, call) in paged_calls(op, &width, lanes).enumerate() {
+                                let ask = Ask::Paged(at, lanes, k);
+                                stated_packs.push(asked.stated(ask, &call, &rows, || {
+                                    packs.stated_scratch(trace, &call, &rows)
+                                }));
+                            }
+                        }
+                    }
+                }
+                for (c, cover) in trace.covers.iter().enumerate() {
+                    for (k, cand) in cover.candidates.iter().enumerate() {
+                        let state = || packs.stated_cover_scratch(trace, cand, &rows);
+                        stated_packs.push(match cand.call.as_ref() {
+                            Some(call) => asked.stated(Ask::Cover(c, k), call, &rows, state),
+                            None => state(),
+                        });
+                    }
+                }
+            });
+        }
+        let packed = stated_packs.iter().map(|s| s.scratch).max().unwrap_or(0);
+        let pool = (stated_packs.iter())
+            .map(|s| s.step_plan_pool)
+            .max()
+            .unwrap_or(0);
+        let one = |_: poem_ir::ValueId| 1;
+        let pack_streams = streams_taking(&|node, op| {
+            crate::dispatch::pack_call::pack_call(op, &one).is_some()
+                || matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::Paged { .. }))
+                || (trace.covers.iter())
+                    .any(|cover| !cover.candidates.is_empty() && cover.span.contains(&node))
+        });
+        for (name, bytes) in [
+            (PACK_SCRATCH, packed),
+            (crate::plugins::STEP_PLAN_POOL, pool),
+        ] {
+            if bytes > 0 {
+                for &stream in &pack_streams {
+                    lay(name, Laid::Stream, stream, bytes);
+                }
+            }
+        }
+        slabs
+    }
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (trace, compiled, packs, kernels, snapshots, asked);
+        std::collections::BTreeMap::new()
+    }
+}
+
+/// The slabs whose bytes laid (`laid`, every key of a name together)
+/// differ from what the fit's ledger counts of them (`slabs`), each with
+/// both: empty where every slab is laid at what the fit charged for it.
+#[cfg(feature = "device")]
+pub(super) fn laid_against_ledger(
+    laid: &[(crate::kernels_cuda::jit::SlabKey, usize)],
+    slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
+) -> Vec<(&'static str, u64, u64)> {
+    let mut by_name = std::collections::BTreeMap::<&'static str, (u64, u64)>::new();
+    for (key, bytes) in laid {
+        by_name.entry(key.name).or_default().0 += u64::try_from(*bytes).unwrap_or(u64::MAX);
+    }
+    for (&(name, _, _), &counted) in slabs {
+        by_name.entry(name).or_default().1 += counted;
+    }
+    by_name
+        .into_iter()
+        .filter(|&(_, (laid, counted))| laid != counted)
+        .map(|(name, (laid, counted))| (name, laid, counted))
+        .collect()
+}
+
+/// A walk's placements (`placed`) raised to the fit's ledger (`slabs`,
+/// [`voxel_slabs`]): each slab the walk took laid at the most the ledger
+/// counts of it, and each region's slab the ledger counts but no synthetic
+/// fire reached laid as well, so a fire the fit admits past the widest the
+/// walk fired finds its scratch laid rather than refused unplaced. A slab is
+/// keyed as its take keys it (`Ctx::scratch`, `scratch_stream`,
+/// `scratch_shared`): a region's by its index; a stream's by its stream,
+/// `streams[i]` the handle of stream `i` (the main stream first), or by the
+/// lane a shared slab is keyed under.
+#[cfg(feature = "device")]
+pub(super) fn placed_at_ledger(
+    placed: Vec<(crate::kernels_cuda::jit::SlabKey, usize)>,
+    slabs: &std::collections::BTreeMap<(&'static str, crate::dispatch::Laid, u32), u64>,
+    streams: &[usize],
+) -> Vec<(crate::kernels_cuda::jit::SlabKey, usize)> {
+    use crate::dispatch::Laid;
+    use crate::kernels_cuda::jit::SlabKey;
+    use crate::kernels_cuda::jit::ctx::{NO_REGION, SHARED_REGION};
+    let lanes = SHARED_REGION.saturating_sub(1 << 8);
+    let keyed = |key: &SlabKey| -> Option<(Laid, u32)> {
+        if key.region == NO_REGION {
+            let stream = streams.iter().position(|&handle| handle == key.scope)?;
+            Some((Laid::Stream, u32::try_from(stream).ok()?))
+        } else if key.region >= lanes && key.region <= SHARED_REGION {
+            Some((Laid::Shared, SHARED_REGION - key.region))
+        } else {
+            Some((Laid::Region, key.region))
+        }
+    };
+    let mut placed = placed;
+    for (key, bytes) in &mut placed {
+        if let Some((laid, at)) = keyed(key)
+            && let Some(&counted) = slabs.get(&(key.name, laid, at))
+        {
+            let counted = usize::try_from(counted).unwrap_or(usize::MAX);
+            // (a slab its kernel runs in pieces of is laid at what the fit
+            // counted of it, whatever the walk's fires asked)
+            *bytes = if crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(&key.name) {
+                counted
+            } else {
+                (*bytes).max(counted)
+            };
+        }
+    }
+    let Some(arena) = placed.first().map(|(key, _)| key.arena) else {
+        return placed;
+    };
+    let taken: std::collections::BTreeSet<(&'static str, Laid, u32)> = (placed.iter())
+        .filter_map(|(key, _)| keyed(key).map(|(laid, at)| (key.name, laid, at)))
+        .collect();
+    // A slab the walk never took is keyed as its kernel takes it: by its
+    // region, its stream's handle, or its lane, on a stream the load runs.
+    let mut added = Vec::new();
+    for (&(name, laid, at), &counted) in slabs {
+        if counted == 0 || taken.contains(&(name, laid, at)) {
+            continue;
+        }
+        let (region, scope) = match laid {
+            Laid::Region => (at, 0),
+            Laid::Stream => match streams.get(at as usize) {
+                Some(&handle) => (NO_REGION, handle),
+                None => continue,
+            },
+            Laid::Shared if (at as usize) < streams.len() => (SHARED_REGION - at, 0),
+            Laid::Shared => continue,
+        };
+        added.push((
+            SlabKey {
+                arena,
+                name,
+                region,
+                scope,
+            },
+            usize::try_from(counted).unwrap_or(usize::MAX),
+        ));
+    }
+    placed.extend(added);
+    placed
+}
+
+/// The lane counts a launch of `bucket` rows may bound its lanes to, for
+/// a load to ask a pack's `configure` at each: a fire's own lanes, a
+/// captured body's carve, or a lane a row (`Run::lane_bound`), so any of
+/// 1..=`bucket`. A plan's shape turns on its lanes only through the rows a
+/// lane holds at most past the others' one each (`bucket - lanes + 1`), at
+/// thresholds of a power of two; each count a power of two from either end
+/// stands for the run of counts between, the widest of each.
+#[cfg(feature = "device")]
+fn lane_bounds(bucket: u32) -> std::collections::BTreeSet<u32> {
+    let bucket = bucket.max(1);
+    let mut lanes = std::collections::BTreeSet::from([1, bucket]);
+    let mut p = 1u32;
+    while p <= bucket {
+        lanes.insert(p);
+        lanes.insert(bucket - p + 1);
+        if p < bucket {
+            lanes.insert(bucket - p);
+        }
+        p = p.saturating_mul(2);
+        if p == u32::MAX {
+            break;
+        }
+    }
+    lanes
+}
+
+/// What of a paged attention its pack's plan reads past its rows: its
+/// heads, head width and mask.
+#[cfg(feature = "device")]
+fn paged_shape(op: &poem_ir::Attn) -> (u32, u32, bool) {
+    match op {
+        poem_ir::Attn::Paged {
+            head_dim,
+            kv_heads,
+            mask,
+            ..
+        } => (*head_dim, *kv_heads, mask.is_some()),
+        _ => (0, 0, false),
+    }
+}
+
+/// The `attn.paged` calls a plain paged attention `op` binds, its prefill
+/// and its decode, at `lanes` a fire: its strides equal, as a pool's are
+/// (their figure enters no slab a `configure` states).
+#[cfg(feature = "device")]
+fn paged_calls(
+    op: &poem_ir::Attn,
+    width: &dyn Fn(poem_ir::ValueId) -> u32,
+    lanes: u32,
+) -> impl Iterator<Item = poem_ir::BoundCall> {
+    let (q, head_dim, kv_heads, masked) = match op {
+        poem_ir::Attn::Paged {
+            q,
+            head_dim,
+            kv_heads,
+            mask,
+            ..
+        } => (*q, *head_dim, *kv_heads, mask.is_some()),
+        _ => (poem_ir::ValueId(0), 0, 0, false),
+    };
+    let stride = head_dim.saturating_mul(kv_heads);
+    [false, true].into_iter().filter_map(move |is_decode| {
+        (head_dim > 0).then_some(())?;
+        crate::dispatch::pack_call::paged_call(
+            op,
+            crate::dispatch::pack_call::Paged {
+                q_heads: width(q) / head_dim,
+                max_lanes: lanes.max(1),
+                k_stride: stride,
+                v_stride: stride,
+                is_decode,
+                hnd_layout: false,
+                has_mask: masked,
+                chunk_floor_tokens: 0,
+            },
+        )
+    })
+}
+
+/// [`voxel_ledger`]'s bytes, all its slabs together.
+pub(super) fn voxel_scratch(
+    trace: &poem_ir::Trace,
+    compiled: &CompiledModel,
+    budgets: &Budgets,
+    packs: &crate::plugins::LoadedPacks,
+    kernels: Kernels,
+    snapshots: u32,
+    asked: &Asked,
+) -> u64 {
+    voxel_ledger(trace, compiled, budgets, packs, kernels, snapshots, asked)
+        .values()
+        .fold(0, |sum, &bytes| sum.saturating_add(bytes))
+}
+
+/// The slabs a size-only walk laid (`walked`: by name, every slab of it
+/// together) past what the voxel fit's ledger counts of them (`ledger`),
+/// each with what the walk laid and what the ledger counted: a voxel load
+/// whose walk lays more than its fit counted would hold the card past the
+/// room the fit seated its classes in. Empty where the walk is within it.
+pub(super) fn walk_past_ledger<'a>(
+    walked: &[(&'a str, usize)],
+    ledger: &std::collections::BTreeMap<&'static str, u64>,
+) -> Vec<(&'a str, u64, u64)> {
+    walked
+        .iter()
+        .filter(|(name, _)| !crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(name))
+        .filter_map(|&(name, bytes)| {
+            let counted = ledger.get(name).copied().unwrap_or(0);
+            let laid = u64::try_from(bytes).unwrap_or(u64::MAX);
+            (laid > counted).then_some((name, laid, counted))
+        })
+        .collect()
+}
+
+/// The slabs the voxel fit's ledger counts (`ledger`) that a size-only walk
+/// laid less of (`walked`: by name, every slab of it together), each with
+/// what the walk laid and what the ledger counted: a fire the fit admits
+/// past the walk's own asks more of such a slab than was laid.
+pub(super) fn walk_short_of_ledger(
+    walked: &[(&'static str, usize)],
+    ledger: &std::collections::BTreeMap<&'static str, u64>,
+) -> Vec<(&'static str, u64, u64)> {
+    ledger
+        .iter()
+        .filter_map(|(&name, &counted)| {
+            let laid = (walked.iter())
+                .find(|&&(walked, _)| walked == name)
+                .map_or(0, |&(_, bytes)| u64::try_from(bytes).unwrap_or(u64::MAX));
+            (laid < counted).then_some((name, laid, counted))
+        })
+        .collect()
+}
+
+/// The widest row of a value `trace` reads or writes, where it runs a
+/// product (a `Linear` op): what the slabs its products ask one a stream
+/// are as wide as. `None` where it runs none.
+fn products(trace: &poem_ir::Trace) -> Option<u64> {
+    trace
+        .nodes
+        .iter()
+        .any(|node| matches!(node.op, poem_ir::Operation::Linear(_)))
+        .then(|| {
+            (trace.values.iter())
+                .filter_map(|decl| decl.ty.row_shape().map(|(_, width)| width))
+                .max()
+                .unwrap_or(0)
+        })
+}
+
+/// The slab a kernel pack's `configure` lays its scratch in, one a stream
+/// ([`crate::plugins::LoadedPacks::stated_scratch`] prices it).
+pub(super) const PACK_SCRATCH: &str = "poem.configure.scratch";
+
+/// The slabs [`voxel_scratch`] counts over `trace`, by name: each a
+/// dispatch states, the products' stream slabs, and the packs'.
+pub(super) fn counted_slabs(trace: &poem_ir::Trace) -> std::collections::BTreeSet<&'static str> {
+    use crate::kernels_cuda::ssm_walk::GdnDevice;
+    let one = |_: poem_ir::ValueId| 1;
+    // (each walk a device may take of a gated-delta scan, its output landed
+    // wide: one taking the two-launch scan, one the three launches)
+    let walks = [
+        GdnDevice {
+            fused: true,
+            smem_optin: Some(u32::MAX),
+            ..GdnDevice::default()
+        },
+        GdnDevice::default(),
+    ];
+    trace
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            walks.into_iter().flat_map(|gdn| {
+                crate::dispatch::stated_scratch(&node.op, &one, &one, &|_| true, 1, 0, gdn)
+            })
+        })
+        .map(|(name, bytes, _)| (name, bytes))
+        .chain(
+            products(trace)
+                .map(|widest| crate::kernels_cuda::linear::gemm::stream_slabs(0, widest, &[], 0))
+                .into_iter()
+                .flatten()
+                .map(|(name, bytes, _)| (name, bytes)),
+        )
+        .map(|(name, _)| name)
+        .chain([
+            PACK_SCRATCH,
+            crate::plugins::STEP_PLAN_POOL,
+            crate::dispatch::copy::SLAB,
+        ])
+        .collect()
+}
+
+/// Of the slabs laid apart from the ledger (`against`, [`laid_against_ledger`]:
+/// name, laid, counted), those the ledger prices: a slab it counts none of
+/// is one its walk lays and no stated scratch names (ROCm's
+/// `linear.moe_lt_in` and `_out`, `linear.quant.gemm_part`, and
+/// `linear.rocblas_workspace`), not a miscount of one it claims.
+#[cfg(any(feature = "device", test))]
+pub(super) fn priced_miscounts<'a>(against: &[(&'a str, u64, u64)]) -> Vec<(&'a str, u64, u64)> {
+    (against.iter())
+        .filter(|&&(_, _, counted)| counted > 0)
+        .copied()
+        .collect()
+}
+
+/// The slabs a size-only walk laid (`walked`, by name) that the voxel fit
+/// does not count (`counted`): a slab of a voxel load the fit never priced,
+/// which would leave the fit past the card. Empty where it counts them all.
+pub(super) fn unpriced_slabs<'a>(
+    walked: &[(&'a str, usize)],
+    counted: &std::collections::BTreeSet<&'static str>,
+) -> Vec<&'a str> {
+    walked
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !counted.contains(name))
+        .collect()
+}
+
+#[cfg(test)]
+mod refit_tests {
+    use super::widest_fitting;
+
+    /// Krea-2 (MXFP8) on a 32 GB card: the fire's working set is owed half
+    /// of the 9324 MiB past the weights, and 7513 rows at 512 lanes take
+    /// 4682 MiB of it, 20 over. A 1024² picture's lane fires 4113 rows, the
+    /// floor its seats keep. Halving the top cut it to 3445, under the
+    /// seats, and grew none of it back; the widest rung that fits keeps a
+    /// top a rung under the chosen one, and never goes under the floor.
+    #[test]
+    fn a_fire_a_little_over_its_room_keeps_the_widest_top_that_fits() {
+        let mib = |n: u64| n << 20;
+        let room = mib(9324) / 2;
+        let working = |rows: u32| u64::from(rows) * mib(4682) / 7513;
+        let rungs = [4113, 4608, 5120, 5632, 6144, 6656, 7168, 7513];
+        let top = widest_fitting(&rungs, |rows| Ok(working(rows) <= room)).unwrap();
+        assert_eq!(top, 7168);
+        assert_eq!(widest_fitting(&rungs, |_| Ok(false)).unwrap(), 4113);
+        assert_eq!(widest_fitting(&rungs, |_| Ok(true)).unwrap(), 7513);
+        assert_eq!(super::super::seats_floor(7513, 512, 0, 4096, 17), 4113);
+        assert_eq!(super::super::seats_floor(7513, 512, 0, 0, 17), 512);
+    }
+
+    /// A load the voxel fit seats no input of (a token load, or one the
+    /// uniform fit serves) is cut as the uniform fit cuts it: the same figures halve
+    /// its top to 3756 and grow none of it back with its lanes uncut, the
+    /// start the uniform fit's makes, where a seated load keeps 7168.
+    #[test]
+    fn a_load_seating_no_input_is_cut_as_a_token_load_is() {
+        use super::{halved, widened};
+        let mib = |n: u64| n << 20;
+        let room = mib(9324) / 2;
+        let fits = |rows: u32| Ok(u64::from(rows) * mib(4682) / 7513 <= room);
+        let top = halved(7513, 1024, |rows| rows, fits).unwrap();
+        assert_eq!(top, 3756);
+        assert_eq!(
+            widened(top, 7513, |rows| rows, |_| Ok(false)).unwrap(),
+            3756
+        );
+        assert_eq!(
+            halved(7513, 1024, |rows| rows, |_| Ok(false)).unwrap(),
+            1024
+        );
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::unpriced_slabs;
+
+    /// A debug build holds a slab the ledger prices to its count, and only
+    /// those: one no stated scratch names (a ROCm kernel's own) is laid at
+    /// the walk's ask and warned of, not a miscount.
+    #[test]
+    fn only_a_slab_the_ledger_prices_is_held_to_its_count() {
+        let against = [
+            ("linear.moe_lt_in", 4096, 0),
+            ("attn.ragged.schedule", 8192, 4096),
+        ];
+        assert_eq!(
+            super::priced_miscounts(&against),
+            vec![("attn.ragged.schedule", 8192, 4096)]
+        );
+    }
+
+    /// A walk's slabs are laid at the ledger's: a region's slab the walk
+    /// took at less, raised; a stream's, by its stream's handle or a shared
+    /// slab's lane, raised; a region's slab no synthetic fire reached, laid,
+    /// and a stream's on a stream the load runs, keyed as the walk took it
+    /// on another; a slab the ledger does not count, as the walk asked.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_walks_slabs_are_laid_at_the_ledgers() {
+        use crate::dispatch::Laid;
+        use crate::kernels_cuda::jit::SlabKey;
+        use crate::kernels_cuda::jit::ctx::{NO_REGION, SHARED_REGION};
+        let key = |name, region, scope| SlabKey {
+            arena: 7,
+            name,
+            region,
+            scope,
+        };
+        let slabs = std::collections::BTreeMap::from([
+            (("attn.ragged.schedule", Laid::Region, 3), 13328),
+            (("attn.ragged.schedule", Laid::Region, 9), 4096),
+            (("linear.lt_workspace", Laid::Stream, 0), 1 << 20),
+            (("linear.lt_workspace", Laid::Stream, 1), 1 << 20),
+            (("linear.anchor_products", Laid::Stream, 5), 1 << 20),
+            (("poem.configure.scratch", Laid::Stream, 0), 5000),
+            (("poem.configure.scratch", Laid::Stream, 1), 5000),
+            (("ssm.gdn_chunk_g", Laid::Shared, 0), 3000),
+            (("ssm.gdn_chunk_g", Laid::Shared, 1), 3000),
+            (("ssm.gdn_chunk_w", Laid::Shared, 1), 7000),
+        ]);
+        // (the walk took the scan's g planes on lane 0 at less, and never
+        // reached its w planes: a guard it did not take)
+        let walked = vec![
+            (key("attn.ragged.schedule", 3, 0), 12240),
+            (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 10),
+            (key("poem.configure.scratch", NO_REGION, 0xcafe), 4000),
+            (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 1000),
+            (key("fallback.copy", 5, 0), 64),
+        ];
+        let laid = super::placed_at_ledger(walked, &slabs, &[0xcafe, 0xbeef]);
+        assert_eq!(
+            laid,
+            vec![
+                (key("attn.ragged.schedule", 3, 0), 13328),
+                (key("linear.lt_workspace", NO_REGION, 0xbeef), 1 << 20),
+                (key("poem.configure.scratch", NO_REGION, 0xcafe), 5000),
+                (key("ssm.gdn_chunk_g", SHARED_REGION, 0), 3000),
+                (key("fallback.copy", 5, 0), 64),
+                (key("attn.ragged.schedule", 9, 0), 4096),
+                (key("linear.lt_workspace", NO_REGION, 0xcafe), 1 << 20),
+                (key("poem.configure.scratch", NO_REGION, 0xbeef), 5000),
+                (key("ssm.gdn_chunk_g", SHARED_REGION - 1, 0), 3000),
+                (key("ssm.gdn_chunk_w", SHARED_REGION - 1, 0), 7000),
+            ]
+        );
+        // every slab the ledger counts on a stream the load runs is laid at it
+        let mut named: std::collections::BTreeMap<(&str, Laid, u32), u64> = slabs
+            .into_iter()
+            .filter(|((_, laid, at), _)| *laid == Laid::Region || *at < 2)
+            .collect();
+        named.insert(("fallback.copy", Laid::Region, 5), 64);
+        assert!(super::laid_against_ledger(&laid, &named).is_empty());
+    }
+
+    /// A slab its kernel runs in pieces of is laid at what the fit counted
+    /// of it (the run it chose, here the least), not at the most the walk's
+    /// fires asked: what is laid is what was counted.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_slab_run_in_pieces_is_laid_at_its_count_not_the_walks_ask() {
+        use crate::dispatch::Laid;
+        use crate::kernels_cuda::jit::SlabKey;
+        use crate::kernels_cuda::jit::ctx::NO_REGION;
+        use crate::kernels_cuda::linear::gemm::{ANCHOR_PRODUCTS, ANCHOR_WORKING_BYTES};
+        let key = |scope| SlabKey {
+            arena: 7,
+            name: ANCHOR_PRODUCTS,
+            region: NO_REGION,
+            scope,
+        };
+        let slabs = std::collections::BTreeMap::from([(
+            (ANCHOR_PRODUCTS, Laid::Stream, 0),
+            ANCHOR_WORKING_BYTES,
+        )]);
+        let laid = super::placed_at_ledger(vec![(key(0xcafe), 256 << 20)], &slabs, &[0xcafe]);
+        assert_eq!(laid, vec![(key(0xcafe), 16 << 20)]);
+        assert!(super::laid_against_ledger(&laid, &slabs).is_empty());
+    }
+
+    /// The deployments past the catalog's plain targets the device tests
+    /// sweep: a model whose voxels are a part of it.
+    #[cfg(feature = "device")]
+    const PARTS: &[&str] = &["haru-audio-bf16-kv-bf16"];
+
+    /// Families the ledger test must seat among every target it sweeps: a
+    /// token model, a video model whose causal convolutions keep frame
+    /// caches, a speech model's codec beside its gated-delta trunk, a
+    /// picture model, a picture model whose text encoder attends paged, a
+    /// speech model whose banks route grouped and one beside its flow.
+    #[cfg(feature = "device")]
+    const LEDGERED: &[&str] = &[
+        "qwen3",
+        "wan2",
+        "haru",
+        "sd15",
+        "krea2",
+        "qwen3_tts",
+        "voxcpm2",
+    ];
+
+    /// A load buffering its recurrences' rows runs a chunked scan over the
+    /// fire's extended run, its lanes' replayed rows ahead of their own:
+    /// haru on the L40S (a 38968-token top, 512 lanes) laid its scan's
+    /// `u` and `w` planes at 638976000 bytes each, the run's 77936 rows
+    /// and a chunk, where the ledger counted the fire's 38968. The ledger
+    /// counts what the walk lays, of the walk the card takes: the L40S's
+    /// two-launch scan, none of the three launches' planes (its walk laid
+    /// none of them), no step's (its widths step fused), no head repeat.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_buffering_loads_scan_is_counted_over_its_extended_run() {
+        let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
+        let counted = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::rows(PARTS),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let mut budgets =
+                    poem_compiler::Budgets::of(poem_compiler::Budget::new(512, 38968));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 512)
+                {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let profile = poem_compiler::DeviceProfile {
+                    dag_streams: true,
+                    dag_streams_until: 256,
+                    ..poem_compiler::DeviceProfile::default()
+                };
+                let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                    .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                let ledger = super::voxel_ledger(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    L40S,
+                    0,
+                    &Default::default(),
+                );
+                for plane in ["attn.ssm_gdn_chunk_u", "attn.ssm_gdn_chunk_w"] {
+                    assert_eq!(
+                        ledger.get(plane),
+                        Some(&638_976_000),
+                        "{}: `{plane}`",
+                        row.name
+                    );
+                }
+                for plane in [
+                    "attn.ssm_gdn_chunk_qb",
+                    "attn.ssm_gdn_chunk_kb",
+                    "attn.ssm_gdn_chunk_kt",
+                    "attn.ssm_gdn_chunk_vnt",
+                    "attn.ssm_gdn_chunk_hct",
+                    "attn.ssm_gdn_chunk_repeat",
+                    "attn.ssm_gdn_step_qk",
+                    "attn.ssm_gdn_step_v",
+                    "attn.ssm_gdn_step_gates",
+                ] {
+                    assert_eq!(ledger.get(plane), None, "{}: `{plane}`", row.name);
+                }
+            },
+        );
+        assert_eq!(counted.len(), PARTS.len());
+    }
+
+    /// An L40S's gated-delta walks (`profiles/sm89.toml`): the two-launch
+    /// scan, a quarter head a block in its 99 KiB, 32 rows at most scanned
+    /// in order; no tcgen05.
+    #[cfg(feature = "device")]
+    const L40S_GDN: crate::kernels_cuda::ssm_walk::GdnDevice =
+        crate::kernels_cuda::ssm_walk::GdnDevice {
+            tc5: false,
+            fused: true,
+            smem_optin: Some(99 * 1024),
+            scan_until: 32,
+        };
+
+    /// An L40S's kernels, its products' workspace at 8 MiB.
+    #[cfg(feature = "device")]
+    const L40S: super::Kernels = super::Kernels {
+        workspace_mb: 8,
+        anchor_run: crate::kernels_cuda::linear::gemm::UNFUSED_BYTES as u64,
+        gdn: L40S_GDN,
+    };
+
+    /// The card the packs' `configure` states scratch for: an L40S's.
+    #[cfg(feature = "device")]
+    fn l40s() -> crate::plugins::DeviceMeta {
+        crate::plugins::DeviceMeta {
+            sm_count: 142,
+            sm_arch: 89,
+            sm_major: 8,
+            sm_minor: 9,
+            max_smem: 100 * 1024,
+            max_smem_optin: 99 * 1024,
+            max_cluster: 1,
+            ..Default::default()
+        }
+    }
+
+    /// A fire just past `compiler.dag_streams_until` runs every region on the
+    /// main stream, as lane 0, so a slab its dispatch states one a stream or
+    /// one a lane (a causal conv's frame cache, a gated-delta scan's planes)
+    /// is taken there whichever stream's regions state it: the ledger counts
+    /// every such slab on the main stream too, where the walk lays it.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_serial_fire_finds_every_stated_stream_slab_on_the_main_stream() {
+        use crate::dispatch::Laid;
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
+        let until = 64;
+        let counted = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats)
+                .filter(|row| LEDGERED.iter().any(|name| row.name.starts_with(name))),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let profile = poem_compiler::DeviceProfile {
+                    dag_streams: true,
+                    dag_streams_until: until,
+                    ..poem_compiler::DeviceProfile::default()
+                };
+                let compiled = poem_compiler::compile_axes(&trace, &budgets, &profile)
+                    .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                assert!(
+                    !crate::record::forks(&compiled, until + 1, &[]),
+                    "{}: a fire past {until} rows runs in order",
+                    row.name
+                );
+                let slabs = super::voxel_slabs(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    L40S,
+                    0,
+                    &Default::default(),
+                );
+                for &(name, laid, at) in slabs.keys() {
+                    if laid != Laid::Region {
+                        assert!(
+                            slabs.contains_key(&(name, laid, 0)),
+                            "{}: `{name}`, counted on stream {at}, is not counted on the main \
+                             stream",
+                            row.name
+                        );
+                    }
+                }
+                slabs
+                    .keys()
+                    .filter(|(_, laid, _)| *laid != Laid::Region)
+                    .count()
+            },
+        );
+        // (the voxel families among them count such slabs)
+        assert!(
+            counted.iter().filter(|&&n| n > 0).count() >= 3,
+            "{counted:?}"
+        );
+    }
+
+    /// The unfused leg's products run in pieces of whatever is laid of
+    /// them: the fit counts that slab at the run it is given (the full 256
+    /// MiB of its widest product's rows, or the whole product where less;
+    /// 16 MiB at the least), and a narrower run counts less.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_slab_run_in_pieces_is_counted_at_its_run() {
+        use crate::kernels_cuda::linear::gemm::{ANCHOR_PRODUCTS, ANCHOR_WORKING_BYTES};
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let packs = crate::plugins::LoadedPacks::stating(&[], l40s());
+        let counted = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with("flux2")),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let compiled = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .unwrap_or_else(|why| panic!("{}: {why}", row.name));
+                let anchors = |anchor_run: u64| -> Vec<u64> {
+                    let kernels = super::Kernels { anchor_run, ..L40S };
+                    super::voxel_slabs(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        kernels,
+                        0,
+                        &Default::default(),
+                    )
+                    .into_iter()
+                    .filter(|((name, ..), _)| *name == ANCHOR_PRODUCTS)
+                    .map(|(_, bytes)| bytes)
+                    .collect()
+                };
+                let (most, least) = (anchors(L40S.anchor_run), anchors(ANCHOR_WORKING_BYTES));
+                assert!(!least.is_empty(), "{}: no products' slab", row.name);
+                for (&most, &least) in most.iter().zip(&least) {
+                    // (its rows are far narrower than 8 MiB: a run of them
+                    // fills most of the run)
+                    assert!(
+                        least <= ANCHOR_WORKING_BYTES && least * 2 >= ANCHOR_WORKING_BYTES,
+                        "{}: counted {least} bytes, not a working run",
+                        row.name
+                    );
+                    assert!(
+                        most > least && most <= L40S.anchor_run,
+                        "{}: counted {most} bytes at the full run",
+                        row.name
+                    );
+                }
+                least.len()
+            },
+        );
+        assert!(!counted.is_empty());
+    }
+
+    /// The pack scratch a voxel load's ledger counts holds the widest plan
+    /// any walk of its rungs asks, at any lane count a launch bounds its
+    /// lanes to. Krea-2's text encoder (32 query heads over 8 key heads of
+    /// 128) on a card of 82 SMs splits its prefill at a narrow rung: the
+    /// walk launched it at a 305-row bucket bounded to 256 lanes, a plan of
+    /// 70553600 bytes, in a load whose budget names 240 lanes. The ledger
+    /// counts at least that.
+    #[cfg(feature = "device")]
+    #[test]
+    fn the_ledger_holds_a_split_prefill_at_any_lane_bound() {
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let card = crate::plugins::DeviceMeta {
+            sm_count: 82,
+            sm_arch: 120,
+            sm_major: 12,
+            sm_minor: 0,
+            ..l40s()
+        };
+        let packs = crate::plugins::LoadedPacks::stating(&specs, card);
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).filter(|row| row.name.starts_with("krea2")),
+            poem_ir::Platform::Cuda,
+            |_, trace| {
+                let mut tokens = poem_compiler::Budget::new(240, 305);
+                tokens.buckets = vec![256, 280, 305];
+                let mut budgets = poem_compiler::Budgets::of(tokens);
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let compiled = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .expect("krea2 compiles");
+                // the walk's launch: the encoder's attention at 305 rows, 256 lanes
+                let op = (trace.nodes.iter())
+                    .find_map(|node| match &node.op {
+                        poem_ir::Operation::Attn(op @ poem_ir::Attn::Paged { q, head_dim, .. })
+                            if trace.values[q.0 as usize]
+                                .ty
+                                .row_shape()
+                                .is_some_and(|(_, width)| width == 32 * u64::from(*head_dim)) =>
+                        {
+                            Some(op.clone())
+                        }
+                        _ => None,
+                    })
+                    .expect("the text encoder's paged attention");
+                let width = |v: poem_ir::ValueId| {
+                    (trace.values[v.0 as usize].ty.row_shape())
+                        .map_or(0, |(_, width)| u32::try_from(width).unwrap_or(0))
+                };
+                let walked = super::paged_calls(&op, &width, 256)
+                    .map(|call| packs.stated_scratch(&trace, &call, &|_| 305).scratch)
+                    .max()
+                    .unwrap_or(0);
+                let ledger = super::voxel_ledger(
+                    &trace,
+                    &compiled,
+                    &budgets,
+                    &packs,
+                    L40S,
+                    0,
+                    &Default::default(),
+                );
+                (
+                    walked,
+                    ledger.get(super::PACK_SCRATCH).copied().unwrap_or(0),
+                )
+            },
+        );
+        assert_eq!(checked.len(), 1);
+        let (walked, counted) = checked[0];
+        assert_eq!(walked, 70_553_600);
+        assert!(
+            counted >= walked,
+            "the ledger counts {counted}, the walk lays {walked}"
+        );
+    }
+
+    // The voxel fit charges each family exactly the ledger the boot holds
+    // its walk to: the scratch the fit counts is the ledger's bytes, a walk
+    // within the ledger passes, and one byte past any of its slabs is
+    // refused by that slab's name, but one its kernel runs in pieces of
+    // (`gemm::ADAPTIVE`), whose walk lays what it works in, not what the
+    // ledger counts. A token model seats no voxels and is
+    // charged none; a slab its take keys by stream is counted once a stream,
+    // not once a region that asks it.
+    #[cfg(feature = "device")]
+    #[test]
+    fn the_voxel_fit_charges_the_ledger_the_walk_is_held_to() {
+        use super::{voxel_ledger, voxel_scratch, walk_past_ledger, walk_short_of_ledger};
+        use crate::store::rs::SNAPSHOTS;
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let packs = crate::plugins::LoadedPacks::stating(&specs, l40s());
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
+                let mut budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 2048));
+                if let Some(ladder) = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4) {
+                    budgets = budgets.with_voxels(ladder);
+                }
+                let compiled = poem_compiler::compile_axes(
+                    &trace,
+                    &budgets,
+                    &poem_compiler::DeviceProfile::default(),
+                )
+                .map_err(|why| format!("{entry}: {why}"));
+                Some(compiled.and_then(|compiled| {
+                    let ledger = voxel_ledger(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        L40S,
+                        SNAPSHOTS,
+                        &Default::default(),
+                    );
+                    let scratch = voxel_scratch(
+                        &trace,
+                        &compiled,
+                        &budgets,
+                        &packs,
+                        L40S,
+                        SNAPSHOTS,
+                        &Default::default(),
+                    );
+                    let total: u64 = ledger.values().sum();
+                    if scratch != total {
+                        return Err(format!(
+                            "{entry}: the fit charges {scratch}, its ledger {total}"
+                        ));
+                    }
+                    // A paged text encoder beside the voxels lays its
+                    // split partials and step plans in the packs' slabs.
+                    let paged = trace.nodes.iter().any(|node| {
+                        matches!(
+                            node.op,
+                            poem_ir::Operation::Attn(poem_ir::Attn::Paged { .. })
+                        )
+                    });
+                    if budgets.voxels.is_some()
+                        && paged
+                        && [super::PACK_SCRATCH, crate::plugins::STEP_PLAN_POOL]
+                            .iter()
+                            .any(|slab| ledger.get(slab).is_none_or(|&bytes| bytes == 0))
+                    {
+                        return Err(format!(
+                            "{entry}: its paged attention's pack slabs: {ledger:?}"
+                        ));
+                    }
+                    if budgets.voxels.is_none() {
+                        return if ledger.is_empty() {
+                            Ok(entry)
+                        } else {
+                            Err(format!("{entry}: a token model charged {ledger:?}"))
+                        };
+                    }
+                    let walked: Vec<(&str, usize)> = ledger
+                        .iter()
+                        .map(|(name, bytes)| (*name, usize::try_from(*bytes).unwrap_or(usize::MAX)))
+                        .collect();
+                    if !walk_past_ledger(&walked, &ledger).is_empty() {
+                        return Err(format!("{entry}: a walk of its own ledger is refused"));
+                    }
+                    for (at, (name, bytes)) in walked.iter().enumerate() {
+                        let mut over = walked.clone();
+                        over[at] = (name, bytes + 1);
+                        let past = walk_past_ledger(&over, &ledger);
+                        let refused: &[&str] =
+                            if crate::kernels_cuda::linear::gemm::ADAPTIVE.contains(name) {
+                                &[]
+                            } else {
+                                &[*name]
+                            };
+                        if past
+                            .iter()
+                            .map(|(name, _, _)| *name)
+                            .ne(refused.iter().copied())
+                        {
+                            return Err(format!(
+                                "{entry}: one byte past `{name}` refused as {past:?}"
+                            ));
+                        }
+                        // (and a walk short of a slab names it alone)
+                        let mut under = walked.clone();
+                        under[at] = (name, bytes.saturating_sub(1));
+                        let short = walk_short_of_ledger(&under, &ledger);
+                        if *bytes > 0 && short.iter().map(|(name, _, _)| *name).ne([*name]) {
+                            return Err(format!(
+                                "{entry}: one byte short of `{name}` named as {short:?}"
+                            ));
+                        }
+                    }
+                    if !walk_short_of_ledger(&walked, &ledger).is_empty() {
+                        return Err(format!("{entry}: a walk of its own ledger is short of it"));
+                    }
+                    let streams = compiled
+                        .regions
+                        .iter()
+                        .map(|region| region.stream)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len() as u64;
+                    let one = |_: poem_ir::ValueId| 1;
+                    let cached = trace.nodes.iter().any(|node| {
+                        crate::dispatch::stated_scratch(
+                            &node.op,
+                            &one,
+                            &one,
+                            &|_| false,
+                            1,
+                            0,
+                            L40S_GDN,
+                        )
+                        .iter()
+                        .any(|(name, _, _)| *name == "conv.conv3d.frame_cache")
+                    });
+                    let frames = ledger.get("conv.conv3d.frame_cache").copied();
+                    match (cached, frames) {
+                        (false, None) => Ok(entry),
+                        (true, Some(bytes)) if bytes > 0 => {
+                            let carved = poem_compiler::arena::value_rows(
+                                &trace,
+                                &compiled.classes,
+                                &compiled.voxel_growth,
+                            );
+                            let rows = |value: poem_ir::ValueId| {
+                                carved
+                                    .get(value.0 as usize)
+                                    .copied()
+                                    .flatten()
+                                    .map_or(0, |rows| {
+                                        u32::try_from(rows.max(&budgets)).unwrap_or(u32::MAX)
+                                    })
+                            };
+                            let width = |value: poem_ir::ValueId| {
+                                trace.values[value.0 as usize]
+                                    .ty
+                                    .row_shape()
+                                    .map_or(0, |(_, width)| {
+                                        u32::try_from(width).unwrap_or(u32::MAX)
+                                    })
+                            };
+                            let widest = trace
+                                .nodes
+                                .iter()
+                                .flat_map(|node| {
+                                    crate::dispatch::stated_scratch(
+                                        &node.op,
+                                        &rows,
+                                        &width,
+                                        &|_| false,
+                                        4,
+                                        0,
+                                        L40S_GDN,
+                                    )
+                                })
+                                .filter(|(name, _, _)| *name == "conv.conv3d.frame_cache")
+                                .map(|(_, bytes, _)| bytes)
+                                .max()
+                                .unwrap_or(0);
+                            if bytes <= widest * streams {
+                                Ok(entry)
+                            } else {
+                                Err(format!(
+                                    "{entry}: {bytes} bytes of frame caches, past one of {widest} \
+                                     on each of {streams} streams"
+                                ))
+                            }
+                        }
+                        (cached, frames) => Err(format!(
+                            "{entry}: frame caches stated {cached}, ledgered {frames:?}"
+                        )),
+                    }
+                }))
+            },
+        );
+        let (seated, failed): (Vec<_>, Vec<_>) =
+            checked.into_iter().flatten().partition(Result::is_ok);
+        assert!(failed.is_empty(), "{failed:?}");
+        let seated: std::collections::BTreeSet<String> = seated.into_iter().flatten().collect();
+        for family in LEDGERED {
+            assert!(seated.contains(*family), "{family}: not seated, {seated:?}");
+        }
+    }
+
+    #[test]
+    fn a_slab_the_voxel_fit_does_not_count_is_named() {
+        let counted = ["conv.conv3d.frame_cache"].into_iter().collect();
+        let walked = [("conv.conv3d.frame_cache", 1), ("conv.unstated", 2)];
+        assert_eq!(unpriced_slabs(&walked, &counted), ["conv.unstated"]);
+        assert!(unpriced_slabs(&walked[..1], &counted).is_empty());
+    }
+
+    /// The decode classes an L40S seated past `conv.upsample`'s guard under
+    /// the one-stream rule, by the program's stem: `(stem, class, its
+    /// widest value's rows)`, each failing its walk there.
+    #[cfg(feature = "device")]
+    const CARD: &[(&str, usize, u32)] = &[
+        ("sd15", 4, 11_568_614),
+        ("sdxl", 5, 14_151_656),
+        ("z_image", 6, 9_101_802),
+    ];
+
+    /// Lanes a card has served in one fire, past what any value's elements
+    /// fit in 32 bits: `(stem, input, voxels)` (kokoro's 56.7 s of `sines`
+    /// at 24 kHz, and 28.8 s).
+    #[cfg(feature = "device")]
+    const SERVED: &[(&str, &str, u64)] =
+        &[("kokoro", "sines", 1_360_800), ("kokoro", "sines", 691_800)];
+
+    /// Programs whose every stated lane its kernels take whole: speech, and
+    /// the transcribers' long recordings.
+    #[cfg(feature = "device")]
+    const WHOLE: &[&str] = &[
+        "kokoro",
+        "parakeet",
+        "nemotron_asr",
+        "qwen3_asr",
+        "qwen3_tts",
+        "chatterbox",
+        "stable_audio",
+    ];
+
+    /// A class is bounded by what its kernels decline (`class_bounds`),
+    /// whatever its program states: seated at its bound beside every other
+    /// class at theirs, no op of any catalog voxel program binds a pack its
+    /// `configure` declines. At the rows the L40S gave sd15's, sdxl's and
+    /// z_image's decodes ([`CARD`]) `conv.upsample` declines, and each is
+    /// bounded below them; the lanes a card has served ([`SERVED`]) and
+    /// every lane speech and the transcribers state ([`WHOLE`]) sit within.
+    #[cfg(feature = "device")]
+    #[test]
+    fn a_class_is_bounded_by_what_its_kernels_decline() {
+        let specs: Vec<poem_ir::KernelSpec> = crate::specs()
+            .iter()
+            .filter(|spec| {
+                !spec.symbol.starts_with("fused.")
+                    && matches!(spec.impl_, poem_ir::KernelImpl::PoemConfigure(_))
+            })
+            .cloned()
+            .collect();
+        let packs = crate::plugins::LoadedPacks::stating(&specs, l40s());
+        let formats = [(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)];
+        let checked = poem_compiler::testing::sweep_over(
+            poem_compiler::testing::targets(&formats).chain(poem_compiler::testing::rows(PARTS)),
+            poem_ir::Platform::Cuda,
+            |row, trace| {
+                let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, 4)?;
+                let entry = row.name.split('-').next().unwrap_or(&row.name).to_string();
+                let stem = entry.split('(').next().unwrap_or(&entry).to_string();
+                let tokens = 2048;
+                let budget = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, tokens));
+                let profile = poem_compiler::DeviceProfile::default();
+                let compile = |budgets: &poem_compiler::Budgets| {
+                    poem_compiler::compile_axes(&trace, budgets, &profile)
+                        .map_err(|why| format!("{entry}: {why}"))
+                };
+                // (the packs an op of the fire binds, declined at its rows)
+                let declined = |budgets: &poem_compiler::Budgets| -> Result<Vec<String>, String> {
+                    let compiled = compile(budgets)?;
+                    let carved = poem_compiler::arena::value_rows(
+                        &trace,
+                        &compiled.classes,
+                        &compiled.voxel_growth,
+                    );
+                    let rows = |value: poem_ir::ValueId| {
+                        (carved.get(value.0 as usize).copied().flatten()).map_or(0, |rows| {
+                            u32::try_from(rows.max(budgets)).unwrap_or(u32::MAX)
+                        })
+                    };
+                    Ok(poem::star::pattern::configure_scope(|| {
+                        (trace.nodes.iter())
+                            .filter_map(|node| {
+                                crate::dispatch::pack_call::pack_call(&node.op, &rows)
+                            })
+                            .filter(|call| packs.has_primitive(&call.symbol))
+                            .filter(|call| !packs.stated_scratch(&trace, call, &rows).taken)
+                            .map(|call| call.symbol)
+                            .collect()
+                    }))
+                };
+                Some((|| {
+                    let budgets = budget.clone().with_voxels(ladder.clone());
+                    let plan = compile(&budgets)?;
+                    let lanes = poem_exec::feeds::lane_classes(&trace, &plan, &[]);
+                    let bounds =
+                        super::super::class_bounds(&trace, (&plan, &budgets), &lanes, &packs);
+                    let bound = |class: usize| super::super::bound(&bounds, class);
+                    if let Some(&(_, class, rows)) = CARD.iter().find(|(name, ..)| *name == stem) {
+                        if bound(class) >= rows {
+                            return Err(format!(
+                                "{entry}: class {class} bound {} holds the card's {rows}",
+                                bound(class)
+                            ));
+                        }
+                        let mut held: Vec<u32> = vec![4096; bounds.len()];
+                        held[class] = rows;
+                        let declined = declined(
+                            &budget
+                                .clone()
+                                .with_voxels(ladder.clone().with_class_rows(held)),
+                        )?;
+                        if !declined.iter().any(|symbol| symbol == "conv.upsample") {
+                            return Err(format!(
+                                "{entry}: class {class} at {rows} rows declines {declined:?}"
+                            ));
+                        }
+                    }
+                    // Every class at its bound, the rung 2^24 rows (past
+                    // any class's need): a class's carve growth, its growth
+                    // times the widest rows over its own, passes u32 there
+                    // (stable_audio's decoder grows a latent 2048 times,
+                    // mimi's a frame 1920), and keeps its ratio.
+                    let seated: Vec<super::super::VoxelClass> = (lanes.classes.iter())
+                        .enumerate()
+                        .filter(|(_, lane)| lane.voxel_rows.is_some())
+                        .map(|(class, _)| super::super::VoxelClass {
+                            class,
+                            growth: (1, 1),
+                            floor: 1,
+                            need: None,
+                            input: String::new(),
+                            read: Vec::new(),
+                        })
+                        .collect();
+                    let at = super::super::bounded(ladder.clone().at(1 << 24), &bounds, &seated);
+                    let declined = declined(&budget.clone().with_voxels(at))?;
+                    if !declined.is_empty() {
+                        return Err(format!(
+                            "{entry}: its packs decline {declined:?} at its bounds"
+                        ));
+                    }
+                    let needs = poem_exec::feeds::voxel_needs(&trace, &plan);
+                    let rows_of = |input: &str, voxels: u64| -> Vec<(usize, u64)> {
+                        (needs.iter().filter(|need| need.input == input))
+                            .map(|need| {
+                                let (n, d) =
+                                    (plan.voxel_growth.get(need.class).copied()).unwrap_or((1, 1));
+                                (
+                                    need.class,
+                                    (voxels * u64::from(n)).div_ceil(u64::from(d.max(1))),
+                                )
+                            })
+                            .collect()
+                    };
+                    let served = (SERVED.iter().filter(|(name, ..)| *name == stem))
+                        .flat_map(|&(_, input, voxels)| rows_of(input, voxels));
+                    let stated = (needs.iter().filter(|_| WHOLE.contains(&stem.as_str())))
+                        .filter_map(|need| {
+                            Some((need.input.as_str(), need.need?.voxels(tokens, 1)))
+                        })
+                        .flat_map(|(input, voxels)| rows_of(input, voxels));
+                    for (class, rows) in served.chain(stated) {
+                        if u64::from(bound(class)) < rows {
+                            return Err(format!(
+                                "{entry}: class {class} bound {} under a whole lane's {rows}",
+                                bound(class)
+                            ));
+                        }
+                    }
+                    Ok(stem)
+                })())
+            },
+        );
+        let (seen, failed): (Vec<_>, Vec<_>) =
+            checked.into_iter().flatten().partition(Result::is_ok);
+        assert!(failed.is_empty(), "{failed:?}");
+        let seen: Vec<String> = seen.into_iter().flatten().collect();
+        for name in (CARD.iter().map(|(name, ..)| *name)).chain(WHOLE.iter().copied()) {
+            assert!(seen.iter().any(|stem| stem == name), "{name}: not swept");
+        }
+    }
 }

@@ -589,6 +589,61 @@ impl Run<'_> {
         ane.after(self.ctx(), plan, out)
     }
 
+    /// A bf16 product whose only reader is a split of its rows in two (a GDN
+    /// layer's grouped in-projection, its convolved half and its gate),
+    /// landed straight into the split's halves where they fall on the tile
+    /// it routes to (`linear::gemm::split_lands`): the split, in this region
+    /// at these rows, finds them done ([`Run::landed_ahead`]). False, landing
+    /// nothing, where the product and its split run as they are.
+    fn matmul_into_split(
+        &self,
+        act: poem_ir::ValueId,
+        w: poem_ir::ValueId,
+        y: poem_ir::ValueId,
+    ) -> Result<bool, crate::kernels_metal::Error> {
+        use poem_ir::Operation;
+        let Some((nodes, true)) = self.region_nodes() else {
+            return Ok(false);
+        };
+        let [at] = self.readers_of(y) else {
+            return Ok(false);
+        };
+        let Some(Operation::Gather(poem_ir::Gather::SplitCols { x, widths, outs })) =
+            self.nodes().get(*at as usize).map(|n| &n.op)
+        else {
+            return Ok(false);
+        };
+        let ([cut, _], [left, right]) = (widths.as_slice(), outs.as_slice()) else {
+            return Ok(false);
+        };
+        // Both halves are read: a half the compiler cut has no slot to land in.
+        if *x != y || !nodes.contains(at) || !self.slotted(*left) || !self.slotted(*right) {
+            return Ok(false);
+        }
+        let (a, l, r) = (self.tensor(act)?, self.tensor(*left)?, self.tensor(*right)?);
+        if l.width != *cut {
+            return Ok(false);
+        }
+        // The halves stand clear of each other and of the activation they
+        // are landed from.
+        let span = |t: crate::kernels_metal::Tensor| {
+            self.address(t.buf)
+                .map(|(slab, at)| (slab, at, at + u64::from(t.rows) * u64::from(t.width) * 2))
+        };
+        let (Some(sa), Some(sl), Some(sr)) = (span(a), span(l), span(r)) else {
+            return Ok(false);
+        };
+        let apart = |p: (u64, u64, u64), q: (u64, u64, u64)| p.0 != q.0 || p.2 <= q.1 || q.2 <= p.1;
+        if !(apart(sa, sl) && apart(sa, sr) && apart(sl, sr)) {
+            return Ok(false);
+        }
+        if !linear::gemm::matmul_split(self.ctx(), self.tuning(), a, self.tensor(w)?, l, r)? {
+            return Ok(false);
+        }
+        self.land_ahead([Some(*left), None, None])?;
+        Ok(true)
+    }
+
     /// The matmuls of `act` the trace places right after the one by `w` into
     /// `y` (a GDN layer's in-projection then its gates; a query, key and
     /// value, the query's split into query and gate between the query's and
@@ -965,6 +1020,9 @@ impl Run<'_> {
                     )
                 }
                 None => {
+                    if self.matmul_into_split(*act, *w, *y)? {
+                        return Ok(());
+                    }
                     let act_t = self.tensor(*act)?;
                     let y_t = self.tensor(*y)?;
                     if act_t.dtype == poem_ir::Dtype::Bf16 && act_t.rows > 0 {
@@ -1139,6 +1197,11 @@ impl Run<'_> {
             // A product that quantizes its activations runs only on CUDA's
             // tcgen05 GEMMs.
             // Inkling's: sink experts past the routed top-k, always taken.
+            // A pick limited to its best groups of experts no kernel here takes.
+            // No kernel here: named at load too (`dispatch::unserved`).
+            Linear::MoeRoute {
+                groups: Some(_), ..
+            } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
             Linear::MoeRoute {
                 ids: None,
                 table: None,
@@ -1151,6 +1214,7 @@ impl Run<'_> {
                 score: poem_ir::RouteScore::SigmoidSink { sink, scaling },
                 routes,
                 weights,
+                groups: None,
             } => {
                 if self.try_linear_primitive(
                     "linear.moe_route",
@@ -1181,6 +1245,7 @@ impl Run<'_> {
                     self.tensor(*weights)?,
                 )
             }
+            // No kernel here: named at load too (`dispatch::unserved`).
             Linear::BatchedMatmul { .. }
             | Linear::MixHeads { .. }
             | Linear::Matmul {

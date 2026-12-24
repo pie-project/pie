@@ -15,6 +15,8 @@
 //! on): the routes are checked first, exactly where they are made, so a
 //! wrong route is told apart from a kernel that rounds another way.
 
+use std::path::Path;
+
 use backend_cuda::ep::{EpRank, Wire, wire};
 use backend_cuda::{Lane, Shell};
 use checkpoint::contract::ModelContract;
@@ -22,7 +24,7 @@ use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{Collective, Def, Linear, Operation, Trace};
 
-use crate::micro::{KV, MICRO, Scratch, close, ordinals, prompt, ranks, values, write_checkpoint};
+use crate::micro::{KV, MICRO, checkpoint, close, ordinals, prompt, ranks, values};
 
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
@@ -30,7 +32,6 @@ const PAGE: u32 = 16;
 struct Loaded {
     shell: Shell,
     ordinal: i32,
-    _dir: Scratch,
 }
 
 // SAFETY: as `Cuda`'s: a shell's raw handles name driver objects any
@@ -58,22 +59,17 @@ struct Carried<T>(T);
 // SAFETY: as `Loaded`'s.
 unsafe impl<T> Send for Carried<T> {}
 
-/// A load of `trace` from `whole`'s checkpoint as `expert`'s rank on device
-/// `ordinal`, up to its bodies, and the directory the checkpoint is in.
+/// A load of `trace` from `container`, the whole micro's checkpoint, as
+/// `expert`'s rank on device `ordinal`, up to its bodies. The loads only
+/// read it, so a check writes it once for all of them.
 fn stage(
     trace: &Trace,
-    whole: &Trace,
+    container: &Path,
     expert: backend_cuda::World,
     ordinal: i32,
-    tag: &str,
     graphs: bool,
-) -> (backend_cuda::serve::Staged, Scratch) {
-    let dir = std::env::temp_dir().join(format!("pie-ep-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("the scratch directory");
-    let container = dir.join("micro.zt");
-    write_checkpoint(&container, whole);
-    let source = ztensor::Source::open(&container).expect("the fixture opens");
+) -> backend_cuda::serve::Staged {
+    let source = ztensor::Source::open(container).expect("the fixture opens");
     let contract: ModelContract =
         poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
             .expect("a container of the plan's own planes is read by its own names");
@@ -81,10 +77,10 @@ fn stage(
     // Read before the bind: the charge's probe binds a device of its own.
     let allowance = crate::micro::allowance();
     backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
-    let staged = Shell::stage(backend_cuda::Boot {
+    Shell::stage(backend_cuda::Boot {
         trace: trace.clone(),
         contract: &contract,
-        checkpoint: &container,
+        checkpoint: container,
         budget: Budget::new(1, CEILING),
         patches: None,
         voxels: None,
@@ -109,28 +105,25 @@ fn stage(
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
-    .expect("the micro loads");
-    (staged, Scratch(dir))
+    .expect("the micro loads")
 }
 
-fn load(trace: &Trace, ordinal: i32, tag: &str, graphs: bool) -> Loaded {
+fn load(trace: &Trace, container: &Path, ordinal: i32, graphs: bool) -> Loaded {
     let world = backend_cuda::World::default();
-    let (staged, dir) = stage(trace, trace, world, ordinal, tag, graphs);
+    let staged = stage(trace, container, world, ordinal, graphs);
     Loaded {
         shell: staged.finish().expect("the micro arms"),
         ordinal,
-        _dir: dir,
     }
 }
 
 /// A staged rank armed on the thread that will have driven it.
-fn arm(staged: Carried<(backend_cuda::serve::Staged, Scratch)>, ordinal: i32) -> Carried<Loaded> {
-    let Carried((staged, dir)) = staged;
+fn arm(staged: Carried<backend_cuda::serve::Staged>, ordinal: i32) -> Carried<Loaded> {
+    let Carried(staged) = staged;
     backend_cuda::device::ctx::bind_thread(ordinal).unwrap();
     Carried(Loaded {
         shell: staged.finish().expect("the rank arms"),
         ordinal,
-        _dir: dir,
     })
 }
 
@@ -138,7 +131,7 @@ fn arm(staged: Carried<(backend_cuda::serve::Staged, Scratch)>, ordinal: i32) ->
 /// arming fires the collectives, so every rank arms at once.
 fn group(
     lowered: &Trace,
-    whole: &Trace,
+    container: &Path,
     ordinals: &[i32],
     graphs: bool,
 ) -> (Vec<Loaded>, Vec<Wire>) {
@@ -147,18 +140,16 @@ fn group(
         .map(|rank| {
             let expert = backend_cuda::World { rank, size };
             let ordinal = ordinals[rank as usize];
-            let tag = format!("rank{rank}-{graphs}");
-            stage(lowered, whole, expert, ordinal, &tag, graphs)
+            stage(lowered, container, expert, ordinal, graphs)
         })
         .collect();
     let shape = staged[0]
-        .0
         .shell
         .ep_shape()
         .expect("the lowered micro dispatches");
     let wires = wire(ordinals, shape.widest, crate::micro::work_queues())
         .expect("every rank reaches every other");
-    for (r, (staged, _)) in staged.iter_mut().enumerate() {
+    for (r, staged) in staged.iter_mut().enumerate() {
         backend_cuda::device::ctx::bind_thread(ordinals[r]).unwrap();
         let ep = EpRank::new(wires.clone(), r as u32, &shape.layers).expect("the placement");
         staged.shell.join_ep(ep).expect("the seats");
@@ -206,6 +197,10 @@ fn check(graphs: bool) {
         "the lowered micro holds part of a bank"
     );
 
+    // Every load of the check reads its slots from the one checkpoint, held
+    // (and its directory with it) until the last of them drops.
+    let (_scratch, container) = checkpoint(&whole, &format!("pair-{graphs}"));
+
     let prompts: Vec<Vec<u32>> = (0..size).map(|r| prompt(37 + 15 * r, r + 1)).collect();
     let word = |len: usize| whole.facts.word(&Request::new(len as u32, false));
     let lane = |slot, tokens| lane(word, slot, tokens);
@@ -219,8 +214,7 @@ fn check(graphs: bool) {
     let mut want = Vec::new();
     let mut bucket = 0;
     for &ordinal in ordinals.iter().take(backend_cuda::device::ctx::count()) {
-        let tag = format!("one-{graphs}-{ordinal}");
-        let mut one = load(&whole, ordinal, &tag, graphs);
+        let mut one = load(&whole, &container, ordinal, graphs);
         bucket = (one.shell)
             .bucket_for(widest)
             .expect("a bucket holds every prompt");
@@ -232,7 +226,7 @@ fn check(graphs: bool) {
             .collect();
     }
 
-    let (mut ranks, wires) = group(&lowered, &whole, &ordinals, graphs);
+    let (mut ranks, wires) = group(&lowered, &container, &ordinals, graphs);
     for loaded in &mut ranks {
         backend_cuda::device::ctx::bind_thread(loaded.ordinal).unwrap();
         loaded.shell.open(0).unwrap();

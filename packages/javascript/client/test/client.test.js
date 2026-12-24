@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import msgpack from 'msgpack-lite';
+import { blake3 } from '@noble/hashes/blake3.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
 
 import { PieClient, Process } from '../src/index.js';
 
@@ -108,4 +110,22 @@ test('a closed connection fails every process on it, saying why', async () => {
         assert.match(value, /1009: message too big/);
     }
     assert.equal(client.processEventQueues.size, 0);
+});
+
+test('what a process sends before the client listens arrives, and its end is final', async () => {
+    const { client } = await withProcesses([]);
+    const data = new TextEncoder().encode('frame');
+    await client.ws.onmessage(frame({
+        type: 'file', process_id: 'p', file_hash: bytesToHex(blake3(data)), chunk_index: 0, total_chunks: 1, chunk_data: data,
+    }));
+    await client.ws.onmessage(frame({ type: 'process_event', process_id: 'p', event: 'error', value: 'it broke' }));
+    client._openProcess('p');
+    const process = new Process(client, 'p');
+    client._replayEarly('p');
+
+    const file = await process.recv();
+    assert.equal(file.event, 'file');
+    assert.deepEqual([...file.value], [...data]);
+    assert.deepEqual(await process.recv(), { event: 'error', value: 'it broke' });
+    await assert.rejects(process.recv(), /has ended/);
 });

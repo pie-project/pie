@@ -39,7 +39,7 @@ pub type Rates =
 pub type BenchOf = for<'a> fn(
     &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String>;
 
 /// `pie tune` for one backend.
@@ -119,23 +119,29 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The deployment `backend`'s loads of `artifact` read it by: the
-/// architecture `arch` serving it as stored on that backend, spelled
-/// `<entry>-<deploy>`, as the compiler's catalog reads a target.
+/// The deployment `arch` serves `artifact` as on `backend`: as a load
+/// composes it, whatever precisions the artifact's groups hold.
 ///
 /// # Errors
 ///
 /// An artifact the architecture does not serve.
-pub fn served_as(
+pub fn served(
     artifact: &Path,
     arch: &runtime::arch::Arch,
     backend: &str,
-) -> Result<String, String> {
+) -> Result<runtime::catalog::Deployment, String> {
     let platform = platform_of(backend)?;
+    // The stored formats the CUDA engine of this build reads only widened.
+    #[cfg(feature = "backend-cuda")]
+    let unread = if backend == "cuda" {
+        backend_cuda::UNREAD_STORED
+    } else {
+        &[]
+    };
+    #[cfg(not(feature = "backend-cuda"))]
+    let unread = &[];
     runtime::catalog::clear_program();
-    let served =
-        runtime::catalog::serve_program(arch, artifact, Some(platform)).map_err(|why| why.0)?;
-    Ok(format!("{}-{}", served.name, served.deploy))
+    runtime::catalog::serve_program(arch, artifact, Some(platform), unread).map_err(|why| why.0)
 }
 
 /// The platform `backend` (`cuda`, `metal`, ...) compiles for.
@@ -155,12 +161,12 @@ fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String>
 }
 
 /// The check models laid out for `backend`, each with the deployment it
-/// serves as ([`served_as`]): explicit `.zt` paths or directories in
+/// serves as ([`served`]): explicit `.zt` paths or directories in
 /// `req.check`, or matching artifacts under `req.artifacts`.
 fn pick_models(
     backend: &str,
     req: &TuneRequest<'_>,
-) -> Result<Vec<(std::path::PathBuf, String)>, String> {
+) -> Result<Vec<(std::path::PathBuf, runtime::catalog::Deployment)>, String> {
     if req.no_check {
         return Ok(Vec::new());
     }
@@ -185,10 +191,7 @@ fn pick_models(
                      `--arch <family>.poem` and its `-a` arguments"
                 )
             })?;
-            picked.push((
-                candidate.to_path_buf(),
-                served_as(candidate, arch, backend)?,
-            ));
+            picked.push((candidate.to_path_buf(), served(candidate, arch, backend)?));
             continue;
         }
         if candidate.is_dir() {
@@ -204,7 +207,8 @@ fn pick_models(
         let hit = found
             .iter()
             .find(|(path, d)| {
-                d == name
+                let d = d.to_string();
+                d == *name
                     || d.contains(name.as_str())
                     || path.to_string_lossy().contains(name.as_str())
             })
@@ -226,8 +230,8 @@ fn artifacts(
     store: &Path,
     arch: Option<&runtime::arch::Arch>,
     backend: &str,
-) -> Vec<(std::path::PathBuf, String)> {
-    let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+) -> Vec<(std::path::PathBuf, runtime::catalog::Deployment)> {
+    let mut out: Vec<(u64, std::path::PathBuf, runtime::catalog::Deployment)> = Vec::new();
     let Some(arch) = arch else {
         return Vec::new();
     };
@@ -238,7 +242,7 @@ fn artifacts(
         if path.extension().is_none_or(|e| e != "zt") {
             return;
         }
-        let Ok(deployment) = served_as(&path, arch, backend) else {
+        let Ok(deployment) = served(&path, arch, backend) else {
             return;
         };
         let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
@@ -362,14 +366,9 @@ tune_grid!(tune_metal, backend_metal, "metal");
 fn bench_vulkan<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = backend_vulkan::check::bench(
-        req.profiles,
-        artifact,
-        deployment,
-        runtime::engine::load::contract_for,
-    )?;
+    let bench = backend_vulkan::check::bench(req.profiles, artifact, deployment)?;
     Ok(Box::new(bench))
 }
 
@@ -377,14 +376,9 @@ fn bench_vulkan<'a>(
 fn bench_wgpu<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
-    let bench = backend_wgpu::check::bench(
-        req.profiles,
-        artifact,
-        deployment,
-        runtime::engine::load::contract_for,
-    )?;
+    let bench = backend_wgpu::check::bench(req.profiles, artifact, deployment)?;
     Ok(Box::new(bench))
 }
 
@@ -403,7 +397,7 @@ fn rates_metal(
 fn bench_metal<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
     Ok(Box::new(backend_metal::tune::check_bench(
         Some(req.profiles),
@@ -424,7 +418,7 @@ fn tune_cuda(req: &TuneRequest<'_>, say: &mut dyn FnMut(&str)) -> Result<Tuned, 
 fn bench_cuda<'a>(
     req: &'a TuneRequest<'a>,
     artifact: &'a Path,
-    deployment: &'a str,
+    deployment: &'a runtime::catalog::Deployment,
 ) -> Result<Box<dyn engine::load::check::Bench + 'a>, String> {
     Ok(Box::new(backend_cuda::check::bench(
         artifact,
@@ -495,11 +489,15 @@ fn cover_identity(key: &str) -> Vec<&str> {
 /// again.
 #[must_use]
 pub fn covers_over(cache: &Path, on: &str, committed: &[&str]) -> Option<String> {
+    // A cover of another key's version is found by no boot: none carried.
     let names = |entry: &serde_json::Value| {
         entry
             .get("key")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|key| key.split('|').any(|part| part == on))
+            .is_some_and(|key| {
+                key.split('|').next() == Some(runtime::bootstrap::COVER_KEY_VERSION)
+                    && key.split('|').any(|part| part == on)
+            })
     };
     let key_of = |v: &serde_json::Value| {
         v.get("key")
@@ -584,13 +582,13 @@ pub fn export(
         }
     };
     let from = backend.shelf.user_path(profiles, &device);
+    let now = device_now(backend, index, &device);
     let committed = backend
         .shelf
         .seeded
         .iter()
-        .find(|(path, _)| *path == profile::measured_name(&device))
+        .find(|(path, _)| *path == committed_name(&device, now.as_deref()))
         .map(|(_, text)| *text);
-    let now = device_now(backend, index, &device);
     let mut exported = held(
         (backend.registry)(),
         device.clone(),
@@ -603,6 +601,12 @@ pub fn export(
     );
     exported.unprobed = unprobed;
     Ok(exported)
+}
+
+/// The file name `device`'s committed measured profile has, as this build
+/// files it (`now`).
+fn committed_name(device: &str, now: Option<&dyn profile::rates::Now>) -> String {
+    profile::measured_name(&now.map_or_else(|| profile::id_of(device), |now| now.filed(device)))
 }
 
 /// The devices `backend`'s stored measurements in the home are filed
@@ -661,7 +665,7 @@ fn held(
     let committed_rates = committed.map(|text| {
         registry.parse(
             text,
-            &profile::measured_name(&device),
+            &committed_name(&device, now),
             profile::Strict::Measured,
         )
     });
@@ -701,7 +705,7 @@ fn held(
         report.extend(lines);
         let (text, lines) = profile::export_rates(registry, &device, merged, &origin)?;
         report.extend(lines);
-        Ok((profile::measured_name(&device), text))
+        Ok((committed_name(&device, now), text))
     })();
     let covers = stored_on
         .or_else(on)
@@ -734,9 +738,10 @@ fn device_now(backend: &Backend, index: u32, device: &str) -> Option<Box<dyn pro
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(Box::new(backend_metal::stored::Keys {
-            on: backend_metal::stored::measured_on(device),
-        })),
+        "metal" => Some(Box::new(backend_metal::stored::Keys::of(
+            device,
+            backend_metal::chip::probed_cores(),
+        ))),
         _ => None,
     }
 }
@@ -770,7 +775,10 @@ fn device_on(backend: &Backend, index: u32, device: &str) -> Option<String> {
             device,
         ))),
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
-        "metal" => Some(backend_metal::stored::measured_on(device)),
+        "metal" => Some(backend_metal::stored::measured_on(
+            device,
+            backend_metal::chip::probed_cores(),
+        )),
         _ => None,
     }
 }
@@ -926,7 +934,7 @@ pub struct TeacherForcedCandidate {
 #[allow(clippy::too_many_arguments)]
 pub fn teacher_forced_logits(
     artifact: &Path,
-    deployment: &str,
+    deployment: &runtime::catalog::Deployment,
     tokens: &[u32],
     prefill: usize,
     top_k: usize,
@@ -1017,5 +1025,35 @@ mod committed_tests {
                 );
             }
         }
+    }
+
+    /// An export carries the home's covers of this key's version only: one
+    /// kept before covers had to settle (no version) is found by no boot,
+    /// so none is carried, nor a committed one of it.
+    #[test]
+    fn an_export_carries_no_cover_of_the_last_version() {
+        let dir = std::env::temp_dir().join(format!("pie-tune-covers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cover")).expect("the cover dir");
+        let version = runtime::bootstrap::COVER_KEY_VERSION;
+        let rest = "engine|a device|m|sampler s|frame 2|depth 2|context 64";
+        let entry = |key: &str, cover: usize| {
+            serde_json::json!({"key": key, "cover": cover, "frame_us": 1.0, "turnaround_us": 2.0})
+                .to_string()
+        };
+        std::fs::write(dir.join("cover/old.json"), entry(rest, 35)).expect("writes");
+        assert_eq!(covers_of(&dir, "a device"), None);
+        let committed = format!("[{}]", entry(rest, 35));
+        assert_eq!(covers_over(&dir, "a device", &[&committed]), None);
+        std::fs::write(
+            dir.join("cover/new.json"),
+            entry(&format!("{version}|{rest}"), 1),
+        )
+        .expect("writes");
+        let carried = covers_of(&dir, "a device").expect("the settled cover is carried");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&carried).expect("a list");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["cover"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

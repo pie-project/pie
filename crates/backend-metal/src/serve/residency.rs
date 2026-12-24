@@ -246,12 +246,32 @@ impl Shell {
         }
         self.pools
             .copy_shape(frame, crate::store::layout::FIXED, moves)?;
-        // Follow the blits' move order: a later source can be an earlier destination.
-        for &(src, dst) in moves {
-            match self.frozen_ahead.get(&src).copied() {
-                Some(at) => self.frozen_ahead.insert(dst, at),
-                None => self.frozen_ahead.remove(&dst),
-            };
+        carry_folds(&mut self.frozen_ahead, moves);
+        Ok(())
+    }
+
+    /// See `Tiers::move_record`: the pieces copied, and what a fold left
+    /// ahead of the runtime's count kept under none of the slots left.
+    pub fn move_record(
+        &mut self,
+        domain: engine::MemoryDomain,
+        from: &[(engine::chunk::ShapeId, Vec<u32>)],
+        to: &[(engine::chunk::ShapeId, Vec<u32>)],
+    ) -> Result<()> {
+        for ((shape, src), (_, dst)) in from.iter().zip(to) {
+            let slots: Vec<(u32, u32)> = (src.iter().copied().zip(dst.iter().copied()))
+                .filter(|(src, dst)| src != dst)
+                .collect();
+            self.copy_slots(&engine::chunk::SlotCopy {
+                shape: *shape,
+                src: domain,
+                dst: domain,
+                slots,
+                runs: Vec::new(),
+            })?;
+            if *shape == crate::store::layout::FIXED {
+                forget_left(&mut self.frozen_ahead, src, dst);
+            }
         }
         Ok(())
     }
@@ -442,5 +462,33 @@ impl Shell {
             grafted.wait()?;
         }
         Ok(())
+    }
+}
+
+/// What a fold left ahead of the runtime's count goes with the record's
+/// bytes. In the blits' order: a later source can be an earlier destination.
+fn carry_folds(ahead: &mut std::collections::HashMap<u32, u32>, moves: &[(u32, u32)]) {
+    for &(src, dst) in moves {
+        match ahead.get(&src).copied() {
+            Some(at) => ahead.insert(dst, at),
+            None => ahead.remove(&dst),
+        };
+    }
+}
+
+/// A moved record leaves nothing under the slots it no longer has.
+fn forget_left(ahead: &mut std::collections::HashMap<u32, u32>, from: &[u32], to: &[u32]) {
+    ahead.retain(|slot, _| to.contains(slot) || !from.contains(slot));
+}
+
+#[cfg(test)]
+mod tests {
+    /// A record seated next at a slot another moved from inherits no fold.
+    #[test]
+    fn a_moved_record_leaves_no_fold_behind() {
+        let mut ahead = std::collections::HashMap::from([(3, 70), (9, 40)]);
+        super::carry_folds(&mut ahead, &[(3, 5)]);
+        super::forget_left(&mut ahead, &[3, 4], &[5, 4]);
+        assert_eq!(ahead, [(5, 70), (9, 40)].into());
     }
 }

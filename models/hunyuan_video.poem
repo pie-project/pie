@@ -219,7 +219,7 @@ def denoiser(c):
             txt = rb(txt, ref_c, lanes_txt, txt_g)
 
         grid, tgrid = vid_in.grid(), vid_in.token_grid(patch)
-        latents = vid_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        latents = vid_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(latents_read(c)))
         vid = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
@@ -276,12 +276,16 @@ def llama_encoder(c, kv):
 def vae(c):
     """AutoencoderKLHunyuanVideo 16-channel causal 3D VAE (4x temporal, 8x spatial)."""
     top = c.vae_blocks[-1]
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate")
+    # Every 3x3x3 conv pads time causally and height and width on both sides,
+    # each by repeating its edge.
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate", space_pad = "replicate")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], causal = "replicate")
-    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], causal = "replicate")
+    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
 
-    up_temporal = [True, True, False, False]
+    # The decoder doubles time on its second and third stages, the encoder
+    # halves it on its second and third.
+    up_temporal = [False, True, True, False]
     dn_temporal = [False, True, True, False]
 
     up_res, up_conv = [], []
@@ -289,7 +293,7 @@ def vae(c):
     for i, ch in enumerate(reversed(c.vae_blocks)):
         stage = []
         for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         up_res.append(stage)
         up_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -299,7 +303,7 @@ def vae(c):
     for i, ch in enumerate(c.vae_blocks):
         stage = []
         for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -308,7 +312,7 @@ def vae(c):
         quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.latent_ch, top, 27, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
+        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
         dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
@@ -316,14 +320,14 @@ def vae(c):
         enc_in = conv3d(3, c.vae_blocks[0], 27, dtype.bf16, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
+        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", space_pad = "replicate", frames = segment(causal = True)),
         enc_norm = group_norm(top, c.vae_groups, c.eps),
         enc_out = conv3d(top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
     )
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
+        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(latents_read(c)))
         z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast(z.dtype)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for i, (stage, upc) in enumerate(zip(s.dec_up_res, s.dec_up_conv)):
@@ -338,7 +342,7 @@ def vae(c):
         output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest * c.largest_frames)), egrid, shape3)[0]
         for i, (stage, dnc) in enumerate(zip(s.enc_dn_res, s.enc_dn_conv)):
             for res in stage:
                 eh = res(eh, egrid)
@@ -399,20 +403,51 @@ def hunyuan_video(c, kv = dtype.bf16):
         s,
         forward,
         meta = {
+            # Its release cuts the templated prompt at 256 tokens past the
+            # template's 95 (diffusers@64e6f041 pipelines/hunyuan_video/
+            # pipeline_hunyuan_video.py:80, :206, :231-241) and pads it out,
+            # but masks the pads in its encoder (:247) and as keys in the
+            # denoiser's attention (transformer_hunyuan_video.py:1054-1062):
+            # read as unpadded.
+            "text": {"max_tokens": 351, "cut": "end", "pad": "none"},
+            # The largest clip it serves, a frame's pixels and its frames,
+            # and the documentation that states it.
+            # (`enforced`: its release's code refuses a larger one; else it is
+            # its makers' word, and a deployment serves past it what it holds)
+            "largest": {"pixels": c.largest, "frames": c.largest_frames, "source": c.largest_source, "enforced": False},
             "latent": {
                 "channels": c.latent_ch,
                 "spatial_compression": 8,
+                # (a picture's side in pixels is a multiple of this: 8 pixels
+                # a latent, its denoiser's patch of latents)
+                "size_multiple": 8 * c.patch,
                 "temporal_compression": 4,
                 "first_frames": 1,
+                # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
+                # beside the unconditional where `guidance` is past 1)
+                "guidance": "embedded" if c.guidance_embeds else "cfg",
             },
         },
     )
+
+def latents_read(c):
+    """The most latents a lane reads: the largest clip's, 8 pixels a side and
+    4 frames to a latent past its first."""
+    return ((c.largest_frames - 1) // 4 + 1) * (c.largest // 64)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # HunyuanVideo: a 13B 3D video MMDiT, 20 double- and 40 single-stream blocks,
     # over Llama-3 8B and CLIP-L, with its causal 3D VAE.
     "13b": struct(
+        # Its largest clip, 720x1280 (or 1280x720, 960x960: as many pixels)
+        # at 129 frames: stated for the model, the height/width/frame
+        # settings its release lists as supported (Tencent-Hunyuan/
+        # HunyuanVideo@4eda9cb4 README.md:316-321); its code enforces only
+        # 4n+1 frames (inference.py:579-582) and sides of 16.
+        largest = 720 * 1280,
+        largest_frames = 129,
+        largest_source = "Tencent-Hunyuan/HunyuanVideo@4eda9cb4 README.md:316-321 (its supported settings, to 720x1280 at 129 frames)",
         layers = 32,
         vocab = 128320,
         dim = 3072,

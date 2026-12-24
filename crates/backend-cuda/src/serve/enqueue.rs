@@ -171,6 +171,7 @@ impl Shell {
             tapping: tapping.as_ref(),
             device: &self.device,
             trace: &self.trace,
+            grid_makers: &self.grid_makers,
             compiled: &self.compiled,
             regions: &self.regions,
             packs: &self.packs,
@@ -210,6 +211,7 @@ impl Shell {
             predicate: &mut self.predicate,
             readout_rows: &mut self.readout_rows,
             readout_rowed: (&self.readout_rowed.0, self.readout_rowed.1),
+            packing_rowed: &self.packing_rowed,
             capture: self.capture.as_mut(),
             budget: &self.budget,
             owed: &mut self.owed,
@@ -287,6 +289,8 @@ struct FireCtx<'a> {
     tapping: Option<&'a crate::tap::Tapping>,
     device: &'a Context,
     trace: &'a Trace,
+    /// The trace's grid makers ([`crate::voxels::GridMakers`]).
+    grid_makers: &'a crate::voxels::GridMakers,
     compiled: &'a CompiledModel,
     regions: &'a crate::synth::Regions,
     packs: &'a crate::plugins::LoadedPacks,
@@ -315,6 +319,7 @@ struct FireCtx<'a> {
     predicate: &'a mut Predicate,
     readout_rows: &'a mut Buffer,
     readout_rowed: (&'a [bool], Option<poem_ir::ValueId>),
+    packing_rowed: &'a [bool],
     /// Where the fire's capturing lanes write their readers' rows.
     capture: Option<&'a mut crate::scores::CaptureLayout>,
     budget: &'a Budget,
@@ -338,6 +343,7 @@ struct Staged {
     voxels: Option<crate::voxels::Handles>,
     mrope: Option<crate::kernels_cuda::Tensor>,
     marks: Option<crate::kernels_cuda::Tensor>,
+    ends: Option<crate::kernels_cuda::Tensor>,
     group_masks: Vec<crate::inputs::GroupMaskHandles>,
     inputs: Vec<crate::run::InputBinding>,
     slots: std::sync::Arc<SlotTable>,
@@ -565,6 +571,8 @@ impl FireCtx<'_> {
                 &p.patch_routes,
                 &p.patch_positions,
                 &p.patch_grids,
+                &p.patch_places,
+                &p.run_segments,
             )?)
         };
         let mrope = if p.mrope_positions.is_empty() {
@@ -583,13 +591,34 @@ impl FireCtx<'_> {
                     .stage_image_marks(self.device.stream(), &p.image_marks)?,
             )
         };
+        let ends = if p.picture_ends.is_empty() {
+            None
+        } else {
+            Some(
+                self.inputs
+                    .stage_picture_ends(self.device.stream(), &p.picture_ends)?,
+            )
+        };
         let group_masks = self.inputs.stage_group_masks(
             self.device.stream(),
             &p.group_masks,
             p.lengths.table_lanes(),
         )?;
         if !p.voxel_tables.grid.is_empty() {
-            crate::voxels::check_grid_rules(self.trace, &p.voxel_tables.grid)?;
+            let mut clip_classes = vec![u32::MAX; p.voxel_tables.grid.len() / 4];
+            for lane in p.composition.lanes() {
+                let at = lane.clip_offset as usize;
+                if let Some(clips) = clip_classes.get_mut(at..at + lane.clips as usize) {
+                    clips.fill(lane.class);
+                }
+            }
+            crate::voxels::check_grid_rules(
+                self.trace,
+                self.grid_makers,
+                &self.compiled.classes,
+                &clip_classes,
+                &p.voxel_tables.grid,
+            )?;
         }
         let voxels = if p.voxel_tables.grid.is_empty() {
             None
@@ -601,13 +630,13 @@ impl FireCtx<'_> {
             })?;
             Some(store.stage(self.device.stream(), &p.voxel_tables)?)
         };
-        if let Some(handles) = voxels {
+        if let Some(handles) = &voxels {
             for feed in &p.voxel_feeds {
-                let dest = handles.voxels.ok_or_else(|| Fault::Unbound {
+                let dest = handles.voxel(feed.input).ok_or_else(|| Fault::Unbound {
                     what: format!(
-                        "lane {}'s voxel input payload, which this fire's tables reserved \
+                        "lane {}'s voxel input {} payload, which this fire's tables reserved \
                          no rectangle for",
-                        feed.lane
+                        feed.lane, feed.input
                     ),
                 })?;
                 let row_bytes = feed.bytes / u64::from(feed.rows.max(1));
@@ -618,10 +647,7 @@ impl FireCtx<'_> {
                         self.device.ctx(),
                         crate::kernels_cuda::Tensor::new(source, feed.rows, feed.width, Dtype::F32),
                         &mut crate::kernels_cuda::Tensor::new(
-                            at,
-                            feed.rows,
-                            feed.width,
-                            Dtype::Bf16,
+                            at, feed.rows, feed.width, dest.dtype,
                         ),
                     )
                     .map_err(Fault::from)?;
@@ -852,6 +878,7 @@ impl FireCtx<'_> {
             voxels,
             mrope,
             marks,
+            ends,
             group_masks,
             inputs,
             slots,
@@ -937,11 +964,17 @@ impl FireCtx<'_> {
             patch_routes: staged.patches.as_ref().map(|seats| seats.routes),
             patch_positions: staged.patches.as_ref().map(|seats| seats.positions),
             patch_grids: staged.patches.as_ref().map(|seats| seats.grids),
+            patch_places: staged.patches.as_ref().map(|seats| seats.places),
+            run_segments: staged.patches.as_ref().map(|seats| seats.runs),
             mrope_positions: staged.mrope,
             image_marks: staged.marks,
+            picture_ends: staged.ends,
             grid: staged.voxels.as_ref().map(|seats| seats.grid),
             token_grid: staged.voxels.as_ref().and_then(|seats| seats.token_grid),
-            voxels: staged.voxels.as_ref().and_then(|seats| seats.voxels),
+            voxels: staged
+                .voxels
+                .as_ref()
+                .map_or_else(Vec::new, |seats| seats.voxels.clone()),
             clip_lanes: staged.voxels.as_ref().map(|seats| seats.clip_lanes),
             lane_of_row: handles.lane_of_row,
             group_of_lane: handles.group_of_lane,
@@ -950,7 +983,7 @@ impl FireCtx<'_> {
                 .packings
                 .iter()
                 .zip(&handles.packings)
-                .map(|(packed, tables)| (packed.select, *tables))
+                .map(|(packed, tables)| (packed.key, *tables))
                 .collect(),
             inputs: staged.inputs.clone(),
             geometry,
@@ -1060,6 +1093,7 @@ impl FireCtx<'_> {
         .tapping(self.tapping)
         .expert(&self.compiled.expert)
         .readout_rowed(self.readout_rowed)
+        .packing_rowed(self.packing_rowed)
         .regions(self.regions)
         .packs(self.packs)
         .resolving_builtins(self.size_bypass_packs)
@@ -1138,33 +1172,38 @@ impl FireCtx<'_> {
         // scratch slab is asked for under the stream and lane the body's
         // regions take it on. A composition no body carries is walked as
         // serving walks it, on the one stream: it captures nothing, but its
-        // fire takes its slabs eagerly, and only a walk lays them.
+        // fire takes its slabs eagerly, and only a walk lays them. Where a
+        // fire of its bucket may fork, it is walked across the side streams
+        // too ([`record::walked_schedules`]).
         #[cfg(feature = "rocm")]
         let (rocm_before, compiled_before) = (
             crate::kernels_cuda::tally::counts(),
             self.live.tallied(engine::live::Tally::Compiled),
         );
         let walked = if records && crate::sizing::active() {
-            let lanes = forked.filter(|_| {
-                p.bodied && record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
-            });
-            let mut cursor = match lanes {
-                Some(lanes) => Cursor::across(&place, lanes),
-                None => Cursor::new(&place),
+            let schedules = match forked {
+                Some(_) => record::walked_schedules(self.compiled, p.composition.bucket()),
+                None => &[false],
             };
-            lay_overlay(&run)
-                .and_then(|()| lay_gate(&run))
-                .and_then(|()| {
-                    walk(
-                        self.trace,
-                        self.compiled,
-                        &p.descriptor,
-                        &mut run,
-                        &mut cursor,
-                        Filter::default(),
-                    )
-                    .map_err(Fault::from)
-                })
+            schedules.iter().try_for_each(|&across| {
+                let mut cursor = match forked.filter(|_| across) {
+                    Some(lanes) => Cursor::across(&place, lanes),
+                    None => Cursor::new(&place),
+                };
+                lay_overlay(&run)
+                    .and_then(|()| lay_gate(&run))
+                    .and_then(|()| {
+                        walk(
+                            self.trace,
+                            self.compiled,
+                            &p.descriptor,
+                            &mut run,
+                            &mut cursor,
+                            Filter::default(),
+                        )
+                        .map_err(Fault::from)
+                    })
+            })
         } else if records {
             if self.arming && !p.bodied {
                 Ok(())
@@ -1359,7 +1398,12 @@ impl FireCtx<'_> {
             .iter()
             .map(|out| {
                 out.grid.and_then(|grid| {
-                    crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
+                    crate::voxels::host_grid(
+                        self.trace,
+                        self.grid_makers,
+                        &p.voxel_tables.grid,
+                        grid,
+                    )
                 })
             })
             .collect();
@@ -1396,8 +1440,13 @@ impl FireCtx<'_> {
                         grid: match plane_of(grid, &out.decl.name) {
                             Ok(written) => super::settle::ClipGrid::Device(written),
                             Err(unbound) => super::settle::ClipGrid::Host(
-                                crate::voxels::host_grid(self.trace, &p.voxel_tables.grid, grid)
-                                    .ok_or(unbound)?,
+                                crate::voxels::host_grid(
+                                    self.trace,
+                                    self.grid_makers,
+                                    &p.voxel_tables.grid,
+                                    grid,
+                                )
+                                .ok_or(unbound)?,
                             ),
                         },
                         lane_clips: lane_clips.clone(),

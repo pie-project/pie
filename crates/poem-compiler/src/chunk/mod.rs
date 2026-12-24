@@ -802,10 +802,65 @@ pub enum ChunkError {
     UnsizedRs,
     #[error("{row:?} is {bytes} bytes that no piece may cut, past the {most}-byte binding")]
     Uncuttable { row: RowId, bytes: u64, most: u64 },
+    #[error(
+        "a piece of {row:?} takes {bytes} bytes at the least, and the chunks weighed for this \
+         device reach {most}"
+    )]
+    Piece { row: RowId, bytes: u64, most: u64 },
     #[error("an expert of {bytes} bytes fits no chunk of at most {most} bytes, whole or cut")]
     Expert { bytes: u64, most: u64 },
     #[error("the engine's ring region does not hang together: {0}")]
     Ring(String),
+}
+
+/// Whether `trace` holds kv rows and every one is windowed (Mistral 7B
+/// v0.1, Mimi): a ring + buffer recipe lays them in the rings and the
+/// window buffer and no kv list, so a load of it pages its working sets'
+/// tokens by a kv list of no bytes laid beside the rings.
+#[must_use]
+pub fn windowed_throughout(trace: &Trace) -> bool {
+    let mut windows = trace.caches.iter().filter_map(|row| match row {
+        poem_ir::CacheRow::Kv { window, .. } => Some(window.is_some()),
+        poem_ir::CacheRow::State { .. } => None,
+    });
+    windows
+        .next()
+        .is_some_and(|first| first && windows.all(|w| w))
+}
+
+/// The pages a chunk of a kv list of no bytes holds beside the rings:
+/// every lane's at the context (`lanes`), as many as slot refs of every one
+/// of `chunks` chunks still count in a u32.
+#[must_use]
+pub fn beside_ring_pages(lanes: u64, chunks: u32) -> u32 {
+    let refs = (u64::from(u32::MAX) + 1) / u64::from(chunks.max(1));
+    u32::try_from(lanes.min(refs).max(1)).unwrap_or(u32::MAX)
+}
+
+/// The kv list of no bytes a load of a trace [`windowed_throughout`] lays
+/// beside its rings, where it lays no kv list of its own: a working set
+/// pages its tokens by it, its slots hold no row, and they take at most a
+/// chunk of the pool between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BesideRings {
+    /// Its slots a chunk ([`beside_ring_pages`]).
+    pub per_chunk: u32,
+    /// The slots seat-addressed lanes' run takes.
+    pub seat_slots: u32,
+}
+
+impl BesideRings {
+    /// The list a load lays beside its rings where its trace is
+    /// `throughout` ([`windowed_throughout`]), `lanes` pages every lane
+    /// names at the context, in a pool of `chunks` chunks, its seats' run
+    /// `seat_slots`.
+    #[must_use]
+    pub fn of(throughout: bool, lanes: u64, chunks: u32, seat_slots: u32) -> Option<BesideRings> {
+        throughout.then(|| BesideRings {
+            per_chunk: beside_ring_pages(lanes, chunks),
+            seat_slots,
+        })
+    }
 }
 
 /// Decides how `trace`'s states pack into chunks on the device `profile`
@@ -1272,6 +1327,16 @@ fn plan_with(
         Vec<SlotLayout>,
     );
     let mut best: Option<Best> = None;
+    // No size held the record: the row whose grain is the widest says why.
+    let unheld = weighed
+        .is_empty()
+        .then(|| {
+            fixed_rows
+                .iter()
+                .map(|r| (r.id, r.atom.bytes * r.atom.grain))
+                .max_by_key(|(_, bytes)| *bytes)
+        })
+        .flatten();
     for (chunk, pick, rs, lists, tail) in weighed {
         if tail > fill + WEIGHT_TAIL_SLACK {
             continue;
@@ -1318,6 +1383,13 @@ fn plan_with(
             .unwrap_or(0),
         most: chunk_bytes,
     })?;
+    if let Some((row, bytes)) = unheld {
+        return Err(ChunkError::Piece {
+            row,
+            bytes,
+            most: last * unit,
+        });
+    }
     waste.weight_tail = weights
         .iter()
         .map(|w| w.chunks(chunk_bytes) * chunk_bytes - w.total_bytes())
@@ -1360,15 +1432,17 @@ fn plan_with(
         slots.push(buffer);
     }
     // A ring at chunk starts: a fixed shape of one slot a chunk, its pieces
-    // whole atoms, equal, the last padded; before the state record's shape,
-    // as the engine states them (`SlotRole::Ring` first).
+    // the whole atoms a chunk holds, the last padded; before the state
+    // record's shape, as the engine states them (`SlotRole::Ring` first). A
+    // ring that grows by the rows a lane reaches takes its next piece only
+    // once a piece's worth of pages is full (`ChunkFacts::ring_grows`).
     if let Some(windowed) = windowed_recipe.as_mut()
         && windowed.region.placement == RingPlacement::ChunkStart
         && let Some(atom) = ring_atom
     {
         let per_piece = (chunk_bytes / atom.bytes.max(1)).max(1);
         let pieces = atom.extent.div_ceil(per_piece).max(1);
-        let atoms_per_piece = atom.extent.div_ceil(pieces);
+        let atoms_per_piece = per_piece.min(atom.extent);
         let pieces = u32::try_from(pieces).unwrap_or(u32::MAX);
         atoms.insert(RowId::Ring, atom);
         windowed.ring_shape = Some(slots.len());

@@ -1,17 +1,24 @@
 //! What the engine's integration tests share: the device gate
 //! ([`require_device`]), a load's boot with the defaults a test states
 //! nothing of ([`boot`]), a miniature's seeded checkpoint
-//! ([`write_planes`]), and the hashes and roundings their fixtures are
-//! seeded by.
+//! ([`write_planes`]), a seeded plane drawn on every core ([`drawn`]), and
+//! the hashes and roundings their fixtures are seeded by.
 
+mod alone;
 mod boot;
+/// Only the joined projection (a `cuda` test) draws its planes so here.
+#[cfg(feature = "cuda")]
+mod drawn;
 #[cfg(feature = "cuda")]
 pub mod miniature;
 #[path = "../../../../backend-gpu/suite/norm_plane.rs"]
 mod norm_plane;
 mod planes;
 mod require_device;
+pub use alone::card_alone;
 pub use boot::{POOL, boot};
+#[cfg(feature = "cuda")]
+pub use drawn::{drawn, laid};
 pub use norm_plane::is_norm_plane;
 /// Only the joined projection (a `cuda` test) scales its heads' norms.
 #[cfg(feature = "cuda")]
@@ -54,6 +61,36 @@ pub fn fnv(name: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// A plane of `count` values seeded by its `name`, as little-endian bf16
+/// (or f32 where `wide`): near one for a norm's, small otherwise. Drawn in
+/// runs of a million, each its own stream seeded by the name and the run,
+/// on threads of their own: an unoptimized test draws a full-width model's
+/// gigabytes in seconds, not the better part of an hour.
+pub fn seeded_plane(name: &str, count: usize, norm: bool, wide: bool) -> Vec<u8> {
+    const RUN: usize = 1 << 20;
+    let size = if wide { 4 } else { 2 };
+    let mut bytes = vec![0u8; count * size];
+    let base = fnv(name);
+    std::thread::scope(|scope| {
+        for (run, out) in bytes.chunks_mut(RUN * size).enumerate() {
+            scope.spawn(move || {
+                let mut seed = base ^ (run as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                for value in out.chunks_exact_mut(size) {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let unit = ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5;
+                    let drawn = if norm { 1.0 + 0.05 * unit } else { 0.08 * unit };
+                    if wide {
+                        value.copy_from_slice(&drawn.to_le_bytes());
+                    } else {
+                        value.copy_from_slice(&((drawn.to_bits() >> 16) as u16).to_le_bytes());
+                    }
+                }
+            });
+        }
+    });
+    bytes
 }
 
 /// `value` rounded to the nearest bf16, ties to even.

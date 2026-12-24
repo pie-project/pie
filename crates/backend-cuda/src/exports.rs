@@ -199,7 +199,9 @@ pub(crate) fn grouped_classes(trace: &Trace, compiled: &CompiledModel) -> poem_i
             continue;
         };
         let Some(poem_ir::Def::Input(poem_ir::RuntimeInput::Geometry {
-            kind: poem_ir::GeomKind::GroupIndptr { select },
+            kind:
+                poem_ir::GeomKind::GroupIndptr { select }
+                | poem_ir::GeomKind::GroupIndptrAt { select, .. },
         })) = trace.values.get(q_indptr.0 as usize).map(|decl| &decl.def)
         else {
             continue;

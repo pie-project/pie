@@ -20,10 +20,12 @@ use super::{
 /// Every chat format, `<driver>/<format>`.
 pub const NAMES: &[&str] = &[
     "chatml/nanbeige43",
+    "chatml/ornith15",
     "chatml/qwen25",
     "chatml/qwen25_vl",
     "chatml/qwen3",
     "chatml/qwen35",
+    "chatml/qwen35_small",
     "chatml/qwen38",
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
@@ -33,7 +35,9 @@ pub const NAMES: &[&str] = &[
     "deepseek/r1",
     "deepseek/r1_distill",
     "deepseek/v3",
+    "deepseek/v32",
     "deepseek/v4",
+    "deepseek/v41",
     "gemma/gemma2",
     "gemma/gemma3",
     "gemma/gemma4",
@@ -70,6 +74,7 @@ pub const NAMES: &[&str] = &[
     "nemotron/ultra",
     "turns/falcon",
     "turns/granite_docling",
+    "turns/moondream2",
     "turns/paddleocr_vl",
     "turns/phi4",
     "turns/phi4_mini",
@@ -151,21 +156,22 @@ impl Format {
         let (driver, format) = name
             .split_once('/')
             .expect("every name is <driver>/<format>");
-        let args = json!({ "format": format });
+        let model = json!({ "format": format });
+        let args = json!({});
         let family = match driver {
-            "chatml" => Family::Chatml(chatml::Variant::of_args(&args)?),
-            "deepseek" => Family::Deepseek(deepseek::Variant::of_args(&args)?),
-            "gemma" => Family::Gemma(gemma::Variant::of_args(&args)?),
-            "glm" => Family::Glm(glm::Variant::of_args(&args)?),
-            "inkling" => Family::Inkling(inkling::Format::of_args(&args)?),
-            "inst" => Family::Inst(inst::Variant::of_args(&args)?),
-            "invoke" => Family::Invoke(invoke::Format::of_args(&args)?),
-            "lfm" => Family::Lfm(lfm::Variant::of_args(&args)?),
-            "llama" => Family::Llama(llama::Variant::of_args(&args)?),
-            "minimax" => Family::Minimax(minimax::Variant::of_args(&args)?),
-            "nemotron" => Family::Nemotron(nemotron::Variant::of_args(&args)?),
+            "chatml" => Family::Chatml(chatml::Variant::stated(&model, &args)?),
+            "deepseek" => Family::Deepseek(deepseek::Variant::stated(&model, &args)?),
+            "gemma" => Family::Gemma(gemma::Variant::stated(&model, &args)?),
+            "glm" => Family::Glm(glm::Variant::stated(&model, &args)?),
+            "inkling" => Family::Inkling(inkling::Format::stated(&model, &args)?),
+            "inst" => Family::Inst(inst::Variant::stated(&model, &args)?),
+            "invoke" => Family::Invoke(invoke::Format::stated(&model, &args)?),
+            "lfm" => Family::Lfm(lfm::Variant::stated(&model, &args)?),
+            "llama" => Family::Llama(llama::Variant::stated(&model, &args)?),
+            "minimax" => Family::Minimax(minimax::Variant::stated(&model, &args)?),
+            "nemotron" => Family::Nemotron(nemotron::Variant::stated(&model, &args)?),
             "turns" => {
-                let template = turns::Template::of_args(&args)?;
+                let template = turns::Template::stated(&model, &args)?;
                 if template.chat.is_none() {
                     return Err(format!("`{name}` completes text and writes no chat"));
                 }
@@ -443,7 +449,7 @@ impl Format {
                     .as_ref()
                     .expect("a turns format of NAMES writes chat");
                 let mut pictures = spans.iter().flatten().cloned();
-                chat.write(req, |p, _| {
+                chat.write(req, |p, _, _| {
                     let span = pictures
                         .next()
                         .ok_or_else(|| "a picture past those seen".to_string())?;
@@ -494,7 +500,12 @@ mod table;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
     use super::*;
+    use crate::formats::latent;
 
     /// The literals named here are those the families' specials find.
     #[test]
@@ -535,24 +546,65 @@ mod tests {
         }
     }
 
-    /// The names are the chat formats `drivers/README.md` states, each once.
-    #[test]
-    fn the_names_are_the_readme_s_chat_formats() {
+    /// Each route `drivers/README.md` lists, as `(program, driver)`: the
+    /// program's spelling (`qwen3(size=8b)`) and its driver's name.
+    fn routes() -> Vec<(String, String)> {
         let readme = include_str!("../../../README.md");
-        let mut stated: Vec<String> = readme
+        readme
             .lines()
             .filter_map(|line| {
+                let program = line.strip_prefix("| `")?.split('`').next()?;
                 let driver = line.split("driver = \"").nth(1)?.split('"').next()?;
                 let driver = driver.trim_end_matches(".wasm");
-                let format = line.split("format = \"").nth(1)?.split('"').next()?;
-                Some(format!("{driver}/{format}"))
+                Some((program.to_string(), driver.to_string()))
             })
-            .filter(|name| !name.starts_with("embed/") && !name.starts_with("latent/"))
-            .collect();
-        stated.sort();
-        stated.dedup();
-        let mut names: Vec<String> = NAMES.iter().map(|n| (*n).to_string()).collect();
-        names.sort();
+            .collect()
+    }
+
+    /// What the program `spelling` publishes of itself (its meta).
+    fn meta(spelling: &str) -> Value {
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+        let (stem, args) = spelling.split_once('(').unwrap_or((spelling, ")"));
+        let args = args
+            .strip_suffix(')')
+            .expect("a spelling closes its arguments");
+        let args = if args.is_empty() {
+            poem::Args::new()
+        } else {
+            poem::Args::parse(args.split(',')).expect("a spelling's arguments parse")
+        };
+        let source = poem::star::Source::dir(models);
+        let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
+        serde_json::from_str(&program.meta()).expect("meta is JSON")
+    }
+
+    /// Every program a format driver serves states the format it is
+    /// written in, one that driver holds; a turns model may state none and
+    /// serve completions alone. The names are those formats, each once.
+    #[test]
+    fn every_served_program_states_a_format_its_driver_holds() {
+        let drivers: BTreeSet<&str> = NAMES.iter().filter_map(|n| n.split('/').next()).collect();
+        let mut stated = BTreeSet::new();
+        for (program, driver) in routes() {
+            let meta = meta(&program);
+            if driver == "latent" {
+                let read = latent::stated(&meta, &json!({}));
+                assert!(read.is_ok(), "{program}: {}", read.unwrap_err());
+                continue;
+            }
+            if !drivers.contains(driver.as_str()) {
+                continue;
+            }
+            let Some(format) = meta.get("format") else {
+                assert_eq!(driver, "turns", "{program} states no format");
+                continue;
+            };
+            let name = format!("{driver}/{}", format.as_str().expect("a format is a name"));
+            Format::named(&name).unwrap_or_else(|why| panic!("{program}: {why}"));
+            stated.insert(name);
+        }
+        let names: BTreeSet<String> = NAMES.iter().map(|n| (*n).to_string()).collect();
         assert_eq!(names.len(), NAMES.len(), "a name is listed twice");
         assert_eq!(names, stated);
     }

@@ -122,6 +122,47 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
     }
 }
 
+/// The code width of a scheme of offset-binary codes under f16 gains.
+fn offset_binary_bits(scheme: checkpoint::types::QuantScheme) -> Option<u32> {
+    match scheme {
+        checkpoint::types::QuantScheme::Int4B8 => Some(4),
+        checkpoint::types::QuantScheme::Int8B128 => Some(8),
+        _ => None,
+    }
+}
+
+/// `expected` weights `g·(c − 2^(bits−1))`: `codes` packed low nibble first
+/// at four bits, one f16 gain in `gains` a `group` of them.
+fn offset_binary_f32(
+    bits: u32,
+    group: u32,
+    codes: &[u8],
+    gains: &[u8],
+    expected: usize,
+) -> std::result::Result<Vec<f32>, String> {
+    let group = group as usize;
+    let per_byte = (8 / bits) as usize;
+    if group == 0 || codes.len() * per_byte != expected || gains.len() * group != expected * 2 {
+        return Err(format!(
+            "{} code bytes and {} gain bytes are not {expected} {bits}-bit codes under one \
+             f16 gain a {group}",
+            codes.len(),
+            gains.len()
+        ));
+    }
+    let mid = (1i32 << (bits - 1)) as f32;
+    let mask = (1u16 << bits) - 1;
+    Ok((0..expected)
+        .map(|i| {
+            let byte = u16::from(codes[i / per_byte]);
+            let code = (byte >> ((i % per_byte) as u32 * bits)) & mask;
+            let at = i / group * 2;
+            let gain = f16_to_f32(u16::from_le_bytes([gains[at], gains[at + 1]]));
+            gain * (f32::from(code) - mid)
+        })
+        .collect())
+}
+
 /// The contract a load reads a checkpoint onto a trace's params by (the
 /// runtime's `contract_for`): how a canonical artifact, its weights by their
 /// canonical names, lands as the planes the trace reads.
@@ -180,6 +221,24 @@ fn weights_by_contract(
             .tensors
             .get(&param.name)
             .ok_or_else(|| said(&format!("`{}`", param.name), &"not landed"))?;
+        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
+        if let checkpoint::types::Encoding::Quant(spec) = &decl.encoding
+            && let Some(bits) = offset_binary_bits(spec.scheme)
+        {
+            let gains = plan
+                .attachments
+                .iter()
+                .find(|a| a.tensor == decl.id)
+                .and_then(|a| plan.tensors.iter().find(|d| d.id == a.scale_tensor))
+                .and_then(|d| host.tensors.get(&d.name))
+                .ok_or_else(|| said(&format!("`{}`", param.name), &"lands no gains"))?;
+            let vals =
+                offset_binary_f32(bits, spec.normalized_group_size(), bytes, gains, expected)
+                    .map_err(|why| said(&format!("`{}`", param.name), &why))?;
+            weight_bytes = weight_bytes.saturating_add((bytes.len() + gains.len()) as u64);
+            decoded.insert(param.name.clone(), Arc::new(vals));
+            continue;
+        }
         let leaf = match decl.encoding {
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::Bf16) => ztensor::Leaf::BF16,
             checkpoint::types::Encoding::Raw(checkpoint::types::DType::F16) => ztensor::Leaf::F16,
@@ -191,7 +250,6 @@ fn weights_by_contract(
                 ));
             }
         };
-        let expected: usize = param.shape.iter().copied().product::<u64>() as usize;
         let vals = decode_zt_leaf_f32(leaf, bytes, expected)?;
         weight_bytes = weight_bytes.saturating_add(bytes.len() as u64);
         decoded.insert(param.name.clone(), Arc::new(vals));
@@ -304,6 +362,11 @@ pub struct CpuBackend {
     /// Shared template `Forward` built once at `Open` so slots fork `Arc`-backed
     /// weights in O(1) without reloading or duplicating f32 weight tensors.
     template_forward: Option<Forward>,
+    /// The guest inputs the loaded model reads, by the id a lane's feed names.
+    input_decls: Vec<poem_ir::InputDecl>,
+    /// The loaded model's lane classes: a voxel lane's patch, where its
+    /// token rows are patches of its clip.
+    lane_classes: poem_ir::LaneClasses,
     /// Per-lane-slot stateful `Forward` instances (each keeps its own KV/conv state).
     slots: BTreeMap<u32, Forward>,
     /// Physical page IDs currently hydrated in `slots[slot]`.
@@ -350,6 +413,8 @@ impl CpuBackend {
             max_context: 4096,
             max_fire_tokens: 2048,
             template_forward: None,
+            input_decls: Vec::new(),
+            lane_classes: poem_ir::LaneClasses::default(),
             slots: BTreeMap::new(),
             slot_pages: BTreeMap::new(),
             kv_page_store: BTreeMap::new(),
@@ -585,15 +650,27 @@ impl CpuBackend {
         Ok(())
     }
 
+    /// The kv list's page and chunk, `(page bytes, chunk bytes)`: a page at
+    /// the bytes this load's layout states it at
+    /// ([`state::ShardLayout::page_bytes`], the bytes it exports and imports
+    /// as), one a chunk, in chunks of at least 2 MiB (matching GPU pool
+    /// granularity) so guest Eta samplers over large vocabularies (e.g. 152K+
+    /// logits) always fit in state room. The pool is logical here (a page's
+    /// rows live in its slot's lanes and `kv_page_store`; no chunk is
+    /// allocated), so one page a chunk costs nothing, and the runtime, which
+    /// counts a budget in whole chunks of the list, counts it in pages: every
+    /// page of [`Self::target_capacity_pages`] is one a take reaches.
+    fn kv_page(&self) -> (u64, u64) {
+        let page_bytes = self
+            .shard_layout
+            .as_ref()
+            .map_or(0, state::ShardLayout::page_bytes);
+        (page_bytes, page_bytes.max(2 * 1024 * 1024))
+    }
+
     fn build_chunk_facts(&self, page_size: u32) -> ChunkFacts {
-        let page_bytes = u64::from(page_size) * 4;
-        // 2 MiB chunks (matching GPU pool granularity) so guest Eta samplers
-        // over large vocabularies (e.g. 152K+ logits) always fit in state room.
-        let chunk_bytes = page_bytes.max(2 * 1024 * 1024);
-        let slots_per_chunk = u32::try_from(chunk_bytes / page_bytes.max(1))
-            .unwrap_or(1)
-            .max(1);
-        let kv_chunks = self.target_capacity_pages.div_ceil(slots_per_chunk).max(32);
+        let (page_bytes, chunk_bytes) = self.kv_page();
+        let kv_chunks = self.target_capacity_pages.max(32);
         let total_chunks = 1u32.saturating_add(kv_chunks);
         let kv_shape = SlotShape {
             id: ShapeId(0),
@@ -603,7 +680,7 @@ impl CpuBackend {
                 window: None,
             },
             slot_bytes: page_bytes,
-            slots_per_chunk,
+            slots_per_chunk: 1,
             sets_per_working_set: 1,
             rows: Vec::new(),
             pinned: None,
@@ -681,27 +758,141 @@ fn output_to_le_bytes(out: &crate::forward::Output) -> Vec<u8> {
     }
 }
 
-fn last_row_eta_value(out: &crate::forward::Output) -> EtaValue {
-    let w = out.width;
-    let s = out.rows.saturating_sub(1).saturating_mul(w);
-    let slice = |len: usize| {
-        if w > 0 && s + w <= len {
-            s..s + w
-        } else {
-            0..len
+/// A stream unit's members' rows on each axis an output may lie on.
+struct MemberRows {
+    tokens: Vec<usize>,
+    readouts: Vec<usize>,
+    voxels: Vec<usize>,
+}
+
+/// A stream unit's outputs apart by member, by the row axis each output
+/// declares (`axis_of` its name): its token rows, its readouts, a row a
+/// lane, or its voxels. An output that lies on none of them, or whose rows
+/// are not its members' on its axis, is not split; it goes whole to the
+/// first member alone, so it is tapped and read out once.
+fn split_outputs(
+    outs: Vec<crate::forward::Output>,
+    axis_of: impl Fn(&str) -> Option<poem_ir::Dim>,
+    rows: &MemberRows,
+) -> Vec<Vec<crate::forward::Output>> {
+    use poem_ir::Dim;
+    let members = rows.tokens.len();
+    let mut parts: Vec<Vec<crate::forward::Output>> = vec![Vec::new(); members.max(1)];
+    for out in outs {
+        let counts: Option<Vec<usize>> = match axis_of(&out.name) {
+            Some(Dim::Tokens) => Some(rows.tokens.clone()),
+            Some(Dim::TokensTimes(k)) => {
+                Some(rows.tokens.iter().map(|&n| n * k as usize).collect())
+            }
+            Some(Dim::Readouts) => Some(rows.readouts.clone()),
+            Some(Dim::Lanes | Dim::Capturing) => Some(vec![1; members]),
+            Some(Dim::Voxels) => Some(rows.voxels.clone()),
+            _ => None,
+        };
+        match counts.filter(|counts| {
+            members > 1 && out.layers <= 1 && counts.iter().sum::<usize>() == out.rows
+        }) {
+            Some(counts) => {
+                let mut from = 0;
+                for (part, rows) in parts.iter_mut().zip(counts) {
+                    let span = from * out.width..(from + rows) * out.width;
+                    part.push(crate::forward::Output {
+                        name: out.name.clone(),
+                        layers: out.layers,
+                        rows,
+                        width: out.width,
+                        values: match &out.values {
+                            Values::F32(v) => Values::F32(v[span].to_vec()),
+                            Values::I32(v) => Values::I32(v[span].to_vec()),
+                        },
+                    });
+                    from += rows;
+                }
+            }
+            None => parts[0].push(out),
         }
+    }
+    parts
+}
+
+/// A step's stream units ([`CpuBackend::stream_unit`]): each lane that
+/// feeds guest inputs or carries a clip, with every lane of its attention
+/// group, and each lane's unit.
+fn stream_units(step: &engine::fire::Step) -> (Vec<Vec<usize>>, Vec<Option<usize>>) {
+    let lanes = &step.lanes;
+    let carries = |at: usize| {
+        !lanes[at].inputs.is_empty() || step.voxels.iter().any(|v| v.lane as usize == at)
     };
+    let mut unit_of: Vec<Option<usize>> = vec![None; lanes.len()];
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    for at in 0..lanes.len() {
+        if unit_of[at].is_some() || !carries(at) {
+            continue;
+        }
+        let members: Vec<usize> = match lanes[at].group {
+            Some(group) => (0..lanes.len())
+                .filter(|&other| lanes[other].group == Some(group))
+                .collect(),
+            None => vec![at],
+        };
+        for &member in &members {
+            unit_of[member] = Some(units.len());
+        }
+        units.push(members);
+    }
+    (units, unit_of)
+}
+
+fn eta_value(out: &crate::forward::Output) -> EtaValue {
     match &out.values {
-        Values::F32(v) => EtaValue::F32(v[slice(v.len())].to_vec()),
-        Values::I32(v) => EtaValue::I32(v[slice(v.len())].to_vec()),
+        Values::F32(v) => EtaValue::F32(v.clone()),
+        Values::I32(v) => EtaValue::I32(v.clone()),
     }
 }
 
-/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
-pub fn compile_trace_metadata(
+/// The rows of `out` a lane's program reads: those its readout names (a
+/// text encoder's every row, read out), else its last.
+fn read_out_eta_value(out: &crate::forward::Output, readout: &Readout) -> EtaValue {
+    let w = out.width;
+    let rows: Vec<usize> = match readout {
+        Readout::Rows(rows) => rows
+            .iter()
+            .map(|&row| row as usize)
+            .filter(|&row| row < out.rows)
+            .collect(),
+        Readout::Last | Readout::None => vec![out.rows.saturating_sub(1)],
+    };
+    fn pick<T: Copy>(values: &[T], w: usize, rows: &[usize]) -> Vec<T> {
+        if w == 0 {
+            return values.to_vec();
+        }
+        (rows.iter())
+            .filter_map(|&row| values.get(row * w..(row + 1) * w))
+            .flatten()
+            .copied()
+            .collect()
+    }
+    match &out.values {
+        Values::F32(v) => EtaValue::F32(pick(v, w, &rows)),
+        Values::I32(v) => EtaValue::I32(pick(v, w, &rows)),
+    }
+}
+
+/// The axes the cpu engine compiles `trace` at under `budgets`: its token
+/// budget and, where a reading reads a voxel axis, its voxel ladder, the
+/// ceiling stated (`max_voxels`) or fitted to the room `host` leaves its
+/// fires beside its lanes' sequences ([`poem_compiler::fit_voxels_by`], as
+/// every engine that carves no device store of its own fits it), a fire
+/// priced as this engine's forward holds it ([`forward::held_bytes`]).
+///
+/// # Errors
+///
+/// Where the ladder is left to the load and the host's room cannot be read.
+pub fn compile_axes_of(
     trace: &Trace,
     budgets: &engine::load::Budgets,
-) -> (poem_ir::LaneClasses, Vec<poem_ir::InputDecl>) {
+    host: HostRoom,
+) -> std::result::Result<poem_compiler::Budgets, String> {
     let max_lanes = budgets.max_lanes.max(1);
     let max_tokens = budgets.max_tokens.max(1);
     let mut b = poem_compiler::Budget {
@@ -710,30 +901,231 @@ pub fn compile_trace_metadata(
         buckets: budgets.buckets.clone(),
         max_adapters: budgets.max_adapters,
         readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
+        lane_readouts: poem_compiler::arena::lane_readouts(trace),
     };
     if b.buckets.is_empty() {
-        b.buckets = std::iter::successors(Some(1u32), |r| r.checked_mul(2))
-            .take_while(|&r| r < max_tokens)
-            .chain(std::iter::once(max_tokens))
-            .collect();
+        b.buckets = rungs_to(max_tokens);
     }
     let axes = poem_compiler::Budgets::of(b);
-    let Ok(compiled) =
-        poem_compiler::compile_axes(trace, &axes, &poem_compiler::DeviceProfile::default())
+    let Some(ladder) =
+        poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, max_lanes)
     else {
-        return (poem_ir::LaneClasses::default(), Vec::new());
+        return Ok(axes);
     };
-    let Ok(exports) = poem_exec::feeds::class_outputs(
+    let axes = axes.with_voxels(ladder);
+    if axes.max_voxels() > 0 {
+        return Ok(axes);
+    }
+    let room = host.of(trace).map_err(|why| {
+        format!(
+            "the cpu engine fits `{}`'s voxel rows to the host's room, which it cannot read \
+             ({why}); state `max_voxels`",
+            trace.name
+        )
+    })?;
+    // the lanes' sequences beside the fire, each at the full context
+    let room = room.saturating_sub(
+        crate::forward::sequence_bytes(trace, budgets.max_context, budgets.page_size)
+            .saturating_mul(u64::from(max_lanes)),
+    );
+    let axes = poem_compiler::fit_voxels_by(
+        trace,
+        axes,
+        &poem_compiler::DeviceProfile::default(),
+        room,
+        |compiled, at| {
+            crate::forward::held_bytes(trace, compiled, at, budgets.max_context, budgets.page_size)
+        },
+    );
+    tracing::info!(
+        "the voxel rung derived: {} rows of the widest voxel value, {} clips a fire, fit {} \
+         MiB of the host (its values held as f32) beside {max_tokens} tokens and {max_lanes} \
+         lanes' sequences",
+        axes.max_voxels(),
+        axes.max_clips(),
+        room >> 20
+    );
+    Ok(axes)
+}
+
+/// Where the cpu engine's fires find their room. The host is this engine's
+/// device: a load may hold what the process has available (less the safety
+/// floor), no more than `[engine.memory] budget_device` where stated, and
+/// its fires the room that leaves past the weights, each element an `f32`
+/// as this engine holds them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostRoom {
+    /// `[engine.memory] budget_device`, the load's whole allowance.
+    pub device: engine::load::Allowance,
+    /// The weights are resident already, so what the host reports
+    /// available no longer counts them.
+    pub weights_held: bool,
+}
+
+impl HostRoom {
+    /// The bytes `trace`'s fires may take.
+    ///
+    /// # Errors
+    ///
+    /// Where the host's available memory cannot be read.
+    pub fn of(self, trace: &Trace) -> std::result::Result<u64, String> {
+        let available = engine::host_memory::available()?
+            .bytes()
+            .saturating_sub(engine::SAFETY_FLOOR_BYTES);
+        let weights: u64 = trace
+            .params
+            .iter()
+            .map(|param| param.shape.iter().product::<u64>().saturating_mul(4))
+            .sum();
+        let resident = if self.weights_held { weights } else { 0 };
+        Ok(self
+            .device
+            .ceiling(available.saturating_add(resident))
+            .saturating_sub(weights))
+    }
+}
+
+/// The doubling rungs to `top`, `top` the last.
+fn rungs_to(top: u32) -> Vec<u32> {
+    std::iter::successors(Some(1u32), |r| r.checked_mul(2))
+        .take_while(|&r| r < top)
+        .chain(std::iter::once(top.max(1)))
+        .collect()
+}
+
+/// `budgets` with the cpu engine's fire limits for `trace` fitted to the
+/// room `host` leaves, as a device's are fitted to its own: the token top
+/// is the widest rung (doubling, to the context) whose fire, held as this
+/// engine's forward holds it ([`forward::held_bytes`]), fits beside one
+/// sequence at the full context; the lanes the most (doubling, to the top)
+/// whose sequences fit beside that fire, and a seat each; then the voxel
+/// ceiling, where the trace reads voxels and none is stated
+/// ([`compile_axes_of`]). A group fits once and states them, so every
+/// shard compiles at them.
+///
+/// # Errors
+///
+/// Where the host's room cannot be read, or holds no fire of one row (and,
+/// for a voxel model, its voxel ceiling as stated, else its least rung)
+/// beside one sequence, by name.
+pub fn fit_budgets(
+    trace: &Trace,
+    budgets: &mut engine::load::Budgets,
+    host: HostRoom,
+) -> std::result::Result<(), String> {
+    let room = host.of(trace).map_err(|why| {
+        format!(
+            "the cpu engine fits `{}`'s fires to the host's room, which it cannot read ({why})",
+            trace.name
+        )
+    })?;
+    // why the room is what it is: the host, and a memory cgroup capping it
+    let told = engine::host_memory::available().map_or_else(|why| why, |host| host.to_string());
+    let context = budgets.max_context.max(1);
+    let sequence = crate::forward::sequence_bytes(trace, context, budgets.page_size);
+    let profile = poem_compiler::DeviceProfile::default();
+    // A fire of `tokens` rows and `lanes` lanes beside the lanes' sequences,
+    // its voxels (where it reads them) at their stated ceiling or their floor.
+    let price = |tokens: u32, lanes: u32| -> u64 {
+        let mut at = budgets.clone();
+        at.max_tokens = tokens;
+        at.max_lanes = lanes;
+        at.buckets = rungs_to(tokens);
+        at.max_voxels = Some(
+            budgets
+                .max_voxels
+                .unwrap_or(budgets.max_clips.unwrap_or(lanes).max(1)),
+        );
+        let held = compile_axes_of(trace, &at, host).ok().and_then(|axes| {
+            poem_compiler::compile_axes(trace, &axes, &profile)
+                .ok()
+                .map(|compiled| {
+                    crate::forward::held_bytes(trace, &compiled, &axes, context, budgets.page_size)
+                })
+        });
+        held.map_or(u64::MAX, |held| {
+            held.saturating_add(sequence.saturating_mul(u64::from(lanes)))
+        })
+    };
+    let tokens = rungs_to(context)
+        .into_iter()
+        .rev()
+        .find(|&tokens| price(tokens, 1) <= room)
+        .ok_or_else(|| {
+            // a voxel model's least fire carries its voxels too: name them
+            let voxels =
+                poem_compiler::VoxelLadder::of(trace, budgets.max_voxels, budgets.max_clips, 1)
+                    .map_or(String::new(), |ladder| match budgets.max_voxels {
+                        Some(rows) => {
+                            format!(" and its {rows} voxel rows as stated (`max_voxels`)")
+                        }
+                        None => format!(" and its least voxel rung ({} rows)", ladder.max_clips),
+                    });
+            format!(
+                "the host's room ({} MiB past `{}`'s weights) holds no fire of one row{voxels} \
+                 beside one sequence of {context} rows (the host: {told}); allow the engine \
+                 more (`[engine.memory] budget_device`, a cgroup's limit) or state a shorter \
+                 context",
+                room >> 20,
+                trace.name
+            )
+        })?;
+    let lanes = rungs_to(tokens)
+        .into_iter()
+        .rev()
+        .find(|&lanes| price(tokens, lanes) <= room)
+        .unwrap_or(1);
+    budgets.max_tokens = tokens;
+    budgets.max_lanes = lanes;
+    budgets.buckets = rungs_to(tokens);
+    budgets.slots = lanes;
+    tracing::info!(
+        "the cpu engine's fires fit {} MiB of the host: {tokens} tokens, {lanes} lanes, a \
+         sequence of {context} rows a lane (the host: {told})",
+        room >> 20
+    );
+    if let Some(ladder) = compile_axes_of(trace, budgets, host)?.voxels {
+        budgets.max_voxels = Some(ladder.max_voxels);
+        budgets.max_clips = Some(ladder.max_clips);
+    }
+    Ok(())
+}
+
+/// Compiles whole-model `LaneClasses` and guest `InputDecl`s for `trace` under `budgets`.
+///
+/// # Errors
+///
+/// The compiler's refusal of the model under this engine's budgets, by
+/// name: a model served with no lanes would answer every reading as empty.
+pub fn compile_trace_metadata(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
+    metadata_at(
+        trace,
+        budgets,
+        &compile_axes_of(trace, budgets, HostRoom::default())?,
+    )
+}
+
+fn metadata_at(
+    trace: &Trace,
+    budgets: &engine::load::Budgets,
+    axes: &poem_compiler::Budgets,
+) -> std::result::Result<(poem_ir::LaneClasses, Vec<poem_ir::InputDecl>), String> {
+    let compiled =
+        poem_compiler::compile_axes(trace, axes, &poem_compiler::DeviceProfile::default())
+            .map_err(|why| format!("the cpu engine does not compile `{}`: {why}", trace.name))?;
+    let exports = poem_exec::feeds::class_outputs(
         trace,
         &compiled,
         budgets.max_context.max(budgets.page_size.max(1)),
         budgets.page_size.max(1),
-    ) else {
-        return (poem_ir::LaneClasses::default(), Vec::new());
-    };
+    )
+    .map_err(|why| format!("the cpu engine reads no outputs of `{}`: {why}", trace.name))?;
     let classes = poem_exec::feeds::lane_classes(trace, &compiled, &exports);
     let inputs = poem_exec::feeds::Feeds::of(trace, &compiled).decls(trace, &compiled);
-    (classes, inputs)
+    Ok((classes, inputs))
 }
 
 impl Backend for CpuBackend {
@@ -744,6 +1136,14 @@ impl Backend for CpuBackend {
     fn open(&mut self, plan: ShardLoadPlan) -> Result<ShardFacts> {
         plan.handshake
             .verify(&engine::wire::ShardHandshake::default())?;
+        // The host reads a weight at the values its storage holds, never
+        // rounded to an f16 product's dtype first: its f16 products read f16
+        // weights only.
+        engine::load::refuse_unserved_products(
+            "cpu",
+            &plan.request.trace,
+            engine::load::f16_reads_f16,
+        )?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.mesh.is_none() && !plan.comm.channels.is_empty() {
             let mesh =
@@ -835,6 +1235,10 @@ impl Backend for CpuBackend {
         self.page_size = page_size;
         self.max_context = max_context;
         self.max_fire_tokens = max_tokens;
+        // the pages of the sequences its lanes were fitted beside, each at the full context
+        self.target_capacity_pages =
+            u32::try_from(u64::from(max_context.div_ceil(page_size)) * u64::from(max_lanes.max(1)))
+                .unwrap_or(u32::MAX);
 
         // Build shared template Forward once at Open time so every slot forks Arc weights in O(1).
         let template = self
@@ -842,7 +1246,19 @@ impl Backend for CpuBackend {
             .map_err(|e| Error::Load(e.to_string()))?;
         self.template_forward = Some(template);
 
-        let (classes, inputs) = compile_trace_metadata(&plan.request.trace, &plan.request.budgets);
+        let axes = compile_axes_of(
+            &plan.request.trace,
+            &plan.request.budgets,
+            HostRoom {
+                device: plan.request.residency.device,
+                weights_held: true,
+            },
+        )
+        .map_err(Error::Load)?;
+        let (classes, inputs) =
+            metadata_at(&plan.request.trace, &plan.request.budgets, &axes).map_err(Error::Load)?;
+        self.input_decls = inputs.clone();
+        self.lane_classes = classes.clone();
         let facts = plan.request.trace.facts.clone();
         let owns_eta = plan.coord.owns_eta();
 
@@ -874,6 +1290,9 @@ impl Backend for CpuBackend {
 
         self.emit(ShardEvent::CapacityChanged {
             target_capacity_pages: self.target_capacity_pages,
+            guest_chunks: 0,
+            guest_open: 0,
+            refused_at: None,
             pinned_pages: 0,
             max_fire_tokens: self.max_fire_tokens,
             pressure: 0.0,
@@ -918,12 +1337,12 @@ impl Backend for CpuBackend {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: frames_in_flight,
                 max_images: 0,
                 max_patch_rows: 0,
-                max_clips: 0,
-                max_voxel_rows: 0,
+                max_clips: axes.max_clips(),
                 mask_bits: 0,
             },
             ports: PortMask::DECODE_ENVELOPE,
@@ -934,6 +1353,7 @@ impl Backend for CpuBackend {
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,
@@ -945,6 +1365,7 @@ impl Backend for CpuBackend {
             frames_in_flight,
             mixed_lanes: MixedLanes::default(),
             host_ops: HostOps::default(),
+            ring_cells: None,
             steps,
             pages_per_lane: false,
             hold_for_arrivals: false,
@@ -1147,18 +1568,32 @@ impl CpuBackend {
                 }
                 // No weight cache of its own: nothing lent.
                 ShardMutation::CapWeightLoan(_) => ApplyResult::U64(0),
+                ShardMutation::BackMore { .. } => ApplyResult::Unit,
                 ShardMutation::UpdateBudget {
                     device_bytes,
                     yield_ratio,
                 } => {
                     if let Some(bytes) = device_bytes {
+                        // the pool's own pages: the pages the bytes hold (at
+                        // least one), at the bytes its list states a page at
+                        // (the chunk's where the load lays no kv rows); a
+                        // chunk holds a page and allocates nothing
+                        let (page_bytes, chunk_bytes) = self.kv_page();
+                        let page = if page_bytes > 0 {
+                            page_bytes
+                        } else {
+                            chunk_bytes
+                        };
                         self.target_capacity_pages =
-                            u32::try_from((bytes / 4096).max(1)).unwrap_or(u32::MAX);
+                            u32::try_from((bytes / page).max(1)).unwrap_or(u32::MAX);
                     }
                     self.reclaim_droppable_if_over_budget();
                     let pinned = self.pinned_page_count();
                     self.emit(ShardEvent::CapacityChanged {
                         target_capacity_pages: self.target_capacity_pages,
+                        guest_chunks: 0,
+                        guest_open: 0,
+                        refused_at: None,
                         pinned_pages: pinned,
                         max_fire_tokens: self.max_fire_tokens,
                         pressure: yield_ratio.clamp(0.0, 1.0),
@@ -1323,6 +1758,274 @@ impl CpuBackend {
         Ok(ApplyAck { results })
     }
 
+    /// Runs `run` on `lane`'s slot forward, its kv the lane's pages as the
+    /// fire states them: a fresh sequence's reset, a prefix of pages this
+    /// engine holds hydrated where the slot's forward does not hold them, and
+    /// the pages its `rows` from `start_pos` write exported after.
+    fn on_slot<T>(
+        &mut self,
+        lane: &engine::fire::Lane,
+        start_pos: u32,
+        rows: usize,
+        run: impl FnOnce(&mut Forward) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
+        // (retaining Arc-shared weights with zero re-allocation).
+        if start_pos == 0 && lane.kv.held == 0 {
+            if let Some(fwd) = self.slots.get_mut(&lane.slot) {
+                fwd.reset_state();
+            }
+            self.slot_pages.remove(&lane.slot);
+        }
+
+        let lane_pages: &[u32] = lane
+            .tables
+            .first()
+            .map(|(_, ids)| ids.as_slice())
+            .unwrap_or(&[]);
+        // every page holding a row before `start_pos`, the one it starts in among them
+        let prefix_pages = start_pos.div_ceil(self.page_size.max(1)) as usize;
+        let needs_hydrate = start_pos > 0
+            && !lane_pages.is_empty()
+            && prefix_pages <= lane_pages.len()
+            && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
+                loaded.len() < prefix_pages || loaded[..prefix_pages] != lane_pages[..prefix_pages]
+            });
+        if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
+            let all_present = lane_pages[..prefix_pages]
+                .iter()
+                .all(|p| self.kv_page_store.contains_key(p));
+            if all_present {
+                let page_size = self.page_size;
+                let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
+                    .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
+                    .collect();
+                let fwd = self.ensure_slot(lane.slot)?;
+                fwd.reset_state();
+                for (p_idx, bytes) in imported {
+                    fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
+                }
+                self.slot_pages
+                    .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
+            }
+        }
+
+        let page_size = self.page_size.max(1);
+        let layout_opt = self.shard_layout.clone();
+        let fwd = self.ensure_slot(lane.slot)?;
+        let made = run(fwd).map_err(Error::Device)?;
+        if !lane_pages.is_empty()
+            && let Some(layout) = layout_opt
+        {
+            let end_pos = start_pos.saturating_add(rows as u32);
+            let first_p = (start_pos / page_size) as usize;
+            let last_p = end_pos.div_ceil(page_size) as usize;
+            let mut exported = Vec::new();
+            for (p_idx, &page_id) in lane_pages
+                .iter()
+                .enumerate()
+                .skip(first_p)
+                .take(last_p.saturating_sub(first_p))
+            {
+                exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
+            }
+            for (page_id, bytes) in exported {
+                self.kv_page_store.insert(page_id, bytes);
+            }
+            self.slot_pages.insert(lane.slot, lane_pages.to_vec());
+        }
+        Ok(made)
+    }
+
+    /// A step's lanes `members` (a lane feeding guest inputs or carrying a
+    /// clip, with every lane of its attention group) as one stream step
+    /// ([`Forward::stream_served`]), each member's outputs apart. The step
+    /// carries each member's tokens (zeros for a lane of patches fed none) at
+    /// its positions, its clip's grid, each input its feeds name (the cell
+    /// its channel holds) and its clip's payload as the voxel inputs its
+    /// word reads, every input laid over the members' rows (zeros where a
+    /// member reads none), and reads out the rows each member states. A
+    /// member whose class reads kv runs on its slot's forward, its pages
+    /// kept as a step's are ([`Self::on_slot`]); the others on a fork
+    /// holding no state. One forward holds one sequence, so two members that
+    /// each hold kv are refused by name, as is a member of more than one
+    /// clip.
+    fn stream_unit(
+        &mut self,
+        step: &engine::fire::Step,
+        members: &[usize],
+        tokens: &[u32],
+        positions: &[u32],
+        indptr: &[u32],
+    ) -> Result<Vec<Vec<crate::forward::Output>>> {
+        use poem_ir::InputAxis;
+        let mut lanes = Vec::with_capacity(members.len());
+        let (mut rows_of, mut voxels_of, mut readouts_of) = (vec![], vec![], vec![]);
+        let (mut toks, mut at_rows, mut readout): (Vec<u32>, Vec<i32>, Vec<i32>) =
+            (vec![], vec![], vec![]);
+        let mut fed: Vec<(usize, String, Vec<f32>)> = Vec::new();
+        let mut kv: Option<(usize, u32, usize)> = None;
+        for (m, &at) in members.iter().enumerate() {
+            let lane = &step.lanes[at];
+            let (s, e) = (indptr[at] as usize, indptr[at + 1] as usize);
+            let lane_tokens = &tokens[s..e];
+            let clips: Vec<[u32; 3]> = (step.voxels.iter())
+                .filter(|voxels| voxels.lane as usize == at)
+                .flat_map(|voxels| voxels.clips.iter().copied())
+                .collect();
+            if clips.len() > 1 {
+                return Err(Error::unsupported("cpu", "a lane of more than one clip"));
+            }
+            let class = self.lane_classes.of(lane.word);
+            // A lane whose token rows are patches of its clip, fed no tokens,
+            // carries a row a patch.
+            let rows = match (clips.first(), class.and_then(|class| class.patch)) {
+                (Some(clip), Some(p)) if lane_tokens.is_empty() => {
+                    (0..3).map(|d| (clip[d] / p[d].max(1)) as usize).product()
+                }
+                _ => lane_tokens.len(),
+            };
+            let first = lane.kv.held;
+            let lane_at: Vec<i32> = if lane_tokens.is_empty() {
+                (0..rows as i32).collect()
+            } else if positions.len() >= e {
+                positions[s..e].iter().map(|&p| p as i32).collect()
+            } else {
+                (0..rows as u32).map(|r| (first + r) as i32).collect()
+            };
+            if !lane.kv_less && class.is_some_and(|class| class.reads_kv) {
+                let start = lane_at.first().map_or(first, |&p| p as u32);
+                if kv.replace((at, start, rows)).is_some() {
+                    return Err(Error::unsupported(
+                        "cpu",
+                        "a pass of two lanes that each hold kv (a forward holds one sequence)",
+                    ));
+                }
+            }
+            let offset = at_rows.len() as i32;
+            let read: Vec<i32> = match &lane.readout {
+                Readout::Rows(read) => read.iter().map(|&r| offset + r as i32).collect(),
+                Readout::Last => rows
+                    .checked_sub(1)
+                    .map(|r| offset + r as i32)
+                    .into_iter()
+                    .collect(),
+                Readout::None => Vec::new(),
+            };
+            readouts_of.push(read.len());
+            readout.extend(read);
+            for feed in &lane.inputs {
+                let decl = self.input_decls.get(feed.id as usize).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "lane {at} feeds input {}, past the {} this model reads",
+                        feed.id,
+                        self.input_decls.len()
+                    ))
+                })?;
+                fed.push((m, decl.name.clone(), self.guest.input_values(feed.channel)?));
+            }
+            // A host payload feeds the voxel input it names.
+            for voxels in (step.voxels.iter())
+                .filter(|voxels| voxels.lane as usize == at && !voxels.payload.is_empty())
+            {
+                let decl = (self.input_decls.get(voxels.input as usize))
+                    .filter(|decl| decl.axis == InputAxis::Voxel)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "lane {at}'s voxel payload names input {}, which is no voxel input \
+                             of this model",
+                            voxels.input
+                        ))
+                    })?;
+                if decl.read_by(lane.word)
+                    && !fed.iter().any(|(n, name, _)| *n == m && *name == decl.name)
+                {
+                    fed.push((m, decl.name.clone(), voxels.payload.clone()));
+                }
+            }
+            toks.extend(lane_tokens);
+            toks.resize(at_rows.len() + rows, 0);
+            at_rows.extend(lane_at);
+            rows_of.push(rows);
+            voxels_of.push(clips.first().map_or(0, |[t, h, w]| (t * h * w) as usize));
+            lanes.push(crate::forward::StreamLane {
+                word: lane.word,
+                rows,
+                clip: clips.first().copied(),
+            });
+        }
+        // Each input over the members' rows on its axis, zeros where one
+        // feeds none.
+        let mut inputs: Vec<(String, Vec<f32>)> = Vec::new();
+        for (m, name, values) in fed {
+            let decl = (self.input_decls.iter())
+                .find(|decl| decl.name == name)
+                .ok_or_else(|| Error::Invalid(format!("no input `{name}` here")))?;
+            let width = decl.width as usize;
+            let (counts, axis): (&[usize], &str) = match decl.axis {
+                InputAxis::Row => (&rows_of, "rows"),
+                InputAxis::Voxel => (&voxels_of, "voxels"),
+                InputAxis::Lane => (&[], "lanes"),
+            };
+            let (offset, count, total) = if counts.is_empty() {
+                (m, 1, members.len())
+            } else {
+                (counts[..m].iter().sum(), counts[m], counts.iter().sum())
+            };
+            if values.len() != count * width {
+                return Err(Error::Invalid(format!(
+                    "input `{name}`: {} values for {count} {axis} of {width}",
+                    values.len()
+                )));
+            }
+            let at = match inputs.iter().position(|(held, _)| *held == name) {
+                Some(at) => at,
+                None => {
+                    inputs.push((name.clone(), vec![0.0; total * width]));
+                    inputs.len() - 1
+                }
+            };
+            inputs[at].1[offset * width..(offset + count) * width].copy_from_slice(&values);
+        }
+        let stream = crate::forward::StreamStep {
+            lanes,
+            inputs: (inputs.iter())
+                .map(|(name, values)| (name.as_str(), values.clone()))
+                .collect(),
+            tokens: toks,
+        };
+        let outs = match kv {
+            Some((at, start, rows)) => {
+                let lane = &step.lanes[at];
+                self.on_slot(lane, start, rows, |fwd| {
+                    fwd.stream_served(&stream, &readout, &at_rows)
+                })?
+            }
+            None => self
+                .template_forward
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("the cpu engine fires before it opens".into()))?
+                .fork_empty_state()
+                .stream_served(&stream, &readout, &at_rows)
+                .map_err(Error::Device)?,
+        };
+        let trace = self.trace.as_ref();
+        let axis_of = |name: &str| {
+            let trace = trace?;
+            let output = trace.outputs.iter().find(|output| output.name == name)?;
+            match &trace.values[output.value.0 as usize].ty {
+                poem_ir::Ty::Tensor { shape, .. } => shape.first().copied(),
+                _ => None,
+            }
+        };
+        let rows = MemberRows {
+            tokens: rows_of,
+            readouts: readouts_of,
+            voxels: voxels_of,
+        };
+        Ok(split_outputs(outs, axis_of, &rows))
+    }
+
     fn fire_inner(&mut self, packet: FramePacket) -> Result<FrameAck> {
         if let Some((fault_frame, reason)) = &self.fault_on_frame
             && packet.frame_id.0 == *fault_frame
@@ -1413,6 +2116,11 @@ impl CpuBackend {
             }
 
             let mut seen_slots = BTreeSet::new();
+            let mut streamed = vec![false; step_pkt.step.lanes.len()];
+            // The stream units: each lane feeding guest inputs or carrying a
+            // clip, with every lane of its attention group.
+            let (units, unit_of) = stream_units(&step_pkt.step);
+            let mut unit_outs: BTreeMap<usize, Vec<crate::forward::Output>> = BTreeMap::new();
             let mut step_readouts = Vec::new();
             let mut lane_outputs: Vec<Vec<crate::forward::Output>> =
                 Vec::with_capacity(step_pkt.step.lanes.len());
@@ -1426,56 +2134,44 @@ impl CpuBackend {
                 let start_row = ctrl.qo_indptr[lane_idx] as usize;
                 let end_row = ctrl.qo_indptr[lane_idx + 1] as usize;
                 let tokens = &ctrl.tokens[start_row..end_row];
+
+                // A lane feeding guest inputs or clips runs as a stream step
+                // with the lanes of its attention group.
+                if let Some(unit) = unit_of[lane_idx] {
+                    if !unit_outs.contains_key(&lane_idx) {
+                        let parts = self.stream_unit(
+                            &step_pkt.step,
+                            &units[unit],
+                            &ctrl.tokens,
+                            &ctrl.positions,
+                            &ctrl.qo_indptr,
+                        )?;
+                        unit_outs.extend(units[unit].iter().copied().zip(parts));
+                    }
+                    let outs = unit_outs.remove(&lane_idx).unwrap_or_default();
+                    for out in &outs {
+                        if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
+                            self.emit(ShardEvent::Tapped(engine::Tapped {
+                                tag: packet.frame_id.0,
+                                group: port_id.0,
+                                bytes: Ok(output_to_le_bytes(out)),
+                            }));
+                        } else if !matches!(lane.readout, Readout::None) {
+                            // the pass's rows read out already: every row is its readout
+                            let rows = (0..u32::try_from(out.rows).unwrap_or(u32::MAX)).collect();
+                            step_readouts.extend(select_readout(out, &Readout::Rows(rows)));
+                        }
+                    }
+                    streamed[lane_idx] = true;
+                    lane_outputs.push(outs);
+                    continue;
+                }
                 let start_pos = ctrl
                     .positions
                     .get(start_row)
                     .copied()
                     .unwrap_or(lane.kv.held);
 
-                // Fresh sequence starting at position 0 resets the slot's Forward KV state in place
-                // (retaining Arc-shared weights with zero re-allocation).
-                if start_pos == 0 && lane.kv.held == 0 {
-                    if let Some(fwd) = self.slots.get_mut(&lane.slot) {
-                        fwd.reset_state();
-                    }
-                    self.slot_pages.remove(&lane.slot);
-                }
-
-                let lane_pages: &[u32] = lane
-                    .tables
-                    .first()
-                    .map(|(_, ids)| ids.as_slice())
-                    .unwrap_or(&[]);
-                let prefix_pages = (start_pos / self.page_size.max(1)) as usize;
-                let needs_hydrate = start_pos > 0
-                    && !lane_pages.is_empty()
-                    && prefix_pages <= lane_pages.len()
-                    && self.slot_pages.get(&lane.slot).is_none_or(|loaded| {
-                        loaded.len() < prefix_pages
-                            || loaded[..prefix_pages] != lane_pages[..prefix_pages]
-                    });
-                if needs_hydrate && let Some(layout) = self.shard_layout.clone() {
-                    let all_present = lane_pages[..prefix_pages]
-                        .iter()
-                        .all(|p| self.kv_page_store.contains_key(p));
-                    if all_present {
-                        let page_size = self.page_size;
-                        let imported: Vec<(usize, Vec<u8>)> = (0..prefix_pages)
-                            .map(|p_idx| (p_idx, self.kv_page_store[&lane_pages[p_idx]].clone()))
-                            .collect();
-                        let fwd = self.ensure_slot(lane.slot)?;
-                        fwd.reset_state();
-                        for (p_idx, bytes) in imported {
-                            fwd.import_kv_page(p_idx, page_size, &layout, &bytes);
-                        }
-                        self.slot_pages
-                            .insert(lane.slot, lane_pages[..prefix_pages].to_vec());
-                    }
-                }
-
-                let page_size = self.page_size.max(1);
-                let layout_opt = self.shard_layout.clone();
-                let fwd = self.ensure_slot(lane.slot)?;
                 tracing::debug!(
                     slot = lane.slot,
                     start_pos,
@@ -1485,29 +2181,9 @@ impl CpuBackend {
                     first_tokens = ?&tokens[..tokens.len().min(6)],
                     "cpu forward step"
                 );
-                let outs = fwd
-                    .step(tokens, start_pos, lane.word)
-                    .map_err(Error::Device)?;
-                if !lane_pages.is_empty()
-                    && let Some(layout) = layout_opt
-                {
-                    let end_pos = start_pos.saturating_add(tokens.len() as u32);
-                    let first_p = (start_pos / page_size) as usize;
-                    let last_p = end_pos.div_ceil(page_size) as usize;
-                    let mut exported = Vec::new();
-                    for (p_idx, &page_id) in lane_pages
-                        .iter()
-                        .enumerate()
-                        .skip(first_p)
-                        .take(last_p.saturating_sub(first_p))
-                    {
-                        exported.push((page_id, fwd.export_kv_page(p_idx, page_size, &layout)));
-                    }
-                    for (page_id, bytes) in exported {
-                        self.kv_page_store.insert(page_id, bytes);
-                    }
-                    self.slot_pages.insert(lane.slot, lane_pages.to_vec());
-                }
+                let outs = self.on_slot(lane, start_pos, tokens.len(), |fwd| {
+                    fwd.step(tokens, start_pos, lane.word)
+                })?;
                 let mut direct_taps: Vec<engine::Tapped> = Vec::new();
                 for out in &outs {
                     if let Some(&port_id) = self.bulk_output_ports.get(&out.name) {
@@ -1549,7 +2225,12 @@ impl CpuBackend {
                         if let Some(outs) = lane_outputs.get(abs_lane)
                             && let Some(out) = outs.iter().find(|o| o.name == name)
                         {
-                            pass_outputs.push((name, rel_lane, last_row_eta_value(out)));
+                            let value = if streamed[abs_lane] {
+                                eta_value(out)
+                            } else {
+                                read_out_eta_value(out, &step_pkt.step.lanes[abs_lane].readout)
+                            };
+                            pass_outputs.push((name, rel_lane, value));
                         }
                     }
                     if let Err(err) =
@@ -1751,6 +2432,219 @@ mod tests {
         );
     }
 
+    /// A slot continuing a sequence another slot wrote, from a position
+    /// mid-page, reads every row before it: the page it starts in is
+    /// hydrated too, not only the whole pages before it.
+    #[test]
+    fn a_slot_continuing_mid_page_reads_the_rows_of_its_page() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        let weights = deterministic_weights(42);
+        let mut local = Shard::local(Box::new(CpuBackend::with_weights(Arc::clone(&weights))));
+        local.load(load_request(trace)).expect("local load");
+        let prompt: Vec<u32> = (0..PAGE + 4).map(|t| (t * 5 + 1) % VOCAB).collect();
+        let held = prompt.len() as u32;
+        let tables = vec![(engine::ShapeId(0), vec![7, 9])];
+        let on = |slot: u32, tokens: Vec<u32>, from: u32, held: u32| {
+            let mut step = step_for(
+                slot,
+                tokens.clone(),
+                (from..from + tokens.len() as u32).collect(),
+                held,
+            );
+            step.lanes[0].tables = tables.clone();
+            FrameSubmission::of(step)
+        };
+        local
+            .submit(&on(0, prompt, 0, 0))
+            .expect("slot 0 writes the prompt");
+        let own = local
+            .submit(&on(0, vec![3], held, held))
+            .expect("slot 0 continues");
+        let foreign = local
+            .submit(&on(1, vec![3], held, held))
+            .expect("slot 1 continues from the pages");
+        assert_eq!(
+            foreign.steps[0].readouts[0].values, own.steps[0].readouts[0].values,
+            "the slot that wrote the pages and one that reads them answer alike"
+        );
+    }
+
+    fn out(name: &str, rows: usize) -> crate::forward::Output {
+        crate::forward::Output {
+            name: name.into(),
+            layers: 1,
+            rows,
+            width: 1,
+            values: Values::F32((0..rows).map(|r| r as f32).collect()),
+        }
+    }
+
+    /// A lane's program reads the rows its readout names (a text encoder's
+    /// hidden rows, every one read out), not its last row alone.
+    #[test]
+    fn a_lane_s_program_reads_the_rows_its_readout_names() {
+        let rows = |value: EtaValue| match value {
+            EtaValue::F32(values) => values,
+            other => panic!("the output is f32: {other:?}"),
+        };
+        let hidden = out("hidden", 3);
+        assert_eq!(
+            rows(read_out_eta_value(&hidden, &Readout::Rows(vec![0, 1, 2]))),
+            [0.0, 1.0, 2.0]
+        );
+        assert_eq!(rows(read_out_eta_value(&hidden, &Readout::Last)), [2.0]);
+    }
+
+    /// A stream unit's output splits by the row axis it declares, not by
+    /// whichever count happens to sum to its rows: two members of a token
+    /// row each, the second alone read out, split a token-row output a row
+    /// each.
+    #[test]
+    fn a_stream_unit_splits_an_output_by_its_row_axis() {
+        let rows = MemberRows {
+            tokens: vec![1, 1],
+            readouts: vec![0, 2],
+            voxels: vec![0, 0],
+        };
+        let axis_of = |name: &str| {
+            Some(match name {
+                "h" => poem_ir::Dim::Tokens,
+                _ => poem_ir::Dim::Readouts,
+            })
+        };
+        let parts = split_outputs(vec![out("h", 2), out("logits", 2)], axis_of, &rows);
+        let rows_of = |part: &[crate::forward::Output], name: &str| {
+            part.iter().find(|o| o.name == name).map(|o| o.rows)
+        };
+        assert_eq!(rows_of(&parts[0], "h"), Some(1));
+        assert_eq!(rows_of(&parts[1], "h"), Some(1));
+        assert_eq!(rows_of(&parts[0], "logits"), Some(0));
+        assert_eq!(rows_of(&parts[1], "logits"), Some(2));
+    }
+
+    /// An output a stream unit cannot split by its members goes to one
+    /// member, so it is tapped and read out once, not once a member.
+    #[test]
+    fn a_stream_unit_delivers_an_unsplit_output_once() {
+        let rows = MemberRows {
+            tokens: vec![2, 3],
+            readouts: vec![1, 1],
+            voxels: vec![0, 0],
+        };
+        let parts = split_outputs(
+            vec![out("pooled", 4)],
+            |_| Some(poem_ir::Dim::Const(4)),
+            &rows,
+        );
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0]);
+    }
+
+    struct VoxelPool;
+
+    impl ForwardHybrid for VoxelPool {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let g = inputs.grid();
+            let x = inputs.input("voxels", Dtype::Bf16, poem_ir::InputAxis::Voxel, 3, None);
+            let (y, yg) = poem::ops::conv::max_down(&x, &g, [2, 2, 2]);
+            poem::output("y", &y, Some(&yg));
+        }
+    }
+
+    /// A lane carrying a clip fires through the served path: its payload is
+    /// the voxel input its word reads, and its rows come back read out.
+    #[test]
+    fn a_lane_carrying_a_clip_fires_its_payload() {
+        let trace = poem::trace_hybrid("voxel-pool", &VoxelPool, Platform::Cuda);
+        let mut request = load_request(trace);
+        request.budgets.max_voxels = Some(64);
+        let mut local = Shard::local(Box::new(CpuBackend::deterministic(1)));
+        local.load(request).expect("a voxel model loads");
+        // a 2 x 2 x 4 clip, three channels a voxel: two 2 x 2 x 2 blocks
+        let payload: Vec<f32> = (0..16 * 3).map(|i| ((i * 7) % 23) as f32).collect();
+        let step = Step {
+            lanes: vec![Lane {
+                kv_less: true,
+                readout: Readout::Last,
+                ..Lane::default()
+            }],
+            voxels: vec![engine::fire::StepVoxels {
+                lane: 0,
+                clips: vec![[2, 2, 4]],
+                payload: payload.clone(),
+                input: 0,
+            }],
+            ..Step::default()
+        };
+        let ticket = local
+            .submit(&FrameSubmission::of(step))
+            .expect("the clip's lane fires");
+        let want: Vec<f32> = (0..2)
+            .flat_map(|block| {
+                let payload = &payload;
+                (0..3).map(move |c| {
+                    (0..16)
+                        .filter(|v| (v % 4) / 2 == block)
+                        .map(|v| payload[v * 3 + c])
+                        .fold(f32::MIN, f32::max)
+                })
+            })
+            .collect();
+        assert_eq!(ticket.steps[0].readouts[0].values, want);
+    }
+
+    /// The runtime counts the kv budget a load states in whole chunks of its
+    /// list (`target / slots a chunk`, floored): every page of the target
+    /// must be in them, or the pool closes short of it and the next ask
+    /// fits nowhere.
+    #[test]
+    fn every_page_of_the_kv_target_is_in_whole_chunks() {
+        let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
+        for pages in (1..=300).chain([2048, 4096]) {
+            let mut request = load_request(trace.clone());
+            request.budgets.max_lanes = 1;
+            request.budgets.max_context = pages * PAGE;
+            let mut backend = CpuBackend::deterministic(7);
+            let facts = backend
+                .open(ShardLoadPlan {
+                    handshake: ShardHandshake::default(),
+                    coord: ShardCoord::default(),
+                    request,
+                    comm: Default::default(),
+                    global_analysis: None,
+                })
+                .expect("open");
+            let target = backend
+                .drain_events()
+                .iter()
+                .find_map(|e| match e {
+                    ShardEvent::CapacityChanged {
+                        target_capacity_pages,
+                        ..
+                    } => Some(*target_capacity_pages),
+                    _ => None,
+                })
+                .expect("capacity stated at open");
+            let chunks = &facts.loaded.caps.chunks;
+            let list = &chunks.shapes[0];
+            let budget_chunks = target / list.slots_per_chunk;
+            assert!(
+                budget_chunks * list.slots_per_chunk >= pages,
+                "{pages} pages stated as {target}: {budget_chunks} chunks of {}",
+                list.slots_per_chunk
+            );
+            assert!(
+                chunks.total_chunks > budget_chunks,
+                "the null chunk and the budget's"
+            );
+            assert!(list.slot_bytes > 0, "a page at its layout's bytes");
+            assert!(list.slot_bytes * u64::from(list.slots_per_chunk) <= chunks.chunk_bytes);
+        }
+    }
+
     #[test]
     fn cpu_backend_vm_pin_unpin_eviction_and_budget_events() {
         let trace = poem::trace_hybrid("tiny-causal", &TinyCausal, Platform::Cuda);
@@ -1767,6 +2661,7 @@ mod tests {
         let _ = backend.drain_events();
 
         // Allocate 6 KV pages, mark 4 as Droppable, shrink budget to 3 pages -> 3 evicted!
+        let page_bytes = backend.kv_page().0;
         backend
             .apply(vec![
                 ShardMutation::AllocPages {
@@ -1779,7 +2674,7 @@ mod tests {
                     mode: UnpinMode::Droppable,
                 },
                 ShardMutation::UpdateBudget {
-                    device_bytes: Some(3 * 4096),
+                    device_bytes: Some(3 * page_bytes),
                     yield_ratio: 0.75,
                 },
             ])

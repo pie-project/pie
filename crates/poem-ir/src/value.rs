@@ -219,11 +219,27 @@ pub enum GeomKind {
     KvLen,
     RowValid,
     RequestOfToken,
-    WritePage { window: Option<u32> },
-    WriteOffset { window: Option<u32> },
+    WritePage {
+        window: Option<u32>,
+    },
+    WriteOffset {
+        window: Option<u32>,
+    },
     GroupOfLane,
-    GroupIndptr { select: Selection },
-    LaneIndptr { select: Selection },
+    GroupIndptr {
+        select: Selection,
+    },
+    /// A selection's group bounds over the voxel rows of a grid its clips
+    /// reach by dividing each extent by `down` (a UNet's stage below its
+    /// first): each group's clips' rows there, a clip whose extent `down`
+    /// does not divide refused by name.
+    GroupIndptrAt {
+        select: Selection,
+        down: [u32; 3],
+    },
+    LaneIndptr {
+        select: Selection,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -298,8 +314,20 @@ pub enum RuntimeInput {
     /// still's blocks ends, 2 where the still ends, 0 elsewhere (a block's
     /// row, a text row); what a model fills those rows with is its own.
     ImageMarks,
+    /// `[Tokens]` i32: each token row's last key, in its lane's keys: its
+    /// picture's last row's for a picture's own rows (those its tower lands
+    /// on), the row's own elsewhere: what a picture's rows read to where they
+    /// attend one another both ways.
+    PictureEnds,
     PatchPositions,
     ImageGrids,
+    /// `[Patches, 4]` i32: each patch row's still's place in its run's
+    /// mosaic, `(row, col, rows, cols)`; `-1` four times for a still laid
+    /// at rows.
+    PatchPlaces,
+    /// `[ImagesPlus(1)]` i32: the patch rows' runs as an indptr, one
+    /// segment a run, the rest empty at the end.
+    RunSegments,
     RowPermutation {
         select: Selection,
     },

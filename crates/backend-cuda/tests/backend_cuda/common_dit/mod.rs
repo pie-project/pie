@@ -620,6 +620,19 @@ impl Rig {
         assert!(accepted, "the ring had room");
     }
 
+    /// Fires `lanes` and settles the frame: its cells have landed for
+    /// [`Rig::take`], which finds none while a busy card has it pending.
+    pub fn fire(&mut self, lanes: Vec<Lane>, attachments: Vec<Attachment>) {
+        let mut ticket = self
+            .engine
+            .submit(&frame(lanes, attachments))
+            .expect("the frame fires");
+        self.engine
+            .settle_frame(&mut ticket)
+            .expect("the frame settles");
+    }
+
+    /// The cell a settled frame ([`Rig::fire`]) left on a channel.
     pub fn take(&mut self, instance: InstanceId, dense: u32) -> Vec<f32> {
         let bytes = self
             .engine

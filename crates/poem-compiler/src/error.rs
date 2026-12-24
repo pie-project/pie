@@ -38,6 +38,22 @@ pub enum Error {
         shares: ValueId,
     },
     #[error(
+        "merge v{} lands arm v{} in place, and node {} writes v{} into that \
+         arm's column over rows past the arm's once another arm has written \
+         its own: it would overwrite them, the arm not copied over its own \
+         rows before it joins",
+        .merge.0,
+        .arm.0,
+        .node,
+        .value.0
+    )]
+    MergeArmOverwrites {
+        merge: ValueId,
+        arm: ValueId,
+        value: ValueId,
+        node: u32,
+    },
+    #[error(
         "v{} is an attention schedule carved over classes {planned:?} and read \
          by node {node}, which runs in classes {consumed:?}. A schedule is a \
          carving, not a table that slices: the reader hands it boundaries \
@@ -72,19 +88,6 @@ pub enum Error {
         .axis.name()
     )]
     Unsized { axis: poem_ir::RowAxis },
-    #[error(
-        "the {} capture unit (unit {unit}) resumes at nodes {}..{} after another unit has run. A \
-         unit is one exec and an exec is one contiguous stretch of the script; the model text \
-         states the tower before the trunk that reads it",
-        .axis.name(),
-        .nodes.start,
-        .nodes.end
-    )]
-    UnitsInterleave {
-        axis: poem_ir::RowAxis,
-        unit: u32,
-        nodes: core::ops::Range<u32>,
-    },
     #[error(
         "cover {cover} spans node {node} whose execution phase or guard class mask differs from \
          the cover's opening node"

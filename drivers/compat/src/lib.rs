@@ -30,6 +30,9 @@
 //! - [`demux`]: an answer read a token at a time into reasoning, content and
 //!   named tool calls; [`tools`]: tool calls as the releases spell them.
 //!
+//! - [`seq2seq`]: an encoder-decoder's encode and its decode over the
+//!   encoder's rows held as the decoder's memory.
+//!
 //! Everything here builds natively and for `wasm32-wasip3` alike.
 
 mod anthropic;
@@ -51,6 +54,7 @@ mod openai;
 pub mod prompt;
 pub mod reply;
 pub mod request;
+pub mod seq2seq;
 pub mod sse;
 pub mod tagged;
 pub mod tools;
@@ -59,8 +63,8 @@ pub mod vision;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,
-    sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
-    sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    sse_content, sse_done, sse_error, sse_finish, sse_logprobs, sse_prompt_logprobs,
+    sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 pub use error::{ApiError, reply};
 pub use incoming::Incoming;

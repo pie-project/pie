@@ -8,10 +8,11 @@ namespace pie::elemwise {
 template <class T>
 using Elem = ::pie::Elem<T>;
 
-template <bool kWriteKv, bool kHnd>
+// Heads of `T`: bf16, or f16 (each turned pair rounded to f16 once).
+template <bool kWriteKv, bool kHnd, class T = bf16>
 __global__ void rope_full(
-    bf16* __restrict__ q,
-    bf16* __restrict__ k,
+    T* __restrict__ q,
+    T* __restrict__ k,
     const i32* __restrict__ positions,
     int num_q_heads,
     int num_kv_heads,
@@ -20,9 +21,9 @@ __global__ void rope_full(
     bool interleaved,
     int cache_pairs,
     int heads_per_block,
-    const bf16* __restrict__ v,
-    bf16* __restrict__ k_pages,
-    bf16* __restrict__ v_pages,
+    const T* __restrict__ v,
+    T* __restrict__ k_pages,
+    T* __restrict__ v_pages,
     const u32* __restrict__ qo_indptr,
     const u32* __restrict__ kv_page_indices,
     const u32* __restrict__ kv_page_indptr,
@@ -85,7 +86,7 @@ __global__ void rope_full(
         }
 
         if (head_idx < num_q_heads) {
-            bf16* qp = q + (static_cast<long long>(row) * num_q_heads +
+            T* qp = q + (static_cast<long long>(row) * num_q_heads +
                                      head_idx) * head_dim;
             if (interleaved) rotate_pair_interleaved(qp, dim_pair, cos_v, sin_v);
             else rotate_pair(qp, half, dim_pair, cos_v, sin_v);
@@ -93,7 +94,7 @@ __global__ void rope_full(
         }
         {
             const int kv_h = head_idx - num_q_heads;
-            bf16* kp = k + (static_cast<long long>(row) * num_kv_heads +
+            T* kp = k + (static_cast<long long>(row) * num_kv_heads +
                                      kv_h) * head_dim;
             if (interleaved) rotate_pair_interleaved(kp, dim_pair, cos_v, sin_v);
             else rotate_pair(kp, half, dim_pair, cos_v, sin_v);
@@ -103,7 +104,7 @@ __global__ void rope_full(
                     const int j0 = interleaved ? dim_pair * 2 : dim_pair;
                     const int j1 = interleaved ? dim_pair * 2 + 1
                                                : dim_pair + half;
-                    const bf16* vp =
+                    const T* vp =
                         v + (static_cast<long long>(row) * num_kv_heads + kv_h) *
                                 head_dim;
                     const int base = kv_h * head_dim;
@@ -433,6 +434,8 @@ constexpr int kRopeInterleaved = 0;
 constexpr int kRopeNeox = 1;
 constexpr int kRopeSplit = 2;
 constexpr int kRopeSplitLadder = 3;
+// interleaved pairs, channel `k` of a block at the angle `k mod block/2`
+constexpr int kRopeInterleavedTiled = 4;
 
 template <class T, int FORM>
 __global__ void rope_axes(
@@ -508,6 +511,24 @@ __global__ void rope_axes(
 
         if (axis >= axes) continue;
         const int within = angle - first_angle;
+
+        if constexpr (FORM == kRopeInterleavedTiled) {
+            const int half = dims[axis] / 2;
+            const int k = 2 * within;
+            float cos_lo, sin_lo, cos_hi, sin_hi;
+            sincosf(pos[axis] * powf(thetas[axis],
+                -2.f * static_cast<float>(k % half) / static_cast<float>(dims[axis])), &sin_lo, &cos_lo);
+            sincosf(pos[axis] * powf(thetas[axis],
+                -2.f * static_cast<float>((k + 1) % half) / static_cast<float>(dims[axis])), &sin_hi, &cos_hi);
+            const int lo = first_channel + k;
+            const T* xh = xr + static_cast<long long>(head) * head_dim;
+            T* oh = orow + static_cast<long long>(head) * head_dim;
+            const float a = Elem<T>::to_f32(xh[lo]);
+            const float b = Elem<T>::to_f32(xh[lo + 1]);
+            oh[lo] = Elem<T>::from_f32(a * cos_lo - b * sin_lo);
+            oh[lo + 1] = Elem<T>::from_f32(b * cos_hi + a * sin_hi);
+            continue;
+        }
 
         const float freq = powf(thetas[axis],
             -2.f * static_cast<float>(within) / static_cast<float>(dims[axis]));

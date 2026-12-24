@@ -69,7 +69,7 @@ const char *pie_version(void);
 
    `routes` mounts the drivers that serve the HTTP API, each at a path
    prefix, as `pie serve`'s `[routes]`:
-   {"/": {"driver": "chatml.wasm", "args": {"format": "qwen35"}}}. A driver
+   {"/": {"driver": "chatml.wasm", "args": {"thinks": false}}}. A driver
    is a file of `<share_dir>/drivers` or a path; `args`, an object, is
    handed to it with each request. With no route, only the `/_pie/` routes answer.
 

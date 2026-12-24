@@ -15,14 +15,14 @@ pub mod ssm;
 
 pub use attn::{Attn, Blocks, Chunks, IndexScore, RaggedMask, Relative};
 pub use collective::{Collective, CommId};
-pub use conv::{Conv, GridRule, Tiling, TimePad, VoxelSegment};
+pub use conv::{Conv, GridRule, PadMode, Tiling, VoxelSegment};
 pub use elemwise::{
     BinaryOp, Elemwise, GateActivation, MropeForm, NormAxis, NormWeight, ReduceAxis, ReduceOp,
     RopeForm, RopeFreqs, Turn, UnaryOp, Yarn,
 };
 pub use extern_op::{Extern, ExternOp};
 pub use gather::{Gather, PixelOrder, Pooling, TapKind};
-pub use linear::{ActQuant, GluAct, Linear, RouteScore};
+pub use linear::{ActQuant, GluAct, Linear, RouteGroups, RouteScore};
 pub use sampling::Sampling;
 pub use ssm::{ConvOut, Ssm};
 

@@ -42,7 +42,8 @@ pub struct TokenizerSpec {
     /// How much higher the model's ids are than the source's: a source
     /// id `i` is the model's `i + offset`. Each id below it is one of
     /// `specials`, a token the source does not hold. The kind's ids
-    /// (`unk_id`) are the source's.
+    /// (`unk_id`) are the source's. A source stated as already shifted
+    /// ([`SHIFTED`]) is read by [`TokenizerSpec::at_the_models_ids`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u32,
 }
@@ -240,6 +241,11 @@ pub const GGUF_METADATA: &str = "gguf:tokenizer.ggml";
 /// Hugging Face `tokenizer.json` as a string: `gguf-json:<key>`.
 pub const GGUF_JSON: &str = "gguf-json:";
 
+/// The prefix of a candidate that names a file whose ids are the model's
+/// already, where the spec states its other sources' ids `offset` below
+/// them: `shifted:<file>`.
+pub const SHIFTED: &str = "shifted:";
+
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +253,9 @@ pub enum Candidate<'a> {
     /// A file, relative to the checkpoint's directory (`tokenizer.json`,
     /// `tiktoken.model`, `tokenizer_2/tokenizer.json`).
     File(&'a str),
+    /// A file that spells the model's ids itself, the spec's offset already
+    /// taken: `shifted:<file>` ([`SHIFTED`]).
+    Shifted(&'a str),
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
@@ -280,6 +289,9 @@ impl<'a> Candidate<'a> {
                 "the tokenizer candidate {text:?} names no GGUF metadata key"
             );
             return Ok(Self::GgufJson(key));
+        }
+        if let Some(file) = text.strip_prefix(SHIFTED) {
+            return Ok(Self::Shifted(Self::relative(file, text)?));
         }
         ensure!(
             !text.starts_with("gguf:"),
@@ -643,6 +655,19 @@ impl Kind {
 }
 
 impl TokenizerSpec {
+    /// The spec of a source at the model's ids already: every special, those
+    /// below the offset among them, is one the source spells at its id.
+    pub fn at_the_models_ids(&self) -> Result<TokenizerSpec> {
+        ensure!(
+            self.offset > 0,
+            "the source is stated as already shifted (`{SHIFTED}`) and the spec states no offset"
+        );
+        Ok(TokenizerSpec {
+            offset: 0,
+            ..self.clone()
+        })
+    }
+
     /// The spec as its source states the ids, `offset` below the model's:
     /// its count less the shift, and only the specials at or past it.
     fn as_its_source_states(&self) -> Result<TokenizerSpec> {

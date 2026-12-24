@@ -3,7 +3,8 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{
-    Arg, ArgValue, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, nonzero, refuse, stated,
+    Arg, ArgValue, Ctx, Fire, Launch, aligned16, dtype_dispatch, kernel, moved, nonzero, refuse,
+    stated,
 };
 use crate::kernels_cuda::tensor::Tensor;
 
@@ -48,8 +49,11 @@ pub fn embed_tabled(
     const OP: &str = "gather.embed";
     dtype_dispatch!(OP, table.dtype, { Bf16 => () });
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
+    // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
+    let fan = ids.width.max(1);
     debug_assert_eq!(
-        ids.rows, y.rows,
+        ids.rows * fan,
+        y.rows,
         "the token ids handed over are the rows this gather lands"
     );
     let vocab = stated(OP, nonzero(OP, "the embedding table's row count", vocab)?)?;
@@ -87,6 +91,7 @@ pub fn embed_tabled(
             crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.table),
             block_rows.arg(),
             crate::kernels_cuda::jit::ArgValue::Ptr(rows_at.hits),
+            stated(OP, fan)?.arg(),
         ],
     )
 }
@@ -457,7 +462,8 @@ pub fn split_rows(
     fan: u32,
 ) -> Result<(), Error> {
     const OP: &str = "gather.split_cols";
-    let t = dtype_dispatch!(OP, x.dtype, { Bf16 => "::pie::bf16", F32 => "float" });
+    // A cut moves its elements' bits, whatever they mean.
+    let (t, _) = moved(OP, x.dtype)?;
     debug_assert_eq!(
         left.width, width,
         "the left half is the width this cut states"
@@ -666,11 +672,7 @@ pub fn unpack_rows(ctx: &Ctx, x: Tensor, perm: Tensor, o: &mut Tensor) -> Result
 /// Copies columns `offset..offset+width` of every row from `x` into `y`.
 pub fn slice(ctx: &Ctx, x: Tensor, offset: u32, width: u32, y: &mut Tensor) -> Result<(), Error> {
     const OP: &str = "gather.slice";
-    let t = dtype_dispatch!(OP, x.dtype, {
-        Bf16 => "::pie::bf16",
-        F16 => "::pie::f16",
-        F32 => "float",
-    });
+    let (t, _) = moved(OP, x.dtype)?;
     nonzero(OP, "slice width", width)?;
     if offset.checked_add(width).is_none_or(|end| end > x.width) {
         return Err(refuse(

@@ -8,6 +8,7 @@ pub(crate) mod dispatch;
 pub mod group;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loopback;
+mod packing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 #[cfg(not(target_arch = "wasm32"))]
@@ -556,6 +557,9 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
         }
         ShardEvent::CapacityChanged {
             target_capacity_pages,
+            guest_chunks,
+            guest_open,
+            refused_at,
             pinned_pages,
             max_fire_tokens,
             pressure,
@@ -564,6 +568,9 @@ fn dispatch_event(bridge: &Arc<Mutex<EventBridge>>, event: ShardEvent) {
             if let Some(cb) = capacity {
                 cb(CapacityUpdate {
                     target_capacity_pages,
+                    guest_chunks,
+                    guest_open,
+                    refused_at,
                     pinned_pages,
                     max_fire_tokens,
                     pressure,
@@ -1237,12 +1244,12 @@ mod tests {
                 prefill_rows: 0,
                 prefill_lanes: 0,
                 max_readouts: 0,
+                max_plane_readouts: 0,
                 replayed_rows: 0,
                 dispatch_depth: 1,
                 max_images: 0,
                 max_patch_rows: 0,
                 max_clips: 0,
-                max_voxel_rows: 0,
                 mask_bits: 0,
             },
             ports: PortMask::NONE,
@@ -1253,6 +1260,7 @@ mod tests {
             windowed_state: false,
             rs_snapshots: 0,
             picture_row_cuts: false,
+            picture_ceilings: false,
             bidirectional_attention: false,
             adapter_attachments: false,
             has_lora: false,
@@ -1264,6 +1272,7 @@ mod tests {
             frames_in_flight: 1,
             mixed_lanes: MixedLanes::default(),
             host_ops: HostOps::default(),
+            ring_cells: None,
             steps: StatedSteps::default(),
             pages_per_lane: false,
             hold_for_arrivals: false,
@@ -1279,6 +1288,8 @@ mod tests {
                 caches: Vec::new(),
                 banks: Vec::new(),
                 drafting: Default::default(),
+                whole_tokens: Vec::new(),
+                patches: None,
                 ragged_axes: Vec::new(),
                 cover_hints: Vec::new(),
                 covers: Vec::new(),
