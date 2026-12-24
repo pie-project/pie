@@ -79,6 +79,18 @@ pub use store::Pools;
 pub use weights::{AdapterPlane, BankSeat, Weights};
 pub use window::{Copies, Gathered, GatheredTable, Window, Windows};
 
+/// Refuses `trace` where a load here would, before a weight is read: what
+/// every load runs first, on any host, device or none. It says nothing of
+/// memory, of what only the weights' bytes tell, or of an op that reads a
+/// cache's pages, whose kernels a fire picks.
+///
+/// # Errors
+///
+/// What `trace` asks that this backend does not serve, by name.
+pub fn admit(trace: poem_ir::Trace) -> Result<()> {
+    dispatch::admit(&legs::a16(trace))
+}
+
 /// The built-in kernel specs this backend implements (`kernels/metal/optim.star`).
 #[must_use]
 pub fn specs() -> &'static [poem_ir::KernelSpec] {

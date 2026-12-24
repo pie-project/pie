@@ -514,15 +514,6 @@ const RING_SEATED: &[engine::chunk::WeightKind] = &[
     engine::chunk::WeightKind::Rows,
 ];
 
-/// What a trace may ask of this backend beyond the ops every backend runs.
-const SERVES: &[poem_exec::Feature] = &[
-    poem_exec::Feature::RelPosAttn,
-    poem_exec::Feature::ChannelAttn,
-    poem_exec::Feature::SegmentPool,
-    poem_exec::Feature::ImageMarks,
-    poem_exec::Feature::PatchPlaces,
-];
-
 impl Shell {
     /// Waits until every Neural Engine program this load would split work
     /// with has compiled, and refuses the load if the compiler refused one
@@ -757,15 +748,14 @@ impl Shell {
             trace: crate::legs::a16(boot.trace),
             ..boot
         };
-        poem_exec::admit(&boot.trace, SERVES)?;
-        let device = Context::bind()?;
-        crate::dispatch::admit(&device, &boot.trace)?;
+        crate::dispatch::admit(&boot.trace)?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
             .values
             .iter()
             .any(|decl| matches!(&decl.def, poem_ir::Def::Input(RuntimeInput::Guest { .. })));
+        let device = Context::bind()?;
         let load_memory = device.load_memory();
         let perf_cores = crate::chip::perf_cores();
         let measured = crate::chip::measured(&device, perf_cores);
