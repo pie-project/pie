@@ -3197,6 +3197,76 @@ def model():
         assert_eq!(source_kept(&[], None), None);
     }
 
+    /// An artifact laying a weight out as bare e4m3 codes, its scales
+    /// another object, is refused at load by the weight's name, on every
+    /// platform, as a layout to import again; it panics nowhere.
+    #[test]
+    fn a_weight_stored_as_bare_codes_is_refused_by_name_at_load() {
+        use checkpoint::types::{Encoding, TensorDecl, TensorId};
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = home.path().join("tiny_split.poem");
+        std::fs::write(
+            &entry,
+            r#"
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    b.read(s.embed, "embed.weight")
+    b.read(s.head, "head.weight")
+
+def model():
+    return program(
+    struct(embed = embed(64, 64), head = linear(64, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let artifact = home.path().join("split.zt");
+        let mut writer =
+            checkpoint::file::write::Writer::create(&artifact, &Default::default()).expect("opens");
+        let planes: [(&str, poem::Dtype, Vec<i64>, usize); 3] = [
+            ("embed", poem::Dtype::Bf16, vec![64, 64], 2),
+            ("head", poem::Dtype::E4m3, vec![64, 64], 1),
+            ("head.scales", poem::Dtype::F32, vec![1, 1], 4),
+        ];
+        for (id, (name, dtype, shape, width)) in planes.into_iter().enumerate() {
+            let bytes = vec![0u8; shape.iter().product::<i64>() as usize * width];
+            let decl = TensorDecl {
+                id: TensorId(u32::try_from(id).expect("an id")),
+                name: name.to_string(),
+                shape,
+                encoding: Encoding::Raw(dtype),
+                alignment: 1,
+                visibility: Default::default(),
+            };
+            writer.add_tensor(&decl, &bytes).expect("a plane");
+        }
+        writer
+            .add_profiled(ztensor::vocab::CONFIG, CONFIG_OBJECT, b"{}")
+            .expect("its config");
+        writer.finish().expect("it closes");
+
+        let arch = runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new());
+        for platform in PROVEN_ON {
+            let why = runtime::catalog::serve_program(&arch, &artifact, Some(platform), &[])
+                .err()
+                .unwrap_or_else(|| panic!("on {platform:?}, a bare plane of codes serves"));
+            assert!(
+                why.0.contains("`head` is stored as bare e4m3 elements")
+                    && why.0.contains("Import it again."),
+                "on {platform:?}: {}",
+                why.0
+            );
+        }
+        runtime::catalog::clear_program();
+    }
+
     /// An artifact that loads on some platform but not on every one is
     /// kept, each other platform warned of; one asked for a platform it
     /// does not load on is refused and removed. A table held as e4m3 codes
