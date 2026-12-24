@@ -438,6 +438,7 @@ fn lower_window(
     });
     if !recurrent {
         lane.rs = engine::fire::RsVerb::Fold;
+        lane.replay_stated = None;
     }
 }
 
