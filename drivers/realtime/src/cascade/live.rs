@@ -12,7 +12,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, Abortable, LocalBoxFuture};
 use futures::stream::FuturesUnordered;
-use media::clip::Resampler;
+use media::clip::{Filter, Resampler};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::task::Poll;
@@ -83,7 +83,7 @@ pub async fn run(
         set: legs.set.clone(),
         talk,
         ear,
-        to: Resampler::new(legs.rate, rate),
+        to: Resampler::new(legs.rate, rate, Filter::SHARP),
         playing: false,
         tells: tells.clone(),
         tasks: FuturesUnordered::new(),
