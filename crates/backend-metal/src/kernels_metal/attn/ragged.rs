@@ -1,6 +1,6 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse};
+use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
@@ -59,6 +59,21 @@ pub enum Arm {
     Nax(u32),
     Tiled,
     Scalar,
+    /// The tiled form `attn.dense` takes, over f16 rows: it keeps its scores
+    /// and sums in f32, where [`Arm::Tiled`]'s are half, and reads no mask.
+    TiledF16,
+    /// The scalar form over f16 rows, a mask's.
+    ScalarF16,
+}
+
+impl Arm {
+    /// The element of the rows it reads and lands.
+    const fn element(self) -> Dtype {
+        match self {
+            Arm::Nax(_) | Arm::Tiled | Arm::Scalar => Dtype::Bf16,
+            Arm::TiledF16 | Arm::ScalarF16 => Dtype::F16,
+        }
+    }
 }
 
 /// The simdgroups that share a `head_dim`-wide head on the tensor-op form,
@@ -89,6 +104,11 @@ fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
                 ),
             )),
         },
+        Arm::TiledF16 | Arm::ScalarF16 if head_dim <= 64 => Ok("64"),
+        Arm::TiledF16 | Arm::ScalarF16 => Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: Dtype::F16,
+        }),
         Arm::Scalar => match head_dim {
             0..=32 => Ok("32"),
             33..=64 => Ok("64"),
@@ -114,6 +134,7 @@ struct Shape {
 
 #[allow(clippy::too_many_arguments)]
 fn shape(
+    element: Dtype,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -127,7 +148,7 @@ fn shape(
     let rows = nonzero(OP, "query rows", q.rows)?;
     let kv_heads = nonzero(OP, "kv heads", kv_heads)?;
     for (what, t) in [("query", q), ("key", k), ("value", v), ("answer", o)] {
-        if t.dtype != Dtype::Bf16 {
+        if t.dtype != element {
             return Err(Error::DtypeUnsupported {
                 op: OP,
                 dtype: t.dtype,
@@ -301,6 +322,11 @@ fn kernel(arm: Arm, head_dim: u32, (suffix, code): (&str, u32)) -> Result<Fire, 
             FILE,
             leaked(format!("ragged_scalar_bfloat16_d_{width}_{suffix}")),
         ),
+        Arm::TiledF16 => Fire::at(FILE, "ragged_mma_float16_d_64_dense"),
+        Arm::ScalarF16 => Fire::at(
+            FILE,
+            leaked(format!("ragged_scalar_float16_d_{width}_{suffix}")),
+        ),
     })
 }
 
@@ -330,7 +356,11 @@ pub fn forward(
 ) -> Result<(), Error> {
     fire(
         ctx,
-        arm(tuning, head_dim),
+        match (q.dtype, mask) {
+            (Dtype::F16, RaggedMask::Segments) => Arm::TiledF16,
+            (Dtype::F16, _) => Arm::ScalarF16,
+            _ => arm(tuning, head_dim),
+        },
         q,
         k,
         v,
@@ -359,7 +389,17 @@ pub fn fire(
     mask: &RaggedMask,
     o: Tensor,
 ) -> Result<(), Error> {
-    let s = shape(q, k, v, q_indptr, kv_indptr, head_dim, kv_heads, o)?;
+    let s = shape(
+        arm.element(),
+        q,
+        k,
+        v,
+        q_indptr,
+        kv_indptr,
+        head_dim,
+        kv_heads,
+        o,
+    )?;
     let kernel = kernel(arm, head_dim, mask.point())?;
     let m = mask_args(ctx, mask, s.rows, s.q_heads, s.segments)?;
     let segments = i32::try_from(s.segments)
@@ -403,7 +443,12 @@ pub fn fire(
                 ],
             )
         }
-        Arm::Tiled => {
+        Arm::Tiled | Arm::TiledF16 => {
+            // The dense tile reads its heads' width where a bias's reach is.
+            let reach = match arm {
+                Arm::TiledF16 => stated(OP, head_dim)?.arg(),
+                _ => m[1],
+            };
             let lanes = s.q_heads.checked_mul(MMA_THREADS).ok_or_else(|| {
                 refuse(
                     OP,
@@ -427,7 +472,7 @@ pub fn fire(
                     kv_heads.arg(),
                     sm_scale.arg(),
                     m[0],
-                    m[1],
+                    reach,
                     rows.arg(),
                     m[2],
                     m[3],
@@ -436,7 +481,7 @@ pub fn fire(
                 ],
             )
         }
-        Arm::Scalar => {
+        Arm::Scalar | Arm::ScalarF16 => {
             let lanes = s.q_heads.checked_mul(SCALAR_THREADS).ok_or_else(|| {
                 refuse(
                     OP,

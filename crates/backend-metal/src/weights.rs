@@ -754,10 +754,10 @@ impl Weights {
                     why: "is a convolution weight that did not land as one dense plane",
                 });
             };
-            if plane.dtype != Dtype::Bf16 {
+            if !matches!(plane.dtype, Dtype::Bf16 | Dtype::F16) {
                 return Err(Fault::Param {
                     name: param.name.clone(),
-                    why: "is a convolution weight this plane relabels only in bf16",
+                    why: "is a convolution weight this plane relabels only in bf16 or f16",
                 });
             }
             let pitch = (c_in as usize).saturating_mul(taps as usize);
@@ -787,7 +787,7 @@ impl Weights {
                 handle,
                 plane.rows,
                 plane.width,
-                Dtype::Bf16,
+                plane.dtype,
             )));
             self.decoded.push(("relabelled conv weights", buffer));
         }
