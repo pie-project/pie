@@ -22,10 +22,11 @@ pub(super) fn fire(
     if !columns.is_multiple_of(TILE) || !contraction.is_multiple_of(TILE) {
         return Ok(false);
     }
-    let entry = if rows.is_multiple_of(TILE) {
-        "affine_qmm_nax_aligned"
-    } else {
-        "affine_qmm_nax"
+    let entry = match (w.group, rows.is_multiple_of(TILE)) {
+        (32, true) => "affine_qmm_nax_gs_32_aligned",
+        (32, false) => "affine_qmm_nax_gs_32",
+        (_, true) => "affine_qmm_nax_aligned",
+        (_, false) => "affine_qmm_nax",
     };
     ctx.fire(
         Fire::at(FILE, entry).apply(Grid::of(

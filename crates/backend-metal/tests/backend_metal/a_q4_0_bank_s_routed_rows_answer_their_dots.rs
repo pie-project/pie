@@ -3,12 +3,14 @@
 //! A routed 4-bit affine bank of 32-code groups (what a GGUF's Q4_0 is
 //! imported to) answers each route's dot with its expert's decoded rows: a
 //! route at a time, under an expert bias and without, and sorted at each row
-//! tile its batched kernels take.
+//! tile its batched kernels take, with tensor ops and without; and one
+//! expert's rows, a dense weight, answer a prompt's.
 
 use crate::common::{bf16, bf16_round, noise};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::linear::moe::{self, RoutedScratch, Sorted};
+use backend_metal::kernels_metal::linear::qmm;
 use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
 
@@ -34,15 +36,18 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
     // (row tile, experts, tokens); a tile of one is the per-route select.
     let cases = [(1u32, 5u32, 7u32), (16, 6, 40), (32, 4, 80), (64, 3, 200)];
     for (tile, experts, tokens) in cases {
-        for biased in [false, true] {
-            let tuning = backend_metal::chip::tuning(
-                &format!(
-                    "[kernel]\nmoe.tile_rows = [{{ value = {} }}]\n",
-                    tile.max(8)
-                ),
-                false,
-            )
-            .with_family(device.family());
+        for (biased, family) in [false, true]
+            .into_iter()
+            .flat_map(|biased| [(biased, device.family()), (biased, 9)])
+        {
+            let ops = if family >= 10 {
+                "moe.path = \"nax\"\nqmm = [\"nax\", \"qmv\"]"
+            } else {
+                "qmm = [{ use = \"tiled\", crossover_tg = 160 }, \"qmv\"]"
+            };
+            let tiles = format!("moe.tile_rows = [{{ value = {} }}]", tile.max(8));
+            let tuning = backend_metal::chip::tuning(&format!("[kernel]\n{tiles}\n{ops}\n"), false)
+                .with_family(family);
             let pairs = tokens * TOP_K;
             let scale = |group: u64| bf16_round(0.003 + f32::from(noise(group ^ 0x55)) * 1e-5);
             let zero = |group: u64| -8.0 * scale(group);
@@ -134,7 +139,9 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                     Sorted::default(),
                 )
                 .expect("the sorted rows fire");
-            assert_eq!(batched, tile > 1 && !biased, "a {tile}-row tile batches");
+            // The tensor-op tile alone lands an expert's bias.
+            let nax = tile == 64 && tuning.tensor_ops();
+            assert_eq!(batched, tile > 1 && (nax || !biased), "a {tile}-row tile");
             if !batched {
                 match expert_bias {
                     None => moe::matmul_select_quant(&sink, x, bank, None, routes, y, None),
@@ -145,37 +152,81 @@ fn a_q4_0_bank_s_routed_rows_answer_their_dots() {
                 .expect("the select fires");
             }
             frame.commit().expect("commit");
-            let got = handles.read(y.buf, u64::from(pairs * N * 2)).expect("read");
-            for at in 0..pairs * N {
-                let (pair, col) = (at / N, at % N);
-                let (token, expert) = (pair / TOP_K, route(pair / TOP_K, pair % TOP_K));
+            // `token`'s dot with row `col` of `expert`, and its terms' size.
+            let dot = |token: u32, expert: u32, col: u32| {
                 let (mut want, mut size) = (0.0f64, 0.0f64);
-                if biased {
-                    want += f64::from(bias(expert * N + col));
-                }
                 for k in 0..K {
                     let at = u64::from((expert * N + col) * K + k);
                     let group = at / u64::from(GROUP);
                     let weight = f32::from(code(at)) * scale(group) + zero(group);
-                    let input = f32::from_le_bytes([
-                        0,
-                        0,
-                        bf16(activation(token, k))[0],
-                        bf16(activation(token, k))[1],
-                    ]);
+                    let input = bf16_round(activation(token, k));
                     let product = f64::from(weight) * f64::from(input);
                     want += product;
                     size += product.abs();
                 }
-                let o = (at * 2) as usize;
-                let have = f64::from(f32::from_le_bytes([0, 0, got[o], got[o + 1]]));
-                // The per-route select sums a row's inputs four at a time in
-                // bf16, and a sorted one decodes each weight to it.
+                (want, size)
+            };
+            let read = |rows: u32| {
+                let bytes = handles.read(y.buf, u64::from(rows * N * 2)).expect("read");
+                let value = |b: &[u8; 2]| f64::from(f32::from_le_bytes([0, 0, b[0], b[1]]));
+                (bytes.as_chunks::<2>().0.iter().map(value)).collect::<Vec<_>>()
+            };
+            // The per-route select sums a row's inputs four at a time in
+            // bf16, and a sorted one decodes each weight to it.
+            let near = |have: f64, (want, size): (f64, f64)| {
+                (have - want).abs() <= 0.005 * want.abs() + 1e-3 * size
+            };
+            for (at, have) in (0..).zip(read(pairs)) {
+                let (pair, col) = (at / N, at % N);
+                let expert = route(pair / TOP_K, pair % TOP_K);
+                let (mut want, size) = dot(pair / TOP_K, expert, col);
+                if biased {
+                    want += f64::from(bias(expert * N + col));
+                }
                 assert!(
-                    (have - want).abs() <= 0.005 * want.abs() + 1e-3 * size,
-                    "tile {tile}, biased {biased}, route {pair} of expert {expert}, \
-                     column {col}: {have}, not {want}"
+                    near(have, (want, size)),
+                    "tile {tile}, biased {biased}, family {family}, route {pair} of expert \
+                     {expert}, column {col}: {have}, not {want}"
                 );
+            }
+
+            // The first expert's rows as a dense weight, a prompt's rows whole
+            // tiles and not.
+            for rows in [tokens, tokens / 64 * 64] {
+                if tile != 64 || biased {
+                    continue;
+                }
+                let _ = backend_metal::encode::record_fired(true);
+                let frame = device.frame().expect("frame");
+                let x = at(2, rows, K, Dtype::Bf16);
+                let y = at(4, rows, N, Dtype::Bf16);
+                qmm::matmul(
+                    &Sink::new(&device, &frame, &pipelines, &handles),
+                    &tuning,
+                    x,
+                    bank,
+                    y,
+                    qmm::Scratch {
+                        precast: &|_, _| None,
+                        partials: &|_, _| None,
+                        table: None,
+                    },
+                    rows,
+                )
+                .expect("the product fires");
+                frame.commit().expect("commit");
+                let file = ["linear/qmm_t.metal", "linear/qmm_nax.metal"];
+                let fired = backend_metal::encode::record_fired(false);
+                assert_eq!(fired, [file[usize::from(nax)]], "{rows} rows");
+                for (at, have) in (0..).zip(read(rows)) {
+                    let want = dot(at / N, 0, at % N);
+                    assert!(
+                        near(have, want),
+                        "dense, family {family}, row {} of {rows}, column {}: {have}, not {want:?}",
+                        at / N,
+                        at % N
+                    );
+                }
             }
         }
     }
