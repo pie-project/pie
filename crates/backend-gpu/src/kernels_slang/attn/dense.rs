@@ -56,6 +56,7 @@ pub fn bidirectional(
     k: Tensor,
     v: Tensor,
     segments: Tensor,
+    seg_base: u32,
     head_dim: u32,
     sm_scale: f32,
     o: Tensor,
@@ -119,6 +120,7 @@ pub fn bidirectional(
             stated(OP, head_dim)?.arg(),
             sm_scale.arg(),
             0u32.arg(),
+            stated(OP, seg_base)?.arg(),
         ],
     )
 }
@@ -267,5 +269,9 @@ pub fn ragged(
         sm_scale.arg(),
         u32::from(self_kv).arg(),
     ]);
+    if file == DENSE {
+        // (the query CSR counts `q`'s rows: the ragged binds them whole)
+        args.push(0u32.arg());
+    }
     ctx.fire(Fire::at(file, entry).apply(grid), &args)
 }

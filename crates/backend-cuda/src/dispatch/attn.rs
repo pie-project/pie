@@ -785,6 +785,14 @@ impl Run<'_> {
                 sm_scale,
                 o,
             } => {
+                // The kernels read `q`, `k` and `v` cut at one window, the
+                // segments counting from where its first row stands.
+                let seg_base = self.segments_base(*segments, *q).map_err(|detail| {
+                    crate::kernels_cuda::Error::Backend {
+                        op: "attn.dense",
+                        detail,
+                    }
+                })?;
                 #[cfg(feature = "device")]
                 {
                     let q_t = self.tensor(*q);
@@ -803,6 +811,9 @@ impl Run<'_> {
                                 poem_ir::BoundAttr::U32(seg_t.rows - 1),
                             ],
                             crate::plugins::PrimitiveMeta {
+                                // The segments count the fire's rows; `q`'s
+                                // row 0 stands at this one.
+                                grid_bases: [seg_base, 0],
                                 unwindowed: true,
                                 live_rows: q_t.rows,
                                 ..Default::default()
@@ -820,6 +831,7 @@ impl Run<'_> {
                         self.tensor(*k),
                         self.tensor(*v),
                         self.tensor(*segments),
+                        seg_base,
                         *head_dim,
                         *sm_scale,
                         &mut self.tensor(*o),
@@ -827,7 +839,7 @@ impl Run<'_> {
                 }
                 #[cfg(not(feature = "rocm"))]
                 {
-                    let _ = (q, k, v, segments, head_dim, sm_scale, o);
+                    let _ = (q, k, v, segments, head_dim, sm_scale, o, seg_base);
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.dense" })
                 }
             }

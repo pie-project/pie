@@ -95,7 +95,7 @@ fn a_row_of_no_segment_is_left_as_it_was() {
                 let (qi, ki) = (t(qi, 3, 1, Dtype::I32), t(ki, 3, 1, Dtype::I32));
                 dense::ragged(c, q, k, v, qi, ki, d as u32, 1, scale, None, o)
             } else {
-                dense::bidirectional(c, q, k, v, t(qi, 3, 1, Dtype::I32), d as u32, scale, o)
+                dense::bidirectional(c, q, k, v, t(qi, 3, 1, Dtype::I32), 0, d as u32, scale, o)
             }
         });
         let n = ROWS * QH * d;

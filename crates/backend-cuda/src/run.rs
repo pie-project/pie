@@ -2588,6 +2588,45 @@ impl<'c> Run<'c> {
         u32::try_from((cut.ptr - whole.ptr) / row).unwrap_or(0)
     }
 
+    /// The row `segments` counts `rows`' row 0 at: a fire's table (the
+    /// patch rows' segments or runs, a selection's lane or group bounds)
+    /// counts the fire's rows, so [`Self::row_base`]; an op's, its own rows
+    /// from 0. A runtime input holding no row bounds is refused, and so is a
+    /// gathered window, whose rows its compacted copy no longer stands at.
+    pub(crate) fn segments_base(&self, segments: ValueId, rows: ValueId) -> Result<u32, String> {
+        let Def::Input(input) = &self.values[segments.0 as usize].def else {
+            return Ok(0);
+        };
+        let fire_rows = match input {
+            RuntimeInput::PatchSegments | RuntimeInput::RunSegments => true,
+            RuntimeInput::Geometry { kind } => match kind {
+                GeomKind::GroupIndptr { .. }
+                | GeomKind::GroupIndptrAt { .. }
+                | GeomKind::LaneIndptr { .. } => true,
+                GeomKind::Indptr
+                | GeomKind::Indices
+                | GeomKind::SeqLens
+                | GeomKind::LastPageLen
+                | GeomKind::KvLen
+                | GeomKind::RowValid
+                | GeomKind::RequestOfToken
+                | GeomKind::WritePage { .. }
+                | GeomKind::WriteOffset { .. }
+                | GeomKind::GroupOfLane => false,
+            },
+            _ => false,
+        };
+        if !fire_rows {
+            return Err(format!("the fire's {input:?} holds no row bounds"));
+        }
+        if self.window().gathered.is_some() {
+            return Err(
+                "a gathered window's rows stand where the fire's bounds do not count".into(),
+            );
+        }
+        Ok(self.row_base(rows))
+    }
+
     /// Fire-wide grids address `rows` from [`Self::row_base`]; op-derived grids from 0.
     pub(crate) fn grid_base(&self, grid: ValueId, rows: ValueId) -> u32 {
         match self.values[grid.0 as usize].def {

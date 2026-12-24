@@ -650,6 +650,14 @@ impl<B: GpuApi> Run<'_, B> {
                 sm_scale,
                 o,
             } => {
+                // The kernels read `q`, `k` and `v` cut at one window, the
+                // segments counting from where its first row stands.
+                let seg_base = self.segments_base(*segments, *q).map_err(|detail| {
+                    crate::kernels_slang::Error::Backend {
+                        op: "attn.dense",
+                        detail,
+                    }
+                })?;
                 if self.try_attn_primitive(
                     "attn.dense",
                     vec![Some(*q), Some(*k), Some(*v), Some(*segments)],
@@ -667,6 +675,7 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*k),
                     self.tensor(*v),
                     self.tensor(*segments),
+                    seg_base,
                     *head_dim,
                     *sm_scale,
                     self.tensor(*o),
