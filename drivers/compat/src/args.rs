@@ -125,6 +125,34 @@ impl Args {
         }
     }
 
+    /// The string the model states of itself under `key`, where it states
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// It states one as no string.
+    pub fn model_text(&self, key: &str) -> Result<Option<&str>, String> {
+        match self.model.get(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(value) => Err(format!("the model's `{key}` is a string, not {value}")),
+        }
+    }
+
+    /// The table the model states of itself under `key`, where it states
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// It states one as no table.
+    pub fn model_table(&self, key: &str) -> Result<Option<&Map<String, Value>>, String> {
+        match self.model.get(key) {
+            None => Ok(None),
+            Some(Value::Object(table)) => Ok(Some(table)),
+            Some(value) => Err(format!("the model's `{key}` is a table, not {value}")),
+        }
+    }
+
     /// Sets `field` where the boolean `key` is stated.
     ///
     /// # Errors

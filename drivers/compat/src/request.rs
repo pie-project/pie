@@ -237,6 +237,9 @@ pub struct ChatRequest {
     /// thinking by name: the two conflict, and a driver whose release refuses
     /// the conflict reads it here.
     pub effort_none: bool,
+    /// The effort was stated as `minimal`, which a template that has none of
+    /// it reads as [`Effort::Low`].
+    pub effort_minimal: bool,
     /// Whether the history's reasoning is replayed to the model
     /// (`chat_template_kwargs.preserve_thinking`); None where the request
     /// does not say: the template's own default. For a driver whose release
@@ -315,6 +318,7 @@ impl ChatRequest {
             thinking: Thinking::ModelDefault,
             effort: None,
             effort_none: false,
+            effort_minimal: false,
             preserve_thinking: None,
             stream: false,
             return_token_ids: false,

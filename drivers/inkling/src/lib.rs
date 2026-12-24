@@ -162,7 +162,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
-        let frame = Framing::new(model.marks, kind, model.format.cues());
+        let frame = Framing::new(model.marks, kind, model.format.cue(req));
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
     if let Some(forced) = compat::guide::forced(req)? {
@@ -221,7 +221,7 @@ impl Model {
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();
-        let demux = Demux::new(self.marks, bytes, callable, raw);
+        let demux = Demux::new(self.marks, bytes, self.format.cue(req), callable, raw);
         Ok(Opened {
             prompt,
             guide,
@@ -234,6 +234,7 @@ impl Model {
 mod tests {
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
+    use crate::template::Cue;
     use compat::{ChatStream, sse_content, sse_reasoning};
     use inferlet::demux::Event;
     use serde_json::json;
@@ -249,7 +250,13 @@ mod tests {
     /// A reply over `answer`, whole: its content, reasoning and calls.
     fn reply(answer: &[u32]) -> compat::turn::Answer {
         let req = request(false);
-        let read = |host: &Host| Named::new(Demux::new(MARKS, bytes, true, false), host, &req);
+        let read = |host: &Host| {
+            Named::new(
+                Demux::new(MARKS, bytes, Cue::Nothing, true, false),
+                host,
+                &req,
+            )
+        };
         compat::turn::answer(&req, read, answer.iter().copied(), None)
     }
 
@@ -263,7 +270,7 @@ mod tests {
             prefix_tokens: 0,
         };
         let mut stream = ChatStream::new(&ChatProtocol::OpenAiChat, &req, &host);
-        let mut demux = Demux::new(MARKS, bytes, true, false);
+        let mut demux = Demux::new(MARKS, bytes, Cue::Nothing, true, false);
         let mut frames = String::new();
         for &token in answer {
             for event in demux.feed(token) {
