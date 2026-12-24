@@ -158,7 +158,7 @@ fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
 /// Families whose programs still read a voxel input stating nothing: each
 /// branch stating one takes it off. A family not listed reads none, and a
 /// listed one still does.
-const SILENT: &[&str] = &["flux3", "kandinsky_sr", "ltx2", "minimax_h3"];
+const SILENT: &[&str] = &["flux3", "ltx2", "minimax_h3"];
 
 /// Every voxel input a program reads states the most a lane reads of it,
 /// or that its release states none (`rows = unbounded()`): none is bound
