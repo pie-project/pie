@@ -269,6 +269,10 @@ impl Live<'_> {
                         speech.speak(&text, voice.as_deref(), rate, tell).await;
                     });
                 }
+                Do::Forgot(turns) => eprintln!(
+                    "the conversation is longer than its chat model takes; oldest turns \
+                     forgotten: {turns}"
+                ),
                 Do::Drop(gone) => {
                     for id in gone {
                         if let Some(end) = self.ends.remove(&id) {

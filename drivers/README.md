@@ -129,6 +129,11 @@ speech = { url = "http://10.0.0.3:8000/v1/audio/speech", rate = 24000 }
 - A reply's audio goes out as it falls due, each event with the audio it
   belongs to. Tools work as OpenAI's do; once every result is in the turn goes
   on, with or without a `response.create`.
+- Each request carries the conversation, the user's audio with it. Past what
+  the chat model takes (its context), or 56 MiB (a quarter of an hour of the
+  user's own speech at 24 kHz, three times that over a telephone), the oldest
+  turns are forgotten, a fifth of it at a time; the log says how many. One turn
+  too long by itself goes unanswered, with an error.
 - A detector that is late tells the turns late and ends nothing, unless the
   route states a `max_lag_ms`.
 - Refused by name: turns the client ends itself, transcripts of the user,

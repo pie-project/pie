@@ -13,6 +13,7 @@ use crate::wire::Format;
 use compat::image::to_base64;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 /// Sentences synthesized at once, the one being played among them.
 const VOICED: usize = 4;
@@ -21,17 +22,27 @@ const VOICED: usize = 4;
 /// it is started again.
 const STUCK: f64 = 12.0;
 
+/// The bytes of history a chat request carries at most, the user's audio
+/// nearly all of them: past it the oldest turns are forgotten down to
+/// `KEPT` of it, so what a chat model keeps of the rest serves the turns
+/// after. (A chat route here takes 64 MiB: at 24 kHz, a quarter of an hour of
+/// the user's own speech.)
+const MOST: usize = 56 << 20;
+const KEPT: f64 = 0.8;
+
 /// What the conversation asks of its driver.
 #[derive(Debug, PartialEq)]
 pub enum Do {
     /// Tell the client: an event's type, and the rest of it.
     Tell(String, Value),
     /// Ask the chat model, its answer told by [`Talk::thought`].
-    Think { step: u64, messages: Vec<Value> },
+    Think { step: u64, messages: Vec<Rc<Value>> },
     /// Say a sentence, its audio told by [`Talk::voiced`].
     Speak { clip: u64, text: String },
     /// Forget these steps and clips: nothing of them is wanted.
     Drop(Vec<u64>),
+    /// Say that so many of the oldest turns are forgotten.
+    Forgot(usize),
 }
 
 /// What a step of the chat model brings.
@@ -43,6 +54,8 @@ pub enum Thought {
     /// Its whole answer is in, its tool calls among it.
     Done(Vec<Call>),
     Failed(String),
+    /// The conversation is longer than it takes.
+    TooLong(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,8 +85,22 @@ pub enum Said {
 
 struct Entry {
     id: u64,
-    message: Value,
+    message: Rc<Value>,
     calls: Vec<String>,
+    bytes: usize,
+}
+
+impl Entry {
+    fn new(id: u64, message: Value, calls: Vec<String>) -> Entry {
+        let audio = message["content"][0]["input_audio"]["data"].as_str();
+        let text = || message["content"].as_str().map_or(0, str::len);
+        Entry {
+            bytes: audio.map_or_else(text, str::len),
+            id,
+            message: Rc::new(message),
+            calls,
+        }
+    }
 }
 
 struct Clip {
@@ -110,6 +137,7 @@ struct Reply {
     /// The model has nothing more to say or call.
     finished: bool,
     failed: Option<String>,
+    /// It is not begun again where it fails.
     again: bool,
     /// When it last came on.
     moved: f64,
@@ -149,6 +177,7 @@ pub struct Talk {
     out: Playout<Said>,
     output: Format,
     history: Vec<Entry>,
+    most: usize,
     reply: Option<Reply>,
     draft: Option<Reply>,
     /// Where the user's open turn began.
@@ -182,6 +211,7 @@ impl Talk {
             out: Playout::new(output.rate()),
             output,
             history: Vec::new(),
+            most: MOST,
             reply: None,
             draft: None,
             turn: None,
@@ -309,11 +339,85 @@ impl Talk {
         }
     }
 
+    /// The bytes of the history.
+    fn bytes(&self) -> usize {
+        self.history.iter().map(|e| e.bytes).sum()
+    }
+
+    /// Forgets the oldest turns until `KEPT` of `most` bytes are left, but
+    /// never the last: whole ones, each from a word of the user's to the
+    /// next, its answer, its calls and their results with it. A message of
+    /// the system's stays. Answers how many went.
+    fn forget_past(&mut self, most: usize) -> usize {
+        let kept = (most as f64 * KEPT) as usize;
+        let (mut bytes, mut from, mut turns) = (self.bytes(), 0, 0);
+        for at in 1..self.history.len() {
+            if self.history[at].message["role"] == "user" {
+                bytes -= self.history[from..at]
+                    .iter()
+                    .map(|e| e.bytes)
+                    .sum::<usize>();
+                (from, turns) = (at, turns + 1);
+                if bytes <= kept {
+                    break;
+                }
+            }
+        }
+        let mut at = 0;
+        self.history.retain(|entry| {
+            at += 1;
+            at > from || entry.message["role"] == "system"
+        });
+        if turns > 0 {
+            self.does.push(Do::Forgot(turns));
+        }
+        turns
+    }
+
+    /// The chat model takes less than the history: the oldest turns are
+    /// forgotten and it is asked again, or, where the last alone is too long,
+    /// that one is, unanswered.
+    fn too_long(&mut self, step: u64, why: &str) {
+        // What it was asked with is more than it takes, now and later.
+        let most = self.bytes();
+        let again = match self.forget_past(most) {
+            0 => {
+                let last = (self.history.iter()).rposition(|e| e.message["role"] == "user");
+                self.history.truncate(last.unwrap_or(0));
+                None
+            }
+            _ => {
+                self.most = self.most.min(most);
+                Some(self.think())
+            }
+        };
+        let now = self.out.now;
+        let of = [&mut self.reply, &mut self.draft];
+        let Some(reply) = of.into_iter().flatten().find(|r| r.step.id == step) else {
+            return;
+        };
+        reply.moved = now;
+        match again {
+            Some(step) => reply.step = step,
+            None => {
+                let why = format!(
+                    "the turn alone is longer than the chat model takes, and goes unanswered: {why}"
+                );
+                (reply.failed, reply.again) = (Some(why), true);
+            }
+        }
+    }
+
     fn think(&mut self) -> Step {
+        if self.bytes() > self.most {
+            self.forget_past(self.most);
+        }
         let id = self.id();
         let mut messages = Vec::new();
         if !self.instructions.is_empty() {
-            messages.push(json!({"role": "system", "content": self.instructions}));
+            messages.push(Rc::new(
+                json!({"role": "system", "content": self.instructions}),
+            ));
         }
         messages.extend(self.history.iter().map(|e| e.message.clone()));
         self.does.push(Do::Think { step: id, messages });
@@ -376,7 +480,7 @@ impl Talk {
             if entry.id != id {
                 return true;
             }
-            entry.message["content"] = said.clone().into();
+            Rc::make_mut(&mut entry.message)["content"] = said.clone().into();
             !said.is_empty() || !entry.calls.is_empty()
         });
     }
@@ -421,6 +525,10 @@ impl Talk {
             return;
         };
         reply.moved = now;
+        if let Thought::TooLong(why) = &thought {
+            self.too_long(step, why);
+            return self.go_on();
+        }
         let whole = match thought {
             Thought::Working => Vec::new(),
             Thought::Text(text) => reply.step.sentences.push(&text),
@@ -432,6 +540,7 @@ impl Talk {
                 reply.failed.get_or_insert(format!("the chat model: {why}"));
                 Vec::new()
             }
+            Thought::TooLong(_) => Vec::new(),
         };
         for text in whole {
             self.ids += 1;
@@ -777,12 +886,7 @@ impl Talk {
             let at = at + 1 + self.history[at + 1..].iter().take_while(results).count();
             let message = json!({"role": "tool", "tool_call_id": call, "content": output});
             let id = self.id();
-            let entry = Entry {
-                id,
-                message,
-                calls: Vec::new(),
-            };
-            self.history.insert(at, entry);
+            self.history.insert(at, Entry::new(id, message, Vec::new()));
             self.added(item);
             self.went_on(&call);
         } else {
@@ -847,7 +951,7 @@ impl Talk {
 
     fn remember(&mut self, message: Value, calls: Vec<String>) -> u64 {
         let id = self.id();
-        self.history.push(Entry { id, message, calls });
+        self.history.push(Entry::new(id, message, calls));
         id
     }
 
