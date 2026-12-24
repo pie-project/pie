@@ -648,6 +648,8 @@ fn ragged_answers_every_mask_form() {
     let bitt = b.u8(bits.len() as u32, 1, &bits);
     let startt = b.i32(starts.len() as u32, 1, &starts);
     let bt = b.f32(qh as u32, span as u32, &bias);
+    let gate = rng.bf16s(rows * qh, 1.0);
+    let gt = b.f32(rows as u32, qh as u32, &gate);
     let masks = [
         RaggedMask::Segments,
         RaggedMask::Custom {
@@ -657,6 +659,12 @@ fn ragged_answers_every_mask_form() {
         RaggedMask::RelativeBias {
             table: bt,
             max_len: max_len as u32,
+            gate: None,
+        },
+        RaggedMask::RelativeBias {
+            table: bt,
+            max_len: max_len as u32,
+            gate: Some(gt),
         },
     ];
     let outs: Vec<Tensor> = masks
@@ -693,13 +701,14 @@ fn ragged_answers_every_mask_form() {
             f64::from(0.18f32),
             &|r| span_of(r).filter(|&j| keep(which, r, j)).collect(),
             &|r, h, j| {
-                if which != 2 {
+                if which < 2 {
                     return 0.0;
                 }
                 let s = seg_of(r).unwrap();
                 let (kq, qq) = (j as i64, (r - qi[s] as usize) as i64);
                 let at = (kq - qq + max_len as i64 - 1).clamp(0, span as i64 - 1) as usize;
-                f64::from(bias[h * span + at])
+                let by = if which == 3 { gate[r * qh + h] } else { 1.0 };
+                f64::from(bias[h * span + at]) * f64::from(by)
             },
             &unit,
         );

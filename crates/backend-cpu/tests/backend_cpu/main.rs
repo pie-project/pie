@@ -6,6 +6,7 @@ mod norm_plane;
 mod a_bilinear_resize_answers_what_torch_answers;
 mod a_cast_to_ints_lands_ints;
 mod a_channel_attends_its_group_within_its_clip;
+mod a_gate_scales_a_rows_relative_bias;
 mod a_head_mix_answers_what_numpy_answers;
 mod a_latent_model_s_voxel_rows_fit_the_host_or_are_refused;
 mod a_max_pool_keeps_each_blocks_largest;

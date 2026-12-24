@@ -719,6 +719,22 @@ pub fn ragged(
         "{heads} query heads do not group over {kv_heads} kv heads"
     );
     anyhow::ensure!(k.rows() == v.rows(), "k and v share a row space");
+    if let RaggedMask::RelativeBias {
+        gate: Some(gate), ..
+    } = mask
+    {
+        let (gate, each) = (
+            r.type_of(gate),
+            Ty::Tensor {
+                shape: vec![q.rows(), Dim::Const(heads)],
+                dtype: Dtype::F32,
+            },
+        );
+        anyhow::ensure!(
+            gate == each,
+            "a relative bias' gate is {gate:?}, not one of each row of q and head, {each:?}"
+        );
+    }
     let o = r.fresh(q.ty().clone());
     r.push(
         Attn::Ragged {
@@ -738,7 +754,11 @@ pub fn ragged(
     Ok(o.under(q.cond()))
 }
 
-pub fn relative_bias(table: &Value, max_len: u32) -> anyhow::Result<RaggedMask> {
+pub fn relative_bias(
+    table: &Value,
+    max_len: u32,
+    gate: Option<&Value>,
+) -> anyhow::Result<RaggedMask> {
     anyhow::ensure!(
         max_len > 0,
         "a relative bias over no positions has no width"
@@ -761,6 +781,7 @@ pub fn relative_bias(table: &Value, max_len: u32) -> anyhow::Result<RaggedMask> 
     Ok(RaggedMask::RelativeBias {
         table: table.id(),
         max_len,
+        gate: gate.map(Value::id),
     })
 }
 

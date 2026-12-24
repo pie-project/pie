@@ -99,6 +99,23 @@ def read_hf(b, s, c):
         read_wb(b, layer.ln2, lp + "final_layer_norm")
         read_wb(b, layer.fc1, lp + "feed_forward.intermediate_dense")
         read_wb(b, layer.fc2, lp + "feed_forward.output_dense")
+        if layer.gate != None:
+            # The projection's eight outputs, summed four and four.
+            proj = lp + "attention.gru_rel_pos_linear"
+            for i, (w, bias) in enumerate([(layer.gate.a, layer.gate.a_bias), (layer.gate.b, layer.gate.b_bias)]):
+                for to, name in [(w, proj + ".weight"), (bias, proj + ".bias")]:
+                    if not b.reads_weights:
+                        read_expr(b, to, name, None)
+                        continue
+                    half, at = src(name).slice(0, 4 * i, 4).sum([0]), stored(name)
+                    if to == w:
+                        # A sum is a tensor of its own, its axis kept.
+                        summed = "%s.%d" % (name, i)
+                        b.push(tensor(summed, half, at, shape = [1] + to.shape, internal = True))
+                        half = out(summed).transmute(to.shape, at)
+                    b.push(tensor(to.name, half, at, shape = to.shape))
+            const = lp + "attention.gru_rel_pos_const"
+            read_expr(b, layer.gate.scale, const, lambda: src(const).transmute(layer.gate.scale.shape, stored(const)))
     if enc.ctc_head != None:
         read_wb(b, enc.ctc_head, "lm_head")
 
