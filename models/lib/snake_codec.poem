@@ -19,7 +19,7 @@ def causal_conv1d(c_out, c_in, taps, dilation = 1, depthwise = False):
     )
 
     def forward(s, x, grid):
-        shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", dilation = dilation, depthwise = depthwise)
+        shape = conv([taps, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero", dilation = dilation, depthwise = depthwise)
         return ops.conv.conv3d(x, grid, s.w, s.bias, shape, None)[0]
 
     return module(s, forward)

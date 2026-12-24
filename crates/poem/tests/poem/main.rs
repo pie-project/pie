@@ -1,5 +1,6 @@
 //! poem's integration tests, one binary: each module was a test file.
 
+mod a_conv_stating_causal_is_told_its_time_pad;
 mod a_custom_branch_reads_no_buffer_its_builtin_does_not_vouch_for;
 mod a_mistyped_port_is_refused_by_its_field_name;
 mod a_model_states_how_it_computes_over_what_it_stores;

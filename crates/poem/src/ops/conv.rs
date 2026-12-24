@@ -134,6 +134,13 @@ impl ConvShape {
         self
     }
 
+    /// Time reads `mode` past both its edges, as `pad` and `pad_back` state.
+    #[must_use]
+    pub const fn time_pad(mut self, mode: PadMode) -> ConvShape {
+        self.pad_mode[0] = mode;
+        self
+    }
+
     /// Height and width read `mode` past their edges.
     #[must_use]
     pub const fn space_pad(mut self, mode: PadMode) -> ConvShape {

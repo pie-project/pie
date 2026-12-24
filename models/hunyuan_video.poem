@@ -300,10 +300,10 @@ def vae(c):
     top = c.vae_blocks[-1]
     # Every 3x3x3 conv pads time causally and height and width on both sides,
     # each by repeating its edge.
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
-    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
+    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
 
     # The decoder doubles time on its second and third stages, the encoder
     # halves it on its second and third.

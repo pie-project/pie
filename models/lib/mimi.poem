@@ -38,7 +38,7 @@ MIMI_24KHZ = struct(
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
-    s_k = conv([kernel, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_k = conv([kernel, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
     s_1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         conv1 = conv3d(ch, mid, kernel, bias = dtype.f32),
@@ -54,8 +54,8 @@ def seanet_resblock(ch, compress, kernel):
 
 def seanet_encoder(c, reads):
     enc_ratios = list(reversed(c.ratios))
-    s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
-    s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
+    s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
 
     blocks = []
     downs = []
@@ -78,7 +78,7 @@ def seanet_encoder(c, reads):
         x = s.first(x, grid, s_first)[0]
         for blk, down, r in zip(s.blocks, s.downs, enc_ratios):
             x = elu(blk(x, grid))
-            x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [r, 0, 0], causal = "zero"))
+            x, grid = down(x, grid, conv([2 * r, 1, 1], [r, 1, 1], [r, 0, 0], time_pad = "causal zero"))
         x = s.last(elu(x), grid, s_last)[0]
         output("features", x, grid = grid)
         return x
@@ -86,9 +86,9 @@ def seanet_encoder(c, reads):
     return module(s, forward)
 
 def seanet_decoder(c, reads):
-    s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
-    s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
-    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero")
+    s_first = conv([c.kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
+    s_last = conv([c.last_kernel_size, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
+    k2_up = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero")
 
     ch = c.num_filters
     for _ in c.ratios:
@@ -127,7 +127,7 @@ def seanet_decoder(c, reads):
 def frame_downsample(c, reads):
     k = 2 * c.down_stride
     # The release pads the front of time with the first frame, not zeros.
-    s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], causal = "replicate")
+    s_down = conv([k, 1, 1], [c.down_stride, 1, 1], [k - c.down_stride, 0, 0], time_pad = "causal replicate")
     s = struct(
         conv = conv3d(c.hidden, c.hidden, k),
     )
@@ -146,7 +146,7 @@ def frame_upsample(c, reads):
     # two causal depthwise 2-tap convs (one per output phase) + interleave +
     # 2x temporal pixel_shuffle.
     r = c.down_stride
-    k2_dw = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero", depthwise = True)
+    k2_dw = conv([2, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero", depthwise = True)
     s = struct(
         phases = [conv3d(1, c.hidden, 2) for _ in range(r)],
     )

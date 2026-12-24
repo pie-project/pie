@@ -703,22 +703,31 @@ fn axes(what: &str, v: Vec<u32>) -> anyhow::Result<[u32; 3]> {
 #[starlark_module]
 pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
     /// A conv of kernel `k`, `stride` and `pad` over 2 (h, w) or 3 (t, h, w)
-    /// axes; `pad_back` pads the far side otherwise, `causal` ("zero" or
-    /// "replicate") pads time on the near side only, as wide as the kernel;
-    /// `space_pad` ("zero" or "replicate") is what height and width read
-    /// past their edges.
+    /// axes; `pad_back` pads the far side otherwise. `time_pad` is what time
+    /// reads past its edges and on which: "zero" or "replicate" on both
+    /// sides as `pad` and `pad_back` state, or "causal zero" or "causal
+    /// replicate" on the near side only (as wide as the kernel, or as `pad`
+    /// states where it states one), reading past frames alone. `space_pad`
+    /// ("zero" or "replicate") is what height and width read past their
+    /// edges.
     fn conv<'v>(
         #[starlark(require = pos)] k: Star<'v>,
         #[starlark(require = pos)] stride: Star<'v>,
         #[starlark(require = pos)] pad: Star<'v>,
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
         pad_back: starlark::values::none::NoneOr<Star<'v>>,
-        #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
-        causal: starlark::values::none::NoneOr<&str>,
+        #[starlark(require = named, default = "zero")] time_pad: &str,
         #[starlark(require = named, default = "zero")] space_pad: &str,
         #[starlark(require = named, default = 1)] dilation: u32,
         #[starlark(require = named, default = false)] depthwise: bool,
+        // 0.6.0's spelling of a causal time pad, refused in the words that
+        // rewrite it.
+        #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
+        causal: starlark::values::none::NoneOr<&str>,
     ) -> anyhow::Result<Whole> {
+        if let Some(mode) = causal.into_option() {
+            anyhow::bail!("a conv's `causal` is now `time_pad = \"causal {mode}\"`");
+        }
         let two = Vec::<u32>::arg(Some(k))?.len() == 2;
         let (k, stride, pad) = (
             axes("kernel", Vec::arg(Some(k))?)?,
@@ -733,10 +742,10 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         if let Some(back) = pad_back.into_option() {
             conv = conv.pad_back(axes("pad_back", Vec::arg(Some(back))?)?);
         }
-        conv = match causal.into_option() {
-            None => conv,
-            Some(mode) if pad[0] > 0 => conv.causal_pad(pad[0], pad_mode("causal", mode)?),
-            Some(mode) => conv.causal(pad_mode("causal", mode)?),
+        conv = match time_pad.strip_prefix("causal ") {
+            Some(mode) if pad[0] > 0 => conv.causal_pad(pad[0], pad_mode("time_pad", mode)?),
+            Some(mode) => conv.causal(pad_mode("time_pad", mode)?),
+            None => conv.time_pad(pad_mode("time_pad", time_pad)?),
         };
         conv = conv.space_pad(pad_mode("space_pad", space_pad)?);
         // Spaced taps along time, the one axis a dilated conv here spreads.

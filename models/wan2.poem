@@ -212,7 +212,7 @@ def text_encoder():
 def vae_resnet(c_in, c_out, plane, vdt):
     """Causal 3D VAE residual block with per-conv frame cache."""
     eps = 1e-12
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         norm1 = rmsnorm(c_in, eps = eps),
@@ -267,7 +267,7 @@ def vae_up_block(c_in, c_out, resample_out, plane, up_flag, temporal, residual, 
             x = r(x, g)
         if up_flag:
             if s.time_conv != None and not first:
-                y, gy = s.time_conv(x, g, conv([3, 1, 1], [1, 1, 1], [0, 0, 0], causal = "zero"))
+                y, gy = s.time_conv(x, g, conv([3, 1, 1], [1, 1, 1], [0, 0, 0], time_pad = "causal zero"))
                 x, g = ops.conv.pixel_shuffle(y, gy, [2, 1, 1])
             y, gy = ops.conv.upsample_nearest(x, g, [1, 2, 2], False)
             x, g = s.resample(y, gy, conv([1, 3, 3], [1, 1, 1], [0, 1, 1]))
@@ -340,7 +340,7 @@ def vae_decoder(vdt, latents_mean, latents_std, residual, p0, tile = None):
             plane *= 4
     top = stages[0][0]
     last = stages[3][1]
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         denorm_bias = weight([z_ch], values = [f32(-mu / sd) for mu, sd in zip(latents_mean, latents_std)]),
@@ -398,7 +398,7 @@ def vae_encoder(vdt, latents_mean, latents_std, residual, p0):
         if down_flag:
             plane //= 4
     top = dims[4]
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
         conv_in = conv_3d(pix_ch, dims[0], 27, vdt, bias = dtype.f32, cache = state([2 * 64 * p0, pix_ch], dtype.bf16)),

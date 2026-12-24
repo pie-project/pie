@@ -376,8 +376,8 @@ def vae_vit_block(c):
 
 def vae(c):
     """AutoencoderKLPH3Image: 36-layer ViT 16x decoder and 6-stage 3D ResNet encoder."""
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
-    shape_down = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], causal = "zero")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal zero")
+    shape_down = conv([3, 3, 3], [1, 2, 2], [0, 0, 0], pad_back = [0, 1, 1], time_pad = "causal zero")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     pix_out = 3 * c.spatial_compression * c.spatial_compression
     enc_top = c.vae_enc_blocks[-1]
