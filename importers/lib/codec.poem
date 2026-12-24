@@ -501,6 +501,36 @@ def nvfp4_stacked_bank(reads, w, stem, legs = None):
         tensor(input_scales_name(w.name), per_expert(stem + "_input_scale"), F32, shape = [count]),
     ])
 
+def packed_codes(w, nvfp4):
+    """The encoding a bank's stacked codes are read at to land packed as `w`:
+    NVFP4 where the checkpoint stores that, else MXFP8. The format is `w`'s,
+    so the checkpoint has to store that one."""
+    if (w.dtype == dtype.nvfp4) != nvfp4:
+        fail("`{}` is declared {}, and the checkpoint stores it as {}".format(w.name, w.dtype, "NVFP4" if nvfp4 else "MXFP8"))
+    return grouped(w) if nvfp4 else E4M3
+
+def packed_bank(reads, w, codes, scales, gain = None):
+    """A routed bank stored stacked, landed packed as `w`, its bytes as they
+    are: `codes` and block `scales`, each as `w` lays its rows. NVFP4 (where
+    there is a `gain`): e2m1 codes under an e4m3 scale a 16, times each
+    expert's `gain` (`[experts, 1]`, f32), landed once a row. MXFP8: e4m3
+    codes under an e8m0 exponent a 32. The codes come at `packed_codes`."""
+    count, rows = w.shape[0], w.shape[1]
+    if gain == None:
+        reads.extend([
+            tensor(w.name, codes, E4M3, shape = list(w.shape)),
+            tensor(scales_name(w.name), scales, E8M0, shape = [count, rows, w.shape[2] // 32]),
+        ])
+        return
+    reads.extend([
+        tensor(w.name, codes, grouped(w)),
+        tensor(scales_name(w.name), scales, E4M3, shape = scales_shape(w), scaling = w),
+        tensor(global_scales_name(w.name), gain.gather(1, [0] * rows), F32, shape = [count, rows], tensor_scaling = w),
+        # Activations stay bf16, whatever the release states of theirs: the
+        # plane for their scale holds the unit, and nothing reads it.
+        tensor(input_scales_name(w.name), fill(0.0, [count], F32).bias(1.0), F32, shape = [count]),
+    ])
+
 # A quantized leg dequantized to bf16, for a weight read plainly.
 
 def channel_widened(reads, name):
