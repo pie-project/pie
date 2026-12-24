@@ -32,6 +32,7 @@ mod a_class_s_scaled_cut_leaves_the_next_class_s_first_row_alone;
 mod a_closed_contexts_kept_memory_serves_the_next;
 #[cfg(feature = "cuda")]
 mod a_column_cut_over_i32_moves_the_exact_values;
+mod a_composition_given_back_is_stated_without_a_fire;
 mod a_conv_decoder_fires_over_a_voxel_input;
 #[cfg(feature = "cuda")]
 mod a_cut_leaving_an_empty_half_answers_the_host;

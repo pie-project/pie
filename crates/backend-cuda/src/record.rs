@@ -63,9 +63,6 @@ pub struct Recorder {
     /// Compositions arming stated eager by name (the bodies' allowance
     /// spent before them): their fires walk eagerly by statement.
     stated: HashSet<BodyKey>,
-    /// A fire arming makes to learn a stated composition's key, not to
-    /// capture it (`Bodies::state_eager`).
-    stating: bool,
     /// What each body weighed when this load first captured it. A re-arm of
     /// the same lattice (`Shell::rearm_bodies`, the measuring refit) is
     /// allowed exactly what the arming before it took, and re-captures the
@@ -974,11 +971,14 @@ impl Bodies {
         self.map.seal();
     }
 
-    /// While `on`, a sealed fire states its composition eager by name
-    /// instead of declining it: arming fires a composition the allowance
-    /// left no room for once, sealed, to learn its key.
-    pub fn state_eager(&mut self, on: bool) {
-        self.recorder.stating = on;
+    /// States the composition `key` names eager by name: the allowance left
+    /// arming no room for its body, and its fires walk eagerly by this
+    /// statement (`BodyTally::stated_eager`). A key a body is resident for
+    /// is not stated: its fires replay that body.
+    pub fn state_eager(&mut self, key: &BodyKey) {
+        if !self.map.holds(key) {
+            self.recorder.stated.insert(key.clone());
+        }
     }
 
     /// The compositions stated eager at arming, by name, in a stable order.
@@ -1211,11 +1211,7 @@ impl Bodies {
         }
 
         if self.sealed_decline() {
-            // Stated at arming, or being stated: eager by statement.
-            if self.recorder.stating {
-                self.recorder.stated.insert(key.clone());
-                return Ok(());
-            }
+            // Stated at arming: eager by statement.
             if self.recorder.stated.contains(&key) {
                 self.recorder.bstats.stated_eager += 1;
                 return Ok(());
