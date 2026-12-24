@@ -1151,7 +1151,9 @@ impl Run<'_> {
                         seat.live,
                         seat.shape.num_q_heads,
                         seat.shape.head_dim,
-                        self.multi_token(),
+                        // Causal as its `attn.mla_paged` launches: by the
+                        // window's regime, not by how many rows its lanes hold.
+                        !self.is_step_window(),
                         &fire.device,
                         seat.workspace,
                     )?

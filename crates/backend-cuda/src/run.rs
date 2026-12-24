@@ -2094,12 +2094,6 @@ impl<'c> Run<'c> {
             .map(|table| skip(table, span.lane_offset, span.lanes + 1))
     }
 
-    pub(crate) fn multi_token(&self) -> bool {
-        self.qo_indptr_host()
-            .windows(2)
-            .any(|span| span[1] - span[0] > 1)
-    }
-
     fn cut(&self, id: ValueId, handle: Tensor) -> Tensor {
         let at = id.0 as usize;
         if self.expert.get(at).copied().unwrap_or(false) {

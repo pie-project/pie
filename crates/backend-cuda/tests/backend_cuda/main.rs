@@ -134,6 +134,8 @@ mod an_f16_layer_runs_as_torch_half_runs_it;
 mod an_f32_rmsnorm_answers_what_the_host_answers;
 #[cfg(feature = "cuda")]
 mod an_mla_absorb_answers_its_formula;
+#[cfg(feature = "cuda")]
+mod an_mla_prompt_replays_the_body_armed_for_its_bucket;
 mod an_mtp_head_s_fp8_experts_arm_over_their_readout_rows;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;
