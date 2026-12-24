@@ -105,13 +105,15 @@ pub struct Transcode {
     pub block: fn(&[u8], &mut [u8]),
 }
 
-/// A block of one scheme landed as the codes of another and their gain:
-/// `in_bytes` read, `code_bytes` codes and one f16 gain written by `block`.
+/// A block of one scheme landed as the codes of another and their factors:
+/// `in_bytes` read, `code_bytes` codes and `factors` 16-bit factors (a gain,
+/// or a scale and a zero point) written by `block`.
 #[derive(Clone, Copy)]
 pub struct Split {
     pub in_bytes: usize,
     pub code_bytes: usize,
-    pub block: fn(&[u8], &mut [u8], &mut [u8; 2]),
+    pub factors: usize,
+    pub block: fn(&[u8], &mut [u8], &mut [[u8; 2]]),
 }
 
 impl QuantScheme {
@@ -191,28 +193,32 @@ impl QuantScheme {
         }
     }
 
-    /// How a block of `self` lands as the codes of `to` and their gains,
-    /// every weight kept: the one place each split pair is named.
+    /// How a block of `self` lands as the codes of `to` and their factors,
+    /// every code kept: the one place each split pair is named. An affine
+    /// `to` is 4 bits in groups of 32 ([`QuantSpec::splits_to`]).
     #[must_use]
     pub fn split_to(self, to: QuantScheme) -> Option<Split> {
         match (self, to) {
             (Self::GgufQ4_0, Self::Int4B8) => Some(Split {
                 in_bytes: crate::codec::gguf_split::Q4_0_BYTES,
                 code_bytes: crate::codec::gguf_split::GROUP / 2,
+                factors: 1,
                 block: crate::codec::gguf_split::q4_0,
+            }),
+            (Self::GgufQ4_1, Self::MlxAffineU4) => Some(Split {
+                in_bytes: crate::codec::gguf_split::Q4_1_BYTES,
+                code_bytes: crate::codec::gguf_split::GROUP / 2,
+                factors: 2,
+                block: crate::codec::gguf_split::q4_1,
             }),
             (Self::GgufQ8_0, Self::Int8B128) => Some(Split {
                 in_bytes: crate::codec::gguf_split::Q8_0_BYTES,
                 code_bytes: crate::codec::gguf_split::GROUP,
+                factors: 1,
                 block: crate::codec::gguf_split::q8_0,
             }),
             _ => None,
         }
-    }
-
-    #[must_use]
-    pub fn splits_to(self, to: QuantScheme) -> bool {
-        self.split_to(to).is_some()
     }
 
     pub fn default_group_size(self) -> u32 {
@@ -350,6 +356,15 @@ impl QuantSpec {
 
     pub fn block_layout(&self) -> Option<(u64, u64)> {
         self.scheme.block_layout()
+    }
+
+    /// Whether a block of `self` lands as the codes of `to` and their
+    /// factors, as they are, rather than quantized again.
+    #[must_use]
+    pub fn splits_to(&self, to: &QuantSpec) -> bool {
+        self.scheme.split_to(to.scheme).is_some()
+            && self.normalized_bits() == to.normalized_bits()
+            && to.normalized_group_size() == crate::codec::gguf_split::GROUP as u32
     }
 
     pub fn normalized_bits(&self) -> u8 {
