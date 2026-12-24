@@ -47,13 +47,21 @@ struct Params {
     float sm_scale;
     // The key CSR is the query's (self-attention): `kv_segments` is a stand-in.
     int self_kv;
+    // The row `segments` counts `q`'s row 0 at: a fire table counts the
+    // fire's rows, `q` its window's.
+    int seg_base;
 };
 PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+
+// Boundary `i` of the query CSR, counted from `q`'s row 0.
+int q_seg(uint i) {
+    return segments[i] - params.seg_base;
+}
 
 #ifdef PIE_RAGGED
 // Boundary `i` of the key CSR.
 int kv_seg(uint i) {
-    return params.self_kv != 0 ? segments[i] : kv_segments[i];
+    return params.self_kv != 0 ? q_seg(i) : kv_segments[i];
 }
 #endif
 
@@ -68,7 +76,7 @@ groupshared int dense_segment;
 
 #ifdef PIE_CUSTOM
 bool mask_keeps(int seg, int row, int j) {
-    uint qo = uint(row - segments[uint(seg)]);
+    uint qo = uint(row - q_seg(uint(seg)));
     uint kv = uint(j - kv_seg(uint(seg)));
     uint kv_len = uint(kv_seg(uint(seg) + 1u) - kv_seg(uint(seg)));
     uint bit = uint(mask_indptr[uint(seg)]) * 8u + qo * kv_len + kv;
@@ -91,12 +99,12 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int begin = -1;
         int end = -1;
         int seg = -1;
-        if (row >= segments[0] && row < segments[uint(params.num_segments)]) {
+        if (row >= q_seg(0u) && row < q_seg(uint(params.num_segments))) {
             int lo = 0;
             int hi = params.num_segments - 1;
             while (lo < hi) {
                 int mid = (lo + hi + 1) >> 1;
-                if (segments[uint(mid)] <= row) {
+                if (q_seg(uint(mid)) <= row) {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -107,8 +115,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
             begin = kv_seg(uint(lo));
             end = kv_seg(uint(lo + 1));
 #else
-            begin = segments[uint(lo)];
-            end = segments[uint(lo + 1)];
+            begin = q_seg(uint(lo));
+            end = q_seg(uint(lo + 1));
 #endif
         }
         dense_begin = begin;

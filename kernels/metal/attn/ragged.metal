@@ -194,6 +194,9 @@ template <typename T, int D, int KT, int MASK>
     const constant int& n_rows        [[buffer(11)]],
     const device uchar* bits          [[buffer(12)]],
     const device int* mask_indptr     [[buffer(13)]],
+    // The row the indptrs count `q`'s row 0 at: a fire table counts the
+    // fire's rows, `q` its window's.
+    const constant int& seg_base      [[buffer(14)]],
     uint3 tid      [[threadgroup_position_in_grid]],
     uint3 tpg      [[threadgroups_per_grid]],
     uint  simd_gid [[simdgroup_index_in_threadgroup]],
@@ -246,7 +249,7 @@ template <typename T, int D, int KT, int MASK>
     simdgroup_load(Qf[i], qtile, D, ulong2(uint(i * 8), uint(simd_gid) * RPS), false);
   }
 
-  const int my_segment = live ? segment_of(q_indptr, segments, my_row) : -1;
+  const int my_segment = live ? segment_of(q_indptr, segments, my_row + seg_base) : -1;
   const int span_len = MASK == kMaskBias ? 2 * max_len - 1 : 0;
 
   float Ov[DF * 2];
@@ -256,19 +259,19 @@ template <typename T, int D, int KT, int MASK>
 
   int sub = 0;
   while (sub < QT && row_lo + sub < n_rows) {
-    const int s = segment_of(q_indptr, segments, row_lo + sub);
+    const int s = segment_of(q_indptr, segments, row_lo + sub + seg_base);
     int sub_hi = sub + 1;
     while (sub_hi < QT && row_lo + sub_hi < n_rows &&
-           segment_of(q_indptr, segments, row_lo + sub_hi) == s) {
+           segment_of(q_indptr, segments, row_lo + sub_hi + seg_base) == s) {
       sub_hi++;
     }
     if (s < 0) {
       sub = sub_hi;
       continue;
     }
-    const int kv_begin = kv_indptr[s];
-    const int kv_end = kv_indptr[s + 1];
-    const int q_begin = q_indptr[s];
+    const int kv_begin = kv_indptr[s] - seg_base;
+    const int kv_end = kv_indptr[s + 1] - seg_base;
+    const int q_begin = q_indptr[s] - seg_base;
     const bool mine = live && my_segment == s;
     const int qi = live ? my_row - q_begin : 0;
 
@@ -388,7 +391,8 @@ template <typename T, int D, int KT, int MASK>
       device itype*, const device int*, const device int*,                 \
       const constant int&, const constant int&, const constant float&,     \
       const device float*, const constant int&, const constant int&,       \
-      const device uchar*, const device int*, uint3, uint3, uint, uint);
+      const device uchar*, const device int*, const constant int&, uint3,  \
+      uint3, uint, uint);
 
 #define instantiate_ragged_mma_masks(name, itype, d, kt)                   \
   instantiate_ragged_mma(name, itype, d, kt, kMaskNone, "none")            \

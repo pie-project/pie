@@ -981,6 +981,7 @@ def _rocm_dense_bidirectional(call, dev):
             i32_val(head_dim),
             f32_val(sm_scale),
             i32_val(q_rows),
+            GRID_BASE(0),
         ],
     )
 

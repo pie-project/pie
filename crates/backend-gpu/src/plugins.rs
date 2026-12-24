@@ -1447,15 +1447,18 @@ fn push_gpu_arg<B: crate::backend::GpuApi>(
         }
         LaunchArg::GridBase { index } => {
             let base = match index {
-                0 => find_in("grid")
-                    .or_else(|| find_in("tgrid"))
-                    .and_then(|g| {
-                        find_in("x")
-                            .or_else(|| find_in("q"))
-                            .or_else(|| find_out("y"))
-                            .map(|d| run.grid_base(g, d))
-                    })
-                    .unwrap_or(0),
+                0 => match find_in("grid").or_else(|| find_in("tgrid")) {
+                    Some(g) => find_in("x")
+                        .or_else(|| find_in("q"))
+                        .or_else(|| find_out("y"))
+                        .map_or(0, |d| run.grid_base(g, d)),
+                    // A segment table counts `q`'s rows (the dispatch
+                    // refused one it cannot place).
+                    None => match (find_in("segments"), find_in("q")) {
+                        (Some(s), Some(q)) => run.segments_base(s, q).unwrap_or(0),
+                        _ => 0,
+                    },
+                },
                 1 => find_in("y_grid")
                     .or_else(|| find_out("y_grid"))
                     .or_else(|| find_in("tgrid"))
