@@ -272,8 +272,10 @@ def flux(c, kv = dtype.bf16):
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
-                # beside the unconditional where `guidance` is past 1)
-                "guidance": "embedded" if c.guidance_embeds else "cfg",
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples without guidance, and a request asking for it is
+                # refused)
+                "guidance": c.guidance,
             },
             "conditions": [
                 {"input": "context", "blocks": [[encoding("text", "tokenizer_2", c.prompt_tokens)]]},
@@ -314,6 +316,7 @@ SIZES = {
         double_blocks = 19,
         single_blocks = 38,
         guidance_embeds = True,
+        guidance = "embedded",
         rope_dims = [16, 56, 56, 0],
         rope_theta = 10000.0,
         eps = 1e-6,
@@ -366,6 +369,12 @@ SIZES = {
         double_blocks = 19,
         single_blocks = 38,
         guidance_embeds = False,
+        # Unguided: its pipeline embeds no guidance where the transformer
+        # takes none (diffusers v0.43.0 pipelines/flux/pipeline_flux.py:847)
+        # and guides beside a negative prompt only past `true_cfg_scale` 1,
+        # its default (:608, :771); its card samples at `guidance_scale` 0
+        # (black-forest-labs/FLUX.1-schnell README.md:59).
+        guidance = "none",
         rope_dims = [16, 56, 56, 0],
         rope_theta = 10000.0,
         eps = 1e-6,

@@ -49,6 +49,16 @@ const SERVED: [&str; 13] = [
     "z_image(size=turbo)",
 ];
 
+/// Those of [`SERVED`] whose release samples without guidance: distilled, its pipeline
+/// guiding none of it (`latent.guidance` `none`).
+const UNGUIDED: [&str; 5] = [
+    "flux(size=schnell)",
+    "flux2(size=klein_4b).poem",
+    "flux2(size=klein_9b).poem",
+    "flux3(size=klein)",
+    "p_image(size=oss)",
+];
+
 /// The sound families it serves (`/v1/audio/generations`).
 const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
@@ -178,11 +188,18 @@ fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
             "{entry}: its meta states the `format` its prompts are written in"
         );
         let embedded = trace.inputs.iter().any(|i| i.name == "guidance");
+        let stated = if embedded {
+            "embedded"
+        } else if UNGUIDED.contains(&entry) {
+            "none"
+        } else {
+            "cfg"
+        };
         assert_eq!(
             latent["guidance"].as_str(),
-            Some(if embedded { "embedded" } else { "cfg" }),
+            Some(stated),
             "{entry}: its `latent.guidance` is `embedded` where its denoiser reads `guidance`, \
-             else `cfg`"
+             `none` where its release samples without guidance ([`UNGUIDED`]), else `cfg`"
         );
         for reading in ["denoise", "vae.decode", "schedule"] {
             reads(reading);

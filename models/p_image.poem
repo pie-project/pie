@@ -559,8 +559,10 @@ def p_image(c, kv = dtype.bf16):
                 "temporal_compression": 1,
                 "first_frames": 1,
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
-                # beside the unconditional where `guidance` is past 1)
-                "guidance": "cfg",
+                # beside the unconditional where `guidance` is past 1; `none`: its
+                # release samples without guidance, and a request asking for it is
+                # refused)
+                "guidance": c.guidance,
                 # Its release decodes and encodes every picture in tiles,
                 # its decoder's way of working: full tiles spread over each
                 # side longer than one, each blended over its own overlap.
@@ -592,6 +594,9 @@ SIZES = {
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
         sampling = {"steps": 8, "size": {"width": 2912, "height": 2912}},
+        # Unguided: guidance-distilled, "no unconditional pass and no guider"
+        # (diffusers v0.43.0 modular_pipelines/p_h3_image/denoise.py:56-57).
+        guidance = "none",
         # Its largest picture, 2912x2912, its default: its release states it
         # works best at 8 megapixels and refuses none larger.
         largest = 2912 * 2912,

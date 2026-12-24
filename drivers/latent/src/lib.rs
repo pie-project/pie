@@ -702,10 +702,7 @@ pub(crate) fn one_asked(n: Option<u32>, what: &str) -> std::result::Result<(), A
 /// it (`latent.guidance` `none`).
 pub(crate) fn unguided(guidance: f32) -> ApiError {
     video::invalid(
-        format!(
-            "this model's release samples without guidance (`latent.guidance` `none`); \
-             guidance {guidance} asks for it: ask for `guidance` 1, or name none"
-        ),
+        format!("this model isn't guided; leave `guidance` out (asked for {guidance})"),
         "guidance",
     )
 }
@@ -1799,7 +1796,9 @@ mod tests {
         let refused = unguided(3.5);
         assert_eq!((refused.status, refused.param()), (400, Some("guidance")));
         assert!(
-            refused.message().contains("guidance 3.5 asks for it"),
+            refused
+                .message()
+                .contains("isn't guided; leave `guidance` out (asked for 3.5)"),
             "{}",
             refused.message()
         );
