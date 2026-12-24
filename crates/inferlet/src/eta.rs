@@ -14,7 +14,7 @@ use crate::pie::inferlet::pipeline as wit_pipeline;
 use crate::pie::inferlet::types::Dtype as WitDtype;
 use crate::pie::inferlet::working_set as wit_ws;
 /// Who a working set shares with ([`WorkingSet::share`]).
-pub use crate::pie::inferlet::working_set::ShareScope;
+pub use crate::pie::inferlet::working_set::{HeardRun, Run, ShareScope};
 
 pub use eta_dsl::intrinsics;
 

@@ -1030,6 +1030,38 @@ impl ProcessCtx {
         Ok(Ok(()))
     }
 
+    fn core_heard(
+        &mut self,
+        this: Resource<ForwardPass>,
+        lane: u32,
+        clip: &Resource<crate::inferlet::host::media::Audio>,
+        first: u32,
+        how: Vec<u8>,
+    ) -> Anyhow<Result<(), String>> {
+        if lane != 0 {
+            return Ok(Err(format!(
+                "heard: a pass of one lane states what it heard, not lane {lane} of several"
+            )));
+        }
+        let clip = self.ctx().table.get(clip)?.digest();
+        let program = self.program().unwrap_or_default().to_string();
+        let pass = self.ctx().table.get_mut(&this)?;
+        if pass.is_bound() {
+            return Ok(Err("forward pass program is already attached".to_string()));
+        }
+        let heard = &mut pass.bindings.lane_mut(0).heard;
+        if heard.is_some() {
+            return Ok(Err("heard: lane 0 states a clip already".to_string()));
+        }
+        *heard = Some(crate::pipeline::instance::HeardRows {
+            program,
+            clip,
+            how,
+            first,
+        });
+        Ok(Ok(()))
+    }
+
     async fn core_group(
         &mut self,
         this: Resource<ForwardPass>,
@@ -2090,6 +2122,17 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
         ch: Resource<Channel>,
     ) -> Anyhow<Result<(), String>> {
         self.core_input(this, lane, name, ch).await
+    }
+
+    async fn heard(
+        &mut self,
+        this: Resource<ForwardPass>,
+        lane: u32,
+        clip: Resource<crate::inferlet::host::media::Audio>,
+        first: u32,
+        how: Vec<u8>,
+    ) -> Anyhow<Result<(), String>> {
+        self.core_heard(this, lane, &clip, first, how)
     }
 
     async fn group(

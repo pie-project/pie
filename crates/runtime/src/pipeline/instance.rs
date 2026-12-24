@@ -62,6 +62,18 @@ pub struct LaneBinding {
     pub group: Option<u32>,
     pub inputs: Vec<InputBinding>,
     pub media: Vec<crate::pipeline::media::Bound>,
+    /// The clip's rows its input feeds, by the clip's name and the first of
+    /// them ([`crate::pipeline::fire::heard_name`]).
+    pub heard: Option<HeardRows>,
+}
+
+/// What a program states its lane's rows are: a clip's, from its row `first`.
+#[derive(Clone, Debug)]
+pub struct HeardRows {
+    pub program: String,
+    pub clip: Vec<u8>,
+    pub how: Vec<u8>,
+    pub first: u32,
 }
 
 /// A channel bound to model input `id`: its rows (row input) or clip (voxel input).
