@@ -353,10 +353,27 @@ struct Staged {
 
 impl Shell {
     /// Runs before the fire resolves its ports, which may read what a prologue put.
-    pub(super) fn prologue(&mut self, attachments: &[super::Attached]) -> Result<()> {
+    /// `pass` is what each attached pass is ([`super::Attached::pass`]).
+    pub(super) fn prologue(
+        &mut self,
+        attachments: &[super::Attached],
+        pass: impl Fn(&super::Attached) -> u64,
+    ) -> Result<()> {
+        // A pass whose prologue ran for a step refused other lanes runs it
+        // once ([`Shell::hold_prologues`]). The held are for this step
+        // alone, the first a prologue is asked of after the refusal, and
+        // for the same pass in it: one the runtime dropped instead holds
+        // back no later pass of its instance.
+        let held = std::mem::take(&mut self.held_prologues);
         let runs =
             |a: &&super::Attached| !a.adapter_only && self.programs.prologue_runs(a.instance);
-        let prologues: Vec<super::Attached> = attachments.iter().filter(runs).copied().collect();
+        self.prologued = (attachments.iter().filter(runs))
+            .map(|attached| (*attached, pass(attached)))
+            .collect();
+        let prologues: Vec<super::Attached> = (self.prologued.iter())
+            .filter(|(attached, pass)| !held.contains(&(attached.instance, *pass)))
+            .map(|(attached, _)| *attached)
+            .collect();
         // A batch a step that never settled left owed tells no sink.
         for batch in self.owed.iter_mut().filter(|batch| batch.told.is_none()) {
             batch.told = Some(false);

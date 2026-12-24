@@ -3278,6 +3278,8 @@ impl Shell {
             gpu_comm: None,
             overlay_root: 0,
             skip_next_prologues: false,
+            prologued: Vec::new(),
+            held_prologues: Vec::new(),
             keys,
             products,
             routes_measuring: boot.knobs.measuring,

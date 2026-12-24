@@ -51,9 +51,15 @@ impl FrameShell for Shell {
         let built = crate::kernels_cuda::tally::counts().built;
         let prepared = self.prepare_step(step);
         self.count_built_in_fire(built);
-        if prepared.is_err() {
+        let prologued = std::mem::take(&mut self.prologued);
+        if let Err(fault) = &prepared {
             self.rs_ahead = ahead;
             self.written = written;
+            // Refused lanes are refused after the prologues ran: the passes
+            // beside them, submitted again, run theirs once.
+            if let Some(refused) = fault.refused_lanes() {
+                self.hold_prologues(prologued, &refused);
+            }
         }
         prepared
     }
@@ -246,6 +252,22 @@ fn readout_extent(rows: u32, bucket: u32, readouts: usize) -> u64 {
 }
 
 impl Shell {
+    /// Holds the prologue of each pass whose prologue is done for the step
+    /// (`prologued`, [`Shell::prologue`]), committed, and that holds none of
+    /// the `refused` lanes: those passes alone go to the engine again, and
+    /// the next prologue asked runs none of theirs.
+    fn hold_prologues(&mut self, prologued: Vec<(super::Attached, u64)>, refused: &[u32]) {
+        for (attached, pass) in prologued {
+            let faulted =
+                (self.guest_faults.iter()).any(|fault| fault.instance == attached.instance);
+            if !faulted && !refused.iter().any(|lane| attached.span().contains(lane)) {
+                self.held_prologues.push((attached.instance, pass));
+            }
+        }
+    }
+}
+
+impl Shell {
     /// Prepares a step: its lanes' pages, records and tables, ahead of its
     /// fire.
     #[inline]
@@ -354,7 +376,13 @@ impl Shell {
         super::btrace::mark("reap");
         // A prologue that moves a channel runs before the ports resolve.
         if !std::mem::take(&mut self.skip_next_prologues) {
-            self.prologue(attachments)?;
+            self.prologue(attachments, |attached| {
+                attached.pass(|lane| {
+                    let seated = lanes.get(lane as usize)?;
+                    let lane = &seated.lane;
+                    Some((lane.slot, lane.tokens, seated.positions))
+                })
+            })?;
         }
         super::btrace::mark("prologue");
         let mut resolved: Vec<engine::ports::Envelope> = Vec::new();
