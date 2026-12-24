@@ -257,6 +257,9 @@ jobs:
       - name: cargo clippy (drivers, wasm32-unknown-unknown)
         run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
         working-directory: drivers
+      - name: cargo test (drivers, on the host)
+        run: cargo test --workspace --target x86_64-unknown-linux-gnu
+        working-directory: drivers
 
   packages:
     name: "packages: python + javascript"
