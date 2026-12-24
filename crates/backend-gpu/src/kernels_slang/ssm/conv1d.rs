@@ -91,6 +91,21 @@ impl Shape {
     }
 }
 
+/// The entry of a conv's `epilogue`: the SiLU conv's, or a short conv's with
+/// its input added back or alone.
+fn landing(
+    epilogue: poem_ir::ConvOut,
+    silu: &'static str,
+    added: &'static str,
+    alone: &'static str,
+) -> &'static str {
+    match epilogue {
+        poem_ir::ConvOut::Silu => silu,
+        poem_ir::ConvOut::Residual => added,
+        poem_ir::ConvOut::Plain => alone,
+    }
+}
+
 /// One decode step a row: each row convolved over its slot's history, which
 /// then rolls by the row.
 #[allow(clippy::too_many_arguments)]
@@ -101,11 +116,14 @@ pub fn conv1d(
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
     span: RowSpan,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "ssm_conv1d_bf16" });
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => landing(epilogue, "ssm_conv1d_bf16", "ssm_conv1d_short_add_bf16", "ssm_conv1d_short_bf16")
+    });
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     let launched = span.rows(OP, &[x, y, state.slots])?;
     ctx.fire(
@@ -135,11 +153,19 @@ pub fn conv1d_chunked(
     state: &StatePool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
     row0: u32,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.causal_conv1d_chunked";
-    let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "ssm_conv1d_chunked_bf16" });
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => landing(
+            epilogue,
+            "ssm_conv1d_chunked_bf16",
+            "ssm_conv1d_short_add_chunked_bf16",
+            "ssm_conv1d_short_chunked_bf16",
+        )
+    });
     let shape = Shape::of(OP, x, weight, state, conv_width, dilation, y)?;
     rows(OP, x)?;
     ctx.fire(

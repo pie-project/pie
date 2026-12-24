@@ -964,7 +964,7 @@ __global__ void conv1d_fold(StateRows rows, int C, int span, Carry carry,
 // weight's taps of one of `groups` equal runs of channels; the sum lands with
 // the row's input added back. `conv1d_chunked_row_tile`'s walk; its state
 // commits as that kernel's does (`conv1d_state_commit`).
-template <class T>
+template <class T, bool RESIDUAL = true>
 __global__ void short_conv_own_row_tile(
     const T* __restrict__ x,
     const T* __restrict__ weight,
@@ -1036,13 +1036,13 @@ __global__ void short_conv_own_row_tile(
                 acc += (Elem<T>::to_f32(weight[c * K + k]) + Elem<T>::to_f32(taps[k])) * xv;
             }
             y_r[static_cast<long long>(t) * C + c] = Elem<T>::from_f32(
-                acc + Elem<T>::to_f32(x_r[static_cast<long long>(t) * C + c]));
+                RESIDUAL ? acc + Elem<T>::to_f32(x_r[static_cast<long long>(t) * C + c]) : acc);
         }
     }
 }
 
 // `conv1d_update` (a row a lane) with each row's own taps, as above.
-template <class T>
+template <class T, bool RESIDUAL = true>
 __global__ void short_conv_own_update(
     const T* __restrict__ x,
     const T* __restrict__ weight,
@@ -1077,7 +1077,7 @@ __global__ void short_conv_own_update(
         const float xv = (k < K - 1) ? Elem<T>::to_f32(state[(k + 1) * cs + ci]) : new_x;
         acc += (Elem<T>::to_f32(weight[c * K + k]) + Elem<T>::to_f32(taps[k])) * xv;
     }
-    y_r[c] = Elem<T>::from_f32(acc + new_x);
+    y_r[c] = Elem<T>::from_f32(RESIDUAL ? acc + new_x : acc);
     if (!folds(write_state, write_state_mask, rl)) return;
     for (int k = 0; k < K - 1; ++k) {
         state[k * cs + ci] = state[(k + 1) * cs + ci];
