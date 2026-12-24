@@ -16,6 +16,9 @@
 //! connection, so a body cut short is never taken for a whole one. A request
 //! no route takes is a 404, and one of a method no driver serves a 405.
 //!
+//! A body that states no length, unless it is JSON, and a WebSocket's
+//! messages cross as they come ([`super::stream`]).
+//!
 //! A request whose worker is lost before its head is sent runs again; once
 //! the client has the head it is not.
 //!
@@ -28,8 +31,8 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{State, rejection::BytesRejection},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
+    extract::{FromRequest, FromRequestParts, Request, State, ws::WebSocketUpgrade},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use client::{ClientMessage, Props, ServeBody, ServerMessage};
@@ -40,6 +43,7 @@ use serde_json::Value;
 use crate::GatewayState;
 use crate::blob::Staged;
 use crate::ingress::identity::REQUEST_ID_HEADER;
+use crate::ingress::stream;
 use crate::route::model::{self, Asked, Unrouted};
 use crate::session::{Identity, SessionError, SessionHandle, TokenRx, TurnInput};
 
@@ -167,13 +171,20 @@ fn said(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 /// The handler of every path outside `/_pie/*`, of any method.
-pub async fn relay(
-    State(state): State<GatewayState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
+pub async fn relay(State(state): State<GatewayState>, request: Request) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let upgrade = match stream::wants_websocket(&parts.headers) {
+        false => None,
+        true => match WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
+            Ok(upgrade) => Some(upgrade),
+            Err(why) => return why.into_response(),
+        },
+    };
+    let (method, uri, headers) = (
+        parts.method.clone(),
+        parts.uri.clone(),
+        parts.headers.clone(),
+    );
     if client::route::is_reserved(uri.path()) {
         return unknown(uri).await;
     }
@@ -183,9 +194,22 @@ pub async fn relay(
             format!("a driver serves no `{method}` request"),
         );
     }
-    let body = match body {
-        Ok(body) => body,
-        Err(why) => return why.into_response(),
+    // A stated identity is read before a socket opens, never guessed.
+    if upgrade.is_some()
+        && headers.contains_key(crate::ingress::identity::IDENTITY_HEADER)
+        && let Err(why) = crate::ingress::identity::extract(&headers)
+    {
+        return said(StatusCode::UNAUTHORIZED, format!("identity: {why}"));
+    }
+    let (body, open) = if upgrade.is_some() {
+        (Bytes::new(), None)
+    } else if stream::is_open(&headers, &body) {
+        (Bytes::new(), Some(body))
+    } else {
+        match Bytes::from_request(Request::from_parts(parts, body), &state).await {
+            Ok(body) => (body, None),
+            Err(why) => return why.into_response(),
+        }
     };
     let asked = Asked {
         path: uri.path(),
@@ -209,16 +233,31 @@ pub async fn relay(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let (body, blobs, lease) = match state.blobs.stage(content_type, body) {
-        Staged::Inline(bytes) => (ServeBody::inline(bytes.to_vec()), Vec::new(), None),
-        Staged::Held(lease) => {
-            let reference = lease.reference().clone();
-            let body = ServeBody::Blob {
-                hash: reference.hash.clone(),
-                size: reference.size,
+    let streams = upgrade.is_some() || open.is_some();
+    let staged = if streams {
+        None
+    } else {
+        Some(state.blobs.stage(content_type, body))
+    };
+    let (body, blobs, lease) = match staged {
+        None => {
+            let body = ServeBody::Open {
+                websocket: upgrade.is_some(),
+                id: 0,
             };
-            (body, vec![reference], Some(lease))
+            (body, Vec::new(), None)
         }
+        Some(staged) => match staged {
+            Staged::Inline(bytes) => (ServeBody::inline(bytes.to_vec()), Vec::new(), None),
+            Staged::Held(lease) => {
+                let reference = lease.reference().clone();
+                let body = ServeBody::Blob {
+                    hash: reference.hash.clone(),
+                    size: reference.size,
+                };
+                (body, vec![reference], Some(lease))
+            }
+        },
     };
     let turn = TurnInput {
         message: ClientMessage::Serve {
@@ -251,6 +290,9 @@ pub async fn relay(
         }
         Err(e) => return said(StatusCode::SERVICE_UNAVAILABLE, format!("admission: {e}")),
     };
+    let fed = open
+        .zip(handle.feeder())
+        .map(|(body, feeder)| stream::Fed::start(body, feeder, state.idle));
     // The head decides the response.
     let failed = |why: String| {
         log_fault(uri.path(), StatusCode::BAD_GATEWAY.as_u16(), why.as_bytes());
@@ -265,7 +307,12 @@ pub async fn relay(
                 // request with its head out never runs again: the held copy
                 // has no reader left.
                 drop(lease);
-                return streamed(uri.path(), status, &headers, handle, rx);
+                if let Some(upgrade) = upgrade
+                    && status == StatusCode::SWITCHING_PROTOCOLS.as_u16()
+                {
+                    return stream::socket(upgrade, &headers, handle, rx, state.idle);
+                }
+                return streamed(uri.path(), status, &headers, (handle, fed), rx);
             }
             Some(Tokens::Chunk(ServerMessage::Response {
                 ok: false, result, ..
@@ -282,10 +329,13 @@ pub async fn relay(
                 return failed("the driver ended without answering".to_string());
             }
             None => {
-                return said(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    crate::session::LOST_AFTER_OUTPUT,
-                );
+                return match fed.as_ref().and_then(stream::Fed::why) {
+                    Some(why) => said(StatusCode::REQUEST_TIMEOUT, why),
+                    None => said(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        crate::session::LOST_AFTER_OUTPUT,
+                    ),
+                };
             }
         }
     }
@@ -299,7 +349,7 @@ fn streamed(
     path: &str,
     status: u16,
     headers: &[(String, String)],
-    held: SessionHandle,
+    held: (SessionHandle, Option<stream::Fed>),
     rx: TokenRx,
 ) -> Response {
     let fault = (status == 500).then(|| path.to_string());

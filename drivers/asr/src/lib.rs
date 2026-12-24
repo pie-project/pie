@@ -71,7 +71,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         return Err(ApiError::openai("a transcription is a POST", None).with_status(405));
     }
     let task = task_of(&req.path)?;
-    let size = req.body.len();
+    let body = compat::incoming::whole(&req).await?;
+    let size = body.len();
     if size > MAX_BODY {
         return Err(ApiError::openai(
             format!("the form is {size} bytes, past the {MAX_BODY} this driver takes"),
@@ -80,8 +81,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         .with_status(413));
     }
     let content_type = req.header("content-type").unwrap_or_default();
-    let ask = request::parse(task, content_type, &req.body)?;
-    let file = ask.file.blob(&req.body)?;
+    let ask = request::parse(task, content_type, &body)?;
+    let file = ask.file.blob(&body)?;
     answer(&ask, &file, &args).await
 }
 

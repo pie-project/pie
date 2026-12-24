@@ -89,7 +89,7 @@ pub trait Family: Clone + 'static {
 
 /// A request served by the family `F`, its model loaded from `args`.
 pub async fn serve<F: Family>(req: inferlet::Request, args: Value) -> inferlet::Response {
-    let (call, model) = match crate::turn::open(&req, &args, F::PICTURED, Model::<F>::load) {
+    let (call, model) = match crate::turn::open(&req, &args, F::PICTURED, Model::<F>::load).await {
         Ok(opened) => opened,
         Err(answered) => return answered,
     };

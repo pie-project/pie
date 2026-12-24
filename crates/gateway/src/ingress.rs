@@ -2,6 +2,7 @@ pub mod http;
 pub mod identity;
 pub mod plex;
 pub mod serve;
+mod stream;
 pub mod ws;
 
 use axum::{

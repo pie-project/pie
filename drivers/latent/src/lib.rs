@@ -355,7 +355,7 @@ async fn serve(
     let incoming = if is_form(&req) {
         Incoming::of_head(&req)
     } else {
-        Incoming::of(&req)?
+        Incoming::of(&req).await?
     };
     // (a program it cannot sample before any prompt it cannot read)
     streamed(model::switch("stream").is_some())?;
@@ -779,8 +779,10 @@ async fn serve_image(
     http: &inferlet::Request,
     template: &PromptTemplate,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    // (a JSON body is read by now, its pictures with it)
+    let form = compat::incoming::whole(http).await?;
     let mut req = if is_form(http) {
-        images::parse_form(http.header("content-type").unwrap_or_default(), &http.body)?
+        images::parse_form(http.header("content-type").unwrap_or_default(), &form)?
     } else {
         images::parse(&incoming.body)?
     };
@@ -798,7 +800,7 @@ async fn serve_image(
         }
     } else {
         reference::lane_of_model()?;
-        reference::pictures(&req, &http.body)
+        reference::pictures(&req, &form)
             .await
             .map_err(Failed::into_error)?
     };
