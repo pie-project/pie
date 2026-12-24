@@ -282,6 +282,45 @@ pub(crate) async fn write_host_kv(engine_id: usize, slots: Vec<u32>, bytes: Vec<
         .map(drop)
 }
 
+/// A snapshot's save or load, told to the shards as ended when it goes: done,
+/// failed, or its caller gone.
+#[cfg(not(target_arch = "wasm32"))]
+struct SlotJob {
+    handle: SchedulerHandle,
+    job: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SlotJob {
+    fn drop(&mut self) {
+        self.handle.end_slots(self.job);
+    }
+}
+
+/// Asks `turn` again until each shard has done what is asked of the snapshot
+/// job it is given: a turn at a time, the fires between them.
+#[cfg(not(target_arch = "wasm32"))]
+async fn slot_turns<T: serde::de::DeserializeOwned>(
+    engine_id: usize,
+    turn: impl Fn(u64) -> worker::HostKvOp,
+) -> Result<T> {
+    use ::engine::wire::SlotsTurn;
+    static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let of = SlotJob {
+        handle: scheduler_handle(engine_id)?,
+        job: JOBS.fetch_add(1, Ordering::Relaxed),
+    };
+    loop {
+        match serde_json::from_slice(&of.handle.host_kv(turn(of.job)).await?)? {
+            SlotsTurn::Done(answer) => return Ok(answer),
+            SlotsTurn::Again { waits: false } => {}
+            SlotsTurn::Again { waits: true } => {
+                crate::rt::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
+    }
+}
+
 /// Each shard keeps its share of a snapshot's units in its own store under
 /// space `space`: each shard's `(digest, bytes, fresh)`, in id order.
 #[cfg(not(target_arch = "wasm32"))]
@@ -291,14 +330,13 @@ pub(crate) async fn save_slots(
     snapshot: String,
     slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
 ) -> Result<Vec<([u8; 32], u64, u64)>> {
-    let answer = scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::SaveSlots {
-            space,
-            snapshot,
-            slots,
-        })
-        .await?;
-    Ok(serde_json::from_slice(&answer)?)
+    slot_turns(engine_id, |job| worker::HostKvOp::SaveSlots {
+        job,
+        space: space.clone(),
+        snapshot: snapshot.clone(),
+        slots: slots.clone(),
+    })
+    .await
 }
 
 /// Each shard writes its kept share of a snapshot into fresh logical ids.
@@ -310,15 +348,14 @@ pub(crate) async fn load_slots(
     slots: Vec<(::engine::wire::PageKind, Vec<u32>)>,
     digests: Vec<[u8; 32]>,
 ) -> Result<()> {
-    scheduler_handle(engine_id)?
-        .host_kv(worker::HostKvOp::LoadSlots {
-            space,
-            snapshot,
-            slots,
-            digests,
-        })
-        .await
-        .map(drop)
+    slot_turns(engine_id, |job| worker::HostKvOp::LoadSlots {
+        job,
+        space: space.clone(),
+        snapshot: snapshot.clone(),
+        slots: slots.clone(),
+        digests: digests.clone(),
+    })
+    .await
 }
 
 /// Each shard gives back its share of a snapshot.
@@ -945,5 +982,49 @@ mod refused_untouched_tests {
             error.downcast_ref::<RefusedUntouched>().is_none(),
             "{error:#}"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod slot_turn_tests {
+    use ::engine::wire::SlotsTurn;
+    use futures::FutureExt;
+
+    use super::worker::test_lane::TestLane;
+
+    /// A save is asked for again until it is done, and told as ended once:
+    /// done, failed, or its caller gone in the midst of it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_snapshot_job_is_ended_however_its_caller_goes() {
+        const ENGINE: usize = 9_990;
+        type Saved = Vec<([u8; 32], u64, u64)>;
+        let mut lane = TestLane::install(ENGINE);
+        let again = serde_json::to_vec(&SlotsTurn::<Saved>::Again { waits: false }).unwrap();
+        let done = serde_json::to_vec(&SlotsTurn::Done(vec![([3u8; 32], 5u64, 4u64)])).unwrap();
+        for (answers, whole) in [
+            (vec![again.clone(), again.clone(), done], Some(true)),
+            (vec![again.clone(), b"no turn".to_vec()], Some(false)),
+            (vec![again.clone(), again], None),
+        ] {
+            let turns = answers.len();
+            lane.slot_turns = answers.into();
+            let mut save = Box::pin(super::save_slots(
+                ENGINE,
+                "t".into(),
+                "s".into(),
+                Vec::new(),
+            ));
+            let mut came = None;
+            for _ in 0..turns {
+                assert!(came.is_none() && lane.ended.is_empty());
+                came = save.as_mut().now_or_never();
+                lane.take(&mut |_| Ok(()));
+            }
+            came = came.or_else(|| whole.and_then(|_| save.as_mut().now_or_never()));
+            assert_eq!(came.map(|saved| saved.is_ok()), whole);
+            drop(save);
+            lane.take(&mut |_| Ok(()));
+            assert_eq!(std::mem::take(&mut lane.ended).len(), 1, "{whole:?}");
+        }
     }
 }

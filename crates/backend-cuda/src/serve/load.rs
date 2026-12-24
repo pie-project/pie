@@ -3225,6 +3225,7 @@ impl Shell {
             weighed,
             device,
             accounting,
+            vocab: engine::ports::token_rows(&boot.trace),
             trace: boot.trace,
             compiled,
             regions,
@@ -3307,6 +3308,8 @@ impl Shell {
             golden_arm: Golden::Off,
             bodies: recording.bodies(),
             bodies_mem: 0,
+            #[cfg(feature = "test-pins")]
+            bodies_belt: boot.knobs.bodies_belt,
             bodies_record: None,
             bodies_from_record: false,
             arming_at_load: false,

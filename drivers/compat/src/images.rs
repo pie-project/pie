@@ -6,9 +6,16 @@
 //! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
 //! refused: nothing here repaints a region. Beyond the API's own fields a request
 //! may name the sampler's `seed` (0 by default; picture `i` is seeded
-//! `seed + i`), its `steps` and `guidance`, and `trace: true`, which returns
+//! `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the empty
+//! one by default) the sampler guides away from, and `trace: true`, which returns
 //! what the sampler handed the host. `response_format: "url"` is refused:
-//! nothing here hosts a file.
+//! nothing here hosts a file. `width` and `height` each stand in for their
+//! side of `size`, as on the clip route, a `size` saying otherwise refused.
+//! What asks for a picture this route does not draw is refused by name
+//! (`background: transparent`, `stream`, `partial_images`, a
+//! `output_compression` below 100, `input_fidelity: high`, and another
+//! API's `num_inference_steps` or `guidance_scale`); any other key it does
+//! not read passes, named in a log.
 
 use serde_json::{Map, Value, json};
 
@@ -24,6 +31,8 @@ pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
+    /// The text its pictures are guided away from, where named.
+    pub negative_prompt: Option<String>,
     pub n: u32,
     pub width: u32,
     pub height: u32,
@@ -35,6 +44,51 @@ pub struct ImageRequest {
     pub sized: bool,
     /// The pictures it edits, in order.
     pub references: Vec<Reference>,
+    /// The keys it names that nothing here reads (a log names them, never
+    /// their values, which may hold a user's text).
+    pub unread: Vec<String>,
+}
+
+/// The keys of a request the route reads, or passes as nothing to do
+/// (`user`, `moderation`); any other is unread, and logged by name.
+const KEYS: [&str; 24] = [
+    "model",
+    "prompt",
+    "negative_prompt",
+    "n",
+    "size",
+    "width",
+    "height",
+    "mask",
+    "images",
+    "response_format",
+    "output_format",
+    "guidance",
+    "trace",
+    "seed",
+    "steps",
+    "background",
+    "stream",
+    "partial_images",
+    "output_compression",
+    "input_fidelity",
+    "num_inference_steps",
+    "guidance_scale",
+    "user",
+    "moderation",
+];
+
+/// A 400 where `key` names a value other than what this route serves
+/// (`default`, which passes, as null does): `why` it is not served.
+fn only(body: &Map<String, Value>, key: &str, default: &Value, why: &str) -> Result<(), ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value == default => Ok(()),
+        Some(value) => Err(invalid(
+            format!("`{key}` {value} is not served: {why}"),
+            key,
+        )),
+    }
 }
 
 /// A picture a request edits.
@@ -84,7 +138,7 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
     if !(1..=MAX_IMAGES).contains(&n) {
         return Err(invalid(format!("`n` must be 1 to {MAX_IMAGES}"), "n"));
     }
-    let sized = !matches!(body.get("size"), None | Some(Value::Null))
+    let by_size = !matches!(body.get("size"), None | Some(Value::Null))
         && body.get("size").and_then(Value::as_str) != Some("auto");
     let (width, height) = match body.get("size") {
         None | Some(Value::Null) => DEFAULT_SIZE,
@@ -92,6 +146,77 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
             .ok_or_else(|| invalid(format!("`size` is `WIDTHxHEIGHT`, not `{s}`"), "size"))?,
         Some(_) => return Err(invalid("`size` must be a string", "size")),
     };
+    // `width` and `height` as the clip route reads them: each in place of
+    // its side of `size` (or of the default), never one `size` says
+    // otherwise of.
+    let sides = [("width", width), ("height", height)].map(|(key, of_size)| {
+        let side = uint(body, key)?;
+        match side {
+            Some(0) => Err(invalid(format!("`{key}` must be more than 0"), key)),
+            Some(side) if by_size && side != of_size => Err(invalid(
+                format!("`{key}` {side} says otherwise than `size` {width}x{height}"),
+                key,
+            )),
+            _ => Ok(side),
+        }
+    });
+    let [named_width, named_height] = sides;
+    let (named_width, named_height) = (named_width?, named_height?);
+    let sized = by_size || named_width.is_some() || named_height.is_some();
+    let (width, height) = (named_width.unwrap_or(width), named_height.unwrap_or(height));
+    for (alias, key) in [
+        ("num_inference_steps", "steps"),
+        ("guidance_scale", "guidance"),
+    ] {
+        if !matches!(body.get(alias), None | Some(Value::Null)) {
+            return Err(invalid(
+                format!("`{alias}` is not read here: name `{key}`"),
+                alias,
+            ));
+        }
+    }
+    only(
+        body,
+        "background",
+        &json!("auto"),
+        "a picture here is opaque",
+    )
+    .or_else(|_| {
+        only(
+            body,
+            "background",
+            &json!("opaque"),
+            "a picture here is opaque",
+        )
+    })?;
+    only(
+        body,
+        "stream",
+        &json!(false),
+        "a picture here is answered whole",
+    )?;
+    only(
+        body,
+        "partial_images",
+        &json!(0),
+        "a picture here is answered whole",
+    )?;
+    only(
+        body,
+        "output_compression",
+        &json!(100),
+        "a `png` is written whole, uncompressed by quality",
+    )?;
+    only(
+        body,
+        "input_fidelity",
+        &json!("low"),
+        "an edit here reads its pictures as references, at no fidelity of its own",
+    )?;
+    let unread = (body.keys())
+        .filter(|key| !KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
     if !matches!(body.get("mask"), None | Some(Value::Null)) {
         return Err(invalid(
             "a `mask` is not served: the pictures are references the prompt edits",
@@ -158,8 +283,19 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(invalid("`trace` must be a boolean", "trace")),
     };
+    let negative_prompt = match body.get("negative_prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(invalid(
+                "`negative_prompt` must be a string",
+                "negative_prompt",
+            ));
+        }
+    };
     Ok(ImageRequest {
         prompt,
+        negative_prompt,
         n,
         width,
         height,
@@ -169,11 +305,21 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         trace,
         sized,
         references,
+        unread,
     })
 }
 
 /// The form fields read as numbers, as a JSON body states them.
-const NUMBERS: [&str; 4] = ["n", "seed", "steps", "guidance"];
+const NUMBERS: [&str; 8] = [
+    "n",
+    "seed",
+    "steps",
+    "guidance",
+    "width",
+    "height",
+    "partial_images",
+    "output_compression",
+];
 
 /// An edit sent as `multipart/form-data` of `content_type`: its text fields
 /// read as [`parse`] reads a JSON body's (a number as a number, `trace` as a
@@ -206,7 +352,7 @@ pub fn parse_form<S: Source + ?Sized>(
                     _ if NUMBERS.contains(&name) => text
                         .parse::<serde_json::Number>()
                         .map_or_else(|_| Value::String(text.into()), Value::Number),
-                    "trace" => match text {
+                    "trace" | "stream" => match text {
                         "true" => Value::Bool(true),
                         "false" => Value::Bool(false),
                         other => Value::String(other.into()),
@@ -493,6 +639,87 @@ mod tests {
             param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
             "mask"
         );
+        assert_eq!(
+            param(json!({"prompt": "x", "negative_prompt": 1})),
+            "negative_prompt"
+        );
+    }
+
+    /// `width` and `height` stand in for their sides of `size` (or of the
+    /// default), never against it; the fields this route cannot serve are
+    /// refused by name where they ask for it, their defaults and null
+    /// passing; a key nothing reads is named as unread.
+    #[test]
+    fn the_fields_a_picture_is_drawn_by_are_read_or_refused_by_name() {
+        let req = |body: Value| parse(&body).unwrap();
+        let refused = |body: Value| parse(&body).unwrap_err().body["error"]["param"].clone();
+        let side = |body: Value| {
+            let req = req(body);
+            (req.width, req.height, req.sized)
+        };
+        assert_eq!(
+            side(json!({"prompt": "x", "width": 512})),
+            (512, 1024, true)
+        );
+        assert_eq!(
+            side(json!({"prompt": "x", "height": 512, "size": "auto"})),
+            (1024, 512, true)
+        );
+        assert_eq!(
+            side(json!({"prompt": "x", "size": "768x512", "width": 768, "height": 512})),
+            (768, 512, true)
+        );
+        assert_eq!(
+            refused(json!({"prompt": "x", "size": "768x512", "width": 512})),
+            "width"
+        );
+        assert_eq!(refused(json!({"prompt": "x", "height": 0})), "height");
+        assert_eq!(
+            refused(json!({"prompt": "x", "num_inference_steps": 4})),
+            "num_inference_steps"
+        );
+        assert_eq!(
+            refused(json!({"prompt": "x", "guidance_scale": 4.0})),
+            "guidance_scale"
+        );
+        for (key, served, not) in [
+            ("background", json!("opaque"), json!("transparent")),
+            ("background", json!("auto"), json!("transparent")),
+            ("stream", json!(false), json!(true)),
+            ("partial_images", json!(0), json!(2)),
+            ("output_compression", json!(100), json!(80)),
+            ("input_fidelity", json!("low"), json!("high")),
+        ] {
+            for passes in [served, Value::Null] {
+                assert!(parse(&json!({"prompt": "x", key: passes})).is_ok(), "{key}");
+            }
+            assert_eq!(refused(json!({"prompt": "x", key: not})), key);
+        }
+        let mut unread = req(json!({
+            "prompt": "x", "quality": "hd", "style": "vivid", "user": "u", "moderation": "low",
+            "seeds": 3
+        }))
+        .unread;
+        unread.sort();
+        assert_eq!(unread, ["quality", "seeds", "style"]);
+    }
+
+    /// A negative prompt is read as written, spaces and all; an empty one is
+    /// as none is to the sampler, which reads the empty prompt for both.
+    #[test]
+    fn a_negative_prompt_is_read_as_written() {
+        let negative = |body: Value| parse(&body).unwrap().negative_prompt;
+        assert_eq!(negative(json!({"prompt": "x"})), None);
+        assert_eq!(
+            negative(json!({"prompt": "x", "negative_prompt": null})),
+            None
+        );
+        for text in ["", "  ", "red"] {
+            assert_eq!(
+                negative(json!({"prompt": "x", "negative_prompt": text})),
+                Some(text.to_string())
+            );
+        }
     }
 
     #[test]

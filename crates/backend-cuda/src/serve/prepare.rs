@@ -510,6 +510,17 @@ impl Shell {
                     carried,
                 });
             }
+            // The ids its ports resolve on the host are embedded as they
+            // are: one past the token table would read another row.
+            if let (Some(vocab), Some(tokens)) = (self.vocab, envelope.tokens.as_deref())
+                && let Some(what) = engine::ports::out_of_range(tokens, vocab)
+            {
+                return Err(Fault::Untabled {
+                    instance: attached.instance,
+                    lanes: attached.lane..attached.lane.saturating_add(owned),
+                    what,
+                });
+            }
             if first + carried > lanes.len() {
                 return Err(Fault::program(
                     "serve::prepare",

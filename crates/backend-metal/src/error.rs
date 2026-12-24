@@ -100,6 +100,15 @@ pub enum Fault {
         owned: u32,
     },
 
+    /// The instance attached at `lane` states, in its `embed_tokens` port as
+    /// its ports resolve on the host, an id no row of the token table
+    /// answers: refused, never embedding another row.
+    Untabled {
+        lane: u32,
+        instance: u64,
+        what: String,
+    },
+
     /// The instance attached at `lane` reads an output's rows past what its
     /// lanes hold: refused, never launched into another request's rows.
     OutputRows {
@@ -247,6 +256,7 @@ impl Fault {
             | Self::Positions { lane, .. }
             | Self::MaskUnread { lane, .. }
             | Self::GeometryLanes { lane, .. }
+            | Self::Untabled { lane, .. }
             | Self::OutputRows { lane, .. }
             | Self::Adapterless { lane, .. }
             | Self::AdapterWord { lane, .. } => Some(*lane),
@@ -383,6 +393,15 @@ impl fmt::Display for Fault {
                  `embed_indptr` port describes {carried} lane(s) and its attachment owns \
                  {owned}; past them its ports would set another request's positions and kv \
                  slots"
+            ),
+            Self::Untabled {
+                lane,
+                instance,
+                what,
+            } => write!(
+                f,
+                "the instance {instance} attached at lane {lane}, in its `embed_tokens` port: \
+                 {what}"
             ),
             Self::OutputRows {
                 lane,

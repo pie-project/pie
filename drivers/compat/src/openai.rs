@@ -323,10 +323,16 @@ fn stop_sequences(stop: Option<Value>) -> Result<Vec<String>, ApiError> {
     match stop {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::String(s)) => Ok(vec![s]),
-        Some(Value::Array(items)) => Ok(items
+        Some(Value::Array(items)) => items
             .into_iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect()),
+            .map(|v| match v {
+                Value::String(s) => Ok(s),
+                other => Err(invalid(
+                    format!("each of `stop` must be a string, not {other}"),
+                    Some("stop"),
+                )),
+            })
+            .collect(),
         Some(_) => Err(invalid(
             "`stop` must be a string or an array of strings",
             Some("stop"),

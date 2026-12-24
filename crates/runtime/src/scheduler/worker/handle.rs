@@ -454,6 +454,15 @@ impl SchedulerHandle {
         let _ = self.send(SchedulerItem::Pool { op, response });
     }
 
+    /// The snapshot save or load `job` is asked for no more; nobody waits
+    /// for the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn end_slots(&self, job: u64) {
+        let (response, _receiver) = tokio::sync::oneshot::channel();
+        let op = HostKvOp::EndSlots(job);
+        let _ = self.send(SchedulerItem::HostKv { op, response });
+    }
+
     pub fn close_instance(&self, id: ::engine::InstanceId, pacing_wait_id: u64) -> Result<()> {
         self.send(SchedulerItem::CloseInstance { id, pacing_wait_id })
     }

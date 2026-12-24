@@ -15,8 +15,8 @@ use engine::program::{
 };
 use engine::wire::{
     ApplyResult, CohortId, ControlPlan, FrameAck, FramePacket, MeshDims, PageKind, PipelineRole,
-    ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation,
-    StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
+    ShardCoord, ShardEvent, ShardFacts, ShardGroupPlan, ShardLoadPlan, ShardMutation, ShareKept,
+    SlotsTurn, StageAssignment, StepControl, StepPacket, UnpinMode, WaveSlot,
 };
 use engine::{
     CapacitySink, CapacityUpdate, CompletionSink, EvictionSink, Prepared, ProgramCompile,
@@ -2083,18 +2083,20 @@ impl ShardGroup {
         }
     }
 
-    /// Keeps each shard's share of a snapshot's `slots` in its own store
-    /// in its space `space` ([`engine::wire::SnapshotSlots`]): what each answered,
-    /// shard by shard in id order.
+    /// A turn of keeping each shard's share of a snapshot's `slots` in its
+    /// own store in its space `space` ([`engine::wire::SnapshotSlots`]), the
+    /// job's `job`: done, what each answered, shard by shard in id order.
     pub fn save_slots(
         &mut self,
+        job: u64,
         space: &str,
         snapshot: &str,
         slots: &[(engine::wire::PageKind, Vec<u32>)],
-    ) -> Result<Vec<([u8; 32], u64, u64)>> {
-        let mut saved = Vec::with_capacity(self.shards.len());
+    ) -> Result<SlotsTurn<Vec<ShareKept>>> {
+        let (mut saved, mut waits) = (Vec::with_capacity(self.shards.len()), true);
         for (&shard, sh) in &self.shards {
             let m = ShardMutation::SaveSlots(engine::wire::SnapshotSlots {
+                job,
                 space: space.into(),
                 snapshot: snapshot.into(),
                 shard,
@@ -2106,6 +2108,7 @@ impl ShardGroup {
                     bytes,
                     fresh,
                 }) => saved.push((digest, bytes, fresh)),
+                Some(ApplyResult::SlotsPending { waits: this }) => waits &= this,
                 other => {
                     return Err(Error::Invalid(format!(
                         "unexpected SaveSlots result: {other:?}"
@@ -2113,19 +2116,24 @@ impl ShardGroup {
                 }
             }
         }
-        Ok(saved)
+        Ok(if saved.len() == self.shards.len() {
+            SlotsTurn::Done(saved)
+        } else {
+            SlotsTurn::Again { waits }
+        })
     }
 
-    /// Writes each shard's kept share of a snapshot into `slots`, shard
-    /// `k` (in id order) checked against `digests[k]`, what its save
+    /// A turn of writing each shard's kept share of a snapshot into `slots`,
+    /// shard `k` (in id order) checked against `digests[k]`, what its save
     /// answered. The same topology only: a share of another is refused.
     pub fn load_slots(
         &mut self,
+        job: u64,
         space: &str,
         snapshot: &str,
         slots: &[(engine::wire::PageKind, Vec<u32>)],
         digests: &[[u8; 32]],
-    ) -> Result<()> {
+    ) -> Result<SlotsTurn<()>> {
         if digests.len() != self.shards.len() {
             return Err(Error::Invalid(format!(
                 "a snapshot kept by {} shards, loaded on {}",
@@ -2133,9 +2141,11 @@ impl ShardGroup {
                 self.shards.len()
             )));
         }
+        let (mut done, mut waits) = (true, true);
         for ((&shard, sh), digest) in self.shards.iter().zip(digests) {
             let m = ShardMutation::LoadSlots {
                 slots: engine::wire::SnapshotSlots {
+                    job,
                     space: space.into(),
                     snapshot: snapshot.into(),
                     shard,
@@ -2143,7 +2153,23 @@ impl ShardGroup {
                 },
                 digest: *digest,
             };
-            sh.apply(vec![m])?;
+            if let Some(ApplyResult::SlotsPending { waits: this }) =
+                sh.apply(vec![m])?.results.into_iter().next()
+            {
+                (done, waits) = (false, waits && this);
+            }
+        }
+        Ok(if done {
+            SlotsTurn::Done(())
+        } else {
+            SlotsTurn::Again { waits }
+        })
+    }
+
+    /// The save or load `job` is asked for no more, on every shard.
+    pub fn end_slots(&mut self, job: u64) -> Result<()> {
+        for sh in self.shards.values() {
+            sh.apply(vec![ShardMutation::EndSlots { job }])?;
         }
         Ok(())
     }
