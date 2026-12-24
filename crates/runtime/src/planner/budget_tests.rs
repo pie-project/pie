@@ -1283,7 +1283,8 @@ async fn a_burst_granted_past_a_refused_segment_is_served() {
         for beat in 0u32.. {
             assert!(
                 beat < 900,
-                "refused at {refused}, free after {free_after}: {} wait for good; plan: {}",
+                "refused at {refused}, free after {free_after}, held {held}: {} wait for good; \
+                 plan: {}",
                 lanes.len(),
                 head_end(&planner)
             );

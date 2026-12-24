@@ -601,7 +601,7 @@ impl ResidencyPlanner {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let planner = Arc::clone(self);
             handle.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crate::rt::time::sleep(Duration::from_millis(10)).await;
                 planner.poke();
             });
         }
