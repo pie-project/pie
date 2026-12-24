@@ -11,21 +11,22 @@
 //! to the request's `dimensions` where the deployment names how ([`Cut`],
 //! its `args`).
 //!
-//! The model's readings are told apart by their lanes ([`look::Reading`]):
+//! The model's readings are told apart by their lanes ([`reading::Reading`]):
 //! texts and ids go to the one that reads tokens and writes `embeddings`, a
 //! picture (an `image_url` part) to the one whose only input is three
 //! channels of pixels and that writes `embeddings` ([`Reading::sees`]). A
 //! picture is decoded, resampled and cropped by the host as the model's
-//! `meta` states ([`look::Look`]), and its vector is its lane's row.
+//! `meta` states ([`compat::look::Look`]), and its vector is its lane's row.
 
-mod look;
+mod reading;
 
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
 use compat::image::Picture;
+use compat::look::Look;
 use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
 use inferlet::media;
-use look::{Look, Reading};
+use reading::Reading;
 use serde_json::Value;
 
 #[inferlet::driver]

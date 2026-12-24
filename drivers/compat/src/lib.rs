@@ -48,6 +48,7 @@ pub mod guide;
 pub mod image;
 pub mod images;
 pub mod incoming;
+pub mod look;
 pub mod models;
 pub mod multipart;
 mod openai;
