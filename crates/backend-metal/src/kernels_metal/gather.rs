@@ -355,6 +355,46 @@ pub fn split_qkv(
     )
 }
 
+/// A packed row of `heads[0]` queries and `heads[1]` keys, `widths[0]` wide,
+/// and as many values, `widths[1]` wide, cut into heads `head_dim` wide, each
+/// zero past its width.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_padded(
+    ctx: &Ctx<'_>,
+    packed: Tensor,
+    heads: [u32; 2],
+    widths: [u32; 2],
+    head_dim: u32,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.split_qkv_padded";
+    let entry = dtype_dispatch!(OP, packed.dtype, { Bf16 => "split_qkv_padded_bf16" });
+    debug_assert_eq!(
+        packed.width,
+        (heads[0] + heads[1]) * widths[0] + heads[1] * widths[1]
+    );
+    debug_assert!(widths[0] <= head_dim && widths[1] <= head_dim);
+    ctx.fire(
+        Fire::at("gather/split_qkv.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, (heads[0] + 2 * heads[1]) * head_dim, packed.rows)?,
+            [256, 1, 1],
+        )),
+        &[
+            packed.arg(),
+            q.arg_mut(),
+            k.arg_mut(),
+            v.arg_mut(),
+            heads[0].arg(),
+            heads[1].arg(),
+            widths[0].arg(),
+            widths[1].arg(),
+            head_dim.arg(),
+        ],
+    )
+}
+
 /// The fire [`split_rows`] launches for bf16 rows: what a load builds for
 /// a product whose split it lands at some row counts and copies at others
 /// (`linear::gemm::Out::Split`).

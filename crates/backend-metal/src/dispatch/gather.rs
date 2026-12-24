@@ -573,9 +573,24 @@ impl Run<'_> {
                     .collect::<crate::run::Ran<Vec<_>>>()?;
                 gather::concat_cols(self.ctx(), &xs, self.tensor(*y)?)
             }
-            Gather::SplitQkvPadded { .. } => Err(crate::kernels_metal::Error::Unsupported {
-                op: "gather.split_qkv_padded",
-            }),
+            Gather::SplitQkvPadded {
+                packed,
+                heads,
+                widths,
+                head_dim,
+                q,
+                k,
+                v,
+            } => gather::split_qkv_padded(
+                self.ctx(),
+                self.tensor(*packed)?,
+                *heads,
+                *widths,
+                *head_dim,
+                self.tensor(*q)?,
+                self.tensor(*k)?,
+                self.tensor(*v)?,
+            ),
             Gather::GridTaps {
                 positions,
                 grids,
