@@ -68,6 +68,101 @@ pub fn embed_ptq1_0(
     )
 }
 
+/// The ids a stored table of `rows` rows reads of a `vocab`-id table, as the
+/// decoding gathers take them: the whole table (its rows, no offset, no
+/// band), or a rank's band of whole rows (`rows` from the rank's offset),
+/// which lands zeros for the other bands' ids.
+fn vocab_band(
+    op: &'static str,
+    ctx: &Ctx,
+    vocab: u32,
+    rows: u32,
+) -> Result<(i32, i32, i32), Error> {
+    let vocab = nonzero(op, "the embedding table's row count", vocab)?;
+    let rows = nonzero(op, "the table's rows", rows)?;
+    if rows >= vocab {
+        return Ok((stated(op, vocab)?, 0, 0));
+    }
+    if !vocab.is_multiple_of(rows) {
+        return Err(refuse(
+            op,
+            format!("a {rows}-row band does not cut a {vocab}-id table into whole bands"),
+        ));
+    }
+    let offset = comm_rank(ctx, op)?.saturating_mul(rows);
+    Ok((stated(op, rows)?, stated(op, offset)?, stated(op, rows)?))
+}
+
+/// [`embed`] of an offset-binary table (`Dtype::I4g32`, `I8g32`: GGUF's
+/// Q4_0 and Q8_0 as they land), its codes beside one f16 gain a 32-weight
+/// group, each weight decoded as it lands.
+pub fn embed_offset_binary(
+    ctx: &Ctx,
+    ids: Tensor,
+    codes: Tensor,
+    gains: Tensor,
+    vocab: u32,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.embed";
+    let bits: u32 = match codes.dtype {
+        Dtype::I4g32 => 4,
+        Dtype::I8g32 => 8,
+        other => {
+            return Err(refuse(
+                OP,
+                format!("{other:?} codes are no offset-binary table"),
+            ));
+        }
+    };
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let hidden = nonzero(OP, "the embedded row's width", y.width)?;
+    let code_width = if bits == 4 { hidden / 2 } else { hidden };
+    if !hidden.is_multiple_of(32)
+        || codes.width != code_width
+        || gains.width != hidden / 32 * 2
+        || gains.rows != codes.rows
+    {
+        return Err(refuse(
+            OP,
+            format!(
+                "a {:?} table of {}-byte code rows and {}-byte gain rows does not land \
+                 {hidden}-wide rows of {vocab} ids",
+                codes.dtype, codes.width, gains.width
+            ),
+        ));
+    }
+    let (table_rows, offset, band) = vocab_band(OP, ctx, vocab, codes.rows)?;
+    let rows = nonzero(OP, "rows", y.rows)?;
+    let total = u64::from(rows) * u64::from(hidden);
+    let lanes = u32::try_from(total).map_err(|_| {
+        refuse(
+            OP,
+            format!("{total} elements do not fit a 32-bit launch extent"),
+        )
+    })?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(
+            FILE,
+            &format!("::pie::gather::embed_offset_binary<{bits}>"),
+        ))
+        .apply(Launch::flat(lanes, BLOCK)),
+        &[
+            ids.arg(),
+            codes.arg(),
+            gains.arg(),
+            y.arg(),
+            stated(OP, rows)?.arg(),
+            stated(OP, hidden)?.arg(),
+            table_rows.arg(),
+            offset.arg(),
+            band.arg(),
+            ctx.stage(),
+        ],
+    )
+}
+
 /// [`embed`] over a table whose row blocks lie where `rows` says (the weight
 /// cache's: a block in a pool slot, or in the mapped host copy), each read a
 /// plain load. A null row table is the contiguous `table`.
@@ -701,6 +796,120 @@ mod tests {
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 84), Some(64));
         assert_eq!(affine_band_group(262_144, 100_000, 5376, 84), None);
         assert_eq!(affine_band_group(262_144, 131_072, 5376, 0), None);
+    }
+
+    /// A Q4_0 or Q8_0 table landed as the import lands it (offset-binary
+    /// codes under f16 gains) gathers each row as the checkpoint's decode of
+    /// its GGUF blocks reads them, each weight rounded once to bf16.
+    #[cfg(all(feature = "cuda", feature = "device"))]
+    #[test]
+    fn a_q4_0_or_q8_0_table_s_rows_land_as_their_blocks_decode() {
+        use crate::device::{Buffer, Context};
+        use crate::kernels_cuda::tensor::Tensor;
+        use checkpoint::codec::gguf_split::{GROUP, Q4_0_BYTES, Q8_0_BYTES, q4_0, q8_0};
+        use checkpoint::executor::walk::decode_gguf_block_into;
+        use checkpoint::types::QuantScheme;
+        use dtype::Dtype;
+
+        if !crate::device::present() {
+            return;
+        }
+        let dev = Context::bind(0, None).expect("cuda device 0");
+        const VOCAB: usize = 5;
+        const HIDDEN: usize = 128;
+        const GROUPS: usize = HIDDEN / GROUP;
+        let ids_host: [i32; 4] = [4, 1, 7, 4];
+        let mut ids_buf = Buffer::zeroed(ids_host.len() * 4).unwrap();
+        let ids_bytes: Vec<u8> = ids_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ids_buf.write(0, &ids_bytes).unwrap();
+        let ids = Tensor::new(ids_buf.ptr(), ids_host.len() as u32, 1, Dtype::I32);
+        let mut state = 0x2545_f491_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        type Land = fn(&[u8], &mut [u8], &mut [[u8; 2]]);
+        let kinds: [(Dtype, QuantScheme, usize, usize, Land); 2] = [
+            (
+                Dtype::I4g32,
+                QuantScheme::GgufQ4_0,
+                Q4_0_BYTES,
+                GROUP / 2,
+                q4_0,
+            ),
+            (Dtype::I8g32, QuantScheme::GgufQ8_0, Q8_0_BYTES, GROUP, q8_0),
+        ];
+        for (dtype, scheme, block_bytes, code_bytes, land) in kinds {
+            let mut blocks = vec![0u8; VOCAB * GROUPS * block_bytes];
+            for b in &mut blocks {
+                *b = next() as u8;
+            }
+            for block in blocks.chunks_mut(block_bytes) {
+                let d = (f32::from(next() as u16 % 2000) - 1000.0) * 1e-5;
+                block[..2].copy_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            }
+            let mut codes = vec![0u8; VOCAB * GROUPS * code_bytes];
+            let mut gains = [[0u8; 2]; VOCAB * GROUPS];
+            for (g, block) in blocks.chunks(block_bytes).enumerate() {
+                land(
+                    block,
+                    &mut codes[g * code_bytes..(g + 1) * code_bytes],
+                    &mut gains[g..=g],
+                );
+            }
+            let gains: Vec<u8> = gains.concat();
+            let mut codes_buf = Buffer::zeroed(codes.len()).unwrap();
+            codes_buf.write(0, &codes).unwrap();
+            let mut gains_buf = Buffer::zeroed(gains.len()).unwrap();
+            gains_buf.write(0, &gains).unwrap();
+            let y_buf = Buffer::zeroed(ids_host.len() * HIDDEN * 2).unwrap();
+            let codes_t = Tensor::new(
+                codes_buf.ptr(),
+                VOCAB as u32,
+                (GROUPS * code_bytes) as u32,
+                dtype,
+            );
+            let gains_t = Tensor::new(
+                gains_buf.ptr(),
+                VOCAB as u32,
+                (GROUPS * 2) as u32,
+                Dtype::F16,
+            );
+            let mut y = Tensor::new(
+                y_buf.ptr(),
+                ids_host.len() as u32,
+                HIDDEN as u32,
+                Dtype::Bf16,
+            );
+            super::embed_offset_binary(dev.ctx(), ids, codes_t, gains_t, VOCAB as u32, &mut y)
+                .unwrap_or_else(|e| panic!("{dtype:?} gather: {e}"));
+            dev.synchronize().expect("sync");
+            let mut got = vec![0u8; ids_host.len() * HIDDEN * 2];
+            y_buf.read(0, &mut got).unwrap();
+            for (r, &id) in ids_host.iter().enumerate() {
+                let row = if (0..VOCAB as i32).contains(&id) {
+                    id as usize
+                } else {
+                    0
+                };
+                let mut values = vec![0f32; HIDDEN];
+                for (g, out) in values.chunks_mut(GROUP).enumerate() {
+                    let at = (row * GROUPS + g) * block_bytes;
+                    decode_gguf_block_into(scheme, &blocks[at..at + block_bytes], out);
+                }
+                for (e, v) in values.iter().enumerate() {
+                    let at = (r * HIDDEN + e) * 2;
+                    let landed = half::bf16::from_le_bytes([got[at], got[at + 1]]);
+                    assert_eq!(
+                        landed.to_bits(),
+                        half::bf16::from_f32(*v).to_bits(),
+                        "{dtype:?}: row {r} (id {id}) weight {e} lands {landed}, its block decodes {v}"
+                    );
+                }
+            }
+        }
     }
 
     /// `embed_concat_mxfp8` through scattered per-block row tables matches the

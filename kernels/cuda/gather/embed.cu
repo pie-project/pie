@@ -83,6 +83,53 @@ __global__ void embed_ptq1_0(
     y[static_cast<long long>(plane_row) * hidden + g * 128 + e] = Elem<bf16>::from_f32(trit * d);
 }
 
+// A little-endian f16 of a block's bytes, widened.
+__device__ __forceinline__ float kq_f16(const u8* at) {
+    const u32 bits = static_cast<u32>(at[0]) | (static_cast<u32>(at[1]) << 8);
+    return f16_to_f32(f16{static_cast<u16>(bits)});
+}
+
+// An offset-binary table's rows (`Dtype::I4g32`, `I8g32`: GGUF's Q4_0 and
+// Q8_0 as they land, codes `q + 8` or `q + 128` a 32-weight group under its
+// f16 gain), each weight `gain · (code - midpoint)` as it lands, as
+// `dequantize_row_q4_0` and `_q8_0` decode it. A thread a weight.
+template <int kBits>
+__global__ void embed_offset_binary(
+    const i32* __restrict__ token_ids,
+    const u8* __restrict__ codes,
+    const u8* __restrict__ gains,
+    bf16* __restrict__ y,
+    int rows, int hidden, int vocab, int offset, int band,
+    const u32* __restrict__ win)
+{
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long long>(rows) * hidden) return;
+    const int n = static_cast<int>(i / hidden);
+    const int w = static_cast<int>(i % hidden);
+    if (win != nullptr && n >= static_cast<int>(win[0])) return;
+    const int plane_row = win != nullptr ? n + static_cast<int>(win[1]) : n;
+
+    // A vocab band (`band` rows from id `offset`, a rank's share of a table
+    // cut across cards) lands zeros for the ids of the others' bands; their
+    // sum over the ranks is the row.
+    const i32 id = token_ids[plane_row] - offset;
+    if (band > 0 && (id < 0 || id >= band)) {
+        y[static_cast<long long>(plane_row) * hidden + w] = Elem<bf16>::from_f32(0.f);
+        return;
+    }
+    const long long tid = (id >= 0 && id < vocab) ? id : 0;
+    int code;
+    if constexpr (kBits == 4) {
+        const u8 byte = codes[tid * (hidden / 2) + w / 2];
+        code = ((w & 1) ? (byte >> 4) : (byte & 0x0F)) - 8;
+    } else {
+        code = static_cast<int>(codes[tid * hidden + w]) - 128;
+    }
+    const float gain = kq_f16(gains + 2 * (tid * (hidden / 32) + w / 32));
+    y[static_cast<long long>(plane_row) * hidden + w] =
+        Elem<bf16>::from_f32(__fmul_rn(static_cast<float>(code), gain));
+}
+
 template <class T>
 __global__ void embed_vocab_shard(
     const i32* __restrict__ token_ids,

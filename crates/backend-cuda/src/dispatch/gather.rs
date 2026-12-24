@@ -338,6 +338,22 @@ impl Run<'_> {
                             .to_string(),
                     })
                 }
+                // GGUF's Q4_0 and Q8_0 tables as they land: offset-binary codes
+                // under f16 gains, no bias plane. Not routed on rocm, where the
+                // kernel has never run (its load refuses such a table).
+                #[cfg(not(feature = "rocm"))]
+                Some((codes, scales, None))
+                    if matches!(codes.dtype, poem_ir::Dtype::I4g32 | poem_ir::Dtype::I8g32) =>
+                {
+                    crate::kernels_cuda::gather::embed_offset_binary(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        codes,
+                        scales,
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
                 #[cfg(not(feature = "rocm"))]
                 Some((codes, scales, biases)) => {
                     let yt = self.tensor(*y);
