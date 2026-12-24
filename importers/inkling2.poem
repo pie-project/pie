@@ -4,7 +4,7 @@
 # of its field in the model's state.
 
 load("../models/inkling2.poem", "config")
-load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "recip", "notes_leaf", "told")
+load("./lib/codec.poem", "cut_rows", "cuts_experts", "exponents", "flattened", "land", "packed_bank", "packed_codes", "recip", "notes_leaf", "told")
 
 # Which layers attend in full, and which the loop runs, as the program
 # lays them out.
@@ -75,6 +75,22 @@ def experts_widened(reads, name, count, factor, cut, rows = None):
         ])
     return out(at + ".bf16")
 
+# The same bank landed packed as `w`; with `rows`, its rows in that order.
+def experts_packed(reads, w, name, count, cut, rows = None):
+    kept = lambda expr: cut_rows(expr, name, count, cut)
+    picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
+    nvfp4 = has(name + "_amax")
+    held = packed_codes(w, nvfp4)
+    if not nvfp4:
+        packed_bank(reads, w, picked(src(name)), picked(exponents(name)))
+        return
+    F32 = raw(dtype.f32)
+    dims = shape(name)
+    den = recip(reads, name + ".denominator", src(name + "_outer_scale_denominator").transmute([1, 1], F32), [1, 1])
+    reads.push(tensor(name + ".gain", kept(src(name + "_amax")).transmute([count, 1], F32).scale_by(den), F32, shape = [count, 1], internal = True))
+    codes = src(name).transmute([dims[0], dims[1], 2 * dims[2]], held)
+    packed_bank(reads, w, picked(codes), picked(src(name + "_scale")), gain = out(name + ".gain"))
+
 # `experts_widened` of mlx_lm's renaming of the same bank (`stem` its
 # `.weight`, `.scales` and, NVFP4, `.global_scale`): the release's bytes
 # viewed as u32 words, its block scales as raw bytes beside them, and in
@@ -123,45 +139,24 @@ def mlx_experts_widened(reads, stem, count, factor, cut, rows = None):
     return out(at + ".bf16")
 
 # mlx_lm's renaming of a bank (`stem` its `.weight`, `.scales` and, NVFP4,
-# `.global_scale`) landed as the packed bank `w`, the first `count` experts,
-# its codes and block scales byte for byte; with `rows`, its rows in that
-# order. NVFP4: e2m1 codes two a byte under an e4m3 scale a 16 and the
-# expert's gain, mlx's `global_scale` over `6 * 448` (the release's `amax`
-# over its denominator), landed once a row. MXFP8: e4m3 codes under an e8m0
-# exponent a 32. The format is the layer's, so the checkpoint has to store
-# that one.
+# `.global_scale`) landed packed as `w`, the first `count` experts; with
+# `rows`, its rows in that order. An NVFP4 expert's gain is mlx's
+# `global_scale` over `6 * 448` (the release's `amax` over its denominator).
 def mlx_experts_packed(reads, w, stem, count, cut, rows = None):
     name = stem + ".weight"
     dims = shape(name)
     kept = lambda expr: cut_rows(expr, name, count, cut)
     picked = lambda expr: kept(expr) if rows == None else kept(expr).gather(1, rows)
-    F32 = raw(dtype.f32)
     held = shape(stem + ".scales")
     nvfp4 = has(stem + ".global_scale")
-    if (w.dtype == dtype.nvfp4) != nvfp4:
-        fail("`{}` is declared {}, and the checkpoint stores `{}` as {}".format(w.name, w.dtype, stem, "NVFP4 (it has a `global_scale`)" if nvfp4 else "MXFP8 (it has no `global_scale`)"))
     if stored(name) != raw(dtype.u32) or stored(stem + ".scales") != raw(dtype.u8):
         fail("`{}`: mlx_lm stores a packed bank's codes as u32 words and its scales as bytes, and these are {} and {}".format(stem, stored(name), stored(stem + ".scales")))
     # The codes as the words hold them: eight e2m1 codes or four e4m3 ones a
     # word, the lower first.
-    per_word = 8 if nvfp4 else 4
-    whole = [dims[0], dims[1], per_word * dims[2]]
-    if nvfp4:
-        reads.extend([
-            tensor(w.name, picked(src(name).transmute(whole, grouped(w))), grouped(w)),
-            tensor(scales_name(w.name), picked(src(stem + ".scales").transmute(held, raw(dtype.e4m3))), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
-            # Each row's gain read from its expert's, as the widened bank's is.
-            tensor(global_scales_name(w.name), kept(src(stem + ".global_scale")).transmute([count, 1], F32).gather(1, [0] * w.shape[1]).scale(1.0 / (6.0 * 448.0)), F32, shape = [count, w.shape[1]], tensor_scaling = w),
-            # The release quantizes no activation and states no input scale;
-            # the bank's plane for one holds the unit scale, which nothing
-            # here reads (this deployment multiplies activations as they are).
-            tensor(input_scales_name(w.name), fill(0.0, [count], F32).bias(1.0), F32, shape = [count]),
-        ])
-    else:
-        reads.extend([
-            tensor(w.name, picked(src(name).transmute(whole, raw(dtype.e4m3))), raw(dtype.e4m3), shape = list(w.shape)),
-            tensor(scales_name(w.name), picked(src(stem + ".scales").transmute(held, raw(dtype.e8m0))), raw(dtype.e8m0), shape = [count, w.shape[1], w.shape[2] // 32]),
-        ])
+    codes = src(name).transmute([dims[0], dims[1], (8 if nvfp4 else 4) * dims[2]], packed_codes(w, nvfp4))
+    scales = src(stem + ".scales").transmute(held, raw(dtype.e4m3 if nvfp4 else dtype.e8m0))
+    gain = kept(src(stem + ".global_scale")).transmute([count, 1], raw(dtype.f32)).scale(1.0 / (6.0 * 448.0)) if nvfp4 else None
+    packed_bank(reads, w, picked(codes), picked(scales), gain = gain)
 
 # Neutrino 2's coding of the same weights (Fermion Research's
 # `neutrino-2-mac.weights`, under two bits a weight), what its file does not
@@ -358,7 +353,7 @@ def side_name(leaf):
 # How an Inkling 2 checkpoint is laid out: the release's own, the language
 # model under `model.llm.`; its experts' gate and up projections
 # interleaved row by row, NVFP4 on the first layers and MXFP8 on the last,
-# dequantized to bf16 here; its loop's message queries stored as two
+# dequantized to bf16 here or kept `packed`; its loop's message queries stored as two
 # tables. Or mlx_lm's renaming of it (mlx-community's 4-bit release),
 # transformers' names under `model.language_model.`, its projections,
 # embedding and head 4-bit in 64-wide groups, its experts the release's
@@ -552,8 +547,6 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         bias = pick("mlp.gate.bias", "mlp.gate.e_score_correction_bias")
         expr(f.bias, n(bias), lambda: first(bias))
         stems = [n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")] if mlx else [n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")]
-        if packed and not mlx:
-            fail("`{}`: packed experts are read from mlx_lm's renaming of the release (its codes as words, its NVFP4 gain an expert as `global_scale`), and this checkpoint is the release's own".format(f.gate_up.name))
         if probing:
             # Kept packed, in the layer's format; else, whatever codes the
             # release keeps them in, widened.
@@ -565,8 +558,9 @@ def read_hf(b, m, c, mlx, packed, cut, coded = False):
         # first, then the odd.
         apart = [2 * i for i in range(c.moe_inter)] + [2 * i + 1 for i in range(c.moe_inter)]
         if packed:
-            mlx_experts_packed(b, f.gate_up, stems[0], n_experts, cut, apart)
-            mlx_experts_packed(b, f.down, stems[1], n_experts, cut)
+            landed = mlx_experts_packed if mlx else experts_packed
+            landed(b, f.gate_up, stems[0], n_experts, cut, apart)
+            landed(b, f.down, stems[1], n_experts, cut)
             continue
         widened = mlx_experts_widened if mlx else experts_widened
         gate_up = widened(b, stems[0], n_experts, 1.0, cut, apart)

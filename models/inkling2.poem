@@ -233,7 +233,8 @@ def decoder_layer(c, l, packed, route_scale):
     return module(s, forward)
 
 # A packed bank's format, the layer's: NVFP4 before `c.mx_from`, MXFP8
-# from it on.
+# from it on. The release quantizes these experts' activations likewise; here
+# they stay bf16.
 def packed_experts(c, l):
     return dtype.nvfp4 if l < c.mx_from else dtype.mxfp8
 
