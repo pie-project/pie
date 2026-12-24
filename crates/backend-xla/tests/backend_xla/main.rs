@@ -2,6 +2,7 @@
 
 mod a_batched_decode_answers_what_each_lane_answers_alone;
 mod a_beam_step_matches_the_host_replay;
+mod a_binary_lowers_a_grouped_and_a_vector_operand;
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_guest_reading_no_plane_is_refused_at_registration;
 mod a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes;

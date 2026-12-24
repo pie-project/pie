@@ -162,41 +162,31 @@ impl Run<'_> {
                     poem_ir::Dtype::U32 => Elem::U32,
                     _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
                 };
-                let bcast = |f: &mut crate::lower::stablehlo::hlo::Func,
-                             v: crate::lower::stablehlo::hlo::Val|
-                 -> Result<
-                    crate::lower::stablehlo::hlo::Val,
-                    crate::lower::stablehlo::Error,
-                > {
-                    let v = f.convert(v, Elem::F32);
-                    let d = f.dims(v).to_vec();
-                    if d == [rows, width] {
-                        Ok(v)
-                    } else if d == [rows, 1] {
-                        let s = f.reshape(v, &[rows])?;
-                        f.broadcast(s, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [rows] {
-                        f.broadcast(v, &[rows, width], &[0]).map_err(Into::into)
-                    } else if d == [width] {
-                        f.broadcast(v, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1, width] {
-                        let s = f.reshape(v, &[width])?;
-                        f.broadcast(s, &[rows, width], &[1]).map_err(Into::into)
-                    } else if d == [1] || d == [1, 1] {
-                        let s = f.reshape(v, &[])?;
-                        f.splat(s, &[rows, width]).map_err(Into::into)
-                    } else if d.len() == 2 && d[0] == rows && d[1] > 0 && width % d[1] == 0 {
-                        let g = d[1];
-                        let rep = width / g;
-                        let r = f.reshape(v, &[rows, g, 1])?;
-                        let b = f.broadcast(r, &[rows, g, rep], &[0, 1])?;
-                        f.reshape(b, &[rows, width]).map_err(Into::into)
-                    } else {
-                        Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
-                    }
+                // An operand declared `[n]` runs along the columns: told by
+                // its declaration, not by its handle (`elemwise::spread`).
+                let along_columns = |v: ValueId| match &self.values()[v.0 as usize].ty {
+                    poem_ir::Ty::Tensor { shape, .. } => match shape.as_slice() {
+                        [poem_ir::Dim::Const(n)] => i64::try_from(*n).ok(),
+                        _ => None,
+                    },
+                    poem_ir::Ty::Struct(_) => None,
                 };
-                let a = bcast(l.f(), x_v)?;
-                let b = bcast(l.f(), y_v)?;
+                let a = elemwise::spread::spread(
+                    l.f(),
+                    x_v,
+                    rows,
+                    width,
+                    along_columns(*x),
+                    op.name(),
+                )?;
+                let b = elemwise::spread::spread(
+                    l.f(),
+                    y_v,
+                    rows,
+                    width,
+                    along_columns(*y),
+                    op.name(),
+                )?;
                 let res = match binary {
                     poem_ir::BinaryOp::Add => l.f().add(a, b)?,
                     poem_ir::BinaryOp::Sub => l.f().sub(a, b)?,
