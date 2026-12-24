@@ -79,7 +79,15 @@ def dpt_neck_and_head(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        packed = arm.input("features", dtype.bf16, "voxel", 4 * h)
+        # the patches of the square its meta resizes to, past which a freer
+        # aspect ratio's picture carries more
+        packed = arm.input(
+            "features",
+            dtype.bf16,
+            "voxel",
+            4 * h,
+            rows = made_for((c.image_size // c.patch) * (c.image_size // c.patch)),
+        )
         f0, f1, f2, f3 = ops.gather.split_cols(packed, [h, h, h, h])
 
         r0, g0 = s.resize0(s.reassemble_proj[0](f0, grid, shape1)[0], grid)
@@ -123,7 +131,14 @@ def patch_stem(c):
         # square, resized bicubically to the picture's patch grid as the
         # release interpolates it (at the table's own grid, its own rows).
         tgrid = arm.token_grid([1, c.patch, c.patch])
-        x = arm.input("pixels", dtype.bf16, "voxel", 3)
+        # the square its meta resizes to; a freer aspect ratio carries more
+        x = arm.input(
+            "pixels",
+            dtype.bf16,
+            "voxel",
+            3,
+            rows = made_for(c.image_size * c.image_size),
+        )
         v, vgrid = s.proj(x, arm.grid(), shape_p)
         y = ops.conv.patchify(v, vgrid, [1, 1, 1], tgrid)
         cells = ops.conv.cells(tgrid, arm.positions(), 0)
