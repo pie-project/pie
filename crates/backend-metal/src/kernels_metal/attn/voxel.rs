@@ -41,8 +41,10 @@ pub fn attention(
     y: Tensor,
     base: u32,
 ) -> Result<(), Error> {
+    // An f16 head is at most as wide as its one stamped point.
+    let half = y.dtype == Dtype::F16 && y.width <= 512;
     for t in [q, k, v, y] {
-        if t.dtype != Dtype::Bf16 {
+        if t.dtype != if half { Dtype::F16 } else { Dtype::Bf16 } {
             return Err(Error::DtypeUnsupported {
                 op: OP,
                 dtype: t.dtype,
@@ -77,7 +79,7 @@ pub fn attention(
     if q.rows == 0 {
         return Ok(());
     }
-    if let Some(split) = super::ragged::nax_split(tuning, channels) {
+    if let Some(split) = super::ragged::nax_split(tuning, channels).filter(|_| !half) {
         let symbol = crate::kernels_metal::linear::qmm::symbol;
         let entry = symbol(&format!("voxel_nax_c{channels}"));
         let point = symbol(&format!(
@@ -103,7 +105,11 @@ pub fn attention(
             ],
         );
     }
-    let entry = stamp(channels)?;
+    let entry = if half {
+        "voxel_attention_float16_c_512"
+    } else {
+        stamp(channels)?
+    };
     ctx.fire(
         Fire::at(FILE, entry).apply(Grid::of([q.rows * THREADS, 1, 1], [THREADS, 1, 1])),
         &[

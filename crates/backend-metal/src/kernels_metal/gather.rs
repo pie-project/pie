@@ -59,6 +59,7 @@ pub fn embed_tabled(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, {
         Bf16 => "embed_bfloat16",
+        F16 => "embed_bfloat16",
         F32 => "embed_float32",
     });
     nonzero(OP, "the row count this embedding table states", vocab)?;
@@ -206,6 +207,7 @@ pub fn embed_concat(
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
     let entry = dtype_dispatch!(OP, table.dtype, {
         Bf16 => "embed_concat_bfloat16",
+        F16 => "embed_concat_bfloat16",
         F32 => "embed_concat_float32",
     });
     nonzero(OP, "the row count this embedding table states", vocab)?;
@@ -454,6 +456,7 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     const OP: &str = "gather.concat_cols";
     let entry = dtype_dispatch!(OP, y.dtype, {
         Bf16 => "place_cols_bfloat16",
+        F16 => "place_cols_bfloat16",
         F32 => "place_cols_float32",
         I32 => "place_cols_int32",
     });
@@ -693,6 +696,7 @@ pub fn gather_rows(ctx: &Ctx<'_>, wide: Tensor, index: Tensor, tight: Tensor) ->
     const OP: &str = "gather.rows";
     let entry = dtype_dispatch!(OP, tight.dtype, {
         Bf16 => "row_gather_bfloat16",
+        F16 => "row_gather_bfloat16",
         F32 => "row_gather_float32",
         I32 => "row_gather_int32",
     });
@@ -708,6 +712,7 @@ pub fn scatter_rows(
     const OP: &str = "gather.scatter_rows";
     let entry = dtype_dispatch!(OP, tight.dtype, {
         Bf16 => "row_scatter_bfloat16",
+        F16 => "row_scatter_bfloat16",
         F32 => "row_scatter_float32",
     });
     move_rows(ctx, OP, entry, wide, tight, index, [tight, wide])
@@ -771,6 +776,7 @@ pub fn pack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<()
     const OP: &str = "gather.pack_rows";
     let entry = dtype_dispatch!(OP, o.dtype, {
         Bf16 => "row_gather_bfloat16",
+        F16 => "row_gather_bfloat16",
         F32 => "row_gather_float32",
     });
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], o.rows)
@@ -780,6 +786,7 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     const OP: &str = "gather.unpack_rows";
     let entry = dtype_dispatch!(OP, x.dtype, {
         Bf16 => "row_scatter_bfloat16",
+        F16 => "row_scatter_bfloat16",
         F32 => "row_scatter_float32",
     });
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
@@ -1207,11 +1214,11 @@ mod tests {
         let probe = Probe::default();
         let why = gather_rows(
             &probe,
-            Tensor::new(1, 64, 8, Dtype::F16),
+            Tensor::new(1, 64, 8, Dtype::U8),
             map(8),
-            Tensor::new(2, 8, 8, Dtype::F16),
+            Tensor::new(2, 8, 8, Dtype::U8),
         )
-        .expect_err("this plane stamps the row copy for bf16 and f32");
+        .expect_err("this plane stamps the row copy for elements of 16 and 32 bits");
         assert!(matches!(why, Error::DtypeUnsupported { .. }), "{why}");
     }
 
