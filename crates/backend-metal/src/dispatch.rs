@@ -12,51 +12,66 @@ mod rs;
 mod sampling;
 mod ssm;
 
+use std::collections::BTreeSet;
+
 use poem_exec::{Dispatch as _, KernelError};
-use poem_ir::{Def, Dim, Operands as _, Trace, Ty};
+use poem_ir::{Def, Dim, Guard, Request, Trace, Ty};
 
 use crate::device::{Context, Handles, handles::NIL};
-use crate::error::Result;
+use crate::error::{Fault, Result};
 use crate::kernels_metal::Tensor;
 use crate::run::{FireBindings, Readers, Run, SlotTable, WeightRow, WeightTable};
 use crate::scratch::Scratch;
 use crate::window::Windows;
 
-/// An op of a trace no kernel here runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Unserved {
-    /// The first of them, as its dispatch refuses it.
-    pub why: KernelError,
-    /// Whether some request reaches an output past none of them: the load
-    /// serves those, and a request that reaches one fails by its name.
-    pub some_served: bool,
-}
-
-/// What of `trace` no kernel here runs: known at load, before a weight is
-/// read.
-pub(crate) fn unserved(device: &Context, trace: &Trace) -> Result<Option<Unserved>> {
-    let past = without_a_kernel(device, trace)?;
-    let Some((_, why)) = past.first() else {
-        return Ok(None);
+/// Refuses `trace` where a request can reach an op no kernel here runs,
+/// before a weight is read: the readings that do, and what each lacks.
+pub(crate) fn admit(device: &Context, trace: &Trace) -> Result<()> {
+    let mut lacks: Vec<(&Guard, String)> = Vec::new();
+    for (at, why) in without_a_kernel(device, trace)? {
+        let lack = (&trace.nodes[at].guard, why.to_string());
+        if !lacks.contains(&lack) {
+            lacks.push(lack);
+        }
+    }
+    if lacks.is_empty() {
+        return Ok(());
+    }
+    let requests = trace.facts.requests();
+    let of = |requests: &mut dyn Iterator<Item = Request>| -> BTreeSet<&str> {
+        let words: BTreeSet<u64> = requests.map(|r| trace.facts.word(&r)).collect();
+        (lacks.iter())
+            .filter(|(guard, _)| words.iter().any(|&word| guard.holds(word)))
+            .map(|(_, why)| why.as_str())
+            .collect()
     };
-    let mut landed = Vec::new();
-    let mut lands_output = |node: &poem_ir::Node| {
-        landed.clear();
-        node.op.outputs(&mut landed);
-        (trace.outputs.iter()).any(|output| landed.contains(&output.value))
-    };
-    let outputs: Vec<_> = trace.nodes.iter().filter(|n| lands_output(n)).collect();
-    // A trace whose readings do not resolve is refused by the compiler.
-    let classes = poem_ir::resolve_classes(trace).map_or(Vec::new(), |table| table.classes);
-    let some_served = (classes.iter().flat_map(|class| &class.words)).any(|&word| {
-        outputs.iter().any(|node| node.guard.holds(word))
-            && !past
-                .iter()
-                .any(|(at, _)| trace.nodes[*at].guard.holds(word))
-    });
-    Ok(Some(Unserved {
-        why: why.clone(),
-        some_served,
+    let list = |lacks: BTreeSet<&str>| lacks.into_iter().collect::<Vec<_>>().join(", ");
+    let all = of(&mut requests.iter().cloned());
+    if all.is_empty() {
+        return Ok(());
+    }
+    // A switch some of whose values reach none of them tells the readings
+    // apart; one all of whose values do says nothing.
+    let mut named = Vec::new();
+    for switch in &trace.facts.switches {
+        let lacking: Vec<(&String, BTreeSet<&str>)> = (switch.values.iter())
+            .map(|value| {
+                let mut chosen = (requests.iter()).map(|r| r.clone().switched(&switch.name, value));
+                (value, of(&mut chosen))
+            })
+            .filter(|(_, lacks)| !lacks.is_empty())
+            .collect();
+        if lacking.len() < switch.values.len() {
+            named.extend(
+                (lacking.into_iter())
+                    .map(|(value, lacks)| format!("{} `{value}`: {}", switch.name, list(lacks))),
+            );
+        }
+    }
+    Err(Fault::Unserved(if named.is_empty() {
+        list(all)
+    } else {
+        named.join("; ")
     }))
 }
 
@@ -145,23 +160,21 @@ impl crate::kernels_metal::Encode for Unfired {
 mod tests {
     use poem_ir::Operands as _;
 
-    /// A model that answers nothing without an op no kernel here runs is
-    /// told from one some of whose readings need none, and from one with no
-    /// such op.
+    /// A model one of whose readings needs an op no kernel here runs is
+    /// refused by that reading's name and the op's; one with no such op is
+    /// not.
     #[test]
     fn a_load_names_the_op_it_cannot_run() {
         let Ok(device) = crate::device::Context::bind() else {
             eprintln!("not asked: no Metal device");
             return;
         };
-        let unserved = |name: &str| {
+        let refused = |trace: &poem_ir::Trace| super::admit(&device, trace).err();
+        for name in ["deepseek3-bf16-kv-bf16", "wan2-bf16-kv-bf16"] {
             let model = poem_compiler::catalog::parse(name).expect("the catalog holds it");
-            super::unserved(&device, &model.trace(poem_ir::Platform::Metal))
-                .expect("the arms answer")
-                .map(|found| (found.why, found.some_served))
-        };
-        assert_eq!(unserved("deepseek3-bf16-kv-bf16"), None);
-        assert_eq!(unserved("wan2-bf16-kv-bf16"), None);
+            let refused = refused(&model.trace(poem_ir::Platform::Metal));
+            assert!(refused.is_none(), "{name}: {refused:?}");
+        }
 
         let mut trace = poem::pattern::template(|p| {
             let x = p.rows("x", 8);
@@ -171,36 +184,25 @@ mod tests {
         .trace;
         (trace.facts.declare("reading", &["product", "plain"])).expect("a switch");
         for (at, value) in ["product", "plain"].into_iter().enumerate() {
-            let mut landed = Vec::new();
-            trace.nodes[at].op.outputs(&mut landed);
             trace.nodes[at].guard = trace.facts.switch("reading", value);
-            trace.outputs.push(poem_ir::Output {
-                name: value.into(),
-                value: landed[0],
-                grid: None,
-                planes: vec![],
-            });
         }
         let mut read = Vec::new();
         trace.nodes[0].op.inputs(&mut read);
-        for (at, some_served) in [(0, true), (1, false)] {
-            trace.nodes[at].op = poem_ir::Linear::BatchedMatmul {
-                act: read[0],
-                w: read[0],
-                heads: 1,
-                k: 8,
-                n: 8,
-                w_transposed: false,
-                y: trace.outputs[at].value,
-            }
-            .into();
-            let found = super::unserved(&device, &trace)
-                .expect("the arms answer")
-                .map(|found| (found.why, found.some_served));
-            let why = poem_exec::KernelError::Unsupported {
-                op: "linear.batched_matmul",
-            };
-            assert_eq!(found, Some((why, some_served)));
+        let mut landed = Vec::new();
+        trace.nodes[0].op.outputs(&mut landed);
+        trace.nodes[0].op = poem_ir::Linear::BatchedMatmul {
+            act: read[0],
+            w: read[0],
+            heads: 1,
+            k: 8,
+            n: 8,
+            w_transposed: false,
+            y: landed[0],
         }
+        .into();
+        let why = refused(&trace).expect("a reading needs the product");
+        let named = "reading `product`: this backend has no `linear.batched_matmul`";
+        assert!(why.to_string().contains(named), "{why}");
+        assert!(!why.to_string().contains("plain"), "{why}");
     }
 }
