@@ -313,13 +313,12 @@ fn land(
     // this dir. Each rank of an expert-parallel group keeps its own
     // requests' kv.
     let ep_rank = overrides.ep.map(|_| overrides.rank.unwrap_or(0));
-    let persistent = request.residency.disk_kv_persistent;
     default_disk_kv_dir(
         &mut request.residency,
         backend.disk_kv_tier(),
         ep_rank,
-        || crate::disk::kv_dir(cache_dir, snapshot_dir, persistent),
-    )?;
+        || crate::disk::kv_dir(cache_dir, snapshot_dir),
+    );
     let deployment = request.trace.name.clone();
     let disk_kv_dir = request.residency.disk_kv_dir.clone();
     let wide = request.trace.nodes.iter().any(|node| {
@@ -344,16 +343,15 @@ fn default_disk_kv_dir(
     residency: &mut engine::Residency,
     engine_keeps_tier: bool,
     ep_rank: Option<u32>,
-    dir: impl FnOnce() -> Result<PathBuf>,
-) -> Result<()> {
+    dir: impl FnOnce() -> PathBuf,
+) {
     if engine_keeps_tier && residency.disk_kv_budget != Some(0) && residency.disk_kv_dir.is_none() {
-        let dir = dir()?;
+        let dir = dir();
         residency.disk_kv_dir = Some(match ep_rank {
             Some(rank) => dir.join(format!("rank{rank}")),
             None => dir,
         });
     }
-    Ok(())
 }
 
 /// The context the model at `snapshot_dir` serves: the one its program
@@ -2462,13 +2460,12 @@ pub(crate) fn create_gpu_shard_group(
                 stage_res.host_kv_budget = None;
             }
         } else {
-            let persistent = stage_res.disk_kv_persistent;
             default_disk_kv_dir(
                 &mut stage_res,
                 shards.get(&0).is_some_and(shard::Shard::disk_kv_tier),
                 (ep_size > 1).then_some(ep_rank),
-                || crate::disk::kv_dir(cache_dir, ctx.snapshot_dir, persistent),
-            )?;
+                || crate::disk::kv_dir(cache_dir, ctx.snapshot_dir),
+            );
         }
         let mut stage_overrides = ctx.overrides.clone();
         if max_tp > 1 {

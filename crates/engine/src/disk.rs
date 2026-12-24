@@ -1,7 +1,7 @@
 //! Slot files below host memory, one per rank and kind. On a host they sit
-//! on its filesystem, unlinked once open so they never outlive the process,
-//! or kept, for a persistent tier. In a browser they sit in the origin's
-//! private file system, which can do neither.
+//! on its filesystem, unlinked once open so they never outlive the process.
+//! In a browser they sit in the origin's private file system, which cannot
+//! unlink one that is open.
 
 use std::io;
 #[cfg(unix)]
@@ -13,7 +13,7 @@ mod native;
 mod opfs;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{kept_bytes, room};
+pub use native::room;
 #[cfg(target_arch = "wasm32")]
 pub use opfs::room;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,7 +29,6 @@ pub struct SlotFile {
     file: File,
     stride: usize,
     slots: u32,
-    kept: bool,
 }
 
 /// The stride and the slots `budget` holds of `slot_bytes` each; `None` when
@@ -46,18 +45,6 @@ impl SlotFile {
     #[must_use]
     pub fn slots(&self) -> u32 {
         self.slots
-    }
-
-    /// Whether the slots hold what the last run left: a kept file whose
-    /// meta matched.
-    #[must_use]
-    pub fn kept(&self) -> bool {
-        self.kept
-    }
-
-    /// Makes every slot written so far durable.
-    pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
     }
 
     /// The bytes one slot takes in the file and in a page's stage.

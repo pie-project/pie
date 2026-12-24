@@ -1523,10 +1523,7 @@ impl PoolPort for RegistryPool {
             return (0, 0);
         }
         self.with_kv_tagged("planner-disk-stats", |kv| {
-            (
-                kv.disk_swap_available(crate::policy::retention::Installed) as u32,
-                kv.disk_swap_capacity(),
-            )
+            (kv.disk_swap_available() as u32, kv.disk_swap_capacity())
         })
     }
 

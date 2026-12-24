@@ -102,8 +102,8 @@ pub async fn reload(checkpoint: &Path, version: Option<u64>) -> Result<Reloaded>
         }
     }
     // Everything the old weights computed goes, on every tier: the kv
-    // cache (its host and disk copies, and a persistent tier's, with it)
-    // and every recurrent-state checkpoint.
+    // cache (its host and disk copies with it) and every recurrent-state
+    // checkpoint.
     let (dropped_pages, dropped_states) = if written.planes > 0 {
         let domain: crate::store::kv::hash::Hash256 = rand::random();
         let pages = stores
