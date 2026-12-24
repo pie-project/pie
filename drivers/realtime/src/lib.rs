@@ -34,7 +34,8 @@
 //! - `chat`: the chat model's route, `{url, headers, body}`, `body` the
 //!   fields its requests carry (`model`, `temperature`).
 //! - `speech`: the voice's, `rate` (24000) what it answers at.
-//! - `rate` (24000): the client's audio, both ways.
+//! - `rate` (24000): the client's audio, both ways, where it is PCM; a
+//!   client may ask for a telephone's (`audio/pcmu`, `audio/pcma`).
 
 pub mod cascade;
 pub mod draw;
@@ -60,7 +61,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use session::{Set, Voices};
 use std::collections::BTreeMap;
-use wire::{Ask, Event, Wire};
+use wire::{Ask, Event, Format, Wire};
 
 /// The seconds of audio read ahead of the conversation: past it, the client
 /// is held back.
@@ -140,12 +141,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
             set: set::Set {
                 instructions: args.instructions.clone(),
                 voice: args.default_voice.clone(),
-                tools: Vec::new(),
+                ..set::Set::new(args.rate.unwrap_or(24_000))
             },
             max_lag_ms: args.max_lag_ms,
         };
         let mut wire = opened(&req)?;
-        let ahead = (AHEAD * f64::from(legs.rate)) as usize / PART;
+        let ahead = (AHEAD * f64::from(legs.rate)) as usize * 2 / PART;
         let (hearing, hears) = hearing(req, PART, ahead);
         {
             let talking = live::run(&mut wire, detector, &legs, hears);
@@ -168,7 +169,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     };
     let wire = opened(&req)?;
     let ahead = (AHEAD * f64::from(rate) / d.frame_samples as f64) as usize;
-    let (hearing, hears) = hearing(req, d.frame_samples, ahead);
+    let (hearing, hears) = hearing(req, d.frame_samples * 2, ahead);
     let mut live = Live {
         wire,
         model: name(),
@@ -196,8 +197,8 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     Ok(live.wire.finish())
 }
 
-/// The samples a client's audio is read in at most, where no frame says.
-const PART: usize = 1920;
+/// The bytes a client's audio is read in at most, where no frame says.
+const PART: usize = 3840;
 
 /// The socket opened, its events to come.
 fn opened(req: &Request) -> Result<Wire, ApiError> {
@@ -214,7 +215,7 @@ fn opened(req: &Request) -> Result<Wire, ApiError> {
 }
 
 /// The client's events as they come, each with when: its audio in parts of
-/// `part` samples, `ahead` events waiting at most.
+/// `part` bytes, `ahead` events waiting at most.
 fn hearing(
     req: Request,
     part: usize,
@@ -226,10 +227,11 @@ fn hearing(
             let Event { id, ask } = Event::read(&message);
             let now = inferlet::monotonic_now_ns();
             match ask {
-                Ask::Audio(samples) => {
-                    for part in samples.chunks(part) {
+                Ask::Audio(bytes) => {
+                    for part in bytes.chunks(part) {
                         let ask = Ask::Audio(part.to_vec());
-                        if heard.send((Event { id: None, ask }, now)).await.is_err() {
+                        let id = id.clone();
+                        if heard.send((Event { id, ask }, now)).await.is_err() {
                             return;
                         }
                     }
@@ -335,7 +337,14 @@ impl Live<'_> {
                     self.begin(true).await?;
                 }
             }
-            Ask::Audio(samples) => {
+            Ask::Audio(bytes) => {
+                let samples = match Format::Pcm(self.rate).read(&bytes) {
+                    Ok(samples) => samples,
+                    Err(why) => {
+                        self.refuse(&why, id).await;
+                        return Ok(());
+                    }
+                };
                 if self.talk.is_none() {
                     self.begin(false).await?;
                 }
