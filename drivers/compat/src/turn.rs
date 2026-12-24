@@ -451,10 +451,26 @@ async fn generate<R: Read>(
                 }
             }
             None => {
-                let mut heard = Vec::with_capacity(prompt.clips.len());
-                for (at, clip) in &prompt.clips {
-                    let rows = clip.hear(&pipe).await?;
-                    heard.push(step::Heard { at: *at, rows });
+                // What earlier turns left of the conversation is there: only
+                // a clip past it is encoded.
+                let mut heard: Vec<step::Heard> = (prompt.clips.iter())
+                    .map(|(at, clip)| step::Heard {
+                        at: *at,
+                        rows: clip.rows as u32,
+                        clip: &clip.audio,
+                        how: crate::hear::HOW,
+                        values: Vec::new(),
+                    })
+                    .collect();
+                let mut kept = None;
+                if !heard.is_empty() {
+                    let holds = step::hold(&pipe, &prompt.tokens, &heard)?;
+                    for (row, (_, clip)) in heard.iter_mut().zip(&prompt.clips) {
+                        if row.at + row.rows > holds.rows {
+                            row.values = clip.hear(&pipe).await?;
+                        }
+                    }
+                    kept = Some(holds);
                 }
                 let mask = matcher.as_ref().map(Guide::mask);
                 let run = step::prefill(
@@ -465,6 +481,7 @@ async fn generate<R: Read>(
                         at: &prompt.at,
                         ends: &prompt.ends,
                         heard: &heard,
+                        kept,
                         inputs: None,
                     },
                     s,

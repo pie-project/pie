@@ -148,18 +148,60 @@ pub struct Prompt<'a> {
     pub images: &'a [media::Picture],
     pub at: &'a [u32],
     pub ends: &'a [u32],
-    /// The rows a clip is heard as, in the order they sit in `tokens`.
-    pub heard: &'a [Heard],
+    /// The clips it holds, in the order they sit in `tokens`.
+    pub heard: &'a [Heard<'a>],
+    /// The set it is read into, where some of it is there already
+    /// ([`hold`]).
+    pub kept: Option<Kept>,
     pub inputs: Option<LaneInputs>,
 }
 
 /// A run of a prompt's rows the model reads off its `text` reading's stream
-/// `audio` in place of its tokens' embeddings: the encoder's rows of a clip,
-/// `[rows][width]`, the first at row `at`.
-#[derive(Clone, Debug)]
-pub struct Heard {
+/// `audio` in place of its tokens' embeddings: the encoder's rows of a clip.
+#[derive(Clone)]
+pub struct Heard<'a> {
+    /// Its first row, and how many they are.
     pub at: u32,
-    pub rows: Vec<f32>,
+    pub rows: u32,
+    pub clip: &'a media::Audio,
+    /// All that shaped the rows but the clip ([`ForwardPass::heard`]).
+    pub how: &'a [u8],
+    /// The rows, `[rows][width]`: none where the set holds them already.
+    pub values: Vec<f32>,
+}
+
+/// A working set, and how many of a prompt's rows it holds.
+#[derive(Clone)]
+pub struct Kept {
+    pub ws: std::rc::Rc<WorkingSet>,
+    pub rows: u32,
+}
+
+/// The set a prompt of `tokens`, `heard` among them, is to be read into, with
+/// what this tenant's earlier prompts left of it: a clip that ends within its
+/// `rows` need not be encoded.
+///
+/// # Errors
+///
+/// The model hears no clip in its text, or a clip lies past the prompt.
+pub fn hold(pipe: &Pipeline, tokens: &[u32], heard: &[Heard<'_>]) -> Result<Kept> {
+    let spoken = crate::lane::Lane::on("text", Some("audio"))?;
+    let ws = WorkingSet::shared(ShareScope::Tenant)?;
+    let (mut prefix, mut from) = (Vec::new(), 0);
+    let text = |from: u32, to: usize| -> Result<crate::eta::Run<'static>> {
+        let text = tokens.get(from as usize..to);
+        let text = text.ok_or("a clip does not lie within the prompt")?;
+        Ok(crate::eta::Run::Tokens(text.to_vec()))
+    };
+    for clip in heard {
+        prefix.push(text(from, clip.at as usize)?);
+        prefix.push(spoken.heard(clip.clip, clip.rows, clip.how));
+        from = clip.at + clip.rows;
+    }
+    prefix.push(text(from, tokens.len())?);
+    let rows = ws.hold(pipe, &prefix)?;
+    let ws = std::rc::Rc::new(ws);
+    Ok(Kept { ws, rows })
 }
 
 /// What binds a lane's own inputs (those its program reads besides tokens)
@@ -402,37 +444,44 @@ fn prompt_rows(
         .collect()
 }
 
-/// The rows of `prompt` up to its last clip's end, in fires of their own: a
-/// pass reads its tokens or a clip's rows, never both. The tokens ahead of
-/// the first clip are shared as any prompt's; past it nothing is, since its
-/// pads say nothing of what was heard. Answers how many rows there were.
-async fn lead_in(
+/// The rows of `prompt` past the `held` ones up to its last clip's end, in
+/// fires of their own: a pass reads its tokens or a clip's rows, never both.
+/// Kept as any prompt's, a clip's rows by what was heard. Answers how many
+/// rows are read, those held among them.
+fn lead_in(
     ws: &WorkingSet,
     pipe: &Pipeline,
     prompt: &[i32],
-    heard: &[Heard],
+    heard: &[Heard<'_>],
     ends: &[u32],
+    held: u32,
 ) -> Result<u32> {
-    let Some(first) = heard.first() else {
-        return Ok(0);
-    };
+    if heard.is_empty() {
+        return Ok(held);
+    }
     let spoken = crate::lane::Lane::on("text", Some("audio"))?;
     let input = spoken.input_on(model::InputAxis::Row)?;
+    let width = input.width as usize;
     let submit = |fwd: ForwardPass| {
         // A fire with nothing to draw still runs a stage.
         let done = Channel::new([1], dtype::u32);
         fwd.epilogue(move || done.put(iota(1)));
         fwd.submit(pipe).context("prefill submit")
     };
-    let mut from = 0u32;
+    let mut from = held;
     for clip in heard {
-        let rows = (clip.rows.len() / input.width as usize) as u32;
-        let to = clip.at + rows;
+        let to = clip.at + clip.rows;
+        if to <= held {
+            continue;
+        }
         if clip.at < from || to as usize >= prompt.len() {
             return Err(format!(
-                "a clip of {rows} rows at row {} does not lie within the prompt",
-                clip.at
+                "a clip of {} rows at row {} does not lie within the prompt",
+                clip.rows, clip.at
             ));
+        }
+        if clip.values.len() != clip.rows as usize * width {
+            return Err(format!("a clip at row {} is not encoded", clip.at));
         }
         if from < clip.at {
             let fwd = ForwardPass::new();
@@ -440,18 +489,18 @@ async fn lead_in(
             let indptr = Channel::from([0u32, clip.at - from]);
             fwd.embed(&toks, &indptr)?;
             fwd.state(&[ws], StateGeometry::folding())?;
-            if clip.at == first.at {
-                let ended: Vec<u32> = ends.iter().copied().filter(|&e| e <= clip.at).collect();
-                fwd.checkpoints(&ended)?;
-            }
+            let here = (ends.iter().copied()).filter(|&e| from < e && e <= clip.at);
+            fwd.checkpoints(&here.collect::<Vec<_>>())?;
             submit(fwd)?;
         }
-        for cut in crate::lane::prefill_cuts(rows, model::max_pass_rows()) {
-            let values =
-                cut.start as usize * input.width as usize..cut.end as usize * input.width as usize;
-            let x = Channel::from_shaped([cut.len() as u32, input.width], &clip.rows[values]);
+        for cut in crate::lane::prefill_cuts(clip.rows, model::max_pass_rows()) {
+            let values = cut.start as usize * width..cut.end as usize * width;
+            let rows = cut.len() as u32;
+            let x = Channel::from_shaped([rows, input.width], &clip.values[values]);
             let fwd = spoken.pass()?;
+            spoken.stand_in(&fwd, rows)?;
             fwd.input(0, &input.name, &x)?;
+            fwd.heard(clip.clip, cut.start, clip.how)?;
             fwd.state(&[ws], StateGeometry::folding())?;
             submit(fwd)?;
         }
@@ -497,7 +546,7 @@ pub struct Run {
     /// The prefill pass, kept for the run: dropping it releases the channels
     /// it bound, the carried token's among them.
     _prefill: ForwardPass,
-    ws: WorkingSet,
+    ws: std::rc::Rc<WorkingSet>,
     vocab: u32,
     sampling: Sampling,
     present: Vec<f32>,
@@ -583,7 +632,7 @@ pub async fn prefill(
     mask: Option<&[u32]>,
 ) -> Result<Run> {
     let inputs = prompt.inputs.clone();
-    let heard = prompt.heard;
+    let (heard, kept) = (prompt.heard, prompt.kept);
     let (images, at, ends, prompt) = (prompt.images, prompt.at, prompt.ends, prompt.tokens);
     if max_tokens == 0 {
         return Err("a generation samples at least one token".into());
@@ -608,7 +657,13 @@ pub async fn prefill(
     let guided = mask.is_some();
     let vocab = model::output_vocab_size();
     let n = prompt.len() as u32;
-    let ws = WorkingSet::shared(ShareScope::Tenant)?;
+    let Kept { ws, rows: held } = match kept {
+        Some(kept) => kept,
+        None => Kept {
+            ws: std::rc::Rc::new(WorkingSet::shared(ShareScope::Tenant)?),
+            rows: 0,
+        },
+    };
 
     let penalized = sampling.penalized();
     let present: Vec<f32> = if penalized {
@@ -641,10 +696,10 @@ pub async fn prefill(
         }
         None => Vec::new(),
     };
-    let base =
-        prompt_logprobs.len() + lead_in(&ws, &pipe, &prompt_i32, heard, ends).await? as usize;
-    // Past a clip no row is shared, so none is kept to resume from.
-    let ends = if heard.is_empty() { ends } else { &[] };
+    let read = lead_in(&ws, &pipe, &prompt_i32, heard, ends, held)?;
+    let base = prompt_logprobs.len() + read as usize;
+    // Those a pass before kept its state at are kept.
+    let ends: Vec<u32> = (ends.iter().copied()).filter(|&e| e > read).collect();
 
     // Unconstrained, the prompt's last fire samples its token straight into
     // the decode pass's channels. A grammar advances on the host before the
@@ -707,7 +762,7 @@ pub async fn prefill(
         m.put(fit_mask(mask, vocab));
     }
     // Checkpoints only where messages end: each costs a state slot.
-    fwd.checkpoints(ends)?;
+    fwd.checkpoints(&ends)?;
     fwd.submit(&pipe).context("prefill submit")?;
     let mut closed = false;
     if max_tokens == 1 {

@@ -81,6 +81,16 @@ impl Lane {
         Ok(pass)
     }
 
+    /// Binds `pass`'s token rows where this lane embeds, `rows` of them that
+    /// its row input stands in for.
+    pub fn stand_in(&self, pass: &ForwardPass, rows: u32) -> Result<()> {
+        if self.decl.embeds {
+            let (pads, ends) = (vec![0i32; rows as usize], [0u32, rows]);
+            pass.embed(&Channel::from(pads), &Channel::from(ends))?;
+        }
+        Ok(())
+    }
+
     /// `rows` rows of `clip` as a pass of this lane stated it heard them
     /// ([`ForwardPass::heard`] with the same `how`), for
     /// [`crate::eta::WorkingSet::hold`].
