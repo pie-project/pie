@@ -130,6 +130,9 @@ def checkpoints_of(c):
         dim = c.vae_dec_dim
         read_conv(reads, v.post_quant_conv, at("post_quant_conv"))
         read_b(reads, v.dec_proj_in, at("decoder.proj_in"))
+        # The learned registers, then the zero row the release appends.
+        name = at("decoder.register_tokens")
+        reads.read_expr(v.dec_registers, concat(0, [src(name).transmute([c.vae_dec_registers - 1, dim], stored(name)), fill(0.0, [1, dim], stored(name))]), [name])
         comfy_dec = has(at("decoder.transformer_blocks.0.attn.to_qkv.weight"))
         for i, b in enumerate(v.dec_blocks):
             bp = at("decoder.transformer_blocks.{}.".format(i))

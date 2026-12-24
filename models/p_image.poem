@@ -365,7 +365,7 @@ def vae_vit_block(c):
             g.csr,
             hd,
             sm_scale,
-            unmasked(),
+            g.mask,
         )
         ao = s.out(ops.gather.unpack_rows(o, g.perm))
         x = residual_add((ao.cast(dtype.f32) * s.scale1).cast(ao.dtype), x)
@@ -403,6 +403,9 @@ def vae(c):
         img_rscale = weight([3], dtype.f32, values = [1.0 / 0.458, 1.0 / 0.448, 1.0 / 0.450]),
         post_quant_conv = linear(c.latent_ch, c.latent_ch, dtype.bf16, bias = True),
         dec_proj_in = linear(c.latent_ch, c.vae_dec_dim, dtype.bf16, bias = True),
+        # The rows the decoder appends after a picture's tokens: its learned
+        # registers, then the zero row its release appends.
+        dec_registers = weight([c.vae_dec_registers, c.vae_dec_dim], dtype.bf16),
         dec_blocks = [vae_vit_block(c) for _ in range(c.vae_dec_layers)],
         dec_norm_out = layernorm(c.vae_dec_dim, eps = c.vae_dec_eps),
         dec_proj_out = linear(c.vae_dec_dim, pix_out, dtype.bf16, bias = True),
@@ -415,41 +418,52 @@ def vae(c):
     )
 
     def forward(s, decode_arm, encode_arm = None, dec_tokens = None):
+        # A picture's latents and the `registers` rows appended beside them,
+        # one group, attended over as one.
+        picture = decode_arm.on(fact.switch("stream", "latents"))
+        appended = decode_arm.on(~fact.switch("stream", "latents"))
         if dec_tokens == None:
             two_pi = 6.283185307179586
             frame_pos = two_pi * (2.0 * (0.5 / 7.0) - 1.0)
-            tgrid = decode_arm.token_grid([1, 1, 1])
+            tgrid = picture.token_grid([1, 1, 1])
+            # A fire reads one tile's latents, the release's 256 pixels a side.
+            sc2 = c.spatial_compression * c.spatial_compression
             z = ops.conv.patchify(
-                decode_arm.input(
+                picture.input(
                     "latents",
                     dtype.bf16,
                     "voxel",
                     c.latent_ch,
-                    rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression)),
+                    rows = made_for(c.largest // sc2, tile = c.vae_tile * c.vae_tile // sc2),
                 ),
-                decode_arm.grid(),
+                picture.grid(),
                 [1, 1, 1],
                 tgrid,
             )
             z = add_bias(s.z_mean, standardize(z, s.z_zero, s.z_std))
             z = s.post_quant_conv(z)
-            cells, size = ops.gather.split_cols(ops.conv.cells(tgrid, decode_arm.positions(), 0), 3)
+            tokens = merge([s.dec_proj_in(z), ops.gather.embed(appended.tokens(), s.dec_registers, c.vae_dec_registers)])
+            # Each latent at `2 pi (2 (i + 1/2) / n - 1)` a side, its frame
+            # at the release's; the appended rows at the origin.
+            cells, size = ops.gather.split_cols(ops.conv.cells(decode_arm.token_grid([1, 1, 1]), decode_arm.positions(), 0), 3)
             c_t, c_hw = ops.gather.split_cols(cells, 1)
             c_h, c_w = ops.gather.split_cols(c_hw, 1)
             _, s_hw = ops.gather.split_cols(size, 1)
             s_h, s_w = ops.gather.split_cols(s_hw, 1)
+            # (an appended row's size is none, held at 1 so its row stays finite)
             pt = fill_like(c_t, frame_pos)
-            ph = ((c_h + 0.5) * 2.0 / s_h - 1.0) * two_pi
-            pw = ((c_w + 0.5) * 2.0 / s_w - 1.0) * two_pi
-            pos3 = ops.gather.concat_cols([pt, ph, pw])
-            g = struct(perm = decode_arm.row_permutation(), csr = decode_arm.lane_indptr())
-            h = s.dec_proj_in(z)
+            ph = ((c_h + 0.5) * 2.0 / s_h.max(1.0) - 1.0) * two_pi
+            pw = ((c_w + 0.5) * 2.0 / s_w.max(1.0) - 1.0) * two_pi
+            at = ops.gather.concat_cols([pt, ph, pw])
+            pos3 = merge([at.on(fact.switch("stream", "latents")), ops.elemwise.fill_width(at.on(~fact.switch("stream", "latents")), 3, 0.0)])
+            g = struct(perm = decode_arm.row_permutation(), csr = decode_arm.group_indptr(), mask = group_block_diagonal())
+            h = tokens
             for b in s.dec_blocks:
                 h = b(h, g, pos3)
-            return s.dec_proj_out(s.dec_norm_out(h))
+            return s.dec_proj_out(s.dec_norm_out(h).on(fact.switch("stream", "latents")))
 
-        dgrid = decode_arm.grid()
-        tgrid = decode_arm.token_grid([1, 1, 1])
+        dgrid = picture.grid()
+        tgrid = picture.token_grid([1, 1, 1])
         vox = ops.conv.unpatchify(dec_tokens, tgrid, [1, 1, 1], dgrid)
         pixels, pgrid = ops.conv.pixel_shuffle(vox, dgrid, [1, c.spatial_compression, c.spatial_compression])
         pixels = clamp(add_bias(s.img_bias, standardize(pixels, s.img_zero, s.img_scale)), -1.0, 1.0)
@@ -457,7 +471,7 @@ def vae(c):
 
         egrid = encode_arm.grid()
         epix = standardize(
-            encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest)),
+            encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest, tile = c.vae_tile * c.vae_tile)),
             s.img_bias,
             s.img_rscale,
         )
@@ -492,14 +506,15 @@ def p_image(c, kv = dtype.bf16):
 
     def forward(s, inputs):
         switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
-        switch("stream", ["context", "latents", "audio", "reference"])
+        switch("stream", ["context", "latents", "audio", "reference", "registers"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.pinned_sigmas, 1)
         dec_arm = reading("vae.decode")
         s.te(reading("text"))
         dec_tokens = s.vae(dec_arm)
-        s.dit(reading("denoise"))
+        # The decoder's registers are no stream of the denoiser's.
+        s.dit(reading("denoise").on(~fact.switch("stream", "registers")))
         s.vae(dec_arm, reading("vae.encode"), dec_tokens = dec_tokens)
 
     # Imported to a target, the denoiser blocks' attention projections and
@@ -540,6 +555,23 @@ def p_image(c, kv = dtype.bf16):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
+                # Its release decodes and encodes every picture in tiles,
+                # its decoder's way of working: full tiles spread over each
+                # side longer than one, each blended over its own overlap.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "min_overlap": c.vae_tile_min_overlap,
+                    "always": True,
+                    "source": c.vae_tile_source,
+                },
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "min_overlap": c.vae_tile_min_overlap,
+                    "always": True,
+                    "source": c.vae_tile_source,
+                },
+                # (the rows its decode appends beside a picture's, embedded by id)
+                "decode_streams": {"registers": c.vae_dec_registers},
                 # (the rows a stream's latent takes beside a picture)
                 "stream_rows": {"audio": c.audio_latents * c.audio_tracks},
             },
@@ -600,6 +632,16 @@ SIZES = {
         vae_dec_head_dim = 64,
         vae_dec_inter = 8192,
         vae_dec_layers = 36,
+        # Its four learned registers and the zero row after them
+        # (diffusers 0.43.0 models/autoencoders/autoencoder_kl_p_h3_image.py:
+        # 463-465).
+        vae_dec_registers = 5,
+        # Its VAE's tiles, on by default for every picture: 256 pixels a
+        # side, overlapping at least 64, and its RoPE normalised by what a
+        # tile spans, so that a tile is what its decoder was made to read.
+        vae_tile = 256,
+        vae_tile_min_overlap = 64,
+        vae_tile_source = "diffusers 0.43.0 models/autoencoders/autoencoder_kl_p_h3_image.py:566-572 (use_tiling, tile_sample_min_*), :604-670 (_split_tiles, _blend, _stitch_tiles), :672-720 (_encode_clip, _decode_clip)",
         vae_dec_rope_dim = 48,
         vae_dec_rope_theta = 100.0,
         vae_dec_eps = 1e-5,
