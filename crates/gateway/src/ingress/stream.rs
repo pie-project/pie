@@ -20,6 +20,10 @@ use tokio::time::Instant;
 
 use crate::session::{Feeder, SessionHandle, TokenRx};
 
+/// How long a request whose body comes as a stream (a WebSocket, or a body of
+/// no stated length) may pass nothing either way before it is ended.
+const IDLE: Duration = Duration::from_secs(300);
+
 /// The largest message a client may send over a socket.
 const MESSAGE_MAX: usize = 16 << 20;
 /// The most of a body one part carries.
@@ -57,11 +61,11 @@ pub struct Fed {
 }
 
 impl Fed {
-    pub fn start(body: Body, to: Feeder, idle: Duration) -> Fed {
+    pub fn start(body: Body, to: Feeder) -> Fed {
         let why = Arc::new(OnceLock::new());
         let said = why.clone();
         let task = tokio::spawn(async move {
-            if let Err(cut) = feed(body, &to, idle).await {
+            if let Err(cut) = feed(body, &to).await {
                 let _ = said.set(cut);
                 to.cut().await;
             }
@@ -81,12 +85,12 @@ impl Drop for Fed {
     }
 }
 
-async fn feed(body: Body, to: &Feeder, idle: Duration) -> Result<(), String> {
+async fn feed(body: Body, to: &Feeder) -> Result<(), String> {
     let mut body = body.into_data_stream();
     loop {
-        let next = tokio::time::timeout(idle, body.next())
+        let next = tokio::time::timeout(IDLE, body.next())
             .await
-            .map_err(|_| idled(idle))?;
+            .map_err(|_| idled())?;
         let Some(next) = next else {
             return to.feed(BodyPart::End).await;
         };
@@ -97,8 +101,8 @@ async fn feed(body: Body, to: &Feeder, idle: Duration) -> Result<(), String> {
     }
 }
 
-fn idled(idle: Duration) -> String {
-    format!("idle: nothing passed for {} s", idle.as_secs())
+fn idled() -> String {
+    format!("idle: nothing passed for {} s", IDLE.as_secs())
 }
 
 /// The socket a driver opened with a head of `headers`.
@@ -107,7 +111,6 @@ pub fn socket(
     headers: &[(String, String)],
     held: SessionHandle,
     rx: TokenRx,
-    idle: Duration,
 ) -> Response {
     let protocols: Vec<String> = headers
         .iter()
@@ -118,12 +121,12 @@ pub fn socket(
         .protocols(protocols)
         .max_message_size(MESSAGE_MAX)
         .max_frame_size(MESSAGE_MAX)
-        .on_upgrade(move |socket| talk(socket, held, rx, idle))
+        .on_upgrade(move |socket| talk(socket, held, rx))
 }
 
 /// Carries both ways until either side ends: the driver's end closes the
 /// socket, and a client that goes ends the driver.
-async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx, idle: Duration) {
+async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx) {
     let Some(to) = held.feeder() else { return };
     let (mut tx, mut from) = socket.split();
     let (passed, quiet) = tokio::sync::watch::channel(Instant::now());
@@ -143,7 +146,7 @@ async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx, idle: Dur
         }
     };
     let saying = async {
-        let mut ping = tokio::time::interval(PING_EVERY.min(idle));
+        let mut ping = tokio::time::interval(PING_EVERY);
         let mut whole = Vec::new();
         loop {
             let message = tokio::select! {
@@ -175,8 +178,8 @@ async fn talk(socket: WebSocket, held: SessionHandle, mut rx: TokenRx, idle: Dur
                     }
                 },
                 _ = ping.tick() => {
-                    if quiet.borrow().elapsed() >= idle {
-                        return (close_code::POLICY, idled(idle));
+                    if quiet.borrow().elapsed() >= IDLE {
+                        return (close_code::POLICY, idled());
                     }
                     Message::Ping(Default::default())
                 }
