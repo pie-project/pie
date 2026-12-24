@@ -170,6 +170,18 @@ pub trait DeviceDriver: Send {
     ) -> Result<()> {
         Err(Error::unsupported(self.kind(), "move_record"))
     }
+    /// [`crate::engine::Tiers::copy_landing`]. This default waits for the
+    /// copy.
+    fn copy_landing(&mut self, copy: &SlotCopy, _token: u64) -> Result<bool> {
+        self.copy_slots(copy)?;
+        self.settle_copies()?;
+        Ok(true)
+    }
+
+    /// [`crate::engine::Tiers::on_landed`].
+    fn on_landed(&mut self, sink: crate::engine::LandingSink) {
+        let _ = sink;
+    }
 
     fn copy_kv(&mut self, _copy: &crate::transfer::KvCopy) -> Result<()> {
         Err(Error::unsupported(self.kind(), "copy_kv"))
@@ -366,6 +378,12 @@ impl<D: DeviceDriver + ?Sized> DeviceDriver for Box<D> {
         to: &[(ShapeId, Vec<u32>)],
     ) -> Result<()> {
         (**self).move_record(domain, from, to)
+    }
+    fn copy_landing(&mut self, copy: &SlotCopy, token: u64) -> Result<bool> {
+        (**self).copy_landing(copy, token)
+    }
+    fn on_landed(&mut self, sink: crate::engine::LandingSink) {
+        (**self).on_landed(sink);
     }
     fn copy_kv(&mut self, copy: &crate::transfer::KvCopy) -> Result<()> {
         (**self).copy_kv(copy)
@@ -652,6 +670,17 @@ macro_rules! impl_device_driver_for_engine {
                 $crate::Engine::tiers(self)
                     .ok_or_else(|| $crate::Error::unsupported(k, "move_record"))?
                     .move_record(domain, from, to)
+                }
+            fn copy_landing(&mut self, copy: &$crate::chunk::SlotCopy, token: u64) -> $crate::Result<bool> {
+                let k = $crate::Engine::kind(self);
+                $crate::Engine::tiers(self)
+                    .ok_or_else(|| $crate::Error::unsupported(k, "copy_slots"))?
+                    .copy_landing(copy, token)
+            }
+            fn on_landed(&mut self, sink: $crate::LandingSink) {
+                if let Some(t) = $crate::Engine::tiers(self) {
+                    t.on_landed(sink);
+                }
             }
             fn copy_kv(&mut self, copy: &$crate::transfer::KvCopy) -> $crate::Result<()> {
                 let k = $crate::Engine::kind(self);
