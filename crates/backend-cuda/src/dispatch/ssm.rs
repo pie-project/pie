@@ -1125,7 +1125,7 @@ impl Run<'_> {
                     if let Some((carry, folds, groups)) = self.rs_group_folds(OP, &planes)? {
                         crate::kernels_cuda::ssm::kda_fold(
                             self.ctx(),
-                            &one_token(self.recurrent_absolute(*state)),
+                            &one_token(self.recurrent_whole(*state)),
                             *heads,
                             *head_dim,
                             *norm_eps,
@@ -1165,7 +1165,7 @@ impl Run<'_> {
                     if let Some((carry, folds, count)) = self.rs_group_folds(OP, &planes)? {
                         crate::kernels_cuda::ssm::mamba2_fold(
                             self.ctx(),
-                            &one_token(self.recurrent_absolute(*state)),
+                            &one_token(self.recurrent_whole(*state)),
                             m,
                             &carry,
                             folds,
@@ -1194,7 +1194,7 @@ impl Run<'_> {
         };
         crate::kernels_cuda::ssm::conv1d_fold(
             self.ctx(),
-            &one_token(self.recurrent_absolute(state)),
+            &one_token(self.recurrent_whole(state)),
             self.tensor(x).width,
             conv_width,
             dilation,
@@ -1298,7 +1298,7 @@ impl Run<'_> {
         };
         crate::kernels_cuda::ssm::gated_delta_product_fold(
             self.ctx(),
-            &one_token(self.recurrent_absolute(state)),
+            &one_token(self.recurrent_whole(state)),
             dims,
             &carry,
             folds,
@@ -1321,7 +1321,7 @@ impl Run<'_> {
         };
         crate::kernels_cuda::ssm::gated_delta_fold(
             self.ctx(),
-            &one_token(self.recurrent_absolute(state)),
+            &one_token(self.recurrent_whole(state)),
             k_heads,
             v_heads,
             k_dim,

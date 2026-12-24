@@ -3476,6 +3476,22 @@ impl<'c> Run<'c> {
         }
     }
 
+    /// `id`'s state with the whole fire's tables under any window, its rows
+    /// indexed by the fire's own lanes: a beam group's fold names its lanes
+    /// so, and runs before the body with whichever window is first.
+    pub(crate) fn recurrent_whole(&self, id: ValueId) -> RecurrentPool {
+        match self.cache(id) {
+            CachePool::Recurrent(pool) => RecurrentPool {
+                begin_at: Tensor::ABSENT,
+                ..*pool
+            },
+            CachePool::Kv { .. } => panic!(
+                "value {} is a paged kv pool, and this op folds a recurrent state",
+                id.0
+            ),
+        }
+    }
+
     pub(crate) fn recurrent_absolute(&self, id: ValueId) -> RecurrentPool {
         RecurrentPool {
             begin_at: Tensor::ABSENT,
