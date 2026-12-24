@@ -135,6 +135,13 @@ impl<B: Serve> Envelope<B> {
     }
 }
 
+/// What each attached pass of `step` is ([`poem_exec::prologue::attached`]).
+fn passes_of(step: &Step) -> Vec<u64> {
+    (step.attachments.iter())
+        .map(|attachment| poem_exec::prologue::attached(step, attachment))
+        .collect()
+}
+
 /// Runs `pass` for each of `attachments`, each on its own: one that
 /// refuses (its instance poisoned, a guard, a stage's fault) faults its own
 /// attachment's lanes into `faulted` by `stage`, and the others run on.
@@ -262,6 +269,13 @@ pub struct Gpu<B: Host> {
     /// Set by `resolve_step_control` when prologues for the upcoming step were
     /// already executed ahead of `fire_step`.
     pre_resolved_prologues: bool,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
+    /// What each attached pass of the step being fired is
+    /// ([`poem_exec::prologue::attached`]), read from the step whole: a
+    /// piece cut from it carries its prompt lane's rows apart.
+    passes: Vec<u64>,
 }
 
 impl<B: Host> Gpu<B> {
@@ -429,6 +443,8 @@ impl<B: Host> Gpu<B> {
             host_comm: None,
             overlay_root: 0,
             pre_resolved_prologues: false,
+            prologues: poem_exec::prologue::Held::default(),
+            passes: Vec::new(),
         }
     }
 
@@ -1031,7 +1047,9 @@ where
             shell.reap().map_err(fault)?;
         }
         let mut faulted = engine::StepOutcome::committed();
-        B::run_prologues(self, step, &mut faulted)?;
+        self.prologues.begin();
+        self.passes = passes_of(step);
+        self.run_held_prologues(step, &mut faulted)?;
         self.pre_resolved_prologues = true;
         let lanes = step.lanes.len();
         let mut envelope = Envelope {
@@ -2106,6 +2124,12 @@ where
             if let Some(next) = frame.steps.get(index + 1) {
                 self.expect_fire(next);
             }
+            // Its prologues ran ahead already where `resolve_step_control`
+            // began it.
+            if !self.pre_resolved_prologues {
+                self.prologues.begin();
+                self.passes = passes_of(step);
+            }
 
             let at = engine::StepDone {
                 frame: id,
@@ -2146,6 +2170,7 @@ where
                 rest = Some(after);
             }
             if let Some(error) = piece_failed {
+                self.hold_prologues(&error);
                 if error.stops_frame_at(index) {
                     refused = Some(error);
                     break;
@@ -2156,6 +2181,7 @@ where
             }
             let step = rest.as_ref().unwrap_or(step);
             if let Some(refused_lanes) = self.admit_step(step, at) {
+                self.hold_prologues(&refused_lanes);
                 if refused_lanes.stops_frame_at(index) {
                     refused = Some(refused_lanes);
                     break;
@@ -2168,6 +2194,9 @@ where
             if let Some(shell) = self.shell.as_mut() {
                 shell.split_next(None);
                 shell.estimate_next(None);
+            }
+            if let Err(error) = &fired {
+                self.hold_prologues(error);
             }
             match fired {
                 Ok((ticket, step_pending)) => {
@@ -2200,6 +2229,57 @@ where
 }
 
 impl<B: Host> Gpu<B> {
+    /// Runs `step`'s prologues, but a pass's whose prologue ran for the
+    /// step before, refused other lanes ([`poem_exec::prologue::Held`]).
+    fn run_held_prologues(
+        &mut self,
+        step: &Step,
+        faulted: &mut engine::StepOutcome,
+    ) -> EngineResult<()> {
+        let held = &mut self.prologues;
+        let passes = &self.passes;
+        let runs: Vec<bool> = (step.attachments.iter().enumerate())
+            .map(|(at, attachment)| {
+                let lanes = attachment.lane..attachment.lane + attachment.lanes.max(1);
+                // The step's last piece keeps its attachments, in order.
+                let pass = (passes.get(at).copied())
+                    .filter(|_| passes.len() == step.attachments.len())
+                    .unwrap_or_else(|| poem_exec::prologue::attached(step, attachment));
+                attachment.adapter_only || held.runs(attachment.instance, pass, lanes)
+            })
+            .collect();
+        if runs.iter().all(|&runs| runs) {
+            B::run_prologues(self, step, faulted)?;
+        } else {
+            let running = Step {
+                attachments: (step.attachments.iter().zip(&runs))
+                    .filter(|&(_, &runs)| runs)
+                    .map(|(attachment, _)| attachment.clone())
+                    .collect(),
+                ..step.clone()
+            };
+            B::run_prologues(self, &running, faulted)?;
+        }
+        for fault in &faulted.faulted {
+            if let Some(instance) = fault.instance {
+                self.prologues.faulted(instance);
+            }
+        }
+        Ok(())
+    }
+
+    /// A step refused lanes (`engine::Error::Lanes`) after its prologues
+    /// ran: the passes beside them, submitted again, run theirs once. Its
+    /// prologues run ahead (`resolve_step_control`) go with it, refused
+    /// or failed before `fire_step` took them: the next step runs its own.
+    fn hold_prologues(&mut self, error: &Error) {
+        self.pre_resolved_prologues = false;
+        if let Error::Lanes(refused) = error {
+            let lanes: Vec<u32> = refused.iter().map(|fault| fault.lane).collect();
+            self.prologues.refused(&lanes);
+        }
+    }
+
     /// Fires `submission`'s forward; with `defers` its completion is left
     /// for the guest pass behind it to report. With `meet`, its landing
     /// waits there for the guest passes the host runs behind it.
@@ -2218,8 +2298,10 @@ impl<B: Host> Gpu<B> {
         // The lanes whose guest passes refused ahead of the forward: they
         // fault, and the forward runs for every lane all the same.
         let mut faulted = engine::StepOutcome::committed();
-        if !std::mem::take(&mut self.pre_resolved_prologues) {
-            B::run_prologues(self, submission, &mut faulted)?;
+        // A leading piece of a step attaches nothing: the prologues run
+        // ahead are the step's last piece's (`crate::submit::split_lane`).
+        if !submission.attachments.is_empty() && !std::mem::take(&mut self.pre_resolved_prologues) {
+            self.run_held_prologues(submission, &mut faulted)?;
         }
         let mut staged: Vec<Vec<u8>> = Vec::new();
         if !submission.media.is_empty() {
