@@ -9,8 +9,12 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::TryRecvError;
 
 use engine::error::{Error, Result};
+use engine::wire::ShareKept;
 use serde::{Deserialize, Serialize};
 
 const UNITS: &str = "units";
@@ -74,85 +78,284 @@ pub(crate) fn component(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Keeps `units` (each a unit's slots' bytes) as `snapshot`'s share of
-/// shard `shard` under `root`: the digest of its index, the bytes its units
-/// take, and what of those were not on disk before.
-pub(crate) fn save(
-    root: &Path,
-    snapshot: &str,
-    shard: u32,
-    units: &[Vec<Vec<u8>>],
-) -> Result<([u8; 32], u64, u64)> {
-    component(snapshot)?;
-    let _store = locked();
-    let store = root.join(UNITS);
-    let dir = share_dir(root, snapshot, shard);
-    let tmp = dir.with_extension("tmp");
-    std::fs::create_dir_all(&store).map_err(|e| io("making its units' directory", e))?;
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| io("making a share's directory", e))?;
-    let (mut index, mut bytes, mut fresh) = (Vec::with_capacity(units.len()), 0u64, 0u64);
-    let kept = (|| -> Result<()> {
-        for (at, slots) in units.iter().enumerate() {
-            let mut hasher = blake3::Hasher::new();
-            for slot in slots {
-                hasher.update(&(slot.len() as u64).to_le_bytes());
-                hasher.update(slot);
-            }
-            let hash = *hasher.finalize().as_bytes();
-            let len: u64 = slots.iter().map(|slot| slot.len() as u64).sum();
-            let file = store.join(hex(&hash));
-            if !file.exists() {
-                let part = store.join(format!("part-{}", hex(&hash)));
-                let mut out = std::fs::File::create(&part).map_err(|e| io("writing a unit", e))?;
-                for slot in slots {
-                    out.write_all(slot).map_err(|e| io("writing a unit", e))?;
-                }
-                out.sync_data().map_err(|e| io("writing a unit", e))?;
-                std::fs::rename(&part, &file).map_err(|e| io("landing a unit", e))?;
-                fresh += len;
-            }
-            std::fs::hard_link(&file, tmp.join(at.to_string()))
-                .map_err(|e| io("linking a unit", e))?;
-            bytes += len;
-            index.push(Unit {
-                hash,
-                lens: slots.iter().map(|slot| slot.len() as u64).collect(),
-            });
-        }
-        Ok(())
-    })();
-    if let Err(error) = kept {
-        let _ = drop_dir(&tmp);
-        return Err(error);
-    }
-    let text = rmp_serde::to_vec(&index).map_err(|e| Error::Invalid(e.to_string()))?;
-    let digest = *blake3::hash(&text).as_bytes();
-    let landed = (|| -> std::io::Result<()> {
-        std::fs::write(tmp.join(INDEX), &text)?;
-        std::fs::File::open(&tmp)?.sync_all()?;
-        let _ = drop_dir(&dir);
-        std::fs::rename(&tmp, &dir)
-    })();
-    if let Err(error) = landed {
-        let _ = drop_dir(&tmp);
-        return Err(io("landing a share", error));
-    }
-    Ok((digest, bytes, fresh))
+/// A unit's slots' bytes.
+pub(crate) type UnitBytes = Vec<Vec<u8>>;
+
+/// The bytes a save or load holds between the device and its disk, past
+/// which the faster of the two waits.
+const BACKLOG: u64 = 64 << 20;
+
+fn bytes_of(unit: &UnitBytes) -> u64 {
+    unit.iter().map(|slot| slot.len() as u64).sum()
 }
 
-/// The units `snapshot`'s share of shard `shard` keeps, each its slots'
-/// bytes, once its index is the one `digest` names and it holds `count`.
-pub(crate) fn load(
-    root: &Path,
+fn hash_of(unit: &UnitBytes) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for slot in unit {
+        hasher.update(&(slot.len() as u64).to_le_bytes());
+        hasher.update(slot);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn cut_short() -> Error {
+    Error::Invalid("snapshot store: a save was cut short".into())
+}
+
+/// A share being written, a unit at a time, beside the place it lands at.
+struct Share {
+    store: PathBuf,
+    dir: PathBuf,
+    tmp: PathBuf,
+    index: Vec<Unit>,
+    bytes: u64,
+    fresh: u64,
+}
+
+impl Share {
+    fn begin(root: &Path, snapshot: &str, shard: u32) -> Result<Share> {
+        component(snapshot)?;
+        let store = root.join(UNITS);
+        let dir = share_dir(root, snapshot, shard);
+        let tmp = dir.with_extension("tmp");
+        std::fs::create_dir_all(&store).map_err(|e| io("making its units' directory", e))?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| io("making a share's directory", e))?;
+        Ok(Share {
+            store,
+            dir,
+            tmp,
+            index: Vec::new(),
+            bytes: 0,
+            fresh: 0,
+        })
+    }
+
+    /// Lands `unit` and links it: under the store's lock together, so no
+    /// drop finds it with no link.
+    fn add(&mut self, unit: &UnitBytes) -> Result<()> {
+        let (hash, len) = (hash_of(unit), bytes_of(unit));
+        let file = self.store.join(hex(&hash));
+        let _store = locked();
+        if !file.exists() {
+            let part = self.store.join(format!("part-{}", hex(&hash)));
+            let mut out = std::fs::File::create(&part).map_err(|e| io("writing a unit", e))?;
+            for slot in unit {
+                out.write_all(slot).map_err(|e| io("writing a unit", e))?;
+            }
+            out.sync_data().map_err(|e| io("writing a unit", e))?;
+            std::fs::rename(&part, &file).map_err(|e| io("landing a unit", e))?;
+            self.fresh += len;
+        }
+        std::fs::hard_link(&file, self.tmp.join(self.index.len().to_string()))
+            .map_err(|e| io("linking a unit", e))?;
+        self.bytes += len;
+        self.index.push(Unit {
+            hash,
+            lens: unit.iter().map(|slot| slot.len() as u64).collect(),
+        });
+        Ok(())
+    }
+
+    fn root(&self) -> &Path {
+        self.store.parent().unwrap_or(&self.store)
+    }
+
+    /// Puts the share in its place, unless its caller has gone (`held` is
+    /// the writer's alone): checked under the store's lock, so a drop sent
+    /// after the caller went finds the share or it never lands.
+    fn land(&self, held: &Arc<AtomicU64>) -> Result<ShareKept> {
+        let text = rmp_serde::to_vec(&self.index).map_err(|e| Error::Invalid(e.to_string()))?;
+        let digest = *blake3::hash(&text).as_bytes();
+        let _store = locked();
+        if Arc::strong_count(held) == 1 {
+            return Err(cut_short());
+        }
+        (|| -> std::io::Result<()> {
+            std::fs::write(self.tmp.join(INDEX), &text)?;
+            std::fs::File::open(&self.tmp)?.sync_all()?;
+            let _ = drop_dir(&self.dir);
+            std::fs::rename(&self.tmp, &self.dir)
+        })()
+        .map_err(|e| io("landing a share", e))?;
+        Ok((digest, self.bytes, self.fresh))
+    }
+}
+
+/// A share kept as its units come, on a thread of its own: `snapshot`'s of
+/// shard `shard` under `root`. Dropped before it landed, what it wrote goes.
+pub(crate) struct Saving {
+    // Goes before `units`, whose end sends the writer to land the share.
+    held: Arc<AtomicU64>,
+    units: Option<std::sync::mpsc::Sender<UnitBytes>>,
+    writer: Option<std::thread::JoinHandle<Result<ShareKept>>>,
+    kept: Option<ShareKept>,
+    /// The units taken.
+    pub(crate) taken: usize,
+}
+
+impl Saving {
+    pub(crate) fn begin(root: &Path, snapshot: &str, shard: u32, count: usize) -> Result<Saving> {
+        let mut share = Share::begin(root, snapshot, shard)?;
+        let (units, coming) = std::sync::mpsc::channel::<UnitBytes>();
+        let held = Arc::new(AtomicU64::new(0));
+        let written = Arc::clone(&held);
+        let writer = std::thread::Builder::new()
+            .name("snapshot-save".into())
+            .spawn(move || {
+                let kept = (|| {
+                    for unit in &coming {
+                        share.add(&unit)?;
+                        written.fetch_sub(bytes_of(&unit), Ordering::AcqRel);
+                    }
+                    if share.index.len() != count {
+                        return Err(cut_short());
+                    }
+                    share.land(&written)
+                })();
+                if kept.is_err() {
+                    let _store = locked();
+                    let index = std::mem::take(&mut share.index);
+                    let _ = remove_share(share.root(), &share.tmp, index);
+                }
+                kept
+            })
+            .map_err(|e| io("starting a save", e))?;
+        Ok(Saving {
+            units: Some(units),
+            held,
+            writer: Some(writer),
+            kept: None,
+            taken: 0,
+        })
+    }
+
+    /// Whether the disk has as much to write as it is given ahead.
+    pub(crate) fn behind(&self) -> bool {
+        self.held.load(Ordering::Acquire) >= BACKLOG
+    }
+
+    /// The share's next units; the writer's refusal is [`Self::kept`]'s.
+    pub(crate) fn take(&mut self, units: Vec<UnitBytes>) {
+        self.taken += units.len();
+        if let Some(to) = &self.units {
+            for unit in units {
+                self.held.fetch_add(bytes_of(&unit), Ordering::AcqRel);
+                let _ = to.send(unit);
+            }
+        }
+    }
+
+    /// Every unit given: what the share answers once it landed.
+    pub(crate) fn kept(&mut self) -> Result<Option<ShareKept>> {
+        self.units = None;
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.is_finished())
+        {
+            let writer = self.writer.take().expect("a writer that ended");
+            self.kept = Some(
+                writer
+                    .join()
+                    .map_err(|_| Error::Device("snapshot store: a save panicked".into()))??,
+            );
+        }
+        Ok(self.kept)
+    }
+
+    /// Whether the writer ended with units still to come: it refused one.
+    pub(crate) fn failed(&self) -> bool {
+        self.units.is_some() && self.writer.as_ref().is_some_and(|w| w.is_finished())
+    }
+}
+
+/// A share read ahead of the device on a thread of its own, its units in
+/// order.
+pub(crate) struct Loading {
+    units: std::sync::mpsc::Receiver<Result<UnitBytes>>,
+    held: Arc<AtomicU64>,
+    count: usize,
+    /// The units handed out.
+    pub(crate) taken: usize,
+}
+
+impl Loading {
+    /// The `count` units `snapshot`'s share of shard `shard` keeps, once its
+    /// index is the one `digest` names.
+    pub(crate) fn begin(
+        root: &Path,
+        snapshot: &str,
+        shard: u32,
+        digest: [u8; 32],
+        count: usize,
+    ) -> Result<Loading> {
+        component(snapshot)?;
+        let (dir, snapshot) = (share_dir(root, snapshot, shard), snapshot.to_string());
+        let (to, units) = std::sync::mpsc::channel();
+        let held = Arc::new(AtomicU64::new(0));
+        let ahead = Arc::clone(&held);
+        std::thread::Builder::new()
+            .name("snapshot-load".into())
+            .spawn(move || {
+                let index = match counted_index(&dir, &digest, &snapshot, shard, count) {
+                    Ok(index) => index,
+                    Err(error) => return drop(to.send(Err(error))),
+                };
+                for (at, unit) in index.iter().enumerate() {
+                    let read = read_unit(&dir, at, unit, &snapshot, shard);
+                    let refused = read.is_err();
+                    ahead.fetch_add(read.as_ref().map_or(0, bytes_of), Ordering::AcqRel);
+                    // A load let go takes nothing more.
+                    if to.send(read).is_err() || refused {
+                        return;
+                    }
+                    while ahead.load(Ordering::Acquire) >= BACKLOG && Arc::strong_count(&ahead) > 1
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+            })
+            .map_err(|e| io("starting a load", e))?;
+        Ok(Loading {
+            units,
+            held,
+            count,
+            taken: 0,
+        })
+    }
+
+    /// The next units read, about `most` bytes of them: none where the disk
+    /// is behind.
+    pub(crate) fn next(&mut self, most: u64) -> Result<Vec<UnitBytes>> {
+        let (mut units, mut bytes) = (Vec::new(), 0);
+        while bytes < most {
+            let unit = match self.units.try_recv() {
+                Ok(unit) => unit?,
+                Err(TryRecvError::Disconnected) if self.taken + units.len() < self.count => {
+                    return Err(Error::Device(
+                        "snapshot store: a load's reader ended before its last unit".into(),
+                    ));
+                }
+                Err(_) => break,
+            };
+            bytes += bytes_of(&unit);
+            units.push(unit);
+        }
+        self.held.fetch_sub(bytes, Ordering::AcqRel);
+        self.taken += units.len();
+        Ok(units)
+    }
+}
+
+fn counted_index(
+    dir: &Path,
+    digest: &[u8; 32],
     snapshot: &str,
     shard: u32,
-    digest: &[u8; 32],
     count: usize,
-) -> Result<Vec<Vec<Vec<u8>>>> {
-    component(snapshot)?;
-    let dir = share_dir(root, snapshot, shard);
-    let index = checked_index(&dir, digest)?;
+) -> Result<Vec<Unit>> {
+    let index = checked_index(dir, digest)?;
     if index.len() != count {
         return Err(Error::Invalid(format!(
             "snapshot store: shard {shard}'s share of `{snapshot}` keeps {} units, and {count} \
@@ -160,33 +363,27 @@ pub(crate) fn load(
             index.len()
         )));
     }
-    index
-        .iter()
-        .enumerate()
-        .map(|(at, unit)| {
-            let bytes =
-                std::fs::read(dir.join(at.to_string())).map_err(|e| io("reading a unit", e))?;
-            let mut hasher = blake3::Hasher::new();
-            let mut rest = bytes.as_slice();
-            let mut slots = Vec::with_capacity(unit.lens.len());
-            for &len in &unit.lens {
-                let (slot, tail) = rest
-                    .split_at_checked(usize::try_from(len).unwrap_or(usize::MAX))
-                    .ok_or_else(|| Error::Invalid("snapshot store: a unit is cut short".into()))?;
-                hasher.update(&len.to_le_bytes());
-                hasher.update(slot);
-                slots.push(slot.to_vec());
-                rest = tail;
-            }
-            if !rest.is_empty() || hasher.finalize().as_bytes() != &unit.hash {
-                return Err(Error::Invalid(format!(
-                    "snapshot store: unit {at} of shard {shard}'s share of `{snapshot}` is not \
-                     what was kept"
-                )));
-            }
-            Ok(slots)
-        })
-        .collect()
+    Ok(index)
+}
+
+fn read_unit(dir: &Path, at: usize, unit: &Unit, snapshot: &str, shard: u32) -> Result<UnitBytes> {
+    let bytes = std::fs::read(dir.join(at.to_string())).map_err(|e| io("reading a unit", e))?;
+    let mut rest = bytes.as_slice();
+    let mut slots = Vec::with_capacity(unit.lens.len());
+    for &len in &unit.lens {
+        let (slot, tail) = rest
+            .split_at_checked(usize::try_from(len).unwrap_or(usize::MAX))
+            .ok_or_else(|| Error::Invalid("snapshot store: a unit is cut short".into()))?;
+        slots.push(slot.to_vec());
+        rest = tail;
+    }
+    if !rest.is_empty() || hash_of(&slots) != unit.hash {
+        return Err(Error::Invalid(format!(
+            "snapshot store: unit {at} of shard {shard}'s share of `{snapshot}` is not what was \
+             kept"
+        )));
+    }
+    Ok(slots)
 }
 
 fn checked_index(dir: &Path, digest: &[u8; 32]) -> Result<Vec<Unit>> {
@@ -340,6 +537,32 @@ fn links(_meta: &std::fs::Metadata) -> u64 {
 mod tests {
     use super::*;
 
+    fn save(root: &Path, snapshot: &str, shard: u32, units: &[UnitBytes]) -> Result<ShareKept> {
+        let mut saving = Saving::begin(root, snapshot, shard, units.len())?;
+        saving.take(units.to_vec());
+        loop {
+            if let Some(kept) = saving.kept()? {
+                return Ok(kept);
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn load(
+        root: &Path,
+        snapshot: &str,
+        shard: u32,
+        digest: &[u8; 32],
+        count: usize,
+    ) -> Result<Vec<UnitBytes>> {
+        let mut loading = Loading::begin(root, snapshot, shard, *digest, count)?;
+        let mut units = Vec::new();
+        while units.len() < count {
+            units.extend(loading.next(1)?);
+        }
+        Ok(units)
+    }
+
     fn root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pie-shard-snap-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -391,6 +614,54 @@ mod tests {
         save(&root, "a", 1, &[vec![vec![8u8; 3]]]).unwrap();
         assert!(load(&root, "a", 1, &digest, 1).is_err());
         assert!(save(&root, "../x", 1, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_save_let_go_before_its_last_unit_leaves_nothing() {
+        let root = root("cut");
+        let units = vec![vec![vec![1u8; 8]], vec![vec![2u8; 4]]];
+        let (digest, ..) = save(&root, "kept", 0, &units[..1]).unwrap();
+        let mut saving = Saving::begin(&root, "cut", 0, 3).unwrap();
+        saving.take(units.clone());
+        let writer = saving.writer.take().unwrap();
+        drop(saving);
+        assert!(writer.join().unwrap().is_err());
+        assert!(!share_dir(&root, "cut", 0).with_extension("tmp").exists());
+        assert_eq!(std::fs::read_dir(root.join(UNITS)).unwrap().count(), 1);
+        assert_eq!(load(&root, "kept", 0, &digest, 1).unwrap(), units[..1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Its caller gone with every unit given, the share lands nowhere: the
+    /// drop that follows may have passed already.
+    #[test]
+    fn a_save_let_go_before_it_lands_never_lands() {
+        let root = root("late");
+        let mut saving = Saving::begin(&root, "late", 0, 1).unwrap();
+        let writer = saving.writer.take().unwrap();
+        let store = locked();
+        saving.take(vec![vec![vec![1u8; 8]]]);
+        drop(saving);
+        drop(store);
+        assert!(writer.join().unwrap().is_err());
+        assert!(!share_dir(&root, "late", 0).exists());
+        assert_eq!(std::fs::read_dir(root.join(UNITS)).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_save_its_disk_refuses_says_so_and_leaves_nothing() {
+        let root = root("refused");
+        let units = vec![vec![vec![1u8; 8]], vec![vec![2u8; 4]]];
+        let mut saving = Saving::begin(&root, "a", 0, 3).unwrap();
+        std::fs::remove_dir_all(root.join(UNITS)).unwrap();
+        saving.take(units);
+        while !saving.failed() {
+            std::thread::yield_now();
+        }
+        assert!(saving.kept().is_err());
+        assert!(!root.join(SHARES).join("a").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

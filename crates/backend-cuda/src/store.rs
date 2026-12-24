@@ -1819,6 +1819,75 @@ impl Pools {
         self.chunks.span(Kind::Rs, page, offset, bytes)
     }
 
+    /// The kind of the slots the shape `shape` names, and a slot's bytes.
+    fn slots_of(&self, shape: engine::chunk::ShapeId) -> Result<(Kind, u64)> {
+        let kind = Self::kind_of(shape)?;
+        let laid = self.chunks.layout().shape(kind).ok_or_else(|| {
+            Fault::program(
+                "store::chunks",
+                format!("a slot copy of a {} in a load that lays none", kind.name()),
+            )
+        })?;
+        Ok((kind, laid.slot_bytes))
+    }
+
+    /// Each slot `(shape, slot)` whole, behind what `stream` and the swaps
+    /// hold.
+    pub fn read_slots(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        slots: &[(engine::chunk::ShapeId, u32)],
+    ) -> Result<Vec<Vec<u8>>> {
+        self.fence_all_swaps(stream)?;
+        slots
+            .iter()
+            .map(|&(shape, slot)| {
+                let (kind, bytes) = self.slots_of(shape)?;
+                self.seat_pages(kind, [u64::from(slot)])?;
+                let mut read = vec![0u8; usize::try_from(bytes).unwrap_or(0)];
+                let at = self.chunks.span(kind, slot, 0, bytes)?;
+                crate::device::alloc::copy_d2h_on(stream, at, &mut read)?;
+                Ok(read)
+            })
+            .collect()
+    }
+
+    /// Writes `bytes[i]` over slot `slots[i]` whole, behind what `stream`
+    /// and the swaps hold.
+    pub fn write_slots(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        slots: &[(engine::chunk::ShapeId, u32)],
+        bytes: &[Vec<u8>],
+    ) -> Result<()> {
+        let mut to = Vec::with_capacity(slots.len());
+        for (&(shape, slot), given) in slots.iter().zip(bytes) {
+            let (kind, bytes) = self.slots_of(shape)?;
+            if given.len() as u64 != bytes {
+                return Err(Fault::Residency(format!(
+                    "a {} of {bytes} bytes written with {}",
+                    kind.name(),
+                    given.len()
+                )));
+            }
+            to.push((kind, slot, bytes));
+        }
+        if slots.len() != bytes.len() {
+            return Err(Fault::Residency(format!(
+                "{} slots written with {} slots' bytes",
+                slots.len(),
+                bytes.len()
+            )));
+        }
+        self.fence_all_swaps(stream)?;
+        for ((kind, slot, len), given) in to.into_iter().zip(bytes) {
+            self.seat_pages(kind, [u64::from(slot)])?;
+            let at = self.chunks.span(kind, slot, 0, len)?;
+            crate::device::alloc::copy_h2d_on(stream, at, given)?;
+        }
+        Ok(())
+    }
+
     /// Copies whole slots of the shape `shape` names, `(src, dst)`, on
     /// `stream`: a shared tail slot's rows onto the slot a fire then writes.
     pub fn copy_whole_slots(
@@ -1827,18 +1896,7 @@ impl Pools {
         shape: engine::chunk::ShapeId,
         pairs: &[[u32; 2]],
     ) -> Result<()> {
-        let kind = Self::kind_of(shape)?;
-        let bytes = self
-            .chunks
-            .layout()
-            .shape(kind)
-            .map(|shape| shape.slot_bytes)
-            .ok_or_else(|| {
-                Fault::program(
-                    "store::chunks",
-                    format!("a slot copy of a {} in a load that lays none", kind.name()),
-                )
-            })?;
+        let (kind, bytes) = self.slots_of(shape)?;
         self.seat_pages(kind, pairs.iter().flatten().map(|&slot| u64::from(slot)))?;
         self.fence_all_swaps(stream)?;
         for &[src, dst] in pairs {
