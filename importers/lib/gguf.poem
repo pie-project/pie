@@ -14,6 +14,9 @@ def v_head_order(prefix, heads, width, k_heads, rep):
         idx.extend(range(base, base + width))
     return idx
 
+# The leaves of a routed MLP, its experts the leading axis of each.
+ROUTED = ["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "exp_probs_b.bias"]
+
 def halves(heads, width):
     """The rows taking a query or key projection of `width` rows from the
     order llama.cpp's converters give a `llama` model's, each head's rotated
@@ -49,17 +52,15 @@ def read_decoder(b, s, block, heads = None, plus_one = False, cut = False):
                 b.read_expr(weight, src(name).gather(0, halves(turned[leaf], weight.shape[0])))
             elif leaf.endswith("_norm.weight"):
                 norm(weight, name)
-            elif cut and leaf in ["ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]:
+            elif cut and leaf in ROUTED:
                 b.read_expr(weight, cut_rows(src(name), name, weight.shape[0], cut))
             else:
                 b.read(weight, name)
 
-def attended(w):
-    """The leaves of the layer `w` a plain decoder has: its two norms, its
-    projections, and its queries' and keys' norms where it has them."""
-    a = w.attn
+def projected(a):
+    """The leaves of the attention `a`: its projections, and its queries' and
+    keys' norms where it has them."""
     leaves = {
-        "attn_norm.weight": w.attn_norm.w,
         "attn_q.weight": a.q,
         "attn_k.weight": a.k,
         "attn_v.weight": a.v,
@@ -82,7 +83,8 @@ def plain(w):
     """The leaves of a layer of one norm before its attention and one before
     its MLP, dense or routed."""
     mlp = getattr(w, "mlp", w)
-    return dict(attended(w), **dict({"ffn_norm.weight": w.mlp_norm.w}, **(routed(mlp) if hasattr(mlp, "router") else dense(mlp))))
+    norms = {"attn_norm.weight": w.attn_norm.w, "ffn_norm.weight": w.mlp_norm.w}
+    return dict(norms, **dict(projected(w.attn), **(routed(mlp) if hasattr(mlp, "router") else dense(mlp))))
 
 def gguf(architecture, extra):
     """llama.cpp's GGUF of `general.architecture`, read by `extra`."""

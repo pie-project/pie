@@ -45,16 +45,18 @@ impl Dtype {
     }
 }
 
-/// A release on disk: its directory, and the names of the tensors it holds.
+/// A release on disk: its directory, or the one file of it an import is
+/// given, and the names of the tensors it holds.
 pub struct Release {
     dir: tempfile::TempDir,
+    file: Option<PathBuf>,
     pub names: Vec<String>,
 }
 
 impl Release {
     #[must_use]
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        self.file.as_deref().unwrap_or(self.dir.path())
     }
 
     /// Writes `contents` to the file `name` beside the weights: a
@@ -149,7 +151,11 @@ impl Tensors {
         let dir = tempfile::tempdir().expect("a directory for the release");
         let names = self.held.iter().map(|(name, _, _)| name.clone()).collect();
         write_safetensors(&dir.path().join("model.safetensors"), &self.held);
-        Release { dir, names }
+        Release {
+            dir,
+            file: None,
+            names,
+        }
     }
 }
 
@@ -184,6 +190,55 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Dtype)]) {
         .expect("the header is written");
     file.set_len(8 + text.len() as u64 + at)
         .expect("the data is sized");
+}
+
+/// llama.cpp's GGUF of `architecture`, zero-valued: each of `tensors` by its
+/// name and shape, one of two axes or more and whole blocks a row in Q4_K,
+/// any other in f32.
+#[must_use]
+pub fn gguf(architecture: &str, tensors: &[(String, Vec<u64>)]) -> Release {
+    let string = |out: &mut Vec<u8>, text: &str| {
+        out.extend((text.len() as u64).to_le_bytes());
+        out.extend(text.as_bytes());
+    };
+    let mut head = b"GGUF".to_vec();
+    head.extend(3u32.to_le_bytes());
+    head.extend((tensors.len() as u64).to_le_bytes());
+    head.extend(1u64.to_le_bytes());
+    string(&mut head, "general.architecture");
+    head.extend(8u32.to_le_bytes());
+    string(&mut head, architecture);
+    let mut at = 0u64;
+    for (name, shape) in tensors {
+        string(&mut head, name);
+        head.extend((shape.len() as u32).to_le_bytes());
+        for dim in shape.iter().rev() {
+            head.extend(dim.to_le_bytes());
+        }
+        let weights: u64 = shape.iter().product();
+        let blocks = shape.len() > 1 && shape[shape.len() - 1].is_multiple_of(256);
+        let (kind, bytes) = if blocks {
+            (12u32, weights / 256 * 144)
+        } else {
+            (0, weights * 4)
+        };
+        head.extend(kind.to_le_bytes());
+        head.extend(at.to_le_bytes());
+        at += bytes.next_multiple_of(32);
+    }
+    head.resize(head.len().next_multiple_of(32), 0);
+    let dir = tempfile::tempdir().expect("a directory for the release");
+    let path = dir.path().join("model.gguf");
+    let mut file = File::create(&path).expect("the release is created");
+    file.write_all(&head).expect("the header is written");
+    file.set_len(head.len() as u64 + at)
+        .expect("the data is sized");
+    let names = tensors.iter().map(|(name, _)| name.clone()).collect();
+    Release {
+        dir,
+        file: Some(path),
+        names,
+    }
 }
 
 /// The directory of architectures, `models/`.
