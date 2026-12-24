@@ -339,34 +339,26 @@ impl Windows {
             };
             step_regime.push(regime);
             tables[axis].spans_into(&region.mask, &mut spans);
-            let patch = match tables[poem_ir::RowAxis::Patches].span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
+            let side = |axis: poem_ir::RowAxis| {
+                fallback::side_span(trace, tables[axis], region, axis).map_err(|runs| {
+                    Fault::Fragmented {
                         region: at as u32,
                         runs,
                         promised: None,
-                    });
-                }
+                    }
+                })
             };
-            let voxel = match tables[poem_ir::RowAxis::Voxels].span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
+            let patch = side(poem_ir::RowAxis::Patches)?;
+            let voxel = side(poem_ir::RowAxis::Voxels)?;
             let mut segments_host: Vec<i32> = Vec::new();
             if spans.len() > 1 {
-                let bound = fallback::bound(compiled, axis, &region.mask);
-                if fallback::promised(compiled, axis, region) || spans.len() > bound as usize {
+                if let Some(promised) =
+                    fallback::own_runs_refused(compiled, axis, region, spans.len())
+                {
                     return Err(Fault::Fragmented {
                         region: at as u32,
                         runs: spans.len(),
-                        promised: fallback::promised(compiled, axis, region).then_some(bound),
+                        promised,
                     });
                 }
                 if fallback::grouped(compiled, axis, region.nodes.clone()) {

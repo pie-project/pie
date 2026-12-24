@@ -6332,3 +6332,205 @@ mod pool_paging_tests {
         assert_ne!(set(pooled), set(unwindowed));
     }
 }
+
+#[cfg(test)]
+mod side_span_tests {
+    use poem_exec::fire::fallback::{own_runs_refused, reads_axis, side_span};
+    use poem_exec::fire::{ClassWindow, WindowTable};
+    use poem_ir::{ClassSet, PerAxis, RowAxis};
+
+    /// Every set of `n` classes of at most `most`, smallest first.
+    fn subsets(n: usize, most: usize, mut f: impl FnMut(&[usize])) {
+        for size in 1..=most.min(n) {
+            let mut pick: Vec<usize> = (0..size).collect();
+            loop {
+                f(&pick);
+                let mut i = size;
+                while i > 0 && pick[i - 1] == n - size + i - 1 {
+                    i -= 1;
+                }
+                if i == 0 {
+                    break;
+                }
+                pick[i - 1] += 1;
+                for j in i..size {
+                    pick[j] = pick[j - 1] + 1;
+                }
+            }
+        }
+    }
+
+    /// `laid` classes a lane each, a row each, in the order given.
+    fn table(n: usize, laid: &[u8]) -> WindowTable {
+        let mut classes = vec![ClassWindow::default(); n];
+        for (at, &class) in laid.iter().enumerate() {
+            classes[class as usize] = ClassWindow {
+                row_offset: at as u32,
+                rows: 1,
+                lane_offset: at as u32,
+                lanes: 1,
+            };
+        }
+        WindowTable::seriated(classes, laid.iter().map(|&c| u32::from(c)).collect())
+    }
+
+    /// Every catalog program served with its picture parts, shaped as the
+    /// load shapes it (`super::shape`, the L40S's profile, its side streams
+    /// on and off), and every set of its classes laid in the order the plan
+    /// lays them: every region of every fire windows, on its own axis and
+    /// on each side axis, the rule window.rs asks. A token region of adapted
+    /// or scored classes beside pictures it does not hold (Qwen3-VL's LoRA
+    /// linears, under a picture prompt with an adapter beside two decoding
+    /// picture answers, one adapted) reads no picture row, so how its classes
+    /// lie on the patch axis is not asked; a region that reads one (a tower's
+    /// merge into the text) is, and keeps its one run.
+    #[test]
+    fn every_set_of_a_picture_program_s_classes_windows() {
+        let (chip, _) = crate::chip::resolve("NVIDIA L40S", &crate::chip::facts(8, 9, 142), None);
+        let grouped = crate::chip::Engine::of(&chip).grouped;
+        // Each rule's programs: an adapter's linears beside pictures
+        // (Qwen3-VL), a scored attention's plan (Qwen4), and both in sixteen
+        // classes (Gemma 3); every set of up to four classes, the three that
+        // laid the patch axis apart among them.
+        let served: Vec<&'static poem_compiler::catalog::Deployment> =
+            ["qwen3_vl", "qwen4", "gemma3"]
+                .iter()
+                .map(|stem| {
+                    let one_rank = || {
+                        poem_compiler::catalog::one_rank(poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16)
+                    };
+                    let plain = poem_compiler::catalog::target(stem, one_rank())
+                        .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
+                    let program = &plain.served.program;
+                    let parts: Vec<String> = program
+                        .media(&poem::star::Knobs::default())
+                        .into_keys()
+                        .filter(|part| program.parts().any(|p| p == part))
+                        .collect();
+                    assert!(!parts.is_empty(), "{stem} serves no picture part");
+                    let mut deploy = one_rank();
+                    deploy.parts = parts;
+                    poem_compiler::catalog::target(stem, deploy)
+                        .unwrap_or_else(|why| panic!("{stem} with its pictures: {}", why.0))
+                })
+                .collect();
+        let readers = poem_compiler::testing::sweep_over(
+            served,
+            poem_ir::Platform::Cuda,
+            |row, opened| {
+                let stem = &row.name;
+                let mut readers = 0usize;
+                for streams in [true, false] {
+                    let mut trace = opened.clone();
+                    let shaped =
+                        super::shape(&mut trace, &chip, 142, grouped, &crate::Knobs::default())
+                            .unwrap_or_else(|why| panic!("{stem} shapes: {why:?}"));
+                    let mut profile = shaped.profile;
+                    if !streams {
+                        profile.side_streams = 0;
+                        profile.branches = false;
+                        profile.dag_streams = false;
+                    }
+                    let load = engine::load::Budgets {
+                        max_lanes: 8,
+                        max_tokens: 2048,
+                        ..engine::load::Budgets::default()
+                    };
+                    let mut budgets =
+                        poem_compiler::Budgets::of(poem_compiler::Budget::new(8, 2048));
+                    if let Some(ladder) = crate::api::patch_ladder(&trace, &load) {
+                        budgets = budgets.with_patches(ladder);
+                    }
+                    if let Some(ladder) =
+                        poem_compiler::VoxelLadder::of(&trace, Some(4096), None, load.max_lanes)
+                    {
+                        budgets = budgets.with_voxels(ladder);
+                    }
+                    let compiled = poem_compiler::compile_axes_remembering(
+                        &trace,
+                        &budgets,
+                        &profile,
+                        &poem_compiler::Carves::default(),
+                    )
+                    .unwrap_or_else(|why| panic!("{stem} compiles: {why:?}"));
+                    let n = compiled.classes.classes.len();
+                    let template = compiled.template();
+                    let mut on: PerAxis<Vec<bool>> = PerAxis::from_fn(|_| vec![false; n]);
+                    for (at, region) in template.iter().enumerate() {
+                        for class in region.mask.iter().filter(|&c| c < n) {
+                            on[compiled.axis_of(at)][class] = true;
+                        }
+                    }
+                    // The regions of another axis that read a picture's rows, each
+                    // still asked its one run there: laid apart, it is refused.
+                    for (at, region) in template.iter().enumerate() {
+                        let own = compiled.axis_of(at);
+                        for side in [RowAxis::Patches, RowAxis::Voxels] {
+                            if side == own || !reads_axis(&trace, region.nodes.clone(), side) {
+                                continue;
+                            }
+                            let held: Vec<u8> = region
+                                .mask
+                                .iter()
+                                .filter(|&c| c < n && on[side][c])
+                                .map(|c| c as u8)
+                                .collect();
+                            // (every class whose pictures it reads is in its mask, so a
+                            // fire never lays one apart there: a class of no picture
+                            // is laid between them, which the rule must refuse)
+                            let Some(apart) =
+                                (0..n as u8).find(|&c| !region.mask.contains(c as usize))
+                            else {
+                                continue;
+                            };
+                            if held.len() < 2 {
+                                continue;
+                            }
+                            readers += 1;
+                            let laid = [&held[..1], &[apart][..], &held[1..]].concat();
+                            assert_eq!(
+                                side_span(&trace, &table(n, &laid), region, side),
+                                Err(2),
+                                "{stem}: region {at} reads {side:?} rows and is not asked their run"
+                            );
+                        }
+                    }
+                    subsets(n, 4, |pick| {
+                        let tables = PerAxis::from_fn(|axis| {
+                            compiled.order_for(axis).map(|order| {
+                                let present =
+                                    ClassSet::of(pick.iter().copied().filter(|&c| on[axis][c]));
+                                table(n, &order.class_order(&present))
+                            })
+                        });
+                        for (at, region) in template.iter().enumerate() {
+                            let own = compiled.axis_of(at);
+                            for side in [RowAxis::Patches, RowAxis::Voxels] {
+                                if let Some(laid) = &tables[side] {
+                                    assert!(
+                                        side_span(&trace, laid, region, side).is_ok(),
+                                        "{stem} (streams {streams}): classes {pick:?} refused in region {at} \
+                                     on {side:?}"
+                                    );
+                                }
+                            }
+                            if let Some(laid) = &tables[own] {
+                                let runs = laid.spans(&region.mask).len();
+                                assert_eq!(
+                                    own_runs_refused(&compiled, own, region, runs),
+                                    None,
+                                    "{stem} (streams {streams}): classes {pick:?} in {runs} runs of region {at}"
+                                );
+                            }
+                        }
+                    });
+                }
+                assert!(
+                    readers > 0,
+                    "{stem}: no token region reads a picture's rows"
+                );
+            },
+        );
+        assert_eq!(readers.len(), 3, "each program traces");
+    }
+}

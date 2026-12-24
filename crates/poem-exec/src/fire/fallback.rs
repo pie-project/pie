@@ -1,8 +1,9 @@
 use core::ops::Range;
 
 use crate::error::KernelError;
+use crate::fire::{MaskSpan, WindowTable};
 use poem_compiler::{CompiledModel, Fallback, Phase, PqTree, Region};
-use poem_ir::{ClassSet, Node, Operands, RowAxis, Trace, ValueId};
+use poem_ir::{ClassSet, Node, Operands, RowAxis, Trace, Ty, ValueId};
 
 #[must_use]
 pub fn answers(compiled: &CompiledModel, axis: RowAxis, nodes: Range<u32>) -> Vec<Fallback> {
@@ -91,6 +92,69 @@ pub fn bound(compiled: &CompiledModel, axis: RowAxis, mask: &ClassSet) -> u32 {
 #[must_use]
 pub fn promised(compiled: &CompiledModel, axis: RowAxis, region: &Region) -> bool {
     region.phase == Phase::Capture && answers(compiled, axis, region.nodes.clone()).is_empty()
+}
+
+/// Whether a node of `nodes` holds a value whose rows lie on `axis`: its
+/// first dimension's axis. A window cuts such a value by its span on that
+/// axis, and nothing else of the region reads that span.
+#[must_use]
+pub fn reads_axis(trace: &Trace, nodes: Range<u32>, axis: RowAxis) -> bool {
+    let mut values: Vec<ValueId> = Vec::new();
+    for node in nodes {
+        if let Some(node) = trace.nodes.get(node as usize) {
+            node.op.inputs(&mut values);
+            node.op.outputs(&mut values);
+        }
+    }
+    values.iter().any(|value| {
+        matches!(
+            trace.values.get(value.0 as usize).map(|decl| &decl.ty),
+            Some(Ty::Tensor { shape, .. })
+                if shape.first().and_then(|dim| dim.axis()) == Some(axis)
+        )
+    })
+}
+
+/// `region`'s span on `axis` in `table`, beside its own axis's: one run of
+/// rows, or none. A mask in more runs than one is refused (`Err` with their
+/// count) only where the region reads a value on `axis` ([`reads_axis`]): a
+/// region that reads none never asks that span, so how its classes lie there
+/// does not matter (a token region of adapted classes beside pictures of
+/// classes it does not hold).
+///
+/// # Errors
+///
+/// The runs of `region`'s mask on `axis`, where it reads a value there and
+/// they are more than one.
+pub fn side_span(
+    trace: &Trace,
+    table: &WindowTable,
+    region: &Region,
+    axis: RowAxis,
+) -> Result<MaskSpan, usize> {
+    match table.span(&region.mask) {
+        Ok(span) => Ok(span.unwrap_or_default()),
+        Err(runs) if reads_axis(trace, region.nodes.clone(), axis) => Err(runs),
+        Err(_) => Ok(MaskSpan::default()),
+    }
+}
+
+/// Whether `runs` runs of `region`'s rows on its own axis are refused: a
+/// region P4 promised one launch, or more runs than its bound. `Some` with
+/// what P4 counted where promised.
+#[must_use]
+pub fn own_runs_refused(
+    compiled: &CompiledModel,
+    axis: RowAxis,
+    region: &Region,
+    runs: usize,
+) -> Option<Option<u32>> {
+    if runs <= 1 {
+        return None;
+    }
+    let bound = bound(compiled, axis, &region.mask);
+    let promised = promised(compiled, axis, region);
+    (promised || runs > bound as usize).then_some(promised.then_some(bound))
 }
 
 #[must_use]
@@ -194,6 +258,79 @@ mod tests {
         let y = b.op(v, 4, Guard::Always);
         b.out(y);
         b
+    }
+
+    fn region(nodes: Range<u32>, mask: &[usize]) -> Region {
+        Region {
+            nodes,
+            mask: ClassSet::of(mask.iter().copied()),
+            phase: Phase::Capture,
+            axis: Some(RowAxis::Tokens),
+            lowering: poem_compiler::Lowering::AlwaysLaunch,
+            stream: 0,
+            wait: Vec::new(),
+            open: None,
+            close: None,
+            collective: false,
+            ep_collective: false,
+            eager_only: false,
+        }
+    }
+
+    /// A region asks a side axis's span, and so its one run, only where it
+    /// reads or writes a value rowed there: a token region of classes 0 and
+    /// 2, whose pictures lie apart beside class 1's, lays whole; the
+    /// regions that write the patch rows and that read them are refused.
+    #[test]
+    fn a_side_span_is_asked_only_of_a_region_that_reads_or_writes_its_rows() {
+        let mut b = Build::new();
+        let x = b.input(8);
+        let token = b.op(x, 4, Guard::Always);
+        let written = b.op(token, 4, Guard::Always);
+        let read = b.op(written, 4, Guard::Always);
+        b.out(read);
+        let mut trace = b.trace;
+        trace.values[written.0 as usize].ty = Ty::Tensor {
+            shape: vec![poem_ir::Dim::Patches, poem_ir::Dim::Const(4)],
+            dtype: poem_ir::Dtype::Bf16,
+        };
+        let (only_tokens, writes, reads) = (0..1, 1..2, 2..3);
+        assert!(!reads_axis(&trace, only_tokens.clone(), RowAxis::Patches));
+        assert!(reads_axis(&trace, writes.clone(), RowAxis::Patches));
+        assert!(reads_axis(&trace, reads.clone(), RowAxis::Patches));
+
+        let lane = |row_offset: u32| crate::fire::ClassWindow {
+            row_offset,
+            rows: 4,
+            lane_offset: row_offset / 4,
+            lanes: 1,
+        };
+        let pictures = WindowTable::new(vec![lane(0), lane(4), lane(8)]);
+        assert_eq!(
+            side_span(
+                &trace,
+                &pictures,
+                &region(only_tokens, &[0, 2]),
+                RowAxis::Patches
+            ),
+            Ok(MaskSpan::default())
+        );
+        for nodes in [writes, reads] {
+            assert_eq!(
+                side_span(&trace, &pictures, &region(nodes, &[0, 2]), RowAxis::Patches),
+                Err(2)
+            );
+        }
+        let reading = region(2..3, &[0, 1]);
+        assert_eq!(
+            side_span(&trace, &pictures, &reading, RowAxis::Patches),
+            Ok(crate::fire::ClassWindow {
+                row_offset: 0,
+                rows: 8,
+                lane_offset: 0,
+                lanes: 2,
+            })
+        );
     }
 
     #[test]
