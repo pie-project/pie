@@ -7,8 +7,8 @@
 //! voxels (or patches) in (t, h, w) order.
 
 use poem_ir::{
-    Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands, Pooling,
-    RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
+    Attn, BinaryOp, Conv, Def, Dim, Dtype, Elemwise, Gather, GeomKind, InputAxis, Operands,
+    Pooling, RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
 };
 
 use super::{Forward, Held, Output, Run, Values, dot, dot_f64, sigmoid};
@@ -452,11 +452,17 @@ impl Forward {
                             v.len()
                         ));
                     }
-                    Some(Held::Floats {
-                        rows: want,
-                        width: width as usize,
-                        v: std::sync::Arc::new(v.clone()),
-                    })
+                    let whole =
+                        matches!(&decl.ty, Ty::Tensor { dtype, .. } if *dtype == Dtype::I32);
+                    if whole {
+                        ints(want, width as usize, v.iter().map(|&v| v as i32).collect())
+                    } else {
+                        Some(Held::Floats {
+                            rows: want,
+                            width: width as usize,
+                            v: std::sync::Arc::new(v.clone()),
+                        })
+                    }
                 }
                 // the rows read out: every row of the classes whose nodes read them out (a
                 // stream step reads out each of its rows)
