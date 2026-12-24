@@ -188,17 +188,20 @@ impl Detector {
         let mel = self.conv.input_on(InputAxis::Voxel)?;
         let x = Channel::from_shaped([(window / len) as u32, mels as u32, len as u32, 1], x);
         let [first, rows] = self.turns.rows;
-        let stem = Channel::new([rows, self.conv.width("features")?], dtype::f32);
+        let stem = Channel::new([rows, self.conv.width("features")?], dtype::f32).queued();
         let pass = self.conv.pass()?;
+        pass.release_on_drop();
         pass.input(0, &mel.name, &x)?;
         pass.epilogue(move || stem.put(intrinsics::output_rows(0, "features", rows)));
         pass.submit(&self.pipe).context("the convolutions")?;
 
         let (clip, heard) = (
             WorkingSet::new(),
-            Channel::new([rows - first, self.encode.width("hidden")?], dtype::f32),
+            Channel::new([rows - first, self.encode.width("hidden")?], dtype::f32).queued(),
         );
         let pass = self.encode.pass()?;
+        pass.release_on_drop();
+        rows_of(&self.encode, &pass, rows)?;
         pass.input(0, &self.encode.input_on(InputAxis::Row)?.name, &stem)?;
         pass.state(&[&clip], StateGeometry::folding())?;
         pass.epilogue(move || {
@@ -210,36 +213,56 @@ impl Detector {
         let [slot, open, close, plays, idle] = self.marks;
         self.tell(&[self.next, open], |_| Ok(()))?;
         let pass = self.spoken.pass()?;
+        pass.release_on_drop();
+        rows_of(&self.spoken, &pass, rows - first)?;
         pass.input(0, &self.spoken.input_on(InputAxis::Row)?.name, &heard)?;
         pass.state(&[&self.trunk], StateGeometry::folding())?;
         let done = Channel::new([1], dtype::u32);
         pass.epilogue(move || done.put(iota(1)));
         pass.submit(&self.pipe).context("the chunk's rows")?;
 
-        let (said, labels) = (Channel::new([8], dtype::f32), self.labels);
+        let (said, labels) = (Channel::new([8], dtype::f32), Channel::from(self.labels));
         let last = Channel::from([1u32]);
-        self.tell(&[close, if playing { plays } else { idle }], |pass| {
+        let marks = self.tell(&[close, if playing { plays } else { idle }], |pass| {
             pass.readout(&last)?;
             pass.epilogue(move || {
                 let logits = reshape(intrinsics::output(0, "logits"), [intrinsics::vocab()]);
-                said.put(gather(logits, Tensor::constant(labels.to_vec())));
+                said.put(gather(logits, labels.take()));
             });
             Ok(())
         })?;
         self.next = slot;
-        said.take_host::<Vec<f32>>().await
+        let logits = said.take_host::<Vec<f32>>().await;
+        // Its channels are read: they go with it.
+        drop(marks);
+        logits
     }
 
     /// Two tokens into the trunk, read by what `read` adds.
-    fn tell(&self, tokens: &[u32; 2], read: impl FnOnce(&ForwardPass) -> Result<()>) -> Result<()> {
+    fn tell(
+        &self,
+        tokens: &[u32; 2],
+        read: impl FnOnce(&ForwardPass) -> Result<()>,
+    ) -> Result<ForwardPass> {
         let pass = self.text.pass()?;
+        pass.release_on_drop();
         let tokens = Channel::from(tokens.map(|t| t as i32));
         let indptr = Channel::from([0u32, 2]);
         pass.embed(&tokens, &indptr)?;
         pass.state(&[&self.trunk], StateGeometry::folding())?;
         read(&pass)?;
-        pass.submit(&self.pipe).context("the chunk's marks")
+        pass.submit(&self.pipe).context("the chunk's marks")?;
+        Ok(pass)
     }
+}
+
+/// Binds `lane`'s `rows` token rows, which its input stands in for.
+fn rows_of(lane: &Lane, pass: &ForwardPass, rows: u32) -> Result<()> {
+    if lane.decl.embeds {
+        let (pads, ends) = (vec![0i32; rows as usize], [0u32, rows]);
+        pass.embed(&Channel::from(pads), &Channel::from(ends))?;
+    }
+    Ok(())
 }
 
 /// What the run hears: a file's samples, whole, or a client's as they come.

@@ -145,6 +145,9 @@ def detector_meta(c):
     # rows it reads `rows`; it writes `[slot, open, rows, close, state]` and
     # the last row says the label. `decode` turns those into decisions.
     return {
+        # A chunk is 8 rows, and a context starts over by its 2000th.
+        "context": 16000,
+        "period_ms": 320.0,
         "audio": dict(hearing(c), scale = "floored", floor = -6.558402478694916),
         "turns": {
             "frames": 32,
