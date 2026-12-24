@@ -6,14 +6,16 @@
 # encoders and the 16-channel AutoencoderKL VAE. Its readings: `text`,
 # `text_2`, `text_3`, `denoise`, `vae.decode`, `vae.encode` and `schedule`,
 # the flow schedule it samples under (its `c.steps` sigmas at its shift,
-# resampled to the steps asked). Its DiT's and encoders' projections and
-# tables are the group `proj`, held at the deployment's precision; the VAE
+# resampled to the steps asked). Its joint blocks' attention projections and
+# feed-forwards are the group `blocks`, their modulation `modulation`, the
+# rest of its DiT's and its encoders' projections and tables `proj`; the VAE
 # states its own dtypes. Read from Stability's (ComfyUI's) single file or a
 # diffusers pipeline.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
 load("./lib/sizes.poem", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
@@ -35,12 +37,12 @@ def embedder(in_dim, dim):
 def dual_image_attn(dim, head_dim, eps):
     """SD3.5 Medium secondary image-only self-attention (`x_block.attn2` / `attn2`)."""
     s = struct(
-        q = linear(dim, dim, group = "proj", bias = True),
-        k = linear(dim, dim, group = "proj", bias = True),
-        v = linear(dim, dim, group = "proj", bias = True),
+        q = linear(dim, dim, group = "blocks", bias = True),
+        k = linear(dim, dim, group = "blocks", bias = True),
+        v = linear(dim, dim, group = "blocks", bias = True),
         q_norm = rmsnorm_head(head_dim, eps = eps),
         k_norm = rmsnorm_head(head_dim, eps = eps),
-        out = linear(dim, dim, group = "proj", bias = True),
+        out = linear(dim, dim, group = "blocks", bias = True),
     )
 
     def forward(s, h, img_attn):
@@ -56,25 +58,25 @@ def joint_block(c, has_dual, pre_only):
     img_mod_w = (9 if has_dual else 6) * dim
     txt_mod_w = (2 if pre_only else 6) * dim
     s = struct(
-        img_mod = linear(dim, img_mod_w, group = "proj", bias = True),
-        img_q = linear(dim, dim, group = "proj", bias = True),
-        img_k = linear(dim, dim, group = "proj", bias = True),
-        img_v = linear(dim, dim, group = "proj", bias = True),
+        img_mod = linear(dim, img_mod_w, group = "modulation", bias = True),
+        img_q = linear(dim, dim, group = "blocks", bias = True),
+        img_k = linear(dim, dim, group = "blocks", bias = True),
+        img_v = linear(dim, dim, group = "blocks", bias = True),
         img_q_norm = rmsnorm_head(hd, eps = eps),
         img_k_norm = rmsnorm_head(hd, eps = eps),
-        img_out = linear(dim, dim, group = "proj", bias = True),
+        img_out = linear(dim, dim, group = "blocks", bias = True),
         dual = dual_image_attn(dim, hd, eps) if has_dual else None,
-        img_ff_in = linear(dim, c.inter, group = "proj", bias = True),
-        img_ff_out = linear(c.inter, dim, group = "proj", bias = True),
-        txt_mod = linear(dim, txt_mod_w, group = "proj", bias = True),
-        txt_q = linear(dim, dim, group = "proj", bias = True),
-        txt_k = linear(dim, dim, group = "proj", bias = True),
-        txt_v = linear(dim, dim, group = "proj", bias = True),
+        img_ff_in = linear(dim, c.inter, group = "blocks", bias = True),
+        img_ff_out = linear(c.inter, dim, group = "blocks", bias = True),
+        txt_mod = linear(dim, txt_mod_w, group = "modulation", bias = True),
+        txt_q = linear(dim, dim, group = "blocks", bias = True),
+        txt_k = linear(dim, dim, group = "blocks", bias = True),
+        txt_v = linear(dim, dim, group = "blocks", bias = True),
         txt_q_norm = rmsnorm_head(hd, eps = eps),
         txt_k_norm = rmsnorm_head(hd, eps = eps),
-        txt_out = None if pre_only else linear(dim, dim, group = "proj", bias = True),
-        txt_ff_in = None if pre_only else linear(dim, c.inter, group = "proj", bias = True),
-        txt_ff_out = None if pre_only else linear(c.inter, dim, group = "proj", bias = True),
+        txt_out = None if pre_only else linear(dim, dim, group = "blocks", bias = True),
+        txt_ff_in = None if pre_only else linear(dim, c.inter, group = "blocks", bias = True),
+        txt_ff_out = None if pre_only else linear(c.inter, dim, group = "blocks", bias = True),
     )
 
     def forward(s, carried, stemb_txt, stemb_img, lanes_txt, lanes_img, text, joint_attn, img_attn):
@@ -328,9 +330,20 @@ def sd35(c, kv = dtype.bf16):
                 "blocks": [[clip("text", "tokenizer", "projected", "end"), clip("text_2", "tokenizer_2", "projected", "end")]],
             },
         ]
+
+    # Imported to a target, the joint blocks' attention projections (the dual
+    # image attention's among them) and feed-forwards are held at it, their
+    # modulation at 8 bits under a narrower target; the embedders, the final
+    # layer, the three text encoders and the VAE stay wide. Stability's one
+    # quantized SD3.5 is its TensorRT repository's FP8 transformer, an ONNX
+    # graph not read here: the set is ours, P-Image's rule.
+    def precisions(target):
+        return {"proj": compute(target), "modulation": at_least_8_bits(target)}
+
     return program(
         s,
         forward,
+        precisions = precisions,
         meta = published(c, meta),
     )
 
