@@ -121,7 +121,7 @@ pub mod model {
         RowCount, SwitchDecl, adapters, channel_capacity, cut_clip, frame_size, frames_in_flight,
         holds_pass, kv_page_size, lane, max_pass_clips, max_pass_rows, max_pass_voxels,
         max_picture_blocks, max_sequence_tokens, meta, name, output_vocab_size, rs_state_size,
-        run_ahead_window, switches,
+        run_ahead_window, switches, takes_rows_back,
     };
 
     impl RowCount {
