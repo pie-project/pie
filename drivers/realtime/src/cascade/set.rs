@@ -57,6 +57,7 @@ impl Set {
             ("/tool_choice", json!("auto")),
             ("/max_output_tokens", json!("inf")),
             ("/audio/output/speed", json!(1.0)),
+            ("/truncation", json!("auto")),
         ] {
             let same = |v: &Value| *v == only || v.as_f64().is_some_and(|x| only == json!(x));
             if asked(path).is_some_and(|v| !same(v)) {
@@ -112,6 +113,7 @@ impl Set {
             "tools": self.tools.iter().map(tool).collect::<Vec<_>>(),
             "tool_choice": "auto",
             "max_output_tokens": "inf",
+            "truncation": "auto",
             "tracing": null,
             "prompt": null,
             "audio": {

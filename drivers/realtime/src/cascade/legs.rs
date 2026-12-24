@@ -8,6 +8,7 @@ use media::clip::{Filter, Resampler};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// A route as the driver's args state it.
 #[derive(Clone, Debug, Deserialize)]
@@ -30,38 +31,70 @@ fn rate() -> u32 {
 }
 
 impl Leg {
-    async fn ask(&self, body: Value) -> Result<Answer, String> {
+    /// Asks with `body`'s fields and, where any, `messages`, each written
+    /// out as it is sent: a long conversation's hold its audio.
+    ///
+    /// # Errors
+    /// It did not answer, or refused: `Past` a conversation too long for it.
+    async fn ask(&self, body: Value, messages: Vec<Rc<Value>>) -> Result<Answer, Refused> {
         let mut whole = self.body.clone();
         if let Value::Object(own) = body {
             whole.extend(own);
         }
+        let mut head = Value::Object(whole).to_string();
+        let mut tail = "";
+        if !messages.is_empty() {
+            head.truncate(head.len() - 1);
+            head.push_str(",\"messages\":[");
+            tail = "]}";
+        }
+        let parts = messages.into_iter().enumerate().map(|(i, message)| {
+            let comma = if i > 0 { "," } else { "" };
+            format!("{comma}{message}").into_bytes()
+        });
+        let parts = std::iter::once(head.into_bytes()).chain(parts);
+        let parts = parts.chain(std::iter::once(tail.into()));
         let headers: Vec<(&str, &str)> = (self.headers.iter())
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
-        let body = Value::Object(whole).to_string().into_bytes();
-        let answer = fetch::post(&self.url, &headers, body).await?;
-        if !(200..300).contains(&answer.status) {
-            let status = answer.status;
-            let why = answer.text(300).await;
-            return Err(format!("`{}` answered {status}: {why}", self.url));
+        let answer = fetch::post(&self.url, &headers, parts).await;
+        // Where it is served is the log's to know, not the client's.
+        let answer = answer.map_err(|why| {
+            eprintln!("{why}");
+            Refused::Failed("it did not answer".into())
+        })?;
+        if (200..300).contains(&answer.status) {
+            return Ok(answer);
         }
-        Ok(answer)
+        let status = answer.status;
+        let said = answer.text(2000).await;
+        eprintln!("`{}` answered {status}: {said}", self.url);
+        let error = serde_json::from_str::<Value>(&said).unwrap_or(Value::Null);
+        let why = match error["error"]["message"].as_str() {
+            Some(why) => why.to_string(),
+            None => format!("it answered {status}"),
+        };
+        Err(match status == 413 || past(&error["error"]) {
+            true => Refused::Past(why),
+            false => Refused::Failed(why),
+        })
     }
 
     /// Has the chat model answer `messages`, able to call `tools`; `tell` is
     /// told what it brings as it comes.
-    pub async fn think(&self, messages: Vec<Value>, tools: &[Value], tell: impl Fn(Thought)) {
-        let mut body = json!({"messages": messages, "stream": true});
+    pub async fn think(&self, messages: Vec<Rc<Value>>, tools: &[Value], tell: impl Fn(Thought)) {
+        let mut body = json!({"stream": true});
         if !tools.is_empty() {
             body["tools"] = tools.into();
         }
-        let done = match self.ask(body).await {
+        let done = match self.ask(body, messages).await {
             Ok(answer) => read(answer, &tell).await,
             Err(why) => Err(why),
         };
         tell(match done {
             Ok(calls) => Thought::Done(calls),
-            Err(why) => Thought::Failed(why),
+            Err(Refused::Past(why)) => Thought::TooLong(why),
+            Err(Refused::Failed(why)) => Thought::Failed(why),
         });
     }
 
@@ -72,7 +105,8 @@ impl Leg {
             body["voice"] = voice.into();
         }
         let said = async {
-            let mut answer = self.ask(body).await?;
+            let answer = self.ask(body, Vec::new()).await;
+            let mut answer = answer.map_err(Refused::why)?;
             let mut to = Resampler::new(self.rate, rate, Filter::SHARP);
             let (mut odd, mut any) = (Vec::new(), false);
             while let Some(bytes) = answer.next().await? {
@@ -100,9 +134,33 @@ impl Leg {
     }
 }
 
-async fn read(mut answer: Answer, tell: &impl Fn(Thought)) -> Result<Vec<Call>, String> {
+/// Why a route gives no answer.
+#[derive(Debug, PartialEq)]
+pub enum Refused {
+    /// What it was asked is longer than it takes.
+    Past(String),
+    Failed(String),
+}
+
+impl Refused {
+    fn why(self) -> String {
+        match self {
+            Refused::Past(why) | Refused::Failed(why) => why,
+        }
+    }
+}
+
+/// Whether `error`, as an OpenAI route states one, is of a prompt longer than
+/// its model's context: by its code, or by the words of a server that states
+/// none.
+fn past(error: &Value) -> bool {
+    let words = error["message"].as_str().unwrap_or_default();
+    error["code"] == "context_length_exceeded" || words.contains("maximum context length")
+}
+
+async fn read(mut answer: Answer, tell: &impl Fn(Thought)) -> Result<Vec<Call>, Refused> {
     let mut chat = Chat::default();
-    while let Some(bytes) = answer.next().await? {
+    while let Some(bytes) = answer.next().await.map_err(Refused::Failed)? {
         for thought in chat.push(&bytes)? {
             tell(thought);
         }
@@ -122,7 +180,7 @@ impl Chat {
     ///
     /// # Errors
     /// The model's error, told in the stream.
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Thought>, String> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Thought>, Refused> {
         let mut thoughts = Vec::new();
         for &byte in bytes {
             if byte != b'\n' {
@@ -138,9 +196,12 @@ impl Chat {
                 continue;
             };
             if !event["error"].is_null() {
-                return Err(event["error"]["message"]
-                    .as_str()
-                    .map_or_else(|| event["error"].to_string(), str::to_string));
+                let why = (event["error"]["message"].as_str())
+                    .map_or_else(|| event["error"].to_string(), str::to_string);
+                return Err(match past(&event["error"]) {
+                    true => Refused::Past(why),
+                    false => Refused::Failed(why),
+                });
             }
             let delta = &event["choices"][0]["delta"];
             match delta["content"].as_str().filter(|text| !text.is_empty()) {
@@ -211,6 +272,11 @@ mod tests {
             assert_eq!(chat.calls, [call]);
         }
         let error = b"data: {\"error\": {\"message\": \"full\"}}\n";
-        assert_eq!(Chat::default().push(error), Err("full".into()));
+        let failed = Refused::Failed("full".into());
+        assert_eq!(Chat::default().push(error), Err(failed));
+        let error = json!({"error": {"message": "m", "code": "context_length_exceeded"}});
+        let error = format!("data: {error}\n");
+        let past = Refused::Past("m".into());
+        assert_eq!(Chat::default().push(error.as_bytes()), Err(past));
     }
 }

@@ -18,11 +18,14 @@ struct Run {
     talk: Talk,
     answers: VecDeque<Answer>,
     /// The chat model's requests.
-    asked: Vec<Vec<Value>>,
+    asked: Vec<Vec<Rc<Value>>>,
     voiced: Vec<String>,
     dropped: Vec<u64>,
     /// What the client was told, and at which chunk.
     told: Vec<(u64, String, Value)>,
+    /// The tokens the chat model takes: 13 a second of audio, one a word.
+    takes: usize,
+    forgot: Vec<usize>,
     /// The results a tool gives at once.
     tool: Option<&'static str>,
     k: u64,
@@ -37,6 +40,8 @@ impl Run {
             voiced: Vec::new(),
             dropped: Vec::new(),
             told: Vec::new(),
+            takes: usize::MAX,
+            forgot: Vec::new(),
             tool: None,
             k: 0,
         }
@@ -62,6 +67,12 @@ impl Run {
                             self.talk.respond().unwrap();
                         }
                         self.told.push((self.k, kind, event));
+                    }
+                    Do::Forgot(turns) => self.forgot.push(turns),
+                    Do::Think { step, messages }
+                        if messages.iter().map(tokens).sum::<usize>() > self.takes =>
+                    {
+                        self.talk.thought(step, Thought::TooLong("full".into()));
                     }
                     Do::Think { step, messages } => {
                         self.asked.push(messages);
@@ -155,7 +166,7 @@ impl Run {
 
     /// The history the chat model was last asked with, a role and its text.
     fn history(&self) -> Vec<(String, String)> {
-        let text = |m: &Value| match &m["content"] {
+        let text = |m: &Rc<Value>| match &m["content"] {
             Value::String(text) => text.clone(),
             _ => "(audio)".into(),
         };
@@ -163,6 +174,17 @@ impl Run {
         last.iter()
             .map(|m| (m["role"].as_str().unwrap().into(), text(m)))
             .collect()
+    }
+}
+
+/// The tokens a message is.
+fn tokens(message: &Rc<Value>) -> usize {
+    match &message["content"] {
+        Value::String(text) => text.split_whitespace().count(),
+        parts => {
+            let audio = parts[0]["input_audio"]["data"].as_str().unwrap();
+            audio.len() * 3 / 4 / (2 * RATE as usize / 13)
+        }
     }
 }
 
@@ -286,4 +308,68 @@ fn a_reply_that_fails_is_begun_again_once() {
     run.hear(16, &turns);
     assert_eq!((run.asked.len(), run.at("error").len()), (2, 2));
     assert!(run.talk.respond().is_ok(), "the conversation goes on");
+}
+
+/// A conversation that outgrows a chat request forgets its oldest turns, a
+/// tool's result with its call, and goes on.
+#[test]
+fn a_long_conversation_forgets_its_beginning() {
+    let mut run = Run::new([Says("Let me look.", &["c1"])]);
+    run.tool = Some("shipped");
+    // A turn of 4 chunks is 1.28 s, 27 kB of base64 at 8 kHz.
+    run.talk.most = 150_000;
+    let mut lengths = Vec::new();
+    for turn in 0..12 {
+        let from = turn * 12;
+        run.hear(
+            12,
+            &[
+                (from + 1, Turn::Start { from: from + 1 }),
+                (from + 4, Turn::End),
+            ],
+        );
+        lengths.push(run.history().len());
+        assert_eq!(run.history()[0].0, "user");
+        let last = if turn == 0 { "tool" } else { "user" };
+        assert_eq!(run.history().last().unwrap().0, last);
+    }
+    assert!(lengths.iter().max() < Some(&14), "{lengths:?}");
+    let drops = lengths.windows(2).filter(|w| w[1] < w[0]).count();
+    assert!(
+        (2..=5).contains(&drops),
+        "a few turns at a time: {lengths:?}"
+    );
+    assert_eq!(run.at("error"), Vec::<u64>::new());
+}
+
+/// The same where it is the chat model's context that is full: it is asked
+/// again with less, the instructions kept; a turn it takes at no length goes
+/// unanswered, with one error, and the conversation goes on without it.
+#[test]
+fn a_full_context_forgets_and_a_turn_past_it_goes_unanswered() {
+    let mut run = Run::new([Says("Let me look.", &["c1"])]);
+    run.tool = Some("shipped");
+    run.talk.instructions = "Be brief.".into();
+    run.takes = 100;
+    let turn = |at: u64, long: u64| {
+        let start = Turn::Start { from: at + 1 };
+        [(at + 1, start), (at + long, Turn::End)]
+    };
+    for at in 0..14 {
+        run.hear(12, &turn(at * 12, 4));
+        let history = run.history();
+        assert_eq!(history[0], ("system".into(), "Be brief.".into()));
+        assert_eq!(history[1].0, "user", "{history:?}");
+    }
+    assert!((2..=6).contains(&run.forgot.len()), "{:?}", run.forgot);
+    let answered = run.at("response.done").len();
+    assert_eq!((answered, run.at("error").len()), (15, 0));
+    // Thirty chunks are 125 tokens.
+    run.hear(40, &turn(168, 30));
+    assert_eq!(run.at("error").len(), 1);
+    assert_eq!(run.at("response.done").len(), answered);
+    run.hear(12, &turn(208, 4));
+    assert_eq!(run.at("response.done").len(), answered + 1);
+    assert_eq!(run.at("error").len(), 1);
+    assert_eq!(run.history().last().unwrap().0, "user");
 }
