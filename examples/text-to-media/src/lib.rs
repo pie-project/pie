@@ -303,7 +303,7 @@ async fn main(input: Input) -> Result<Output> {
     }
     let rect = input.mask_rect.as_deref().map(parse_rect).transpose()?;
     let gray = match picture("mask", width, height)? {
-        Some(m) => Some(m.encode(ImageFormat::RawRgb8)?.bytes()),
+        Some(m) => Some(m.encode(ImageFormat::RawRgb8, None)?.bytes()),
         None => None,
     };
     let mask: Option<Vec<f32>> = (rect.is_some() || gray.is_some()).then(|| {
@@ -749,7 +749,7 @@ async fn main(input: Input) -> Result<Output> {
         };
         if !input.no_send {
             let media = Frames::concat(&clips.iter().collect::<Vec<_>>())?;
-            inferlet::session::send_frames(&media, format, &file)?;
+            inferlet::session::send_frames(&media, format, None, &file)?;
         }
         files.push(file);
     }

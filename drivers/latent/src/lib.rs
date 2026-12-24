@@ -1249,7 +1249,7 @@ async fn generate(
             if let Some((left, top, w, h)) = window {
                 picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
             }
-            pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+            pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
             continue;
         }
         let ws = WorkingSet::new();
@@ -1289,7 +1289,7 @@ async fn generate(
             picture = picture.crop(left as i32, top as i32, w, h, (0, 0, 0))?;
         }
         // The reply carries each PNG as base64 JSON, so it reads the bytes.
-        pngs.push(picture.encode(ImageFormat::Png)?.bytes());
+        pngs.push(picture.encode(ImageFormat::Png, None)?.bytes());
     }
     pipe.close();
     let size = window.map_or((width, height), |(_, _, w, h)| (w, h));

@@ -20,6 +20,27 @@ fn every_frames_format_says_what_it_encoded_every_case() {
     a_handle_whose_bytes_do_not_match_its_extent_is_refused_at_construction();
     clips_concatenate_in_order_and_refuse_a_mismatch_by_name();
     pcm_carries_its_own_rate_and_channels_into_the_wav_header();
+    a_sound_beside_a_format_that_carries_none_is_refused_by_name();
+}
+
+fn a_sound_beside_a_format_that_carries_none_is_refused_by_name() {
+    let (w, h) = (8, 4);
+    let sound = Pcm::from_f32(vec![0.25; 4800], 24_000, 2).expect("build");
+    let clip = Frames::from_rgb8(gradient(w, h, 2), w, h, 2, 24.0).expect("build");
+    let still = Frames::from_rgb8(gradient(w, h, 1), w, h, 1, 0.0).expect("build");
+    for (frames, format, word) in [
+        (&clip, ImageFormat::Y4m, "y4m"),
+        (&clip, ImageFormat::RawRgb8, "rgb"),
+        (&still, ImageFormat::Png, "png"),
+        (&still, ImageFormat::Jpeg, "jpg"),
+        (&still, ImageFormat::Webp, "webp"),
+    ] {
+        let err = frames.encode(format, Some(&sound)).unwrap_err();
+        assert!(
+            err.contains(word) && err.contains("no sound track") && err.contains("mp4-h264"),
+            "{err}"
+        );
+    }
 }
 
 fn clips_concatenate_in_order_and_refuse_a_mismatch_by_name() {
@@ -34,7 +55,7 @@ fn clips_concatenate_in_order_and_refuse_a_mismatch_by_name() {
         (w, h, 3, 24.0)
     );
     assert_eq!(
-        clip.encode(ImageFormat::RawRgb8).expect("raw"),
+        clip.encode(ImageFormat::RawRgb8, None).expect("raw"),
         [head, tail].concat(),
         "parts land in the order they are given"
     );
@@ -53,7 +74,7 @@ fn a_clip_encodes_as_y4m_and_refuses_the_still_formats_by_name() {
     let (w, h, n) = (8, 4, 3);
     let clip = Frames::from_rgb8(gradient(w, h, n), w, h, n, 24.0).expect("build");
 
-    let y4m = clip.encode(ImageFormat::Y4m).expect("y4m");
+    let y4m = clip.encode(ImageFormat::Y4m, None).expect("y4m");
     assert!(y4m.starts_with(b"YUV4MPEG2 W8 H4 F24000:1000 "));
     assert_eq!(
         y4m.windows(6).filter(|c| *c == b"FRAME\n").count(),
@@ -66,7 +87,7 @@ fn a_clip_encodes_as_y4m_and_refuses_the_still_formats_by_name() {
         (ImageFormat::Jpeg, "jpeg"),
         (ImageFormat::Webp, "webp"),
     ] {
-        let err = clip.encode(format).unwrap_err();
+        let err = clip.encode(format, None).unwrap_err();
         assert!(err.contains(word) && err.contains("3 frames"), "{err}");
     }
 }

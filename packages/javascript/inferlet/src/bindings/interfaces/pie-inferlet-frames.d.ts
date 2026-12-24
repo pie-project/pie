@@ -235,12 +235,19 @@ export class Frames {
   * Encode into `format`, as a host-resident blob whose content type is
   * the format's.
   * 
-  * Errors: a still format against a multi-frame handle, `mp4-h264`
-  * without an NVIDIA encoder, or an encoder failure — each by name.
+  * `sound` is the clip's sound track, muxed beside the pictures: it
+  * starts with the first frame and is cut, or padded with silence, to
+  * last what the frames last, to the sample. Only `mp4-h264` carries
+  * one (16-bit PCM today); a sound beside any other format is refused
+  * by name rather than dropped.
+  * 
+  * Errors: a still format against a multi-frame handle, a sound beside
+  * a format that carries none, `mp4-h264` without an NVIDIA encoder,
+  * or an encoder failure — each by name.
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  encode(format: ImageFormat): Blob;
+  encode(format: ImageFormat, sound: Pcm | undefined): Blob;
 }
 
 /**

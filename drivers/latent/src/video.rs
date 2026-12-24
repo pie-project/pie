@@ -44,11 +44,14 @@
 //! from the clip's lane. A frame wider than one fire of the decode seats
 //! is decoded a tile at a time, every pass of the clip a tile, where the
 //! model's meta states its release's tiling ([`crate::tile`]). A sample
-//! beside the clip is denoised and not yet decoded: the clip is returned
-//! silent.
+//! beside the clip that the meta names the clip's sound (`latent.sound`,
+//! [`SoundDecode`]) is decoded by the reading it names into the clip's
+//! sound track, which an `mp4` reply carries (a `y4m` or `png` reply has
+//! no track for it); any other sample beside the clip is denoised and not
+//! decoded.
 
 use compat::{ApiError, images};
-use inferlet::frames::{Frames, ImageFormat};
+use inferlet::frames::{Frames, ImageFormat, Pcm};
 use inferlet::latent::prelude::*;
 use inferlet::model::InputAxis;
 use serde_json::{Map, Value};
@@ -516,9 +519,117 @@ pub fn decode_passes(
     }
 }
 
-/// The finished clip: its frames, and how the request asked them sent.
+/// How a clip's sound is decoded, as the model's latent states it
+/// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
+/// through the reading `reading` (on that stream), which reads it out as
+/// `hop` rows of `output` a row of it, each `channels` samples, one a
+/// channel, at `rate` Hz.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundDecode {
+    pub stream: String,
+    pub reading: String,
+    pub output: String,
+    pub rate: u32,
+    pub channels: u32,
+    pub hop: u32,
+}
+
+impl SoundDecode {
+    /// The sound `meta`'s latent states (`None` where it states none),
+    /// refused by name where it states one without what it is decoded by.
+    pub fn of(meta: &Value) -> std::result::Result<Option<Self>, String> {
+        let Some(sound) = meta.get("latent").and_then(|l| l.get("sound")) else {
+            return Ok(None);
+        };
+        let text = |key: &str| {
+            (sound.get(key).and_then(Value::as_str))
+                .map(str::to_string)
+                .ok_or_else(|| format!("this model's `latent.sound` states no `{key}`"))
+        };
+        let count = |key: &str| {
+            (sound.get(key).and_then(Value::as_u64))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("this model's `latent.sound` states no `{key}` past 0"))
+        };
+        Ok(Some(Self {
+            stream: text("stream")?,
+            reading: text("reading")?,
+            output: text("output")?,
+            rate: count("rate")?,
+            channels: count("channels")?,
+            hop: count("hop")?,
+        }))
+    }
+}
+
+/// Where in `streams` the sound `stated` names is sampled, its decode's
+/// lane checked to read that stream out as the output it names; refused
+/// by name otherwise.
+fn sound_stream(
+    stated: &SoundDecode,
+    streams: &[sampler::Stream],
+) -> std::result::Result<usize, Failed> {
+    let at = (streams.iter())
+        .position(|s| s.name == stated.stream && s.sample.is_some())
+        .ok_or_else(|| {
+            format!(
+                "this model's `latent.sound` names the stream `{}`, \
+                 and `denoise` samples no latent on it",
+                stated.stream
+            )
+        })?;
+    let decl = lane(&stated.reading, &stated.stream)?;
+    if !decl.outputs.iter().any(|o| o.name == stated.output) {
+        return Err(format!(
+            "this model's `latent.sound` reads `{}` out of `{}` on `{}`, \
+             which reads out no such output",
+            stated.output, stated.reading, stated.stream
+        )
+        .into());
+    }
+    Ok(at)
+}
+
+/// The sound sample `x` (`rows` rows of `width`) decoded as `sound` states,
+/// its samples read back: a pass on its reading's lane of its stream,
+/// state bound where that lane declares it.
+async fn decoded_sound(
+    pipe: &Pipeline,
+    sound: &SoundDecode,
+    input: &str,
+    x: Channel,
+    (rows, width): (u32, u32),
+) -> std::result::Result<Pcm, Failed> {
+    let decl = lane(&sound.reading, &sound.stream)?;
+    let pass = ForwardPass::new();
+    on(&pass, 0, &sound.reading, &sound.stream)?;
+    let ws = WorkingSet::new();
+    if decl.state {
+        pass.state(&[&ws], StateGeometry::default())?;
+    }
+    let latent = Channel::new([rows, width], dtype::f32).queued();
+    pass.input(0, input, &latent)?;
+    pass.prologue(move || {
+        latent.put(reshape(x.read(), [rows, width]));
+    });
+    let out = rows * sound.hop;
+    let wave = Channel::new([out, sound.channels], dtype::f32);
+    let output = sound.output.clone();
+    pass.epilogue(move || {
+        latent.take();
+        wave.put(intrinsics::output_rows(0, &output, out));
+    });
+    pass.submit(pipe)?;
+    let samples: Vec<f32> = wave.take_host().await?;
+    Ok(Pcm::from_f32(&samples, sound.rate, sound.channels)?)
+}
+
+/// The finished clip: its frames, its sound track where the model decodes
+/// one, and how the request asked them sent.
 pub struct Clip {
     pub frames: Frames,
+    pub sound: Option<Pcm>,
     pub reply: Reply,
 }
 
@@ -528,16 +639,24 @@ impl Clip {
     pub fn encoded(&self, created: u64) -> Result<(Vec<u8>, &'static str)> {
         Ok(match self.reply {
             Reply::Mp4 => (
-                self.frames.encode(ImageFormat::Mp4H264)?.bytes(),
+                (self.frames)
+                    .encode(ImageFormat::Mp4H264, self.sound.as_ref())?
+                    .bytes(),
                 "video/mp4",
             ),
             Reply::Y4m => (
-                self.frames.encode(ImageFormat::Y4m)?.bytes(),
+                self.frames.encode(ImageFormat::Y4m, None)?.bytes(),
                 "video/x-yuv4mpeg",
             ),
             Reply::Png => {
                 let pngs = (0..self.frames.count())
-                    .map(|i| Ok(self.frames.frame(i)?.encode(ImageFormat::Png)?.bytes()))
+                    .map(|i| {
+                        Ok(self
+                            .frames
+                            .frame(i)?
+                            .encode(ImageFormat::Png, None)?
+                            .bytes())
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 (
                     images::body(
@@ -838,6 +957,16 @@ pub async fn generate(
         (Some(refusal), None) => return Err(refusal.into()),
         (None, None) => {}
     }
+    // The sound the meta states, checked before any denoising: a sample of
+    // the stream it names, and its reading's lane of that stream reading
+    // out what it names. Decoded only for a reply that carries it (`mp4`).
+    let sound = match SoundDecode::of(&inferlet::model::meta_value()?)? {
+        Some(stated) if req.reply == Reply::Mp4 => {
+            let at = sound_stream(&stated, &streams)?;
+            Some((stated, at))
+        }
+        _ => None,
+    };
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -854,6 +983,17 @@ pub async fn generate(
         },
     )
     .await?;
+
+    // The clip's sound, decoded where the reply carries it.
+    let sound = match sound {
+        Some((stated, at)) => {
+            let sample = streams[at].sample.as_ref().ok_or("the sound's sample")?;
+            let x = denoised.samples[0][at].ok_or("the sound's stream holds no sample")?;
+            let shape = sample.shape.rows_and_width();
+            Some(decoded_sound(&pipe, &stated, &sample.input, x, shape).await?)
+        }
+        None => None,
+    };
 
     // The clip decoded as its VAE reads it (`decode_passes`).
     let clip = &streams[clip_at];
@@ -1012,6 +1152,7 @@ pub async fn generate(
             inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
         return Ok(Clip {
             frames,
+            sound,
             reply: req.reply,
         });
     }
@@ -1042,6 +1183,7 @@ pub async fn generate(
     let frames = Frames::concat(&parts.iter().collect::<Vec<_>>())?;
     Ok(Clip {
         frames,
+        sound,
         reply: req.reply,
     })
 }
@@ -1051,6 +1193,38 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A clip's sound is the meta's to state: none stated, none decoded;
+    /// one stated without what decodes it, refused by the key it lacks.
+    #[test]
+    fn a_clips_sound_is_decoded_as_its_meta_states_it_or_not_at_all() {
+        assert_eq!(SoundDecode::of(&json!({"latent": {}})), Ok(None));
+        let stated = json!({"latent": {"sound": {
+            "stream": "audio", "reading": "audio.decode", "output": "audio",
+            "rate": 24000, "channels": 2, "hop": 960,
+        }}});
+        assert_eq!(
+            SoundDecode::of(&stated),
+            Ok(Some(SoundDecode {
+                stream: "audio".into(),
+                reading: "audio.decode".into(),
+                output: "audio".into(),
+                rate: 24000,
+                channels: 2,
+                hop: 960,
+            }))
+        );
+        for (key, bad) in [
+            ("reading", json!(null)),
+            ("rate", json!(0)),
+            ("hop", json!("x")),
+        ] {
+            let mut meta = stated.clone();
+            meta["latent"]["sound"][key] = bad;
+            let why = SoundDecode::of(&meta).unwrap_err();
+            assert!(why.contains(&format!("`{key}`")), "{key}: {why}");
+        }
+    }
 
     /// One clip a request: `n` 1, or none, passes; more is refused by name.
     #[test]

@@ -88,7 +88,105 @@ fn avcc_payload(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, String> {
     Ok(v)
 }
 
+/// A clip's sound: interleaved f32 samples in [-1, 1], `channels` to a
+/// frame, at `rate` Hz.
+#[derive(Debug, Clone, Copy)]
+pub struct Sound<'a> {
+    pub samples: &'a [f32],
+    pub rate: u32,
+    pub channels: u32,
+}
+
+/// A sound as one codec writes it into a track: its sample entry (the
+/// whole `stsd` child box), its samples' bytes, back to back, and their
+/// timing. Every sample is `sample_size` bytes and lasts `sample_delta`
+/// ticks of `timescale`.
+struct Coded {
+    entry: Vec<u8>,
+    data: Vec<u8>,
+    timescale: u32,
+    sample_delta: u32,
+    sample_size: u32,
+    sample_count: u32,
+}
+
+/// The codec step, the one place a sound's encoding is chosen: 16-bit
+/// little-endian PCM in an ISO/IEC 23003-5 `ipcm` entry, one sample a
+/// sound frame. It is cut, or padded with silence, to `frames` sound
+/// frames, so the track lasts what the pictures last to the sample.
+fn coded(sound: &Sound<'_>, frames: u64) -> Result<Coded, String> {
+    let (rate, channels) = (sound.rate, sound.channels);
+    if rate == 0 || channels == 0 {
+        return Err(format!(
+            "mp4: a sound of {channels} channels at {rate} Hz is no sound"
+        ));
+    }
+    if rate > u32::from(u16::MAX) || channels > u32::from(u16::MAX) {
+        return Err(format!(
+            "mp4: a sound at {rate} Hz on {channels} channels is past what a \
+             version-0 audio sample entry states (65535 of each)"
+        ));
+    }
+    if !sound.samples.len().is_multiple_of(channels as usize) {
+        return Err(format!(
+            "mp4: {} samples do not divide into {channels} channels",
+            sound.samples.len()
+        ));
+    }
+    let count = u32::try_from(frames)
+        .map_err(|_| format!("mp4: {frames} sound frames are past a track's count"))?;
+    let wanted = frames as usize * channels as usize;
+    let mut data = Vec::with_capacity(wanted * 2);
+    for i in 0..wanted {
+        let s = sound.samples.get(i).copied().unwrap_or(0.0);
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+
+    let mut w = Writer::new();
+    let entry = w.open(b"ipcm");
+    w.zeros(6);
+    w.u16(1); // data_reference_index
+    w.zeros(8);
+    w.u16(channels as u16);
+    w.u16(16);
+    w.u16(0);
+    w.u16(0);
+    w.u32(rate << 16);
+    let pcmc = w.open(b"pcmC");
+    w.full(0, 0);
+    w.bytes(&[0x01, 16]); // little endian, 16 bits a sample
+    w.close(pcmc);
+    w.close(entry);
+    Ok(Coded {
+        entry: w.buf,
+        data,
+        timescale: rate,
+        sample_delta: 1,
+        sample_size: 2 * channels,
+        sample_count: count,
+    })
+}
+
+/// How many sound frames at `rate` Hz last as long as `pictures` pictures
+/// of `sample_delta` ticks of `timescale`, to the nearest.
+fn sound_frames(pictures: u64, track: &Track, rate: u32) -> u64 {
+    let ticks = pictures * u64::from(track.sample_delta);
+    let scale = u64::from(track.timescale);
+    (ticks * u64::from(rate) + scale / 2) / scale
+}
+
 pub fn mux(track: &Track, samples: &[Sample]) -> Result<Vec<u8>, String> {
+    mux_with(track, samples, None)
+}
+
+/// [`mux`], with `sound` as a second track beside the pictures: both start
+/// at 0, and the sound lasts what the pictures last.
+pub fn mux_with(
+    track: &Track,
+    samples: &[Sample],
+    sound: Option<&Sound<'_>>,
+) -> Result<Vec<u8>, String> {
     if samples.is_empty() {
         return Err("mp4: no samples to mux".to_string());
     }
@@ -105,6 +203,11 @@ pub fn mux(track: &Track, samples: &[Sample]) -> Result<Vec<u8>, String> {
         ));
     }
     let avcc = avcc_payload(&track.sps, &track.pps)?;
+    let n = samples.len() as u32;
+    let sound = match sound {
+        Some(sound) => Some(coded(sound, sound_frames(u64::from(n), track, sound.rate))?),
+        None => None,
+    };
 
     let mut w = Writer::new();
 
@@ -123,9 +226,18 @@ pub fn mux(track: &Track, samples: &[Sample]) -> Result<Vec<u8>, String> {
         sizes.push(s.avcc.len() as u32);
         w.bytes(&s.avcc);
     }
+    let sound_offset = w.buf.len();
+    if let Some(sound) = &sound {
+        w.bytes(&sound.data);
+    }
     w.close(mdat);
+    if w.buf.len() > u32::MAX as usize {
+        return Err(format!(
+            "mp4: {} bytes are past what a 32-bit chunk offset reaches",
+            w.buf.len()
+        ));
+    }
 
-    let n = samples.len() as u32;
     let media_duration = (n as u64) * track.sample_delta as u64;
     let movie_duration = media_duration * MOVIE_TIMESCALE as u64 / track.timescale.max(1) as u64;
 
@@ -143,7 +255,7 @@ pub fn mux(track: &Track, samples: &[Sample]) -> Result<Vec<u8>, String> {
     w.zeros(8);
     w.unity_matrix();
     w.zeros(24);
-    w.u32(2);
+    w.u32(if sound.is_some() { 3 } else { 2 }); // next_track_ID
     w.close(mvhd);
 
     let trak = w.open(b"trak");
@@ -282,9 +394,110 @@ pub fn mux(track: &Track, samples: &[Sample]) -> Result<Vec<u8>, String> {
     w.close(minf);
     w.close(mdia);
     w.close(trak);
+    if let Some(sound) = &sound {
+        sound_trak(&mut w, sound, movie_duration, sound_offset);
+    }
     w.close(moov);
 
     Ok(w.buf)
+}
+
+/// The sound's `trak`, track 2, its samples one chunk at `offset`.
+fn sound_trak(w: &mut Writer, sound: &Coded, movie_duration: u64, offset: usize) {
+    let media_duration = u64::from(sound.sample_count) * u64::from(sound.sample_delta);
+    let trak = w.open(b"trak");
+
+    let tkhd = w.open(b"tkhd");
+    w.full(0, 0x7);
+    w.u32(0);
+    w.u32(0);
+    w.u32(2);
+    w.u32(0);
+    w.u32(movie_duration.min(u32::MAX as u64) as u32);
+    w.zeros(8);
+    w.u16(0); // layer
+    w.u16(1); // alternate_group
+    w.u16(0x0100); // volume
+    w.u16(0);
+    w.unity_matrix();
+    w.u32(0);
+    w.u32(0);
+    w.close(tkhd);
+
+    let mdia = w.open(b"mdia");
+    let mdhd = w.open(b"mdhd");
+    w.full(0, 0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(sound.timescale);
+    w.u32(media_duration.min(u32::MAX as u64) as u32);
+    w.u16(0x55c4);
+    w.u16(0);
+    w.close(mdhd);
+
+    let hdlr = w.open(b"hdlr");
+    w.full(0, 0);
+    w.u32(0);
+    w.bytes(b"soun");
+    w.zeros(12);
+    w.bytes(b"pie sound\0");
+    w.close(hdlr);
+
+    let minf = w.open(b"minf");
+    let smhd = w.open(b"smhd");
+    w.full(0, 0);
+    w.u16(0); // balance
+    w.u16(0);
+    w.close(smhd);
+
+    let dinf = w.open(b"dinf");
+    let dref = w.open(b"dref");
+    w.full(0, 0);
+    w.u32(1);
+    let url = w.open(b"url ");
+    w.full(0, 1);
+    w.close(url);
+    w.close(dref);
+    w.close(dinf);
+
+    let stbl = w.open(b"stbl");
+    let stsd = w.open(b"stsd");
+    w.full(0, 0);
+    w.u32(1);
+    w.bytes(&sound.entry);
+    w.close(stsd);
+
+    let stts = w.open(b"stts");
+    w.full(0, 0);
+    w.u32(1);
+    w.u32(sound.sample_count);
+    w.u32(sound.sample_delta);
+    w.close(stts);
+
+    let stsc = w.open(b"stsc");
+    w.full(0, 0);
+    w.u32(1);
+    w.u32(1);
+    w.u32(sound.sample_count);
+    w.u32(1);
+    w.close(stsc);
+
+    let stsz = w.open(b"stsz");
+    w.full(0, 0);
+    w.u32(sound.sample_size);
+    w.u32(sound.sample_count);
+    w.close(stsz);
+
+    let stco = w.open(b"stco");
+    w.full(0, 0);
+    w.u32(1);
+    w.u32(offset as u32);
+    w.close(stco);
+
+    w.close(stbl);
+    w.close(minf);
+    w.close(mdia);
+    w.close(trak);
 }
 
 pub fn nal_units(data: &[u8]) -> Vec<&[u8]> {
@@ -348,6 +561,7 @@ pub fn mux_annexb(
     height: u32,
     fps: f32,
     pictures: &[Vec<u8>],
+    sound: Option<&Sound<'_>>,
 ) -> Result<Vec<u8>, String> {
     let mut sps = None;
     let mut pps = None;
@@ -364,7 +578,7 @@ pub fn mux_annexb(
         sps: sps.ok_or("mp4: the stream carries no SPS")?,
         pps: pps.ok_or("mp4: the stream carries no PPS")?,
     };
-    mux(&track, &samples)
+    mux_with(&track, &samples, sound)
 }
 
 #[derive(Debug, Clone)]
@@ -388,6 +602,7 @@ fn container_preamble(kind: &[u8; 4]) -> Option<usize> {
         | b"moof" | b"traf" => Some(0),
         b"stsd" | b"dref" => Some(8),
         b"avc1" | b"avc3" | b"hvc1" | b"hev1" => Some(78),
+        b"ipcm" | b"mp4a" => Some(28),
         _ => None,
     }
 }
@@ -485,6 +700,103 @@ mod tests {
         parameter_sets_leave_the_sample_and_land_in_avcc();
         a_stream_without_parameter_sets_is_refused_by_name();
         a_truncated_box_length_is_caught_rather_than_walked_past();
+        a_sound_rides_beside_the_pictures_as_long_as_they_last();
+        a_sound_that_is_no_sound_is_refused_by_name();
+    }
+
+    fn word(mp4: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(mp4[at..at + 4].try_into().unwrap())
+    }
+
+    fn a_sound_rides_beside_the_pictures_as_long_as_they_last() {
+        // 3 pictures at 25 fps are 0.12 s: 1920 sound frames at 16 kHz.
+        // A sound of 1000 frames is padded with silence, one of 4000 cut.
+        let tone = |frames: usize| -> Vec<f32> {
+            (0..frames * 2)
+                .map(|i| if i % 2 == 0 { 0.5 } else { -1.0 })
+                .collect()
+        };
+        for frames in [1000usize, 4000] {
+            let samples = tone(frames);
+            let sound = Sound {
+                samples: &samples,
+                rate: 16000,
+                channels: 2,
+            };
+            let mp4 = mux_annexb(64, 64, 25.0, &synthetic(3), Some(&sound)).expect("mux");
+            let tree = parse_boxes(&mp4).expect("parse");
+            let moov = find(&tree, "moov").expect("moov");
+            let traks: Vec<&Node> = moov
+                .children
+                .iter()
+                .filter(|n| n.name() == "trak")
+                .collect();
+            assert_eq!(traks.len(), 2, "a picture track and a sound track");
+            let mvhd = find(&tree, "moov/mvhd").expect("mvhd");
+            assert_eq!(word(&mp4, mvhd.body + 96), 3, "next_track_ID");
+
+            let sound = traks[1];
+            let at = |path: &str| find(&sound.children, path).expect(path);
+            let hdlr = at("mdia/hdlr");
+            assert_eq!(&mp4[hdlr.body + 8..hdlr.body + 12], b"soun");
+            let mdhd = at("mdia/mdhd");
+            assert_eq!(word(&mp4, mdhd.body + 12), 16000, "timescale");
+            assert_eq!(word(&mp4, mdhd.body + 16), 1920, "duration");
+            let tkhd = at("tkhd");
+            let video_tkhd = find(&traks[0].children, "tkhd").expect("video tkhd");
+            assert_eq!(
+                word(&mp4, tkhd.body + 20),
+                word(&mp4, video_tkhd.body + 20),
+                "both tracks last the movie"
+            );
+            let entry = at("mdia/minf/stbl/stsd/ipcm");
+            assert_eq!(
+                u16::from_be_bytes([mp4[entry.body + 16], mp4[entry.body + 17]]),
+                2
+            );
+            assert_eq!(
+                u16::from_be_bytes([mp4[entry.body + 18], mp4[entry.body + 19]]),
+                16
+            );
+            assert_eq!(word(&mp4, entry.body + 24), 16000 << 16);
+            let pcmc = find(&entry.children, "pcmC").expect("pcmC");
+            assert_eq!(&mp4[pcmc.body + 4..pcmc.body + 6], &[0x01, 16]);
+            let stsz = at("mdia/minf/stbl/stsz");
+            assert_eq!(word(&mp4, stsz.body + 4), 4, "a frame's bytes");
+            assert_eq!(word(&mp4, stsz.body + 8), 1920, "frames");
+            let stco = at("mdia/minf/stbl/stco");
+            let data = word(&mp4, stco.body + 8) as usize;
+            let mdat = find(&tree, "mdat").expect("mdat");
+            assert_eq!(
+                data + 1920 * 4,
+                mdat.offset + mdat.size,
+                "the sound ends the mdat"
+            );
+            let pcm: Vec<i16> = mp4[data..data + 1920 * 4]
+                .chunks(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let kept = frames.min(1920) * 2;
+            assert!(
+                pcm[..kept].chunks(2).all(|f| f == [16384, -32767]),
+                "{frames}"
+            );
+            assert!(pcm[kept..].iter().all(|&s| s == 0), "padded with silence");
+        }
+    }
+
+    fn a_sound_that_is_no_sound_is_refused_by_name() {
+        let samples = [0.0f32; 3];
+        for (rate, channels, what) in [(0, 1, "no sound"), (96000, 1, "65535"), (8000, 2, "divide")]
+        {
+            let sound = Sound {
+                samples: &samples,
+                rate,
+                channels,
+            };
+            let err = mux_annexb(16, 16, 25.0, &synthetic(1), Some(&sound)).unwrap_err();
+            assert!(err.contains(what), "{err}");
+        }
     }
 
     fn nal_units_ignore_start_code_length() {
@@ -497,7 +809,7 @@ mod tests {
 
     fn parameter_sets_leave_the_sample_and_land_in_avcc() {
         let pics = synthetic(3);
-        let mp4 = mux_annexb(64, 64, 25.0, &pics).expect("mux");
+        let mp4 = mux_annexb(64, 64, 25.0, &pics, None).expect("mux");
         let tree = parse_boxes(&mp4).expect("parse");
         let avcc = find(&tree, "moov/trak/mdia/minf/stbl/stsd/avc1/avcC").expect("avcC");
         let payload = &mp4[avcc.body..avcc.offset + avcc.size];
@@ -525,12 +837,12 @@ mod tests {
     }
 
     fn a_stream_without_parameter_sets_is_refused_by_name() {
-        let err = mux_annexb(16, 16, 25.0, &[vec![0, 0, 0, 1, 0x41, 0x00]]).unwrap_err();
+        let err = mux_annexb(16, 16, 25.0, &[vec![0, 0, 0, 1, 0x41, 0x00]], None).unwrap_err();
         assert!(err.contains("SPS"), "{err}");
     }
 
     fn a_truncated_box_length_is_caught_rather_than_walked_past() {
-        let mut mp4 = mux_annexb(16, 16, 25.0, &synthetic(1)).expect("mux");
+        let mut mp4 = mux_annexb(16, 16, 25.0, &synthetic(1), None).expect("mux");
         let n = mp4.len();
         mp4[0..4].copy_from_slice(&((n + 16) as u32).to_be_bytes());
         assert!(parse_boxes(&mp4).is_err());

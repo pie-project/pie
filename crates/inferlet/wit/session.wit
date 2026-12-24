@@ -71,11 +71,14 @@ interface session {
     /// heap. A 121-frame clip is tens of megabytes; a guest that only wants
     /// the client to have it should never hold it.
     ///
+    /// `sound` is the clip's sound track, as `frames.encode` takes it.
+    ///
     /// `name` is a suggested file name, carried beside the bytes to the
     /// client (`pie run -o DIR` writes it there under this name). It is a
     /// suggestion, not a path: the client sanitises it.
     send-frames: func(f: borrow<frames>,
                       format: image-format,
+                      sound: option<borrow<pcm>>,
                       name: string) -> result<_, error>;
 
     /// `send-frames` for audio. Same statute: the samples are encoded

@@ -554,6 +554,57 @@ fn each_denoiser_reads_one_timestep_a_lane() {
     }
 }
 
+/// A clip's sound decoded as its meta states it (`latent.sound`): its stream a value of the
+/// `stream` switch the denoiser samples a latent on, rows of its own, and its reading one the
+/// program states, reading that stream out as the output it names, at a rate, channels and
+/// rows a latent row all past 0. A program stating none is served silent.
+#[test]
+fn each_stated_sound_is_one_its_program_decodes() {
+    let every = (SERVED.iter())
+        .chain(&SOUNDED)
+        .chain(&FILMED)
+        .chain(&APART)
+        .chain(&VIDEO);
+    for entry in every {
+        let program = opened(entry);
+        let meta = meta(&program);
+        let Some(sound) = meta["latent"].get("sound") else {
+            continue;
+        };
+        let text = |key: &str| {
+            sound[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{entry}: `latent.sound` states no `{key}`: {sound}"))
+                .to_string()
+        };
+        let (stream, reading, output) = (text("stream"), text("reading"), text("output"));
+        for key in ["rate", "channels", "hop"] {
+            assert!(
+                sound[key].as_u64().is_some_and(|n| n > 0),
+                "{entry}: `latent.sound.{key}` is {}",
+                sound[key]
+            );
+        }
+        assert!(
+            meta["latent"]["stream_rates"].get(&stream).is_some(),
+            "{entry}: its sound's stream `{stream}` states no `latent.stream_rates`"
+        );
+        let trace = program
+            .trace(entry, Platform::Cuda, &Knobs::default())
+            .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        for (switch, value) in [("reading", &reading), ("stream", &stream)] {
+            trace
+                .facts
+                .check(switch, value)
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        }
+        assert!(
+            trace.outputs.iter().any(|o| o.name == output),
+            "{entry}: its sound is read out as `{output}`, which no reading writes"
+        );
+    }
+}
+
 /// A video decoder the driver feeds as its meta states: the clip held out to `decode_frames`
 /// latent frames, and each stream of `decode_streams` a lane of its ids beside the clip's, a
 /// value of the `stream` switch its `vae.decode` reading reads.
