@@ -282,6 +282,9 @@ pub enum BankFormat {
     Nvfp4,
     /// OCP MXFP8: e4m3 codes, one a byte, under an e8m0 exponent a 32.
     Mxfp8,
+    /// Block FP8: e4m3 codes, one a byte, under one f32 factor a tile of 128
+    /// rows by 128 codes.
+    TileFp8,
 }
 
 impl Bank {
@@ -292,7 +295,7 @@ impl Bank {
 
     /// The format of this bank's codes, by its planes: zero points make it
     /// affine, tensor scales NVFP4; e8m0 exponents a 32 make it MXFP4 at four
-    /// bits and MXFP8 at eight. `None` for a bank of no format the routed
+    /// bits and MXFP8 at eight; f32 factors a 128 make it block FP8. `None` for a bank of no format the routed
     /// kernels read.
     #[must_use]
     pub fn format(&self) -> Option<BankFormat> {
@@ -302,6 +305,7 @@ impl Bank {
             (None, Some(_), 16, 4) if self.scales.dtype == Dtype::E4m3 => Some(BankFormat::Nvfp4),
             (None, None, 32, 4) if exponents => Some(BankFormat::Mxfp4),
             (None, None, 32, 8) if exponents => Some(BankFormat::Mxfp8),
+            (None, None, 128, 8) if self.scales.dtype == Dtype::F32 => Some(BankFormat::TileFp8),
             _ => None,
         }
     }

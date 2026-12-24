@@ -1107,15 +1107,15 @@ fn pairings<'a>(
             },
         );
     }
-    out.extend(mxfp8_banks(trace, index));
+    out.extend(e4m3_banks(trace, index));
     Ok(out)
 }
 
-/// The MXFP8 banks of `trace`: raw e4m3 codes `[.., n, k]` beside raw e8m0
-/// exponents `[.., n, k / block]` under the codes' scales name, which a bank
-/// stated plane by plane pairs by name (no load attachment names the
-/// exponents as the codes' scales). A routed bank: three axes or more.
-fn mxfp8_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a str, Pairing)> {
+/// The routed e4m3 banks of `trace` (three axes or more), which a bank stated
+/// plane by plane pairs by the codes' scales name (no load attachment names
+/// them): codes `[.., n, k]` beside e8m0 exponents `[.., n, k / block]`
+/// (MXFP8), or beside f32 factors `[.., n / 128, k / 128]` (block FP8).
+fn e4m3_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a str, Pairing)> {
     trace
         .params
         .iter()
@@ -1126,7 +1126,19 @@ fn mxfp8_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a 
             let (&k, lead) = param.shape.split_last()?;
             let (&blocks, exponent_lead) = exponents.shape.split_last()?;
             let group = k.checked_div(blocks)?;
-            let paired = exponents.dtype == Dtype::E8m0 && lead == exponent_lead;
+            let tiled = || {
+                let (Some((&n, over)), Some((&rows, scales_over))) =
+                    (lead.split_last(), exponent_lead.split_last())
+                else {
+                    return false;
+                };
+                group == 128 && rows == n.div_ceil(128) && over == scales_over
+            };
+            let paired = match exponents.dtype {
+                Dtype::E8m0 => lead == exponent_lead,
+                Dtype::F32 => tiled(),
+                _ => false,
+            };
             (paired && group * blocks == k).then_some(())?;
             Some((
                 param.name.as_str(),
