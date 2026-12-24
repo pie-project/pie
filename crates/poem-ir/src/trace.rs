@@ -38,20 +38,21 @@ impl Platform {
         }
     }
 
-    /// Whether this platform's kernels read a weight of `axes` axes stored at
-    /// `dtype` as stored: a PTQ1_0 ternary bank only CUDA and Metal decode in
-    /// the dot, and of codes under f32 or f16 factors Metal reads block FP8
-    /// alone, of a routed bank (three axes); elsewhere it lands widened.
+    /// The dtype this platform's kernels read a weight of `axes` axes stored
+    /// at `dtype` as, its codes as they are; `None` where it lands widened. A
+    /// PTQ1_0 ternary bank only CUDA and Metal decode in the dot. Of codes
+    /// under f32 or f16 factors Metal reads block FP8, of a routed bank (three
+    /// axes), and i4g32 as the u4g32 of the same codes, its gains in bf16.
     #[must_use]
-    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> bool {
-        match dtype {
+    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
+        let as_stored = match dtype {
+            Dtype::I4g32 if self == Platform::Metal => return Some(Dtype::U4g32),
             Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
             Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
-            Dtype::E4m3g128 | Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 => {
-                !matches!(self, Platform::Metal)
-            }
+            Dtype::E4m3g128 | Dtype::E4m3tensor | Dtype::I8g32 => !matches!(self, Platform::Metal),
             _ => true,
-        }
+        };
+        as_stored.then_some(dtype)
     }
 
     #[must_use]
@@ -795,11 +796,14 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
         ] {
             let decodes = matches!(platform, Platform::Cuda | Platform::Metal);
             assert_eq!(
-                platform.reads_stored(Dtype::Ptq1_0, 2),
+                platform.reads_stored(Dtype::Ptq1_0, 2).is_some(),
                 decodes,
                 "{platform:?}"
             );
-            assert!(platform.reads_stored(Dtype::Bf16, 2), "{platform:?}");
+            assert!(
+                platform.reads_stored(Dtype::Bf16, 2).is_some(),
+                "{platform:?}"
+            );
         }
     }
 }
