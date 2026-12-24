@@ -741,11 +741,21 @@ impl Shell {
     /// read on the host before the forward is encoded (each prologue's
     /// verdict, the descriptor ports and input feeds), so the wait stays,
     /// once a step rather than once a region an instance.
-    pub(super) fn fire_prologues(&mut self, attachments: &[Attached]) -> Result<()> {
-        let ids: Vec<engine::InstanceId> = attachments
-            .iter()
-            .filter(|a| !a.adapter_only && self.programs.prologue_runs(a.instance))
-            .map(|a| a.instance)
+    /// `passes`: what each attached pass is
+    /// ([`poem_exec::prologue::attached`]). A pass whose prologue ran for
+    /// the step before, refused other lanes, runs it once
+    /// ([`poem_exec::prologue::Held`]).
+    pub(super) fn fire_prologues(
+        &mut self,
+        attachments: &[Attached],
+        passes: &[u64],
+    ) -> Result<()> {
+        self.prologues.begin();
+        let held = &mut self.prologues;
+        let ids: Vec<engine::InstanceId> = (attachments.iter().zip(passes))
+            .filter(|(a, _)| !a.adapter_only && self.programs.prologue_runs(a.instance))
+            .filter(|&(a, &pass)| held.runs(a.instance, pass, a.lane..a.lane + a.lanes.max(1)))
+            .map(|(a, _)| a.instance)
             .collect();
         if ids.is_empty() {
             return Ok(());

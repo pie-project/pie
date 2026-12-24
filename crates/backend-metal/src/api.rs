@@ -867,8 +867,11 @@ impl Engine for Metal {
                 adapter_only: attachment.adapter_only,
             })
             .collect();
+        let passes: Vec<u64> = (step.attachments.iter())
+            .map(|attachment| poem_exec::prologue::attached(step, attachment))
+            .collect();
         self.loaded_mut()?
-            .resolve_step_control(&attached, control)
+            .resolve_step_control(&attached, &passes, control)
             .map_err(fault)
     }
 

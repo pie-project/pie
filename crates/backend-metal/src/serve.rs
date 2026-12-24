@@ -495,6 +495,9 @@ pub struct Shell {
     /// True when `resolve_step_control` already ran guest prologues for the next
     /// submitted step so `FrameShell::prepare` does not fire them twice.
     pre_resolved_prologues: bool,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
     /// The tensor-parallel group this rank's collectives exchange through.
     #[cfg(target_vendor = "apple")]
     tp: Option<crate::tp::TpGroup>,
@@ -2785,6 +2788,7 @@ impl PreparedLoad<'_> {
             host_bridged: std::cell::Cell::new((0, 0)),
             weights_read: std::cell::Cell::new(0),
             pre_resolved_prologues: false,
+            prologues: poem_exec::prologue::Held::default(),
             #[cfg(target_vendor = "apple")]
             tp: None,
             tp_rank: 0,
@@ -2900,16 +2904,19 @@ impl Shell {
         out
     }
 
+    /// `passes`: what each attached pass is
+    /// ([`poem_exec::prologue::attached`]).
     pub fn resolve_step_control(
         &mut self,
         attachments: &[Attached],
+        passes: &[u64],
         mut control: engine::wire::StepControl,
     ) -> Result<engine::wire::StepControl> {
         if attachments.is_empty() {
             return Ok(control);
         }
         self.drain()?;
-        self.fire_prologues(attachments)?;
+        self.fire_prologues(attachments, passes)?;
         self.pre_resolved_prologues = true;
         for attached in attachments {
             if attached.adapter_only {
@@ -4072,18 +4079,36 @@ impl engine::frame::Shell for Shell {
         Self: 'a,
     {
         let _ = prev;
+        // Taken first: a step refused before its prologues takes the ones
+        // run ahead for it with it, and the next step runs its own.
+        let resolved = std::mem::take(&mut self.pre_resolved_prologues);
         self.pools.weights_ready()?;
         self.admit_attachments(step.lanes, step.attachments)?;
-        if std::mem::take(&mut self.pre_resolved_prologues) {
+        if resolved {
             // Prologues were already run in `resolve_step_control` for this step.
         } else {
-            self.fire_prologues(step.attachments)?;
+            let lanes = step.lanes;
+            let passes: Vec<u64> = (step.attachments.iter())
+                .map(|attached| {
+                    let span = attached.lane..attached.lane + attached.lanes.max(1);
+                    poem_exec::prologue::pass(span.filter_map(|lane| {
+                        let seated = lanes.get(lane as usize)?;
+                        Some((seated.lane.slot, seated.lane.tokens, seated.positions))
+                    }))
+                })
+                .collect();
+            self.fire_prologues(step.attachments, &passes)?;
         }
         // A step refused here carries no set's written end.
         let written = self.written.clone();
         let staged = self.stage(step);
-        if staged.is_err() {
+        if let Err(fault) = &staged {
             self.written = written;
+            // A lane refused after the prologues ran: the passes beside it,
+            // submitted again, run theirs once.
+            if let Some(lane) = fault.lane() {
+                self.prologues.refused(&[lane]);
+            }
         }
         staged
     }
