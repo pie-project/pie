@@ -2020,8 +2020,11 @@ impl Shell {
             let reader = inputs.beam_fault_reader(beam_records.lanes)?;
             (staged, Some((reader, beam_faults)))
         };
-        let group_masks = self.inputs[self.arena.current()][arm]
-            .stage_group_masks(&self.handles, &group_masks)?;
+        let group_masks = self.inputs[self.arena.current()][arm].stage_group_masks(
+            lane_count,
+            &self.handles,
+            &group_masks,
+        )?;
 
         let fire = FireRows {
             tokens: u64::from(rows),

@@ -1355,8 +1355,12 @@ impl Inputs {
         }
     }
 
+    /// A fire's group masks, each group's bits at an offset of its own: a
+    /// table of `lanes` groups at most, as the group bounds beside it, one
+    /// past the fire's last group empty as theirs is.
     pub fn stage_group_masks(
         &mut self,
+        lanes: u32,
         handles: &crate::device::Handles,
         masks: &[(
             poem_ir::Selection,
@@ -1369,9 +1373,11 @@ impl Inputs {
         }
         let mut image: Vec<u8> = Vec::new();
         let mut placed = Vec::with_capacity(masks.len());
+        let mut scratch: Vec<i32> = Vec::new();
         for (_, _, mask) in masks {
             let indptr = image.len() as u64;
-            image.extend_from_slice(bytes_of(&mask.indptr));
+            csr(&mut scratch, &mask.indptr, lanes + 1);
+            image.extend_from_slice(bytes_of(&scratch));
             image.resize((image.len() as u64).next_multiple_of(ALIGN) as usize, 0);
             let bits = image.len() as u64;
             image.extend_from_slice(&mask.bits);
@@ -1402,12 +1408,7 @@ impl Inputs {
                         1,
                         Dtype::U8,
                     ),
-                    indptr: i32s(
-                        handles,
-                        buffer,
-                        self.store.at(base + indptr),
-                        u32::try_from(mask.indptr.len()).unwrap_or(u32::MAX),
-                    )?,
+                    indptr: i32s(handles, buffer, self.store.at(base + indptr), lanes + 1)?,
                 })
             })
             .collect()

@@ -44,7 +44,8 @@ pub struct Feeds {
     /// Each selection a value reads packing tables of, and where its group
     /// bounds are read at a grid, at that grid too.
     pub selections: Vec<crate::fire::PackingKey>,
-    /// The (query, key) packings a stated attention mask is staged for.
+    /// The (query, key) packings a stated attention mask is staged for: those
+    /// an attention the model states a mask on reads.
     pub ragged: Vec<(Selection, Selection)>,
     pub merged: Vec<MergedInput>,
     /// Merges over a runtime input no fire can land.
@@ -148,6 +149,7 @@ impl Feeds {
             if let poem_ir::Operation::Attn(poem_ir::Attn::Ragged {
                 q_indptr,
                 kv_indptr,
+                mask: poem_ir::RaggedMask::Stated,
                 ..
             }) = &node.op
                 && let (Some(q), Some(kv)) = (packing(*q_indptr), packing(*kv_indptr))

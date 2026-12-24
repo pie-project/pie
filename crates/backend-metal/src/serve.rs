@@ -4620,8 +4620,9 @@ impl Shell {
         };
         if self.feeds.ragged.is_empty() {
             return Err(refused(
-                "a kv-less lane states an attention mask and this model packs no attention \
-                 group; the mask applies to group-packed `attention.ragged` only"
+                "a kv-less lane states an attention mask and this model states none on any \
+                 attention: only a group-packed `attention.ragged` its text spells \
+                 `stated_group_mask()` reads one"
                     .to_string(),
             ));
         }
