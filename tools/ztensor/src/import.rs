@@ -286,6 +286,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .canonical_contract(&opened)
         .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
     let consulted = poem::import::consulted();
+    for told in requantized(&contract, &opened)? {
+        eprintln!("convert: {told}");
+    }
     let declared = serves
         .declared_weights()
         .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
@@ -982,6 +985,40 @@ fn split_contract<'a>(
             factors: contract.factors.clone(),
         },
     })
+}
+
+/// A line for each format `contract` lands at values other than the ones
+/// stored, by the weights it does so to, a layer's number as `*`.
+fn requantized(
+    contract: &checkpoint::contract::ModelContract,
+    src: &ztensor::Source,
+) -> Result<Vec<String>> {
+    let mut told: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (name, from, to) in poem::import::requantized(contract, src)? {
+        let from =
+            checkpoint::gguf_name(from).map_or_else(|| format!("{from:?}"), str::to_uppercase);
+        told.entry((from, poem::star::word(to)))
+            .or_default()
+            .push(name);
+    }
+    Ok(told
+        .into_iter()
+        .map(|((from, to), names)| {
+            let layers = |name: &String| {
+                let parts = name.split('.').map(|part| match part.parse::<u32>() {
+                    Ok(_) => "*",
+                    Err(_) => part,
+                });
+                parts.collect::<Vec<_>>().join(".")
+            };
+            let which: std::collections::BTreeSet<String> = names.iter().map(layers).collect();
+            format!(
+                "{} weight(s) stored {from} are rounded to {to}: {}",
+                names.len(),
+                which.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+        .collect())
 }
 
 fn refuse_a_decode_of_packed_codes(
