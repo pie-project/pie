@@ -7638,6 +7638,22 @@ impl<B: Serve> Shell<B> {
             clips_of[at].get_or_insert(tile);
             shots_of[at].push(tile);
         }
+        // A clip a conv reflecting its pads has too few voxels to mirror is
+        // refused in its request's words, before the fire is built.
+        for (seated, tile) in lanes.iter().zip(&clips_of) {
+            let Some(tile) = tile else { continue };
+            let classes = &self.compiled.classes;
+            let Some(class) = classes.class_of(seated.lane.word & classes.mask) else {
+                continue;
+            };
+            for clip in tile.boxes {
+                if let Some(why) =
+                    poem_exec::feeds::reflect_refusal(&self.trace, classes, class, *clip)
+                {
+                    return Err(program("voxel grid", format!("lane {}: {why}", tile.lane)));
+                }
+            }
+        }
         let submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&lane_rows)

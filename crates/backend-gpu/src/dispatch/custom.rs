@@ -647,11 +647,6 @@ impl<B: GpuApi> Run<'_, B> {
                         op: "conv.conv3d (with a frame cache)",
                     });
                 }
-                if pad_mode.contains(&poem_ir::PadMode::Reflect) {
-                    return Err(crate::kernels_slang::Error::Unsupported {
-                        op: "conv.conv3d (padded by reflection)",
-                    });
-                }
                 if self.try_conv_primitive(
                     "conv.conv3d",
                     vec![Some(*x), Some(*grid), Some(*w), *bias, Some(*y_grid)],
@@ -668,6 +663,7 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::BoundAttr::U32(pad[2]),
                         poem_ir::BoundAttr::Bool(*causal_t),
                         poem_ir::BoundAttr::U32(poem_ir::PadMode::replicating(*pad_mode)),
+                        poem_ir::BoundAttr::U32(poem_ir::PadMode::reflecting(*pad_mode)),
                         poem_ir::BoundAttr::U32(dilation[0]),
                         poem_ir::BoundAttr::U32(dilation[1]),
                         poem_ir::BoundAttr::U32(dilation[2]),
