@@ -1,14 +1,14 @@
 //! A speech model that draws every book of a row at once, each book a row
 //! behind the one before it: row `r` holds book `j`'s code of frame `r - j`.
-//! A request's rows are its voice's frames, the rows of its conditions, the
-//! text and a few silent frames, laid as the model's meta states them
-//! ([`Pattern`]); the model then says a row at a time, until any book says
+//! A request's rows are its voice's frames, the rows of its conditions, its
+//! prompt around the text and a few silent frames, laid as the model's meta
+//! states them ([`Pattern`], [`Meta::prompt`]); the model then says a row at a time, until any book says
 //! the code that ends speech. Each frame is decoded once its last book is
 //! said ([`crate::codec`]).
 
 use crate::Voices;
+use crate::clip::{self, Heard};
 use crate::codec::{self, Decoder};
-use crate::depth::Turn;
 use crate::kv::{Kv, Rows};
 use crate::sample::{CodeSampling, Rng};
 use inferlet::eta::prelude::*;
@@ -38,6 +38,8 @@ pub struct Pattern {
     /// The speech model's reading.
     pub reading: String,
     pub books: usize,
+    /// The first books of a frame, those the model reads back.
+    pub reads: usize,
     /// A book's rows of the code table: its `codes`, the code that ends
     /// speech ([`End`]), and `pad`, a book's code in a row it has no frame
     /// for.
@@ -48,8 +50,9 @@ pub struct Pattern {
     /// request's conditions are.
     pub conditions: Vec<u32>,
     pub silence: Silence,
-    /// The reading of the voices' table.
-    pub voice: String,
+    /// The reading of the voices' table, where the model holds voices.
+    #[serde(default)]
+    pub voice: Option<String>,
 }
 
 /// The code that ends speech at the frame any one of whose books it is.
@@ -58,23 +61,47 @@ pub struct End {
     pub code: u32,
 }
 
+/// The frames a text may take: so many, and so many more a character.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Budget {
+    pub frames: f32,
+    pub a_character: f32,
+}
+
+/// What a prompt holds where the request's text is said, and where what it
+/// asks of the voice is, and the clip whose voice it speaks in (one that
+/// holds no such place: ahead of its conditions, as a voice's frames).
+const CLIP: &str = "{clip}";
+const TEXT: &str = "{text}";
+const INSTRUCTIONS: &str = "{instructions}";
+
 /// What the model's meta states of its speech: the audio's `rate`, its
-/// voices, the markers around the text (`turn`), the token of a row with no
-/// text (`frame_token`), the most frames a request speaks, its silence
-/// among them (`max_frames`), what ends speech, how a code is drawn, how
-/// the rows are laid (`delayed`), and its codec.
+/// voices (none: it speaks in one the draws find), the `prompt`'s markers in
+/// order, among them [`TEXT`], [`INSTRUCTIONS`] and [`CLIP`], what a text may write
+/// that a marker stands for (`marks`), the token of a row with no text
+/// (`frame_token`), the most frames a request speaks, its silence among them
+/// (`max_frames`), and a text its length (`budget`), what ends speech, how a
+/// code is drawn, how the rows are laid (`delayed`), its codec, and how it
+/// hears a clip to speak in its voice (`clip`), where it does.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Meta {
     pub rate: u32,
+    #[serde(default)]
     pub voices: BTreeMap<String, Reference>,
+    #[serde(default)]
     pub default_voice: String,
-    pub turn: Turn,
+    pub prompt: Vec<String>,
+    pub marks: BTreeMap<String, String>,
     pub frame_token: u32,
     pub max_frames: usize,
+    #[serde(default)]
+    pub budget: Option<Budget>,
     pub end: End,
     pub sampling: CodeSampling,
     pub delayed: Pattern,
     pub codec: codec::Meta,
+    #[serde(default)]
+    pub clip: Option<clip::Meta>,
 }
 
 impl Meta {
@@ -89,7 +116,7 @@ impl Meta {
         }
         let meta = Meta::deserialize(meta).map_err(|why| format!("its meta: {why}"))?;
         let p = &meta.delayed;
-        if p.books == 0 || p.silence.frame.len() != p.books {
+        if p.books == 0 || p.reads > p.books || p.silence.frame.len() != p.books {
             return Err(format!(
                 "its meta states {} books and a silent frame of {} codes",
                 p.books,
@@ -102,7 +129,25 @@ impl Meta {
                 p.stride
             ));
         }
+        if meta.voices.is_empty() == p.voice.is_some() {
+            return Err("its meta states voices and no reading of them, or the reverse".into());
+        }
         Ok(Some(meta))
+    }
+
+    /// Whether the model reads a request's `instructions`.
+    #[must_use]
+    pub fn instructed(&self) -> bool {
+        self.prompt.iter().any(|part| part == INSTRUCTIONS)
+    }
+
+    /// The most frames `text` is spoken in.
+    #[must_use]
+    pub fn frames_of(&self, text: &str) -> usize {
+        self.budget.map_or(self.max_frames, |by| {
+            let frames = by.frames + by.a_character * text.chars().count() as f32;
+            (frames.ceil() as usize).min(self.max_frames)
+        })
     }
 }
 
@@ -148,6 +193,26 @@ fn one_line(text: &str) -> String {
         rest = tail;
     }
     out + rest
+}
+
+/// `text` in pieces, each `marks` names cut out of it as the marker it
+/// stands for.
+fn marked<'t>(text: &'t str, marks: &'t BTreeMap<String, String>) -> Vec<(Mark, &'t str)> {
+    let mut run = Vec::new();
+    let mut from = 0;
+    let mut at = 0;
+    while let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty()) {
+        if let Some((surface, marker)) = marks.iter().find(|(s, _)| rest.starts_with(s.as_str())) {
+            run.extend((from < at).then(|| (Mark::Data, &text[from..at])));
+            run.push((Mark::Control, marker.as_str()));
+            at += surface.len();
+            from = at;
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    run.extend((from < text.len()).then(|| (Mark::Data, &text[from..])));
+    run
 }
 
 /// `frames` (a frame's codes after another's) laid over `rows` rows, book
@@ -197,7 +262,6 @@ const LATER: usize = 24;
 pub struct Talker<'a> {
     meta: &'a Meta,
     lane: Lane,
-    markers: [u32; 2],
 }
 
 impl<'a> Talker<'a> {
@@ -208,49 +272,100 @@ impl<'a> Talker<'a> {
         let p = &meta.delayed;
         let lane = Lane::of(&p.reading)?;
         let (read, logits) = (lane.input("codes")?.width, lane.width("logits")?);
-        if read as usize != p.books || logits != p.books as u32 * p.stride {
+        if read as usize != p.reads || logits != p.books as u32 * p.stride {
             return Err(format!(
-                "its meta states {} books of {}, and `{}` reads {read} codes a row and answers \
+                "its meta states {} books of {}, {} of them read, and `{}` reads {read} codes a row and answers \
                  {logits} logits",
-                p.books, p.stride, p.reading
+                p.books, p.stride, p.reads, p.reading
             ));
         }
-        Ok(Talker {
-            meta,
-            lane,
-            markers: [one(&meta.turn.open)?, one(&meta.turn.close)?],
-        })
+        for marker in meta.prompt.iter().filter(|part| !part.starts_with('{')) {
+            one(marker)?;
+        }
+        Ok(Talker { meta, lane })
     }
 
-    /// `text` to be spoken as `voice`: every character of it is text, a
-    /// marker it spells among them.
+    /// The rows a model that reads `reads` books takes of `codes`' rows, a
+    /// code a book.
+    fn read_back(&self, rows: &mut Rows, codes: &[u32], token: u32) {
+        let p = &self.meta.delayed;
+        for row in codes.chunks(p.books) {
+            rows.frames(&row[..p.reads], p.stride, token);
+        }
+    }
+
+    /// `text` to be spoken as `voice`, or as the clip `heard` is, as
+    /// `instructions` ask: every character of any is text, a marker it spells among them, but what the meta's
+    /// `marks` name.
     ///
     /// # Errors
     ///
     /// A model of no one tokenizer, or nothing to say.
-    pub async fn prompt(&self, text: &str, voice: Reference) -> Result<Prompt> {
+    pub async fn prompt(
+        &self,
+        text: &str,
+        voice: Option<Reference>,
+        heard: Option<&Heard>,
+        instructions: Option<&str>,
+    ) -> Result<Prompt> {
         let p = &self.meta.delayed;
-        let words = encode_marked(&[(Mark::Data, &one_line(text))])?;
-        if words.is_empty() {
+        let text = one_line(text);
+        let said = marked(&text, &self.meta.marks);
+        if encode_marked(&said)?.is_empty() {
             return Err("nothing to say".into());
         }
-        let pipe = Pipeline::new();
-        let table = Lane::of(&p.voice)?;
-        let held = voice.first..voice.first + voice.frames;
-        let frames = crate::kv::table(&table, "codes", held, &pipe).await?;
-        pipe.close();
-        let frames: Vec<u32> = frames.iter().map(|&c| c as u32).collect();
         let token = self.meta.frame_token;
-        let mut rows = Rows::new(p.books);
-        let behind = voice.frames as usize + p.books - 1;
-        rows.frames(&sheared(&frames, p.books, behind, p.pad), p.stride, token);
+        let mut rows = Rows::new(p.reads);
+        if let (Some(voice), Some(table)) = (voice, &p.voice) {
+            let pipe = Pipeline::new();
+            let held = voice.first..voice.first + voice.frames;
+            let frames = crate::kv::table(&Lane::of(table)?, "codes", held, &pipe).await?;
+            pipe.close();
+            let frames: Vec<u32> = frames.iter().map(|&c| c as u32).collect();
+            let behind = voice.frames as usize + p.books - 1;
+            self.read_back(&mut rows, &sheared(&frames, p.books, behind, p.pad), token);
+        }
+        let silent = vec![p.pad; p.books];
+        let read = |rows: &mut Rows, words: Vec<u32>| {
+            for word in words {
+                self.read_back(rows, &silent, word);
+            }
+        };
+        // What is said beside the text follows its marker by a space.
+        let beside = |text: &str| match one_line(text.trim()) {
+            text if text.is_empty() => Ok(Vec::new()),
+            text => encode_marked(&[(Mark::Data, &format!(" {text}"))]),
+        };
+        let clip = |rows: &mut Rows| -> Result<()> {
+            let Some((heard, clip)) = heard.zip(self.meta.clip.as_ref()) else {
+                return Ok(());
+            };
+            for part in &clip.prompt {
+                match part.as_str() {
+                    clip::TRANSCRIPT => read(rows, beside(&heard.text)?),
+                    clip::HEARD => {
+                        for row in heard.rows.chunks(heard.width) {
+                            rows.given(&clip.input, row.to_vec(), token);
+                        }
+                    }
+                    marker => read(rows, vec![one(marker)?]),
+                }
+            }
+            Ok(())
+        };
+        if !self.meta.prompt.iter().any(|part| part == CLIP) {
+            clip(&mut rows)?;
+        }
         for &row in &p.conditions {
             rows.stands(row, token);
         }
-        let silent = vec![p.pad; p.books];
-        let [open, close] = self.markers;
-        for word in std::iter::once(open).chain(words).chain([close]) {
-            rows.frames(&silent, p.stride, word);
+        for part in &self.meta.prompt {
+            match part.as_str() {
+                TEXT => read(&mut rows, encode_marked(&said)?),
+                INSTRUCTIONS => read(&mut rows, beside(instructions.unwrap_or_default())?),
+                CLIP => clip(&mut rows)?,
+                marker => read(&mut rows, vec![one(marker)?]),
+            }
         }
         let silence = sheared(
             &p.silence.frame.repeat(p.silence.frames),
@@ -258,7 +373,7 @@ impl<'a> Talker<'a> {
             p.silence.frames,
             p.pad,
         );
-        rows.frames(&silence, p.stride, token);
+        self.read_back(&mut rows, &silence, token);
         Ok(Prompt { rows, silence })
     }
 
@@ -297,8 +412,8 @@ impl<'a> Talker<'a> {
             if let Some(j) = row.iter().rposition(|&c| c == self.meta.end.code) {
                 end = end.min((rows.len() / p.books).saturating_sub(j));
             }
-            next = Rows::new(p.books);
-            next.frames(&row, p.stride, self.meta.frame_token);
+            next = Rows::new(p.reads);
+            self.read_back(&mut next, &row, self.meta.frame_token);
             rows.extend(row);
             let ready = complete(rows.len() / p.books, p.books, end).min(most);
             let done = ready == end || ready == most;
@@ -365,6 +480,20 @@ mod tests {
     #[test]
     fn a_line_break_is_a_space_and_spaces_are_kept() {
         assert_eq!(one_line("One  two \r\n three\tfour"), "One  two three four");
+    }
+
+    #[test]
+    fn a_mark_is_cut_out_of_the_text_it_is_written_in() {
+        let marks = BTreeMap::from([("[speaker:1]".to_string(), "<1>".to_string())]);
+        assert_eq!(
+            marked("[speaker:1]Hé [laughs][speaker:1]!", &marks),
+            [
+                (Mark::Control, "<1>"),
+                (Mark::Data, "Hé [laughs]"),
+                (Mark::Control, "<1>"),
+                (Mark::Data, "!")
+            ]
+        );
     }
 
     #[test]

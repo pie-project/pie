@@ -166,6 +166,9 @@ def frame_upsample(c, reads):
     return module(s, forward)
 
 def mimi_tf_layer(c):
+    """A pre-norm transformer layer, each branch scaled: a row reads the last
+    `c.window` rows, and, where `c.ahead` is stated, as many after it."""
+    ahead = getattr(c, "ahead", None)
     dim = c.hidden
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -188,7 +191,11 @@ def mimi_tf_layer(c):
         q, k, v = s.q(x), s.k(x), s.v(x)
         q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
         ops.attn.kv_append(k, v, s.kv)
-        o = attend(q, arm, s.kv, c.heads, c.kv_heads, hd, sm_scale, window = c.window)
+        if ahead == None:
+            o = attend(q, arm, s.kv, c.heads, c.kv_heads, hd, sm_scale, window = c.window)
+        else:
+            plan = ops.attn.plan(arm, c.heads, c.kv_heads, hd, c.window)
+            o = ops.attn.paged(q, plan, arm.kv(s.kv), c.window, hd, c.kv_heads, sm_scale, causal = False, ahead = ahead)
         ao = (s.o(o).cast(dtype.f32) * s.attn_scale).cast(y.dtype)
         y = residual_add(ao, y)
         m = s.fc2(ops.elemwise.gelu(s.fc1(s.mlp_norm(y)), False))

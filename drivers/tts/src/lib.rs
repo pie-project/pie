@@ -33,7 +33,9 @@
 //!
 //! A model whose meta states `delayed` draws a row of every book's codes at
 //! once ([`delayed`]) and decodes them by its codec's stages ([`codec`]), in
-//! a voice its checkpoint holds.
+//! a voice its checkpoint holds, or, where it holds none, in that of a clip
+//! of the route's `references` where it hears one ([`clip`]), or in one the
+//! seed's draws find, which `instructions` may describe.
 //!
 //! A model whose meta states `durations` is spoken whole instead, by the
 //! non-autoregressive path [`durations`] reads: its `input` the phonemes
@@ -62,6 +64,7 @@
 //!   (by default its meta's `sampling`: its Euler steps, their guidance,
 //!   its schedule's sway).
 
+pub mod clip;
 pub mod codec;
 pub mod delayed;
 pub mod depth;
@@ -176,6 +179,36 @@ pub fn voice<'m, M: Voices>(
     meta.speaker(name).ok_or_else(|| unknown(name))
 }
 
+/// Whether `voice` is one of the route's references, a clip the model hears,
+/// and none of its own: of a model that holds no voice, any but `default`.
+fn cloned<M: Voices>(voice: &str, args: &Args, meta: &M) -> bool {
+    if meta.names().is_empty() {
+        return !args.references.is_empty() && !voice.eq_ignore_ascii_case("default");
+    }
+    let held = |name: &str| (args.references.keys()).any(|n| n.eq_ignore_ascii_case(name));
+    match args.voices.get(voice) {
+        Some(mapped) => held(mapped),
+        None if held(voice) => true,
+        None => voices::is_openai(voice) && args.default_voice.as_deref().is_some_and(held),
+    }
+}
+
+/// The voice of a model that holds none: `default`, or any of OpenAI's names,
+/// is the one its draws find.
+fn drawn_voice<T>(voice: &str) -> Result<Option<T>, ApiError> {
+    let name = voice.to_ascii_lowercase();
+    if name == "default" || voices::is_openai(&name) {
+        return Ok(None);
+    }
+    Err(ApiError::openai(
+        format!(
+            "this model holds no voice `{voice}`: it speaks as `default`, a voice the seed draws \
+             and `instructions` describe"
+        ),
+        Some("voice"),
+    ))
+}
+
 /// The meta key of the language the request says, none for the model to
 /// find.
 ///
@@ -287,6 +320,13 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         ))
     };
     let stated = inferlet::meta::meta_value().map_err(unread)?;
+    let delayed = delayed::Meta::of(&stated).map_err(unread)?;
+    if ask.instructions.is_some() && !delayed.as_ref().is_some_and(delayed::Meta::instructed) {
+        return Err(ApiError::openai(
+            "instructions are not read by this model",
+            Some("instructions"),
+        ));
+    }
     if let Some(meta) = durations::Meta::of(&stated) {
         return speak_durations(&ask, &args, &meta.map_err(unread)?).await;
     }
@@ -307,7 +347,6 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let program = unmask::Unmasker::bind(&meta).map_err(unread)?;
         return speak_unmasked(&ask, &args, &program).await;
     }
-    let delayed = delayed::Meta::of(&stated).map_err(unread)?;
     let tower = tower::Meta::of(&stated).transpose().map_err(unread)?;
     let seed = seed(&ask);
     let headers = headers(&ask, seed);
@@ -341,7 +380,12 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     let sequence = inferlet::model::max_sequence_tokens() as usize;
     let rate = if let Some(meta) = &delayed {
         // Told no language: the text's own is what it speaks.
-        let reference = voice(&ask.voice, &args, meta)?;
+        let clip = (meta.clip.as_ref()).filter(|_| cloned(&ask.voice, &args, meta));
+        let reference = match (clip, meta.voices.is_empty()) {
+            (Some(_), _) => None,
+            (None, true) => drawn_voice(&ask.voice)?,
+            (None, false) => Some(*voice(&ask.voice, &args, meta)?),
+        };
         language(&ask, meta)?;
         let own = meta.sampling;
         let by = sampling(
@@ -362,11 +406,22 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
         let stages = meta.codec.stages.iter().map(String::as_str);
         hear::held(stages, &meta.codec.release).map_err(unread)?;
         let program = delayed::Talker::bind(meta).map_err(unread)?;
+        let heard = match clip {
+            Some(clip) => {
+                hear::held(clip.readings(), &meta.codec.release).map_err(unread)?;
+                let (samples, rate, text) = stated_clip(&ask.voice, &args)?;
+                let samples = media::clip::resample(&samples, rate, clip.rate());
+                let heard = clip.hear(&samples, text).await;
+                Some(heard.map_err(ApiError::openai_server)?)
+            }
+            None => None,
+        };
+        let instructions = ask.instructions.as_deref();
         let prompt = program
-            .prompt(&ask.input, *reference)
+            .prompt(&ask.input, reference, heard.as_ref(), instructions)
             .await
             .map_err(ApiError::openai_server)?;
-        let most = max_frames(&args, meta.max_frames);
+        let most = max_frames(&args, meta.frames_of(&ask.input));
         let most = fits(prompt.rows(), most, 0, sequence)?;
         program
             .speak(
@@ -504,6 +559,17 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
 pub fn reference<'a>(voice: &str, args: &'a Args) -> Result<(&'a str, &'a Reference), ApiError> {
     let default = args.default_voice.as_deref();
     voices::reference(voice, &args.voices, default, &args.references)
+}
+
+/// The clip `voice` names among the route's references ([`reference`]): its
+/// samples, their rate and what it says.
+fn stated_clip<'a>(voice: &str, args: &'a Args) -> Result<(Vec<f32>, u32, &'a str), ApiError> {
+    let (name, stated) = reference(voice, args)?;
+    let broken =
+        |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
+    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
+    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    Ok((samples, rate, &stated.text))
 }
 
 /// The name of the one voice a flow model holds.
@@ -760,15 +826,11 @@ async fn speak_referenced(
         }
         by.schedule.insert("sway".into(), sway);
     }
-    let (name, stated) = reference(&ask.voice, args)?;
-    let broken =
-        |why: String| ApiError::openai_unservable(format!("the route's reference `{name}`: {why}"));
-    let wav = compat::image::base64(stated.audio.trim()).map_err(broken)?;
-    let (samples, rate) = media::clip::wav_as_sent(&wav).map_err(|f| broken(f.to_string()))?;
+    let (samples, rate, text) = stated_clip(&ask.voice, args)?;
     let voice = reference::Reference {
         samples,
         rate,
-        text: stated.text.clone(),
+        text: text.to_string(),
     };
     // Both lanes of a step ride one fire.
     let frames = voiced.frames(&voice, &ask.input);
@@ -984,6 +1046,7 @@ mod tests {
             language: language.map(str::to_string),
             speed: 1.0,
             seed: None,
+            instructions: None,
         }
     }
 

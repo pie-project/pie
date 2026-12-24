@@ -775,6 +775,9 @@ def told(w, name):
             global_scale = name + "_weight_scale_2",
             input_scale = name + ".input_scale" if has(name + ".input_scale") else None,
         )
+    packed = name[:-len(".packed")] if name.endswith(".packed") else None
+    if held == U8 and packed != None and _held(packed + ".block_scale", [E4M3]) and has(packed + ".global_scale"):
+        return layout("nvfp4", dtype.nvfp4, scales = packed + ".block_scale", global_scale = packed + ".global_scale")
     if held in [U8, U32, raw(dtype.i8)]:
         fail("`{}` holds {} codes beside no scales a reader here names".format(name, held))
     return None

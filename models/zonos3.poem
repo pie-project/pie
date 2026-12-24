@@ -2,13 +2,15 @@
 # (`SIZES`). A hybrid GDN / gated GQA trunk with full attention residuals
 # (AttnRes) and latent MoE layers, and its audio front end (codebook, speaker
 # and conditioning embeddings), the part `audio`, which a deployment may serve
-# without; and its codec's decoder (`codec`), a part of its own. The mixers' projections are the group `proj`, the routed banks
-# `experts`, the rest `dense`: under 4-bit targets the dense group stays at
-# the compute dtype.
+# without; its codec's decoder (`codec`), a part of its own; and, where the
+# release speaks in the voice of a clip, what hears one (`clip`), another. The mixers'
+# projections are the group `proj`, the routed banks `experts`, the rest
+# `dense`: under 4-bit targets the dense group stays at the compute dtype.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "res_blend", "residual_add")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/mect.poem", "mect")
 load("./lib/mimi.poem", "mimi_tf_layer")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm", "swiglu")
@@ -38,7 +40,28 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
-# The release's voices, each with the frames of its reference: a request
+# ZONOS3-Small's: the same split over a vocabulary of its own, which holds the
+# markers its chat format spells a request with.
+CHAT_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 41089,
+    split = r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]{2,}[\r\n/]*| +(?!\S)",
+    roles = {"bos": "<|zonos_bos|>", "eos": "<|zonos_eos|>"},
+    specials = dict({
+        "<|zonos_bos|>": 2,
+        "<|zonos_eos|>": 3,
+        "⟨system⟩": 40964,
+        "⟨user⟩": 40965,
+        "⟨assistant⟩": 40966,
+        "⟨audio⟩": 40968,
+        "⟨tts⟩": 40969,
+        "<|zonos_text_pad|>": 41088,
+    }, **dict(
+        [("⟨speaker:{}⟩".format(k), 40974 + k) for k in range(1, 17)] +
+        [("⟨backchannel:{}⟩".format(k), 40995 + k) for k in range(1, 17)],
+    )),
+)
+
+# ZONOS3-Mini's voices, each with the frames of its reference: a request
 # prompted by one speaks in it. Their codes are one table, in this order.
 VOICES = [
     ("Cillian", 145), ("Imogen", 190), ("Jett", 162), ("Morgana", 308), ("Rupert", 198),
@@ -62,56 +85,68 @@ def attn_res(history, query, ones, eps):
         return history[0]
     return res_blend(history[-1], history[:-1], ones, eps, query)
 
+def grown(history, o, i, block):
+    """`history` after sublayer `i` lands `o`: an entry sums `block`
+    sublayers' outputs, and the first is the embedding's alone."""
+    if i % block == 0:
+        return history + [o]
+    return history[:-1] + [residual_add(history[-1], o)]
+
 def audio_frontend(c):
     """A row's audio part, which the release sums with its text token's
     embedding: the rows of one table its codes state (`codes`, each
     codebook's code at `k * audio_vocab + code`, then each condition
     table's buckets after them), weighted (`code_weights`), plus the
-    speaker's projection (`speaker`) weighted `speaker_weight`. A speaker
-    or condition row replaces its sum: its text is scaled out
-    (`embed_scale` 0)."""
+    speaker's projection (`speaker`) weighted `speaker_weight`, where the
+    model reads one. A speaker or condition row replaces its sum: its text
+    is scaled out (`embed_scale` 0). A model may read fewer of a frame's
+    codebooks (`n_codebooks`) than it draws. One that hears a clip adds
+    `clip`, a row of what it heard (`clip_encoder`)."""
     a = c.audio
     rows = a.n_codebooks * a.audio_vocab
     for n in a.cond_buckets:
         rows += n
     s = struct(
         table = embed(rows, c.hidden, dtype.bf16),
-        speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True),
+        speaker_proj = linear(a.speaker_dim, c.hidden, dtype.bf16, bias = True) if a.speaker_dim != None else None,
     )
 
     def forward(s, arm, y):
         scale = arm.input("embed_scale", dtype.f32, "row", 1)
         codes = arm.input("codes", dtype.i32, "row", a.n_codebooks)
         weights = arm.input("code_weights", dtype.f32, "row", a.n_codebooks)
-        speaker = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
-        spoken = arm.input("speaker_weight", dtype.f32, "row", 1)
-        y = (y.cast(dtype.f32) * scale + speaker.cast(dtype.f32) * spoken).cast(y.dtype)
-        return residual_add(y, ops.gather.embed_weighted(codes, weights, s.table, rows))
+        wide = y.cast(dtype.f32) * scale
+        if s.speaker_proj != None:
+            speaker = s.speaker_proj(arm.input("speaker", dtype.bf16, "row", a.speaker_dim))
+            wide = wide + speaker.cast(dtype.f32) * arm.input("speaker_weight", dtype.f32, "row", 1)
+        if c.clip != None:
+            wide = wide + arm.input("clip", dtype.bf16, "row", c.hidden).cast(dtype.f32)
+        return residual_add(wide.cast(y.dtype), ops.gather.embed_weighted(codes, weights, s.table, rows))
 
     return module(s, forward)
 
 def gdn_mixer(c):
-    h_w = c.gdn_heads * c.gdn_dim
-    qkv = 3 * h_w
-    in_w = qkv + h_w + 2 * c.gdn_heads
+    k_w, v_w = c.gdn_heads * c.gdn_dim, c.gdn_v_heads * c.gdn_dim
+    qkv = 2 * k_w + v_w
+    in_w = qkv + v_w + 2 * c.gdn_v_heads
     s = struct(
         gdn_in = linear(c.hidden, in_w, group = "proj"),
         conv = causal_conv(qkv, c.conv_kernel),
-        dt_bias = weight([c.gdn_heads]),
-        a_log = weight([c.gdn_heads], dtype.f32),
+        dt_bias = weight([c.gdn_v_heads]),
+        a_log = weight([c.gdn_v_heads], dtype.f32),
         norm = weight([c.gdn_dim], dtype.f32),
-        out_proj = linear(h_w, c.hidden, group = "proj"),
+        out_proj = linear(v_w, c.hidden, group = "proj"),
         conv_state = state([c.conv_kernel, qkv], dtype.bf16),
-        delta_state = state([c.gdn_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
+        delta_state = state([c.gdn_v_heads, c.gdn_dim, c.gdn_dim], dtype.bf16),
     )
 
     def forward(s, x, inputs, _positions = None):
         raw = s.gdn_in(x)
         qkv_raw, rem = ops.gather.split_cols(raw, qkv)
-        z, ba = ops.gather.split_cols(rem, h_w)
+        z, ba = ops.gather.split_cols(rem, v_w)
         qkv_v = s.conv(qkv_raw, inputs.state(s.conv_state))
         gates = gdn_gates(ba, s.dt_bias, s.a_log)
-        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.gdn_heads, c.gdn_heads, c.gdn_dim, c.gdn_dim)
+        core = ops.ssm.gated_delta(qkv_v, z, gates, inputs.state(s.delta_state), c.gdn_heads, c.gdn_v_heads, c.gdn_dim, c.gdn_dim)
         return s.out_proj(rmsnorm_gated(core, z, s.norm, c.gdn_dim, c.eps, "silu"))
 
     return module(s, forward)
@@ -137,12 +172,16 @@ def gated_gqa(c):
         q_scaled = (q_raw.cast(dtype.f32) * temp).cast(q_raw.dtype)
         k = rmsnorm_no_scale(s.k_proj(x), hd, c.qk_eps)
         qkv = ops.gather.concat_cols([q_scaled, k, s.v_proj(x)])
-        q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
+        if phd == hd:
+            q, k, v = ops.gather.split_qkv(qkv, c.q_heads * hd, c.kv_heads * hd)
+        else:
+            q, k, v = ops.gather.split_qkv_padded(qkv, c.q_heads, c.kv_heads, hd, hd, phd)
         q, k = ops.elemwise.rope(q, positions, phd, c.theta, rotary.partial(hd), k = k)
         pages = inputs.kv(s.kv)
         ops.attn.kv_append(k, v, pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o_pad = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
-        o, _ = ops.gather.split_q_gate(o_pad, hd)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, phd, sm_scale, mask = True)
+        if phd != hd:
+            o, _ = ops.gather.split_q_gate(o, hd)
         return s.o_proj(gate_sigmoid_mul_heads(o, gate, hd, 1.0))
 
     return module(s, forward)
@@ -198,10 +237,10 @@ def decoder_layer(l, c, n_experts, top_k):
         o = s.mixer(x, inputs, positions)
         if s.lora != None:
             o = s.lora(x, o)
-        history = history + [o]
+        history = grown(history, o, 2 * l, c.res_block)
         m_in = attn_res(history, s.mlp_q, ones, c.eps)
         m = s.mlp(s.mlp_norm(m_in))
-        return history + [m]
+        return grown(history, m, 2 * l + 1, c.res_block)
 
     return module(s, forward)
 
@@ -233,18 +272,20 @@ def codec_books(c):
 
 def codec_stage(d, width_in, width_out):
     """One of the codec's transformers (`mimi_tf_layer`) between its
-    projections. Where `width_out` is stated, a row's columns are two rows of
-    the next stage's, the earlier first: each stage runs at twice the rate
-    of the one before it."""
+    projections, or one that reads its rows as they come (`width_in` none).
+    Where `width_out` is stated, a row's columns are two rows of the next
+    stage's, the earlier first: each stage of the decoder runs at twice the
+    rate of the one before it."""
     s = struct(
-        input = linear(width_in, d.hidden, group = "proj"),
+        input = linear(width_in, d.hidden, group = "proj") if width_in != None else None,
         layers = [mimi_tf_layer(d) for _ in range(d.layers)],
         output = linear(d.hidden, width_out, group = "proj") if width_out != None else None,
     )
 
     def forward(s, x, arm):
         positions = arm.positions()
-        x = s.input(x)
+        if s.input != None:
+            x = s.input(x)
         for layer in s.layers:
             x = layer(x, arm, positions)
         return s.output(x) if s.output != None else x
@@ -271,25 +312,33 @@ def codec_bins(k):
 
     return module(s, forward)
 
+def rows_input(arm, width):
+    """The rows a stage reads of the one before it, named by their width: an
+    input is one width under a name."""
+    return arm.input("frames.{}".format(width), dtype.bf16, "row", width)
+
 def codec_reading(i):
     """The reading of the codec's stage `i`."""
     return "codec.{}".format(i)
 
 def codec_host(c):
     """What the host reads of the codec: the taps that mix the resolutions'
-    signals (`codec.mix`, every resolution's side by side), and the voices'
-    references (`voice`, a row a frame, its codes). A code is held as the
-    bytes of the integer the release stores, each exact in bf16."""
+    signals (`codec.mix`, every resolution's side by side), and the
+    references of the voices the release holds (`voice`, a row a frame, its
+    codes). A code is held as the bytes of the integer the release stores,
+    each exact in bf16."""
     k = c.codec
     wide = len(k.n_ffts) * k.mix_taps
     s = struct(
         mix = weight([wide], dtype.f32),
-        voices = embed(sum_of([frames for _, frames in VOICES]), 4 * k.books, dtype.bf16),
+        voices = embed(sum_of([frames for _, frames in c.voices]), 4 * k.books, dtype.bf16) if c.voices else None,
     )
 
     def forward(s, mix, voice):
-        row = ops.gather.rows(s.voices(mix.tokens()), mix.readout_rows()).cast(dtype.f32)
+        row = ops.gather.rows(mix.tokens(), mix.readout_rows()).cast(dtype.f32)
         output("taps", iota_like(row, wide) * 0.0 + s.mix)
+        if s.voices == None:
+            return
         held = ops.gather.rows(s.voices(voice.tokens()), voice.readout_rows()).cast(dtype.f32)
         first = iota_like(held, k.books) * 4.0
         output("codes", held.gather_cols(first) + held.gather_cols(first + 1.0) * 256.0)
@@ -316,7 +365,7 @@ def codec_decoder(c):
     def forward(s, arms):
         last = len(s.stages) - 1
         for i, (stage, arm) in enumerate(zip(s.stages, arms)):
-            x = s.books(arm) if i == 0 else arm.input("frames", dtype.bf16, "row", k.stages[i][1])
+            x = s.books(arm) if i == 0 else rows_input(arm, k.stages[i][1])
             x = stage(x, arm)
             if i < last:
                 output("hidden", ops.gather.rows(x, arm.readout_rows()))
@@ -325,12 +374,84 @@ def codec_decoder(c):
 
     return module(s, forward)
 
+def clip_reading(i):
+    """The reading of the clip encoder's stage `i`."""
+    return "clip.{}".format(i)
+
+def clip_layer(d):
+    """A pre-norm layer over a clip's frames, each reading all of them: its
+    queries and keys normed by head, the queries then scaled by the head's
+    |temperature|."""
+    hd = d.head_dim
+    wide = d.heads * hd
+    s = struct(
+        attn_norm = rmsnorm(d.hidden, eps = d.eps),
+        q = linear(d.hidden, wide, group = "proj"),
+        k = linear(d.hidden, wide, group = "proj"),
+        v = linear(d.hidden, wide, group = "proj"),
+        temp = weight([d.heads], dtype.f32),
+        o = linear(wide, d.hidden, group = "proj"),
+        mlp_norm = rmsnorm(d.hidden, eps = d.eps),
+        mlp = swiglu(d.hidden, d.inter, group = "proj"),
+        kv = state([tokens, 2, d.heads, hd]),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q = rmsnorm_no_scale(s.q(x), hd, d.qk_eps)
+        temp = (iota_like(q.cast(dtype.f32), d.heads) * 0.0 + s.temp).abs()
+        q = (q.cast(dtype.f32) * temp).cast(q.dtype)
+        k = rmsnorm_no_scale(s.k(x), hd, d.qk_eps)
+        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, s.v(x), s.kv)
+        plan = ops.attn.plan(arm, d.heads, d.heads, hd, None)
+        o = ops.attn.paged(q, plan, arm.kv(s.kv), None, hd, d.heads, f32(1.0 / f32(sqrt(hd))), causal = False)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def clip_encoder(c):
+    """What hears the clip a voice is taken from: transformers over its
+    waveform (`stages`, a row a patch of samples, each stage's rows joined
+    two by two into the next one's), whose last rows are a frame's latent
+    each; one over those latents (`frames`); and the speech model's rows,
+    each of `group` frames' latents and what that read of them."""
+    k = c.clip
+    d = k.frames
+    s = struct(
+        stages = [codec_stage(dims, width_in, width_out) for dims, width_in, width_out in k.stages],
+        in_norm = rmsnorm(d.hidden, eps = d.eps),
+        input = linear(d.hidden, d.hidden, group = "proj"),
+        frames = [clip_layer(d) for _ in range(d.layers)],
+        out_norm = rmsnorm(d.hidden, eps = d.eps),
+        latents = linear(k.group * d.hidden, c.hidden, group = "proj", bias = dtype.f32),
+        proj1 = linear(k.group * d.hidden, c.hidden, group = "proj"),
+        proj2 = linear(c.hidden, c.hidden, group = "proj"),
+    )
+
+    def forward(s, stages, frames, rows):
+        for stage, arm, (dims, width_in, _) in zip(s.stages, stages, k.stages):
+            x = rows_input(arm, width_in if width_in != None else dims.hidden)
+            output("hidden", ops.gather.rows(stage(x, arm), arm.readout_rows()))
+        positions = frames.positions()
+        x = s.input(s.in_norm(rows_input(frames, d.hidden)))
+        for layer in s.frames:
+            x = layer(x, frames, positions)
+        output("hidden", ops.gather.rows(s.out_norm(x), frames.readout_rows()))
+        latents = s.latents(rows.input("latents", dtype.bf16, "row", k.group * d.hidden))
+        heard = s.proj1(rows.input("heard", dtype.bf16, "row", k.group * d.hidden))
+        heard = s.proj2(ops.elemwise.gelu(heard, False))
+        output("hidden", residual_add(heard, latents))
+
+    return module(s, forward)
+
 def zonos3(c):
     """The ZONOS3 model of dimensions `c`."""
     n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     s = struct(
-        tokenizer = TOKENIZER,
+        tokenizer = c.tokenizer,
         embed = embed(c.vocab, c.hidden, group = "dense"),
         head = linear(c.hidden, c.out_vocab, group = "dense"),
         layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
@@ -340,14 +461,30 @@ def zonos3(c):
         audio_in = audio_frontend(c),
         codec = codec_decoder(c),
         host = codec_host(c),
+        clip = clip_encoder(c) if c.clip != None else mect(c.speaker) if c.speaker != None else None,
     )
 
     def forward(s, inputs):
         lm_in = inputs
         if s.codec != None:
             stages = [codec_reading(i) for i in range(len(c.codec.stages))]
-            switch("reading", ["speech"] + stages + ["codec.mix", "voice"])
-            s.host(inputs.on(fact.switch("reading", "codec.mix")), inputs.on(fact.switch("reading", "voice")))
+            voice = ["voice"] if c.voices else []
+            heard, whole = [], []
+            if s.clip != None and c.clip != None:
+                heard = [clip_reading(i) for i in range(len(c.clip.stages))]
+                whole = ["clip.frames", "clip.rows"]
+            elif s.clip != None:
+                whole = ["clip.speaker", "clip.voice"]
+            switch("reading", ["speech"] + stages + ["codec.mix"] + voice + heard + whole)
+            if s.clip != None and c.clip == None:
+                s.clip(inputs.on(fact.switch("reading", "clip.speaker")), inputs.on(fact.switch("reading", "clip.voice")))
+            elif s.clip != None:
+                s.clip(
+                    [inputs.on(fact.switch("reading", stage)) for stage in heard],
+                    inputs.on(fact.switch("reading", "clip.frames")),
+                    inputs.on(fact.switch("reading", "clip.rows")),
+                )
+            s.host(inputs.on(fact.switch("reading", "codec.mix")), inputs.on(fact.switch("reading", "voice")) if voice else None)
             s.codec([inputs.on(fact.switch("reading", stage)) for stage in stages])
             lm_in = inputs.on(fact.switch("reading", "speech"))
         y = s.embed(lm_in.tokens())
@@ -364,7 +501,7 @@ def zonos3(c):
     # The rows a request's sequences hold: the speech model's own reach.
     meta = {"context": c.context}
     if s.codec != None:
-        meta = dict(meta, **speech_meta(c))
+        meta = dict(meta, **speech_meta(c, s.clip != None))
 
     # Imported to `target`: under 4-bit codes the dense group stays at the
     # compute dtype.
@@ -374,15 +511,16 @@ def zonos3(c):
     return program(
         s,
         forward,
-        parts = {"audio": "audio_in", "codec": ["codec", "host"]},
+        parts = dict({"audio": "audio_in", "codec": ["codec", "host"]}, **({"clip": "clip"} if c.clip != None or c.speaker != None else {})),
         precisions = precisions,
         meta = meta,
     )
 
-def speech_meta(c):
+def speech_meta(c, hears):
     """What a guest speaks the model by: how a request's rows are laid, how a
     frame's codes are drawn and where they end, and how the codec's bins are
-    made audio, as the release's `generate` does each."""
+    made audio, as the release's `generate` does each; and, where it `hears`
+    one, how a clip is."""
     a, k = c.audio, c.codec
     unknown = []
     at = a.n_codebooks * a.audio_vocab
@@ -391,14 +529,16 @@ def speech_meta(c):
         # A condition's last bucket: the request states none.
         unknown.append(at - 1)
     voices, first = {}, 0
-    for name, frames in VOICES:
+    for name, frames in c.voices:
         voices[name] = {"first": first, "frames": frames}
         first += frames
-    return {
+    meta = {
         "rate": 44100,
-        "voices": voices,
-        "default_voice": "Savannah",
-        "turn": {"open": "<|zonos_bos|>", "close": "<|zonos_eos|>"},
+        # The prompt after its voice and conditions: markers, and what the
+        # request says where it is named.
+        "prompt": c.prompt,
+        # What a request may write in its text that a marker stands for.
+        "marks": c.marks,
         # The token of a row that is a frame's codes, with no text.
         "frame_token": c.vocab - 1,
         # The codec's last stage runs `2^(stages - 1)` rows a frame.
@@ -415,6 +555,8 @@ def speech_meta(c):
         "delayed": {
             "reading": "speech",
             "books": k.books,
+            # The first books of a frame, those the model reads.
+            "reads": a.n_codebooks,
             # A book's rows of the code table, its codes the first of them;
             # after those, the code that ends speech and the one of no frame.
             "stride": a.audio_vocab,
@@ -423,8 +565,7 @@ def speech_meta(c):
             # The rows of a prompt after its voice's frames: the code table's
             # rows that stand for conditions, the text, then silent frames.
             "conditions": unknown,
-            "silence": {"frame": [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337], "frames": 3},
-            "voice": "voice",
+            "silence": {"frame": [1918, 746, 3544, 234, 1267, 2914, 3944, 2849, 326, 1337], "frames": c.silent_frames},
         },
         "codec": {
             "stages": [codec_reading(i) for i in range(len(k.stages))],
@@ -435,13 +576,67 @@ def speech_meta(c):
             "headroom_db": 3.0,
             "limit_db": -1.0,
             # The one form of the release that holds the codec.
-            "release": "Zyphra/ZONOS3-Mini-hf",
+            "release": k.release,
         },
     }
+    if c.voices:
+        meta["voices"] = voices
+        meta["default_voice"] = c.default_voice
+        meta["delayed"]["voice"] = "voice"
+    if hears and c.speaker != None:
+        # The clip's log-mel (Kaldi's: each frame's mean taken off, then
+        # emphasized, under a Hamming window), each band's mean over the clip
+        # taken off, and the one row its voice is, ahead of the conditions.
+        meta["clip"] = {
+            "prompt": ["{heard}"],
+            "input": "speaker",
+            "speaker": {
+                "frames": "clip.speaker",
+                "voice": "clip.voice",
+                "mel": {
+                    "rate": 16000,
+                    "bins": c.speaker.mels,
+                    "window": 400,
+                    "hop": 160,
+                    "n_fft": 512,
+                    "preemphasis": 0.97,
+                    "low": 20.0,
+                    "scale": 32768.0,
+                },
+                "seconds": c.speaker.seconds,
+                # The most frames a block of it joins into one.
+                "stride": 2,
+            },
+        }
+    elif hears:
+        h = c.clip
+        meta["clip"] = {
+            "stages": [
+                # The rows after one its layers read between them.
+                {"reading": clip_reading(i), "ahead": dims.layers * dims.ahead}
+                for i, (dims, _, _) in enumerate(h.stages)
+            ],
+            "frames": "clip.frames",
+            "rows": "clip.rows",
+            "input": "clip",
+            "group": h.group,
+            # A frame's samples at the model's rate and at the encoder's: the
+            # clip goes from one to the other between silent frames.
+            "frame_samples": 2940,
+            "resample": {"from": 44100, "to": 44160, "zeros": 16, "rolloff": 0.99},
+            "least_seconds": 1.0,
+            # What its first stage's rows, a patch of samples each, hold.
+            "most_frames": c.context * h.stages[0][1] // 2944,
+            # Where the clip stands in the prompt, what it says ahead of it.
+            "prompt": ["⟨speaker:1⟩", "{transcript}", "⟨audio⟩", "{heard}"],
+        }
+    if c.budget != None:
+        meta["budget"] = c.budget
+    return meta
 
-def codec_dims(layers, hidden, heads, inter, window):
+def codec_dims(layers, hidden, heads, inter, window, ahead = None):
     """A codec stage's transformer: rotary over every head, its keys those of
-    the last `window` rows."""
+    the last `window` rows and of the `ahead` after it."""
     return struct(
         layers = layers,
         hidden = hidden,
@@ -450,9 +645,84 @@ def codec_dims(layers, hidden, heads, inter, window):
         head_dim = hidden // heads,
         inter = inter,
         window = window,
+        ahead = ahead,
         theta = 10000.0,
         eps = 1e-5,
     )
+
+def zac1(depths, release):
+    """The ZAC-1 codec's decoder, its stages `depths` deep, as `release`
+    holds it."""
+    return struct(
+        books = 10,
+        book_size = 4096,
+        book_dim = 8,
+        semantic = 768,
+        semantic_ffn = 2048,
+        semantic_layers = 4,
+        latent = 1024,
+        # Each stage's transformer, and the widths it reads and writes.
+        stages = [
+            (codec_dims(depths[0], 1280, 20, 5120, 150), 1024, 1280),
+            (codec_dims(depths[1], 768, 12, 3072, 300), 640, 768),
+            (codec_dims(depths[2], 768, 12, 3072, 480), 384, 768),
+            (codec_dims(depths[3], 768, 12, 3072, 480), 384, 768),
+            (codec_dims(depths[4], 768, 12, 3072, 480), 384, None),
+        ],
+        head = 768,
+        head_ffn = 2048,
+        head_layers = 8,
+        n_ffts = [736, 2208],
+        mix_taps = 127,
+        eps = 1e-6,
+        release = release,
+    )
+
+# What tells a clip's speaker in ZONOS3-Mini (its first half minute; the
+# release's reads a minute): each stage's blocks, as `mect` states them.
+MECT = struct(
+    mels = 80,
+    channels = 32,
+    hidden = 64,
+    heads = 4,
+    experts = 4,
+    pos_taps = 113,
+    bottleneck = 128,
+    embed = 192,
+    eps = 1e-6,
+    seconds = 30,
+    stages = [
+        [(3, 32, 1, 1, 4)] * 2,
+        [(3, 64, 2, 1, 2)] + [(3, 64, 1, 2, 2)] * 3,
+        [(3, 128, 2, 1, 2)] + [(3, 128, 1, 2, 2)] * 4,
+        [(3, 256, 2, 1, 1)] + [(2, 256, 1, 2, 1)] * 2,
+    ],
+)
+
+# What hears a clip in ZONOS3-Small (`wave_encoder` and `refcomp`): 92 samples
+# a row, 480 rows a second, down to 15 frames, of which a row of the speech
+# model's stands for two.
+HEARD = struct(
+    stages = [
+        (codec_dims(2, 512, 8, 2048, 480, ahead = 4), 92, 384),
+        (codec_dims(2, 768, 12, 3072, 480, ahead = 4), None, 384),
+        (codec_dims(2, 768, 12, 3072, 480, ahead = 4), 768, 384),
+        (codec_dims(2, 768, 12, 3072, 480, ahead = 4), 768, 384),
+        (codec_dims(2, 768, 12, 3072, 300, ahead = 4), 768, 640),
+        (codec_dims(2, 1280, 20, 5120, 150, ahead = 4), 1280, 1024),
+    ],
+    frames = struct(
+        layers = 16,
+        hidden = 1024,
+        heads = 8,
+        head_dim = 128,
+        inter = 2816,
+        theta = 10000.0,
+        eps = 1e-5,
+        qk_eps = 1e-6,
+    ),
+    group = 2,
+)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -464,13 +734,17 @@ SIZES = {
         # The release's `max_seqlen`.
         context = 32768,
         vocab = 8197,
+        tokenizer = TOKENIZER,
         hidden = 1024,
         attn_every = 4,
+        # The sublayers whose outputs an attention residual's entry sums.
+        res_block = 1,
         q_heads = 16,
         kv_heads = 4,
         head_dim = 32,
         pad_head_dim = 64,
         gdn_heads = 4,
+        gdn_v_heads = 4,
         gdn_dim = 128,
         conv_kernel = 4,
         dense_layers = 1,
@@ -484,35 +758,75 @@ SIZES = {
         softcap = 15.0,
         eps = 1e-5,
         qk_eps = 1e-6,
+        clip = None,
+        speaker = MECT,
         audio = struct(
             n_codebooks = 10,
             audio_vocab = 4098,
             speaker_dim = 192,
             cond_buckets = [11, 11, 31],
         ),
-        codec = struct(
-            books = 10,
-            book_size = 4096,
-            book_dim = 8,
-            semantic = 768,
-            semantic_ffn = 2048,
-            semantic_layers = 4,
-            latent = 1024,
-            # Each stage's transformer, and the widths it reads and writes.
-            stages = [
-                (codec_dims(2, 1280, 20, 5120, 150), 1024, 1280),
-                (codec_dims(2, 768, 12, 3072, 300), 640, 768),
-                (codec_dims(2, 768, 12, 3072, 480), 384, 768),
-                (codec_dims(2, 768, 12, 3072, 480), 384, 768),
-                (codec_dims(2, 768, 12, 3072, 480), 384, None),
-            ],
-            head = 768,
-            head_ffn = 2048,
-            head_layers = 8,
-            n_ffts = [736, 2208],
-            mix_taps = 127,
-            eps = 1e-6,
+        codec = zac1([2, 2, 2, 2, 2], "Zyphra/ZONOS3-Mini-hf"),
+        voices = VOICES,
+        default_voice = "Savannah",
+        prompt = ["<|zonos_bos|>", "{text}", "<|zonos_eos|>"],
+        marks = {},
+        silent_frames = 3,
+        budget = None,
+    ),
+    # ZONOS3-Small (`Zyphra/ZONOS3-Small`): the same trunk deeper and wider,
+    # its attention residuals over sums of eight sublayers, reading a frame's
+    # first two codebooks; its prompt a chat's turns, its voice a clip's,
+    # described by the request's instructions, or drawn.
+    "small": struct(
+        layers = 48,
+        # What the codec's last stage runs over 2048 frames; the trunk's rows
+        # stay within the 16384 it was trained on.
+        context = 32768,
+        vocab = 41089,
+        tokenizer = CHAT_TOKENIZER,
+        hidden = 2560,
+        attn_every = 4,
+        res_block = 8,
+        q_heads = 32,
+        kv_heads = 4,
+        head_dim = 128,
+        pad_head_dim = 128,
+        gdn_heads = 12,
+        gdn_v_heads = 24,
+        gdn_dim = 128,
+        conv_kernel = 4,
+        dense_layers = 1,
+        dense_inter = 5120,
+        experts = 256,
+        top_k = 8,
+        moe_latent = 640,
+        moe_inter = 2560,
+        out_vocab = 40980,
+        theta = 10000.0,
+        softcap = 15.0,
+        eps = 1e-5,
+        qk_eps = 1e-6,
+        audio = struct(
+            n_codebooks = 2,
+            audio_vocab = 4098,
+            speaker_dim = None,
+            cond_buckets = [],
         ),
+        codec = zac1([32, 12, 12, 12, 12], "Zyphra/ZONOS3-Small (its `zonos3/` files)"),
+        voices = [],
+        default_voice = None,
+        clip = HEARD,
+        speaker = None,
+        prompt = ["⟨system⟩", "⟨tts⟩", "{clip}", "{instructions}", "⟨user⟩", "{text}", "⟨assistant⟩", "⟨audio⟩"],
+        marks = dict(
+            [("[speaker:{}]".format(k), "⟨speaker:{}⟩".format(k)) for k in range(1, 17)] +
+            [("[backchannel:speaker:{}]".format(k), "⟨backchannel:{}⟩".format(k)) for k in range(1, 17)],
+        ),
+        silent_frames = 0,
+        # The frames the release lets a text take: five seconds, and three
+        # tenths of one a character.
+        budget = {"frames": 75.0, "a_character": 4.5},
     ),
 }
 
