@@ -52,19 +52,26 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
 }
 
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
-/// their count: one text pass, a lane and group a prompt. The first `drop`
-/// rows of each, its template's own, are left out. Where the model states
+/// their count: one text pass, a lane and group a prompt, each read in
+/// `template` by the tokenizer the model states its `text` reading reads
+/// by ([`model::text_tokenizer`]). The first `template.drop` rows of each,
+/// the template's own, are left out. Where the model states
 /// its text padding ([`model::TextPad`]), each prompt is read padded, no row
 /// attending a pad, and its pads' rows are the prompt's too.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
+    template: &PromptTemplate,
     prompts: &[&str],
-    read: impl Fn(&str) -> Result<Vec<u32>>,
-    suffix: &[u32],
-    drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
+    let tok = model::text_tokenizer()?;
+    let marked = |run: &[(inferlet::pieces::Mark, &str)]| {
+        Ok::<_, String>(inferlet::pieces::encode_marked_by(&tok, run))
+    };
+    let read = |prompt: &str| template.tokens(prompt, (tok.role("bos"), tok.role("eos")), marked);
+    let suffix = &template.suffix(tok.role("eos"), marked)?;
+    let drop = template.drop;
     let text =
         model::lane_of(&[("reading", "text")]).map_err(|_| "this model has no text reading")?;
     let width = text
@@ -93,7 +100,7 @@ fn encode(
             Some(model::TextCut {
                 tokens,
                 span: model::CutSpan::End,
-            }) => cut(read(prompt)?, tokens, model::role("eos")),
+            }) => cut(read(prompt)?, tokens, tok.role("eos")),
             Some(model::TextCut {
                 tokens,
                 span: model::CutSpan::Prompt,
@@ -102,10 +109,10 @@ fn encode(
         };
         let own = ids.len() as u32;
         if let Some(pad) = pad {
-            ids.resize(
-                pad.rows(own, max) as usize,
-                inferlet::tokenizer::role("pad")?,
-            );
+            let pad_id = tok
+                .role("pad")
+                .ok_or("the `text` reading's tokenizer gives no token the role `pad`")?;
+            ids.resize(pad.rows(own, max) as usize, pad_id);
         }
         owns.push(own);
         if let Some(trace) = trace {
