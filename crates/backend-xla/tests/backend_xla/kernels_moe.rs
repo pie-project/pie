@@ -744,3 +744,94 @@ fn the_routed_mlp_on_one_sort_answers_its_parts() {
         assert_eq!(one, inside);
     }
 }
+
+/// A sigmoid pick limited to its best groups (DeepSeek-V3's): the experts
+/// split in equal groups, each scored by its two best biased scores, and
+/// the top-k drawn only from the kept best groups; weights are the picks'
+/// own scores, renormalized and scaled. Biased and plain.
+#[test]
+fn a_grouped_pick_draws_only_from_its_best_groups() {
+    let (t, e, k, count, kept) = (6usize, 16usize, 4usize, 4usize, 2usize);
+    let lg = logits(t, e, 7);
+    let corr: Vec<f32> = data(e, 8).iter().map(|v| v * 0.1).collect();
+    let mut b = Bench::new();
+    let x = b.bf16(t as u32, e as u32, &lg);
+    let c = b.f32(1, e as u32, &corr);
+    let outs: Vec<_> = (0..2)
+        .map(|_| {
+            (
+                b.zeros(Dtype::I32, t as u32, k as u32),
+                b.zeros(Dtype::F32, t as u32, k as u32),
+            )
+        })
+        .collect();
+    let groups = moe::Groups {
+        count: count as u32,
+        kept: kept as u32,
+    };
+    if !b
+        .run(|ctx| {
+            for (biased, &(o_routes, o_weights)) in [true, false].into_iter().zip(&outs) {
+                backend_xla::lower::lower(ctx, |l| {
+                    let logits_v = l.read(x)?;
+                    let bias_v = l.read_opt(biased.then_some(c))?;
+                    let (v0, v1) = moe::topk_sigmoid_grouped(
+                        l.f(),
+                        logits_v,
+                        bias_v,
+                        e as u32,
+                        k as u32,
+                        true,
+                        2.5,
+                        groups,
+                        o_routes.landing(),
+                        o_weights.landing(),
+                    )?;
+                    l.land(o_routes, v0)?;
+                    l.land(o_weights, v1)?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let size = e / count;
+    let mut narrowed = 0;
+    for (biased, &(o_routes, o_weights)) in [true, false].into_iter().zip(&outs) {
+        let (mut want_r, mut want_w) = (Vec::new(), Vec::new());
+        for r in 0..t {
+            let sig: Vec<f32> = lg[r * e..(r + 1) * e].iter().map(|&v| sigmoid(v)).collect();
+            let rank: Vec<f32> = (0..e)
+                .map(|i| sig[i] + if biased { corr[i] } else { 0.0 })
+                .collect();
+            let score: Vec<f32> = rank
+                .chunks(size)
+                .map(|g| topk(g, 2).iter().map(|&i| g[i]).sum())
+                .collect();
+            let best = topk(&score, kept);
+            let masked: Vec<f32> = (0..e)
+                .map(|i| {
+                    if best.contains(&(i / size)) {
+                        rank[i]
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                })
+                .collect();
+            let pick = topk(&masked, k);
+            if pick != topk(&rank, k) {
+                narrowed += 1;
+            }
+            let mut w: Vec<f32> = pick.iter().map(|&i| sig[i]).collect();
+            renorm(&mut w, true, 2.5);
+            want_r.extend(pick.iter().map(|&i| i as i32));
+            want_w.extend(w);
+        }
+        assert_eq!(b.read_i32(o_routes), want_r, "biased {biased}: the routes");
+        assert_close(&b.read_f32(o_weights), &want_w, 1e-5, 1e-5);
+    }
+    assert!(narrowed > 0, "no row's pick is narrowed by its groups");
+}
