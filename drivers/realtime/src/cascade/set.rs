@@ -1,23 +1,40 @@
 //! What a conversation of three models is set to by its client, and what is
 //! refused by name.
 
+use crate::wire::Format;
 use serde_json::{Value, json};
 
 /// What a client set, or the route.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Set {
     pub instructions: String,
     pub voice: Option<String>,
     /// The functions the chat model may call, as a chat states them.
     pub tools: Vec<Value>,
+    /// The client's audio, and what it is sent.
+    pub input: Format,
+    pub output: Format,
 }
 
 impl Set {
-    /// This with `update`'s fields, the client's audio at `rate` both ways.
+    /// Nothing set, audio at `rate` both ways.
+    #[must_use]
+    pub fn new(rate: u32) -> Set {
+        Set {
+            instructions: String::new(),
+            voice: None,
+            tools: Vec::new(),
+            input: Format::Pcm(rate),
+            output: Format::Pcm(rate),
+        }
+    }
+
+    /// This with `update`'s fields, PCM at `rate`; `begun` once audio has
+    /// come or gone.
     ///
     /// # Errors
     /// What `update` asks that is not served.
-    pub fn updated(&self, update: &Value, rate: u32) -> Result<Set, String> {
+    pub fn updated(&self, update: &Value, rate: u32, begun: bool) -> Result<Set, String> {
         let mut set = self.clone();
         let asked = |path: &str| update.pointer(path).filter(|v| !v.is_null());
         if asked("/type").is_some_and(|v| v != "realtime") {
@@ -47,16 +64,16 @@ impl Set {
                 return Err(format!("`{field}` is {only} here"));
             }
         }
-        for side in ["input", "output"] {
-            let format = asked(&format!("/audio/{side}/format"));
-            let other = |f: &Value| {
-                let rated = f.get("rate").filter(|r| !r.is_null());
-                f["type"] != "audio/pcm" || rated.is_some_and(|r| r.as_u64() != Some(rate.into()))
-            };
-            if format.is_some_and(other) {
-                return Err(format!(
-                    "`audio.{side}.format` is audio/pcm at {rate} here, 16-bit mono"
-                ));
+        for (side, held) in [("input", &mut set.input), ("output", &mut set.output)] {
+            if let Some(format) = asked(&format!("/audio/{side}/format")) {
+                let format = (Format::of(format, rate))
+                    .map_err(|why| format!("`audio.{side}.format` {why}"))?;
+                if begun && format != *held {
+                    return Err(format!(
+                        "`audio.{side}.format` is taken before the first audio, and it has come"
+                    ));
+                }
+                *held = format;
             }
         }
         if update.pointer("/audio/input/turn_detection") == Some(&Value::Null) {
@@ -79,8 +96,7 @@ impl Set {
 
     /// The session as its client is told it.
     #[must_use]
-    pub fn told(&self, id: &str, model: &str, rate: u32) -> Value {
-        let format = json!({"type": "audio/pcm", "rate": rate});
+    pub fn told(&self, id: &str, model: &str) -> Value {
         let tool = |t: &Value| {
             let mut tool = t["function"].clone();
             tool["type"] = "function".into();
@@ -100,7 +116,7 @@ impl Set {
             "prompt": null,
             "audio": {
                 "input": {
-                    "format": format,
+                    "format": self.input.told(),
                     "transcription": null,
                     "noise_reduction": null,
                     "turn_detection": {
@@ -110,7 +126,7 @@ impl Set {
                         "interrupt_response": true,
                     },
                 },
-                "output": {"format": format, "voice": self.voice, "speed": 1.0},
+                "output": {"format": self.output.told(), "voice": self.voice, "speed": 1.0},
             },
         })
     }
@@ -140,24 +156,24 @@ mod tests {
             "tools": [{"type": "function", "name": "look", "parameters": {"type": "object"}}],
             "max_output_tokens": "inf", "audio": {"output": {"voice": "ann", "speed": 1.0,
             "format": {"type": "audio/pcm", "rate": 24000}}}});
-        let set = Set::default().updated(&ask, 24_000).unwrap();
+        let set = Set::new(24_000).updated(&ask, 24_000, false).unwrap();
         assert_eq!((set.voice.as_deref(), set.tools.len()), (Some("ann"), 1));
         assert_eq!(set.tools[0]["function"]["name"], "look");
-        assert_eq!(set.told("s", "m", 24_000)["tools"][0]["name"], "look");
+        assert_eq!(set.told("s", "m")["tools"][0]["name"], "look");
+        let phone = json!({"audio": {"output": {"format": {"type": "audio/pcmu"}}}});
+        let called = set.updated(&phone, 24_000, false).unwrap();
+        assert_eq!((called.input.rate(), called.output.rate()), (24_000, 8000));
         for (update, says) in [
             (
                 json!({"audio": {"input": {"turn_detection": null}}}),
                 "null",
             ),
-            (
-                json!({"audio": {"output": {"format": {"type": "audio/pcmu"}}}}),
-                "24000",
-            ),
+            (phone, "before"),
             (json!({"tool_choice": "required"}), "tool_choice"),
             (json!({"max_output_tokens": 5}), "max_output_tokens"),
             (json!({"tools": [{"type": "mcp"}]}), "function"),
         ] {
-            let why = set.updated(&update, 24_000).unwrap_err();
+            let why = set.updated(&update, 24_000, true).unwrap_err();
             assert!(why.contains(says), "{update}: {why}");
         }
     }
