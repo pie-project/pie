@@ -116,10 +116,59 @@ impl Run<'_> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
-            // A rotation at its own frequencies (a checkpoint's rope scaling) is
-            // served on CUDA.
-            Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
+            // A rotation at its own frequencies (a checkpoint's rope scaling).
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                freqs: Some(freqs),
+                turn,
+                ..
+            } => {
+                let (span, interleaved, sections) = match (turn, k) {
+                    (poem_ir::Turn::Full { interleaved, .. }, Some(_)) => {
+                        (*head_dim / 2, *interleaved, None)
+                    }
+                    (poem_ir::Turn::Partial { span, .. }, _) => (*span, false, None),
+                    (
+                        poem_ir::Turn::Mrope {
+                            sections,
+                            form: MropeForm::Interleaved,
+                            rotary_dim,
+                            ..
+                        },
+                        Some(_),
+                    ) => (*rotary_dim / 2, false, Some(*sections)),
+                    _ => return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
+                };
+                crate::lower::lower(self.ctx(), |l| {
+                    let planes: Vec<_> = std::iter::once(*q).chain(*k).collect();
+                    let mut xs = Vec::with_capacity(planes.len());
+                    for &v in &planes {
+                        xs.push(l.read(self.tensor(v))?);
+                    }
+                    let positions_v = l.read(self.tensor(*positions))?;
+                    let vs = elemwise::rope::stated(
+                        l.f(),
+                        &xs,
+                        positions_v,
+                        elemwise::rope::Pairs {
+                            head_dim: *head_dim,
+                            span,
+                            interleaved,
+                            sections,
+                        },
+                        &freqs.inv_freq,
+                        freqs.mscale,
+                    )?;
+                    for (&v, out) in planes.iter().zip(vs) {
+                        if let Some(out) = out {
+                            l.land(self.tensor(v), out)?;
+                        }
+                    }
+                    Ok(())
+                })
             }
             Elemwise::RelativeBucketBias {
                 embedding,

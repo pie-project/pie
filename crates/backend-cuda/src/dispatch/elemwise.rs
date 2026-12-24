@@ -147,7 +147,6 @@ impl Run<'_> {
     /// A rotation at its own frequencies (a checkpoint's rope scaling): `k`
     /// absent turns q alone; `pairs` is the head width, the pairs' span,
     /// whether they interleave and an interleaved M-RoPE's sections.
-    #[cfg(not(feature = "rocm"))]
     fn rope_table(
         &self,
         op: &'static str,
@@ -180,20 +179,6 @@ impl Run<'_> {
                 mscale: freqs.mscale,
             },
         )
-    }
-
-    /// ROCm turns no stated table yet.
-    #[cfg(feature = "rocm")]
-    fn rope_table(
-        &self,
-        op: &'static str,
-        _q: (poem_ir::ValueId, poem_ir::ValueId),
-        _k: Option<(poem_ir::ValueId, poem_ir::ValueId)>,
-        _positions: poem_ir::ValueId,
-        _pairs: (u32, u32, bool, Option<[u32; 3]>),
-        _freqs: &poem_ir::RopeFreqs,
-    ) -> Result<(), crate::kernels_cuda::Error> {
-        Err(crate::kernels_cuda::Error::Unsupported { op })
     }
 
     pub(super) fn elemwise(

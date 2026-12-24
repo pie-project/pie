@@ -299,4 +299,54 @@ __global__ __launch_bounds__(BLOCK) void q_rmsnorm_rope_partial(
     }
 }
 
+// The most pairs a stated table turns: a 512-wide head turned whole.
+constexpr int kRopeTablePairs = 256;
+
+// A rotation's frequencies stated outright (a checkpoint's rope scaling):
+// pair i turns at position * inv_freq[i], its cos and sin scaled by mscale.
+struct RopeTable {
+    float inv_freq[kRopeTablePairs];
+    float mscale;
+};
+
+// q's and k's heads turned at a stated table: `pairs` pairs a head, pair i
+// being (i, i + span), or (2i, 2i + 1) where interleaved. With `s1` or `s2`
+// set the positions are (t, h, w) triples and pair i reads its axis as
+// Qwen's interleaved M-RoPE does (`rope_mrope`); otherwise one position a
+// row. One block per token row; the row's angles are taken once into LDS
+// (cos then sin) and shared by its heads.
+template <class T>
+__global__ void rope_table(T* __restrict__ q, T* __restrict__ k,
+                           const i32* __restrict__ positions, int num_q_heads, int num_kv_heads,
+                           int head_dim, int pairs, int span, bool interleaved, int s1, int s2,
+                           const RopeTable table, const u32* __restrict__ win) {
+    const Window window{win};
+    if (!window.live(blockIdx.x)) return;
+    const long long row = window.plane(blockIdx.x);
+    const bool mrope = s1 > 0 || s2 > 0;
+    extern __shared__ float table_cs[];
+    for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
+        int pos;
+        if (mrope) {
+            const int m = i % 3;
+            if (m == 1 && i < 3 * s1) pos = positions[3 * row + 1];
+            else if (m == 2 && i < 3 * s2) pos = positions[3 * row + 2];
+            else pos = positions[3 * row + 0];
+        } else {
+            pos = positions[row];
+        }
+        float c, s;
+        turn(pos, table.inv_freq[i], c, s);
+        table_cs[i] = c * table.mscale;
+        table_cs[pairs + i] = s * table.mscale;
+    }
+    lds_barrier();
+    for (int t = threadIdx.x; t < (num_q_heads + num_kv_heads) * pairs; t += blockDim.x) {
+        const int head = t / pairs;
+        const int i = t % pairs;
+        rotate_any(head_at(q, k, row, head, num_q_heads, num_kv_heads, head_dim), i, span,
+                   interleaved, table_cs[i], table_cs[pairs + i]);
+    }
+}
+
 }  // namespace pie::elemwise
