@@ -210,15 +210,18 @@ def flow_head(c):
     def project(s, y, streams):
         """`y` (each row's token embedding) plus its streams' latents
         projected, the model's then the user's: each a latent and a mask,
-        `1` or `0` a row, whether the row carries the stream."""
+        `1` or `0` a row, whether the row carries the stream (None: each
+        does)."""
         for proj, (raw, mask) in zip([s.model_proj, s.user_proj], streams):
-            y = residual_add((proj(scaled(s, raw)).cast(dtype.f32) * mask).cast(dtype.bf16), y)
+            x = proj(scaled(s, raw))
+            if mask != None:
+                x = (x.cast(dtype.f32) * mask).cast(dtype.bf16)
+            y = residual_add(x, y)
         return y
 
-    def sample(s, arm, hidden):
-        """The next frame's raw latent of `hidden`, a lane's one row."""
-        z = arm.input("noise", dtype.bf16, "row", a.latent_dim, rows = 1)
-        g = arm.input("guidance", dtype.f32, "row", 1, rows = 1)
+    def sample(s, hidden, z, g):
+        """The next frame's raw latent of `hidden`, from noise `z` at
+        guidance `g`, each a row."""
         cond = s.cond_proj(hidden)
         # One step from noise (`t = 0`) over the whole interval (`h = 1`).
         e = residual_add(
@@ -234,8 +237,8 @@ def flow_head(c):
         z = z.cast(dtype.f32) + v.cast(dtype.f32)
         return z / s.latent_scale - s.latent_bias
 
-    def forward(s, y, streams = None, arm = None):
-        return project(s, y, streams) if arm == None else sample(s, arm, y)
+    def forward(s, y, streams = None, noise = None, guidance = None):
+        return sample(s, y, noise, guidance) if streams == None else project(s, y, streams)
 
     return module(s, forward)
 
@@ -343,7 +346,8 @@ TALKERS = 16
 
 def live(s, c, reading):
     """The readings of a conversation: `duplex`, the rows of its prompt but
-    the last; `frame`, a row that says the next frame; `audio.encode`, the
+    the last; `first`, that row, which says the first frame; `frame`, a row
+    that hears a frame of the user's and says the next; `audio.encode`, the
     latents of a clip, a frame at a time."""
     a = c.audio
     hop = 1
@@ -351,26 +355,40 @@ def live(s, c, reading):
         hop *= st
     row = lambda arm, name, width, rows = None: arm.input(name, dtype.f32, "row", width, rows = rows)
 
-    # A row: the text token, the model's and the user's audio, summed.
+    def streams(arm, rows = None):
+        """The model's and the user's audio, summed into a row with its text
+        token, each where the row carries it."""
+        return [(row(arm, n + "_latent", a.latent_dim, rows), row(arm, n + "_mask", 1, rows)) for n in ["model", "user"]]
+
+    def say(arm, hidden, noise, cells, grid):
+        """The next frame, drawn of `hidden` and decoded on `grid`, whose
+        cells are the lane's rows."""
+        latent = s.head(hidden, noise = noise, guidance = row(arm, "guidance", 1, 1))
+        output("latent", latent)
+        s.codec(latents = ops.conv.unpatchify(latent.cast(dtype.bf16), cells, [1, 1, 1], grid), grid = grid)
+
     duplex = reading("duplex")
-    trunk(s, duplex, [(row(duplex, n + "_latent", a.latent_dim), row(duplex, n + "_mask", 1)) for n in ["model", "user"]])
+    trunk(s, duplex, streams(duplex))
 
     means, grid = s.codec(reading("audio.encode"))
     output("latents", means, grid = grid)
 
-    # A frame in one fire: the row's clip, the user's samples, encoded; the
-    # user's latent that, where the row `hears` it (`1`, else `0`), and
-    # `user_latent` added; and the next frame's latent drawn of the row's
-    # hidden and decoded.
+    # The noise is the lane's clip, of one cell: nothing is heard yet, and
+    # the user's encoder starts at the first frame that is.
+    first = reading("first")
+    grid = first.grid()
+    cells = first.token_grid([1, 1, 1])
+    noise = first.input("draw", dtype.bf16, "voxel", a.latent_dim, rows = 1, lanes = TALKERS)
+    say(first, trunk(s, first, streams(first, 1)), ops.conv.patchify(noise, grid, [1, 1, 1], cells), cells, grid)
+
+    # A frame in one fire: the row's clip, the user's samples, encoded to its
+    # latent, `offset` its draw about the mean.
     frame = reading("frame")
     means, grid = s.codec(frame, lanes = TALKERS)
     cells = frame.token_grid([hop, 1, 1])
-    heard = ops.conv.patchify(means, grid, [1, 1, 1], cells).cast(dtype.f32) * row(frame, "hears", 1, 1)
-    model = (row(frame, "model_latent", a.latent_dim, 1), row(frame, "model_mask", 1, 1))
-    user = (heard + row(frame, "user_latent", a.latent_dim, 1), row(frame, "user_mask", 1, 1))
-    latent = s.head(trunk(s, frame, [model, user]), arm = frame)
-    output("latent", latent)
-    s.codec(latents = ops.conv.unpatchify(latent.cast(dtype.bf16), cells, [1, 1, 1], grid), grid = grid)
+    heard = ops.conv.patchify(means, grid, [1, 1, 1], cells).cast(dtype.f32) + row(frame, "offset", a.latent_dim, 1)
+    hidden = trunk(s, frame, [(row(frame, "model_latent", a.latent_dim, 1), None), (heard, None)])
+    say(frame, hidden, frame.input("noise", dtype.bf16, "row", a.latent_dim, rows = 1), cells, grid)
 
 def haru(c):
     """The Haru model of dimensions `c`; with its audio part (`head` and
@@ -391,7 +409,7 @@ def haru(c):
         if getattr(s, "head", None) == None:
             trunk(s, inputs)
             return
-        switch("reading", ["lm", "duplex", "frame", "audio.encode"])
+        switch("reading", ["lm", "duplex", "first", "frame", "audio.encode"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         trunk(s, reading("lm"))
         live(s, c, reading)
