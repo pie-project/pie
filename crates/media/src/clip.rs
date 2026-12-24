@@ -98,7 +98,12 @@ pub fn wav_as_sent(bytes: &[u8]) -> crate::front::Result<(Vec<f32>, u32)> {
 /// `samples` at `from` Hz, resampled to `to` Hz as torchaudio's `Resample`
 /// does by default ([`Filter::HANN`]): zeros at both ends, as long out as in.
 pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
-    let mut resampler = Resampler::new(from, to, Filter::HANN);
+    resample_by(samples, from, to, Filter::HANN)
+}
+
+/// [`resample`], through `filter`.
+pub fn resample_by(samples: &[f32], from: u32, to: u32, filter: Filter) -> Vec<f32> {
+    let mut resampler = Resampler::new(from, to, filter);
     let mut out = resampler.push(samples);
     out.extend(resampler.finish());
     out
@@ -132,6 +137,32 @@ impl Filter {
         cut: 0.9565,
         beta: Some(12.265),
     };
+}
+
+/// A Kaiser-windowed sinc as FFmpeg states its own (`libswresample`: 32 taps
+/// at a cutoff of 0.97, beta 9).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kaiser {
+    /// Its taps where the cutoff leaves the band whole; as many times more
+    /// as it is narrower where not.
+    pub taps: f64,
+    /// Where it cuts, of the output's band; no further than the input's.
+    pub cutoff: f64,
+    pub beta: f64,
+}
+
+impl Kaiser {
+    /// The filter between two rates.
+    #[must_use]
+    pub fn between(self, from: u32, to: u32) -> Filter {
+        let ratio = f64::from(to) / f64::from(from);
+        let cut = (ratio * self.cutoff).min(1.0) / ratio.min(1.0);
+        Filter {
+            half: self.taps / 2.0 / cut,
+            cut,
+            beta: Some(self.beta),
+        }
+    }
 }
 
 /// Resamples a stream as it comes, in parts of any length: what comes out
@@ -184,7 +215,14 @@ impl Resampler {
         let kernel = |phase: u64| {
             let at = phase as f64 / to as f64;
             let taps = (1 - half..=half).map(|k| weight(f64::from(k) - at));
-            taps.collect()
+            let taps: Vec<f64> = taps.collect();
+            // A Kaiser window's taps weigh one together, so a steady level
+            // leaves no ripple; torchaudio leaves its own as they are.
+            let whole = match filter.beta {
+                Some(_) => taps.iter().sum(),
+                None => 1.0,
+            };
+            taps.into_iter().map(|w| w / whole).collect()
         };
         let kernels: Vec<Vec<f64>> = match from == to {
             true => Vec::new(),
@@ -248,6 +286,27 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The middle of `ffmpeg -af aresample=16000:osf=flt` of 1200 samples at
+    /// 24 kHz.
+    #[test]
+    fn a_kaiser_window_resamples_as_ffmpeg_does() {
+        let x: Vec<f32> = (0..1200)
+            .map(|i| ((i * i * 7 % 41) as f32 - 20.0) / 32.0)
+            .collect();
+        let by = Kaiser {
+            taps: 32.0,
+            cutoff: 0.97,
+            beta: 9.0,
+        };
+        let y = resample_by(&x, 24_000, 16_000, by.between(24_000, 16_000));
+        for (y, want) in y[400..]
+            .iter()
+            .zip([0.06871, 0.07989, 0.43205, -0.31910, 0.33058, 0.28872])
+        {
+            assert!((y - want).abs() < 1e-3, "{y} for {want}");
+        }
+    }
 
     /// A stream in parts comes out as in one, a tone within the band as it
     /// was and one past the lower band not at all.
