@@ -8,7 +8,12 @@
 //! what the template cannot hold (tools, above all) is refused, the prompt
 //! is the template's ([`prompt`]), and every token of the answer is
 //! content.
+//!
+//! A program that publishes places (its meta's `places`) is asked for them
+//! by a task's template at the start of the last user message; such a
+//! request is answered by [`places`], every other as above.
 
+pub mod places;
 pub mod prompt;
 pub use compat::formats::turns as template;
 
@@ -25,8 +30,32 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
+    let (mut call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
     model.admit(&call.protocol, &call.req)?;
+    // A program that publishes places, asked one of its tasks.
+    let stated = places::stated().map_err(|why| call.protocol.unservable(why))?;
+    if let Some(meta) = stated
+        && let Some(task) =
+            places::task_of(&meta, &call.req).map_err(|why| call.protocol.invalid(why))?
+    {
+        let host = Host {
+            short_id: call.short_id.clone(),
+            created: call.incoming.time,
+            model: inferlet::model::name(),
+            prefix_tokens: 0,
+        };
+        let template = &model.template;
+        return Ok(places::serve(
+            &call.protocol,
+            &mut call.req,
+            template,
+            &model.stops,
+            host,
+            &meta,
+            &task,
+        )
+        .await);
+    }
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -228,6 +257,32 @@ mod tests {
         .to_string()
         .parse()
         .unwrap()
+    }
+
+    #[test]
+    fn a_task_s_template_inside_a_question_is_its_text() {
+        // Moondream 2's template; its program publishes `places`, whose
+        // tasks open a message, and a message that holds one elsewhere is a
+        // question whose reserved tokens are the user's text.
+        let template = Template::stated(&json!({"format": "moondream2"}), &json!({})).unwrap();
+        let text = "what does <|md_reserved_0|>detect<|md_reserved_1|> face do?";
+        let req = ChatRequest::new(vec![Message::text(Role::User, text)]);
+        let runs = std::cell::RefCell::new(Vec::new());
+        prompt::build(&req, &template, None, |run| {
+            (runs.borrow_mut()).extend(run.iter().map(|(m, t)| (*m, t.to_string())));
+            Ok(vec![0])
+        })
+        .unwrap();
+        let runs = runs.into_inner();
+        assert!(
+            runs.contains(&(inferlet::pieces::Mark::Data, text.to_string())),
+            "{runs:?}"
+        );
+        assert!(
+            !(runs.iter())
+                .any(|(m, t)| *m == inferlet::pieces::Mark::Control && t.contains("detect")),
+            "{runs:?}"
+        );
     }
 
     #[test]

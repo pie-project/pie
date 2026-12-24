@@ -251,7 +251,7 @@ template of its own.
 | `mistral5(size=nano)` | `driver = "inst.wasm"` | |
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
-| `moondream2` | `driver = "turns.wasm"` | |
+| `moondream2` | `driver = "turns.wasm"` | A last user message opening on `<\|md_reserved_0\|>detect<\|md_reserved_1\|> <object>` or `<\|md_reserved_0\|>point<\|md_reserved_1\|> <object>` is answered as boxes or points in the picture's pixels (`places`), as the release reads a task: that message and its picture alone (earlier turns unread; a system message is refused, as in a chat), greedily, at most 50 places within `max_tokens`. |
 | `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | |
