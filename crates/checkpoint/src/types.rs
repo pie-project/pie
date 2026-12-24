@@ -106,12 +106,14 @@ pub struct Transcode {
 }
 
 /// A block of one scheme landed as the codes of another and their factors:
-/// `in_bytes` read, `code_bytes` codes and `factors` 16-bit factors (a gain,
-/// or a scale and a zero point) written by `block`.
+/// `in_bytes` read, `code_bytes` codes and, for each of its `groups` groups of
+/// codes, `factors` 16-bit factors (a gain, or a scale and a zero point)
+/// written by `block`, each factor's groups in a run.
 #[derive(Clone, Copy)]
 pub struct Split {
     pub in_bytes: usize,
     pub code_bytes: usize,
+    pub groups: usize,
     pub factors: usize,
     pub block: fn(&[u8], &mut [u8], &mut [[u8; 2]]),
 }
@@ -202,18 +204,28 @@ impl QuantScheme {
             (Self::GgufQ4_0, Self::Int4B8) => Some(Split {
                 in_bytes: crate::codec::gguf_split::Q4_0_BYTES,
                 code_bytes: crate::codec::gguf_split::GROUP / 2,
+                groups: 1,
                 factors: 1,
                 block: crate::codec::gguf_split::q4_0,
             }),
             (Self::GgufQ4_1, Self::MlxAffineU4) => Some(Split {
                 in_bytes: crate::codec::gguf_split::Q4_1_BYTES,
                 code_bytes: crate::codec::gguf_split::GROUP / 2,
+                groups: 1,
                 factors: 2,
                 block: crate::codec::gguf_split::q4_1,
+            }),
+            (Self::GgufQ4K, Self::MlxAffineU4) => Some(Split {
+                in_bytes: crate::codec::gguf_split::Q4_K_BYTES,
+                code_bytes: 8 * crate::codec::gguf_split::GROUP / 2,
+                groups: 8,
+                factors: 2,
+                block: crate::codec::gguf_split::q4_k,
             }),
             (Self::GgufQ8_0, Self::Int8B128) => Some(Split {
                 in_bytes: crate::codec::gguf_split::Q8_0_BYTES,
                 code_bytes: crate::codec::gguf_split::GROUP,
+                groups: 1,
                 factors: 1,
                 block: crate::codec::gguf_split::q8_0,
             }),

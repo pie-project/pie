@@ -624,7 +624,7 @@ fn decode_gguf_q3_k_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     }
 }
 
-fn gguf_k_scale_min(index: usize, scales: &[u8; 12]) -> (u8, u8) {
+pub(crate) fn gguf_k_scale_min(index: usize, scales: &[u8; 12]) -> (u8, u8) {
     if index < 4 {
         (scales[index] & 63, scales[index + 4] & 63)
     } else {
@@ -1071,7 +1071,7 @@ fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, E
 }
 
 /// `bytes`, whole blocks of `transform.from`, landed as the codes of
-/// `transform.to`, then each of their factors' planes, one factor a block.
+/// `transform.to`, then each of their factors' planes, one factor a group.
 fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<Vec<u8>>, Error> {
     let (Some(from), Some(to)) = (transform.from, transform.to) else {
         return Err(invalid("host Split names no source and target scheme"));
@@ -1090,15 +1090,15 @@ fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<Vec<u8>>, 
     }
     let blocks = bytes.len() / split.in_bytes;
     let mut codes = vec![0u8; blocks * split.code_bytes];
-    let mut planes = vec![Vec::with_capacity(blocks * 2); split.factors];
-    let mut factors = vec![[0u8; 2]; split.factors];
+    let mut planes = vec![Vec::with_capacity(blocks * split.groups * 2); split.factors];
+    let mut factors = vec![[0u8; 2]; split.factors * split.groups];
     for (block, code) in bytes
         .chunks_exact(split.in_bytes)
         .zip(codes.chunks_exact_mut(split.code_bytes))
     {
         (split.block)(block, code, &mut factors);
-        for (plane, factor) in planes.iter_mut().zip(&factors) {
-            plane.extend_from_slice(factor);
+        for (plane, factors) in planes.iter_mut().zip(factors.chunks_exact(split.groups)) {
+            plane.extend_from_slice(factors.as_flattened());
         }
     }
     planes.insert(0, codes);

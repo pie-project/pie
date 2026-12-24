@@ -13,6 +13,10 @@ const COLS: usize = 64;
 const BLOCKS: usize = ROWS * COLS / 32;
 
 fn gguf(tensors: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
+    gguf_wide(tensors, COLS as u64)
+}
+
+fn gguf_wide(tensors: &[(&str, u32, Vec<u8>)], columns: u64) -> Vec<u8> {
     const ALIGN: usize = 32;
     let mut head = Vec::new();
     head.extend_from_slice(b"GGUF");
@@ -24,7 +28,7 @@ fn gguf(tensors: &[(&str, u32, Vec<u8>)]) -> Vec<u8> {
         head.extend_from_slice(&(name.len() as u64).to_le_bytes());
         head.extend_from_slice(name.as_bytes());
         head.extend_from_slice(&2u32.to_le_bytes());
-        for dim in [COLS as u64, ROWS as u64] {
+        for dim in [columns, ROWS as u64] {
             head.extend_from_slice(&dim.to_le_bytes());
         }
         head.extend_from_slice(&type_id.to_le_bytes());
@@ -137,6 +141,78 @@ fn a_gguf_q4_1_block_lands_split_as_u4g32() {
             let q = if j < 16 { byte & 0xF } else { byte >> 4 };
             let held = codes[at * 16 + j / 2] >> (4 * (j % 2)) & 0xF;
             assert_eq!(held, q, "block {at}, weight {j}");
+        }
+    }
+}
+
+/// One Q4_K block of 256 weights cast to u4g32: each code as GGUF reads it,
+/// each group's scale and minimum the unit times its six bits, rounded once.
+#[test]
+fn a_gguf_q4_k_block_lands_split_as_u4g32() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let mut blocks = Vec::new();
+    for (b, units) in [(0.0123f32, 0.0457f32), (0.00071, 0.0019)]
+        .iter()
+        .enumerate()
+    {
+        blocks.extend(half::f16::from_f32(units.0).to_le_bytes());
+        blocks.extend(half::f16::from_f32(units.1).to_le_bytes());
+        blocks.extend((0..140u8).map(|i| i.wrapping_mul(97).wrapping_add(b as u8 * 41)));
+    }
+    let file = gguf_wide(&[("q", 12, blocks.clone())], 256);
+    std::fs::write(dir.path().join("model.gguf"), file).expect("the checkpoint is written");
+    let to = spec(QuantScheme::MlxAffineU4, 4);
+    let contract = ModelContract {
+        alignment: 256,
+        tensors: vec![TensorContract::new(
+            "w",
+            Expr::src("q").cast(to.clone()),
+            vec![ROWS as i64, 256],
+            to,
+        )],
+        groups: Vec::new(),
+        factors: Default::default(),
+    };
+    let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
+    let target = StorageTarget {
+        tile_map_mask: CONVERT_TILE_MAP_MASK,
+        ..StorageTarget::default()
+    };
+    let plan = compile(&metadata, &contract, target).expect("the contract compiles");
+    let landed = checkpoint::executor::Execution::new(&plan, dir.path())
+        .run()
+        .expect("the plan executes");
+    let factor = |name: &str, at: usize| {
+        let bytes = &landed.tensors[name][2 * at..][..2];
+        half::bf16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
+    };
+    for (row, block) in blocks.as_chunks::<144>().0.iter().enumerate() {
+        let unit = |i: usize| half::f16::from_le_bytes([block[i], block[i + 1]]).to_f32();
+        let once = |v: f32| half::bf16::from_f32(v).to_f32();
+        // ggml's `kmask` reading of the twelve bytes: scales, then minimums.
+        let word = |i: usize| u32::from_le_bytes(block[4 + 4 * i..][..4].try_into().unwrap());
+        let (a, b, c) = (word(0), word(1), word(2));
+        let sixes = [
+            a & 0x3f3f_3f3f,
+            (c & 0x0f0f_0f0f) | (((a >> 6) & 0x0303_0303) << 4),
+            b & 0x3f3f_3f3f,
+            ((c >> 4) & 0x0f0f_0f0f) | (((b >> 6) & 0x0303_0303) << 4),
+        ];
+        let six = |i: usize| f32::from(sixes[i / 4].to_le_bytes()[i % 4]);
+        for g in 0..8 {
+            let at = row * 8 + g;
+            assert_eq!(factor("w.scales", at), once(unit(0) * six(g)), "scale {at}");
+            assert_eq!(
+                factor("w.biases", at),
+                once(-(unit(2) * six(8 + g))),
+                "minimum {at}"
+            );
+        }
+        for j in 0..256 {
+            let byte = block[16 + j / 64 * 32 + j % 32];
+            let q = if j % 64 < 32 { byte & 0xF } else { byte >> 4 };
+            let held = landed.tensors["w"][row * 128 + j / 2] >> (4 * (j % 2)) & 0xF;
+            assert_eq!(held, q, "row {row}, weight {j}");
         }
     }
 }

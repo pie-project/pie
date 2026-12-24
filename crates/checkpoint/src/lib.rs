@@ -21,7 +21,7 @@ pub mod stream;
 pub const BLOCK_BYTES: u64 = 64 << 20;
 mod term;
 
-pub use term::{spec_of_term, term_of};
+pub use term::{gguf_name, spec_of_term, term_of};
 #[cfg(feature = "testkit")]
 pub mod testkit;
 pub mod types;

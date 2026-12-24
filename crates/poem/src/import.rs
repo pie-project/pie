@@ -844,6 +844,64 @@ fn uncast(expr: Expr) -> Result<(Encoding, Expr), Expr> {
     }
 }
 
+/// Each weight `contract` lands from quantized blocks of `src` at values other
+/// than theirs, by name: the blocks' scheme, and the dtype it lands at. Blocks
+/// whose codes land as they are hold their values, but for their factors'
+/// rounding to the landing's own dtype.
+pub fn requantized(
+    contract: &ModelContract,
+    src: &ztensor::Source,
+) -> Result<Vec<(String, QuantScheme, Dtype)>, Error> {
+    let exprs: std::collections::BTreeMap<&str, &Expr> = (contract.tensors.iter())
+        .map(|t| (t.name.as_str(), &t.expr))
+        .collect();
+    let mut told = Vec::new();
+    for tensor in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
+        let mut under = vec![&tensor.expr];
+        let mut from = None;
+        while let Some(expr) = under.pop() {
+            under.extend(
+                expr.outputs()
+                    .into_iter()
+                    .filter_map(|o| exprs.get(o).copied()),
+            );
+            for name in expr.sources() {
+                if let Encoding::Quant(spec) = stored_encoding(src, name)?
+                    && spec.scheme.is_self_contained()
+                {
+                    from = Some(spec);
+                }
+            }
+        }
+        let kept = |from: &QuantSpec| match &tensor.encoding {
+            Encoding::Quant(to) => {
+                from.scheme == to.scheme
+                    || from.splits_to(to)
+                    || from.scheme.transcodes_to(to.scheme)
+            }
+            Encoding::Raw(_) => false,
+        };
+        if let Some(from) = from.filter(|from| !kept(from)) {
+            let same = |d: &Dtype| match (encoding(*d), &tensor.encoding) {
+                (Encoding::Quant(a), Encoding::Quant(b)) => {
+                    (a.scheme, a.normalized_bits(), a.normalized_group_size())
+                        == (b.scheme, b.normalized_bits(), b.normalized_group_size())
+                }
+                (a, b) => a == *b,
+            };
+            let landed = (Dtype::ALL.into_iter())
+                .filter(|d| names_a_plane(*d) && !d.placed())
+                .find(same)
+                .ok_or_else(|| Error::Illegible {
+                    name: tensor.name.clone(),
+                    detail: format!("it lands {:?}, which no dtype is", tensor.encoding),
+                })?;
+            told.push((tensor.name.clone(), from.scheme, landed));
+        }
+    }
+    Ok(told)
+}
+
 /// `contract` without the weights `read` (the params a trace reads, by
 /// name) holds none of: a public tensor neither a param nor a plane of one,
 /// and the internal ones only those read.
@@ -4074,6 +4132,14 @@ pub(crate) fn stored_type(src: &ztensor::Source, name: &str) -> Result<Dtype, Er
     };
     match stored_encoding(src, name)? {
         Encoding::Quant(spec) => {
+            // GGUF's wider K-quants land in affine codes, which every backend
+            // multiplies, gathers and routes: Q4_K's as they are, Q5_K's and
+            // Q6_K's quantized again in 8 bits (`requantized` tells of it).
+            match spec.scheme {
+                QuantScheme::GgufQ4K => return Ok(Dtype::U4g32),
+                QuantScheme::GgufQ5K | QuantScheme::GgufQ6K => return Ok(Dtype::U8g64),
+                _ => {}
+            }
             let stored = Encoding::Quant(spec.clone());
             // A dtype stored in its own encoding, else the dtype whose format
             // a container's block spelling is (a GGUF's MXFP4 blocks are
@@ -4693,6 +4759,7 @@ mod tests {
         every_joined_leg_s_input_scale_is_consulted();
         offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
+        a_k_quant_lands_affine_and_what_it_rounds_is_told();
     }
 
     /// Where u4g32 is asked of i4g32 codes, they land as they are, their gains
@@ -4754,6 +4821,32 @@ mod tests {
             .map(|(i, &c)| gains[i / 32] * (f32::from(c) - 128.0))
             .collect();
         assert_eq!(floats("wide"), want);
+    }
+
+    fn a_k_quant_lands_affine_and_what_it_rounds_is_told() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let shape = [ROWS as i64, 256];
+        let src = blocks(
+            dir.path(),
+            &[
+                ("q4", shape, QuantScheme::GgufQ4K),
+                ("q6", shape, QuantScheme::GgufQ6K),
+            ],
+        );
+        let held = ["q4", "q6"].map(|name| stored_type(&src, name).expect("a dtype"));
+        assert_eq!(held, [Dtype::U4g32, Dtype::U8g64]);
+        let read = |(name, dtype)| planes(&src, &Weight::sym(name, [ROWS, 256], dtype), name);
+        let contract = ModelContract {
+            alignment: 64,
+            tensors: [("q4", held[0]), ("q6", held[1])]
+                .into_iter()
+                .flat_map(|w| read(w).expect("a read"))
+                .collect(),
+            groups: Vec::new(),
+            factors: Default::default(),
+        };
+        let told = requantized(&contract, &src).expect("told");
+        assert_eq!(told, [("q6".into(), QuantScheme::GgufQ6K, Dtype::U8g64)]);
     }
 
     fn a_bank_of_two_block_formats_is_refused_by_name() {
@@ -5231,7 +5324,9 @@ mod tests {
                 QuantScheme::GgufQ4_1 => 160,
                 _ => 210,
             };
-            let bytes = vec![0u8; (shape[0] * shape[1] / 256) as usize * block];
+            let bytes: Vec<u8> = (0..(shape[0] * shape[1] / 256) as usize * block)
+                .map(|i| (i * 89 % 251) as u8)
+                .collect();
             writer.add_tensor(&decl, &bytes).expect("the blocks land");
         }
         writer.finish().expect("the container closes");
