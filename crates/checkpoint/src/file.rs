@@ -86,13 +86,14 @@ impl Attributes {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TokenizerTables {
     pub model: String,
     pub pre: Option<String>,
     pub tokens: Vec<String>,
     pub token_types: Vec<i64>,
     pub merges: Vec<String>,
+    pub scores: Vec<f64>,
 }
 
 impl TokenizerTables {
