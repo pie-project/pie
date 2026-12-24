@@ -930,32 +930,7 @@ fn each_latent_program_answers_a_prompt_alone_with_a_step_count() {
 /// The voxel inputs of a program that state no rows yet, by its entry, each with why. A load
 /// seats them at the uniform fit; an entry no longer true fails the test, so that it leaves the
 /// list.
-const ROWS_UNSTATED: [(&str, &str, &str); 11] = [
-    (
-        "depth_anything2",
-        "pixels",
-        "a depth model: its family's own work states them",
-    ),
-    (
-        "depth_anything2",
-        "features",
-        "a depth model: its family's own work states them",
-    ),
-    (
-        "vjepa2",
-        "video",
-        "a video encoder: its family's own work states them",
-    ),
-    (
-        "convnext",
-        "pixels",
-        "an image classifier: its family's own work states them",
-    ),
-    (
-        "vocos",
-        "mel",
-        "a vocoder read alone: its family's own work states them",
-    ),
+const ROWS_UNSTATED: [(&str, &str, &str); 6] = [
     (
         "kandinsky_sr",
         "latents",
