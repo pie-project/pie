@@ -4,8 +4,9 @@
 # encoder, its attention unmasked over each lane's rows kept at the
 # deployment's kv dtype, learned positions offset past the padding id
 # (`c.pos_offset`), an exact-GELU FFN. It emits, where `c.labels` states a
-# sequence-classification head (a reranker), that head's `"logits"` over each
-# lane's pooled row; else `"embeddings"` (each lane's rows pooled as
+# sequence-classification head (a reranker), that head's `"scores"` (one a
+# label; not `"logits"`, which a host reads as a vocabulary's) over each lane's
+# pooled row; else `"embeddings"` (each lane's rows pooled as
 # `c.pooling` states, then L2-normalized) and, where served, BGE-M3's
 # multi-vector `"colbert"` rows (the part `colbert`) and sparse
 # `"lexical_weights"` (the part `sparse`), each part a size names in `c.parts`.
@@ -39,6 +40,9 @@ RERANKER_TOKENIZER = tokenizer.unigram(
     specials = {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 250001},
     roles = {"bos": "<s>", "eos": "</s>", "sep": "</s>"},
 )
+
+# How a reranker's release pairs and scores ([`xlm_roberta`]'s meta).
+RERANK = {"pair": "roles", "score": "sigmoid", "cut": "longest_first"}
 
 def l2_normalize(x):
     """Row-wise L2 normalization in F32 with epsilon guard."""
@@ -128,7 +132,7 @@ def xlm_roberta(c, layers = None):
             y = layer(y, inputs)
         if s.classifier != None:
             # (XLMRobertaForSequenceClassification's head reads the `<s>` row)
-            output("logits", s.classifier(pooled(y, inputs, c.pooling)))
+            output("scores", s.classifier(pooled(y, inputs, c.pooling)))
             return
         colbert = getattr(s, "colbert", None)
         sparse = getattr(s, "sparse", None)
@@ -154,16 +158,19 @@ def xlm_roberta(c, layers = None):
     # id plus one, `create_position_ids_from_input_ids`), and read as a
     # context it held tokens its table has no row for.
     # BGE-M3 and its reranker read the model's own 8192, not FlagEmbedding's
-    # API default of 512 a text, which a caller sets.
+    # API default of 512 a text, which a caller sets. A reranker pairs a query
+    # and a document as its tokenizer's roles wrap them, cuts a pair past the
+    # context from the longer of the two, and scores it the sigmoid of its one
+    # label (FlagEmbedding's `compute_score(..., normalize=True)`).
     return program(
         s,
         forward,
         parts = {p: p for p in heads},
         precisions = precisions,
-        meta = {"context": pos_len},
+        meta = {"context": pos_len, "rerank": RERANK} if labels != None else {"context": pos_len},
         # An embedder pools each lane to one normalized vector, which is what
-        # `/v1/embeddings` asks; a classifier reads out a score instead, and
-        # no API route of this build serves it.
+        # `/v1/embeddings` asks; a classifier reads out a score, which
+        # `/v1/rerank` asks.
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

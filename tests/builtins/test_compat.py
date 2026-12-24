@@ -453,6 +453,7 @@ def test_structural_tag(http: Http):
 def test_apis_a_chat_model_does_not_serve(http: Http):
     for path, body in (
         ("/v1/embeddings", {"input": "hi"}),
+        ("/v1/rerank", {"query": "hi", "documents": ["there"]}),
         ("/v1/images/generations", {"prompt": "a cat"}),
         ("/v1/audio/transcriptions", {"file": {}}),
         ("/v1/audio/translations", {"file": {}}),

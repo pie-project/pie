@@ -17,11 +17,18 @@
 //! channels of pixels and that writes `embeddings` ([`Reading::sees`]). A
 //! picture is decoded, resampled and cropped by the host as the model's
 //! `meta` states ([`look::Look`]), and its vector is its lane's row.
+//!
+//! `/v1/rerank` is a reranker's ([`compat::rerank`]): each document paired
+//! with the query as the model's meta states (`rerank`), each pair a pass of
+//! one lane read out of its `logits` or `scores`, scored as the meta says. An embedder
+//! asked to rank, or a reranker asked for vectors, is told which route
+//! serves it.
 
 mod look;
 
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
 use compat::image::Picture;
+use compat::rerank::{self, RerankRequest, Roles, Rule};
 use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
 use inferlet::media;
@@ -34,7 +41,32 @@ async fn serve(
     args: Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
     let incoming = Incoming::of(&req)?;
+    let meta = inferlet::meta::meta_value().map_err(ApiError::openai_server)?;
+    let rule = Rule::of_meta(&meta).map_err(ApiError::openai_server)?;
+    if incoming.path.trim_end_matches('/') == RERANK {
+        incoming.asks_for(RERANK)?;
+        let Some(rule) = rule else {
+            return Err(ApiError::openai(
+                format!("this model embeds: `/v1/embeddings` serves it, not `{RERANK}`"),
+                None,
+            )
+            .into());
+        };
+        let req = rerank::parse(&incoming.body)?;
+        compat::args::Args::of("embed", &meta, &args)
+            .and_then(compat::args::Args::finish)
+            .map_err(ApiError::openai_server)?;
+        let scores = ranked(&req, &rule).await?;
+        return Ok(compat::reply(&rerank::body(&req, &scores)));
+    }
     incoming.asks_for("/v1/embeddings")?;
+    if rule.is_some() {
+        return Err(ApiError::openai(
+            format!("this model ranks documents: `{RERANK}` serves it, not `/v1/embeddings`"),
+            None,
+        )
+        .into());
+    }
     let req = embeddings::parse(&incoming.body)?;
     let readings = Reading::all();
     let pictures = req
@@ -48,9 +80,7 @@ async fn serve(
     // A text is cut as the format its model states; pictures are served
     // whole, so a request of pictures alone reads no format.
     let cut = if texts {
-        inferlet::meta::meta_value()
-            .and_then(|meta| Cut::stated(&meta, &args))
-            .map_err(ApiError::openai_server)?
+        Cut::stated(&meta, &args).map_err(ApiError::openai_server)?
     } else {
         Cut::default()
     };
@@ -331,33 +361,10 @@ async fn embed(
     ids: &[Vec<u32>],
 ) -> Result<Vec<Vec<f32>>> {
     let width = reading.width().unwrap_or(0);
-    let max = model::max_pass_rows().max(1);
-    let rows: Vec<usize> = ids.iter().map(Vec::len).collect();
-    let batches = batches(&rows, max);
-
-    let mut vectors = Vec::with_capacity(ids.len());
-    for batch in batches {
-        // Every pipeline opens before a pass is submitted: a fire waits for
-        // the open pipelines until one is left to submit, so a group is one
-        // fire and its last pass the next.
-        let group: Vec<(&Vec<u32>, Pipeline)> = ids[batch]
-            .iter()
-            .map(|ids| (ids, Pipeline::new()))
-            .collect();
-        let mut landing = Vec::with_capacity(group.len());
-        for (ids, pipe) in &group {
-            let (pass, out) = pass(ids, reading, width, pipe)?;
-            landing.push((pass, out, pipe));
-        }
-        for (pass, out, pipe) in landing {
-            let mut v: Vec<f32> = out.take_host().await?;
-            if let Some(width) = req.dimensions {
-                embeddings::cut(&mut v, width as usize, cut.centered);
-            }
-            // Its channels go with it, the one just read among them.
-            drop(pass);
-            pipe.close();
-            vectors.push(v);
+    let mut vectors = lanes(reading, "embeddings", width, ids).await?;
+    if let Some(width) = req.dimensions {
+        for v in &mut vectors {
+            embeddings::cut(v, width as usize, cut.centered);
         }
     }
     Ok(vectors)
@@ -368,6 +375,7 @@ async fn embed(
 fn pass(
     ids: &[u32],
     reading: &Reading,
+    output: &'static str,
     width: u32,
     pipe: &Pipeline,
 ) -> Result<(ForwardPass, Channel)> {
@@ -382,9 +390,129 @@ fn pass(
         pass.state(&[&WorkingSet::new()], StateGeometry::default())?;
     }
     let out = Channel::new([1, width], dtype::f32);
-    pass.epilogue(move || out.put(intrinsics::output_rows(0, "embeddings", 1)));
+    pass.epilogue(move || out.put(intrinsics::output_rows(0, output, 1)));
     pass.submit(pipe)?;
     Ok((pass, out))
+}
+
+/// The path a reranker serves.
+const RERANK: &str = "/v1/rerank";
+
+/// Each of `req`'s documents' score against its query, in order: each pair
+/// written and cut as `rule` says, a pass of one lane, its row of the output
+/// `rule` reads ([`rerank::Score::output`]) scored as it says. The pairs go in groups as texts do ([`batches`]).
+async fn ranked(req: &RerankRequest, rule: &Rule) -> std::result::Result<Vec<f32>, ApiError> {
+    let output = rule.score.output();
+    let readings = Reading::all();
+    let (reading, width) = readings
+        .iter()
+        .filter(|r| r.embeds())
+        .find_map(|r| Some((r, r.output(output)?)))
+        .ok_or_else(|| {
+            ApiError::openai_server(format!(
+                "this model's `rerank` reads `{output}`, and no reading of tokens writes it"
+            ))
+        })?;
+    let encode = inferlet::pieces::encode_marked;
+    let words = match &rule.score {
+        rerank::Score::YesNo { yes, no } => Some((word(yes, &encode)?, word(no, &encode)?)),
+        rerank::Score::Sigmoid => None,
+    };
+    let roles = match (model::role("bos"), model::role("eos"), model::role("sep")) {
+        (Some(bos), Some(eos), Some(sep)) => Some(Roles { bos, eos, sep }),
+        _ => None,
+    };
+    let most = most_tokens(
+        reading.lane.state,
+        model::max_sequence_tokens(),
+        model::max_pass_rows(),
+    ) as usize;
+    let instruction = req
+        .instruction
+        .as_deref()
+        .or(rule.instruction.as_deref())
+        .unwrap_or_default();
+    // Every pair before anything runs: a query that leaves no room is
+    // refused whole.
+    let pairs = req
+        .documents
+        .iter()
+        .map(|document| {
+            rerank::pair(
+                rule,
+                instruction,
+                &req.query,
+                document,
+                most,
+                roles,
+                &encode,
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|why| ApiError::openai(why, Some("query")))?;
+    let rows = lanes(reading, output, width, &pairs)
+        .await
+        .map_err(ApiError::openai_server)?;
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            rerank::score(&rule.score, row, words)
+                .map_err(|why| ApiError::openai_server(format!("document {i}: {why}")))
+        })
+        .collect()
+}
+
+/// The one token a score's `word` is, by the model's tokenizer.
+fn word(
+    word: &str,
+    encode: &impl Fn(&[(inferlet::pieces::Mark, &str)]) -> std::result::Result<Vec<u32>, String>,
+) -> std::result::Result<u32, ApiError> {
+    match encode(&[(inferlet::pieces::Mark::Data, word)])
+        .map_err(ApiError::openai_server)?
+        .as_slice()
+    {
+        [id] => Ok(*id),
+        ids => Err(ApiError::openai_server(format!(
+            "the model's `rerank.score` reads the word `{word}`, which its tokenizer spells as \
+             {} tokens: a score's word is one token",
+            ids.len()
+        ))),
+    }
+}
+
+/// The row `output` writes, `width` wide, of each pass of `ids` over
+/// `reading`, in order: the passes in groups ([`batches`]), one lane each.
+async fn lanes(
+    reading: &Reading,
+    output: &'static str,
+    width: u32,
+    ids: &[Vec<u32>],
+) -> Result<Vec<Vec<f32>>> {
+    let max = model::max_pass_rows().max(1);
+    let rows: Vec<usize> = ids.iter().map(Vec::len).collect();
+    let mut out = Vec::with_capacity(ids.len());
+    for batch in batches(&rows, max) {
+        // Every pipeline opens before a pass is submitted: a fire waits for
+        // the open pipelines until one is left to submit, so a group is one
+        // fire and its last pass the next.
+        let group: Vec<(&Vec<u32>, Pipeline)> = ids[batch]
+            .iter()
+            .map(|ids| (ids, Pipeline::new()))
+            .collect();
+        let mut landing = Vec::with_capacity(group.len());
+        for (ids, pipe) in &group {
+            let (pass, ch) = pass(ids, reading, output, width, pipe)?;
+            landing.push((pass, ch, pipe));
+        }
+        for (pass, ch, pipe) in landing {
+            let row: Vec<f32> = ch.take_host().await?;
+            // Its channels go with it, the one just read among them.
+            drop(pass);
+            pipe.close();
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 /// The vectors of the pictures `frames`, each sized as the model reads

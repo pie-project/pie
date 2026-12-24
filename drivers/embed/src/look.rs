@@ -75,6 +75,16 @@ impl Reading {
             .map(|o| o.width)
     }
 
+    /// The width of its output `name`, where it writes one (a reranker's
+    /// `logits` or `scores`).
+    pub fn output(&self, name: &str) -> Option<u32> {
+        self.lane
+            .outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.width)
+    }
+
     /// Whether it reads tokens.
     pub fn embeds(&self) -> bool {
         self.lane.embeds

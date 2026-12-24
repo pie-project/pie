@@ -42,6 +42,7 @@ async fn serve(
 ## Other drivers
 
 - `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
+  and `/v1/rerank` (a reranker's, as its meta's `rerank` pairs and scores)
 - `latent`: `/v1/images/generations` (diffusion models) and
   `/v1/images/edits` (its pictures read in the model's `reference` stream),
   `/v1/audio/generations` for one whose latent decodes to audio, and
@@ -197,6 +198,9 @@ template of its own.
 | `qwen3_embed(size=embedding_0p6b)` | `driver = "embed.wasm"` | |
 | `qwen3_embed(size=embedding_4b)` | `driver = "embed.wasm"` | |
 | `qwen3_embed(size=embedding_8b)` | `driver = "embed.wasm"` | |
+| `qwen3_embed(size=reranker_0p6b)` | `driver = "embed.wasm"` | `/v1/rerank`, its score P(yes): the sigmoid of its "yes" logit less its "no". |
+| `qwen3_embed(size=reranker_4b)` | `driver = "embed.wasm"` | `/v1/rerank`, its score P(yes): the sigmoid of its "yes" logit less its "no". |
+| `qwen3_embed(size=reranker_8b)` | `driver = "embed.wasm"` | `/v1/rerank`, its score P(yes): the sigmoid of its "yes" logit less its "no". |
 | `qwen3_moe(size=235b_a22b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=30b_a3b)` | `driver = "chatml.wasm"` | |
@@ -213,6 +217,7 @@ template of its own.
 | `unlimited_ocr` | `driver = "turns.wasm"` | |
 | `wan2(size=t2v_1p3b)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | |
 | `xlm_roberta(size=bge_m3)` | `driver = "embed.wasm"` | |
+| `xlm_roberta(size=bge_reranker_v2_m3)` | `driver = "embed.wasm"` | `/v1/rerank`, its score the sigmoid of its one label. |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | |
 | `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Mini-hf`: the release's other forms hold no codec and do not speak; `voice` is one of its 27; `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
