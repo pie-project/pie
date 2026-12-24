@@ -39,6 +39,11 @@ pub struct TokenizerSpec {
     /// may be, but `pad`'s.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub text: BTreeSet<String>,
+    /// The added tokens its release flags no special (`"<|fim_prefix|>"`),
+    /// so that an answer shows them. Read from a GGUF alone, whose token
+    /// types cannot say: its converter calls every `<|...|>` control.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shown: BTreeSet<String>,
     /// How much higher the model's ids are than the source's: a source
     /// id `i` is the model's `i + offset`. Each id below it is one of
     /// `specials`, a token the source does not hold. The kind's ids
@@ -725,6 +730,7 @@ impl TokenizerSpec {
                 .collect(),
             roles: self.roles.clone(),
             text: self.text.clone(),
+            shown: self.shown.clone(),
             offset: 0,
         })
     }

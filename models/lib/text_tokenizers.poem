@@ -249,6 +249,17 @@ QWEN25_SPECIALS = {
     "<|file_sep|>": 151664,
 }
 
+# Those of Qwen's added tokens its releases flag no special and a GGUF calls
+# control.
+QWEN_SHOWN = [
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<|repo_name|>",
+    "<|file_sep|>",
+]
+
 # Qwen 3's added tokens: Qwen 2.5's, then its tool-response and thinking
 # markers.
 QWEN3_SPECIALS = dict(QWEN25_SPECIALS, **{
@@ -266,6 +277,7 @@ QWEN3_TOKENIZER = tokenizer.byte_bpe(
     split = QWEN2_SPLIT_REGEX,
     nfc = True,
     specials = QWEN3_SPECIALS,
+    shown = QWEN_SHOWN,
 )
 
 # GLM-4.5's byte-level BPE split: GPT-4's but for its case-sensitive
@@ -465,6 +477,7 @@ QWEN35_TOKENIZER = tokenizer.byte_bpe(
     split = QWEN4_SPLIT_REGEX,
     nfc = True,
     specials = QWEN35_SPECIALS,
+    shown = QWEN_SHOWN,
 )
 
 # Qwen 3.8's added tokens: Qwen 3.5's, and its audio tokens pinned after.
@@ -485,4 +498,5 @@ QWEN38_TOKENIZER = tokenizer.byte_bpe(
     split = QWEN4_SPLIT_REGEX,
     nfc = True,
     specials = QWEN38_SPECIALS,
+    shown = QWEN_SHOWN,
 )

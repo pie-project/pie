@@ -203,6 +203,7 @@ mod tests {
             specials: BTreeMap::from([("<s>".to_string(), 1)]),
             roles: BTreeMap::new(),
             text: BTreeSet::new(),
+            shown: BTreeSet::new(),
             offset: 0,
         }
     }

@@ -226,6 +226,7 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             roles: BTreeMap::new(),
             text: BTreeSet::new(),
+            shown: BTreeSet::new(),
             offset: 0,
         }
     }
