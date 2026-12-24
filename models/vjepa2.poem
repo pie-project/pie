@@ -63,14 +63,7 @@ def video_encoder(c, n_layers):
         grid, tgrid = arm.grid(), arm.token_grid(patch)
         positions, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), 3)
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        # its clip's frames, the most the release reads, each at its crop
-        video = arm.input(
-            "video",
-            dtype.bf16,
-            "voxel",
-            c.in_chans,
-            rows = most(c.frames_per_clip * c.image_size * c.image_size),
-        )
+        video = arm.input("video", dtype.bf16, "voxel", c.in_chans)
         y = s.patch_embed(ops.conv.patchify(video, grid, patch, tgrid))
         for blk in s.layers:
             y = blk(y, positions, g)

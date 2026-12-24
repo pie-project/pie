@@ -9,9 +9,7 @@ load("./lib/vocos.poem", "vocos")
 
 def vocos_program(c):
     """Vocos of dimensions `c`, alone."""
-    # Alone it vocodes a clip of any length: no most a lane
-    # (`unbounded()`), each deployment seating it from the room it has.
-    s = struct(vocoder = vocos(c, rows = unbounded()))
+    s = struct(vocoder = vocos(c))
 
     def forward(s, inputs):
         switch("reading", ["vocoder"])

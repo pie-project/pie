@@ -86,8 +86,7 @@ def convnext_backbone(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        # the square its meta crops to; nothing refuses a larger one
-        x = arm.input("pixels", dtype.f32, "voxel", 3, rows = made_for(IMAGE_SIZE * IMAGE_SIZE))
+        x = arm.input("pixels", dtype.f32, "voxel", 3)
         x, grid = s.stem_conv(pixels_normalized(x, MEAN, STD).cast(dtype.bf16), grid, shape_stem)
         x = s.stem_norm(x)
         for stage in s.stages:
