@@ -26,10 +26,16 @@ pub enum Fault {
 
     Fire(poem_exec::Error),
 
+    /// A region whose mask this fire lays in more runs than it may take:
+    /// `classes`, those whose going lays it in one run (`fallback::breaking`,
+    /// to one run though its bound may allow more), and `lanes`, the fire's lanes of them, which
+    /// are refused alone (`engine::Error::Lanes`).
     Fragmented {
         region: u32,
         runs: usize,
         promised: Option<u32>,
+        classes: Vec<u32>,
+        lanes: Vec<u32>,
     },
 
     Param {
@@ -273,6 +279,7 @@ impl fmt::Display for Fault {
                 region,
                 runs,
                 promised,
+                ..
             } => match promised {
                 None => write!(
                     f,
@@ -506,6 +513,31 @@ impl From<poem_exec::Error> for Fault {
 }
 
 impl Fault {
+    /// A [`Fault::Fragmented`] told the lanes of the fire's `rows` whose
+    /// classes break its run; any other fault as it is.
+    #[must_use]
+    pub(crate) fn of_lanes(self, rows: &[poem_exec::fire::LaneRow]) -> Fault {
+        match self {
+            Fault::Fragmented {
+                region,
+                runs,
+                promised,
+                classes,
+                ..
+            } => Fault::Fragmented {
+                region,
+                runs,
+                promised,
+                lanes: (rows.iter())
+                    .filter(|row| classes.contains(&row.class))
+                    .map(|row| row.source)
+                    .collect(),
+                classes,
+            },
+            fault => fault,
+        }
+    }
+
     pub(crate) fn program(at: &'static str, why: impl Into<String>) -> Fault {
         Fault::Program {
             at,

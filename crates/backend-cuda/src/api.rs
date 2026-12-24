@@ -283,7 +283,7 @@ impl Cuda {
     }
 }
 
-fn fault(fault: Fault) -> Error {
+pub(crate) fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
@@ -309,6 +309,23 @@ fn fault(fault: Fault) -> Error {
                 .map(|lane| engine::LaneFault {
                     lane,
                     instance: Some(*instance),
+                    reason: reason.clone(),
+                })
+                .collect(),
+        );
+    }
+    // A fire laying a region's classes apart refuses the lanes that break
+    // its run; the rest are submitted again without them.
+    if let Fault::Fragmented { lanes, .. } = &fault
+        && !lanes.is_empty()
+    {
+        let reason = fault.to_string();
+        return Error::Lanes(
+            lanes
+                .iter()
+                .map(|&lane| engine::LaneFault {
+                    lane,
+                    instance: None,
                     reason: reason.clone(),
                 })
                 .collect(),

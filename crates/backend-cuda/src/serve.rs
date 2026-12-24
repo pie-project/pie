@@ -341,6 +341,9 @@ pub struct Shell {
     measured: Vec<String>,
     segments: std::collections::HashMap<record::BodyKey, Segmented>,
     windows_memo: Vec<prepare::WindowsMemo>,
+    /// The last tables a fire's classes laid whole (`window::lays_whole`):
+    /// a step laying the same asks no region again.
+    laid_whole: Option<[poem_exec::fire::WindowTable; 3]>,
     cache: GraphCache,
     runahead: engine::runahead::Runahead,
     programs: ProgramPlane,
