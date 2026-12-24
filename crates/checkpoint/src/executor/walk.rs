@@ -862,7 +862,10 @@ fn decode_gguf_iq3_s_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     }
 }
 
-fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32]) {
+/// One GGUF block of `scheme` decoded to the f32 weights it holds, as
+/// llama.cpp's `dequantize_row_*` decodes it: what a backend that reads the
+/// block as stored must land.
+pub fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32]) {
     let bad = "block and value lengths must match the scheme's layout";
     match scheme {
         QuantScheme::GgufQ4_0 => {
