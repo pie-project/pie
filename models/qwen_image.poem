@@ -15,7 +15,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "resolution_shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
@@ -152,7 +152,7 @@ def denoiser(c):
 
         txt = s.txt_in_2(ops.elemwise.gelu(s.txt_in_1(s.txt_norm(txt_in.input("context", dtype.bf16, "row", c.context_in))), True))
         # A lane's latents, packed 2x2: the largest picture's at most.
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256))
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256), default = default_voxels(c.sampling, 16))
         img = s.img_in(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
 
         x = merge([txt, img])
@@ -276,7 +276,7 @@ def vae(c):
         dgrid = decode_arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         tile = (c.vae_tile // 16) * (c.vae_tile // 16)
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256, tile = tile)), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.in_ch, rows = made_for(c.largest // 256, tile = tile), default = default_voxels(c.sampling, 16)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         c_in = dec_top
         for stage, upc, ch, frames in zip(s.dec_up_res, s.dec_up_conv, c.vae_dec_blocks, c.vae_dec_frames):
@@ -397,7 +397,8 @@ SIZES = {
     "2p1": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 40},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/qwenimage21/pipeline_qwenimage21.py:533, 635-636)
+        sampling = {"steps": 40, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 2400x1792, the largest area of the aspect
         # ratios its card lists (Qwen/Qwen-Image-2.1@d26bb61231c3
         # README.md:112-124).

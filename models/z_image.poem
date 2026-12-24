@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -42,7 +42,7 @@ def vae_decoder(c, shift):
         grid = arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         side = c.vae_tile // c.spatial_compression
-        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side))
+        z = arm.input("latents", dtype.bf16, "voxel", c.channels, rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), tile = side * side), default = default_voxels(c.sampling, c.spatial_compression))
         # z / s + shift, `z + z` owned and its halving folded into 1 / s.
         z = add_bias(s.shift, ops.elemwise.scale(inv_half_scale, ops.elemwise.add(z, z)))
         h = s.conv_in(z, grid, shape3)[0]
@@ -353,7 +353,7 @@ def denoiser(c, tap):
         # A lane's latents: the largest picture's at most, its patches
         # padded as its context is.
         latent_rows = made_for(c.largest // (c.spatial_compression * c.spatial_compression), multiple = 32)
-        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = latent_rows), grid, patch_box, tgrid)
+        x = ops.conv.patchify(img.input("latents", dtype.bf16, "voxel", c.channels, rows = latent_rows, default = default_voxels(c.sampling, c.spatial_compression)), grid, patch_box, tgrid)
 
         cap = ctx.input("context", dtype.bf16, "row", c.cap_width, rows = padded_rows)
         cap = s.cap_embed(s.cap_norm(cap))
@@ -496,7 +496,8 @@ SIZES = {
         # What a request naming none is sampled at: its release's eight steps, a
         # step a forward of its denoiser (its card's diffusers example asks for
         # nine, which its pipeline runs as eight forwards), unguided.
-        sampling = {"steps": 8},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/z_image/pipeline_z_image.py:399-400)
+        sampling = {"steps": 8, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 2048 a side: the release states none; its
         # sibling base model's range does (Tongyi-MAI/Z-Image@26f23eda
         # README.md:189).

@@ -16,7 +16,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -239,7 +239,7 @@ def denoiser(c):
             perm = txt_in.row_permutation()
             txt = ops.gather.unpack_rows(ops.gather.pack_rows(ctx, perm), perm)
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(latents_most))
+        latents = img_in.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(latents_most), default = default_voxels(c.sampling, 8))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
 
         for b in s.double:
@@ -429,7 +429,7 @@ def vae(c):
     def forward(s, decode_arm, encode_arm):
         # Decode: denormalize packed latents, post-quant conv, spatial decode.
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(c.largest // 64))
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = made_for(c.largest // 64), default = default_voxels(c.sampling, 8))
         # The batch norm is per packed channel; the pack is also the input's fresh copy.
         z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, PACK, PACK])
         z = standardize(z, s.bn_zero, s.bn_scale)
@@ -541,7 +541,8 @@ SIZES = {
     "klein_4b": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 4},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/flux2/pipeline_flux2_klein.py:205, 786-787)
+        sampling = {"steps": 4, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
@@ -585,7 +586,8 @@ SIZES = {
     "klein_9b": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 4},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/flux2/pipeline_flux2_klein.py:205, 786-787)
+        sampling = {"steps": 4, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).
@@ -629,7 +631,8 @@ SIZES = {
     "dev": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 50, "guidance": 4.0},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/flux2/pipeline_flux2.py:296, 907-908)
+        sampling = {"steps": 50, "guidance": 4.0, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 4 MP (2048x2048): the release states none;
         # BFL's documentation states it for the FLUX.2 family
         # (help.bfl.ai/articles/8531149640-what-are-the-resolution-limits).

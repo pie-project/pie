@@ -18,7 +18,7 @@ load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu"
 load("./lib/norm.poem", "rmsnorm_no_scale", "standardize")
 load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_resnet")
 
@@ -240,7 +240,8 @@ def denoiser(c):
         # (`c.largest`), a latent each `spatial_compression` pixels a side.
         latents_most = made_for(c.largest // (c.spatial_compression * c.spatial_compression))
         img_grid, img_tgrid = img_in.grid(), img_in.token_grid(patch)
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents_most)
+        # (and at its default size, which a request naming none is drawn at)
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = latents_most, default = default_voxels(c.sampling, c.spatial_compression))
         img = s.proj_in(ops.conv.patchify(img_lat, img_grid, patch, img_tgrid))
 
         ref_lat = ref_in.input("reference", dtype.bf16, "voxel", c.latent_ch, rows = latents_most)
@@ -435,6 +436,7 @@ def vae(c):
                     "voxel",
                     c.latent_ch,
                     rows = made_for(c.largest // sc2, tile = c.vae_tile * c.vae_tile // sc2),
+                    default = default_voxels(c.sampling, c.spatial_compression),
                 ),
                 picture.grid(),
                 [1, 1, 1],

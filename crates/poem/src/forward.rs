@@ -542,6 +542,7 @@ impl Input {
             name: name.to_string(),
             rows,
             lanes: None,
+            default: None,
             grid: None,
         };
         self.input_passed(stated, dtype, axis, width)
@@ -562,6 +563,7 @@ impl Input {
         let poem_ir::GuestInput {
             ref name,
             rows,
+            default,
             lanes,
             grid,
         } = stated;
@@ -614,6 +616,24 @@ impl Input {
                 ),
             "input `{name}` states the lanes a pass carries of it, and not the rows a lane has"
         );
+        // (a default is a voxel input's, a lane's at the default size: at
+        // most what a lane is stated to read, a tile's whole picture
+        // included)
+        assert!(
+            default.is_none() || axis == InputAxis::Voxel,
+            "input `{name}` states the voxels a lane reads at the default size, and reads no clip"
+        );
+        assert!(
+            default != Some(0),
+            "input `{name}`'s default size reads no voxel"
+        );
+        if let (Some(default), Some(most)) = (default, rows.and_then(poem_ir::RowCount::most)) {
+            assert!(
+                default <= most,
+                "input `{name}` reads {default} voxels at the default size, past the {most} a \
+                 lane reads at most"
+            );
+        }
         self.rec
             .guest(poem_ir::GuestInput { rows, ..stated }, dtype, axis, width)
             .refined(self.over.clone())

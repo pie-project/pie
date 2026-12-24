@@ -14,7 +14,7 @@ load("./lib/elemwise.poem", "add_bias", "copy", "gate_sigmoid_mul", "gated_resid
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
@@ -230,7 +230,7 @@ def denoiser(c):
 
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
         # A lane's latents: the largest picture's at most.
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64))
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64), default = default_voxels(c.sampling, 8))
         img = s.first(ops.conv.patchify(latents, grid, patch, tgrid))
 
         x = merge([txt, img])
@@ -361,7 +361,7 @@ def vae(c):
         dgrid = decode_arm.grid()
         # A picture past what one fire seats is read a tile a fire (`c.vae_tile`).
         tile = (c.vae_tile // 8) * (c.vae_tile // 8)
-        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64, tile = tile)), s.denorm_bias, s.denorm_scale)
+        z = standardize(decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(c.largest // 64, tile = tile), default = default_voxels(c.sampling, 8)), s.denorm_bias, s.denorm_scale)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
             for res in stage:
@@ -476,7 +476,8 @@ SIZES = {
     "12b": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 8},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/krea2/pipeline_krea2.py:451-452)
+        sampling = {"steps": 8, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 2048x2048: krea-ai/krea-2@db3984fb README.md
         # (":56", "1k ~ 2k resolution"; ":73", `--width/--height` 1024 ~ 2048).
         largest = 2048 * 2048,

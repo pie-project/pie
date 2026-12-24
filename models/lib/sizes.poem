@@ -40,3 +40,13 @@ def published(c, meta = {}):
     if getattr(c, "format", None) == None:
         return meta
     return dict(meta, format = c.format)
+
+def default_voxels(sampling, per_side):
+    """The voxels a lane of a picture reads at the default size `sampling`
+    publishes (`sampling["size"]`, in pixels, the size a request naming
+    none is drawn at), one each `per_side` pixels a side: an input's
+    `default`. `None` where it publishes no size."""
+    size = sampling.get("size")
+    if size == None:
+        return None
+    return (size["width"] // per_side) * (size["height"] // per_side)

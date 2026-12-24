@@ -504,6 +504,12 @@ fn each_stated_size_is_one_the_program_reads() {
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        // (a picture's: a clip's latents are its frames' too, which no
+        // stated size counts)
+        let picture = meta["latent"]["temporal_compression"]
+            .as_u64()
+            .is_none_or(|t| t <= 1);
+        let mut defaulted = 0;
         for input in trace.inputs.iter().filter(|i| i.name == "latents") {
             let most = input.rows.and_then(RowCount::most);
             assert!(
@@ -511,14 +517,42 @@ fn each_stated_size_is_one_the_program_reads() {
                 "{entry}: its stated {width}x{height} is {cells} latents, past the {most:?} \
                  its `latents` reads"
             );
+            // A reading a plain request passes through states the latents
+            // its default size reads, the floor a load seats: from the one
+            // size the meta publishes, never stated twice (an edit's
+            // reference, read at its picture's size, states none).
+            assert!(
+                input
+                    .default
+                    .is_none_or(|default| picture && default == cells),
+                "{entry}: its stated {width}x{height} is {cells} latents, and a `latents` it \
+                 reads states {:?} at its default size",
+                input.default
+            );
+            defaulted += usize::from(input.default.is_some());
         }
+        assert!(
+            !picture || defaulted > 0,
+            "{entry}: no `latents` it reads states its default size's {cells}"
+        );
         stating.push(*entry);
     }
     assert_eq!(
         stating,
         [
+            "flux(size=dev)",
+            "flux(size=schnell)",
+            "flux2(size=dev).poem",
+            "flux2(size=klein_4b).poem",
+            "flux2(size=klein_9b).poem",
+            "flux3(size=klein)",
+            "krea2(size=12b)",
             "p_image(size=oss)",
+            "qwen_image(size=2p1)",
             "sd15(size=base)",
+            "sd35(size=large)",
+            "sdxl(size=base_1p0)",
+            "z_image(size=turbo)",
             "ltx2(size=2p5)",
             "minimax_h3(size=image)",
         ]

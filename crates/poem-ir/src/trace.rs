@@ -561,11 +561,18 @@ impl Trace {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
+    /// The voxels a lane of it reads at the program's default size (the
+    /// size its meta publishes, which a request naming none is drawn at):
+    /// the floor a load seats of it where it can, a deployment seating less
+    /// said by name. Stated on the readings an ordinary request passes
+    /// through, whatever `rows` states; at most its most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u32>,
     /// The lanes of it one pass carries that is never cut (a guided pair:
     /// the conditional and the unconditional, read together), where the
     /// program states them: each such input's rows, as `rows` states them,
@@ -577,6 +584,26 @@ pub struct GuestInput {
     /// by the input's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<[u32; 2]>,
+}
+
+/// Its `Debug` text leaves out a `default` it does not state, so a trace
+/// stating none reads, and is digested, as before the field was.
+impl std::fmt::Debug for GuestInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let GuestInput {
+            name,
+            rows,
+            default,
+            lanes,
+            grid,
+        } = self;
+        let mut s = f.debug_struct("GuestInput");
+        s.field("name", name).field("rows", rows);
+        if let Some(default) = default {
+            s.field("default", default);
+        }
+        s.field("lanes", lanes).field("grid", grid).finish()
+    }
 }
 
 /// The rows a lane binding an input carries; the guest pads its rows on device to them.

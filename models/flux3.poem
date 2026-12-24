@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -187,7 +187,7 @@ def denoiser(c):
         pos_img, pos_cond = pos_vis.on(image), pos_vis.on(~image)
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
-        img_lat = img_in.input("latents", dtype.bf16, "voxel", vae_ch)
+        img_lat = img_in.input("latents", dtype.bf16, "voxel", vae_ch, default = default_voxels(c.sampling, 8))
         img = s.x_embed_img(ops.conv.patchify(img_lat, img_in.grid(), patch, img_in.token_grid(patch)))
         cond_lat = cond_in.input("latents", dtype.bf16, "voxel", vae_ch)
         cond = s.x_embed_cond(ops.conv.patchify(cond_lat, cond_in.grid(), patch, cond_in.token_grid(patch)))
@@ -306,7 +306,7 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64))
+        z = decode_arm.input("latents", dtype.bf16, "voxel", vae_ch, rows = most(c.largest // 64), default = default_voxels(c.sampling, 8))
         z, dgrid = ops.conv.pixel_unshuffle(z, dgrid, [1, PACK, PACK])
         z = add_bias(s.bn_mean, standardize(z, s.bn_zero, s.bn_scale))
         z, dgrid = ops.conv.pixel_shuffle(z, dgrid, [1, PACK, PACK])
@@ -400,7 +400,8 @@ SIZES = {
     "klein": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 16},
+        # (and its size, 1024x1024: diffusers@64e6f04 modular_pipelines/flux3/before_denoise.py:186-203)
+        sampling = {"steps": 16, "size": {"width": 1024, "height": 1024}},
         # Its largest picture, 4096 a side: "up to 4K" in
         # black-forest-labs/flux-3-image-klein@bfc8889a README.md:28, its
         # pipeline's MAX_SIDE = 4096 (pipeline.py:25).

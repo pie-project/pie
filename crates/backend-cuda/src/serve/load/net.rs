@@ -76,6 +76,117 @@ pub(super) struct Served {
     /// pages, in bytes); the uniform fit's, what its plan leaves once the scratch it
     /// lays uncounted is out ([`left_by_uniform`]).
     pub(super) room: u64,
+    /// What it seats a lane of each input stating its default size's
+    /// voxels ([`floors`]).
+    pub(super) floors: Vec<Floor>,
+}
+
+/// What a fit seats a lane of an input stating the voxels a lane reads at
+/// its program's default size (`GuestInput::default`): a request naming
+/// no size is drawn there where the fit seats it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Floor {
+    /// The input, by name.
+    pub(super) input: String,
+    /// Its voxels at the default size, no more than one tile of an input
+    /// read a tile a fire.
+    pub(super) default: u64,
+    /// The least a lane of any class reading it carries ([`lane_carries`]).
+    pub(super) seated: u64,
+}
+
+/// Each input stating its default ([`Floor`]), at what a fit's classes
+/// carry (`carries`, [`lane_carries`] of the same `classes`, in order). The
+/// readings' floors are each their own: two readings' fires never run
+/// together, so one input's floor is not added to another's.
+pub(super) fn floors(
+    classes: &[super::VoxelClass],
+    carries: &[(usize, String, u64)],
+    inputs: &[GuestInput],
+) -> Vec<Floor> {
+    (inputs.iter().enumerate())
+        .filter_map(|(id, input)| {
+            let default = u64::from(input.default?);
+            let default = match input.rows {
+                Some(RowCount::Tiled { tile, .. }) => default.min(u64::from(tile)),
+                _ => default,
+            };
+            let seated = (classes.iter().zip(carries))
+                .filter(|(class, _)| class.read.contains(&id))
+                .map(|(_, &(.., carried))| carried)
+                .min()?;
+            Some(Floor {
+                input: input.name.clone(),
+                default,
+                seated,
+            })
+        })
+        .collect()
+}
+
+/// Which fit seats its program's default size ([`Floor`]), asked before
+/// any other rule: a fit seating it goes before one that does not. Where
+/// both seat it, or no input states a default, the rules after it
+/// choose ([`ByFloor::Either`]); where neither does, the one seating the
+/// larger share of it, at its least, with what each misses said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ByFloor {
+    /// Both seat it, or nothing states one.
+    Either,
+    /// The stated fit alone seats it, or seats more of it (`short`: neither
+    /// seats it whole).
+    Stated { short: bool },
+    /// The uniform fit, as [`ByFloor::Stated`].
+    Uniform { short: bool },
+}
+
+pub(super) fn by_floor(stated: &[Floor], uniform: &[Floor]) -> ByFloor {
+    if stated.is_empty() && uniform.is_empty() {
+        return ByFloor::Either;
+    }
+    let met = |floors: &[Floor]| floors.iter().all(|f| f.seated >= f.default);
+    match (met(stated), met(uniform)) {
+        (true, true) => ByFloor::Either,
+        (true, false) => ByFloor::Stated { short: false },
+        (false, true) => ByFloor::Uniform { short: false },
+        (false, false) => {
+            // (the least share each seats, compared as fractions)
+            let least = |floors: &[Floor]| {
+                (floors.iter())
+                    .map(|f| {
+                        (
+                            u128::from(f.seated.min(f.default)),
+                            u128::from(f.default.max(1)),
+                        )
+                    })
+                    .min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))
+                    .unwrap_or((1, 1))
+            };
+            let (s, u) = (least(stated), least(uniform));
+            match (s.0 * u.1).cmp(&(u.0 * s.1)) {
+                std::cmp::Ordering::Less => ByFloor::Uniform { short: true },
+                std::cmp::Ordering::Greater => ByFloor::Stated { short: true },
+                std::cmp::Ordering::Equal => ByFloor::Either,
+            }
+        }
+    }
+}
+
+/// What a fit misses of its default size, said; `None` where it seats it.
+pub(super) fn floor_short(floors: &[Floor]) -> Option<String> {
+    let short: Vec<String> = (floors.iter())
+        .filter(|f| f.seated < f.default)
+        .map(|f| {
+            format!(
+                "`{}` seats {} voxels a lane, under the {} its default size reads ({} short)",
+                f.input,
+                f.seated,
+                f.default,
+                f.default - f.seated
+            )
+        })
+        .collect();
+    (!short.is_empty()).then(|| short.join("; "))
 }
 
 /// The largest request each reading admits end to end: each voxel input a
@@ -572,6 +683,7 @@ mod tests {
             clips: 4,
             context: 4096,
             room: 8 << 30,
+            floors: Vec::new(),
         }
     }
 
@@ -677,6 +789,90 @@ mod tests {
         }
     }
 
+    /// A fit seating its program's default size goes before one that does
+    /// not, whatever the rules after it say: flux3 on a 24 GB card, its
+    /// uniform fit a 38968-token top beside 512 rows a class (its decoder 8
+    /// latents a lane, under the 16384 of a 1024x1024 picture), lost to
+    /// nothing; a stated fit seating it is taken, and the reverse. Where
+    /// neither seats it, the larger least share; where both, or no input
+    /// states one, the rules after it.
+    #[test]
+    fn a_fit_seating_the_default_size_goes_before_one_that_does_not() {
+        use super::{ByFloor, Floor, by_floor, floor_short, floors};
+        let input = |default, rows| GuestInput {
+            name: "latents".into(),
+            rows,
+            lanes: None,
+            default,
+            grid: None,
+        };
+        // denoise (classes 0, 1) and decode (class 2), and an edit's encode
+        // stating no default
+        let inputs = [
+            input(Some(16384), None),
+            input(Some(16384), Some(RowCount::Most(262144))),
+            input(None, Some(RowCount::Most(16777216))),
+        ];
+        let classes = [
+            class(0, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
+            class(1, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
+            class(2, Some(VoxelNeed::PerLane(262144)), vec![1]),
+            class(3, Some(VoxelNeed::PerLane(16777216)), vec![2]),
+        ];
+        let at = |carries: [u64; 4]| {
+            let lanes: Vec<(usize, String, u64)> =
+                (0..4).map(|c| (c, format!("in{c}"), carries[c])).collect();
+            floors(&classes, &lanes, &inputs)
+        };
+        let uniform = at([512, 512, 8, 512]);
+        assert_eq!(
+            uniform,
+            vec![
+                Floor {
+                    input: "latents".into(),
+                    default: 16384,
+                    seated: 512
+                },
+                Floor {
+                    input: "latents".into(),
+                    default: 16384,
+                    seated: 8
+                },
+            ]
+        );
+        let stated = at([245760, 65536, 23700, 1 << 20]);
+        assert_eq!(
+            by_floor(&stated, &uniform),
+            ByFloor::Stated { short: false }
+        );
+        assert_eq!(
+            by_floor(&uniform, &stated),
+            ByFloor::Uniform { short: false }
+        );
+        assert!(floor_short(&uniform).is_some_and(|said| said.contains("16376 short")));
+        assert_eq!(floor_short(&stated), None);
+        // both seat it: the rules after it
+        assert_eq!(by_floor(&stated, &stated), ByFloor::Either);
+        // neither: the larger least share (8933 of 16384 over 8 of it)
+        let more = at([245760, 245760, 8933, 1 << 20]);
+        assert_eq!(by_floor(&more, &uniform), ByFloor::Stated { short: true });
+        assert_eq!(by_floor(&uniform, &more), ByFloor::Uniform { short: true });
+        // no input stating a default: the rules after it
+        assert_eq!(by_floor(&[], &[]), ByFloor::Either);
+        // a tiled input's floor is one tile
+        let tiled = [input(
+            Some(16384),
+            Some(RowCount::Tiled {
+                most: 262144,
+                tile: 4096,
+            }),
+        )];
+        let one = [class(0, Some(VoxelNeed::PerLane(4096)), vec![0])];
+        let seated = floors(&one, &[(0, "in0".into(), 4096)], &tiled);
+        assert_eq!(seated[0].default, 4096);
+        assert_eq!(floor_short(&seated), None);
+    }
+
     /// A load served the uniform plan states what that plan seats a lane
     /// of each input, so its driver refuses a larger request by name: a
     /// 2048² picture (16384 latents, `most(65536)`) past the 3656 rows the
@@ -690,6 +886,7 @@ mod tests {
             name: String::new(),
             rows: Some(rows),
             lanes: None,
+            default: None,
             grid: None,
         };
         let inputs = [

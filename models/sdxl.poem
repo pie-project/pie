@@ -13,7 +13,7 @@
 # own dtypes. Read from a diffusers pipeline or a bare UNet.
 
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "epsilon_sigmas", "scaled_linear_betas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER")
 load("./lib/unet.poem", "unet", "unet_grid")
@@ -33,9 +33,24 @@ def sdxl(c, kv = dtype.bf16):
     # and states no largest picture; a deployment serves past it what its
     # rows hold. Its encode reads the pixels of the picture its decode makes.
     latents = made_for((c.largest // 8) * (c.largest // 8))
+    # What its release's pipeline samples a plain request at: its
+    # `__call__`'s `num_inference_steps` and `guidance_scale` (diffusers
+    # v0.19.0 `pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py`:555-557; the release's
+    # `model_index.json` names `_diffusers_version` 0.19.0.dev0), and its
+    # size, 1024x1024: its UNet's `sample_size` of 128 a side, 8 pixels a
+    # latent (diffusers@64e6f04
+    # `pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py`:270-274,
+    # 1032-1033; the release's `unet/config.json` `sample_size`).
+    # Its timesteps spaced as its scheduler config states
+    # (`timestep_spacing`): `leading` starts the noise at unit
+    # variance (diffusers v0.19.0 `schedulers/scheduling_euler_discrete.py`:181-186,
+    # `init_noise_sigma`). Its denoiser and decode read that size's latents
+    # at least where a deployment can seat them.
+    sampling = {"steps": 50, "guidance": 5.0, "size": {"width": 1024, "height": 1024}, "timestep_spacing": c.spacing}
+    at_default = default_voxels(sampling, 8)
     betas = scaled_linear_betas(c.beta_start, c.beta_end, c.train_steps)
     s = struct(
-        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents, context = c.te1_max_pos, pair = True),
+        unet = unet(c, [c.head_dim] * len(c.channels), c.transformer_depths[-1], betas, add_embed_in = c.add_embed_in, latents = latents, context = c.te1_max_pos, pair = True, latents_default = at_default),
         te1 = clip_encoder(
             c.te1_vocab,
             c.te1_hidden,
@@ -62,7 +77,7 @@ def sdxl(c, kv = dtype.bf16):
             with_proj = True,
             readout = "split",
         ),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest)),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.vae_eps, c.vae_scale, quant = True, latents = latents, pixels = made_for(c.largest * c.largest), latents_default = at_default),
         tokenizer = CLIP_L_TOKENIZER,
         tokenizer_2 = CLIP_G_TOKENIZER,
     )
@@ -101,15 +116,8 @@ def sdxl(c, kv = dtype.bf16):
                 # request names no negative; one it names is encoded)
                 "negative": "zeros",
             },
-            # What its release's pipeline samples a plain request at: its
-            # `__call__`'s `num_inference_steps` and `guidance_scale` (diffusers
-            # v0.19.0 `pipelines/stable_diffusion_xl/pipeline_stable_diffusion_xl.py`:555-557; the release's
-            # `model_index.json` names `_diffusers_version` 0.19.0.dev0).
-            # Its timesteps spaced as its scheduler config states
-            # (`timestep_spacing`): `leading` starts the noise at unit
-            # variance (diffusers v0.19.0 `schedulers/scheduling_euler_discrete.py`:181-186,
-            # `init_noise_sigma`).
-            "sampling": {"steps": 50, "guidance": 5.0, "timestep_spacing": c.spacing},
+            # (what its release's pipeline samples a plain request at: `sampling` above)
+            "sampling": sampling,
             "conditions": [
                 {"input": "context", "blocks": [[
                     encoding("text", "tokenizer", c.te1_max_pos, output = "penultimate"),
