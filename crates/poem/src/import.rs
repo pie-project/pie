@@ -2017,6 +2017,9 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         })?,
         Encoding::Raw(_) => false,
     };
+    if split && let Some((rows, order)) = column_order(w, &expr) {
+        return groups_ordered(src, w, rows, &order);
+    }
     if transcoded || split || !blocks || !matches!(want, Encoding::Quant(_)) {
         let mut out = Vec::new();
         let mut contract = declare(src, w, expr)?;
@@ -2025,6 +2028,86 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
         return Ok(out);
     }
     reencoded_from_block(src, w, expr)
+}
+
+/// What `expr` gathers the columns of, and their order, where that is all it
+/// does to them: a bank's contracted axis read in an order of its own.
+fn column_order(w: &Weight, expr: &Expr) -> Option<(Expr, Vec<i64>)> {
+    match expr {
+        Expr::Gather { src, axis, indices } if usize::from(axis.0) + 1 == w.shape.len() => {
+            Some((src.as_ref().clone(), indices.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// `w` landing the columns `order` of `rows`, blocks whose codes and factors
+/// land apart as they are: whole groups of codes move, each with its factors.
+/// An order that cuts a group is refused by name.
+fn groups_ordered(
+    src: &ztensor::Source,
+    w: &Weight,
+    rows: Expr,
+    order: &[i64],
+) -> Result<Vec<TensorContract>, Error> {
+    const WORD: usize = 8;
+    let pairing = scaling(w);
+    let group = pairing.group_size as usize;
+    let whole = |run: &[i64]| {
+        run.len() == group
+            && run[0] % group as i64 == 0
+            && run.iter().zip(run[0]..).all(|(at, next)| *at == next)
+    };
+    if !order.chunks(group).all(whole) {
+        return Err(Error::Illegible {
+            name: w.name.clone(),
+            detail: format!(
+                "its columns are read in an order that cuts its {group}-code groups, and each \
+                 group's codes stand under one scale"
+            ),
+        });
+    }
+    let stored = Weight {
+        name: format!("{}.ordered", w.name),
+        ..w.clone()
+    };
+    let mut out: Vec<TensorContract> = (computed(src, &stored, rows)?.into_iter())
+        .map(TensorContract::internal)
+        .collect();
+    let axis = u8::try_from(w.shape.len() - 1).expect("a weight of few axes");
+    let every = |step: usize| -> Vec<i64> {
+        (order.iter().step_by(step))
+            .map(|at| at / step as i64)
+            .collect()
+    };
+    let shape = extents(w);
+    let mut words = shape.clone();
+    let mut groups = shape.clone();
+    *words.last_mut().expect("a contracted axis") /= WORD as i64;
+    *groups.last_mut().expect("a contracted axis") /= group as i64;
+    // A plane is read at another width only whole, so the words are one.
+    let turned = format!("{}.words", stored.name);
+    let u32s = Encoding::Raw(DType::U32);
+    let read = Expr::out(stored.name.clone())
+        .transmute(TensorType::new(words.clone(), u32s.clone()))
+        .gather(axis, every(WORD));
+    out.push(TensorContract::new(turned.clone(), read, words, u32s).internal());
+    let codes = Expr::out(turned).transmute(TensorType::new(shape, grouped(w)));
+    out.push(TensorContract::inferred(w.name.clone(), codes, grouped(w)));
+    let factors = |name: fn(&str) -> String, dtype: Dtype| {
+        let read = Expr::out(name(&stored.name)).gather(axis, every(group));
+        TensorContract::new(name(&w.name), read, groups.clone(), encoding(dtype))
+    };
+    match pairing.form {
+        ScaleForm::F16Gains => {
+            out.push(factors(crate::scales_name, Dtype::F16).scaling(pairing));
+        }
+        _ => {
+            out.push(factors(crate::scales_name, Dtype::Bf16).scaling(pairing));
+            out.push(factors(crate::biases_name, Dtype::Bf16).offsetting(w.name.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// Hoists `Expr::Repack` nodes into internal tensors whenever they are not
@@ -4759,6 +4842,7 @@ mod tests {
         every_joined_leg_s_input_scale_is_consulted();
         offset_binary_codes_are_read_as_affine_ones_or_widened();
         a_bank_of_two_block_formats_is_refused_by_name();
+        a_bank_s_columns_are_read_in_an_order_of_whole_groups();
         a_k_quant_lands_affine_and_what_it_rounds_is_told();
     }
 
@@ -4821,6 +4905,51 @@ mod tests {
             .map(|(i, &c)| gains[i / 32] * (f32::from(c) - 128.0))
             .collect();
         assert_eq!(floats("wide"), want);
+    }
+
+    /// Q4_K columns read 128 at a time in another order (a GGUF's tiled GDN
+    /// heads) land each group with its own factors; an order cutting a group
+    /// is refused.
+    fn a_bank_s_columns_are_read_in_an_order_of_whole_groups() {
+        use checkpoint::executor::{Execution, sink::MemorySink};
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = blocks(
+            dir.path(),
+            &[("q", [ROWS as i64, 256], QuantScheme::GgufQ4K)],
+        );
+        let metadata = checkpoint::file::read::parse_metadata(&dir.path().join("blocks.zt"))
+            .expect("the container's metadata reads");
+        let w = Weight::sym("w", [ROWS, 256], Dtype::U4g32);
+        let landed = |expr: Expr| {
+            let contract = ModelContract {
+                alignment: 64,
+                tensors: computed(&src, &w, expr)?,
+                groups: Vec::new(),
+                factors: Default::default(),
+            };
+            let target = checkpoint::plan::StorageTarget {
+                tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+                ..Default::default()
+            };
+            let plan = checkpoint::plan::compile(&metadata, &contract, target).expect("a plan");
+            let mut sink = MemorySink::default();
+            (Execution::new(&plan, dir.path()).sink(&mut sink).run()).expect("it executes");
+            Ok::<_, Error>(sink.tensors)
+        };
+        let whole = landed(Expr::src("q")).expect("the bank as it is");
+        let halves: Vec<i64> = (128..256).chain(0..128).collect();
+        let turned = landed(Expr::src("q").gather(1, halves)).expect("whole groups");
+        for name in ["w", "w.scales", "w.biases"] {
+            let row = whole[name].len() / ROWS as usize;
+            let want: Vec<u8> = (whole[name].chunks(row))
+                .flat_map(|r| [&r[row / 2..], &r[..row / 2]].concat())
+                .collect();
+            assert_eq!(turned[name], want, "{name}");
+        }
+        assert_ne!(whole["w"], turned["w"]);
+        let cut: Vec<i64> = (16..256).chain(0..16).collect();
+        let why = landed(Expr::src("q").gather(1, cut)).expect_err("a group is cut");
+        assert!(why.to_string().contains("32-code groups"), "{why}");
     }
 
     fn a_k_quant_lands_affine_and_what_it_rounds_is_told() {
