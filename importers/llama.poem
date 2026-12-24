@@ -3,7 +3,9 @@
 # MistralForCausalLM and MixtralForCausalLM safetensors. Each weight is read
 # under its canonical name, the path of its field in the model's state.
 
+load("../models/llama.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_bank", "read_weight", "told")
+load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 
 def read_hf(b, s):
     """Transformers' LlamaForCausalLM / MistralForCausalLM, under `model.`;
@@ -32,8 +34,10 @@ def read_hf(b, s):
             read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
 
 def checkpoints(b, s, m):
-    """The formats a Llama-family release is read in, onto the model `m`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    """The formats a Llama-family release is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     if hasattr(s.layers[0].mlp, "router"):
         return [
             checkpoint(
@@ -56,4 +60,5 @@ def checkpoints(b, s, m):
             recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),
+        gguf("llama", lambda b, s: read_decoder(b, s, plain, heads = [c.q_heads, c.kv_heads])),
     ]
