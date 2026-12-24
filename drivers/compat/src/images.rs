@@ -6,7 +6,8 @@
 //! base64 `data:` URL or an http(s) one ([`Reference`]). A `mask` is
 //! refused: nothing here repaints a region. Beyond the API's own fields a request
 //! may name the sampler's `seed` (0 by default; picture `i` is seeded
-//! `seed + i`), its `steps` and `guidance`, and `trace: true`, which returns
+//! `seed + i`), its `steps` and `guidance`, a `negative_prompt` (the empty
+//! one by default) the sampler guides away from, and `trace: true`, which returns
 //! what the sampler handed the host. `response_format: "url"` is refused:
 //! nothing here hosts a file.
 
@@ -24,6 +25,8 @@ pub const DEFAULT_SIZE: (u32, u32) = (1024, 1024);
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageRequest {
     pub prompt: String,
+    /// The text its pictures are guided away from, where named.
+    pub negative_prompt: Option<String>,
     pub n: u32,
     pub width: u32,
     pub height: u32,
@@ -158,8 +161,19 @@ pub fn parse(body: &Value) -> Result<ImageRequest, ApiError> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(invalid("`trace` must be a boolean", "trace")),
     };
+    let negative_prompt = match body.get("negative_prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => {
+            return Err(invalid(
+                "`negative_prompt` must be a string",
+                "negative_prompt",
+            ));
+        }
+    };
     Ok(ImageRequest {
         prompt,
+        negative_prompt,
         n,
         width,
         height,
@@ -493,6 +507,28 @@ mod tests {
             param(json!({"prompt": "x", "mask": {"image_url": "data:,"}})),
             "mask"
         );
+        assert_eq!(
+            param(json!({"prompt": "x", "negative_prompt": 1})),
+            "negative_prompt"
+        );
+    }
+
+    /// A negative prompt is read as written, spaces and all; an empty one is
+    /// as none is to the sampler, which reads the empty prompt for both.
+    #[test]
+    fn a_negative_prompt_is_read_as_written() {
+        let negative = |body: Value| parse(&body).unwrap().negative_prompt;
+        assert_eq!(negative(json!({"prompt": "x"})), None);
+        assert_eq!(
+            negative(json!({"prompt": "x", "negative_prompt": null})),
+            None
+        );
+        for text in ["", "  ", "red"] {
+            assert_eq!(
+                negative(json!({"prompt": "x", "negative_prompt": text})),
+                Some(text.to_string())
+            );
+        }
     }
 
     #[test]

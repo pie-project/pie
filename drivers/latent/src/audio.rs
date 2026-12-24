@@ -203,9 +203,15 @@ pub async fn generate(
 
     // The prompt's text rows, and its negative's under guidance.
     let pipe = Pipeline::new();
+    let negative = crate::negative(
+        req.negative_prompt.as_deref(),
+        space.guidance,
+        guidance,
+        cfg,
+    )?;
     let mut texts = vec![req.prompt.as_str()];
     if cfg {
-        texts.push(req.negative_prompt.as_deref().unwrap_or(""));
+        texts.push(negative);
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
     let denoised = sampler::denoise(

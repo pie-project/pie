@@ -51,8 +51,9 @@ pub struct LatentSpace {
     /// them, the latents every row of their group (`context = "causal"`);
     /// else every row attends its group.
     pub causal_context: bool,
-    /// What the denoiser reads unconditioned under guidance is zeros where
-    /// a prompt's inputs go (`negative = "zeros"`), not the empty prompt's.
+    /// What the denoiser reads unconditioned under guidance, where a request
+    /// names no negative, is zeros where a prompt's inputs go (`negative =
+    /// "zeros"`), not the empty prompt's; a negative named is its text's.
     pub zero_negative: bool,
     /// How the denoiser is guided (`guidance`).
     pub guidance: Guidance,
