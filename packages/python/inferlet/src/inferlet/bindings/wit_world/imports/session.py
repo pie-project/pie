@@ -109,7 +109,7 @@ def give(name: str, h: Handle) -> None:
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
     """
     raise NotImplementedError
-def send_frames(f: frames.Frames, format: frames.ImageFormat, name: str) -> None:
+def send_frames(f: frames.Frames, format: frames.ImageFormat, sound: Optional[frames.Pcm], name: str) -> None:
     """
     Encodes `f` and streams the bytes to the client under `name`, WITHOUT
     the encoded file ever entering WASM linear memory.
@@ -119,6 +119,8 @@ def send_frames(f: frames.Frames, format: frames.ImageFormat, name: str) -> None
     the same file having first copied every byte of it into the guest's
     heap. A 121-frame clip is tens of megabytes; a guest that only wants
     the client to have it should never hold it.
+    
+    `sound` is the clip's sound track, as `frames.encode` takes it.
     
     `name` is a suggested file name, carried beside the bytes to the
     client (`pie run -o DIR` writes it there under this name). It is a

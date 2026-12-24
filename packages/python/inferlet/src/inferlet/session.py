@@ -55,12 +55,17 @@ def send_file(data: bytes, name: str | None = None) -> None:
 
 
 def send_frames(
-    frames: Frames, format: ImageFormat = ImageFormat.PNG, name: str = "picture.png"
+    frames: Frames,
+    format: ImageFormat = ImageFormat.PNG,
+    name: str = "picture.png",
+    sound: Pcm | None = None,
 ) -> None:
     """Send pictures to the client, encoded on the host: the bytes never pass
-    through the inferlet's memory."""
+    through the inferlet's memory. ``sound`` is the clip's sound track, which
+    only an mp4 carries."""
     try:
-        _session.send_frames(frames.handle, format, name)
+        inner = sound.handle if sound is not None else None
+        _session.send_frames(frames.handle, format, inner, name)
     except _WitErr as e:
         raise FramesError(f"send_frames: {e.value}") from None
 
