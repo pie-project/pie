@@ -1232,7 +1232,8 @@ pub fn reflect_refusal(
             if !pad_mode.contains(&PadMode::Reflect) {
                 return None;
             }
-            let read = boxed(*grid)?;
+            // A box with no voxels has nothing to read, mirrored or not.
+            let read = boxed(*grid).filter(|read| !read.contains(&0))?;
             let why = PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, read)?;
             let side = |e: [u32; 3]| format!("{}x{}x{}", e[0], e[1], e[2]);
             Some(if read == extent {

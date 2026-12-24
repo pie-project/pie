@@ -662,6 +662,20 @@ pub(crate) fn check_grid_rules(
 ) -> Result<()> {
     use poem_ir::{Conv, Operation};
 
+    // A side reflected as wide as its axis, where a conv reads the clip, has
+    // no voxels to mirror ([`poem_exec::feeds::reflect_refusal`]).
+    for (k, clip) in fire_grid.as_chunks::<4>().0.iter().enumerate() {
+        let class = clip_classes
+            .get(k)
+            .map_or(usize::MAX, |&class| class as usize);
+        let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
+        if let Some(why) = poem_exec::feeds::reflect_refusal(trace, classes, class, extent) {
+            return Err(Fault::Program {
+                at: "voxel grid",
+                why,
+            });
+        }
+    }
     for (at, node) in trace.nodes.iter().enumerate() {
         let meets = |clip: usize| {
             clip_classes
@@ -699,40 +713,6 @@ pub(crate) fn check_grid_rules(
                             extent[2],
                             tiling.row_scale(),
                         ),
-                    });
-                }
-            }
-            continue;
-        }
-        // A side reflected as wide as its axis has no voxels to mirror
-        // ([`poem_ir::PadMode::refusal`]).
-        if let Operation::Conv(Conv::Conv3d {
-            grid,
-            pad,
-            pad_back,
-            causal_t,
-            pad_mode,
-            ..
-        }) = &node.op
-            && pad_mode.contains(&poem_ir::PadMode::Reflect)
-        {
-            let Some(table) = host_grid(trace, makers, fire_grid, *grid) else {
-                continue;
-            };
-            for (_, clip) in table
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| meets(*k))
-            {
-                let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
-                if let Some(why) =
-                    poem_ir::PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, extent)
-                {
-                    return Err(Fault::Program {
-                        at: "voxel grid",
-                        why: format!("a {}x{}x{} clip: {why}", extent[0], extent[1], extent[2]),
                     });
                 }
             }
