@@ -767,10 +767,14 @@ impl Session {
     /// `lane` ([`super::launch::Prepared::covers`]).
     #[must_use]
     pub fn covers(&self, name: &str, lane: u32) -> bool {
-        self.sets[0]
-            .iter()
-            .flatten()
-            .any(|prepared| prepared.covers(name, lane))
+        self.row_a_lane(name)
+            && (self.sets[0].iter().flatten()).any(|prepared| prepared.covers(name, lane))
+    }
+
+    /// Whether the program's rows of output `name` may be a row a lane: it
+    /// reads the output at lane 0 alone.
+    fn row_a_lane(&self, name: &str) -> bool {
+        !(self.sets[0].iter().flatten()).any(|prepared| prepared.reads_apart(name))
     }
 
     /// Why a stage of this instance reads rows past what its lanes' seats
@@ -811,6 +815,7 @@ impl Session {
         rows_held: u32,
     ) -> Result<()> {
         let mut read = false;
+        let row_a_lane = self.row_a_lane(name);
         // Every set but one a pass in flight reads: rebinding an airborne
         // set's output would move the plane its epilogue, still to run on
         // the device, reads (the address table is device memory), and a
@@ -823,11 +828,12 @@ impl Session {
             for prepared in prepared.iter_mut().flatten() {
                 if flying {
                     // Whether the stage reads it, without writing.
-                    read |= set == 0 && prepared.reads_output(name, lane);
+                    read |= set == 0 && prepared.reads_output(name, lane, row_a_lane);
                     continue;
                 }
-                let here = prepared
-                    .bind_output(name, lane, base, offset, dtype, width, stride, rows_held)?;
+                let here = prepared.bind_output(
+                    name, lane, base, offset, dtype, width, stride, rows_held, row_a_lane,
+                )?;
                 if set == 0 {
                     read |= here;
                 }

@@ -1573,7 +1573,7 @@ impl Prepared {
     /// Whether this stage reads output `name` at `lane` (what
     /// [`Self::bind_output`] would bind), without binding it.
     #[must_use]
-    pub fn reads_output(&self, name: &str, lane: u32) -> bool {
+    pub fn reads_output(&self, name: &str, lane: u32, row_a_lane: bool) -> bool {
         let Some(named) = self.names.iter().position(|named| named == name) else {
             return false;
         };
@@ -1581,7 +1581,8 @@ impl Prepared {
         match self.reads.get(slot).copied().flatten() {
             Some(_) => true,
             None => {
-                self.reads.get(named).copied().flatten().is_some()
+                row_a_lane
+                    && self.reads.get(named).copied().flatten().is_some()
                     && (lane > 0 && lane < self.read_rows[named])
             }
         }
@@ -1598,6 +1599,7 @@ impl Prepared {
         width: u32,
         stride: u32,
         rows_held: u32,
+        row_a_lane: bool,
     ) -> Result<bool> {
         let Some(named) = self.names.iter().position(|named| named == name) else {
             return Ok(false);
@@ -1606,7 +1608,9 @@ impl Prepared {
         let (read, first) = match self.reads.get(slot).copied().flatten() {
             Some(read) => (read, slot),
             None => match self.reads.get(named).copied().flatten() {
-                Some(read) if lane > 0 && lane < self.read_rows[named] => (read, named),
+                Some(read) if row_a_lane && lane > 0 && lane < self.read_rows[named] => {
+                    (read, named)
+                }
                 _ => return Ok(false),
             },
         };
@@ -1657,6 +1661,17 @@ impl Prepared {
         self.seat_rows(first)?;
         self.regroup()?;
         Ok(true)
+    }
+
+    /// Whether this stage reads output `name` at a lane past 0: its lanes'
+    /// own rows, so that no lane's is a row of another's read.
+    #[must_use]
+    pub fn reads_apart(&self, name: &str) -> bool {
+        let Some(named) = self.names.iter().position(|named| named == name) else {
+            return false;
+        };
+        let lanes = self.reads.iter().skip(named);
+        (lanes.step_by(self.output_slots.max(1) as usize).skip(1)).any(Option::is_some)
     }
 
     /// Whether this stage's lane-0 read of output `name` covers the row of

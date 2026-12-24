@@ -297,7 +297,9 @@ pub(crate) fn set_first_symbolic(ty: &mut SymbolicType, extent: SymbolicExtent) 
 }
 
 /// A float output whose rows are the readout rows reads as many rows as the
-/// pass samples.
+/// pass samples, where that is one number for every such read of the
+/// program: read at lane 0 alone (its own rows, or a row a lane), or stating
+/// as many. Of several lanes' own rows each read keeps the count it states.
 pub(crate) fn symbolic_output_type(
     bound: &BoundTrace,
     index: u16,
@@ -305,13 +307,32 @@ pub(crate) fn symbolic_output_type(
     value_type: ValueType,
 ) -> SymbolicType {
     let mut ty = SymbolicType::static_type(value_type);
-    let readout = bound
-        .output(&bound.container.names, index, lane)
-        .is_some_and(|decl| decl.readout && decl.dtype == Dtype::F32);
-    if readout && ty.rank() >= 2 {
+    if !is_plane(bound, index, lane, value_type.shape) {
+        return ty;
+    }
+    let ops = (bound.container.stages.iter()).flat_map(|stage| stage.ops.iter());
+    let lane_0_alone = || {
+        ops.clone().all(|op| match op {
+            Op::Output {
+                index, lane, shape, ..
+            } => *lane == 0 || !is_plane(bound, *index, *lane, *shape),
+            _ => true,
+        })
+    };
+    if bound.container.sampled_rows() == value_type.shape.dims().first().copied() || lane_0_alone()
+    {
         ty.dims[0] = Dimension::Symbolic(SymbolicExtent::SampledRows);
     }
     ty
+}
+
+/// Whether lane `lane`'s output `index`, read as `shape`, is a float output
+/// of readout rows.
+fn is_plane(bound: &BoundTrace, index: u16, lane: u32, shape: Shape) -> bool {
+    shape.dims().len() >= 2
+        && bound
+            .output(&bound.container.names, index, lane)
+            .is_some_and(|decl| decl.readout && decl.dtype == Dtype::F32)
 }
 
 /// Whether `ty` is a float output's plane of readout rows.

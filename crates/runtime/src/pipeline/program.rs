@@ -465,39 +465,7 @@ fn price(c: &TraceContainer) -> Result<Pricing, RegisterError> {
             .checked_add(bytes)
             .ok_or(RegisterError::Overflow("the program's channel bytes"))?;
     }
-    let numel = |shape: eta_ir::types::Shape| {
-        u32::try_from(shape.numel()).map_err(|_| RegisterError::Overflow("a port's length"))
-    };
-    let port_len = |port| -> Result<Option<u32>, RegisterError> {
-        let Some(binding) = c.ports.iter().find(|p| p.port == port) else {
-            return Ok(None);
-        };
-        match &binding.source {
-            container::PortSource::Const { shape, .. } => numel(*shape).map(Some),
-            container::PortSource::Channel(channel) => c
-                .channels
-                .get(*channel as usize)
-                .map(|decl| numel(decl.shape))
-                .transpose(),
-        }
-    };
-    let output_rows = || {
-        c.stages
-            .iter()
-            .flat_map(|stage| stage.ops.iter())
-            .filter_map(|op| match op {
-                Op::Output { shape, .. } => shape.dims().first().copied(),
-                _ => None,
-            })
-            .max()
-    };
-    let rows = match port_len(eta_ir::registry::Port::Readout)? {
-        Some(readout) => readout.max(1),
-        None => match port_len(eta_ir::registry::Port::EmbedIndptr)? {
-            Some(indptr) => indptr.saturating_sub(1).max(1),
-            None => output_rows().unwrap_or(1),
-        },
-    };
+    let rows = (c.sampled_rows()).ok_or(RegisterError::Overflow("a port's length"))?;
     Ok(Pricing {
         channel_bytes,
         num_channels: c.channels.len(),
