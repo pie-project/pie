@@ -929,11 +929,23 @@ impl Run<'_> {
                 )
             }
             Gather::SegmentPool { x, csr, pooling, y } => {
+                // The bounds name the fire's rows (a selection's packing
+                // starts at its first), whichever window pools them.
+                let wide_x = self.lane_shaped(*x) || self.indexed_fire_wide(*x);
+                let x_rows = if wide_x {
+                    self.fire_wide(*x).rows
+                } else {
+                    self.tensor(*x).rows
+                };
                 if self.try_gather_primitive(
                     "gather.segment_pool",
                     vec![Some(*x), Some(*csr)],
                     vec![Some(*y)],
-                    vec![poem_ir::BoundAttr::U32(pooling.code())],
+                    vec![
+                        poem_ir::BoundAttr::U32(pooling.code()),
+                        poem_ir::BoundAttr::Bool(wide_x),
+                        poem_ir::BoundAttr::U32(x_rows),
+                    ],
                     crate::plugins::PrimitiveMeta {
                         unwindowed: true,
                         ..Default::default()
