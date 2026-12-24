@@ -238,6 +238,14 @@ fn request_inner(
             ?checkpoint,
             "serving its program"
         );
+        for stream in unsounded_streams_of(&served.meta()) {
+            tracing::warn!(
+                deployment = served.name,
+                stream,
+                "it denoises this stream beside its clip and states no `latent.sound` decoding \
+                 it: its clips are served silent"
+            );
+        }
         let trace = if lower {
             served.try_trace(platform)
         } else {
@@ -275,9 +283,36 @@ fn draft_depth_of(meta: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// The streams a program's `meta` (JSON) denoises beside its clip
+/// (`latent.stream_rates`) that no decode it states reads out as the
+/// clip's sound (`latent.sound.stream`): their samples are dropped.
+fn unsounded_streams_of(meta: &str) -> Vec<String> {
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(meta) else {
+        return Vec::new();
+    };
+    let sounded = meta.pointer("/latent/sound/stream").and_then(|s| s.as_str());
+    (meta.pointer("/latent/stream_rates").and_then(|r| r.as_object()))
+        .into_iter()
+        .flatten()
+        .map(|(stream, _)| stream)
+        .filter(|stream| Some(stream.as_str()) != sounded)
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_denoised_beside_a_clip_and_decoded_by_nothing_is_named() {
+        let silent = r#"{"latent": {"stream_rates": {"audio": 25}}}"#;
+        assert_eq!(unsounded_streams_of(silent), ["audio"]);
+        let sounded = r#"{"latent": {"stream_rates": {"audio": 25}, "sound": {"stream": "audio"}}}"#;
+        assert!(unsounded_streams_of(sounded).is_empty());
+        assert!(unsounded_streams_of(r#"{"latent": {"channels": 16}}"#).is_empty());
+        assert!(unsounded_streams_of("not json").is_empty());
+    }
 
     #[test]
     fn a_drafting_lane_carries_the_depth_the_program_s_meta_states() {
