@@ -217,7 +217,7 @@ fn a_younger_process_is_not_admitted_while_an_older_one_is_preempted() {
         planner.register(pid);
     }
     planner.with_inner(|inner| inner.procs.get_mut(&evicted).unwrap().state = Residency::Evicted);
-    let mut admit = Box::pin(planner.admit(younger));
+    let mut admit = std::pin::pin!(planner.admit(younger));
     assert!(admit.as_mut().now_or_never().is_none());
 
     planner.with_inner(|inner| {
@@ -652,7 +652,7 @@ async fn an_eviction_waits_for_a_fold_the_device_counts() {
         planner.register(pid);
         planner.note_admitted(pid);
 
-        let mut evicting = Box::pin(super::exec::evict(planner.clone(), pid));
+        let mut evicting = std::pin::pin!(super::exec::evict(planner.clone(), pid));
         let asked = evicting.as_mut().now_or_never().is_some();
         assert_eq!(
             asked, !device_counted,
@@ -3346,7 +3346,7 @@ async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
             },
         );
     });
-    let mut evicting = Box::pin(super::exec::evict(planner.clone(), pid));
+    let mut evicting = std::pin::pin!(super::exec::evict(planner.clone(), pid));
     assert!(
         evicting.as_mut().now_or_never().is_none(),
         "the eviction waits for its fire to land"

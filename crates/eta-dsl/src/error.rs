@@ -60,35 +60,6 @@ fn crate_relative(file: &'static str) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod span_tests {
-    /// A caller's file is named from its crate on, however it was built.
-    #[test]
-    fn a_span_names_its_file_from_its_crate_on() {
-        for (built, named) in [
-            (
-                "/Users/someone/work/pie/crates/inferlet/src/step/mod.rs",
-                "inferlet/src/step/mod.rs",
-            ),
-            (
-                "/pie/crates/inferlet/src/step/mod.rs",
-                "inferlet/src/step/mod.rs",
-            ),
-            ("crates/eta-dsl/src/channel.rs", "eta-dsl/src/channel.rs"),
-            ("src/lib.rs", "src/lib.rs"),
-            (
-                "C:\\w\\pie\\drivers\\latent\\src\\lib.rs",
-                "latent\\src\\lib.rs",
-            ),
-            ("/home/u/.cargo/registry/x-1.0/build.rs", "build.rs"),
-        ] {
-            assert_eq!(super::crate_relative(built), named, "{built}");
-        }
-        let here = super::Span::here();
-        assert_eq!(here.file, "eta-dsl/src/error.rs");
-    }
-}
-
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}:{}", self.file, self.line, self.col)
@@ -194,3 +165,32 @@ impl fmt::Display for TraceErrors {
 
 #[cfg(feature = "std")]
 impl std::error::Error for TraceErrors {}
+
+#[cfg(test)]
+mod span_tests {
+    /// A caller's file is named from its crate on, however it was built.
+    #[test]
+    fn a_span_names_its_file_from_its_crate_on() {
+        for (built, named) in [
+            (
+                "/Users/someone/work/pie/crates/inferlet/src/step/mod.rs",
+                "inferlet/src/step/mod.rs",
+            ),
+            (
+                "/pie/crates/inferlet/src/step/mod.rs",
+                "inferlet/src/step/mod.rs",
+            ),
+            ("crates/eta-dsl/src/channel.rs", "eta-dsl/src/channel.rs"),
+            ("src/lib.rs", "src/lib.rs"),
+            (
+                "C:\\w\\pie\\drivers\\latent\\src\\lib.rs",
+                "latent\\src\\lib.rs",
+            ),
+            ("/home/u/.cargo/registry/x-1.0/build.rs", "build.rs"),
+        ] {
+            assert_eq!(super::crate_relative(built), named, "{built}");
+        }
+        let here = super::Span::here();
+        assert_eq!(here.file, "eta-dsl/src/error.rs");
+    }
+}

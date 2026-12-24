@@ -1509,202 +1509,6 @@ pub fn mamba2_chunked(
     m.norm(ctx, y)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const STAGED: GdnScan = GdnScan::Staged { min_rows: 32 };
-
-    const D27B: Delta = Delta {
-        k_heads: 16,
-        v_heads: 48,
-        k_dim: 128,
-        v_dim: 128,
-    };
-
-    #[test]
-    fn ssm_every_case() {
-        the_three_scans_share_one_geometry();
-        a_shape_the_stamp_does_not_name_falls_back();
-        assert!(gdn_staged_launch_at(&D27B, 4, 127, STAGED).is_none());
-        assert_eq!(
-            gdn_staged_launch_at(&D27B, 4, 128, STAGED),
-            Some(Grid::of([8, 64, 4 * 48], [8, 16, 1]))
-        );
-        assert!(gdn_staged_launch_at(&D27B, 4, 2048, GdnScan::Simd { rows: 4 }).is_none());
-        assert!(gdn_staged_launch_at(&D27B, 0, 0, STAGED).is_none());
-        assert!(gdn_staged_launch_at(&Delta { v_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
-        assert!(gdn_staged_launch_at(&Delta { k_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
-        the_chunked_scan_gives_each_threadgroup_a_core();
-        the_measured_costs_pick_the_form_by_its_chunks();
-        every_prompt_scan_a_fire_names_is_built_at_load();
-    }
-
-    /// The fewest simdgroups (8 value columns each) whose threadgroups, a
-    /// request's head each, all fit the cores: the M5 Max's 40 cores take
-    /// the 4B's 32 heads at 16 simdgroups (32 threadgroups) and the 0.8B's
-    /// 16 at 8 (32), the fastest of the five there; past the cores, a
-    /// threadgroup a head.
-    fn the_chunked_scan_gives_each_threadgroup_a_core() {
-        let simdgroups = |v_heads: u32, requests: u32, cores: Option<u32>| {
-            let shape = Delta {
-                k_heads: 16,
-                v_heads,
-                ..D27B
-            };
-            let (entry, _, grid) = gdn_chunk_launch_at(&shape, requests, cores).expect("a launch");
-            assert_eq!(
-                grid,
-                Grid::of([32, 16, v_heads * requests], [32, grid.group[1], 1])
-            );
-            (grid.group[1], entry)
-        };
-        assert_eq!(
-            simdgroups(32, 1, Some(40)),
-            (16, "gated_delta_chunk_bfloat16_s16")
-        );
-        assert_eq!(
-            simdgroups(16, 1, Some(40)),
-            (8, "gated_delta_chunk_bfloat16_s8")
-        );
-        assert_eq!(simdgroups(16, 1, Some(256)).0, 1);
-        assert_eq!(simdgroups(16, 4, Some(40)).0, 16);
-        assert_eq!(simdgroups(16, 1, None).0, 16);
-        assert!(gdn_chunk_launch_at(&Delta { v_dim: 64, ..D27B }, 1, Some(40)).is_none());
-        assert!(gdn_chunk_launch_at(&Delta { k_heads: 5, ..D27B }, 1, Some(40)).is_none());
-        assert!(gdn_chunk_launch_at(&D27B, 0, Some(40)).is_none());
-    }
-
-    /// The measured lines, the M5 Max's at the 0.8B's heads (ms): the
-    /// sequential scan 0.0042 + 0.00047 a row, the chunked 0.0022 + 0.0128
-    /// a chunk. A chunk's cost is paid whole, so the pick turns at each
-    /// chunk, not at one row count: 20 rows sequential, 32 chunked, 40
-    /// sequential again (two chunks), 64 chunked.
-    fn the_measured_costs_pick_the_form_by_its_chunks() {
-        use crate::kernels_metal::tuning::{GdnCosts, GdnPrompt};
-        let costs = GdnCosts {
-            sequential: (0.0042, 0.00047),
-            chunked: (0.0022, 0.0128),
-        };
-        let picks: Vec<bool> = [8, 20, 32, 40, 64, 4096]
-            .into_iter()
-            .map(|rows| costs.chunked_wins(rows, GDN_CHUNK_ROWS))
-            .collect();
-        assert_eq!(picks, [false, false, true, false, true, true]);
-        let shape = (16, 16, 128, 128);
-        let tuning = crate::chip::tuning("[kernel]\ngdn.prompt = \"measured\"", false);
-        assert_eq!(tuning.gdn_prompt(), GdnPrompt::Measured);
-        assert!(
-            !tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS),
-            "unmeasured: sequential"
-        );
-        tuning.set_gdn_costs(shape, costs);
-        assert!(tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS));
-        assert!(!tuning.gdn_chunked(shape, 40, GDN_CHUNK_ROWS));
-        assert!(
-            !tuning
-                .clone()
-                .with_gdn_prompt(GdnPrompt::Sequential)
-                .gdn_chunked(shape, 4096, 32)
-        );
-        assert!(
-            tuning
-                .with_gdn_prompt(GdnPrompt::Chunked)
-                .gdn_chunked(shape, 1, 32)
-        );
-        assert_eq!(GdnCosts::line((1.0, 3.0), (3.0, 7.0)), (1.0, 2.0));
-    }
-
-    /// Every prompt scan a fire can name, at any requests and rows a
-    /// request, is one a recurrent load builds before ready
-    /// ([`prompt_pipelines`]): a load's walk fires one request a rung, so a
-    /// c8 prompt at 20 rows a request named the staged scan its walk never
-    /// built (chunked at 80 rows of one request) and was refused.
-    fn every_prompt_scan_a_fire_names_is_built_at_load() {
-        use crate::kernels_metal::tuning::GdnCosts;
-        let tuning = crate::chip::tuning(
-            "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"measured\"",
-            false,
-        );
-        let built: Vec<&str> = prompt_pipelines(&tuning)
-            .iter()
-            .map(|fire| fire.entrypoint)
-            .collect();
-        for v_heads in [16, 32, 48] {
-            let shape = Delta {
-                k_heads: 16,
-                v_heads,
-                k_dim: 128,
-                v_dim: 128,
-            };
-            tuning.set_gdn_costs(
-                (16, v_heads, 128, 128),
-                GdnCosts {
-                    sequential: (0.0042, 0.00047),
-                    chunked: (0.0022, 0.0128),
-                },
-            );
-            for requests in 1..=64 {
-                for cores in [None, Some(8), Some(40), Some(256), Some(4096)] {
-                    let (entry, _, _) = gdn_chunk_launch_at(&shape, requests, cores)
-                        .expect("the chunked scan runs");
-                    assert!(built.contains(&entry), "`{entry}` is never built");
-                }
-                for per in 1..=160 {
-                    let rows = per * requests;
-                    if gdn_chunk_taken(&tuning, &shape, rows, requests).is_none()
-                        && gdn_staged_launch_at(&shape, requests, rows, tuning.gdn_scan()).is_some()
-                    {
-                        assert!(
-                            built.contains(&GDN_STAGED_ENTRY.0),
-                            "the staged scan is never built"
-                        );
-                    }
-                }
-            }
-        }
-        let sequential = crate::chip::tuning("[kernel]\ngdn.prompt = \"sequential\"", false);
-        assert!(prompt_pipelines(&sequential).is_empty());
-    }
-
-    fn the_three_scans_share_one_geometry() {
-        let plain = gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_point).expect("stamped");
-        let step = gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_step_point).expect("stamped");
-        let committed =
-            gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_committed_point).expect("stamped");
-        assert_eq!(plain.0, "gated_delta_scan_bfloat16_l_32_v_4_p_4");
-        assert_eq!(step.0, "gated_delta_scan_step_bfloat16_l_32_v_4_p_4");
-        assert_eq!(
-            committed.0,
-            "gated_delta_scan_committed_bfloat16_l_32_v_4_p_4"
-        );
-        assert!(committed.1.starts_with("PIE_STAMP_gdn_scan_committed("));
-        assert_eq!(plain.2, step.2);
-        assert_eq!(plain.2, committed.2);
-        assert_eq!(plain.2, Grid::of([32, 32, 3 * 48], [32, 4, 1]));
-        let packed = gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_point).expect("packed");
-        let packed_step =
-            gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_step_point).expect("packed");
-        let packed_commit =
-            gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_committed_point).expect("packed");
-        assert_eq!(packed.0, "gated_delta_scan_bfloat16_l_8_v_2_p_16");
-        assert_eq!(packed.2, Grid::of([8, 64, 3 * 48], [8, 16, 1]));
-        assert_eq!(packed.2, packed_step.2);
-        assert_eq!(packed.2, packed_commit.2);
-        assert!(gdn_scan_launch_at(&D27B, 3, (8, 4), gdn_scan_point).is_none());
-        assert!(gdn_scan_launch_at(&D27B, 3, (0, 2), gdn_scan_point).is_none());
-    }
-
-    fn a_shape_the_stamp_does_not_name_falls_back() {
-        let odd = Delta { k_dim: 100, ..D27B };
-        assert!(gdn_scan_launch_at(&odd, 1, (32, 4), gdn_scan_point).is_none());
-        let deep = Delta { k_dim: 512, ..D27B };
-        assert!(gdn_scan_launch_at(&deep, 1, (32, 4), gdn_scan_point).is_none());
-        let ragged = Delta { v_dim: 66, ..D27B };
-        assert!(gdn_scan_launch_at(&ragged, 1, (32, 4), gdn_scan_point).is_none());
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Committed {
     pub replay: Tensor,
@@ -2970,4 +2774,200 @@ pub fn causal_conv1d_verify(
             committed.ext_replay.arg(),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAGED: GdnScan = GdnScan::Staged { min_rows: 32 };
+
+    const D27B: Delta = Delta {
+        k_heads: 16,
+        v_heads: 48,
+        k_dim: 128,
+        v_dim: 128,
+    };
+
+    #[test]
+    fn ssm_every_case() {
+        the_three_scans_share_one_geometry();
+        a_shape_the_stamp_does_not_name_falls_back();
+        assert!(gdn_staged_launch_at(&D27B, 4, 127, STAGED).is_none());
+        assert_eq!(
+            gdn_staged_launch_at(&D27B, 4, 128, STAGED),
+            Some(Grid::of([8, 64, 4 * 48], [8, 16, 1]))
+        );
+        assert!(gdn_staged_launch_at(&D27B, 4, 2048, GdnScan::Simd { rows: 4 }).is_none());
+        assert!(gdn_staged_launch_at(&D27B, 0, 0, STAGED).is_none());
+        assert!(gdn_staged_launch_at(&Delta { v_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
+        assert!(gdn_staged_launch_at(&Delta { k_dim: 64, ..D27B }, 4, 2048, STAGED).is_none());
+        the_chunked_scan_gives_each_threadgroup_a_core();
+        the_measured_costs_pick_the_form_by_its_chunks();
+        every_prompt_scan_a_fire_names_is_built_at_load();
+    }
+
+    /// The fewest simdgroups (8 value columns each) whose threadgroups, a
+    /// request's head each, all fit the cores: the M5 Max's 40 cores take
+    /// the 4B's 32 heads at 16 simdgroups (32 threadgroups) and the 0.8B's
+    /// 16 at 8 (32), the fastest of the five there; past the cores, a
+    /// threadgroup a head.
+    fn the_chunked_scan_gives_each_threadgroup_a_core() {
+        let simdgroups = |v_heads: u32, requests: u32, cores: Option<u32>| {
+            let shape = Delta {
+                k_heads: 16,
+                v_heads,
+                ..D27B
+            };
+            let (entry, _, grid) = gdn_chunk_launch_at(&shape, requests, cores).expect("a launch");
+            assert_eq!(
+                grid,
+                Grid::of([32, 16, v_heads * requests], [32, grid.group[1], 1])
+            );
+            (grid.group[1], entry)
+        };
+        assert_eq!(
+            simdgroups(32, 1, Some(40)),
+            (16, "gated_delta_chunk_bfloat16_s16")
+        );
+        assert_eq!(
+            simdgroups(16, 1, Some(40)),
+            (8, "gated_delta_chunk_bfloat16_s8")
+        );
+        assert_eq!(simdgroups(16, 1, Some(256)).0, 1);
+        assert_eq!(simdgroups(16, 4, Some(40)).0, 16);
+        assert_eq!(simdgroups(16, 1, None).0, 16);
+        assert!(gdn_chunk_launch_at(&Delta { v_dim: 64, ..D27B }, 1, Some(40)).is_none());
+        assert!(gdn_chunk_launch_at(&Delta { k_heads: 5, ..D27B }, 1, Some(40)).is_none());
+        assert!(gdn_chunk_launch_at(&D27B, 0, Some(40)).is_none());
+    }
+
+    /// The measured lines, the M5 Max's at the 0.8B's heads (ms): the
+    /// sequential scan 0.0042 + 0.00047 a row, the chunked 0.0022 + 0.0128
+    /// a chunk. A chunk's cost is paid whole, so the pick turns at each
+    /// chunk, not at one row count: 20 rows sequential, 32 chunked, 40
+    /// sequential again (two chunks), 64 chunked.
+    fn the_measured_costs_pick_the_form_by_its_chunks() {
+        use crate::kernels_metal::tuning::{GdnCosts, GdnPrompt};
+        let costs = GdnCosts {
+            sequential: (0.0042, 0.00047),
+            chunked: (0.0022, 0.0128),
+        };
+        let picks: Vec<bool> = [8, 20, 32, 40, 64, 4096]
+            .into_iter()
+            .map(|rows| costs.chunked_wins(rows, GDN_CHUNK_ROWS))
+            .collect();
+        assert_eq!(picks, [false, false, true, false, true, true]);
+        let shape = (16, 16, 128, 128);
+        let tuning = crate::chip::tuning("[kernel]\ngdn.prompt = \"measured\"", false);
+        assert_eq!(tuning.gdn_prompt(), GdnPrompt::Measured);
+        assert!(
+            !tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS),
+            "unmeasured: sequential"
+        );
+        tuning.set_gdn_costs(shape, costs);
+        assert!(tuning.gdn_chunked(shape, 4096, GDN_CHUNK_ROWS));
+        assert!(!tuning.gdn_chunked(shape, 40, GDN_CHUNK_ROWS));
+        assert!(
+            !tuning
+                .clone()
+                .with_gdn_prompt(GdnPrompt::Sequential)
+                .gdn_chunked(shape, 4096, 32)
+        );
+        assert!(
+            tuning
+                .with_gdn_prompt(GdnPrompt::Chunked)
+                .gdn_chunked(shape, 1, 32)
+        );
+        assert_eq!(GdnCosts::line((1.0, 3.0), (3.0, 7.0)), (1.0, 2.0));
+    }
+
+    /// Every prompt scan a fire can name, at any requests and rows a
+    /// request, is one a recurrent load builds before ready
+    /// ([`prompt_pipelines`]): a load's walk fires one request a rung, so a
+    /// c8 prompt at 20 rows a request named the staged scan its walk never
+    /// built (chunked at 80 rows of one request) and was refused.
+    fn every_prompt_scan_a_fire_names_is_built_at_load() {
+        use crate::kernels_metal::tuning::GdnCosts;
+        let tuning = crate::chip::tuning(
+            "[kernel]\ngdn.scan = \"staged\"\ngdn.prompt = \"measured\"",
+            false,
+        );
+        let built: Vec<&str> = prompt_pipelines(&tuning)
+            .iter()
+            .map(|fire| fire.entrypoint)
+            .collect();
+        for v_heads in [16, 32, 48] {
+            let shape = Delta {
+                k_heads: 16,
+                v_heads,
+                k_dim: 128,
+                v_dim: 128,
+            };
+            tuning.set_gdn_costs(
+                (16, v_heads, 128, 128),
+                GdnCosts {
+                    sequential: (0.0042, 0.00047),
+                    chunked: (0.0022, 0.0128),
+                },
+            );
+            for requests in 1..=64 {
+                for cores in [None, Some(8), Some(40), Some(256), Some(4096)] {
+                    let (entry, _, _) = gdn_chunk_launch_at(&shape, requests, cores)
+                        .expect("the chunked scan runs");
+                    assert!(built.contains(&entry), "`{entry}` is never built");
+                }
+                for per in 1..=160 {
+                    let rows = per * requests;
+                    if gdn_chunk_taken(&tuning, &shape, rows, requests).is_none()
+                        && gdn_staged_launch_at(&shape, requests, rows, tuning.gdn_scan()).is_some()
+                    {
+                        assert!(
+                            built.contains(&GDN_STAGED_ENTRY.0),
+                            "the staged scan is never built"
+                        );
+                    }
+                }
+            }
+        }
+        let sequential = crate::chip::tuning("[kernel]\ngdn.prompt = \"sequential\"", false);
+        assert!(prompt_pipelines(&sequential).is_empty());
+    }
+
+    fn the_three_scans_share_one_geometry() {
+        let plain = gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_point).expect("stamped");
+        let step = gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_step_point).expect("stamped");
+        let committed =
+            gdn_scan_launch_at(&D27B, 3, (32, 4), gdn_scan_committed_point).expect("stamped");
+        assert_eq!(plain.0, "gated_delta_scan_bfloat16_l_32_v_4_p_4");
+        assert_eq!(step.0, "gated_delta_scan_step_bfloat16_l_32_v_4_p_4");
+        assert_eq!(
+            committed.0,
+            "gated_delta_scan_committed_bfloat16_l_32_v_4_p_4"
+        );
+        assert!(committed.1.starts_with("PIE_STAMP_gdn_scan_committed("));
+        assert_eq!(plain.2, step.2);
+        assert_eq!(plain.2, committed.2);
+        assert_eq!(plain.2, Grid::of([32, 32, 3 * 48], [32, 4, 1]));
+        let packed = gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_point).expect("packed");
+        let packed_step =
+            gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_step_point).expect("packed");
+        let packed_commit =
+            gdn_scan_launch_at(&D27B, 3, (8, 2), gdn_scan_committed_point).expect("packed");
+        assert_eq!(packed.0, "gated_delta_scan_bfloat16_l_8_v_2_p_16");
+        assert_eq!(packed.2, Grid::of([8, 64, 3 * 48], [8, 16, 1]));
+        assert_eq!(packed.2, packed_step.2);
+        assert_eq!(packed.2, packed_commit.2);
+        assert!(gdn_scan_launch_at(&D27B, 3, (8, 4), gdn_scan_point).is_none());
+        assert!(gdn_scan_launch_at(&D27B, 3, (0, 2), gdn_scan_point).is_none());
+    }
+
+    fn a_shape_the_stamp_does_not_name_falls_back() {
+        let odd = Delta { k_dim: 100, ..D27B };
+        assert!(gdn_scan_launch_at(&odd, 1, (32, 4), gdn_scan_point).is_none());
+        let deep = Delta { k_dim: 512, ..D27B };
+        assert!(gdn_scan_launch_at(&deep, 1, (32, 4), gdn_scan_point).is_none());
+        let ragged = Delta { v_dim: 66, ..D27B };
+        assert!(gdn_scan_launch_at(&ragged, 1, (32, 4), gdn_scan_point).is_none());
+    }
 }

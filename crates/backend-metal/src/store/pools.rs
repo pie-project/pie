@@ -3430,18 +3430,6 @@ fn stated(refs: &[u32], pieces: u32) -> Result<&[u32]> {
     })
 }
 
-#[cfg(test)]
-mod record_tests {
-    /// The null record names no slot; a record of no refs is no null record.
-    #[test]
-    fn a_record_is_stated_whole_or_null() {
-        assert_eq!(super::stated(&[3, 0], 2).unwrap(), [3, 0]);
-        assert!(super::stated(&[0, 0], 2).unwrap().is_empty());
-        assert!(super::stated(&[], 2).is_err());
-        assert!(super::stated(&[0], 2).is_err());
-    }
-}
-
 #[cfg(all(test, target_vendor = "apple"))]
 mod tables_run_tests {
     use super::Pools;
@@ -3484,3 +3472,15 @@ pub struct GuestPiece {
 
 #[cfg(all(test, target_vendor = "apple"))]
 mod ring_tests;
+
+#[cfg(test)]
+mod record_tests {
+    /// The null record names no slot; a record of no refs is no null record.
+    #[test]
+    fn a_record_is_stated_whole_or_null() {
+        assert_eq!(super::stated(&[3, 0], 2).unwrap(), [3, 0]);
+        assert!(super::stated(&[0, 0], 2).unwrap().is_empty());
+        assert!(super::stated(&[], 2).is_err());
+        assert!(super::stated(&[0], 2).is_err());
+    }
+}
