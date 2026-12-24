@@ -57,7 +57,10 @@ pub fn embed_tabled(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
-    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_bfloat16" });
+    let entry = dtype_dispatch!(OP, table.dtype, {
+        Bf16 => "embed_bfloat16",
+        F32 => "embed_float32",
+    });
     nonzero(OP, "the row count this embedding table states", vocab)?;
     // Routed ids (`[Tokens, k]`) hold `k` routes a token, each a row landed.
     debug_assert_eq!(
@@ -201,7 +204,10 @@ pub fn embed_concat(
 ) -> Result<(), Error> {
     const OP: &str = "gather.embed";
     debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` gathers by i32 token ids");
-    let entry = dtype_dispatch!(OP, table.dtype, { Bf16 => "embed_concat_bfloat16" });
+    let entry = dtype_dispatch!(OP, table.dtype, {
+        Bf16 => "embed_concat_bfloat16",
+        F32 => "embed_concat_float32",
+    });
     nonzero(OP, "the row count this embedding table states", vocab)?;
     let (slices, width) = concat_slices(OP, ids, y)?;
     ctx.fire(
