@@ -587,9 +587,9 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
 }
 
 /// What a trace may ask of this backend beyond the ops every backend runs: no
-/// kernel here runs relative-position attention, and no stage fills a fire's
-/// image marks.
+/// stage here fills a fire's image marks.
 const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::RelPosAttn,
     poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
 ];
