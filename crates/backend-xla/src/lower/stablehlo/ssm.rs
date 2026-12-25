@@ -976,7 +976,31 @@ fn over_keys(f: &mut Func, x: Val, dk: i64) -> Built<Val> {
 
 /// One token per lane: `S ← diag(a)·S`, `δ = β(v − Sᵀ k)` (`β v` without
 /// the delta `rule`), `S ← S + k δᵀ`, `y = Sᵀ q`, over `S` `[R, H, dk, dv]`.
+///
+/// Heads of several updates a lane (`[R, n, H, ..]`) step in turn; the last
+/// one's `y` is the lane's.
 fn delta_step(f: &mut Func, h: &Heads, s: Val, rule: bool) -> Built<(Val, Val)> {
+    if f.dims(h.q).len() == 4 {
+        let stored = f.elem(s);
+        let (mut s, mut y) = (f.convert(s, Elem::F32), h.v);
+        for i in 0..f.dims(h.q)[1] {
+            let one = |f: &mut Func, x: Val| -> Built<Val> {
+                let mut d = f.dims(x).to_vec();
+                let x = f.slice_axis(x, 1, i, i + 1)?;
+                d.remove(1);
+                f.reshape(x, &d)
+            };
+            let update = Heads {
+                q: one(f, h.q)?,
+                k: one(f, h.k)?,
+                v: one(f, h.v)?,
+                g: one(f, h.g)?,
+                beta: one(f, h.beta)?,
+            };
+            (y, s) = delta_step(f, &update, s, rule)?;
+        }
+        return Ok((y, f.convert(s, stored)));
+    }
     let d = f.dims(s).to_vec();
     let (r, hh, dk, dv) = (d[0], d[1], d[2], d[3]);
     let s_elem = f.elem(s);
@@ -1725,11 +1749,14 @@ struct Raw {
 }
 
 /// `(y, state)`: the recurrence's value rows and the slab with each lane's
-/// state landed.
+/// state landed. `input` holds `updates` rows a row of the fire
+/// ([`single_updates`]), which answers as the last of them does.
+#[allow(clippy::too_many_arguments)]
 fn delta(
     f: &mut Func,
     op: &'static str,
     input: DeltaIn,
+    updates: u32,
     lanes: LaneTables,
     state: Operand,
     y: Landing,
@@ -1738,9 +1765,10 @@ fn delta(
     let (hh, dk, dv) = input.dims();
     let rows = input.rows();
     nonzero(op, "rows", rows)?;
-    if y.rows != rows || i64::from(y.width) != hh * dv {
+    if y.rows * updates != rows || i64::from(y.width) != hh * dv {
         return Err(refuse(op, "the recurrence lands one value plane per row"));
     }
+    let n = i64::from(updates);
     let stride = hh * dv * dk;
     let per = slot_rows(
         op,
@@ -1748,11 +1776,11 @@ fn delta(
         state,
         stride as u64,
     )?;
-    lanes.check(op, rows)?;
+    lanes.check(op, y.rows)?;
     // a slot padded past its stride (a small state) is read at its front
     let exact = per as u64 * u64::from(state.width) == stride as u64;
     let lanes_n = match lanes {
-        LaneTables::Decode { .. } => i64::from(rows),
+        LaneTables::Decode { .. } => i64::from(y.rows),
         LaneTables::Ragged { indptr, .. } | LaneTables::Committed { indptr, .. } => {
             indptr.elements() as i64 - 1
         }
@@ -1765,11 +1793,25 @@ fn delta(
     let ragged = matches!(lanes, LaneTables::Ragged { .. });
     let (yv, slab) = match lanes {
         LaneTables::Decode { slots } => {
+            let t = lanes_n;
             let slots = flat_i32(f, slots)?;
             let fq = &mut *f;
             let lanes = decode_lanes(fq, slots, t)?;
-            let heads = input.heads_from(fq, &raw.rows, &raw.fixed)?;
-            if matches!(input, DeltaIn::Gdn { .. })
+            let mut heads = input.heads_from(fq, &raw.rows, &raw.fixed)?;
+            if n > 1 {
+                for x in [
+                    &mut heads.q,
+                    &mut heads.k,
+                    &mut heads.v,
+                    &mut heads.g,
+                    &mut heads.beta,
+                ] {
+                    let d = fq.dims(*x).to_vec();
+                    *x = fq.reshape(*x, &[&[t, n], &d[1..]].concat())?;
+                }
+            }
+            if n == 1
+                && matches!(input, DeltaIn::Gdn { .. })
                 && input.rule()
                 && exact
                 && step_kernel_on()
@@ -1879,18 +1921,32 @@ fn delta(
             (yv, slab)
         }
         LaneTables::Ragged { indptr, .. } | LaneTables::Committed { indptr, .. } => {
-            let ip = flat_i32(f, indptr)?;
+            // Lanes counted in the rows' updates.
+            let in_updates = |f: &mut Func, rows: Operand| -> Result<Val, Error> {
+                let rows = flat_i32(f, rows)?;
+                if n == 1 {
+                    return Ok(rows);
+                }
+                let by = f.like_i(rows, n);
+                Ok(f.mul(rows, by)?)
+            };
+            let ip = in_updates(f, indptr)?;
             let (lanes, segs) = match lanes {
                 LaneTables::Committed { seat, .. } => {
-                    let rep = flat_i32(f, seat.replay)?;
-                    let com = flat_i32(f, seat.commit)?;
+                    let rep = in_updates(f, seat.replay)?;
+                    let com = in_updates(f, seat.commit)?;
                     let sl = flat_i32(f, seat.slots)?;
                     let lanes = committed_lanes(op, f, ip, rep, com, sl, seat.lane0)?;
                     let segs = committed_segs(f, &lanes)?;
                     (lanes, segs)
                 }
                 LaneTables::Ragged { slots, .. } | LaneTables::Decode { slots } => {
-                    let slots = flat_i32(f, slots)?;
+                    let mut slots = flat_i32(f, slots)?;
+                    if n > 1 {
+                        let rows = f.dims(slots)[0];
+                        slots = f.broadcast(slots, &[rows, n], &[0])?;
+                        slots = f.reshape(slots, &[rows * n])?;
+                    }
                     let lanes = ragged_lanes(f, ip, slots)?;
                     let segs = whole_segs(f, &lanes);
                     (lanes, segs)
@@ -1916,7 +1972,7 @@ fn delta(
             };
             // every lane fits one chunk only when the whole fire does: an average under `chunk` lets a
             // prompt beside decodes (or a padding lane) lose its rows past the first chunk
-            if let Some(out) = fused {
+            let (yv, slab) = if let Some(out) = fused {
                 out
             } else if t <= chunk {
                 delta_single_chunk(fq, &input, &raw, &lanes, slab, per, stride, chunk)?
@@ -1928,7 +1984,15 @@ fn delta(
                 let (yv, fin) = delta_chunked(fq, &input, &raw, &segs, init, chunk)?;
                 let fin = fq.reshape(fin, &[l, stride])?;
                 (yv, land_slots(fq, slab, lanes.slot, lanes.write, fin, per)?)
-            }
+            };
+            let yv = if n == 1 {
+                yv
+            } else {
+                let yv = fq.reshape(yv, &[t / n, n, hh * dv])?;
+                let yv = fq.slice_axis(yv, 1, n - 1, n)?;
+                fq.reshape(yv, &[t / n, hh, dv])?
+            };
+            (yv, slab)
         }
     };
     Ok((yv, slab))
@@ -2010,7 +2074,54 @@ fn decode_rounds(
     Ok((out[0], out[1]))
 }
 
+/// Rows of `n` updates each (`[q | k | v]`, `k` and `v` a head's `n` in a
+/// run, and `[g | beta]`, `beta` too) as `n` rows of one: the first decays
+/// the state, the last reads it.
+fn single_updates(
+    f: &mut Func,
+    qkv: Operand,
+    gates: Operand,
+    [hk, hv, dk, dv, n]: [i64; 5],
+) -> Result<(Operand, Operand), Error> {
+    let t = i64::from(qkv.rows);
+    // `x`'s columns from `at`, a head's `n` runs of `d`, as `[t, n, h · d]`.
+    let runs = |f: &mut Func, x: Val, at: i64, h: i64, d: i64| -> Built<Val> {
+        let x = f.slice_axis(x, 1, at, at + h * n * d)?;
+        let x = f.reshape(x, &[t, h, n, d])?;
+        let x = f.transpose(x, &[0, 2, 1, 3])?;
+        f.reshape(x, &[t, n, h * d])
+    };
+    // `x`'s first `w` columns on one of the `n` rows, zeros on the rest.
+    let once = |f: &mut Func, x: Val, w: i64, last: bool| -> Built<Val> {
+        let x = f.slice_axis(x, 1, 0, w)?;
+        let x = f.reshape(x, &[t, 1, w])?;
+        let zeros = f.const_f(f.elem(x), 0.0, &[t, n - 1, w]);
+        f.concat(&if last { [zeros, x] } else { [x, zeros] }, 1)
+    };
+    let q = once(f, qkv.val, hk * dk, true)?;
+    let k = runs(f, qkv.val, hk * dk, hk, dk)?;
+    let v = runs(f, qkv.val, hk * dk * (1 + n), hv, dv)?;
+    let wide = f.concat(&[q, k, v], 2)?;
+    let wide = f.reshape(wide, &[t * n, 2 * hk * dk + hv * dv])?;
+    let g = once(f, gates.val, hv, false)?;
+    let beta = runs(f, gates.val, hv, hv, 1)?;
+    let gated = f.concat(&[g, beta], 2)?;
+    let gated = f.reshape(gated, &[t * n, 2 * hv])?;
+    let operand = |val: Val, width: i64, dtype: Dtype| Operand {
+        val,
+        rows: qkv.rows * n as u32,
+        width: width as u32,
+        dtype,
+    };
+    Ok((
+        operand(wide, 2 * hk * dk + hv * dv, qkv.dtype),
+        operand(gated, 2 * hv, gates.dtype),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn gdn_in(
+    f: &mut Func,
     op: &'static str,
     qkv: Operand,
     gates: Operand,
@@ -2018,12 +2129,14 @@ fn gdn_in(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
 ) -> Result<DeltaIn, Error> {
     expect(op, qkv, &[Dtype::Bf16])?;
     nonzero(op, "the key heads this statement states", k_heads)?;
     nonzero(op, "the value heads this statement states", v_heads)?;
     nonzero(op, "the key head width this statement states", k_dim)?;
     nonzero(op, "the value head width this statement states", v_dim)?;
+    nonzero(op, "the updates a row this statement states", updates)?;
     if !v_heads.is_multiple_of(k_heads) {
         return Err(refuse(
             op,
@@ -2036,18 +2149,24 @@ fn gdn_in(
         i64::from(k_dim),
         i64::from(v_dim),
     );
-    if i64::from(qkv.width()) != 2 * hk * dk + hv * dv {
+    let n = i64::from(updates);
+    if i64::from(qkv.width()) != (1 + n) * hk * dk + n * hv * dv {
         return Err(refuse(
             op,
-            "the post-convolution qkv's row is not the four stated head numbers",
+            "the post-convolution qkv's row is not the stated head numbers",
         ));
     }
-    if gates.rows() != qkv.rows() || i64::from(gates.width()) != 2 * hv {
+    if gates.rows() != qkv.rows() || i64::from(gates.width()) != (1 + n) * hv {
         return Err(refuse(
             op,
-            "the fused `[g_log | beta]` row is not two entries per value head",
+            "the fused `[g_log | beta]` row is not a decay and its updates' betas per value head",
         ));
     }
+    let (qkv, gates) = if n == 1 {
+        (qkv, gates)
+    } else {
+        single_updates(f, qkv, gates, [hk, hv, dk, dv, n])?
+    };
     Ok(DeltaIn::Gdn {
         qkv,
         gates,
@@ -2059,7 +2178,9 @@ fn gdn_in(
 }
 
 /// One token per lane of the gated delta rule; `y` is the f32 accumulator
-/// (`z` gates it later, in the gated rmsnorm). Returns `(y, state)`.
+/// (`z` gates it later, in the gated rmsnorm). With `updates` past one (a
+/// gated delta product) a row decays the state once, updates it that often
+/// in turn and reads it after the last. Returns `(y, state)`.
 pub fn gated_delta(
     f: &mut Func,
     qkv: Operand,
@@ -2070,12 +2191,22 @@ pub fn gated_delta(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Landing,
     tuning: crate::lower::stablehlo::tuning::Tuning,
 ) -> Result<(Val, Val), Error> {
     const OP: &str = "ssm.gated_delta";
-    let input = gdn_in(OP, qkv, gates, k_heads, v_heads, k_dim, v_dim)?;
-    delta(f, OP, input, LaneTables::Decode { slots }, state, y, tuning)
+    let input = gdn_in(f, OP, qkv, gates, k_heads, v_heads, k_dim, v_dim, updates)?;
+    delta(
+        f,
+        OP,
+        input,
+        updates,
+        LaneTables::Decode { slots },
+        state,
+        y,
+        tuning,
+    )
 }
 
 /// The gated delta rule over a query CSR, chunked; `slots` is per row.
@@ -2089,16 +2220,19 @@ pub fn gated_delta_chunked(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Landing,
     tuning: crate::lower::stablehlo::tuning::Tuning,
 ) -> Result<(Val, Val), Error> {
     const OP: &str = "ssm.gated_delta_chunked";
-    let input = gdn_in(OP, qkv.data, gates, k_heads, v_heads, k_dim, v_dim)?;
+    let input = gdn_in(
+        f, OP, qkv.data, gates, k_heads, v_heads, k_dim, v_dim, updates,
+    )?;
     let lanes = LaneTables::Ragged {
         indptr: qkv.indptr,
         slots,
     };
-    delta(f, OP, input, lanes, state, y, tuning)
+    delta(f, OP, input, updates, lanes, state, y, tuning)
 }
 
 /// The gated delta rule over a rollback seat's extended rows: every row's
@@ -2115,13 +2249,14 @@ pub fn gated_delta_committed(
     v_heads: u32,
     k_dim: u32,
     v_dim: u32,
+    updates: u32,
     y: Landing,
     tuning: crate::lower::stablehlo::tuning::Tuning,
 ) -> Result<(Val, Val), Error> {
     const OP: &str = "ssm.gated_delta_committed";
-    let input = gdn_in(OP, qkv, gates, k_heads, v_heads, k_dim, v_dim)?;
+    let input = gdn_in(f, OP, qkv, gates, k_heads, v_heads, k_dim, v_dim, updates)?;
     let lanes = LaneTables::Committed { indptr, seat };
-    delta(f, OP, input, lanes, state, y, tuning)
+    delta(f, OP, input, updates, lanes, state, y, tuning)
 }
 
 fn kda_in(
@@ -2199,7 +2334,16 @@ pub fn kda_step(
     let input = kda_in(
         OP, mixed, forget, b, dt_bias, a_log, heads, head_dim, norm_eps, gate_floor,
     )?;
-    delta(f, OP, input, LaneTables::Decode { slots }, state, y, tuning)
+    delta(
+        f,
+        OP,
+        input,
+        1,
+        LaneTables::Decode { slots },
+        state,
+        y,
+        tuning,
+    )
 }
 
 /// KDA over a query CSR, chunked; `slots` is per row.
@@ -2227,7 +2371,7 @@ pub fn kda_chunked(
         indptr: mixed.indptr,
         slots,
     };
-    delta(f, OP, input, lanes, state, y, tuning)
+    delta(f, OP, input, 1, lanes, state, y, tuning)
 }
 
 /// KDA over a rollback seat's extended rows. The GPU's `work` scratch plane
@@ -2254,7 +2398,7 @@ pub fn kda_committed(
         OP, mixed, forget, b, dt_bias, a_log, heads, head_dim, norm_eps, gate_floor,
     )?;
     let lanes = LaneTables::Committed { indptr, seat };
-    delta(f, OP, input, lanes, state, y, tuning)
+    delta(f, OP, input, 1, lanes, state, y, tuning)
 }
 
 // ------------------------------------------------------------------ mamba-2
@@ -2396,7 +2540,7 @@ fn mamba2_run(
     tuning: crate::lower::stablehlo::tuning::Tuning,
 ) -> Result<(Val, Val), Error> {
     let input = mamba2_in(op, xbc, dt, z, &m, y)?;
-    let (cs, slab) = delta(f, op, input, lanes, state, y, tuning)?;
+    let (cs, slab) = delta(f, op, input, 1, lanes, state, y, tuning)?;
     Ok((mamba2_out(f, op, cs, xbc, z, &m)?, slab))
 }
 

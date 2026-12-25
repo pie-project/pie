@@ -44,14 +44,6 @@ fn read_seat(
 impl Run<'_> {
     fn ssm(&mut self, op: &Ssm) -> Result<(), crate::lower::stablehlo::Error> {
         match op {
-            Ssm::GatedDelta { householder, .. } if *householder > 1 => {
-                Err(crate::lower::stablehlo::Error::Backend {
-                    op: "ssm.gated_delta",
-                    detail: format!(
-                        "{householder} updates a row (a gated delta product): this backend steps one"
-                    ),
-                })
-            }
             Ssm::Mamba2 {
                 xbc,
                 dt,
@@ -196,6 +188,7 @@ impl Run<'_> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } if self.rs_seat().is_some() => {
@@ -203,7 +196,13 @@ impl Run<'_> {
                 let seat = self.rs_seat().expect("guarded");
 
                 let ext_qkv = self.rs_ext_of(OP, &seat, *qkv)?;
-                let ext_gates = self.rs_ext_of(OP, &seat, *gates)?;
+                // A product's gates are buffered as they are; a single
+                // update's come of the buffered projection.
+                let ext_gates = if *householder > 1 {
+                    self.rs_extend(OP, &seat, *gates)?
+                } else {
+                    self.rs_ext_of(OP, &seat, *gates)?
+                };
                 let ext_y = self.rs_out(OP, &seat, *y)?;
                 let pool = self.recurrent(*state);
                 let committed = self.rs_committed(&seat, *state);
@@ -225,6 +224,7 @@ impl Run<'_> {
                         *v_heads,
                         *k_dim,
                         *v_dim,
+                        *householder,
                         ext_y.landing(),
                         tuning,
                     )?;
@@ -355,6 +355,7 @@ impl Run<'_> {
                 v_heads,
                 k_dim,
                 v_dim,
+                householder,
                 y,
                 ..
             } => {
@@ -377,6 +378,7 @@ impl Run<'_> {
                             *v_heads,
                             *k_dim,
                             *v_dim,
+                            *householder,
                             y.landing(),
                             tuning,
                         )?;
@@ -402,6 +404,7 @@ impl Run<'_> {
                             *v_heads,
                             *k_dim,
                             *v_dim,
+                            *householder,
                             y.landing(),
                             tuning,
                         )?;
