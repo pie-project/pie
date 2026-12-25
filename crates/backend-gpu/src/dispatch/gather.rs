@@ -761,7 +761,16 @@ impl<B: GpuApi> Run<'_, B> {
                     self.tensor(*y),
                 )
             }
-            Gather::Transpose { .. } | Gather::CodebookLut { .. } => {
+            Gather::Transpose { x, dims, perm, y } => {
+                crate::kernels_slang::gather::rows::transpose(
+                    self.ctx,
+                    self.tensor(*x),
+                    dims,
+                    perm,
+                    self.tensor(*y),
+                )
+            }
+            Gather::CodebookLut { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }
