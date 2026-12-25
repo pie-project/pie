@@ -11837,12 +11837,6 @@ impl<B: Serve> Shell<B> {
         // nor reading out more rows than the load serves one fire: what a
         // deployment asks for alone.
         shapes.retain(|lanes| self.walk_fits(lanes));
-        // Nor a masked lane of more rows than its context (a top rung past
-        // it holds several lanes): the mask plane is laid for none.
-        let context = self.paging().context();
-        shapes.retain(|lanes| {
-            (lanes.iter()).all(|&(class, rows)| rows <= context || !self.masked.contains(class))
-        });
         // A decode whose token a pass still on the queue writes is fed it on
         // the device: where the weight cache streams the token table's rows,
         // the host cannot lay its misses in the arm's stage, and its gather
@@ -12454,22 +12448,58 @@ impl<B: Serve> Shell<B> {
     /// Whether a load's walk (the bind walk's and the arm walk's alike)
     /// names a fire of `lanes`: no more images and clips than the load's
     /// seats take ([`Self::media_fit`]), no more rows read out than one fire
-    /// serves ([`Self::readouts_fit`]).
+    /// serves ([`Self::readouts_fit`]), and no masked lane of more rows than
+    /// its context (a top rung past it holds several lanes), whose mask no
+    /// plane is laid for.
     fn walk_fits(&self, lanes: &[(usize, u32)]) -> bool {
-        self.media_fit(lanes) && self.readouts_fit(lanes)
+        let context = self.paging().context();
+        self.media_fit(lanes)
+            && self.readouts_fit(lanes)
+            && (lanes.iter()).all(|&(class, rows)| rows <= context || !self.masked.contains(class))
     }
 
-    /// Whether a walk's fire of `lanes` holds no more images and no more
-    /// clips than the load's seats take.
+    /// The clip a naming lane of `class` carries: the least of whole patches
+    /// every conv reflecting its pads mirrors where it reads it, a smaller
+    /// one a fire's to refuse (`reflect_refusal`), and every tiling of it
+    /// holds a window of.
+    fn naming_box(&self, class: usize) -> [u32; 3] {
+        poem_exec::feeds::naming_clip(
+            &self.trace,
+            &self.compiled.classes,
+            class,
+            self.token_patches[class].unwrap_or([1, 1, 1]),
+        )
+    }
+
+    /// Whether a walk's fire of `lanes` holds no more images, no more clips
+    /// and no more of their voxels than the load's seats take.
     fn media_fit(&self, lanes: &[(usize, u32)]) -> bool {
         let carrying = |carries: &dyn Fn(usize) -> bool| {
             lanes.iter().filter(|&&(class, _)| carries(class)).count() as u64
         };
         self.patch_seat.is_none_or(|seat| {
             carrying(&|class| self.class_runs(class, poem_ir::RowAxis::Patches)) <= seat.images
-        }) && self
-            .voxel_seat
-            .is_none_or(|seat| carrying(&|class| self.carries_clip(class)) <= seat.clips)
+        }) && self.voxel_seat.is_none_or(|seat| {
+            let clips = carrying(&|class| self.carries_clip(class));
+            // (a lone clip stands: a load no naming clip fits is refused
+            // by that fire's name)
+            let voxels = || -> u64 {
+                let classes: std::collections::BTreeSet<usize> =
+                    lanes.iter().map(|&(class, _)| class).collect();
+                (classes.into_iter())
+                    .filter(|&class| self.carries_clip(class))
+                    .map(|class| {
+                        carrying(&|held| held == class)
+                            * self
+                                .naming_box(class)
+                                .map(u64::from)
+                                .iter()
+                                .product::<u64>()
+                    })
+                    .sum()
+            };
+            clips <= seat.clips && (clips <= 1 || voxels() <= seat.rows)
+        })
     }
 
     /// Whether a lane of `class` carries a clip: where it reads a clip's own
@@ -12522,20 +12552,7 @@ impl<B: Serve> Shell<B> {
                 }
             });
         let clip = self.voxel_seat.filter(|_| self.carries_clip(class));
-        // The least clip of whole patches every conv reflecting its pads
-        // mirrors where it reads it: a smaller one is a fire's to refuse
-        // (`reflect_refusal`), not the walk's to lay.
-        let boxes: Vec<[u32; 3]> = clip
-            .iter()
-            .map(|_| {
-                poem_exec::feeds::reflect_least(
-                    &self.trace,
-                    &self.compiled.classes,
-                    class,
-                    self.token_patches[class].unwrap_or([1, 1, 1]),
-                )
-            })
-            .collect();
+        let boxes: Vec<[u32; 3]> = clip.iter().map(|_| self.naming_box(class)).collect();
         let voxels: u64 = boxes
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
