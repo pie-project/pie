@@ -3110,6 +3110,7 @@ impl Shell {
                 crate::run::HostStaging {
                     device: &self.device,
                     slot: &self.comm_coll_staging,
+                    fills: &self.fill_staging,
                     ran: &host_ran,
                 },
             ))

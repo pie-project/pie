@@ -1719,6 +1719,32 @@ pub struct Pending {
 thread_local! {
     static FAIL_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+#[cfg(feature = "fault-injection")]
+thread_local! {
+    static LATE_FILLS: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Has this thread land the held fills only where it must, and `late` even
+/// then, so a test sees the GPU run on past the awaits that do not wait.
+/// A test seam only, under the `fault-injection` feature, as
+/// [`fail_next_frame`].
+#[cfg(feature = "fault-injection")]
+pub fn land_fills_late(late: std::time::Duration) {
+    LATE_FILLS.with(|fills| fills.set(late));
+}
+
+/// Whether the held fills are left for later ([`land_fills_late`]); where
+/// they must land now (`wait`), it has waited as stated.
+#[cfg(feature = "fault-injection")]
+pub(crate) fn late_fills(wait: bool) -> bool {
+    let late = LATE_FILLS.with(std::cell::Cell::get);
+    if wait {
+        std::thread::sleep(late);
+    }
+    !wait && !late.is_zero()
+}
+
 #[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
 const INJECTED: &str = "a failure injected by `fail_next_frame`";
 

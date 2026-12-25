@@ -487,6 +487,8 @@ pub struct Shell {
     /// Shared staging a host-bridged collective (cross-host TP over `comm`)
     /// blits a private arena operand through.
     comm_coll_staging: std::cell::RefCell<Option<Buffer>>,
+    /// The shared staging held fills' ids go through (`Run::fill_staged`).
+    fill_staging: std::cell::RefCell<Option<Buffer>>,
     /// Host-bridged collectives run since last taken (each a host round
     /// trip: the device drained, the operand reduced over `comm`), and the
     /// fires that ran one, for the live tallies.
@@ -2779,6 +2781,7 @@ impl PreparedLoad<'_> {
             comm_recv_staging: std::cell::RefCell::new(None),
             comm_send_staging: std::cell::RefCell::new(None),
             comm_coll_staging: std::cell::RefCell::new(None),
+            fill_staging: std::cell::RefCell::new(None),
             host_bridged: std::cell::Cell::new((0, 0)),
             weights_read: std::cell::Cell::new(0),
             pre_resolved_prologues: false,
