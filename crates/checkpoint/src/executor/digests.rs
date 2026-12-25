@@ -249,8 +249,11 @@ impl Digests {
         let shared = out.len().div_ceil(SHARED_PIECE);
         let workers = workers.min(shared);
         if workers <= 1 {
-            for (nth, piece) in out.chunks_mut(PIECE).enumerate() {
-                self.read_at(at + (nth * PIECE) as u64, piece)?;
+            // A mount may fetch what it is asked for: the page serves a run in
+            // one request, not in one for each piece.
+            let per = self.file.as_ref().map_or(out.len(), |_| PIECE).max(1);
+            for (nth, piece) in out.chunks_mut(per).enumerate() {
+                self.read_at(at + (nth * per) as u64, piece)?;
                 hasher.update(piece);
             }
             return Ok(());

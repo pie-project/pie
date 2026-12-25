@@ -148,8 +148,8 @@ fn a_walk_checks_what_it_reads() {
     let fixture = Fixture::blocked("walk", 4096);
     let bank = "layer.0.expert_down_bank";
     let scales = format!("{bank}.scales");
-    let walk = |names: &[&str]| {
-        let metadata = checkpoint::file::zt::parse(&fixture.path).unwrap();
+    let walk = |path: &Path, names: &[&str]| {
+        let metadata = checkpoint::file::zt::parse(path).unwrap();
         let read = |name: &&str| {
             let plane = metadata.tensor_by_name(name).unwrap();
             let (shape, encoding) = (plane.shape.clone(), plane.encoding.clone());
@@ -163,26 +163,51 @@ fn a_walk_checks_what_it_reads() {
         let target = checkpoint::plan::StorageTarget::default();
         let plan = checkpoint::plan::compile_streaming(&metadata, &contract, target).unwrap();
         let mut sink = checkpoint::executor::sink::MemorySink::default();
-        checkpoint::executor::Execution::new(&plan, &fixture.dir)
+        checkpoint::executor::Execution::new(&plan, path.parent().unwrap())
             .streaming()
             .sink(&mut sink)
             .run()
             .map(|_| sink.tensors)
     };
+    let fake = Path::new("/nowhere/on/this/machine/walk.zt");
+    let mount = || {
+        let file = std::fs::File::open(&fixture.path).unwrap();
+        let len = file.metadata().unwrap().len();
+        let fetch = move |at: u64, into: &mut [u8]| {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = &file;
+            file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+            file.read_exact(into).map_err(|e| e.to_string())
+        };
+        ztensor::memfs::mount_lazy(fake, len, Box::new(fetch));
+        len
+    };
     for names in [["embed", bank, &scales], [&scales, bank, "embed"]] {
-        let read = walk(&names).unwrap();
+        let read = walk(&fixture.path, &names).unwrap();
         assert!(read["embed"] == fixture.embed && read[bank] == fixture.codes);
         assert_eq!(read[&scales], fixture.scales);
+        // A browser's mount, which lets a window go once others are read: it
+        // is asked for each byte about once, and for a run of them at a time.
+        let len = mount();
+        assert!(walk(fake, &names).unwrap() == read);
+        let asked = ztensor::memfs::lazy_stats(fake).unwrap();
+        let window = ztensor::memfs::LAZY_WINDOW;
+        assert!(asked.bytes < len + 4 * window, "{asked:?} of {len}");
+        assert!(asked.requests < len / window / 2, "{asked:?} of {len}");
     }
     flip(&fixture.path, bank, BLOCK + 5);
-    walk(&["embed", bank]).unwrap();
+    mount();
+    walk(&fixture.path, &["embed", bank]).unwrap();
     for names in [[bank, &scales], [&scales, bank]] {
-        let why = walk(&names).unwrap_err().to_string();
-        assert!(
-            why.contains("block 1 of \"layer.0.expert_down_bank\""),
-            "{why}"
-        );
+        for path in [&fixture.path, fake] {
+            let why = walk(path, &names).unwrap_err().to_string();
+            assert!(
+                why.contains("block 1 of \"layer.0.expert_down_bank\""),
+                "{why}"
+            );
+        }
     }
+    ztensor::memfs::unmount(fake);
 }
 
 fn a_chunked_mount_is_verified_across_its_seams() {
