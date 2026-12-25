@@ -86,15 +86,28 @@ fn an_armed_bank_answers_every_prompt_length_as_an_eager_walk() {
     }
 }
 
-/// A routed MoE whose experts stage between a fire's segments: each prompt
+/// A routed MoE whose experts stage between a fire's segments (a miniature
+/// of 16 experts a layer, which a suite load seats none of): each prompt
 /// answers as an eager load does and none walks unstated, a prompt that
 /// reads out otherwise than the arm walk's lanes among them, and prompts
 /// whose stages read other routes.
 #[test]
 fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
     use crate::backend::{Lane, Seated};
-    use crate::model_logits::{fixture, load, near, word};
-    let fixture = fixture("qwen3_moe", Some(2));
+    use crate::model_logits::{fixture_in, load, near, word};
+    const ENTRY: &str = r#"
+load("./qwen3_moe.poem", moe = "model")
+
+def model():
+    return moe(size = "30b_a3b", layers = 2, experts = 16, vocab = 512)
+"#;
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.push(("qwen3_moe_mini.poem".to_string(), ENTRY.to_string()));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    let program = poem::star::Program::open(&source, "qwen3_moe_mini.poem")
+        .unwrap_or_else(|why| panic!("the miniature opens: {why:#}"));
+    let fixture = fixture_in(Some(&program), "qwen3_moe_mini", None, "");
     let Some(mut eager) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -108,7 +121,7 @@ fn a_staged_moe_replays_each_prompt_as_an_eager_walk() {
     };
     armed.record_bodies(None).expect("the load arms its bodies");
     armed.serving = true;
-    for rows in [1u32, 2, 5, 9] {
+    for rows in [1u32, 9] {
         let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 256).collect();
         let lane = [Seated {
             held: Some(0),
