@@ -1,12 +1,13 @@
 //! A GLM-5.4 miniature (its looped layers' later pass reading the first
 //! pass's selected latent rows and its own through a window, merged by
-//! their log-sum-exp) on the first device: a prompt in one fire answers as
-//! the same prompt fed in pieces, short of the window and past it.
+//! their log-sum-exp) and a Dots3 NOTE one (its windowed layers' latents
+//! 1,024 wide) on the first device: a prompt in one fire answers as the same
+//! prompt fed in pieces, short of the window and past it.
 
 use std::path::Path;
 
-use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, fixture_in, folds_all, load, near, word};
+use crate::backend::{Lane, Seated, Shell};
+use crate::model_logits::{CONTEXT, Fixture, fixture_in, folds_all, load, near, word};
 
 const ENTRY: &str = r#"
 load("./glm5.poem", glm5 = "model")
@@ -43,13 +44,7 @@ def model():
 
 #[test]
 fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
-    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
-    files.push(("glm5_mini.poem".to_string(), ENTRY.to_string()));
-    let source = poem::star::Source::files(files).expect("the files are held");
-    let program = poem::star::Program::open(&source, "glm5_mini.poem")
-        .unwrap_or_else(|why| panic!("the miniature opens: {why:#}"));
-    let fixture = fixture_in(Some(&program), "glm5_mini", None, "");
+    let fixture = miniature("glm5_mini", ENTRY);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -113,10 +108,74 @@ fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
         });
         near("beside another class's lane", &got, &want);
     }
-    // Two lanes of different texts fed together, a row and two a fire, each
-    // fire's rows folded into the rings: the last layer's ring ends its
-    // lane's record, and a fold past it would land in the other lane's. Each
-    // lane against its own text in one fire, at every row.
+    two_lanes(&mut shell, &fixture);
+}
+
+/// Windowed layers of a 1,024-wide latent a head (the widest a lane holds)
+/// between full, indexed ones of a narrower one.
+const WIDE: &str = r#"
+load("./dots3_note.poem", dots3_note = "model")
+
+def model():
+    return dots3_note(
+        layers = 4,
+        full_layers = [0, 1],
+        experts = 4,
+        vocab = 512,
+        hidden = 256,
+        full = struct(
+            heads = 2,
+            q_lora_rank = 128,
+            kv_lora_rank = 512,
+            qk_nope_head_dim = 64,
+            qk_rope_head_dim = 64,
+            v_head_dim = 64,
+            theta = 80000000.0,
+        ),
+        sliding = struct(
+            heads = 2,
+            q_lora_rank = 128,
+            kv_lora_rank = 1024,
+            qk_nope_head_dim = 64,
+            qk_rope_head_dim = 64,
+            v_head_dim = 64,
+            theta = 50000.0,
+        ),
+        window = 9,
+        index_heads = 2,
+        index_head_dim = 64,
+        index_top_k = 32,
+        dense_inter = 256,
+        top_k = 2,
+        moe_inter = 128,
+        shared_inter = 128,
+    )
+"#;
+
+#[test]
+fn a_latent_of_1024_a_head_answers_alike_in_one_fire_and_over_several() {
+    let fixture = miniature("dots3_mini", WIDE);
+    if let Some(mut shell) = load(&fixture, CONTEXT) {
+        two_lanes(&mut shell, &fixture);
+    }
+}
+
+/// The model of `entry`, a file beside the shared ones.
+fn miniature(name: &str, entry: &str) -> Fixture {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.push((format!("{name}.poem"), entry.to_string()));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    let program = poem::star::Program::open(&source, &format!("{name}.poem"))
+        .unwrap_or_else(|why| panic!("the miniature opens: {why:#}"));
+    fixture_in(Some(&program), name, None, "")
+}
+
+/// Two lanes of different texts fed together, a row and two a fire, each
+/// fire's rows folded into the rings: the last layer's ring ends its lane's
+/// record, and a fold past it would land in the other lane's. Each lane
+/// against its own text in one fire, at every row.
+fn two_lanes(shell: &mut Shell, fixture: &Fixture) {
     let windowed = shell.pools().rings().is_some();
     let every: Vec<u32> = (0..24).collect();
     let texts: [Vec<u32>; 2] =

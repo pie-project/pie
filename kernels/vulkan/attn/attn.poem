@@ -523,8 +523,9 @@ def _vk_attn_mla_paged(call, dev):
     sm_scale = call.attr("sm_scale", 1.0)
     rows = call.rows("q")
     page_size = call.tuning("kv_page_size", call.attr("kv_page_size", 0))
-    if rows <= 0 or heads <= 0 or rank <= 0 or rank % 64 != 0 or rank > 512 or page_size <= 0:
+    if rows <= 0 or heads <= 0 or rank <= 0 or rank % 64 != 0 or rank > 1024 or page_size <= 0:
         return None
+    wide = "_wide_bf16" if rank > 512 else "_bf16"
     q_pe_w = call.cols("q_pe") if call.has("q_pe") else 0
     if q_pe_w > 0:
         if q_pe_w % heads != 0:
@@ -555,7 +556,7 @@ def _vk_attn_mla_paged(call, dev):
             return None
         return launch(
             source = "attn/mla.slang",
-            entry = "attn_mla_paged_selected_bf16",
+            entry = "attn_mla_paged_selected" + wide,
             grid = [heads, rows, 1],
             block = [32, 1, 1],
             smem = 256,
@@ -563,7 +564,7 @@ def _vk_attn_mla_paged(call, dev):
         )
     return launch(
         source = "attn/mla.slang",
-        entry = "attn_mla_paged_bf16",
+        entry = "attn_mla_paged" + wide,
         grid = [heads, rows, 1],
         block = [32, 1, 1],
         smem = 256,
