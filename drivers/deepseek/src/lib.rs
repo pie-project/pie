@@ -9,8 +9,8 @@ pub use compat::formats::deepseek as template;
 pub use compat::formats::deepseek::demux;
 pub use compat::formats::deepseek::prompt;
 
-use compat::turn::Opened;
-use compat::{ApiError, ChatProtocol, ChatRequest, Host, ResponseFormat};
+use compat::turn::{Opened, held_whole, past_thinking, reasons_first};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
 
@@ -67,24 +67,18 @@ impl Model {
         let t = &self.t;
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape.
-        let mut matcher = prompt::tools_written(req, t)
+        let matcher = prompt::tools_written(req, t)
             .and_then(|()| guide(req, &self.stops, t.calls_tools()))
             .map_err(|e| protocol.invalid(e))?;
         let prompt = prompt::build(req, t).map_err(|e| protocol.invalid(e))?;
-        // A grammar that holds from the first token (a forced call, a JSON
-        // response_format) past a cue that opened a thinking block: the model
-        // reasons first, and the answer is held once the block closes. A
-        // structural tag waits for its own triggers.
-        let whole = req.forces_tool_call()
-            || matches!(
-                req.response_format,
-                ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
-            );
-        if whole
-            && prompt.thinking
-            && let Some((_, close)) = t.think
-        {
-            matcher = matcher.map(|guide| guide.past(close));
+        let reasons = reasons_first(req, prompt.thinking, t.variant.always_opens);
+        let close = t
+            .think
+            .as_ref()
+            .filter(|_| reasons)
+            .map(|(_, close)| *close);
+        let mut matcher = past_thinking(req, matcher, close);
+        if close.is_some() && held_whole(req) {
             // R1 writes two newlines after the block. Kept from them, it opens
             // its answer with them where the grammar can and runs a bare number
             // on where it cannot. The demux drops

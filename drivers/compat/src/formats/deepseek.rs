@@ -207,6 +207,9 @@ pub struct Variant {
     pub most_effort: bool,
     /// A blank line parts one system message from the next (R1-0528).
     pub systems_apart: bool,
+    /// The model opens a thinking block itself, whatever a request asks
+    /// (R1-0528's distill).
+    pub always_opens: bool,
 }
 
 /// What a model's `format` names.
@@ -219,6 +222,7 @@ const FORMATS: &[(&str, Variant)] = &[
         "r1_0528",
         Variant {
             systems_apart: true,
+            always_opens: true,
             ..Variant::of(ThinkCue::None, ToolSyntax::None)
         },
     ),
@@ -256,6 +260,7 @@ impl Variant {
             unanswered: Unanswered::Turn,
             most_effort: false,
             systems_apart: false,
+            always_opens: false,
         }
     }
 

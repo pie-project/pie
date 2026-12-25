@@ -143,16 +143,14 @@ impl Rng {
     }
 }
 
-/// `template` with each `{name}` as `fields` says: the template's own words
-/// are the prompt's, a field's are text whatever tokens they spell.
-fn filled(tokenizer: &Tokenizer, template: &str, fields: &[(&str, &str)]) -> Vec<u32> {
+/// `template` with each `{name}` as `fields` says, in one pass: the
+/// template's own words are the prompt's, a field's are text whatever tokens
+/// or names they spell.
+fn pieces<'a>(template: &'a str, fields: &[(&str, &'a str)]) -> Vec<(Mark, &'a str)> {
     let mut run = Vec::new();
-    let mut push = |mark, text: &str| {
+    let mut push = |mark, text: &'a str| {
         if !text.is_empty() {
-            run.push(Piece {
-                mark,
-                text: text.to_string(),
-            });
+            run.push((mark, text));
         }
     };
     let mut rest = template;
@@ -165,7 +163,26 @@ fn filled(tokenizer: &Tokenizer, template: &str, fields: &[(&str, &str)]) -> Vec
         rest = &rest[at + name.len() + 2..];
     }
     push(Mark::Control, rest);
+    run
+}
+
+/// The tokens of [`pieces`].
+fn filled(tokenizer: &Tokenizer, template: &str, fields: &[(&str, &str)]) -> Vec<u32> {
+    let run: Vec<Piece> = (pieces(template, fields).into_iter())
+        .map(|(mark, text)| Piece {
+            mark,
+            text: text.to_string(),
+        })
+        .collect();
     tokenizer.encode_marked(&run)
+}
+
+/// What a song is asked for: `template` with its caption and its lyrics.
+fn worded(template: &str, caption: &str, lyrics: &str) -> String {
+    pieces(template, &[("caption", caption), ("lyrics", lyrics)])
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
 }
 
 /// The most tokens a language's line in a plan is read for.
@@ -537,14 +554,11 @@ pub async fn compose(
 
     let silent = wordless(lyrics);
     let sung: Vec<&str> = lyrics.trim().lines().map(str::trim).collect();
-    let words = (song.words).replace("{caption}", caption.trim()).replace(
-        "{lyrics}",
-        &if silent {
-            song.wordless.clone()
-        } else {
-            sung.join("\n")
-        },
-    );
+    let sung = match silent {
+        true => song.wordless.clone(),
+        false => sung.join("\n"),
+    };
+    let words = worded(&song.words, caption.trim(), &sung);
     if words.chars().count() > song.most_characters {
         return Err(ApiError::openai(
             format!(
@@ -912,5 +926,11 @@ mod tests {
         assert!(!read.contains_key("keyscale"));
         assert!(plan.read("<think>\nno plan\n</think>").is_none());
         assert!(wordless("[Intro]\n\n[Verse 1] [Solo]") && !wordless("[Verse]\nla"));
+    }
+
+    #[test]
+    fn a_caption_that_spells_a_field_is_its_text() {
+        let words = worded("{caption}\n# {lyrics}", "say {lyrics}", "{caption} la");
+        assert_eq!(words, "say {lyrics}\n# {caption} la");
     }
 }
