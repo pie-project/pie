@@ -546,6 +546,8 @@ SIZES = {
         vae_blocks = [128, 256, 512, 512],
         vae_layers_per_block = 2,
         vae_groups = 32,
+        # Its VAE's `scaling_factor`, which its import holds its release's
+        # vae/config.json to.
         vae_scale = 0.476986,
     ),
 }

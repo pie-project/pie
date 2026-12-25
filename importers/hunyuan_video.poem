@@ -3,6 +3,7 @@
 # model's state.
 
 load("./lib/codec.poem", "told")
+load("./lib/configured.poem", "configured_number")
 load("../models/hunyuan_video.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -205,6 +206,9 @@ def checkpoints_of(c):
                 read_clip(reads, m.clip, cp)
                 break
         if has_prefix("vae."):
+            # Its latents are scaled by the factor the model is built for:
+            # the one its VAE's config states, or none is read.
+            configured_number("vae.scaling_factor", c.vae_scale)
             read_vae(reads, m.vae)
 
     return [
