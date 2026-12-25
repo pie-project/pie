@@ -121,7 +121,8 @@ pub enum Kind {
     /// windowed state the window buffer, its slots the
     /// lane's unfolded windowed rows.
     Window { window: u32 },
-    /// The windowed layers' rings, the lane's record (`SlotRole::State`,
+    /// The windowed layers' rings, in the lane's record beside the blocks of
+    /// its recurrent state, if any ([`Kind::Fixed`]) (`SlotRole::State`,
     /// `RingPlacement::Aligned`): `pieces` slots each laid exactly as a
     /// window-buffer slot (every windowed row's page of rows, layer-major;
     /// it reads by the window list's planes), so a ring page is named by a
@@ -321,13 +322,6 @@ impl Layout {
             let window = rows.window.ok_or_else(|| Fault::Unbound {
                 what: "windowed kv rows with no window to keep them by".to_string(),
             })?;
-            if rows.rings && (rows.state.iter().any(Option::is_some) || !rows.rs.is_empty()) {
-                return Err(Fault::Unbound {
-                    what: "a model with recurrent state beside windowed layers: its record would \
-                           hold the rings beside the state, which this engine does not lay yet"
-                        .to_string(),
-                });
-            }
             let buffer = list(
                 id(),
                 Kind::Window { window },
