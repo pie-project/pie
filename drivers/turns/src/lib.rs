@@ -61,7 +61,9 @@ impl Model {
         // The template the model's meta states, under its route's `args`: never the request's.
         let template = Template::stated(&inferlet::meta::meta_value()?, args)?;
         Ok(Self {
-            stops: template.stop_ids(inferlet::tokenizer::token_id)?,
+            stops: template.stop_ids(inferlet::tokenizer::token_id, || {
+                inferlet::tokenizer::role("eos")
+            })?,
             template,
             bos: inferlet::model::role("bos"),
         })

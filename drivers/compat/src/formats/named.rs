@@ -229,7 +229,10 @@ impl Format {
         match &self.family {
             Family::Chatml(_) => all(&CHATML_STOPS),
             Family::Deepseek(_) => (vec![DEEPSEEK_END_OF_SENTENCE], vec![DEEPSEEK_END_OF_TURN]),
-            Family::Turns(t) => (t.stops.iter().map(String::as_str).collect(), Vec::new()),
+            Family::Turns(t) => {
+                let stated = t.stop.iter().chain(&t.end);
+                (stated.map(String::as_str).collect(), Vec::new())
+            }
             Family::Gemma(v) => all(v.stops()),
             Family::Glm(_) => all(&glm::STOPS),
             Family::Inkling(_) => all(&inkling::STOPS),

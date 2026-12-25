@@ -218,7 +218,7 @@ template of its own.
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm.wasm"` | |
 | `lfm2_moe(size=8b_a1b)` | `driver = "lfm.wasm"` | |
 | `lfm3` | `driver = "lfm.wasm"` | |
-| `llama` | `driver = "turns.wasm"` | `args = { stop = "</s>" }` |
+| `llama` | `driver = "turns.wasm"` | |
 | `llama(size=2_13b_instruct)` | `driver = "inst.wasm"` | |
 | `llama(size=2_70b_instruct)` | `driver = "inst.wasm"` | |
 | `llama(size=2_7b_instruct)` | `driver = "inst.wasm"` | |

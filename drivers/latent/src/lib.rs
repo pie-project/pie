@@ -928,10 +928,7 @@ async fn serve_video(
 /// is being one this driver cannot sample: a 501 saying what it lacks, in
 /// the driver's own words (no host failure to cut).
 fn unservable(why: impl Into<String>) -> ApiError {
-    ApiError::new(
-        501,
-        serde_json::json!({"error": {"message": why.into(), "type": "server_error", "param": null, "code": null}}),
-    )
+    ApiError::openai_unservable(why)
 }
 
 /// Whether the program's `denoise` states the `stream` switch this driver
