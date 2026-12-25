@@ -442,6 +442,8 @@ pub struct Shell {
     voxel_readers: Vec<poem_ir::ClassSet>,
     /// The classes whose passes read the token grid (as backend-gpu keeps).
     token_gridded: poem_ir::ClassSet,
+    /// The classes whose passes read either grid of a clip.
+    gridded: poem_ir::ClassSet,
     /// The classes whose passes read or fold a state row.
     stateful: poem_ir::ClassSet,
     patch_fold: u32,
@@ -1456,6 +1458,7 @@ impl PreparedLoad<'_> {
         let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
         });
+        let gridded = pipelines::gridded(&boot.trace, &compiled.classes);
         let stateful = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Cache(row) if matches!(
                 boot.trace.caches.get(*row as usize),
@@ -2717,6 +2720,7 @@ impl PreparedLoad<'_> {
             voxel_inputs,
             voxel_readers,
             token_gridded,
+            gridded,
             stateful,
             patch_fold,
             drops_patch_rows,

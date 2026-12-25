@@ -225,14 +225,13 @@ impl Shell {
         Ok(())
     }
 
-    /// Whether a lane of `word` runs in a class that reads a guest input: a
-    /// lane the walk, which feeds none, cannot fire.
+    /// Whether a lane of `word` runs in a class that reads a guest input or
+    /// the grids of a clip ([`gridded`]): a lane the walk, which feeds
+    /// neither, cannot fire.
     pub(super) fn fed(&self, word: u64) -> bool {
         (self.compiled.classes.class_of(word)).is_some_and(|class| {
-            self.feeds
-                .inputs
-                .iter()
-                .any(|(_, readers)| readers.contains(class))
+            self.gridded.contains(class)
+                || (self.feeds.inputs.iter()).any(|(_, readers)| readers.contains(class))
         })
     }
 
@@ -908,9 +907,71 @@ fn split_copies(
         if crate::kernels_metal::linear::gemm::split_lands(tuning, rows, columns, contraction, cut).is_none())
 }
 
+/// The classes that read the grids of a fire's clips. One need read no
+/// guest input itself: a decoder's rows of its own beside a clip's.
+pub(super) fn gridded(trace: &poem_ir::Trace, classes: &poem_ir::ClassTable) -> poem_ir::ClassSet {
+    use poem_ir::{Def, Operands as _, RuntimeInput};
+    let mut gridded = poem_ir::ClassSet::default();
+    let mut reads = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        if reads.iter().any(|read| {
+            matches!(
+                trace.values[read.0 as usize].def,
+                Def::Input(RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
+            )
+        }) {
+            mask.iter().for_each(|class| gridded.insert(class));
+        }
+    }
+    gridded
+}
+
 #[cfg(test)]
 mod tests {
-    use super::routing;
+    use super::{gridded, routing};
+    use poem_compiler::testing::over_traced;
+    use poem_ir::{Def, Dtype, Operands as _, Platform, RuntimeInput};
+
+    /// Over the catalog, a class that reads a clip's grid is one the walk
+    /// passes over (`Shell::fed`), though it read no guest input: a
+    /// decoder's own rows beside a clip's, which some program here has.
+    #[test]
+    fn no_class_the_walk_fires_needs_a_clip() {
+        let formats = [(Dtype::Bf16, Dtype::Bf16)];
+        let beside = over_traced(&formats, Platform::Metal, |row, trace| {
+            let classes = poem_ir::resolve_classes(trace).expect("its readings resolve");
+            let gridded = gridded(trace, &classes);
+            let mut beside = false;
+            for class in 0..classes.classes.len() {
+                let reads = |wanted: &dyn Fn(&RuntimeInput) -> bool| {
+                    let mut reads = Vec::new();
+                    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+                        if mask.contains(class) {
+                            node.op.inputs(&mut reads);
+                        }
+                    }
+                    reads.iter().any(|read| {
+                        let def = &trace.values[read.0 as usize].def;
+                        matches!(def, Def::Input(input) if wanted(input))
+                    })
+                };
+                let clip = reads(&|input| {
+                    matches!(input, RuntimeInput::Grid | RuntimeInput::TokenGrid { .. })
+                });
+                let fed = reads(&|input| matches!(input, RuntimeInput::Guest { .. }));
+                assert!(
+                    !clip || gridded.contains(class),
+                    "{}: the walk fires class {class}, which needs a clip",
+                    row.name
+                );
+                beside |= clip && !fed;
+            }
+            beside
+        });
+        assert!(beside.contains(&true), "no program has such a class");
+    }
 
     /// A load's routing text is its decisions', whatever dense picks its
     /// fires have read; a changed decision or fact is another text.
