@@ -1,4 +1,6 @@
 #![allow(unsafe_code)]
+mod weight_memory;
+
 use std::collections::BTreeMap;
 
 use engine::Engine;
@@ -80,6 +82,7 @@ pub struct Metal {
     adapters: BTreeMap<InstanceId, u32>,
     /// What the load armed and what its fires tallied (`engine::live`).
     live: engine::live::Live,
+    weight_memory: Option<weight_memory::WeightMemory>,
     /// Where a tier copy still landing is told landed
     /// (`Engine::copy_slots_landing`).
     landed: Option<engine::LandingSink>,
@@ -155,6 +158,7 @@ impl Metal {
             pending: None,
             adapters: BTreeMap::new(),
             live: engine::live::Live::armed(),
+            weight_memory: None,
             landed: None,
             #[cfg(feature = "test-slot-fill")]
             poison: None,
@@ -172,6 +176,16 @@ impl Metal {
 
     pub fn shell_mut(&mut self) -> Option<&mut Shell> {
         self.shell.as_mut()
+    }
+
+    fn publish_weight_memory(&mut self) {
+        if let (Some(report), Some(shell)) = (&mut self.weight_memory, &self.shell) {
+            if let Some(bytes) = shell.private_weight_bytes() {
+                report.publish(bytes);
+            } else {
+                self.weight_memory = None;
+            }
+        }
     }
 
     #[must_use]
@@ -903,6 +917,9 @@ impl Engine for Metal {
                     .into(),
             ));
         };
+        let weight_memory = (self.tp.1 == 1 && self.host_comm.is_none() && self.reads_out)
+            .then(|| weight_memory::WeightMemory::for_load(&path))
+            .flatten();
         let contract = match contract {
             Some(sent) => sent,
             None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
@@ -1452,6 +1469,8 @@ impl Engine for Metal {
         shell.take_weights_read();
         self.vocab = engine::ports::token_rows(shell.trace());
         self.shell = Some(shell);
+        self.weight_memory = weight_memory.filter(|report| report.matches(&path));
+        self.publish_weight_memory();
         self.caps = Some(caps.clone());
         Ok(Loaded {
             facts: LoadFacts {
@@ -1879,10 +1898,12 @@ impl engine::WeightCache for Metal {
     fn set_residency(&mut self, residency: &engine::chunk::WeightResidency) -> EngineResult<u64> {
         // This engine holds back none of the chunks it states
         // (`ChunkFacts::held_bytes` is 0 at load): the answer repeats it.
-        self.loaded_mut()?
-            .weight_residency(residency)
-            .map(|()| 0)
-            .map_err(fault)
+        if let Err(error) = self.loaded_mut()?.weight_residency(residency) {
+            self.weight_memory = None;
+            return Err(fault(error));
+        }
+        self.publish_weight_memory();
+        Ok(0)
     }
 
     fn uses(&mut self) -> EngineResult<engine::chunk::WeightUses> {
@@ -1896,6 +1917,7 @@ impl engine::WeightCache for Metal {
             .as_mut()
             .ok_or_else(|| Error::Load("the metal engine has no model loaded".into()))?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
+        self.weight_memory = None;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, &mut self.torn)
             .map_err(fault)?;
