@@ -2225,18 +2225,27 @@ impl<B: Serve> Shell<B> {
         // No rate weighs the rungs where the load skips measuring with no
         // roofline stated: the fire top is the narrowest rung a full decode
         // fire of the load's lanes takes (one row a lane), a prompt chunked
-        // to it, never wider than the rungs the room holds.
+        // to it, or one that holds the fire no guest cuts
+        // (`engine::load::holding`), never wider than the rungs the room
+        // holds.
         if unweighed {
             let lanes = budgets.tokens.max_lanes.max(1);
-            if lanes < budgets.tokens.max_tokens {
+            let facts = &boot.trace.facts;
+            let whole = facts.picture_rows.max(facts.fire_rows).unwrap_or(0);
+            let asked = budgets.tokens.max_tokens;
+            let narrowest = (engine::memory::rungs(1, asked).into_iter())
+                .find(|&tokens| tokens >= lanes.max(whole))
+                .unwrap_or(asked);
+            if narrowest < asked {
                 tracing::info!(
                     lanes,
-                    asked = budgets.tokens.max_tokens,
+                    tokens = narrowest,
+                    asked,
                     "skipped: the fire top's weighing (no roofline), served by the estimate: the \
                      narrowest rung a decode fire of the load's {lanes} lanes takes, a prompt \
                      chunked to it"
                 );
-                laid = Some(lanes);
+                laid = Some(narrowest);
             }
         }
         let mut weighed: Option<engine::load::check::Weighed> = None;
