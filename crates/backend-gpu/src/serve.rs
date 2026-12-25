@@ -6101,6 +6101,51 @@ impl<B: Serve> Shell<B> {
         rows.region(lanes, lanes).1
     }
 
+    /// The rows a fire of lanes of `classes` reads out at most, through
+    /// the table of rows its readout planes are copied or gathered by: the
+    /// readouts ceiling where a lane reads a readout plane (a head over the
+    /// rows read out, carved at that ceiling,
+    /// `poem_compiler::arena::readouts_ceiling`), else the fire's tokens
+    /// (row planes, every row a lane carries, as a text encoder's hidden
+    /// rows: tokens-shaped, and the runtime counts them against no
+    /// readouts, so a fire of them is bounded by its rows alone).
+    fn fire_readouts_ceiling(&self, classes: impl IntoIterator<Item = usize>) -> u64 {
+        let readout = classes.into_iter().any(|class| {
+            self.readout_for(class)
+                .is_some_and(|plane| self.readouts[plane].seam == Kind::Readout)
+        });
+        if readout {
+            poem_compiler::arena::readouts_ceiling(&self.budgets.tokens)
+        } else {
+            u64::from(self.budgets.tokens.max_tokens)
+        }
+    }
+
+    /// Whether a load's walk may name a fire of `lanes` (class, rows): the
+    /// rows it reads out within [`Self::fire_readouts_ceiling`] as a fire's
+    /// are counted (a lane of a readout plane its last row, of a row plane
+    /// every row, at least a row a lane). A fire past it is no fire a
+    /// deployment asks for: the runtime holds a request's readouts to the
+    /// ceiling it is told (`FireLimits::max_plane_readouts`).
+    fn readouts_fit(&self, lanes: &[(usize, u32)]) -> bool {
+        let read: u64 = lanes
+            .iter()
+            .map(|&(class, rows)| match self.readout_for(class) {
+                Some(plane) => {
+                    let plane = &self.readouts[plane];
+                    if plane.seam == Kind::Rows && !plane.voxels {
+                        u64::from(rows)
+                    } else {
+                        u64::from(!plane.voxels)
+                    }
+                }
+                None => 0,
+            })
+            .sum();
+        let ceiling = self.fire_readouts_ceiling(lanes.iter().map(|&(class, _)| class));
+        read.max(lanes.len() as u64) <= ceiling
+    }
+
     /// Its class's readout rows, else its last float row output, else the `out` output's.
     fn readout_for(&self, class: usize) -> Option<usize> {
         let mine = |want: Kind| {
@@ -8499,7 +8544,8 @@ impl<B: Serve> Shell<B> {
             |plane| self.gathers_readout && self.readouts[plane].seam == Kind::Readout,
         )?;
         let readouts = u64::from(lane_count).max(readout_rows.len() as u64);
-        let readouts_ceiling = poem_compiler::arena::readouts_ceiling(&self.budgets.tokens);
+        let readouts_ceiling =
+            self.fire_readouts_ceiling(composition.lanes().iter().map(|row| row.class as usize));
         if readouts > readouts_ceiling {
             return Err(Fault::Ceiling {
                 what: "rows one fire reads logits for",
@@ -10143,7 +10189,8 @@ fn readout_table<B: Serve>(
 /// The bytes an arm's readout seat takes for a fire of `budget`: the host's
 /// read back, at most the fire's readout rows (the runtime's per-fire
 /// ceiling, `poem_compiler::arena::readouts_ceiling`: its lanes' rows and
-/// their drafts) of the widest plane it hosts, or its `voxels` of a voxel
+/// their drafts) of the widest readout plane it hosts, the fire's tokens of
+/// a row plane (every row its lanes carry), or its `voxels` of a voxel
 /// plane, and every lane's score rows beside it.
 fn readout_seat(
     planes: &[ReadoutPlane],
@@ -10159,8 +10206,11 @@ fn readout_seat(
         .iter()
         .filter(|plane| plane.hosts())
         .map(|plane| {
+            // (a row plane's every row a lane carries: the fire's tokens)
             let rows = if plane.voxels {
                 u64::from(voxels)
+            } else if plane.seam == Kind::Rows {
+                u64::from(budget.max_tokens)
             } else {
                 readouts
             };
@@ -11370,7 +11420,7 @@ impl<B: Serve> Shell<B> {
         // has no fire of two classes), nor more images or clips than the
         // artifact was baked for (a class's lane behind another's that
         // carries them too).
-        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize && self.media_fit(lanes));
+        shapes.retain(|lanes| lanes.len() <= lanes_cap as usize && self.walk_fits(lanes));
         // Where the trace buffers a recurrence, a lane buffering its rows at
         // each power of two of rows: the committed scans bind the rung's
         // recurrent planes, which every speculative fire of the rung binds.
@@ -11691,6 +11741,10 @@ impl<B: Serve> Shell<B> {
             )
         });
         shapes.dedup();
+        // No fire of more images or clips than the artifact was baked for,
+        // nor reading out more rows than the load serves one fire: what a
+        // deployment asks for alone.
+        shapes.retain(|lanes| self.walk_fits(lanes));
         // A decode whose token a pass still on the queue writes is fed it on
         // the device: where the weight cache streams the token table's rows,
         // the host cannot lay its misses in the arm's stage, and its gather
@@ -12297,6 +12351,14 @@ impl<B: Serve> Shell<B> {
             (a, b) => a.or(b)?,
         };
         Some(u32::try_from(most).unwrap_or(u32::MAX).max(1))
+    }
+
+    /// Whether a load's walk (the bind walk's and the arm walk's alike)
+    /// names a fire of `lanes`: no more images and clips than the load's
+    /// seats take ([`Self::media_fit`]), no more rows read out than one fire
+    /// serves ([`Self::readouts_fit`]).
+    fn walk_fits(&self, lanes: &[(usize, u32)]) -> bool {
+        self.media_fit(lanes) && self.readouts_fit(lanes)
     }
 
     /// Whether a walk's fire of `lanes` holds no more images and no more
