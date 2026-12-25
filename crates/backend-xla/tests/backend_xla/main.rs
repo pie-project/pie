@@ -11,6 +11,7 @@ mod a_grouped_route_lowers;
 mod a_guest_reading_no_plane_is_refused_at_registration;
 mod a_head_mix_lowers;
 mod a_kv_row_of_no_whole_pool_rows_lays_padded;
+mod a_lane_that_keeps_no_state_names_no_record;
 mod a_load_windowed_in_every_kv_row_pages_by_a_list_of_no_bytes;
 mod a_readout_lands_in_one_plane_shape;
 mod a_readout_program_runs_its_slice_through_its_covers;
