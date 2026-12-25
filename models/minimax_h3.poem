@@ -295,8 +295,11 @@ def denoiser(c):
     )
 
     def forward(s, arm):
+        # (a clip's latents its largest clip's: what a lane of FL2VA's reads)
+        read = made_for(latents_read(c)) if c.temporal_compression > 1 else None
+
         def patched(rows, name, grid, tgrid, default = None):
-            return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels, default = default), grid, c.patch, tgrid)
+            return ops.conv.patchify(rows.input(name, dtype.bf16, "voxel", c.latent_channels, rows = read, default = default), grid, c.patch, tgrid)
 
         text, rest = arm.on(fact.switch("stream", "context")), arm.on(~fact.switch("stream", "context"))
         video, rest = rest.on(fact.switch("stream", "latents")), rest.on(~fact.switch("stream", "latents"))
@@ -440,7 +443,7 @@ def vae_decoder(c):
         appended = arm.on(~fact.switch("stream", "latents"))
         grid = clip.grid()
         tgrid = clip.token_grid([1, 1, 1])
-        latents = ops.conv.patchify(clip.input("latents", dtype.bf16, "voxel", z), grid, [1, 1, 1], tgrid)
+        latents = ops.conv.patchify(clip.input("latents", dtype.bf16, "voxel", z, rows = made_for(latents_read(c), tile = decode_run(c))), grid, [1, 1, 1], tgrid)
         voxels = s.proj_in(s.post_quant(standardize(latents.cast(dtype.f32), s.denorm_bias, s.denorm_scale))).cast(dtype.f32)
         x = merge([voxels, ops.gather.embed(appended.tokens(), s.registers, c.vae_registers).cast(dtype.f32)])
 
@@ -574,6 +577,19 @@ def minimax_h3(c):
         },
     )
 
+def latents_read(c):
+    """The most latents a lane reads: the largest clip's, `spatial_compression`
+    pixels a side and `latent_period` latent frames each `frame_period` past
+    its first `first_frames`."""
+    periods = (c.largest_frames - c.first_frames) // c.frame_period
+    return (c.first_latents + periods * c.latent_period) * (c.largest // (c.spatial_compression * c.spatial_compression))
+
+def decode_run(c):
+    """The most latents a fire of its decode reads: its release's run, a
+    tile of `vae_tile` pixels a side over `vae_clip` latent frames
+    (`decode_clip_chunks`, `decode_tile`)."""
+    return c.vae_clip * (c.vae_tile // c.spatial_compression) * (c.vae_tile // c.spatial_compression)
+
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # MiniMax H3 FL2VA: the joint video-and-audio DiT with its Qwen3-VL text encoder.
@@ -639,6 +655,14 @@ SIZES = {
         first_latents = 2,
         frame_period = 17,
         latent_period = 5,
+        # Its largest clip: 15 s at 24 a second, 345 frames as its VAE reads
+        # them (17n + 5), on its default canvas of at most 768x1344
+        # (diffusers 0.43.0 modular_pipelines/minimax_h3/modular_pipeline.py:
+        # 248-251 `max_duration`, :97-113 `align_num_frames`;
+        # before_denoise.py:185 `canvas_max_pixels`, :399-418). Its code
+        # refuses a longer clip but no larger canvas a caller names.
+        largest = 768 * 1344,
+        largest_frames = 345,
         audio_rate = 40,
         audio_tracks = 2,
     ),
