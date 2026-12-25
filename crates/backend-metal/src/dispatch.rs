@@ -157,6 +157,7 @@ mod tests {
             "gemma3(size=4b)-f16-kv-bf16",
             "qwen3(size=0p6b)-e4m3g128-kv-bf16",
             "qwen35(size=d0p8b)-mxfp4-kv-bf16",
+            "qwen4(size=35b_a3b)-mxfp4-kv-bf16",
         ] {
             assert_eq!(unlike(name), Vec::<String>::new(), "{name}");
         }
