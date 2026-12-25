@@ -1535,7 +1535,6 @@ fn warm(
     let mut objects: Vec<&str> = Vec::with_capacity(places.len());
     let mut landed: Vec<TensorContract> = Vec::new();
     let mut store_bytes = 0u64;
-    let mut residue_bytes = 0u64;
     // Each plane read out of the file, where the artifact stores it whole:
     // its offset and its stored bytes, which a probe compares with the ones
     // the container publishes.
@@ -1548,7 +1547,6 @@ fn warm(
     // run by run ([`Shared::Filled`]): each one's share and the bytes of
     // the stored plane it lies in.
     let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
-    let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
         // A plane the contract derives or re-encodes lands through it: only
@@ -1586,7 +1584,6 @@ fn warm(
             seats.push(Seat::Store(store_bytes));
             objects.push(param.name.as_str());
             store_bytes += place.reserved;
-            residue_bytes += place.full;
             continue;
         };
         let (object, (offset, length, shape)) = object;
@@ -1641,7 +1638,6 @@ fn warm(
             .into());
         }
         from_file[index] = Some((offset, length));
-        stored += place.full;
         objects.push(object);
         let offset = match share {
             None => offset,
@@ -1666,18 +1662,6 @@ fn warm(
         }
         covers.push((param.name.as_str(), offset, place.full));
         seats.push(Seat::Artifact(offset));
-    }
-
-    if residue_bytes.saturating_mul(16) > stored {
-        return Err(Some(format!(
-            "{} of its {} plane(s) are ones this load computes rather than reads — {} \
-             bytes against {stored} stored, which is not a warm load with a residue but \
-             a cold load with a mapping",
-            landed.len(),
-            places.len(),
-            residue_bytes,
-        ))
-        .into());
     }
 
     let map = Mapping::of(path).map_err(|why| Some(why.to_string()))?;
