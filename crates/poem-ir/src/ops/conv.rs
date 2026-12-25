@@ -408,8 +408,8 @@ pub enum Conv {
         causal_t: bool,
         /// What each axis (t, h, w) reads past its edges.
         pad_mode: [PadMode; 3],
-        /// The taps' spacing along each axis; `k` is the spread kernel's
-        /// extent `(taps - 1) · dilation + 1`.
+        /// The taps' spacing along each axis: its `k` taps span
+        /// `(k - 1) · dilation + 1`.
         #[serde(default = "undilated")]
         dilation: [u32; 3],
         /// Each channel convolved alone: the weight is `[C, taps]`.
