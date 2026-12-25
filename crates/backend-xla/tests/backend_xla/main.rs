@@ -31,6 +31,7 @@ mod norm_plane;
 
 mod a_device_open_keeps_the_process_signal_handlers;
 mod a_double_block_fires_two_streams_through_the_engine;
+mod a_load_with_no_memory_limit_seats_its_clips;
 mod a_padded_decode_leaves_another_lanes_state;
 mod a_padded_head_split_lowers;
 mod a_parked_working_set_decodes_on_as_it_would_have;
