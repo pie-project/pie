@@ -136,6 +136,7 @@ enum Seat {
         record: usize,
         view: Tensor,
         map: Map,
+        per: u32,
     },
 }
 
@@ -749,7 +750,12 @@ impl Pools {
                             what: format!("state row {index}'s record piece"),
                         })?;
                     let (view, map) = view(What::State { row: at })?;
-                    Seat::State { record, view, map }
+                    Seat::State {
+                        record,
+                        view,
+                        map,
+                        per: plane.per,
+                    }
                 }
             });
         }
@@ -1736,7 +1742,12 @@ impl Pools {
                     }));
                     records.push(None);
                 }
-                Seat::State { record, view, map } => {
+                Seat::State {
+                    record,
+                    view,
+                    map,
+                    per,
+                } => {
                     let slots = *slots.get(record).ok_or_else(|| Fault::Unbound {
                         what: format!("record table {record}, which this fire staged none of"),
                     })?;
@@ -1746,6 +1757,7 @@ impl Pools {
                         conv_state: view,
                         new_conv_state: view,
                         map,
+                        per,
                     }));
                     records.push(Some(record));
                 }

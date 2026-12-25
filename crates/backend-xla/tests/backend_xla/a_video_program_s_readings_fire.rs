@@ -1,19 +1,15 @@
-//! A convolution that keeps a clip's frames from fire to fire, and one that
-//! only stores them, are refused by name as the fire is traced, before it
-//! reads or writes the pool; a program's other readings fire. Over a dry
-//! device.
+//! Every reading of a video program fires, its streamed autoencoder behind
+//! the frame caches of its clip's record: they were refused by name. A lane
+//! names a record only where its class keeps a state, as the runtime states
+//! it. Over a dry device.
 
 use std::path::Path;
 
 use backend_xla::dit::Clips;
 use backend_xla::serve::InputCell;
 use backend_xla::{Boot, DeviceBoot, Lane, Seated, Shell};
-use poem::ops::conv::{ConvShape, conv3d, store_frames};
-use poem::{Dtype, ForwardHybrid, Input, Platform, Request, StateRows, Weight, trace_hybrid};
-use poem_ir::{InputAxis, PadMode, Trace};
-
-const REFUSED: &str = "a convolution's frame cache (a streamed decode): XLA does not seat a \
-                       clip's own cache yet";
+use poem::{Dtype, Platform, Request};
+use poem_ir::{InputAxis, Trace};
 
 fn load(trace: Trace) -> Shell {
     let voxels = poem_compiler::VoxelLadder::of(&trace, None, None, 8);
@@ -52,6 +48,7 @@ type Fired<'a> = (&'a [(&'a str, &'a str)], u32, Option<[u32; 3]>);
 fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), String> {
     let decls = shell.input_decls();
     assert_eq!(decls.len(), trace.inputs.len(), "every input is read");
+    let classes = shell.classes();
     let mut held = Vec::new();
     for (at, (switches, rows, clip)) in lanes.iter().enumerate() {
         let request = (switches.iter()).fold(Request::new(*rows, false), |r, (name, value)| {
@@ -74,7 +71,12 @@ fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), Str
             };
             to.push((id, bytes));
         }
-        let record = shell.pools().scratch(at as u32, 1).fixed;
+        let class = classes.of(word).expect("a class runs the reading");
+        let record = if class.reads_state {
+            shell.pools().scratch(at as u32, 1).fixed
+        } else {
+            Vec::new()
+        };
         held.push((word, vec![0u32; *rows as usize], cells, shots, record));
     }
     let cells: Vec<Vec<InputCell<'_>>> = (held.iter())
@@ -114,61 +116,25 @@ fn fire(shell: &mut Shell, trace: &Trace, lanes: &[Fired<'_>]) -> Result<(), Str
         .map_err(|why| why.to_string())
 }
 
-/// A convolution of three frames over four channels that reads the two before
-/// a clip from its cache, or one that only stores them.
-struct Streamed {
-    stores: bool,
-}
-
-impl ForwardHybrid for Streamed {
-    fn states(&self) -> StateRows {
-        let mut states = StateRows::new();
-        states.state("frames", [2, 4], Dtype::Bf16);
-        states
-    }
-
-    fn forward(&self, inputs: Input) {
-        let grid = inputs.grid();
-        let x = inputs.input("x", Dtype::Bf16, InputAxis::Voxel, 4, None);
-        let x = poem::ops::elemwise::silu(&x);
-        let cache = inputs.state("frames");
-        let (y, to) = if self.stores {
-            (store_frames(&x, &grid, cache, 2), grid.clone())
-        } else {
-            let w = Weight::sym("w", [4, 12], Dtype::Bf16);
-            let shape = ConvShape::conv3d([3, 1, 1], [1; 3], [0; 3]).causal(PadMode::Zero);
-            conv3d(&x, &grid, &w, None, shape, Some(cache))
-        };
-        poem::output("y", &y, Some(&to));
-    }
-}
-
 #[test]
-fn a_convolution_s_frame_cache_is_refused_by_name() {
-    for stores in [false, true] {
-        let trace = trace_hybrid("a stream", &Streamed { stores }, Platform::Xla);
-        let mut shell = load(trace.clone());
-        let why = fire(&mut shell, &trace, &[(&[], 1, Some([4, 1, 1]))]).unwrap_err();
-        assert!(why.contains(REFUSED), "{why}");
-    }
-}
-
-#[test]
-fn a_video_program_s_other_readings_fire() {
+fn a_video_program_s_readings_fire() {
     let trace = poem_compiler::catalog::trace_of("wan2", Dtype::Bf16, Dtype::Bf16, Platform::Xla);
     let mut shell = load(trace.clone());
-    fire(&mut shell, &trace, &[(&[("reading", "text")], 8, None)]).unwrap();
     let latents: &[_] = &[("reading", "denoise"), ("stream", "latents")];
     let context: &[_] = &[("reading", "denoise"), ("stream", "context")];
-    let lanes = [(latents, 64, Some([1, 16, 16])), (context, 8, None)];
-    fire(&mut shell, &trace, &lanes).unwrap();
-    for reading in ["vae.decode", "vae.encode"] {
-        let why = fire(
-            &mut shell,
-            &trace,
-            &[(&[("reading", reading)], 1, Some([1, 16, 16]))],
-        )
-        .unwrap_err();
-        assert!(why.contains(REFUSED), "{reading}: {why}");
+    let [text, decode, encode]: [&[_]; 3] = [
+        &[("reading", "text")],
+        &[("reading", "vae.decode")],
+        &[("reading", "vae.encode")],
+    ];
+    let picture = Some([1, 16, 16]);
+    let fires: [&[Fired<'_>]; 4] = [
+        &[(text, 8, None)],
+        &[(latents, 64, picture), (context, 8, None)],
+        &[(decode, 1, picture); 2],
+        &[(encode, 1, picture); 2],
+    ];
+    for lanes in fires {
+        fire(&mut shell, &trace, lanes).unwrap_or_else(|why| panic!("{:?}: {why}", lanes[0].0));
     }
 }

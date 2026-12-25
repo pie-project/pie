@@ -448,6 +448,113 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
     }
 }
 
+/// A causal convolution over two clips a fire, each fire's frames read behind
+/// the ones the fire before stored: the clips coded in two pieces answer as
+/// they do whole, each cache in its own slot of a slab of eight rows a slot,
+/// of one, and of one padded, and no other slot is written.
+#[test]
+fn a_stream_in_pieces_answers_as_its_clips_whole() {
+    const C: usize = 4;
+    const PLANE: usize = 6;
+    const FRAMES: usize = 2;
+    const SLOTS: usize = 5;
+    let conv = Conv3d {
+        k: [3, 1, 1],
+        stride: [1; 3],
+        pad: [2, 0, 0],
+        pad_back: [0; 3],
+        causal_t: true,
+        pad_mode: [PadMode::Zero; 3],
+        dilation: [1; 3],
+        depthwise: false,
+    };
+    let held = FRAMES * PLANE * C;
+    let w = data(C * 3 * C, 51);
+    // Two clips of seven and five frames.
+    let clips = [data(7 * PLANE * C, 52), data(5 * PLANE * C, 53)];
+    let seats = [3usize, 1];
+    let run = |pieces: [&[usize]; 2], per: usize, width: usize| -> Option<Vec<Vec<f32>>> {
+        let stride = per * width;
+        let mut slab = vec![9.0f32; SLOTS * stride];
+        for seat in seats {
+            slab[seat * stride..(seat + 1) * stride].fill(0.0);
+        }
+        let mut done = [0usize; 2];
+        let mut outs = vec![Vec::new(), Vec::new()];
+        for fire in 0..pieces[0].len() {
+            let frames = [pieces[0][fire], pieces[1][fire]];
+            let mut x = Vec::new();
+            let mut boxes: Vec<Clip> = Vec::new();
+            for (at, n) in frames.iter().enumerate() {
+                boxes.push([*n as i32, 2, 3, (x.len() / C) as i32]);
+                x.extend(&clips[at][done[at] * PLANE * C..(done[at] + n) * PLANE * C]);
+            }
+            let rows = x.len() / C;
+            let mut b = Bench::new();
+            let xt = b.bf16(rows as u32, C as u32, &x);
+            let wt = b.bf16(C as u32, 3 * C as u32, &w);
+            let grid = b.i32(2, 4, &flat(&boxes));
+            let slots = b.i32(2, 1, &seats.map(|seat| seat as i32));
+            let bank = b.bf16((SLOTS * per) as u32, width as u32, &slab);
+            let cache = b.zeros(dtype::Dtype::Bf16, (rows * FRAMES) as u32, C as u32);
+            let y = b.zeros(dtype::Dtype::Bf16, rows as u32, C as u32);
+            let ran = b
+                .run(|ctx| {
+                    backend_xla::lower::lower(ctx, |l| {
+                        let (xv, wv, g) = (l.read(xt)?, l.read(wt)?, l.read(grid)?);
+                        let (s, bv) = (l.read(slots)?, l.read(bank)?);
+                        let (per, frames) = (per as u32, FRAMES as u32);
+                        let (to, at) = (cache.landing(), y.landing());
+                        let kept = conv::cache::cache_gather(l.f(), bv, per, s, g, frames, to)?;
+                        l.land(cache, kept)?;
+                        let kept = l.read(cache)?;
+                        let v = conv::conv3d::conv3d(
+                            l.f(),
+                            xv,
+                            g,
+                            wv,
+                            None,
+                            conv,
+                            Some(kept),
+                            at,
+                            g,
+                            [0, 0],
+                        )?;
+                        l.land(y, v)?;
+                        let v =
+                            conv::cache::cache_store(l.f(), xv, kept, s, g, frames, bv, per, 0)?;
+                        l.land(bank, v)
+                    })
+                })
+                .unwrap();
+            if !ran {
+                return None;
+            }
+            slab = b.read_f32(bank);
+            let y = b.read_f32(y);
+            for (at, n) in frames.iter().enumerate() {
+                let first = boxes[at][3] as usize * C;
+                outs[at].extend(&y[first..first + n * PLANE * C]);
+                done[at] += n;
+            }
+        }
+        for slot in (0..SLOTS).filter(|slot| !seats.contains(slot)) {
+            let kept = &slab[slot * stride..(slot + 1) * stride];
+            assert!(kept.iter().all(|v| *v == 9.0), "slot {slot} is no clip's");
+        }
+        Some(outs)
+    };
+    let Some(whole) = run([&[7], &[5]], 1, held) else {
+        return;
+    };
+    for (per, width) in [(8, held / 8), (1, held), (1, held + 16)] {
+        let pieces = run([&[1, 6], &[4, 1]], per, width).unwrap();
+        for (got, want) in pieces.iter().zip(&whole) {
+            assert_close(got, want, 0.0, 0.0);
+        }
+    }
+}
+
 /// A channel attends its group's within its clip, over each clip's own rows:
 /// the host's answer, whichever order the clips lie in and whatever the rows
 /// of none hold.

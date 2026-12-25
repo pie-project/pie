@@ -6,6 +6,7 @@ use crate::lower::stablehlo::conv::{
 };
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Combine, Elem, Func, ScatterDims, Val};
+use crate::lower::stablehlo::lanes::{flat_i32, land_slots, take_slots};
 use crate::lower::stablehlo::tensor::{Landing, Operand, Stored};
 use dtype::Dtype;
 
@@ -59,22 +60,31 @@ fn cache_checks(
     Ok(lanes)
 }
 
-/// Each lane's slot index, `[rows]`, from the first `lanes` entries of the
-/// slot table.
-fn slots_at(f: &mut Func, slot_ids: Operand, lanes: u32, lane: Val) -> Result<Val, Error> {
-    let s = slot_ids.val;
-    let s = f.reshape(s, &[slot_ids.elements() as i64])?;
-    let s = f.slice_axis(s, 0, 0, i64::from(lanes))?;
-    take1(f, s, lane)
+/// The lanes' slots, `[lanes]`, and their blocks of the slab one after
+/// another, `[lanes · per · width]`: a slab may be the whole pool, whose
+/// elements no i32 counts, so only the fire's blocks of it are addressed.
+fn blocks(
+    f: &mut Func,
+    slab: Operand,
+    per: u32,
+    slot_ids: Operand,
+    lanes: u32,
+) -> Result<(Val, Val), Error> {
+    let slots = flat_i32(f, slot_ids)?;
+    let slots = f.slice_axis(slots, 0, 0, i64::from(lanes))?;
+    let held = take_slots(f, slab.val, slots, i64::from(per))?;
+    let n = f.ty(held).elements();
+    Ok((slots, f.reshape(held, &[n])?))
 }
 
 /// Reads each clip's `frames` cached frames out of its slot of the slab
-/// (`[slots, frames*h*w*C]` flat per slot) into `cache`, clips packed in lane
+/// (`per` rows of it, `frames*h*w*C` flat from their front) into `cache`, clips packed in lane
 /// order; what no clip holds, or what runs past a slot, reads zero.
 /// kernels-cuda `conv::cache::cache_gather`.
 pub fn cache_gather(
     f: &mut Func,
     slab: Operand,
+    per: u32,
     slot_ids: Operand,
     grid: Operand,
     frames: u32,
@@ -85,7 +95,7 @@ pub fn cache_gather(
     let (rows, c) = (i64::from(cache.rows), i64::from(cache.width));
     let g = grid.val;
     let (at, _, base) = cache_rows(f, g, frames, rows)?;
-    let slot = slots_at(f, slot_ids, lanes, at.lane)?;
+    let (_, held) = blocks(f, slab, per, slot_ids, lanes)?;
     let dims = [rows, c];
     let row = f.iota(Elem::I32, &dims, 0);
     let col = f.iota(Elem::I32, &dims, 1);
@@ -93,16 +103,14 @@ pub fn cache_gather(
     let local = f.sub(row, base)?;
     let local = mul_k(f, local, c)?;
     let local = f.add(local, col)?;
-    let stride = i64::from(slab.width);
+    let stride = i64::from(per) * i64::from(slab.width);
     let fits = cmp_k(f, Cmp::Lt, local, stride)?;
     let valid = spread(f, at.valid, &dims, &[0])?;
     let valid = f.and(valid, fits)?;
-    let slot = spread(f, slot, &dims, &[0])?;
-    let idx = mul_k(f, slot, stride)?;
+    let lane = spread(f, at.lane, &dims, &[0])?;
+    let idx = mul_k(f, lane, stride)?;
     let idx = f.add(idx, local)?;
-    let s = slab.val;
-    let v = take_elems(f, s, idx, valid)?;
-    Ok(v)
+    take_elems(f, held, idx, valid)
 }
 
 /// Writes each clip's last `frames` frames into its slot of the slab: frame
@@ -118,6 +126,7 @@ pub fn cache_store(
     grid: Operand,
     frames: u32,
     slab: Operand,
+    per: u32,
     x_base: u32,
 ) -> Result<Val, Error> {
     let grid = crate::lower::stablehlo::conv::rebased(f, grid, x_base)?;
@@ -129,7 +138,7 @@ pub fn cache_store(
     let (rows, c) = (i64::from(cache.rows), i64::from(cache.width));
     let g = grid.val;
     let (at, b, base) = cache_rows(f, g, frames, rows)?;
-    let slot = slots_at(f, slot_ids, lanes, at.lane)?;
+    let (slots, held) = blocks(f, slab, per, slot_ids, lanes)?;
     // Per row: the frame of the block and the voxel in the plane.
     let local_row = f.iota(Elem::I32, &[rows], 0);
     let local_row = f.sub(local_row, base)?;
@@ -165,25 +174,21 @@ pub fn cache_store(
     let local = spread(f, local_row, &dims, &[0])?;
     let local = mul_k(f, local, c)?;
     let local = f.add(local, col)?;
-    let stride = i64::from(slab.width);
+    let stride = i64::from(per) * i64::from(slab.width);
     let fits = cmp_k(f, Cmp::Lt, local, stride)?;
     let valid = spread(f, at.valid, &dims, &[0])?;
     let valid = f.and(valid, fits)?;
-    let slot = spread(f, slot, &dims, &[0])?;
-    let idx = mul_k(f, slot, stride)?;
+    let lane = spread(f, at.lane, &dims, &[0])?;
+    let idx = mul_k(f, lane, stride)?;
     let idx = f.add(idx, local)?;
     let far = k(f, idx, i64::from(i32::MAX));
     let idx = f.select(valid, idx, far)?;
     let n = rows * c;
     let idx = f.reshape(idx, &[n, 1])?;
     let value = f.reshape(value, &[n])?;
-    let s = slab.val;
-    let slab_elem = f.elem(s);
-    let value = f.convert(value, slab_elem);
-    let total = i64::from(slab.rows) * stride;
-    let flat = f.reshape(s, &[total])?;
-    let flat = f.scatter(
-        flat,
+    let value = f.convert(value, f.elem(held));
+    let next = f.scatter(
+        held,
         idx,
         value,
         &ScatterDims {
@@ -195,5 +200,10 @@ pub fn cache_store(
         },
         Combine::Set,
     )?;
-    Ok(flat)
+    let next = f.reshape(next, &[i64::from(lanes), stride])?;
+    // A clip of no voxels (a padding lane's) holds no slot.
+    let bx = boxes(f, g)?;
+    let voxels = bx.voxels(f)?;
+    let write = cmp_k(f, Cmp::Gt, voxels, 0)?;
+    Ok(land_slots(f, slab.val, slots, write, next, i64::from(per))?)
 }
