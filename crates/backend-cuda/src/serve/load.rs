@@ -5821,7 +5821,8 @@ mod main_seat_tests {
     /// its denoiser reads beside them. Where a text encoder keeps kv, that
     /// text is no less than the longest prompt its driver admits (its
     /// meta's `text.max_tokens`, padded out as it pads, no longer than the
-    /// context; the context where it cuts nowhere): z_image's prompt, read
+    /// context; the context where it cuts nowhere; none where its meta names
+    /// no prompt, as haru's frames read one row of its own): z_image's prompt, read
     /// only in its denoiser's fire, states no most, so the lane counts the
     /// 4096 rows of the context beside 2048²'s 16384 patches, past the 512
     /// its driver admits, and its top is a rung of at least 20480, where one
@@ -5859,6 +5860,9 @@ mod main_seat_tests {
                     .unwrap_or(0)
             });
             let text = &meta["text"];
+            if text.is_null() && conditions.is_none() {
+                return 0;
+            }
             let most = (text["max_tokens"].as_u64())
                 .or(conditions)
                 .unwrap_or(u64::from(context));
