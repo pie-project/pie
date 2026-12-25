@@ -39,6 +39,7 @@ mod a_lane_s_pool_is_its_own_whatever_order_its_groups_are_seated_in;
 mod a_norm_reads_the_f32_planes_a_model_holds;
 mod a_padded_head_split_answers_the_host;
 mod a_picture_reads_on_to_its_ceiling;
+mod a_pool_entry_is_filed_in_the_pool_of_the_lane_that_closed_it;
 mod a_prompt_scan_lands_its_snapshots;
 mod a_q4_0_bank_s_routed_rows_answer_their_dots;
 mod a_refused_lane_is_refused_alone;
