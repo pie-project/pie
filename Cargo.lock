@@ -5353,6 +5353,7 @@ dependencies = [
  "pie-eta-ir",
  "pie-poem",
  "pie-poem-compiler",
+ "pie-poem-exec",
  "pie-poem-ir",
  "pie-profile",
  "policy",

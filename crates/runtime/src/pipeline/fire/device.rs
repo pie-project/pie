@@ -426,6 +426,23 @@ pub(super) async fn fire_device_geometry<C: FireContext>(
         fire_wide_mask,
         device_rows.as_deref(),
     );
+    // The device places these rows past what each lane's set froze, the least
+    // they can stand on: a set whose frozen length lags (frames in flight,
+    // `folded_exact` false) can pass its table by the rows it lags before one
+    // is refused. The context stops it first where it is no longer than the
+    // table. It is longer in the programs `engine::load`'s test names, and
+    // they are safe only for placing those lanes from the host: another must
+    // too. Positions the device computes the host does not see, and the
+    // context alone holds them.
+    if !states_positions
+        && let Err(refusal) =
+            super::admit_pass_positions(&req, crate::model::model().classes(), |lane| {
+                pass_lanes.places[lane].folded
+            })
+    {
+        record_submit_failure(ctx, &fwd, &pipeline_failure, &refusal);
+        return Ok(Err(refusal));
+    }
     let reads_each_other = reads_each_other(&req);
     if let Err(refusal) = crate::inferlet::process::said(
         "seat the lanes",

@@ -601,33 +601,25 @@ pub fn lane_classes(
         )
     });
     let patches = token_patches(trace, &compiled.classes);
-    // Each position table and the classes reading it: what bounds a pass
-    // its class reads whole (plbert's 512 rows).
-    let positions: Vec<(u32, ClassSet)> = (trace.nodes.iter())
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
-                if matches!(
-                    trace.values.get(ids.0 as usize).map(|value| &value.def),
-                    Some(Def::Input(RuntimeInput::Positions))
-                ) =>
-            {
-                Some(*vocab)
+    // Each position table and the classes reading it: what bounds a lane of
+    // them, and a pass its class reads whole (plbert's 512 rows).
+    let tables: Vec<(u32, ClassSet)> = (trace.position_tables().into_iter())
+        .map(|(at, rows)| {
+            let mut readers = ClassSet::default();
+            for region in compiled.template() {
+                if region.nodes.contains(&(at as u32)) {
+                    for class in region.mask.iter() {
+                        readers.insert(class);
+                    }
+                }
             }
-            _ => None,
-        })
-        .collect::<std::collections::BTreeSet<u32>>()
-        .into_iter()
-        .map(|rows| {
-            let readers = classes_running(trace, compiled, |op| {
-                matches!(op, poem_ir::Operation::Gather(poem_ir::Gather::Embed { ids, vocab, .. })
-                if *vocab == rows && matches!(
-                    trace.values.get(ids.0 as usize).map(|value| &value.def),
-                    Some(Def::Input(RuntimeInput::Positions))
-                ))
-            });
             (rows, readers)
         })
         .collect();
+    let positions = |class: usize| {
+        let read = tables.iter().filter(|(_, readers)| readers.contains(class));
+        read.map(|(rows, _)| *rows).min()
+    };
     // Each voxel class's own rows at the rung it was carved at: a class
     // reading a voxel input, or token patches of its clips.
     let voxels = classes_reading(trace, compiled, |def| {
@@ -665,16 +657,11 @@ pub fn lane_classes(
                     .collect(),
                 patch: patches[class],
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
+                positions: positions(class),
                 whole: {
                     let stated = (trace.whole_tokens.iter())
                         .filter(|whole| landed.words.iter().any(|&word| whole.over.holds(word)));
                     let lanes = stated.clone().map(|whole| whole.lanes).max();
-                    // (a position table bounds a lane's rows; else the
-                    // length the program states, where it states one)
-                    let table = (positions.iter())
-                        .filter(|(_, readers)| readers.contains(class))
-                        .map(|(rows, _)| *rows)
-                        .max();
                     // (the longest stated, none where one states no length:
                     // it reads all a lane's rows)
                     let most = stated
@@ -682,7 +669,9 @@ pub fn lane_classes(
                         .try_fold(0, |longest, most| most.map(|most| longest.max(most)));
                     lanes.map(|lanes| poem_ir::WholePass {
                         lanes,
-                        positions: table.or(most),
+                        // (a position table bounds a lane's rows, and the
+                        // length the program states, where it states one)
+                        positions: (positions(class).into_iter()).chain(most).min(),
                     })
                 },
             })

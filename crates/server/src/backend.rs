@@ -105,43 +105,7 @@ fn ceiling_budgets(
             engine.kind()
         )
     })?;
-    Ok(budgets_of_ceiling(ceiling, max_context, declared))
-}
-
-/// [`ceiling_budgets`] over a stated ceiling: a local engine's, or the one a
-/// remote shard's facts carry.
-#[cfg_attr(not(feature = "net"), allow(dead_code))]
-fn budgets_of_ceiling(
-    ceiling: engine::load::FireCeiling,
-    max_context: Option<u32>,
-    declared: Option<u32>,
-) -> engine::Budgets {
-    use engine::load::{ContextFrom, ContextRule};
-    let defaults = engine::Budgets::default();
-    let page_size = ceiling.page_size.unwrap_or(defaults.page_size);
-    let stated = max_context.filter(|&len| len > 0);
-    // Unstated: the context the model declares, where the engine fits it to
-    // the device; else the default length.
-    let declared = declared.filter(|_| ceiling.context == ContextRule::Fits);
-    let (context, context_from) = match (stated, declared) {
-        (Some(len), _) => (len, ContextFrom::Stated),
-        (None, Some(len)) => (len, ContextFrom::Declared),
-        (None, None) => (defaults.max_context, ContextFrom::Default),
-    };
-    engine::Budgets {
-        max_lanes: ceiling.lanes,
-        max_tokens: ceiling.tokens,
-        buckets: Vec::new(),
-        max_adapters: 0,
-        page_size,
-        max_context: context.max(page_size),
-        context_from,
-        slots: 0,
-        max_patches: None,
-        max_images: None,
-        max_voxels: None,
-        max_clips: None,
-    }
+    Ok(engine::Budgets::of_ceiling(ceiling, max_context, declared))
 }
 
 #[cfg(feature = "backend-cuda")]
@@ -1438,9 +1402,11 @@ fn open_gpu_endpoints(
             let b = match (kind.as_str(), shard.fire_ceiling()) {
                 #[cfg(feature = "backend-cuda")]
                 ("cuda", _) => cuda_budgets(ctx.max_context, declared_context(ctx.snapshot_dir)),
-                (_, Some(ceiling)) => {
-                    budgets_of_ceiling(ceiling, ctx.max_context, declared_context(ctx.snapshot_dir))
-                }
+                (_, Some(ceiling)) => engine::Budgets::of_ceiling(
+                    ceiling,
+                    ctx.max_context,
+                    declared_context(ctx.snapshot_dir),
+                ),
                 _ if pp_stages > 1 => {
                     let defaults = engine::Budgets::default();
                     let page_size = engine::load::CUDA_PAGE_SIZE;
