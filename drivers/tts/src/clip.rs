@@ -341,13 +341,25 @@ mod tests {
     /// seconds the deployment hears.
     #[test]
     fn a_clip_longer_than_a_pass_is_refused_by_its_seconds() {
-        let meta: Meta = serde_json::from_str(
-            r#"{"input": "clip", "prompt": ["{heard}"], "stages": [], "frames": "f",
-                "rows": "r", "group": 2, "frame_samples": 2940, "least_seconds": 1.0,
-                "resample": {"from": 44100, "to": 44160, "zeros": 16, "rolloff": 0.99},
-                "most_frames": 1024}"#,
-        )
-        .unwrap();
+        let meta = Meta {
+            input: "clip".into(),
+            prompt: vec![HEARD.into()],
+            reads: Reads::Staged(Staged {
+                stages: Vec::new(),
+                frames: "f".into(),
+                rows: "r".into(),
+                group: 2,
+                frame_samples: 2940,
+                resample: Resample {
+                    from: 44100,
+                    to: 44160,
+                    zeros: 16,
+                    rolloff: 0.99,
+                },
+                least_seconds: 1.0,
+                most_frames: 1024,
+            }),
+        };
         let bounds = meta.bounds(256);
         assert_eq!(bounds, (44100, 256 * 2940));
         assert_eq!(meta.refusal(256 * 2940, bounds), None);
