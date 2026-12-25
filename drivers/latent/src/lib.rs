@@ -838,6 +838,120 @@ fn size_refusal(
     Ok(Some(ApiError::openai(message, Some("size"))))
 }
 
+/// The largest square side, in pixels, a reference is staged at: under its
+/// layout's `max_pixels` (a megapixel for FLUX.2, as its release scales a
+/// larger one), each side a whole `multiple`; `None` where it states none.
+fn largest_reference(layout: reference::Layout) -> Option<u32> {
+    let m = layout.multiple.max(1);
+    let side = u32::try_from(layout.max_pixels?.isqrt()).unwrap_or(u32::MAX);
+    Some((side / m).max(1) * m)
+}
+
+/// The refusal of an edit whose reference pictures (`staged`, as the model
+/// reads them, in pixels) pass one pass beside the picture asked at `asked`
+/// pixels (`latents`, on `step`'s grid), where smaller ones would not:
+/// `drawn(side, latents)` admits a picture of `latents` beside every
+/// reference cut to a square of `side` pixels, the checks that admit the
+/// picture itself. It names the largest square reference drawn beside the
+/// picture asked (each side a whole `multiple`, at most `largest`, the most
+/// the model stages; where it states none, the longest side sent, so no
+/// reference past the pictures sent is tried), then, where the model states
+/// its most, the largest picture in its shape drawn beside references of
+/// it; where
+/// no reference is drawn beside it, the largest square picture drawn beside
+/// references of its own size. `None` where the references are not what
+/// refuses it: the largest reference staged beside it, or none at all,
+/// leaves the picture refused alike (the picture's own refusal stands).
+/// No memory is named: what bounds these is the rows of one pass.
+fn reference_refusal(
+    step: SizeStep,
+    (asked, default): ((u32, u32), bool),
+    latents: (u32, u32),
+    staged: &[(u32, u32)],
+    (multiple, stated): (u32, Option<u32>),
+    mut drawn: impl FnMut(u32, (u32, u32)) -> std::result::Result<bool, Failed>,
+) -> std::result::Result<Option<ApiError>, Failed> {
+    let m = multiple.max(1);
+    let sent = staged.iter().map(|&(w, h)| w.max(h)).max().unwrap_or(m);
+    let largest = stated.unwrap_or((sent / m).max(1) * m);
+    let steps = (largest / m).max(1);
+    // (the most `k` that `(k + 1) · m` is drawn at, `None` where not `m`)
+    let side = most_below(steps, |k| drawn((k + 1) * m, latents))?.map(|k| (k + 1) * m);
+    // (references no larger than the largest drawn beside it: not theirs)
+    if side.is_some_and(|side| {
+        staged
+            .iter()
+            .all(|&(w, h)| u64::from(w) * u64::from(h) <= u64::from(side) * u64::from(side))
+    }) {
+        return Ok(None);
+    }
+    let named = |sides: &[(u32, u32)]| {
+        sides
+            .iter()
+            .map(|(w, h)| format!("{w}x{h}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let these = match staged.len() {
+        1 => format!("this reference ({}) does", named(staged)),
+        n => format!("these {n} references ({}) together do", named(staged)),
+    };
+    let (w, h) = asked;
+    let picture = if default {
+        format!("the {w}x{h} picture it gets, as no `size` is named")
+    } else {
+        format!("the {w}x{h} picture asked")
+    };
+    let head = format!("{these} not fit in one pass beside {picture}");
+    let each = if staged.len() > 1 { " each" } else { "" };
+    let message = match side {
+        Some(side) => {
+            let full = match stated {
+                None => None,
+                Some(largest) => Some(step.largest_in_shape(latents, |at| {
+                    Ok((!drawn(largest, at)?).then(|| ApiError::openai(String::new(), None)))
+                })?),
+            };
+            let full = match full {
+                None => String::new(),
+                Some(Some(most)) => format!(
+                    "; references of {largest}x{largest}{each} fit beside a picture of at most \
+                     {}",
+                    step.named(most)
+                ),
+                Some(None) => format!(
+                    "; no picture this deployment draws fits beside references of \
+                     {largest}x{largest}{each}"
+                ),
+            };
+            format!(
+                "{head}: send references of at most {side}x{side}{each}, or ask a smaller \
+                 `size`{full}"
+            )
+        }
+        None => {
+            // (square pictures, each beside references of its own size)
+            let g = step.grid;
+            let long = latents.0.max(latents.1).max(g) / g;
+            let most = most_below(long, |k| {
+                let at = ((k + 1) * g, (k + 1) * g);
+                drawn((at.0 * step.sc).min(largest), at)
+            })?;
+            match most {
+                Some(k) => {
+                    let at = step.named(((k + 1) * g, (k + 1) * g));
+                    format!(
+                        "{head}, at any reference size: an edit here draws at most {at} beside \
+                         references of {at}{each}"
+                    )
+                }
+                None => format!("{head}: this deployment draws no edit beside these references"),
+            }
+        }
+    };
+    Ok(Some(ApiError::openai(message, Some("image"))))
+}
+
 /// An image request of `http`, a form or a JSON body, and the whole body
 /// its pictures are read from; what it names that is not read is logged.
 async fn image_request(
@@ -1254,7 +1368,9 @@ async fn generate(
             }
         }
     };
-    let mut check = |(w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
+    let check = |streams: &mut Vec<sampler::Stream>,
+                 (w, h): (u32, u32)|
+     -> std::result::Result<Option<ApiError>, Failed> {
         for &(reading, most) in &bounds {
             if let Err(refused) = images::voxels_fit(reading, w * h, most, release) {
                 return Ok(Some(refused));
@@ -1263,9 +1379,9 @@ async fn generate(
         if let Some(refused) = decode_refusal(tiling, one_fire, 1, w * h) {
             return Ok(Some(refused));
         }
-        shape(&mut streams, [1, h, w, c]);
+        shape(streams, [1, h, w, c]);
         let d = sampler::Denoise {
-            streams: &streams,
+            streams,
             made: &made,
             items: req.n,
             seed: req.seed,
@@ -1284,12 +1400,52 @@ async fn generate(
         }
         Ok(None)
     };
-    let mut refusal = size_refusal(step, asked, !req.sized, (lw, lh), &mut check)?;
+    let mut refusal = size_refusal(step, asked, !req.sized, (lw, lh), |at| {
+        check(&mut streams, at)
+    })?;
+    // An edit whose pictures leave the picture asked no room in one pass is
+    // refused for its pictures: the largest square reference that is drawn
+    // beside it, and the largest picture beside a reference as large as the
+    // model stages one ([`reference_refusal`]).
+    if refusal.is_some() && !pictures.is_empty() {
+        let layout = reference::Layout::of(meta.get(reference::STREAM), sc)?;
+        let staged: Vec<(u32, u32)> = pictures.iter().map(|p| (p.width(), p.height())).collect();
+        let stated = largest_reference(layout);
+        let mut beside = |side: u32, at: (u32, u32)| -> std::result::Result<bool, Failed> {
+            let stand_in = Channel::new([1, side / sc, side / sc, c], dtype::f32);
+            let mut held = Vec::new();
+            for stream in streams.iter_mut().filter(|s| s.name == reference::STREAM) {
+                if let Some(given) = stream.given.iter_mut().find(|(n, _)| n == "latents") {
+                    held.push(std::mem::replace(&mut given.1, stand_in));
+                }
+            }
+            let drawn = check(&mut streams, at).map(|refused| refused.is_none());
+            let mut held = held.into_iter();
+            for stream in streams.iter_mut().filter(|s| s.name == reference::STREAM) {
+                if let Some(given) = stream.given.iter_mut().find(|(n, _)| n == "latents")
+                    && let Some(own) = held.next()
+                {
+                    given.1 = own;
+                }
+            }
+            drawn
+        };
+        if let Some(refused) = reference_refusal(
+            step,
+            (asked, !req.sized),
+            (lw, lh),
+            &staged,
+            (layout.multiple, stated),
+            &mut beside,
+        )? {
+            refusal = Some(refused);
+        }
+    }
     // (a picture naming no size whose fires the prompt's rows leave short at
     // its seats' largest is drawn at the largest in its shape they leave, so
     // its size is the prompt's too)
     let fewer = match refusal {
-        Some(_) if named_none => step.largest_in_shape((lw, lh), &mut check)?,
+        Some(_) if named_none => step.largest_in_shape((lw, lh), |at| check(&mut streams, at))?,
         _ => None,
     };
     if let Some(at) = fewer {
@@ -1936,6 +2092,139 @@ mod tests {
                 .contains("draws at most 1248x832 in this shape"),
             "{}",
             refused.message()
+        );
+    }
+
+    /// An edit whose references pass one pass beside the picture asked is
+    /// refused for its references: the largest square reference drawn
+    /// beside it (exactly: that size passes, a step larger does not), each
+    /// of several, and the largest picture beside a megapixel reference;
+    /// where none is drawn beside it, the largest square edit; no memory.
+    /// References that fit leave the picture's own refusal.
+    #[test]
+    fn an_edit_too_large_for_one_pass_names_the_largest_reference_drawn() {
+        // flux2: 8 pixels a latent, a token 2x2 latents; a reference's
+        // token 16 pixels square; a pass of at most `top` tokens beside a
+        // prompt of 512
+        let step = SizeStep { sc: 8, grid: 2 };
+        let fits = |top: u32, refs: u32| {
+            move |side: u32, (w, h): (u32, u32)| -> std::result::Result<bool, Failed> {
+                Ok(w * h / 4 + refs * (side / 16) * (side / 16) + 512 <= top)
+            }
+        };
+        let refused = |top, refs: &[(u32, u32)], asked: (u32, u32)| {
+            reference_refusal(
+                step,
+                (asked, false),
+                (asked.0 / 8, asked.1 / 8),
+                refs,
+                (16, Some(1024)),
+                fits(top, refs.len() as u32),
+            )
+            .ok()
+            .expect("checked")
+        };
+        let said = |refusal: Option<ApiError>| {
+            let refusal = refusal.expect("refused");
+            assert_eq!((refusal.status, refusal.param()), (400, Some("image")));
+            let message = refusal.message().to_string();
+            assert!(
+                !message.contains("budget_device") && !message.contains("memory"),
+                "{message}"
+            );
+            message
+        };
+        let mega = [(1024, 1024)];
+        // 512x512 beside a megapixel photo, 4096 tokens a pass: 800x800 is
+        // the largest beside it, and no picture beside the photo itself
+        let message = said(refused(4096, &mega, (512, 512)));
+        assert!(message.contains("this reference (1024x1024) does not fit in one pass beside the 512x512 picture asked"), "{message}");
+        assert!(
+            message.contains("references of at most 800x800,"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("no picture this deployment draws fits beside references of 1024x1024"),
+            "{message}"
+        );
+        assert!(fits(4096, 1)(800, (64, 64)).ok().expect("checked"));
+        assert!(!fits(4096, 1)(816, (64, 64)).ok().expect("checked"));
+        // two of them: the bound is their sum, named for each
+        let message = said(refused(4096, &[(1024, 1024), (1024, 768)], (512, 512)));
+        assert!(
+            message.contains("these 2 references (1024x1024, 1024x768) together do not fit"),
+            "{message}"
+        );
+        assert!(
+            message.contains("references of at most 560x560 each"),
+            "{message}"
+        );
+        assert!(fits(4096, 2)(560, (64, 64)).ok().expect("checked"));
+        assert!(!fits(4096, 2)(576, (64, 64)).ok().expect("checked"));
+        // 8192 tokens a pass, 1024x1024 asked: 944x944 beside it, and a
+        // megapixel photo beside a picture of 944x944
+        let message = said(refused(8192, &mega, (1024, 1024)));
+        assert!(
+            message.contains("references of at most 944x944,"),
+            "{message}"
+        );
+        assert!(
+            message.contains("references of 1024x1024 fit beside a picture of at most 944x944"),
+            "{message}"
+        );
+        assert!(fits(8192, 1)(1024, (118, 118)).ok().expect("checked"));
+        assert!(!fits(8192, 1)(1024, (120, 120)).ok().expect("checked"));
+        // a picture no reference fits beside: the largest square edit
+        let message = said(refused(4096, &mega, (1024, 1024)));
+        assert!(message.contains("at any reference size: an edit here draws at most 672x672 beside references of 672x672"), "{message}");
+        assert!(fits(4096, 1)(672, (84, 84)).ok().expect("checked"));
+        assert!(!fits(4096, 1)(688, (86, 86)).ok().expect("checked"));
+        // references that fit: the picture's own refusal stands
+        assert!(refused(4096, &[(512, 512)], (512, 512)).is_none());
+        // no size named: the picture it gets, said so
+        let named_none = reference_refusal(
+            step,
+            ((1024, 1024), true),
+            (128, 128),
+            &mega,
+            (16, Some(1024)),
+            fits(4096, 1),
+        )
+        .ok()
+        .expect("checked");
+        let message = said(named_none);
+        assert!(
+            message.contains("beside the 1024x1024 picture it gets, as no `size` is named"),
+            "{message}"
+        );
+        // a model stating no most: nothing past the longest side sent is
+        // tried (a 4000x3000 photo, its rows in u64), and no megapixel named
+        let mut tried = 0u32;
+        let wide = reference_refusal(
+            step,
+            ((512, 512), false),
+            (64, 64),
+            &[(4000, 3000)],
+            (16, None),
+            |side: u32, (w, h): (u32, u32)| -> std::result::Result<bool, Failed> {
+                tried = tried.max(side);
+                Ok(u64::from(w * h / 4) + u64::from(side / 16).pow(2) + 512 <= 4096)
+            },
+        )
+        .ok()
+        .expect("checked");
+        assert!(tried <= 4000, "{tried}");
+        let message = said(wide);
+        assert!(message.contains("this reference (4000x3000)"), "{message}");
+        assert!(
+            message.contains("references of at most 800x800, or ask a smaller `size`"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("fit beside a picture")
+                && !message.contains("no picture this deployment"),
+            "{message}"
         );
     }
 
