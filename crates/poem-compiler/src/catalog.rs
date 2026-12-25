@@ -180,20 +180,12 @@ impl Deployment {
             program.contradicted(&knobs).map_err(|e| said(&e))
         };
         if let Some(why) = refused(target)? {
-            let mut takes = Vec::new();
-            if program.states_precisions() {
-                for at in Dtype::ALL {
-                    if refused(at)?.is_none() {
-                        takes.push(word(at));
-                    }
-                }
-            }
-            let takes = if takes.is_empty() {
-                "it takes none".to_string()
+            let taken = if program.states_precisions() {
+                takes(refused)?
             } else {
-                format!("it takes {}", takes.join(", "))
+                "it takes none".to_string()
             };
-            return Err(said(&format!("no {} target: {why}; {takes}", word(target))));
+            return Err(said(&format!("no {} target: {why}; {taken}", word(target))));
         }
         let knobs = knobs(target);
         let mut weights = stated_weights(&program, &kept).map_err(|e| said(&e))?;
@@ -450,13 +442,35 @@ impl Deployment {
         }
         // A grouped target holds every weight it quantizes in whole groups:
         // one with a weight contracting over less is no target of the program.
-        if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
-            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
-        }
-        // A weight the program declares at a quantized dtype is held at it:
-        // a target that would quantize it otherwise is no target of it.
-        if let Some(why) = program.contradicted(&knobs).map_err(|e| said(&e))? {
-            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
+        // A weight the program declares at a quantized dtype is held at it: a
+        // target that would quantize it otherwise is no target of it either.
+        // Either is refused with the targets the program takes.
+        let held = |at: Dtype| -> Result<Option<String>, Refused> {
+            let knobs = Knobs {
+                weights: Some(at),
+                ..knobs.clone()
+            };
+            if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
+                return Ok(Some(why));
+            }
+            program.contradicted(&knobs).map_err(|e| said(&e))
+        };
+        if let Some(why) = held(target.dtype)? {
+            let taken = takes(|at| {
+                // A weight is held at a float it computes in, or at a code an
+                // import writes.
+                let computed = poem::compute_dtype(at);
+                let float = matches!(computed, Some(Dtype::Bf16 | Dtype::F16 | Dtype::F32));
+                if float && (computed == Some(at) || poem::import::encoded_on_import(at)) {
+                    held(at)
+                } else {
+                    Ok(Some(format!("no weight is held at {}", word(at))))
+                }
+            })?;
+            return Err(said(&format!(
+                "no {:?} target: {why}; {taken}",
+                target.dtype
+            )));
         }
         let digest = program.digest().map_err(|e| said(&e))?;
         let served =
@@ -813,6 +827,23 @@ fn served_image(s: &Served) -> Option<poem::star::Image> {
             image
         })
         .next()
+}
+
+/// The targets a program takes, each by its word, of every dtype: those
+/// `refused` names no refusal for. A refused target is told these, so the
+/// one asking learns the forms that would pass.
+fn takes(refused: impl Fn(Dtype) -> Result<Option<String>, Refused>) -> Result<String, Refused> {
+    let mut takes = Vec::new();
+    for at in Dtype::ALL {
+        if refused(at)?.is_none() {
+            takes.push(word(at));
+        }
+    }
+    Ok(if takes.is_empty() {
+        "it takes none".to_string()
+    } else {
+        format!("it takes {}", takes.join(", "))
+    })
 }
 
 /// An import reads a whole checkpoint; a split rank bands its share out of an
