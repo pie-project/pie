@@ -688,7 +688,7 @@ impl Session {
         }
         stages_and_plans_agree(compiled)?;
         if at != Attach::Prologue {
-            self.outputs_bound(plan)?;
+            self.outputs_bound(plan, rows_read)?;
             if let Some(unheld) = self.unheld_rows(rows_read) {
                 return Ok(Launched::Refused(Fired::Faulted(unheld)));
             }
@@ -713,13 +713,23 @@ impl Session {
     /// An unbound output would make the emitted kernel dereference the side
     /// table's zero; a seat no read of the program reaches is refused, not
     /// dropped. Seats past lane 0 of an output the program reads only at
-    /// lane 0 are its rows, lane `r` the row `r`.
-    fn outputs_bound(&mut self, plan: &ExecPlan) -> Result<()> {
+    /// lane 0 are its rows, lane `r` the row `r`, unless lane 0 holds every
+    /// row read: those are its own.
+    fn outputs_bound(&mut self, plan: &ExecPlan, rows_read: &[(&str, u32, u32)]) -> Result<()> {
         let reads = plan.outputs();
         let read = |name: &str, lane: u32| reads.iter().any(|&(n, l)| n == name && l == lane);
+        let own_rows = |name: &str| {
+            let need = (rows_read.iter())
+                .filter(|&&(n, lane, _)| n == name && lane == 0)
+                .map(|&(_, _, rows)| rows)
+                .max();
+            let zero = (self.outputs.iter()).find(|((n, at), _)| n == name && *at == 0);
+            need.zip(zero)
+                .is_some_and(|(need, (_, zero))| zero.rows >= need)
+        };
         let mut row_sets: Vec<String> = Vec::new();
         for ((name, at), _) in &self.outputs {
-            if read(name, *at) {
+            if read(name, *at) || own_rows(name) {
                 continue;
             }
             let rows = read(name, 0) && !reads.iter().any(|&(n, l)| n == name && l > 0);

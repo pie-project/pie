@@ -2746,6 +2746,153 @@ mod tests {
         }
     }
 
+    /// A stage reads each lane's own rows of an output, as many as its
+    /// neighbour's or not, whichever lanes it reads: beside a read of lane 0
+    /// alone, another lane's seat is no row of it.
+    #[test]
+    fn a_lanes_own_rows_read_beside_another_lanes() {
+        use eta_compiler::codegen::program::{Backend, emit_program};
+        use eta_ir::container::{
+            ChanDType, ChannelDecl, HostRole, PortBinding, PortSource, StageProgram, TraceContainer,
+        };
+        use eta_ir::op::Op;
+        use eta_ir::registry::{Axis, OutputDecl, Port};
+        use eta_ir::types::{Dtype, Shape};
+        const WIDTH: u32 = 5;
+        let Ok(context) = Context::bind() else {
+            eprintln!("no device: skipping");
+            return;
+        };
+        let pools = Pools::guests_only(&context, CHUNK, GUEST_CHUNKS).expect("a pool");
+        for (rows, read) in [[3u32, 5], [5, 3], [4, 4]]
+            .into_iter()
+            .flat_map(|rows| [&[0u32, 1][..], &[0], &[1]].map(|read| (rows, read)))
+        {
+            let total: u32 = rows.iter().sum();
+            let shape = |lane: u32| Shape::matrix(rows[lane as usize], WIDTH);
+            let mut ops: Vec<Op> = (read.iter())
+                .map(|&lane| Op::Output {
+                    index: 0,
+                    lane,
+                    shape: shape(lane),
+                    dtype: Dtype::F32,
+                })
+                .collect();
+            ops.extend((0..read.len() as u32).map(|at| Op::ChanPut {
+                chan: at,
+                value: at,
+            }));
+            let container = TraceContainer {
+                names: vec!["hidden".into()],
+                channels: (read.iter())
+                    .map(|&lane| ChannelDecl {
+                        shape: shape(lane),
+                        dtype: ChanDType::Concrete(Dtype::F32),
+                        capacity: 1,
+                        host_role: HostRole::Reader,
+                        seeded: false,
+                    })
+                    .collect(),
+                ports: vec![PortBinding {
+                    port: Port::Readout,
+                    source: PortSource::Const {
+                        dtype: Dtype::U32,
+                        shape: Shape::vector(total),
+                        data: (0..total).flat_map(u32::to_le_bytes).collect(),
+                    },
+                }],
+                stages: vec![StageProgram {
+                    stage: Attach::Epilogue,
+                    ops,
+                }],
+                ..Default::default()
+            };
+            let hidden = OutputDecl {
+                name: "hidden".into(),
+                axis: Axis::Row,
+                width: WIDTH,
+                dtype: Dtype::F32,
+                layers: 0,
+                readout: true,
+            };
+            let lanes = vec![vec![hidden]; 2];
+            let bound =
+                eta_ir::validate::bind(container, lanes, Default::default()).expect("it binds");
+            let stages = eta_compiler::plan::compile_bound(&bound);
+            let registration = ProgramRegistration {
+                program_hash: bound.hash,
+                emitted_kernels: emit_program(Backend::Metal, &stages, &bound),
+                emitter_version: Backend::Metal.emitter_version(),
+                launch: eta_compiler::codegen::launch::build(&bound, &stages),
+                ..Default::default()
+            };
+            let mut plane = Plane::new();
+            plane.set_flight(1, 1, total);
+            let program = plane.register(&context, &registration).expect("compiles");
+            let facts = plane.facts(program, &pools).expect("the program's facts");
+            let (instance, rings) = slots_for(&pools, &facts, 0);
+            let ids: Vec<ChannelId> = (1..=read.len() as u64).map(ChannelId).collect();
+            let id = plane
+                .bind_placed(
+                    &context,
+                    program,
+                    &[],
+                    Extents {
+                        sampled_rows: total,
+                        ..Extents::default()
+                    },
+                    GeometryClass::Host,
+                    PortMask::NONE,
+                    &ids,
+                    session::Pooled {
+                        pools: &pools,
+                        chunks: None,
+                        instance: &instance,
+                        rings: &rings,
+                    },
+                )
+                .expect("binds");
+            let held: Vec<u8> = (0..total * WIDTH)
+                .flat_map(|at| (at as f32).to_le_bytes())
+                .collect();
+            let (first, second) = held.split_at((rows[0] * WIDTH * 4) as usize);
+            for (lane, own) in (0..).zip([first, second]) {
+                if !read.contains(&lane) && !plane.covers(id, "hidden", lane).expect("bound") {
+                    continue;
+                }
+                let mut buffer = crate::device::Buffer::zeroed(&context, own.len() as u64)
+                    .expect("a lane's rows");
+                buffer.write(0, own).expect("the rows upload");
+                let held = rows[lane as usize];
+                plane
+                    .bind_output(
+                        id,
+                        "hidden",
+                        lane,
+                        &buffer,
+                        0,
+                        Dtype::F32,
+                        WIDTH,
+                        WIDTH,
+                        held,
+                    )
+                    .expect("the lane's rows bind");
+            }
+            assert_eq!(plane.rows_unbounded(id).expect("bound"), None);
+            let fired = plane.fire(&context, id, Attach::Epilogue).expect("fires");
+            assert_eq!(fired, Fired::Committed);
+            let instance = plane.instance_mut(id).expect("the instance");
+            for (at, &lane) in read.iter().enumerate() {
+                let got = instance.take(at as u32).expect("a cell");
+                let want = [first, second][lane as usize];
+                assert!(
+                    got.as_deref() == Some(want),
+                    "{rows:?} read at {read:?}: lane {lane}"
+                );
+            }
+        }
+    }
+
     fn slots_for(
         pools: &crate::store::Pools,
         facts: &engine::ProgramFacts,
