@@ -502,11 +502,7 @@ impl<B: GpuApi> Run<'_, B> {
                         poem_ir::RopeForm::Neox => 1,
                         poem_ir::RopeForm::Split => 2,
                         poem_ir::RopeForm::SplitLadder => 3,
-                        poem_ir::RopeForm::InterleavedTiled => {
-                            return Err(crate::kernels_slang::Error::Unsupported {
-                                op: "elemwise.rope_axes",
-                            });
-                        }
+                        poem_ir::RopeForm::InterleavedTiled => 4,
                     };
                     if self.try_elemwise_primitive(
                         "elemwise.rope_axes",
@@ -551,9 +547,7 @@ impl<B: GpuApi> Run<'_, B> {
                             crate::kernels_slang::elemwise::rope::RopeForm::SplitLadder
                         }
                         poem_ir::RopeForm::InterleavedTiled => {
-                            return Err(crate::kernels_slang::Error::Unsupported {
-                                op: "elemwise.rope_axes",
-                            });
+                            crate::kernels_slang::elemwise::rope::RopeForm::InterleavedTiled
                         }
                     },
                     *rotary_dim,
