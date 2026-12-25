@@ -14,7 +14,7 @@ pub type Params = std::collections::BTreeMap<String, (Vec<u64>, poem::Dtype)>;
 /// The weights the program `models/<arch>` makes of `args` declares.
 fn params_of(arch: &str, args: &[&str]) -> Params {
     crate::common::program(arch, args)
-        .declared_weights(&Knobs::default())
+        .declared_weights(&Knobs::default(), &[])
         .unwrap_or_else(|why| panic!("{arch} {args:?} declares its weights: {why}"))
         .into_iter()
         .map(|w| (w.name, (w.shape, w.dtype)))

@@ -21,6 +21,7 @@ fn refusal(entry: &str, write: impl FnOnce(&std::path::Path)) -> String {
         Platform::Cuda,
         &Knobs::default(),
         &Lowering::default(),
+        &[],
         1,
     )
     .unwrap_err()

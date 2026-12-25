@@ -43,7 +43,7 @@ fn misplanned(d: &Deployment, rank: u32, dir: &Path) -> Result<Vec<String>, Stri
     let src = checkpoint::file::snapshot::open(dir).expect("the file opens");
     let lowering = d.lowering(Platform::Cuda);
     let contract = (s.program)
-        .import_own(&src, Platform::Cuda, &s.knobs, &lowering, tp)
+        .import_own(&src, Platform::Cuda, &s.knobs, &lowering, &[], tp)
         .map_err(|why| why.to_string())?;
     let metadata = checkpoint::file::read::parse_metadata(dir).expect("the file reads");
     let target = StorageTarget::for_backend(BackendKind::Cuda, rank, tp);
@@ -74,7 +74,9 @@ fn every_rank_plans_its_share_of_each_plane() {
     ] {
         let one = deployment(&format!("{program}-bf16-kv-bf16"));
         let dir = tempfile::tempdir().expect("a directory");
-        let weights = one.declared_weights().expect("its weights are declared");
+        let s = one.program();
+        let weights =
+            (s.program.declared_weights(&s.knobs, &[])).expect("its weights are declared");
         write(dir.path(), &weights);
         for tp in [2, 4] {
             let d = deployment(&format!("{}-tp{tp}", one.name));

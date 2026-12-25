@@ -26,6 +26,11 @@ pub const SOURCE_ENCODING_KEY: &str = "pie_source_encoding";
 /// (`poem::star::rules`).
 pub const RULES_KEY: &str = "pie_import_rules";
 
+/// The attribute of a stored weight an import joined from several of its
+/// program's: their names (`legs`), in the order their rows lie, and the
+/// `axis` those rows run along.
+pub const JOINED_KEY: &str = "joined";
+
 /// The object an artifact carries its release's configuration under
 /// (`ztensor::vocab::CONFIG`).
 pub const CONFIG_OBJECT: &str = "model/config";

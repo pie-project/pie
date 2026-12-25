@@ -173,8 +173,12 @@ fn an_artifact_of_the_stated_form_serves_the_configured_one_bit_for_bit() {
     let src = release(dir.path(), config);
     let old = program(STATED, &mean, &std).unwrap_or_else(|e| panic!("{e:#}"));
     let new = program(CONFIGURED_ENTRY, &[], &[]).unwrap_or_else(|e| panic!("{e:#}"));
-    let wrote = old.import_canonical(&src, &Knobs::default(), None).unwrap();
-    let laid = new.import_canonical(&src, &Knobs::default(), None).unwrap();
+    let wrote = old
+        .import_canonical(&src, &Knobs::default(), None, &poem::Lowering::default())
+        .unwrap();
+    let laid = new
+        .import_canonical(&src, &Knobs::default(), None, &poem::Lowering::default())
+        .unwrap();
 
     // The artifact the stated form wrote: its head, and each plane the bytes
     // its contract carries.
@@ -207,6 +211,7 @@ fn an_artifact_of_the_stated_form_serves_the_configured_one_bit_for_bit() {
             Platform::Cuda,
             &Knobs::default(),
             &poem::Lowering::default(),
+            &[],
             1,
         )
         .unwrap_or_else(|e| panic!("{e:#}"));

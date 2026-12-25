@@ -776,14 +776,11 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
     let served =
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
-    let s = served.program();
-    let contract = s
-        .program
-        .import_canonical(&opened, &s.knobs, None)
+    let contract = served
+        .canonical_contract(&opened)
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
-    let declared = s
-        .program
-        .declared_weights(&s.knobs)
+    let declared = served
+        .declared_weights()
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
     drop(opened);
 
@@ -804,6 +801,11 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         records,
     )
     .expect("create serving zt");
+
+    for join in served.stored_joins() {
+        let stated = poem::import::stating_join(&join);
+        writer.state(join.name, checkpoint::file::serve::JOINED_KEY, stated);
+    }
 
     let name_of = |id: checkpoint::types::TensorId| -> String {
         plan.tensors
