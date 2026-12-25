@@ -552,6 +552,27 @@ fn observed(trace: &Trace, value: ValueId) -> Option<u32> {
     }
 }
 
+/// The token patch each class cuts its clips by, `None` for one that reads
+/// no token grid. A program's readings each have their own: a denoiser's
+/// patches beside its decoder's single latents.
+#[must_use]
+pub fn token_patches(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option<[u32; 3]>> {
+    let mut patches = vec![None; classes.classes.len()];
+    let mut reads = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        for read in &reads {
+            if let Def::Input(RuntimeInput::TokenGrid { p }) = trace.values[read.0 as usize].def {
+                for class in mask.iter() {
+                    patches[class].get_or_insert(p);
+                }
+            }
+        }
+    }
+    patches
+}
+
 #[must_use]
 pub fn lane_classes(
     trace: &Trace,
@@ -579,22 +600,7 @@ pub fn lane_classes(
             poem_ir::Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
         )
     });
-    let patches: Vec<([u32; 3], ClassSet)> = trace
-        .values
-        .iter()
-        .filter_map(|decl| match decl.def {
-            Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-            _ => None,
-        })
-        .map(|p| {
-            let readers = classes_reading(
-                trace,
-                compiled,
-                |def| matches!(def, Def::Input(RuntimeInput::TokenGrid { p: read }) if *read == p),
-            );
-            (p, readers)
-        })
-        .collect();
+    let patches = token_patches(trace, &compiled.classes);
     // Each position table and the classes reading it: what bounds a pass
     // its class reads whole (plbert's 512 rows).
     let positions: Vec<(u32, ClassSet)> = (trace.nodes.iter())
@@ -657,10 +663,7 @@ pub fn lane_classes(
                     .filter(|out| out.classes.contains(class))
                     .map(|out| out.decl.clone())
                     .collect(),
-                patch: patches
-                    .iter()
-                    .find(|(_, readers)| readers.contains(class))
-                    .map(|(p, _)| *p),
+                patch: patches[class],
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
                 whole: {
                     let stated = (trace.whole_tokens.iter())

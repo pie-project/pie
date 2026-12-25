@@ -440,8 +440,8 @@ pub struct Shell {
     voxel_inputs: Vec<poem_exec::feeds::Seat>,
     /// The classes that read each of `voxel_inputs`.
     voxel_readers: Vec<poem_ir::ClassSet>,
-    /// The classes whose passes read the token grid (as backend-gpu keeps).
-    token_gridded: poem_ir::ClassSet,
+    /// The token patch each class cuts its clips by, where it reads one.
+    token_patches: Vec<Option<[u32; 3]>>,
     /// The classes whose passes read either grid of a clip.
     gridded: poem_ir::ClassSet,
     /// The classes whose passes read or fold a state row.
@@ -1455,9 +1455,7 @@ impl PreparedLoad<'_> {
 
         let facts = kv::probe(&boot.trace)?;
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
-        let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
-        });
+        let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
         let gridded = pipelines::gridded(&boot.trace, &compiled.classes);
         let stateful = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
             matches!(def, poem_ir::Def::Cache(row) if matches!(
@@ -2719,7 +2717,7 @@ impl PreparedLoad<'_> {
             voxel_seat,
             voxel_inputs,
             voxel_readers,
-            token_gridded,
+            token_patches,
             gridded,
             stateful,
             patch_fold,
@@ -4668,15 +4666,14 @@ impl Shell {
             ));
         }
         let fire = |fault| Fault::from(poem_exec::Error::Fire(fault));
-        let patch = self.voxel_seat.and_then(|seat| seat.token_patch);
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
-            let gridded = self.token_gridded.contains(row.class as usize);
+            let patch = self.token_patches[row.class as usize];
             let clips = clips_of
                 .get(row.source as usize)
                 .copied()
                 .flatten()
-                .filter(|_| gridded)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.boxes);
             guests[row.source as usize] =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(fire)?;

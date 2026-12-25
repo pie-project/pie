@@ -1788,14 +1788,12 @@ impl Shell {
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         if composition.clips() > 0 {
-            let token_patch = self.voxel_seat.and_then(|seat| seat.token_patch);
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
                 // A lane outside the token grid (a VAE pass) has no token rows to check.
-                let token_patch =
-                    token_patch.filter(|_| self.token_gridded.contains(row.class as usize));
+                let token_patch = self.token_patches[row.class as usize];
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {

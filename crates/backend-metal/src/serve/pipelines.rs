@@ -937,14 +937,17 @@ mod tests {
     /// Over the catalog, a class that reads a clip's grid is one the walk
     /// passes over (`Shell::fed`), though it read no guest input: a
     /// decoder's own rows beside a clip's, which some program here has.
+    /// And a class cuts its clips by the patch it reads them at, though its
+    /// program's other readings have another.
     #[test]
     fn no_class_the_walk_fires_needs_a_clip() {
         let formats = [(Dtype::Bf16, Dtype::Bf16)];
         let beside = over_traced(&formats, Platform::Metal, |row, trace| {
             let classes = poem_ir::resolve_classes(trace).expect("its readings resolve");
             let gridded = gridded(trace, &classes);
+            let patches = poem_exec::feeds::token_patches(trace, &classes);
             let mut beside = false;
-            for class in 0..classes.classes.len() {
+            for (class, patch) in patches.iter().enumerate() {
                 let reads = |wanted: &dyn Fn(&RuntimeInput) -> bool| {
                     let mut reads = Vec::new();
                     for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
@@ -967,6 +970,10 @@ mod tests {
                     row.name
                 );
                 beside |= clip && !fed;
+                let other = reads(
+                    &|input| matches!(input, RuntimeInput::TokenGrid { p } if *patch != Some(*p)),
+                );
+                assert!(!other, "{}: class {class} cuts by another patch", row.name);
             }
             beside
         });
