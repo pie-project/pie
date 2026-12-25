@@ -1346,4 +1346,29 @@ mod stored_tests {
                 .unwrap_or_else(|why| panic!("{stored:?}: {why}"));
         }
     }
+
+    /// A packed table `Platform::gathers_stored` says this engine's row
+    /// gather reads binds as an affine bank, codes beside bf16 scales and
+    /// biases (`WeightRow::Planes`), which `gather.embed` decodes in place.
+    #[test]
+    fn a_table_said_to_be_gathered_binds_as_the_bank_the_gather_decodes() {
+        let packed = Dtype::ALL
+            .into_iter()
+            .filter(|d| !d.placed() && d.elem().is_none());
+        for stored in packed {
+            let Some(read) = Platform::Xla.reads_stored(stored, 2) else {
+                continue;
+            };
+            if Platform::Xla.gathers_stored(read) {
+                assert!(
+                    matches!(
+                        paired(read),
+                        Some(checkpoint::types::ScaleForm::Bf16AffineFactors)
+                    ),
+                    "{stored:?}, read as {read:?}, binds as {:?}",
+                    paired(read)
+                );
+            }
+        }
+    }
 }

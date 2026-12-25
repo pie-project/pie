@@ -122,6 +122,7 @@ mod a_state_step_behind_another_class_keeps_to_its_own_lane;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
+mod a_table_format_said_to_be_gathered_is_served_by_the_gather;
 mod a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes;
 mod a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it;
 #[cfg(feature = "cuda")]
