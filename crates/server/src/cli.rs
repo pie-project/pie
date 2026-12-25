@@ -68,6 +68,15 @@ pub fn enable_no_kernels() {
     }
 }
 
+/// The bytes a size flag states: a size as the config writes one (`6GiB`), or
+/// a bare count of bytes.
+pub fn byte_size(text: &str) -> std::result::Result<u64, String> {
+    match text.parse() {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => text.parse::<crate::ByteSize>().map(|size| size.as_bytes()),
+    }
+}
+
 /// Validates `--yield` and installs the fail-closed static CLI memory floor.
 pub fn set_static_memory_floor(budget_device: Option<u64>, yield_ratio: Option<f32>) -> Result<()> {
     let floor_yield = yield_ratio.unwrap_or(runtime::policy::budgets::DEFAULT_STATIC_YIELD_RATIO);
