@@ -1,6 +1,7 @@
 mod beam;
 mod bounded_measuring;
 mod churn;
+mod clip_streams;
 mod dense_selection;
 mod fold;
 mod guest_state;

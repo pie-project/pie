@@ -9016,7 +9016,11 @@ impl<B: Serve> Shell<B> {
                 self.voxel_seat.is_some(),
                 "a clip fire is refused without a voxel seat"
             );
-            for row in composition.lanes() {
+            // (a clip's row of the grids where its class's window counts it: in
+            // the order its voxels lie, which need not be its tokens')
+            let mut laid: Vec<_> = composition.lanes().iter().collect();
+            laid.sort_by_key(|row| row.clip_offset);
+            for row in laid {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };

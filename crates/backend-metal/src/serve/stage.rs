@@ -1788,7 +1788,11 @@ impl Shell {
         let voxel_ids: Vec<u32> = self.voxel_inputs.iter().map(|input| input.id).collect();
         let mut voxel_payloads: Vec<Vec<u8>> = vec![Vec::new(); voxel_ids.len()];
         if composition.clips() > 0 {
-            for row in composition.lanes() {
+            // (a clip's row of the grids where its class's window counts it: in
+            // the order its voxels lie, which need not be its tokens')
+            let mut laid: Vec<_> = composition.lanes().iter().collect();
+            laid.sort_by_key(|row| row.clip_offset);
+            for row in laid {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };

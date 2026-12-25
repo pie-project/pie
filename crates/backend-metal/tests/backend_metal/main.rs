@@ -67,6 +67,7 @@ mod an_mxfp8_table_gathers_its_rows_as_the_host_decodes_them;
 mod an_operator_declared_adapter_is_refused;
 mod buffered_rows_go_through_the_page_table;
 mod common;
+mod each_stream_s_clips_lie_in_their_own_boxes;
 mod every_unit_compiles;
 mod mma_attention_matches_fp64;
 #[path = "../../../backend-gpu/suite/norm_plane.rs"]
