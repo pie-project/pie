@@ -2465,8 +2465,10 @@ impl<B: Serve> Shell<B> {
                 .zip(&spans)
                 .map(|((tokens, act), &(_, widest))| {
                     let (seat, store) = reserved(tokens);
+                    // (a store that cannot be laid is `u64::MAX`)
                     let arms_bytes = if unified {
-                        u64::from(arms) * (seat + pixel_bytes + store)
+                        u64::from(arms)
+                            .saturating_mul(seat.saturating_add(pixel_bytes).saturating_add(store))
                     } else {
                         0
                     };
