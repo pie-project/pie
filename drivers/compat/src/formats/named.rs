@@ -62,6 +62,7 @@ pub const NAMES: &[&str] = &[
     "lfm/lfm2",
     "lfm/lfm25",
     "lfm/lfm3",
+    "llama/llama3",
     "llama/llama31",
     "llama/llama32",
     "llama/llama4",

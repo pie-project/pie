@@ -6,6 +6,7 @@
 # field in the model's state.
 
 load("../models/mistral3.poem", "config")
+load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight", "told")
 
 def at(x, path):
@@ -83,18 +84,27 @@ def checkpoints(b, s, m):
     """The formats a Mistral 3 release is read in, onto the model `m`."""
     # Devstral Small's release holds a `tekken.json` alone.
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "tekken.json"])
-    t = getattr(config(**m.args), "vision", None)
+    c = config(**m.args)
+    t = getattr(c, "vision", None)
+    # Devstral Small is Mistral Small 3.1's text alone, trained on: it states
+    # that model's type, and a copy of it with a template names itself there.
+    states = dict({"model_type": "mistral3" if t != None else "mistral"}, **templated(c, {
+        "devstral": wording(has = ["Devstral"]),
+        "mistral_small_3p1": wording(lacks = ["Devstral"]),
+    }))
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and has(tower_prefix() + "patch_conv.weight"),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", tower = t),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight"),
         ),
     ]

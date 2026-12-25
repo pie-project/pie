@@ -196,6 +196,9 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.sam_model.neck.0.weight"),
+            # Unlimited-SVG's configuration is still that of the model it was
+            # trained from.
+            states = {"model_type": "unlimited_ocr" if c.adapter == "residual" else "deepseek_vl_v2"},
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

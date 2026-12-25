@@ -1018,6 +1018,8 @@ thread_local! {
     /// While a program's `checkpoints(b, s)` is probed, no weight read: the
     /// tensors each part reads, by part (a name, or a prefix: `true`).
     pub(crate) static PROBING: RefCell<Option<PartReads>> = const { RefCell::new(None) };
+    /// How the names of the tensors the model's reader passes over begin.
+    pub(crate) static PASSED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// While a program's `checkpoints(b, s)` is probed for the dtypes its
     /// checkpoint stores its weights at: the tensors each weight reads, by
     /// the weight's name.
@@ -1129,6 +1131,17 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     fn reads_weights(this: &ReadsHandle) -> anyhow::Result<bool> {
         let _ = this;
         Ok(PROBING.with(|p| p.borrow().is_none()))
+    }
+
+    /// The model has no use for the checkpoint's tensors whose names begin
+    /// `prefix`, though they are of a layer past its last (a draft head it is
+    /// served without): any other such layer refuses the checkpoint.
+    fn passes_over(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] prefix: String,
+    ) -> anyhow::Result<NoneType> {
+        PASSED.with(|p| p.borrow_mut().push(prefix));
+        Ok(NoneType)
     }
 
     /// Note that the part `part` (a field of the state) reads the checkpoint's
@@ -1455,8 +1468,36 @@ impl fmt::Display for StatedValue {
 #[starlark_value(type = "stated")]
 impl<'v> StarlarkValue<'v> for StatedValue {}
 
+/// The words that tell a text a checkpoint states from another's.
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct WordingValue(#[allocative(skip)] pub(crate) crate::import::format::Want);
+
+starlark_simple_value!(WordingValue);
+
+impl fmt::Display for WordingValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+#[starlark_value(type = "wording")]
+impl<'v> StarlarkValue<'v> for WordingValue {}
+
 #[starlark_module]
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
+    /// A text holding each of `has` and none of `lacks`, as a checkpoint's
+    /// `states` tells its model by one (`{"chat_template": wording(has =
+    /// ["<think>"])}`).
+    fn wording(
+        #[starlark(require = named, default = UnpackList::default())] has: UnpackList<String>,
+        #[starlark(require = named, default = UnpackList::default())] lacks: UnpackList<String>,
+    ) -> anyhow::Result<WordingValue> {
+        Ok(WordingValue(crate::import::format::Want::Wording {
+            has: has.items,
+            lacks: lacks.items,
+        }))
+    }
+
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
     /// paths via the importer codec's `mapped` (`importers/lib/codec.poem`), optionally guarded by

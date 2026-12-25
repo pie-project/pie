@@ -86,11 +86,13 @@ def plain(w):
     norms = {"attn_norm.weight": w.attn_norm.w, "ffn_norm.weight": w.mlp_norm.w}
     return dict(norms, **dict(projected(w.attn), **(routed(mlp) if hasattr(mlp, "router") else dense(mlp))))
 
-def gguf(architecture, extra):
-    """llama.cpp's GGUF of `general.architecture`, read by `extra`."""
+def gguf(architecture, extra, states = None):
+    """llama.cpp's GGUF of `general.architecture`, read by `extra`, its header
+    stating `states`."""
     return checkpoint(
         "gguf",
         told = told,
         recognizes = lambda ckpt: text_attribute("general.architecture") == architecture,
+        states = states,
         extra = extra,
     )

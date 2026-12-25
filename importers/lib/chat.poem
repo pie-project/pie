@@ -1,0 +1,11 @@
+# What a release's chat template states of the format its prompts are in, which
+# no weight shows, as a checkpoint's `states` matches it.
+
+def templated(c, words):
+    """What the chat template of a release of dimensions `c` holds, `words`
+    each chat format's by its name (`c.format`): a template of any words for
+    a format `words` has not, and none at all where `c` publishes none."""
+    format = getattr(c, "format", None)
+    if format == None:
+        return {"chat_template": None}
+    return {"chat_template": words.get(format, wording())}
