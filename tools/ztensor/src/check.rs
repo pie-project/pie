@@ -233,7 +233,7 @@ pub(crate) fn of_zt_file(
         Ok(served) => {
             let checked = Checked {
                 package: Some(entry),
-                reads: reads(path, platform),
+                reads: reads(path, &served, platform),
                 ..checked
             };
             admitted(checked, &served, platform)
@@ -243,15 +243,19 @@ pub(crate) fn of_zt_file(
 }
 
 /// [`Checked::reads`] of the artifact at `path`: `i8g32 as u8g32 (170
-/// weights)`, `i8g32 widened (4 weights)`.
-fn reads(path: &Path, platform: Platform) -> Option<String> {
+/// weights)`, `i8g32 widened (4 weights)`, a table by what its gather reads.
+fn reads(path: &Path, served: &runtime::catalog::Deployment, platform: Platform) -> Option<String> {
     let source = checkpoint::file::snapshot::open(path).ok()?;
     let formats = poem_compiler::catalog::artifact_formats(&source).ok()?;
+    let trace = served.trace(platform);
+    let tables: Vec<&str> = trace.gathered_tables().map(|p| p.name.as_str()).collect();
     let mut told = std::collections::BTreeMap::<String, usize>::new();
     for (name, stored) in formats {
         let axes = source.tensor(&name).map_or(0, |t| t.shape().len());
         let word = |dtype: poem_ir::Dtype| poem::star::precision_word(dtype.into());
-        let lands = match platform.reads_stored(stored, axes) {
+        let read = (platform.reads_stored(stored, axes))
+            .filter(|read| !tables.contains(&name.as_str()) || platform.gathers_stored(*read));
+        let lands = match read {
             Some(read) if read == stored => continue,
             Some(read) => format!("{} as {}", word(stored), word(read)),
             None => format!("{} widened", word(stored)),
