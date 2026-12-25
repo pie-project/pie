@@ -286,10 +286,15 @@ impl Guests {
                         })
                         .collect();
                     let pixels: Option<crate::landing::Pixels> =
-                        pixels.map(|(plane, output, all)| {
+                        pixels.map(|(plane, output, dtype, all)| {
                             let at = lane as usize;
                             let mine = all.get(at..(at + lanes).min(all.len()));
-                            (plane.clone(), output.clone(), mine.unwrap_or(&[]).to_vec())
+                            (
+                                plane.clone(),
+                                output.clone(),
+                                *dtype,
+                                mine.unwrap_or(&[]).to_vec(),
+                            )
                         });
                     let seat = seat.clone();
                     let device = device.clone();
@@ -314,7 +319,7 @@ impl Guests {
                                         dtype: span.dtype,
                                     })
                                     .collect();
-                                if let Some((plane, output, spans)) = pixels.as_ref()
+                                if let Some((plane, output, dtype, spans)) = pixels.as_ref()
                                     && let Some(&(at, width)) = spans.get(k)
                                     && width > 0
                                 {
@@ -323,7 +328,7 @@ impl Guests {
                                         seat: plane,
                                         at,
                                         width,
-                                        dtype: eta_ir::Dtype::Bf16,
+                                        dtype: *dtype,
                                     });
                                 }
                                 seats

@@ -1151,6 +1151,8 @@ struct PixelPlane {
     plane: ValueId,
     output: String,
     width: u32,
+    /// The element it lands as: bf16 or f32.
+    dtype: Dtype,
     classes: poem_ir::ClassSet,
     chain: Option<Vec<poem_ir::GridRule>>,
 }
@@ -2321,11 +2323,11 @@ impl<B: Serve> Shell<B> {
                     }
                     let rect = rect_of(output.values[0], name)?;
                     if let Some(grid) = output.grid {
-                        if rect.dtype != Dtype::Bf16 {
+                        if !matches!(rect.dtype, Dtype::Bf16 | Dtype::F32) {
                             return Err(Fault::Unbound {
                                 what: format!(
                                     "output `{name}`, a voxel output with a grid of its own, landed \
-                                     as {:?}, not bf16",
+                                     as {:?}, neither bf16 nor f32",
                                     rect.dtype
                                 ),
                             });
@@ -2335,8 +2337,10 @@ impl<B: Serve> Shell<B> {
                             name.clone(),
                             rect.width,
                             output.classes.clone(),
-                            (u64::from(rect.rows) * u64::from(rect.width) * 2).next_multiple_of(4),
+                            (u64::from(rect.rows) * u64::from(rect.width) * elem(rect.dtype))
+                                .next_multiple_of(4),
                             grid_chain(&boot.trace, grid),
+                            rect.dtype,
                         ));
                         continue;
                     }
@@ -3446,13 +3450,16 @@ impl<B: Serve> Shell<B> {
             voxel_inputs,
             pixels: pixels
                 .into_iter()
-                .map(|(plane, output, width, classes, _, chain)| PixelPlane {
-                    plane,
-                    output,
-                    width,
-                    classes,
-                    chain,
-                })
+                .map(
+                    |(plane, output, width, classes, _, chain, dtype)| PixelPlane {
+                        plane,
+                        output,
+                        width,
+                        dtype,
+                        classes,
+                        chain,
+                    },
+                )
                 .collect(),
             pixel_out,
         };
@@ -6271,8 +6278,9 @@ impl<B: Serve> Shell<B> {
     }
 
     /// Fires `lanes` over their VAE `clips` and reads back the pixel plane
-    /// the fire wrote, widened from bf16: the fire's output voxel rows, each
-    /// [`Shell::pixels_width`] wide, in clip order. Empty where it wrote none.
+    /// the fire wrote, as f32 (widened where it lands bf16): the fire's
+    /// output voxel rows, each [`Shell::pixels_width`] wide, in clip order.
+    /// Empty where it wrote none.
     pub fn fire_voxels(
         &mut self,
         lanes: &[Seated<'_, B>],
@@ -6300,21 +6308,34 @@ impl<B: Serve> Shell<B> {
             .iter()
             .find(|f| f.seq == landed.seq)
             .filter(|flight| flight.pixels.values > 0)
-            .map(|flight| (self.pixel_out[flight.arm].clone(), flight.pixels.values));
+            .map(|flight| {
+                (
+                    self.pixel_out[flight.arm].clone(),
+                    flight.pixels.values,
+                    self.pixels[flight.pixels.plane].dtype,
+                )
+            });
         self.harvest_through(landed.seq)?;
         // The pixel plane is this fire's answer: nobody asks for its rows.
         self.landed.remove(&landed.seq);
-        let Some((seat, count)) = plane else {
+        let Some((seat, count, dtype)) = plane else {
             return Ok(Vec::new());
         };
-        let mut raw = vec![0u8; count as usize * 2];
+        let mut raw = vec![0u8; count as usize * elem(dtype) as usize];
         seat.read(0, &mut raw)?;
-        Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| bf16(u16::from_le_bytes(*pair)))
-            .collect())
+        Ok(if dtype == Dtype::F32 {
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect()
+        } else {
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| bf16(u16::from_le_bytes(*pair)))
+                .collect()
+        })
     }
 
     #[must_use]
@@ -6578,6 +6599,12 @@ impl<B: Serve> Shell<B> {
         self.pixels
             .get(plane)
             .map_or("", |plane| plane.output.as_str())
+    }
+
+    /// The element pixel plane `plane` lands as: bf16 or f32.
+    #[must_use]
+    pub fn pixel_dtype(&self, plane: usize) -> Option<Dtype> {
+        self.pixels.get(plane).map(|plane| plane.dtype)
     }
 
     fn feed(&self, p: &Prepared<'_, B>) -> Result<Option<B::Pending>> {
@@ -6978,7 +7005,7 @@ impl<B: Serve> Shell<B> {
             }
             if let Some(span) = spans.get_mut(row.source as usize) {
                 *span = (
-                    first * u64::from(pixels.width) * 2,
+                    first * u64::from(pixels.width) * elem(pixels.dtype),
                     u32::try_from(count * u64::from(pixels.width)).unwrap_or(u32::MAX),
                 );
             }
@@ -6997,7 +7024,9 @@ impl<B: Serve> Shell<B> {
         let into = &self.pixel_out[p.arm];
         // Whole words: a plane of an odd count of bf16 values copies its
         // last one with the half word past it (WebGPU copies 4-byte words).
-        let bytes = (u64::from(rows) * u64::from(self.pixels[plane].width) * 2).next_multiple_of(4);
+        let pixels = &self.pixels[plane];
+        let bytes =
+            (u64::from(rows) * u64::from(pixels.width) * elem(pixels.dtype)).next_multiple_of(4);
         if bytes > into.bytes() {
             return Err(Fault::Ceiling {
                 what: "pixel plane bytes",
@@ -7057,14 +7086,27 @@ impl<B: Serve> Shell<B> {
         )
     }
 
-    /// Lane `lane`'s span of the pixel plane `landed`'s fire wrote, bf16:
-    /// its seat, the offset, the element count and the plane's output.
+    /// Lane `lane`'s span of the pixel plane `landed`'s fire wrote: its
+    /// seat, the offset, the element count, the plane's element (bf16 or
+    /// f32) and its output.
     #[must_use]
-    pub fn pixels_row(&self, landed: &Landed, lane: u32) -> Option<(&B::Buffer, u64, u32, &str)> {
+    pub fn pixels_row(
+        &self,
+        landed: &Landed,
+        lane: u32,
+    ) -> Option<(&B::Buffer, u64, u32, Dtype, &str)> {
         let flight = self.inflight.iter().find(|f| f.seq == landed.seq)?;
         let &(at, values) = flight.pixels.spans.get(lane as usize)?;
-        let output = self.pixels.get(flight.pixels.plane)?.output.as_str();
-        (values > 0).then(|| (&self.pixel_out[flight.arm], at, values, output))
+        let plane = self.pixels.get(flight.pixels.plane)?;
+        (values > 0).then(|| {
+            (
+                &self.pixel_out[flight.arm],
+                at,
+                values,
+                plane.dtype,
+                plane.output.as_str(),
+            )
+        })
     }
 
     #[must_use]
