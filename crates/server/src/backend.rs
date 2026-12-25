@@ -1591,6 +1591,7 @@ fn open_group_engine(
 /// Gives `req` the contract its rank lands the checkpoint by, where a joined
 /// process at `endpoint` opens it: such a process holds no program to lay
 /// its share out by.
+#[cfg(feature = "net")]
 fn send_contract(req: &mut engine::load::LoadRequest, endpoint: &str) -> Result<()> {
     if endpoint == "local" {
         return Ok(());

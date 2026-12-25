@@ -301,6 +301,10 @@ impl Frame {
         match self.never {}
     }
 
+    pub(crate) fn bake(&self, _what: &(impl std::hash::Hash + std::fmt::Debug)) {
+        match self.never {}
+    }
+
     pub fn commit(self) -> Result<()> {
         match self.never {}
     }
