@@ -170,7 +170,7 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke.wasm"` | |
 | `ergo` | `driver = "ergo.wasm"` | |
 | `ernie5` | `driver = "invoke.wasm"` | |
-| `falcon` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `falcon` | `driver = "turns.wasm"` | |
 | `falcon(size=7b_instruct)` | `driver = "turns.wasm"` | |
 | `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`), where a sampled turn can hold a pause of many seconds, as the release's own does; long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
 | `fish_realtime(size=mini_thinker)` | `driver = "chatml.wasm"` | hears a user's `input_audio` (base64 WAV) and `audio_url` parts beside its text; the clips of earlier turns are kept and not heard again, but for the latest, which the next turn may hear once more. [Fish Audio Community License](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/main/LICENSE): commercial use at USD 500,000 of yearly revenue or more, and serving it to others, need a written license. The `mini_atd` size, a turn detector, runs with `examples/turn-detection` |
@@ -200,13 +200,13 @@ template of its own.
 | `glm5(size=v5p3)` | `driver = "glm.wasm"` | |
 | `glm5(size=v5p4)` | `driver = "glm.wasm"` | |
 | `glm5_next(size=v5p3_flash)` | `driver = "glm.wasm"` | |
-| `gpt2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `gpt2` | `driver = "turns.wasm"` | |
+| `gpt_neox` | `driver = "turns.wasm"` | |
 | `gpt_oss` | `driver = "harmony.wasm"` | |
 | `granite_docling` | `driver = "turns.wasm"` | |
 | `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
-| `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
+| `infix` | `driver = "turns.wasm"` | |
 | `inkling` | `driver = "inkling.wasm"` | |
 | `inkling2` | `driver = "inkling.wasm"` | |
 | `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
@@ -261,7 +261,7 @@ template of its own.
 | `nomic_embed(size=text_v1p5)` | `driver = "embed.wasm"` | |
 | `p_image(size=oss)` | `driver = "latent.wasm"` | |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
-| `phi2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `phi2` | `driver = "turns.wasm"` | |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | |
 | `phi4(size=mini_3p8b)` | `driver = "turns.wasm"` | |
 | `qwen25(size=0p5b)` | `driver = "chatml.wasm"` | |

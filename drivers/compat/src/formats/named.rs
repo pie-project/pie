@@ -565,8 +565,8 @@ mod tests {
             .collect()
     }
 
-    /// What the program `spelling` publishes of itself (its meta).
-    fn meta(spelling: &str) -> Value {
+    /// The program `spelling` names.
+    fn program(spelling: &str) -> poem::star::Program {
         let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
         let (stem, args) = spelling.split_once('(').unwrap_or((spelling, ")"));
         let args = args
@@ -578,9 +578,31 @@ mod tests {
             poem::Args::parse(args.split(',')).expect("a spelling's arguments parse")
         };
         let source = poem::star::Source::dir(models);
-        let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
-            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
-        serde_json::from_str(&program.meta()).expect("meta is JSON")
+        poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"))
+    }
+
+    /// What the program `spelling` publishes of itself (its meta).
+    fn meta(spelling: &str) -> Value {
+        serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
+    }
+
+    /// A program the turns driver serves with no chat format states the
+    /// token its text ends on, its tokenizer's `eos`, where a route states
+    /// no `stop`: those that state none, named.
+    #[test]
+    fn every_base_program_states_its_eos() {
+        let unstated: Vec<String> = routes()
+            .into_iter()
+            .filter(|(program, driver)| driver == "turns" && meta(program).get("format").is_none())
+            .filter(|(spelling, _)| {
+                let program = program(spelling);
+                let mut specs = program.tokenizers().values();
+                !specs.any(|(spec, _)| spec.roles.contains_key("eos"))
+            })
+            .map(|(program, _)| program)
+            .collect();
+        assert!(unstated.is_empty(), "no `eos` stated: {unstated:?}");
     }
 
     /// Every program a format driver serves states the format it is
