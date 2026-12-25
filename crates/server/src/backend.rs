@@ -2606,7 +2606,13 @@ pub(crate) fn create_gpu_shard_group(
 
             let mut req = stage_req.clone();
             if pp == 1 {
-                req.budgets = flat_budgets[sid as usize].clone();
+                // The rank's own budgets, at the context the load was given:
+                // a learned position table shortens the config's.
+                let max_context = req.budgets.max_context;
+                req.budgets = engine::Budgets {
+                    max_context,
+                    ..flat_budgets[sid as usize].clone()
+                };
             }
             send_contract(&mut req, endpoint)?;
             if total_shards > 1 {
