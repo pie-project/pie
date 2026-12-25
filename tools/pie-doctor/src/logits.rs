@@ -110,6 +110,20 @@ pub fn run(
         }
         None => None,
     };
+    // The logits are CUDA's (and ROCm's) alone: a config naming another
+    // engine is refused, not answered by CUDA in its place.
+    if let Some(kind) = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(|e| e.get("type"))
+        .and_then(toml::Value::as_str)
+        .filter(|kind| !matches!(*kind, "cuda" | "rocm"))
+    {
+        bail!(
+            "`pie-doctor logits` runs on the CUDA and ROCm engines only, and this config names \
+             `{kind}`: serve it on `{kind}` with `pie-server` instead"
+        );
+    }
 
     if !models_dir_cli_set
         && let Some(dir) = cfg_doc
