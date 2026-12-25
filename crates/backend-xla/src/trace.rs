@@ -136,7 +136,7 @@ pub fn packed_row_bytes(dtype: Dtype, width: u64) -> Option<u64> {
         Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => width.div_ceil(2),
         Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => width.div_ceil(4),
         // A K-quant param is declared with its row's bytes as its width.
-        Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => width,
+        Dtype::U2g16k | Dtype::I3g16k => width,
         _ => return None,
     })
 }

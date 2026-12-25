@@ -3049,11 +3049,7 @@ impl<'c> Run<'c> {
         // A ternary bank keeps its dtype and logical width: its kernel reads
         // its blocks' bytes off the contraction it walks.
         let stored = match handle.dtype {
-            poem_ir::Dtype::U2g16k
-            | poem_ir::Dtype::I3g16k
-            | poem_ir::Dtype::U4g32k
-            | poem_ir::Dtype::U5g32k
-            | poem_ir::Dtype::I6g16k => poem_ir::Dtype::U8,
+            poem_ir::Dtype::U2g16k | poem_ir::Dtype::I3g16k => poem_ir::Dtype::U8,
             poem_ir::Dtype::Ptq1_0 => poem_ir::Dtype::Ptq1_0,
             _ => return None,
         };

@@ -58,10 +58,11 @@ impl Platform {
             Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
             Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
             Dtype::Nvfp4 => matches!(self, Cuda | Metal),
-            // GGUF's K-quant blocks, of a dense product alone.
-            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
-                self == Cuda || (self == Xla && !routed)
-            }
+            // GGUF's Q2_K and Q3_K blocks, of a dense product alone; Q4_K to
+            // Q6_K land widened on every engine (an import lands them in
+            // affine codes).
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda || (self == Xla && !routed),
+            Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => false,
             _ => true,
         };
         as_stored.then_some(dtype)

@@ -128,62 +128,6 @@ fn kquant_block(scheme: usize, blk: &[u8]) -> Vec<f32> {
                 }
             }
         }
-        4 | 5 => {
-            let d = get_f16(blk, 0);
-            let dmin = get_f16(blk, 2);
-            let scale_min = |sub: usize| -> (f32, f32) {
-                let base = 4;
-                if sub < 4 {
-                    return (
-                        (byte(base + sub) & 63) as f32,
-                        (byte(base + sub + 4) & 63) as f32,
-                    );
-                }
-                let a = byte(base + sub + 4);
-                let b = byte(base + sub - 4);
-                let c = byte(base + sub);
-                (
-                    ((a & 15) | ((b >> 6) << 4)) as f32,
-                    ((a >> 4) | ((c >> 6) << 4)) as f32,
-                )
-            };
-            for b in 0..8 {
-                let pair = b >> 1;
-                let high = b & 1 != 0;
-                let (sc, m) = scale_min(b);
-                for i in 0..32 {
-                    let q = if scheme == 4 {
-                        let byte_ = byte(16 + pair * 32 + i);
-                        if high { byte_ >> 4 } else { byte_ & 15 }
-                    } else {
-                        let byte_ = byte(48 + pair * 32 + i);
-                        let low = if high { byte_ >> 4 } else { byte_ & 15 };
-                        let fifth = (byte(16 + i) >> b) & 1;
-                        low | (fifth << 4)
-                    };
-                    w[b * 32 + i] = d * sc * q as f32 - dmin * m;
-                }
-            }
-        }
-        6 => {
-            let d = get_f16(blk, 208);
-            for half in 0..2 {
-                for quarter in 0..4 {
-                    for sub in 0..2 {
-                        let raw = byte(192 + half * 8 + sub + 2 * quarter) as i32;
-                        let sc = if raw > 127 { raw - 256 } else { raw };
-                        for t in 0..16 {
-                            let i = sub * 16 + t;
-                            let byte_ = byte(half * 64 + i + 32 * (quarter & 1));
-                            let low = if quarter < 2 { byte_ & 15 } else { byte_ >> 4 };
-                            let top = (byte(128 + half * 32 + i) >> (2 * quarter)) & 3;
-                            let q = (low | (top << 4)) as i32 - 32;
-                            w[half * 128 + quarter * 32 + i] = d * sc as f32 * q as f32;
-                        }
-                    }
-                }
-            }
-        }
         _ => unreachable!(),
     }
     w
@@ -197,13 +141,7 @@ fn every_k_quant_scheme_answers_the_host() {
     let blocks = k / 256;
     let xs = data(m * k, 30);
     let xb = data(big * k, 31);
-    let schemes = [
-        (2usize, 84usize, Dtype::U2g16k),
-        (3, 110, Dtype::I3g16k),
-        (4, 144, Dtype::U4g32k),
-        (5, 176, Dtype::U5g32k),
-        (6, 210, Dtype::I6g16k),
-    ];
+    let schemes = [(2usize, 84usize, Dtype::U2g16k), (3, 110, Dtype::I3g16k)];
     let mut b = Bench::new();
     let x = b.bf16(m as u32, k as u32, &xs);
     let xbig = b.bf16(big as u32, k as u32, &xb);
@@ -232,12 +170,7 @@ fn every_k_quant_scheme_answers_the_host() {
                     put_f16(blk, 80, d);
                     put_f16(blk, 82, dmin);
                 }
-                3 => put_f16(blk, 108, d),
-                4 | 5 => {
-                    put_f16(blk, 0, d);
-                    put_f16(blk, 2, dmin);
-                }
-                _ => put_f16(blk, 208, d * 0.1),
+                _ => put_f16(blk, 108, d),
             }
             w.extend(kquant_block(scheme, blk));
         }
@@ -249,7 +182,7 @@ fn every_k_quant_scheme_answers_the_host() {
         } else {
             t
         };
-        let group: u32 = if matches!(scheme, 4 | 5) { 32 } else { 16 };
+        let group: u32 = 16;
         let groups = k as u32 / group;
         cases.push(Case {
             scheme,
@@ -265,7 +198,7 @@ fn every_k_quant_scheme_answers_the_host() {
         });
     }
     let lm = b.zeros(Dtype::Bf16, m as u32, n as u32);
-    let lm_w = cases[2].w;
+    let lm_w = cases[1].w;
     if !b
         .run(|ctx| {
             for c in &cases {
@@ -310,7 +243,7 @@ fn every_k_quant_scheme_answers_the_host() {
             "codes fit six bits"
         );
     }
-    let want = gemm_ref(&xs, &cases[2].dense, m, n, k);
+    let want = gemm_ref(&xs, &cases[1].dense, m, n, k);
     let scale = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
     assert_close(&b.read_f32(lm), &want, 1e-2 * scale.max(1.0), 1e-2);
 }
