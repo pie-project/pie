@@ -1395,8 +1395,27 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            Conv::MaxDown { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.max_down",
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let y_grid_v = l.read(self.tensor(*y_grid))?;
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = conv::resample::max_down(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    *factor,
+                    o_y.landing(),
+                    y_grid_v,
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )?;
+                l.land(o_y, v)
             }),
             Conv::Windows { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: "conv.windows" })

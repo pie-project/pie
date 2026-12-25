@@ -2,7 +2,7 @@
 
 use crate::lower::stablehlo::conv::{
     Boxes, Placed, add_k, boxes, cmp_k, div_k, k, lane_pair, movable, mul_k, place, ravel, rebased,
-    rem_k, spread, take_elems, take_rows_or_zero, unit_where_invalid, volume,
+    rem_k, spread, take_elems, take_rows_or_zero, unit_where_invalid, volume, zero_invalid,
 };
 use crate::lower::stablehlo::error::{Error, refuse};
 use crate::lower::stablehlo::hlo::{Cmp, Elem, Fold, Func, Val};
@@ -353,11 +353,7 @@ pub fn avg_down(
         ));
     }
     let m = mapped(f, grid, y_grid, y.rows)?;
-    let r1 = i64::from(r[0]);
-    let tm = rem_k(f, m.inb.t, r1)?;
-    let top = k(f, tm, r1);
-    let tm = f.sub(top, tm)?;
-    let pad = rem_k(f, tm, r1)?;
+    let pad = front_pad(f, m.inb.t, i64::from(r[0]))?;
     let dims = [i64::from(y.rows), i64::from(y.width), i64::from(group)];
     let (idx, valid) = unshuffle_index(
         f,
@@ -374,6 +370,47 @@ pub fn avg_down(
     let g = f.like_f(s, f64::from(group));
     let s = f.div(s, g)?;
     Ok(s)
+}
+
+/// Each channel's largest value over its block, the channels kept: time
+/// padded in front to a whole block with frames that hold nothing the max
+/// reads. kernels-cuda `conv::resample::max_down`.
+pub fn max_down(
+    f: &mut Func,
+    x: Operand,
+    grid: Operand,
+    r: [u32; 3],
+    y: Landing,
+    y_grid: Operand,
+    bases: [u32; 2],
+) -> Result<Val, Error> {
+    let grid = rebased(f, grid, bases[0])?;
+    let y_grid = rebased(f, y_grid, bases[1])?;
+    const OP: &str = "conv.max_down";
+    movable(OP, x, y)?;
+    lane_pair(OP, grid, y_grid)?;
+    let vol = i64::from(volume(OP, r)?);
+    if y.width != x.width {
+        return Err(refuse(OP, "a max pool keeps the channel width"));
+    }
+    let m = mapped(f, grid, y_grid, y.rows)?;
+    let pad = front_pad(f, m.inb.t, i64::from(r[0]))?;
+    let dims = [i64::from(y.rows), i64::from(y.width), vol];
+    let (idx, valid) = unshuffle_index(f, &m, r, i64::from(x.width), &dims, vol, Some((2, pad)))?;
+    let xv = x.f32(f);
+    let v = take_elems(f, xv, idx, valid)?;
+    let least = f.like_f(v, f64::NEG_INFINITY);
+    let v = f.select(valid, v, least)?;
+    let v = f.reduce(v, &[2], Fold::Max)?;
+    zero_invalid(f, v, m.o.valid)
+}
+
+/// The frames that pad `t` of them in front to whole blocks of `block`.
+fn front_pad(f: &mut Func, t: Val, block: i64) -> Result<Val, Error> {
+    let past = rem_k(f, t, block)?;
+    let whole = k(f, past, block);
+    let short = f.sub(whole, past)?;
+    rem_k(f, short, block)
 }
 
 /// [`pixel_unshuffle`] by the patch size; `bases` are the rows `grid` and `y_grid` address
