@@ -8,7 +8,10 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchElemwise for Run<'_, B> {
     fn dispatch(&mut self, op: &Elemwise) -> Result<(), KernelError> {
-        self.elemwise(op).map_err(crate::error::kernel)
+        if matches!(op, Elemwise::Peer { .. }) {
+            return self.elemwise(op).map_err(crate::error::kernel);
+        }
+        self.op_in_runs(op, |run| run.elemwise(op))
     }
 }
 

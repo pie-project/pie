@@ -264,6 +264,15 @@ struct Split {
     begun: u32,
 }
 
+/// The most workgroups one axis launches on every device this backend runs
+/// (WebGPU's `max_compute_workgroups_per_dimension`, Vulkan's least).
+pub(crate) const GROUPS_AN_AXIS: u32 = 65_535;
+
+/// The rows of one run of a row-wise op ([`Run::in_runs`]): under
+/// [`GROUPS_AN_AXIS`], and whole multiples of 256 bytes at any even width, so
+/// a run starts where a binding may.
+const ROWS_A_RUN: u32 = 65_408;
+
 pub struct Run<'c, B: GpuApi> {
     pub ctx: &'c Ctx<'c>,
 
@@ -313,6 +322,10 @@ pub struct Run<'c, B: GpuApi> {
     place: &'c At,
 
     copy: CopyPlan,
+
+    /// The run of a row-wise op's voxel rows in hand, its first and its
+    /// count ([`Run::in_runs`]): every voxel value is cut to it.
+    voxel_run: std::cell::Cell<Option<(u32, u32)>>,
 
     scratch: FireScratch<'c, B>,
 
@@ -384,6 +397,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             ctx,
             handles,
             values,
+            voxel_run: std::cell::Cell::new(None),
             packing_rowed: &[],
             nodes,
             weights,
@@ -764,16 +778,117 @@ impl<'c, B: GpuApi> Run<'c, B> {
             Some(Dim::Patches) => (patch.row_offset, patch.rows),
             Some(Dim::Images) => (patch.lane_offset, patch.lanes),
             Some(Dim::ImagesPlus(k)) => (patch.lane_offset, patch.lanes + k),
-            Some(Dim::Voxels) => (seated.voxel.row_offset, seated.voxel.rows),
-            Some(&Dim::VoxelsScaled(n, d)) => {
-                poem_ir::value::scaled_span(n, d, seated.voxel.row_offset, seated.voxel.rows)
-            }
+            Some(Dim::Voxels) => self.run_of((seated.voxel.row_offset, seated.voxel.rows)),
+            Some(&Dim::VoxelsScaled(n, d)) => self.run_of(poem_ir::value::scaled_span(
+                n,
+                d,
+                seated.voxel.row_offset,
+                seated.voxel.rows,
+            )),
             Some(Dim::Clips) => (seated.voxel.lane_offset, seated.voxel.lanes),
             Some(Dim::ClipsPlus(k)) => (seated.voxel.lane_offset, seated.voxel.lanes + k),
             Some(&Dim::Ragged { num, den, .. }) => {
                 poem_ir::value::scaled_span(num, den, window.row_offset, window.rows)
             }
         })
+    }
+
+    /// `(first, rows)` of a voxel value cut to the run in hand.
+    fn run_of(&self, (first, rows): (u32, u32)) -> (u32, u32) {
+        self.voxel_run.get().map_or((first, rows), |(skip, keep)| {
+            (first + skip, keep.min(rows.saturating_sub(skip)))
+        })
+    }
+
+    /// Fires a row-wise op over `ins` and `outs` in runs of its rows where
+    /// they are voxel rows past the workgroups one axis launches
+    /// ([`ROWS_A_RUN`]), else whole: `fire` says whether it took the op, and
+    /// takes every run or none. A naming walk makes the runs of the most rows
+    /// the load lays.
+    pub(crate) fn in_runs<E>(
+        &mut self,
+        ins: &[Option<ValueId>],
+        outs: &[Option<ValueId>],
+        mut fire: impl FnMut(&mut Self) -> std::result::Result<bool, E>,
+        torn: impl FnOnce() -> E,
+    ) -> std::result::Result<bool, E> {
+        let Some((rows, most)) = self.voxel_rows(ins, outs) else {
+            return fire(self);
+        };
+        if self.ctx.naming().is_some() {
+            for _ in 1..most.div_ceil(ROWS_A_RUN) {
+                fire(self)?;
+            }
+            return fire(self);
+        }
+        // A run past the first binds each value from a row past its first,
+        // which some device's kernels have a form of their own for.
+        if self.ctx.binds_only() && most > GROUPS_AN_AXIS && rows > 2 {
+            self.voxel_run.set(Some((2, rows - 2)));
+            let took = fire(self);
+            self.voxel_run.set(None);
+            took?;
+        }
+        if rows <= GROUPS_AN_AXIS {
+            return fire(self);
+        }
+        for first in (0..rows).step_by(ROWS_A_RUN as usize) {
+            self.voxel_run.set(Some((first, ROWS_A_RUN)));
+            let took = fire(self);
+            self.voxel_run.set(None);
+            if !took? {
+                return if first == 0 { Ok(false) } else { Err(torn()) };
+            }
+        }
+        Ok(true)
+    }
+
+    /// [`Self::in_runs`] of one row-wise `op`.
+    pub(crate) fn op_in_runs(
+        &mut self,
+        op: &impl poem_ir::Operands,
+        mut fire: impl FnMut(&mut Self) -> std::result::Result<(), crate::kernels_slang::Error>,
+    ) -> std::result::Result<(), poem_exec::KernelError> {
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        op.inputs(&mut ins);
+        op.outputs(&mut outs);
+        let some = |ids: Vec<ValueId>| ids.into_iter().map(Some).collect::<Vec<_>>();
+        self.in_runs(
+            &some(ins),
+            &some(outs),
+            |run| fire(run).map(|()| true),
+            || crate::kernels_slang::Error::Unsupported { op: op.name() },
+        )
+        .map(|_| ())
+        .map_err(crate::error::kernel)
+    }
+
+    /// The voxel rows every operand of an op holds, and the most their carve
+    /// lays; `None` where one has rows of another axis or another count.
+    fn voxel_rows(&self, ins: &[Option<ValueId>], outs: &[Option<ValueId>]) -> Option<(u32, u32)> {
+        let mut held: Option<(u32, u32)> = None;
+        for &id in ins.iter().chain(outs).flatten() {
+            let decl = self.values.get(id.0 as usize)?;
+            if matches!(decl.def, Def::Weight(_) | Def::Bank(_)) {
+                continue;
+            }
+            let Ty::Tensor { shape, .. } = &decl.ty else {
+                return None;
+            };
+            match shape.first() {
+                Some(Dim::Voxels | Dim::VoxelsScaled(..)) => {
+                    let (_, rows) = self.span_of(id)?;
+                    let most = self.scratch.capacity(id).max(rows);
+                    if held.is_some_and(|(before, _)| before != rows) {
+                        return None;
+                    }
+                    held = Some((rows, held.map_or(most, |(_, before)| before.max(most))));
+                }
+                Some(Dim::Const(_)) | None => {}
+                Some(_) => return None,
+            }
+        }
+        held
     }
 
     /// Value `id` as a kernel that adds a first row to its rows binds it

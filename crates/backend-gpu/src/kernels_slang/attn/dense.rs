@@ -4,6 +4,7 @@
 
 use dtype::Dtype;
 
+use crate::kernels_slang::conv::row_grid;
 use crate::kernels_slang::encode::{Arg, Ctx, Fire, Grid, nonzero, refuse, stated};
 use crate::kernels_slang::error::Error;
 use crate::kernels_slang::tensor::Tensor;
@@ -107,7 +108,7 @@ pub fn bidirectional(
     }
     let rows = nonzero(OP, "the patch rows this attention answers", q.rows)?;
     ctx.fire(
-        Fire::at(DENSE, entry).apply(Grid::of([num_q_heads * THREADS, rows, 1], [THREADS, 1, 1])),
+        Fire::at(DENSE, entry).apply(row_grid(num_q_heads * THREADS, rows, THREADS).0),
         &[
             q.arg(),
             k.arg(),
@@ -280,11 +281,7 @@ pub fn ragged(
                     });
                 }
             };
-            (
-                DENSE,
-                entry,
-                Grid::of([q_heads * THREADS, rows, 1], [THREADS, 1, 1]),
-            )
+            (DENSE, entry, row_grid(q_heads * THREADS, rows, THREADS).0)
         }
     };
     // One CSR for both (self-attention) binds once: WebGPU refuses two

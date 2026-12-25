@@ -10796,6 +10796,10 @@ impl<S: crate::kernels_slang::Encode> crate::kernels_slang::Encode for Encoded<S
         self.0.fixed_rows()
     }
 
+    fn binds_only(&self) -> bool {
+        self.0.binds_only()
+    }
+
     fn binds_overlap(&self) -> bool {
         self.0.binds_overlap()
     }
