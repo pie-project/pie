@@ -332,3 +332,83 @@ fn a_padded_head_split_answers_the_host_s_cut() {
     backend_xla::bench::assert_close(&b.read_f32(k), &cut(qh * wk, kvh, wk), 0.0, 0.0);
     backend_xla::bench::assert_close(&b.read_f32(v), &cut((qh + kvh) * wk, kvh, wv), 0.0, 0.0);
 }
+
+/// A row of `width` values, no two alike and each exact in bf16.
+fn apart(width: usize) -> impl Fn(usize) -> f32 {
+    move |i| f32::from_bits(((0x0080 + i % width + i / width) as u32) << 16)
+}
+
+/// A row's axes land in the order stated, bit for bit; a fifth axis is
+/// refused by name.
+#[test]
+fn a_row_s_axes_land_in_the_order_stated() {
+    let cases: [(&[u32], &[u8]); 7] = [
+        (&[64, 10], &[1, 0]),
+        (&[64, 49], &[1, 0]),
+        (&[59, 64], &[1, 0]),
+        (&[2, 768], &[1, 0]),
+        (&[3, 5], &[1, 0]),
+        (&[15, 3, 64], &[1, 0, 2]),
+        (&[2, 3, 4, 5], &[3, 1, 0, 2]),
+    ];
+    let mut b = Bench::new();
+    let mut runs = Vec::new();
+    for (dims, perm) in cases {
+        let width: usize = dims.iter().map(|&d| d as usize).product();
+        for rows in [1usize, 3, 33] {
+            let x: Vec<f32> = (0..rows * width).map(apart(width)).collect();
+            for dtype in [Dtype::F32, Dtype::Bf16] {
+                let (r, w) = (rows as u32, width as u32);
+                let xt = match dtype {
+                    Dtype::F32 => b.f32(r, w, &x),
+                    _ => b.bf16(r, w, &x),
+                };
+                runs.push((dims, perm, x.clone(), xt, b.zeros(dtype, r, w)));
+            }
+        }
+    }
+    let five = b.f32(1, 32, &[0.0; 32]);
+    if !b
+        .run(|ctx| {
+            for (dims, perm, _, x, y) in &runs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let v = l.read(*x)?;
+                    let v = gather::transpose(l.f(), v, dims, perm, y.landing())?;
+                    l.land(*y, v)
+                })?;
+            }
+            let why = backend_xla::lower::lower(ctx, |l| {
+                let v = l.read(five)?;
+                gather::transpose(l.f(), v, &[2; 5], &[4, 3, 2, 1, 0], five.landing()).map(drop)
+            })
+            .expect_err("a row of five axes");
+            assert!(why.to_string().contains("gather.transpose"), "{why}");
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (dims, perm, x, _, y) in &runs {
+        let width: usize = dims.iter().map(|&d| d as usize).product();
+        // The step in the source row of each axis of the result.
+        let step = |p: u8| -> usize {
+            dims[usize::from(p) + 1..]
+                .iter()
+                .map(|&d| d as usize)
+                .product()
+        };
+        let mut from = vec![0usize];
+        for &p in *perm {
+            let n = dims[usize::from(p)] as usize;
+            from = (from.iter())
+                .flat_map(|&at| (0..n).map(move |i| at + i * step(p)))
+                .collect();
+        }
+        let want: Vec<u32> = (x.chunks(width))
+            .flat_map(|row| from.iter().map(|&at| row[at].to_bits()))
+            .collect();
+        let got: Vec<u32> = b.read_f32(*y).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, want, "{dims:?} by {perm:?}, {:?}", y.dtype);
+    }
+}
