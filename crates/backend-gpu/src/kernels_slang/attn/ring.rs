@@ -17,7 +17,7 @@ pub const JOB_INTS: u32 = 4;
 /// The ints a layer's entry takes at the head of the job table: its keys'
 /// and values' origins, its slot unit and row words (u32 words), the
 /// pieces and words its ring's keys and values lie at, and its ring rows.
-pub const LAYER_INTS: u32 = 9;
+pub const LAYER_INTS: u32 = 10;
 
 /// Moves the rows `jobs` names for every layer in `layers`, one dispatch:
 /// the table opens with the layers' entries ([`LAYER_INTS`] each, in
@@ -71,23 +71,32 @@ pub fn fold(ctx: &Ctx<'_>, layers: &[&KvPool], jobs: Tensor, most: u32) -> Resul
                 "a ring folds bf16 rows of slots whose keys and values share a stride",
             ));
         }
-        let row_elems = pool.seq_stride;
-        if row_elems == 0 || !row_elems.is_multiple_of(2) {
-            return Err(refuse(
-                OP,
-                format!("a {row_elems}-element row is no whole words"),
-            ));
+        // The values' own width; the keys' where one plane is both.
+        let values = match u64::from(pool.values.width) {
+            0 => pool.seq_stride,
+            width => width,
+        };
+        let mut words = 0u32;
+        for elems in [pool.seq_stride, values] {
+            if elems == 0 || !elems.is_multiple_of(2) {
+                return Err(refuse(
+                    OP,
+                    format!("a {elems}-element row is no whole words"),
+                ));
+            }
+            words = u32::try_from(elems / 2)
+                .ok()
+                .and_then(|row| words.checked_add(row))
+                .ok_or_else(|| refuse(OP, "a row's words pass the shader's int"))?;
         }
-        let row_words = u32::try_from(row_elems / 2)
-            .map_err(|_| refuse(OP, "a row's words pass the shader's int"))?;
         nonzero(OP, "the ring's rows", at.rows)?;
-        widest = widest.max(row_words);
+        widest = widest.max(words);
     }
     if most == 0 {
         return Ok(());
     }
     ctx.fire(
-        Fire::at(RING, "attn_ring_fold").apply(Grid::of([2 * widest, most, count], [64, 1, 1])),
+        Fire::at(RING, "attn_ring_fold").apply(Grid::of([widest, most, count], [64, 1, 1])),
         &[
             &[jobs.arg(), ring.lanes.arg()][..],
             &first.pool.args(true),

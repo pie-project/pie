@@ -1,13 +1,12 @@
 //! A GLM-5.4 miniature (its looped layers' later pass reading the first
 //! pass's selected latent rows and its own through a window, merged by
 //! their log-sum-exp) on the first device: a prompt in one fire answers as
-//! the same prompt fed a row a fire, short of the window and past it, its
-//! rows folded into the later pass's ring or kept in its buffer.
+//! the same prompt fed in pieces, short of the window and past it.
 
 use std::path::Path;
 
 use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, fixture_in, folds_all, load, near, word};
+use crate::model_logits::{CONTEXT, fixture_in, load, near, word};
 
 const ENTRY: &str = r#"
 load("./glm5.poem", glm5 = "model")
@@ -53,23 +52,20 @@ fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
-    let windowed = shell.pools().rings().is_some();
-    for rows in [3u32, 20] {
-        let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 512).collect();
-        // Slot `slot` fed `step` rows a fire, each fire's rows folded where
-        // `fold`: the last fire's logits.
-        let mut fed = |slot: u32, step: usize, fold: bool| {
+    // Every length up to three windows, a row, two and five a fire: each
+    // fire's rows folded into the later passes' rings, two layers' in one
+    // record.
+    let tokens: Vec<u32> = (0..24u32).map(|at| (at * 37 + 11) % 512).collect();
+    for rows in 1..=tokens.len() {
+        let mut fed = |slot: u32, step: usize| {
             let mut last = Vec::new();
-            for (at, tokens) in tokens.chunks(step).enumerate() {
-                let (held, brought) = ((at * step) as u32, tokens.len() as u32);
+            for (at, tokens) in tokens[..rows].chunks(step).enumerate() {
                 last = shell
                     .fire_seated(&[Seated {
-                        held: Some(held),
-                        folded: if fold { held } else { 0 },
-                        window: folds_all(windowed && fold, held, brought),
+                        held: Some((at * step) as u32),
                         ..Seated::of(Lane {
                             slot,
-                            word: word(&fixture.trace, brought),
+                            word: word(&fixture.trace, tokens.len() as u32),
                             tokens,
                         })
                     }])
@@ -77,14 +73,43 @@ fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
             }
             last
         };
-        let whole = fed(0, rows as usize, false);
-        for (slot, step, fold) in [(1, 1, false), (2, 1, true), (3, 2, true)] {
-            let got = fed(slot, step, fold);
+        let whole = fed(0, rows);
+        for (slot, step) in [(1, 1), (2, 2), (3, 5)] {
             near(
-                &format!("{rows} rows, {step} a fire, folded {fold}"),
-                &got,
+                &format!("{rows} rows, {step} a fire"),
+                &fed(slot, step),
                 &whole,
             );
         }
+    }
+    // A prompt of an odd row count beside a decode, one fire of both.
+    let mut fire = |lanes: &[(u32, usize, usize)]| {
+        let seated: Vec<Seated<'_>> = lanes
+            .iter()
+            .map(|&(slot, from, to)| Seated {
+                held: Some(from as u32),
+                ..Seated::of(Lane {
+                    slot,
+                    word: word(&fixture.trace, (to - from) as u32),
+                    tokens: &tokens[from..to],
+                })
+            })
+            .collect();
+        shell.fire_seated(&seated).expect("the rows land")
+    };
+    let short = fire(&[(0, 0, 3)]);
+    fire(&[(1, 0, 19)]);
+    let long = fire(&[(1, 19, 20)]);
+    fire(&[(2, 0, 19)]);
+    for lanes in [[(3, 0, 3), (2, 19, 20)], [(2, 19, 20), (3, 0, 3)]] {
+        let got = fire(&lanes);
+        let want = lanes.map(|(slot, ..)| {
+            if slot == 3 {
+                short[0].clone()
+            } else {
+                long[0].clone()
+            }
+        });
+        near("beside another class's lane", &got, &want);
     }
 }
