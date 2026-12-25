@@ -9,7 +9,7 @@ use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::Metadata;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve;
-use checkpoint::file::serve::{Artifact, Reads};
+use checkpoint::file::serve::{Artifact, FirstReads, Reads};
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{StorageTarget, compile_streaming};
@@ -589,11 +589,14 @@ impl Weights {
     }
 
     /// Checks the weights kept apart against the serving file's digests, but
-    /// for the `streamed` ones, which are read as fires miss them: a load
-    /// does not read those.
-    pub fn check_filed(&mut self, streamed: &std::collections::BTreeSet<usize>) -> Result<()> {
+    /// for the `streamed` ones, which are read as fires miss them: answers
+    /// what checks those, each block when a slot is first filled from it.
+    pub fn check_filed(
+        &mut self,
+        streamed: &std::collections::BTreeSet<usize>,
+    ) -> Result<Option<FirstReads>> {
         let Some(artifact) = self.unchecked.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let mut reads = Vec::new();
         for (param, &(_, offset, bytes)) in &self.filed {
@@ -607,7 +610,8 @@ impl Weights {
                 None => reads.push(offset..offset + bytes),
             }
         }
-        check(&artifact, reads, streamed.len())
+        check(&artifact, reads, streamed.len())?;
+        Ok((!streamed.is_empty()).then(|| FirstReads::of(std::sync::Arc::new(artifact), 0)))
     }
 
     /// Opens the window of every weight kept apart that `claimed` (the
@@ -1968,7 +1972,7 @@ fn warm(
 
 /// Checks the file's blocks that `reads` takes whole against the digests it
 /// states, and says how much of what the load reads goes unchecked: the
-/// blocks a cut takes in part, and the `streamed` weights.
+/// blocks a cut takes in part; the `streamed` weights are checked later.
 fn check(artifact: &Artifact, reads: Vec<Range<u64>>, streamed: usize) -> Result<()> {
     let started = std::time::Instant::now();
     let bytes: u64 = reads.iter().map(|run| run.end - run.start).sum();
@@ -1977,9 +1981,10 @@ fn check(artifact: &Artifact, reads: Vec<Range<u64>>, streamed: usize) -> Result
         bytes,
         ms = started.elapsed().as_millis() as u64,
         unchecked_blocks = parts,
-        unchecked_weights = streamed,
+        streamed_weights = streamed,
         "backend-metal: the weights read where they lie in the file match its digests; \
-         blocks a cut reads in part and weights streamed later are not checked"
+         blocks a cut reads in part are not checked, and those of weights streamed later \
+         are as a slot is first filled from them"
     );
     Ok(())
 }
