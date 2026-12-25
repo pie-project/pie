@@ -1509,9 +1509,8 @@ pub struct Shell<B: Serve> {
 
     states_mrope: bool,
 
-    /// The lane classes that read a token grid: the voxel seat's token
-    /// patch packs their clips, and no other lane's.
-    token_gridded: poem_ir::ClassSet,
+    /// The token patch each class cuts its clips by, where it reads one.
+    token_patches: Vec<Option<[u32; 3]>>,
 
     gathers_readout: bool,
 
@@ -1951,9 +1950,11 @@ impl<B: Serve> Shell<B> {
                     .unwrap_or(0)
                     .max(1),
                 inputs: (voxel_inputs.len() as u64).max(1),
-                token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
-                    poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-                    _ => None,
+                token_grid: (boot.trace.values.iter()).any(|decl| {
+                    matches!(
+                        decl.def,
+                        poem_ir::Def::Input(RuntimeInput::TokenGrid { .. })
+                    )
                 }),
             });
         // An arm's inputs store for fires of a budget: where each input lies,
@@ -2883,9 +2884,7 @@ impl<B: Serve> Shell<B> {
 
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
 
-        let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
-        });
+        let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
 
         let mut masked = poem_ir::ClassSet::default();
         for region in compiled.template() {
@@ -3416,7 +3415,7 @@ impl<B: Serve> Shell<B> {
             patch_fold,
             drops_patch_rows,
             states_mrope,
-            token_gridded,
+            token_patches,
             gathers_readout,
             page_tables,
 
@@ -8786,16 +8785,15 @@ impl<B: Serve> Shell<B> {
         let group_masks =
             self.group_masks_of(lanes, &composition, &group_of_lane, &packings, &clips_of)?;
         if composition.clips() > 0 {
-            let seat = self
-                .voxel_seat
-                .expect("a clip fire is refused without a voxel seat");
+            assert!(
+                self.voxel_seat.is_some(),
+                "a clip fire is refused without a voxel seat"
+            );
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
-                let patch = seat
-                    .token_patch
-                    .filter(|_| self.token_gridded.contains(row.class as usize));
+                let patch = self.token_patches[row.class as usize];
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
@@ -10667,16 +10665,15 @@ impl<B: Serve> Shell<B> {
             ));
         }
         let fire = |fault| Fault::from(poem_exec::Error::Fire(fault));
-        let patch = self.voxel_seat.and_then(|seat| seat.token_patch);
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
             // A lane outside the token grid reads its rows as they are.
-            let gridded = self.token_gridded.contains(row.class as usize);
+            let patch = self.token_patches[row.class as usize];
             let clips = clips_of
                 .get(row.source as usize)
                 .copied()
                 .flatten()
-                .filter(|_| gridded)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.boxes);
             guests[row.source as usize] =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(fire)?;
@@ -12146,12 +12143,12 @@ impl<B: Serve> Shell<B> {
         // (`reflect_refusal`), not the walk's to lay.
         let boxes: Vec<[u32; 3]> = clip
             .iter()
-            .map(|seat| {
+            .map(|_| {
                 poem_exec::feeds::reflect_least(
                     &self.trace,
                     &self.compiled.classes,
                     class,
-                    seat.token_patch.unwrap_or([1, 1, 1]),
+                    self.token_patches[class].unwrap_or([1, 1, 1]),
                 )
             })
             .collect();
