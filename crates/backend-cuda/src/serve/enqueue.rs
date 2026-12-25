@@ -1849,6 +1849,9 @@ impl FireCtx<'_> {
 struct AirborneFires {
     launched: Vec<Flying>,
     rings: Vec<usize>,
+    /// The host's rings a fire of the wave moves an end of: the device checks
+    /// a wave's fires before it moves any, so another over one waits.
+    moved: std::collections::HashSet<usize>,
     settled: Vec<(Flying, Fired)>,
     flown: bool,
 }
@@ -1866,7 +1869,10 @@ impl AirborneFires {
             programs.abandon_wave();
         }
         let rings = programs.shared_rings(instance);
-        if rings.iter().any(|ring| self.rings.contains(ring)) {
+        let moved = !self.moved.is_empty()
+            && (programs.instance(instance))
+                .is_some_and(|s| s.host_rings().any(|ring| self.moved.contains(&ring)));
+        if moved || rings.iter().any(|ring| self.rings.contains(ring)) {
             self.flush(device, programs)?;
         }
         let mut flying = Flying {
@@ -1877,9 +1883,10 @@ impl AirborneFires {
         };
         match programs.stage(instance, at)? {
             crate::program::Launched::Airborne => {
-                flying.commit = programs
-                    .instance(instance)
-                    .map_or(0, |session| session.commit_word());
+                if let Some(session) = programs.instance(instance) {
+                    flying.commit = session.commit_word();
+                    self.moved.extend(session.moved_rings());
+                }
                 self.rings.extend(rings);
                 self.launched.push(flying);
                 Ok(None)
@@ -1901,6 +1908,7 @@ impl AirborneFires {
     fn flush(&mut self, device: &Context, programs: &mut ProgramPlane) -> Result<()> {
         if self.launched.is_empty() {
             self.rings.clear();
+            self.moved.clear();
             return Ok(());
         }
         self.fly(device, programs)?;
@@ -1910,6 +1918,7 @@ impl AirborneFires {
             self.settled.push((flying, fired));
         }
         self.rings.clear();
+        self.moved.clear();
         self.flown = false;
         Ok(())
     }
@@ -1926,6 +1935,7 @@ impl AirborneFires {
         into.append(&mut self.settled);
         if self.launched.is_empty() {
             self.rings.clear();
+            self.moved.clear();
             return Ok(None);
         }
         let landed = match spare_events.pop() {
@@ -1940,6 +1950,7 @@ impl AirborneFires {
             told: None,
         };
         self.rings.clear();
+        self.moved.clear();
         self.flown = false;
         Ok(Some(batch))
     }
