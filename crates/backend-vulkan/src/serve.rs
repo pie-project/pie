@@ -519,7 +519,8 @@ impl Serve for Api {
         // Every guest pass stages and reads back through a berth of one
         // ring of host room, laid for the frames in flight
         // ([`backend_gpu::guest::ring::ring_bytes`]).
-        let ring = backend_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats);
+        let ring =
+            backend_gpu::guest::ring::ring_bytes(guest.chunk_bytes, guest.seats, guest.whole);
         let guest = backend_gpu::guest::ring::Ring::new(
             Buffer::with(
                 device,

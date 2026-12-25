@@ -302,14 +302,40 @@ impl PassLayout {
     }
 }
 
+/// The most host room one guest pass takes for a lane's whole plane laid as
+/// f32: a picture's pixels or a clip's voxels, at the most one lane is
+/// admitted with (the load's voxel rows, or less where the program states
+/// it), twice over, as a pass both stages it and reads it back (an edit's
+/// reference), with its status. Capped at [`GUEST_WHOLE_CAP`].
+#[must_use]
+pub fn guest_whole(planes: impl IntoIterator<Item = u64>) -> u64 {
+    match planes.into_iter().max() {
+        // (and its status, a berth's word)
+        Some(plane) if plane > 0 => plane
+            .saturating_mul(2)
+            .saturating_add(BERTH_ALIGN)
+            .min(GUEST_WHOLE_CAP),
+        _ => 0,
+    }
+}
+
+/// The most a load lays for a guest pass's whole plane: 256 MiB. Each
+/// guest thread, frame in flight and settle holds one on wgpu, and a video's
+/// frames, laid whole as f32, reach gigabytes of host memory; a plane past
+/// it is refused by name at the request (`serve::GuestRoom::whole`).
+pub const GUEST_WHOLE_CAP: u64 = 256 << 20;
+
 /// The ring a load lays for the guest passes of `seats` frames in flight
 /// (each arm's readout and pixel seat) and the one a settle holds beside
-/// them, a pool chunk each: the frames' passes take that much before one
-/// waits on the frames ahead. A stage whose pass could take more than the
-/// whole ring ([`stage_need`]) binds no session.
+/// them, a pool chunk each, and `whole` beside them, what one pass takes of
+/// a lane's whole plane ([`guest_whole`]): the frames' passes take that
+/// much before one waits on the frames ahead. A stage whose pass could take
+/// more than the whole ring ([`stage_need`]) binds no session.
 #[must_use]
-pub fn ring_bytes(chunk_bytes: u64, seats: usize) -> u64 {
-    chunk_bytes.saturating_mul(seats as u64 + 1)
+pub fn ring_bytes(chunk_bytes: u64, seats: usize, whole: u64) -> u64 {
+    chunk_bytes
+        .saturating_mul(seats as u64 + 1)
+        .saturating_add(whole)
 }
 
 /// The layout of a pass of stage `at` of `package` over the stage's roots
@@ -394,7 +420,21 @@ pub fn stage_need(
 
 #[cfg(test)]
 mod tests {
-    use super::Ring;
+    use super::{GUEST_WHOLE_CAP, Ring, guest_whole, ring_bytes};
+
+    /// An edit's 1024 x 1024 reference, staged and read back in one pass
+    /// (25,165,840 bytes with its status), finds room in a ring of two
+    /// chunks a seat beside it; a video's frames stop at the cap.
+    #[test]
+    fn a_ring_holds_twice_a_lanes_whole_plane_beside_its_chunks() {
+        let chunk = 2_294_784;
+        let reference = 1024 * 1024 * 3 * 4;
+        let whole = guest_whole([1_016_064, reference]);
+        assert_eq!(whole, 25_165_840);
+        assert_eq!(ring_bytes(chunk, 2, whole), 3 * chunk + whole);
+        assert_eq!(guest_whole([4 << 30]), GUEST_WHOLE_CAP);
+        assert_eq!(guest_whole([]), 0);
+    }
 
     /// A pass past the whole ring is refused by name, never waited for.
     #[test]

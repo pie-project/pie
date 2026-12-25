@@ -351,16 +351,17 @@ impl Serve for Api {
         let threads = u32::try_from(crate::landing::guest_threads()).unwrap_or(u32::MAX);
         Ok(Shelf {
             #[cfg(feature = "wgpu")]
-            // A readback buffer, a chunk each, for each thread that runs
-            // guest passes and for each frame in flight whose passes land
-            // behind it (each arm's seats) and the one a settle holds.
+            // A readback buffer, a chunk and a lane's whole plane each
+            // (`GuestRoom::whole`), for each thread that runs guest passes
+            // and for each frame in flight whose passes land behind it (each
+            // arm's seats) and the one a settle holds.
             guest: (
                 crate::guest::outbox::Pool::new(
                     (0..threads as usize + guest.seats + 1)
                         .map(|_| {
                             Buffer::with(
                                 device,
-                                guest.chunk_bytes,
+                                guest.chunk_bytes.saturating_add(guest.whole),
                                 crate::device::Memory::Readback,
                                 backend_gpu::books::owners::GUEST,
                             )
