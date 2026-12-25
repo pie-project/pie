@@ -508,12 +508,59 @@ pub fn slice(ctx: &Ctx<'_>, x: Tensor, offset: u32, width: u32, y: Tensor) -> Re
             ),
         ));
     }
+    if halves(x.dtype) && (offset % 2 == 1 || width % 2 == 1 || x.width % 2 == 1) {
+        return take_halves(ctx, OP, x, offset, y);
+    }
     let slice = words(OP, "slice", x.dtype, width)?;
     let start = words(OP, "slice offset", x.dtype, offset)?;
     let stride = words(OP, "row", x.dtype, x.width)?;
     ctx.fire(
         Fire::at(ROWS, "gather_rows_select_words").apply(grid(OP, slice, y.rows)?),
         &[x.arg(), y.arg_mut(), stride.arg(), start.arg(), slice.arg()],
+    )
+}
+
+/// Whether an element of `dtype` is half a word.
+fn halves(dtype: Dtype) -> bool {
+    dtype.elem().is_some() && dtype.bits() == 16
+}
+
+/// The columns of each row of `x` from `offset` on that `y` holds, 16-bit
+/// values: what no move of whole words cuts.
+fn take_halves(
+    ctx: &Ctx<'_>,
+    op: &'static str,
+    x: Tensor,
+    offset: u32,
+    y: Tensor,
+) -> Result<(), Error> {
+    if y.dtype != x.dtype || x.rows < y.rows {
+        return Err(refuse(
+            op,
+            "a cut of a row shares its element and holds no more rows",
+        ));
+    }
+    let total = u64::from(y.rows) * u64::from(y.width);
+    if total == 0 {
+        return Ok(());
+    }
+    let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
+        refuse(
+            op,
+            format!("{total} values is more than one launch addresses"),
+        )
+    })?;
+    ctx.fire(
+        Fire::at(ROWS, "gather_rows_take_halves")
+            .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+        &[
+            x.arg(),
+            y.arg_mut(),
+            y.rows.arg(),
+            y.width.arg(),
+            offset.arg(),
+            x.width.arg(),
+        ],
     )
 }
 
@@ -532,14 +579,13 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     // A 16-bit row of odd width, or a part of one at an odd column, starts
     // or ends mid-word: each part lands value by value, a word of the output
     // (of one row or of two) an invocation, keeping the other part's half.
-    let halves = y.dtype.elem().is_some() && y.dtype.bits() == 16;
     let mut odd = y.width % 2 == 1;
     let mut at = 0u32;
     for x in xs {
         odd |= x.width % 2 == 1 || at % 2 == 1;
         at += x.width;
     }
-    if halves && odd {
+    if halves(y.dtype) && odd {
         let total = u64::from(y.rows) * u64::from(y.width);
         let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
             refuse(
@@ -612,6 +658,10 @@ pub fn split_rows(
                 left.width, right.width, x.width
             ),
         ));
+    }
+    if halves(x.dtype) && (left.width % 2 == 1 || right.width % 2 == 1) {
+        take_halves(ctx, OP, x, 0, left)?;
+        return take_halves(ctx, OP, x, width, right);
     }
     let lw = words(OP, "left half", x.dtype, left.width)?;
     let rw = words(OP, "right half", x.dtype, right.width)?;
