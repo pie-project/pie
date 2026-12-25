@@ -1768,7 +1768,7 @@ fn short_record_floats(k_heads: u32, v_heads: u32) -> u64 {
 /// per-head table's prepass. A load that buffers recurrent rows builds them
 /// before ready, a beam's long carry being one its warm walk does not reach.
 #[must_use]
-pub fn carried_pipelines() -> [Fire; 10] {
+pub fn carried_pipelines() -> [Fire; 11] {
     [
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_short_bfloat16_s_8_v_4"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_prep_bfloat16"),
@@ -1780,6 +1780,7 @@ pub fn carried_pipelines() -> [Fire; 10] {
         Fire::at("ssm/conv1d.metal", "causal_conv1d_carried_bfloat16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_group_fold_bfloat16"),
         Fire::at("ssm/conv1d.metal", "causal_conv1d_group_fold_bfloat16"),
+        Fire::at("ssm/gated_delta.metal", "gdn_product_group_fold_bfloat16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_bfloat16_s_8_v_2"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_bfloat16_s_8_v_16"),
         Fire::at(GDN_SCAN_FILE, "gated_delta_carried_dots_bfloat16"),
