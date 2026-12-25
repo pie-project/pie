@@ -47,6 +47,7 @@ mod a_prompt_scan_lands_its_snapshots;
 mod a_q4_0_bank_s_routed_rows_answer_their_dots;
 mod a_refused_lane_is_refused_alone;
 mod a_relative_position_attention_answers_its_host_reference;
+mod a_remainder_answers_the_host_s;
 mod a_resampled_plane_answers_its_host_reference;
 mod a_row_reads_its_position_in_a_fire_of_no_clips;
 mod a_scattered_pool_serves_the_same_logits;
