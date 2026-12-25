@@ -43,3 +43,45 @@ fn every_laid_or_derived_fill_is_the_fires_own_walks() {
         "a laid or derived fill is not its walk's"
     );
 }
+
+/// A quantized bank's matmuls take their row count as a pushed scalar, not
+/// from the fire block: an armed load answers a prompt of every length, the
+/// ones its arm walk laid by picks among them, as an eager load does.
+#[test]
+fn an_armed_bank_answers_every_prompt_length_as_an_eager_walk() {
+    use crate::backend::{Lane, Seated};
+    use crate::model_logits::{fixture_deployed, load, near, word};
+    use poem::Dtype;
+    let deploy = poem::star::Deploy {
+        layers: Some(2),
+        ..poem_compiler::catalog::one_rank(Dtype::U4g32, Dtype::Bf16)
+    };
+    let fixture = fixture_deployed(None, "qwen3", &deploy, "");
+    let Some(mut eager) = load(&fixture, CONTEXT) else {
+        return;
+    };
+    let runahead = engine::runahead::Runahead {
+        frames_in_flight: 2,
+    };
+    let residency = engine::load::Residency::default();
+    let device = crate::gpu::device_boot();
+    let Some(mut armed) = load_on(&fixture, PAGE, CONTEXT, &device, residency, runahead) else {
+        return;
+    };
+    armed.record_bodies(None).expect("the load arms its bodies");
+    armed.serving = true;
+    for rows in (1..=9u32).chain([17, 19, 23, 27]) {
+        let tokens: Vec<u32> = (0..rows).map(|at| (at * 37 + 11) % 256).collect();
+        let lane = [Seated {
+            held: Some(0),
+            ..Seated::of(Lane {
+                slot: 0,
+                word: word(&fixture.trace, rows),
+                tokens: &tokens,
+            })
+        }];
+        let got = armed.fire_seated(&lane).expect("the armed prompt lands");
+        let want = eager.fire_seated(&lane).expect("the eager prompt lands");
+        near(&format!("{rows} rows"), &got, &want);
+    }
+}

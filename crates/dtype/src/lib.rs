@@ -34,6 +34,7 @@ pub enum Dtype {
     Nvfp4,
     U4g64,
     U8g64,
+    U8g32,
     U4g32,
     I4g32,
     I8g32,
@@ -58,7 +59,7 @@ pub enum Dtype {
 }
 
 impl Dtype {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::F32,
         Self::F16,
         Self::Bf16,
@@ -79,6 +80,7 @@ impl Dtype {
         Self::Nvfp4,
         Self::U4g64,
         Self::U8g64,
+        Self::U8g32,
         Self::U4g32,
         Self::I4g32,
         Self::I8g32,
@@ -165,6 +167,12 @@ impl Dtype {
             },
             Self::U8g64 => &Fmt::Q {
                 g: Group::N(64),
+                elem: Elem::U(8),
+                gain: &BF16,
+                offset: Some(Off::Post(&BF16)),
+            },
+            Self::U8g32 => &Fmt::Q {
+                g: Group::N(32),
                 elem: Elem::U(8),
                 gain: &BF16,
                 offset: Some(Off::Post(&BF16)),
@@ -356,6 +364,7 @@ impl Dtype {
             Self::Nvfp4 => "g16_e2m1_gr_e4m3_f32_n_n",
             Self::U4g64 => "g64_u4_bf16_b_bf16",
             Self::U8g64 => "g64_u8_bf16_b_bf16",
+            Self::U8g32 => "g32_u8_bf16_b_bf16",
             Self::U4g32 => "g32_u4_bf16_b_bf16",
             Self::I4g32 => "g32_i4_f16_n",
             Self::I8g32 => "g32_i8_f16_n",

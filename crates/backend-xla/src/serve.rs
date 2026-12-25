@@ -11,6 +11,8 @@
 //! only the sink page and the sink slot.
 
 mod evict;
+#[cfg(test)]
+mod readout_value;
 pub(crate) mod ring;
 mod size;
 mod stream;
@@ -511,6 +513,13 @@ pub struct Shell {
     /// The readout outputs' slice (`crate::rows::readout_slice`): its nodes
     /// in trace order, and the exports it lands.
     readout_slice: (Vec<usize>, Vec<usize>),
+    /// Each readout output no readout program reads again, by name, and why
+    /// (`crate::rows::readout_slice`, `crate::rows::readout_seats`): what a lane
+    /// reading every row of one is refused with.
+    readout_refused: Vec<(String, String)>,
+    /// The values the readout program seats itself: those the arena seats
+    /// nowhere inside a cover its slice cuts (`crate::rows::readout_seats`).
+    readout_seats: Vec<crate::rows::Seat>,
     /// The readout program of each fire row count, traced once.
     readout_programs: std::collections::HashMap<u32, std::sync::Arc<crate::device::Program>>,
     /// The row counts of the warm ladder's fires that return the readout
@@ -1257,6 +1266,7 @@ impl Shell {
         });
         let adapter_fact = compiled.classes.adapter_fact(&corrected);
         let adapters = crate::adapter::Landings::default();
+        let (mut readout_refused, mut readout_seats) = (Vec::new(), Vec::new());
         let (readout_entries, readout_slice) = {
             let mut entries = Vec::new();
             let (mut nodes, mut covered) = (Vec::new(), Vec::new());
@@ -1264,8 +1274,19 @@ impl Shell {
                 if !e.decl.readout {
                     continue;
                 }
-                match crate::rows::readout_slice(&boot.trace, &e.decl.name) {
-                    Ok((values, slice)) => {
+                let slice = crate::rows::readout_slice(&boot.trace, &e.decl.name).and_then(
+                    |(values, slice)| {
+                        crate::rows::readout_seats(&boot.trace, &compiled.arena.placements, &slice)
+                            .map(|seats| (values, slice, seats))
+                    },
+                );
+                match slice {
+                    Ok((values, slice, seats)) => {
+                        for seat in seats {
+                            if !readout_seats.contains(&seat) {
+                                readout_seats.push(seat);
+                            }
+                        }
                         for v in values {
                             if !entries.contains(&v) {
                                 entries.push(v);
@@ -1278,11 +1299,14 @@ impl Shell {
                         }
                         covered.push(export);
                     }
-                    Err(why) => tracing::info!(
-                        output = %e.decl.name,
-                        %why,
-                        "xla readout: no lane reads every row of it"
-                    ),
+                    Err(why) => {
+                        tracing::info!(
+                            output = %e.decl.name,
+                            %why,
+                            "xla readout: no lane reads every row of it"
+                        );
+                        readout_refused.push((e.decl.name.clone(), why));
+                    }
                 }
             }
             nodes.sort_unstable();
@@ -1382,6 +1406,8 @@ impl Shell {
             packing_rowed,
             readout_entries,
             readout_slice,
+            readout_refused,
+            readout_seats,
             readout_programs: std::collections::HashMap::new(),
             entry_rows: std::collections::BTreeSet::new(),
         })
@@ -1666,12 +1692,8 @@ impl Shell {
 
     /// Seats the host tier, `host` bytes of whole chunks (`None`: as many as
     /// the device pool holds), and the slot file `disk` names
-    /// (`(dir, bytes, persistent)`), kv list slots.
-    pub fn seat_tiers(
-        &mut self,
-        host: Option<u64>,
-        disk: Option<(&Path, u64, bool)>,
-    ) -> Result<()> {
+    /// (`(dir, bytes)`), kv list slots.
+    pub fn seat_tiers(&mut self, host: Option<u64>, disk: Option<(&Path, u64)>) -> Result<()> {
         let chunk = self.pools.layout().chunk_bytes;
         let chunks = match host {
             // the bound holds the worker's resident memory: the tier is what
@@ -1697,9 +1719,9 @@ impl Shell {
         self.host = crate::store::tier::Host::new(chunks, chunk);
         self.disk = match (disk, self.pools.layout().kv()) {
             // A kv list of no bytes (beside the rings) parks nothing.
-            (Some((dir, bytes, persistent)), Some(kv)) if bytes > 0 && kv.slot_bytes > 0 => Some(
-                crate::store::tier::Disk::open(dir, bytes, kv.slot_bytes, persistent)?,
-            ),
+            (Some((dir, bytes)), Some(kv)) if bytes > 0 && kv.slot_bytes > 0 => {
+                Some(crate::store::tier::Disk::open(dir, bytes, kv.slot_bytes)?)
+            }
             _ => None,
         };
         Ok(())
@@ -1746,8 +1768,6 @@ impl Shell {
         if let (Some(disk), Some(kv)) = (&self.disk, self.pools.layout().kv()) {
             let spc = self.pools.layout().slots_per_chunk(kv).max(1);
             facts.disk_chunks = disk.slots() / spc;
-            facts.disk_persistent = disk.persistent();
-            facts.disk_kept = disk.kept();
         }
         facts
     }
@@ -2687,12 +2707,23 @@ impl Shell {
                     })
         };
         let every_row = lanes.iter().any(reads_again);
-        if every_row && (self.readout_slice.1.is_empty() || self.readout_store_rows().is_none()) {
+        if every_row && self.readout_store_rows().is_none() {
             return Err(Fault::Program {
                 at: "serve::readout_program",
-                why: "a lane reads every row of itself and this load reads no readout output \
-                      again (no readout store, or every readout output's slice writes a cache)"
-                    .into(),
+                why: "a lane reads every row of itself and this load lays no readout store".into(),
+            });
+        }
+        if every_row && self.readout_slice.1.is_empty() {
+            let why = (self.readout_refused.iter())
+                .map(|(name, why)| format!("`{name}`: {why}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(Fault::Program {
+                at: "serve::readout_program",
+                why: format!(
+                    "a lane reads every row of itself and this load reads no readout output \
+                     again: {why}"
+                ),
             });
         }
         let cut: Vec<Seated<'_>> = lanes
@@ -2709,6 +2740,25 @@ impl Shell {
         let token_feeds = std::mem::take(&mut self.token_feeds);
         self.check_media(lanes)?;
         let (clips_of, shots_of) = clips_by_lane(clips, lanes)?;
+        // A clip a conv reflecting its pads has too few voxels to mirror is
+        // refused in its request's words, before the fire is built.
+        for (seated, shot) in lanes.iter().zip(&clips_of) {
+            let Some(shot) = shot else { continue };
+            let classes = &self.compiled.classes;
+            let Some(class) = classes.class_of(seated.lane.word & classes.mask) else {
+                continue;
+            };
+            for clip in shot.clips {
+                if let Some(why) =
+                    poem_exec::feeds::reflect_refusal(&self.trace, classes, class, *clip)
+                {
+                    return Err(Fault::Program {
+                        at: "voxel grid",
+                        why: format!("lane {}: {why}", shot.lane),
+                    });
+                }
+            }
+        }
         let mut submitted: Vec<FireLane> = lanes
             .iter()
             .zip(&clips_of)
@@ -3307,10 +3357,13 @@ impl Shell {
         };
 
         let mut windows = Windows::of(
+            &self.trace,
             &self.compiled,
-            composition.classes(),
-            composition.patch_classes(),
-            composition.voxel_classes(),
+            poem_ir::PerAxis::new([
+                composition.classes(),
+                composition.patch_classes(),
+                composition.voxel_classes(),
+            ]),
             &indptr_host,
             &[],
             &[],
@@ -4153,12 +4206,13 @@ impl Shell {
                     && !self.readout_slice.1.contains(&plane.export)
             });
             if let Some(plane) = uncovered {
+                let name = &self.exports[plane.export].decl.name;
                 return Err(Fault::Program {
                     at: "serve::readout_program",
                     why: format!(
-                        "a lane reads every row of itself and this fire reads out `{}`, which no \
-                         readout program reads again (its slice writes a cache)",
-                        self.exports[plane.export].decl.name
+                        "a lane reads every row of itself and this fire reads out `{name}`, \
+                         which no readout program reads again: {}",
+                        self.readout_refusal(name)
                     ),
                 });
             }
@@ -4573,6 +4627,20 @@ impl Shell {
         }))
     }
 
+    /// The readout program of fires of `rows` rows picking `pick`, as a
+    /// fire traces it: its text, its parameters and results, and the staged
+    /// image it reads. For a test that runs it on inputs of its own.
+    #[cfg(test)]
+    pub(crate) fn readout_program_of(
+        &self,
+        rows: u32,
+        pick: &[i32],
+    ) -> Result<(String, crate::trace::Signature, Vec<u32>)> {
+        let mut staged = Inputs::new();
+        let (text, sig) = self.trace_readout(rows, &mut staged, pick)?;
+        Ok((text, sig, staged.image().to_vec()))
+    }
+
     /// The readout program of fires of `rows` rows: the readout outputs'
     /// slice (`crate::rows::readout_slice`) over the forward's entries (its
     /// final hidden rows, `Source::Entry`), at the store's rows, picked by
@@ -4612,6 +4680,17 @@ impl Shell {
                 dtype: t.dtype,
                 rows: t.rows,
                 width: t.width,
+            }));
+        }
+        for &(value, rows, width, dtype) in &self.readout_seats {
+            slots.0[value.0 as usize] = Some(self.handles.root(Root {
+                source: Source::Temp,
+                dtype,
+                rows: match rows {
+                    crate::rows::SeatRows::Readouts => store,
+                    crate::rows::SeatRows::Fixed(rows) => rows,
+                },
+                width,
             }));
         }
         let none = self.handles.root(Root {
@@ -4671,14 +4750,15 @@ impl Shell {
             .with_packing_rowed(&self.packing_rowed)
             .with_streamed(self.fire_streamed.clone())
             .with_shard(self.shard_rank, self.shard_world, self.host_comm.is_some());
+            let mut only = vec![false; self.trace.nodes.len()];
             for &node in &self.readout_slice.0 {
-                poem_exec::dispatch::Dispatch::exec(&mut run, &self.trace.nodes[node]).map_err(
-                    |e| Fault::Program {
-                        at: "serve::readout_program",
-                        why: format!("node {node}: {e}"),
-                    },
-                )?;
+                only[node] = true;
             }
+            poem_exec::fire::walk_nodes(&self.trace, &self.compiled, &mut run, &only, rows)
+                .map_err(|e| Fault::Program {
+                    at: "serve::readout_program",
+                    why: e.to_string(),
+                })?;
         }
         for &export in &self.readout_slice.1 {
             let out = &self.exports[export];
@@ -4718,6 +4798,13 @@ impl Shell {
             })?;
         }
         Ok(tracer.finish(&[]))
+    }
+
+    /// Why no readout program reads output `name` again.
+    fn readout_refusal(&self, name: &str) -> &str {
+        (self.readout_refused.iter())
+            .find(|(refused, _)| refused == name)
+            .map_or("the load traced no slice of it", |(_, why)| why.as_str())
     }
 
     /// Lays the readout program of every row count a laid fire returns the

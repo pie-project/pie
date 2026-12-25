@@ -12,6 +12,23 @@ pub const CONTEXT: &str = "context";
 /// the context beside the decoder's tokens.
 pub const FIRE_ROWS: &str = "fire_rows";
 
+/// The top-level key of a model's meta naming how often a conversation with
+/// it is served, in milliseconds: a fire of it each `period_ms`, late past
+/// that.
+pub const PERIOD: &str = "period_ms";
+
+/// The period `meta` (a model's meta, as JSON) states ([`PERIOD`]), in
+/// microseconds, where it states one.
+#[must_use]
+pub fn period_us(meta: &str) -> Option<u32> {
+    let ms = serde_json::from_str::<serde_json::Value>(meta)
+        .ok()?
+        .get(PERIOD)?
+        .as_f64()
+        .filter(|ms| *ms > 0.0)?;
+    Some((ms * 1e3).round() as u32)
+}
+
 /// The context `meta` (a model's meta, as JSON) states ([`CONTEXT`]), where
 /// it states one.
 #[must_use]
@@ -30,4 +47,18 @@ fn stated(meta: &str, key: &str) -> Option<i64> {
         .ok()?
         .get(key)?
         .as_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_period_is_read_in_microseconds_or_is_none() {
+        assert_eq!(
+            super::period_us(r#"{"period_ms": 133.33333}"#),
+            Some(133_333)
+        );
+        for none in ["{}", r#"{"period_ms": 0}"#, "not json"] {
+            assert_eq!(super::period_us(none), None);
+        }
+    }
 }

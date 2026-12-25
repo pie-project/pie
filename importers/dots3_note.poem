@@ -3,7 +3,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/dots3_note.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_weight", "told")
+load("./lib/codec.poem", "passes_draft", "read_expr", "read_weight", "told")
 
 # How a Dots3 NOTE checkpoint is laid out: Transformers' names, each
 # expert's projections a tensor of their own. The q and kv latents' rescale
@@ -46,6 +46,7 @@ def read_hf(b, s, c):
     read_weight(b, s.embed, "model.embed_tokens.weight")
     read_weight(b, s.final_norm.w, "model.norm.weight")
     read_weight(b, s.head, "lm_head.weight")
+    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, layer in enumerate(s.layers):
         at = lambda tail: "model.layers.{}.{}".format(l, tail)
         cfg = c.full if l in c.full_layers else c.sliding

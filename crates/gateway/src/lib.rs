@@ -218,6 +218,20 @@ impl TurnRouter for RouteBackend {
         Ok(worker)
     }
 
+    async fn feed(
+        &self,
+        worker: WorkerId,
+        req: ReqId,
+        part: client::BodyPart,
+    ) -> std::result::Result<(), String> {
+        let gone = || "the worker serving this request went away".to_string();
+        let client = self.workers.client(worker).ok_or_else(gone)?;
+        client
+            .feed(fabric::gateway::until_link_lost(), req, part)
+            .await
+            .map_err(|_| gone())?
+    }
+
     async fn cancel(&self, worker: WorkerId, req: ReqId) {
         if let Some(client) = self.workers.client(worker) {
             let _ = client.cancel(tarpc::context::current(), req).await;

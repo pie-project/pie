@@ -1,0 +1,64 @@
+# How a Fish Realtime release is read onto the program
+# `models/fish_realtime.poem` makes: Hugging Face safetensors, the trunk
+# under `model.language_model.` and the MTP head under `mtp.` as Qwen 3.5's
+# releases store them, the audio encoder under `audio_encoder.`. Read
+# against, by its config and every tensor's name and shape:
+#   mini_thinker   fishaudio/realtime1-mini-thinker@ef956067
+#   mini_atd       fishaudio/realtime1-mini-atd@3fd38d6f
+
+load("../models/fish_realtime.poem", "config")
+load("./lib/codec.poem", "mapped", "read_expr", "told")
+load("./qwen35.poem", "read_safetensors")
+
+TOWER = "audio_encoder."
+
+ENCODER_ROWS = [
+    ("ln_post.weight", "norm_out.w"),
+    ("ln_post.bias", "norm_out.bias"),
+    ("proj1.weight", "proj1.w"),
+    ("proj1.bias", "proj1.bias"),
+    ("proj2.weight", "proj2.w"),
+    ("proj2.bias", "proj2.bias"),
+    ("layers.{l}.self_attn_layer_norm.weight", "layers.{l}.attn_norm.w"),
+    ("layers.{l}.self_attn_layer_norm.bias", "layers.{l}.attn_norm.bias"),
+    ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q.w"),
+    ("layers.{l}.self_attn.q_proj.bias", "layers.{l}.q.bias"),
+    ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k.w"),
+    ("layers.{l}.self_attn.k_proj.bias", "layers.{l}.k.bias"),
+    ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v.w"),
+    ("layers.{l}.self_attn.v_proj.bias", "layers.{l}.v.bias"),
+    ("layers.{l}.self_attn.out_proj.weight", "layers.{l}.o.w"),
+    ("layers.{l}.self_attn.out_proj.bias", "layers.{l}.o.bias"),
+    ("layers.{l}.final_layer_norm.weight", "layers.{l}.mlp_norm.w"),
+    ("layers.{l}.final_layer_norm.bias", "layers.{l}.mlp_norm.bias"),
+    ("layers.{l}.fc1.weight", "layers.{l}.fc1.w"),
+    ("layers.{l}.fc1.bias", "layers.{l}.fc1.bias"),
+    ("layers.{l}.fc2.weight", "layers.{l}.fc2.w"),
+    ("layers.{l}.fc2.bias", "layers.{l}.fc2.bias"),
+]
+
+def read_encoder(b, s, c):
+    for i, conv_mod in enumerate([s.conv.conv1, s.conv.conv2, s.conv.conv3]):
+        name = TOWER + "conv2d{}.weight".format(i + 1)
+        read_expr(b, conv_mod.w, name, lambda: src(name).transmute(conv_mod.w.shape, stored(name)))
+        b.read(conv_mod.bias, TOWER + "conv2d{}.bias".format(i + 1))
+    b.read(s.conv.conv_out, TOWER + "conv_out.weight")
+    mapped(b, s.encoder, [(TOWER + names, path) for names, path in ENCODER_ROWS])
+
+def read_release(b, s, c):
+    read_safetensors(b, s, "model.language_model.", "lm_head.weight", False)
+    read_encoder(b, s, c)
+
+def checkpoints(b, s, m):
+    """The formats a release of the family is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            told = told,
+            recognizes = lambda ckpt: has(TOWER + "conv_out.weight") and has("model.language_model.layers.0.linear_attn.norm.weight"),
+            extra = lambda b, s: read_release(b, s, c),
+        ),
+    ]

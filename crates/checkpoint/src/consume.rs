@@ -272,7 +272,7 @@ impl SourceLedger {
     }
 }
 
-fn physical_range(source: &SourceExtent) -> Option<Range> {
+pub(crate) fn physical_range(source: &SourceExtent) -> Option<Range> {
     let mut normalized = source.stride.clone();
     let base_offset = normalized.base_offset;
     normalized.base_offset = 0;

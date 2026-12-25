@@ -188,13 +188,18 @@ static_assert(sizeof(RaggedHalfParams) == sizeof(RaggedParams),
 struct RaggedBiasParams : RaggedParams {
     const float* bias = nullptr;
     std::uint32_t max_len = 0;
+    // `[query rows, query heads]`, each what its row's biases are times; or none.
+    const float* gate = nullptr;
 };
 
-static_assert(sizeof(RaggedBiasParams) == 328,
-              "fa2_abi::PrefillRaggedBiasParams mirrors a 328-byte RaggedBiasParams");
+static_assert(sizeof(RaggedBiasParams) == 336,
+              "fa2_abi::PrefillRaggedBiasParams mirrors a 336-byte RaggedBiasParams");
 
 struct RelativeBias : VariantFull {
     const float* bias = nullptr;
+
+    // The group's first query row's gates.
+    const float* gate = nullptr;
 
     std::uint32_t span = 1;
 
@@ -205,6 +210,10 @@ struct RelativeBias : VariantFull {
         const Params& params, uint32_t batch_idx, uint8_t* smem_ptr)
         : VariantFull(params, batch_idx, smem_ptr) {
         bias = params.bias;
+        if (params.gate != nullptr) {
+            gate = params.gate + static_cast<std::size_t>(params.q_indptr[batch_idx]) *
+                                     params.num_qo_heads;
+        }
         centre = params.max_len - 1;
         span = 2 * params.max_len - 1;
         sm_scale_log2 = ::pie::attn::fa2::math::log2e;
@@ -220,7 +229,10 @@ struct RelativeBias : VariantFull {
                 d < 0 ? 0u
                       : (d >= static_cast<long long>(span) ? span - 1
                                                            : static_cast<std::uint32_t>(d));
-            const float b = bias[static_cast<std::size_t>(qo_head_idx) * span + at];
+            float b = bias[static_cast<std::size_t>(qo_head_idx) * span + at];
+            if (gate != nullptr) {
+                b *= gate[static_cast<std::size_t>(qo_idx) * params.num_qo_heads + qo_head_idx];
+            }
             return static_cast<T>(static_cast<float>(logits) * params.sm_scale + b);
         })
 };

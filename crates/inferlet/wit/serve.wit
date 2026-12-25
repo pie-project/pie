@@ -1,6 +1,7 @@
-/// An HTTP request a mounted driver answers, and the response it builds.
-/// The host owns the response: a driver makes one only through these
-/// constructors, and the host alone writes it to the client.
+/// An HTTP request a mounted driver answers, and the response it builds: a
+/// body in and a body out, either of them whole or as it comes. The host
+/// owns the response: a driver makes one only through these constructors,
+/// and the host alone writes it to the client.
 interface serve {
     use types.{error};
     use blob.{blob};
@@ -12,7 +13,26 @@ interface serve {
         path: string,
         query: string,
         headers: list<tuple<string, string>>,
-        body: blob,
+        /// Whether the client asks for a WebSocket: a body stream opened
+        /// with status 101 accepts, any other response refuses it.
+        websocket: bool,
+        body: body,
+    }
+
+    /// The next of a body: over a WebSocket a message as its side sent it,
+    /// else bytes, cut anywhere.
+    variant message { text(string), binary(list<u8>) }
+
+    /// A request's body. A client that goes before its end ends the driver:
+    /// a body cut short is never taken for a whole one. (No `stream`: its end
+    /// does not tell the two apart, and all of it would cross into the guest.)
+    resource body {
+        /// The next of it as it comes, none at its end. The client is held
+        /// back while the driver takes nothing.
+        next: async func() -> option<message>;
+        /// All of it left, held by the host. Refused past the size of the
+        /// largest request.
+        whole: async func() -> result<blob, error>;
     }
 
     /// A whole response, or the end of a streamed one.
@@ -21,13 +41,18 @@ interface serve {
         blob: static func(status: u16, headers: list<tuple<string, string>>, body: borrow<blob>) -> response;
     }
 
-    /// A body sent as it is written (SSE, NDJSON, chunked audio, fMP4): its
-    /// status and headers go out at `open`. Dropped without `finish`, the
-    /// client's stream is aborted, never taken for a whole one.
+    /// A body sent as it is written (SSE, NDJSON, chunked audio, fMP4, a
+    /// WebSocket's messages): its status and headers go out at `open`.
+    /// Dropped without `finish`, the client's stream is aborted, never taken
+    /// for a whole one.
     resource body-stream {
         open: static func(status: u16, headers: list<tuple<string, string>>) -> result<body-stream, error>;
-        write: func(chunk: list<u8>);
+        /// Waits, and the whole guest with it, where the client has not read
+        /// what was written before: `ready` waits as one task.
+        write: func(message: message);
         write-blob: func(chunk: borrow<blob>);
+        /// Room for a write that does not wait.
+        ready: async func();
         finish: static func(this: body-stream) -> response;
     }
 }

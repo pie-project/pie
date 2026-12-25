@@ -2,6 +2,7 @@ use crate::kernels_cuda::error::Error;
 use dtype::Dtype;
 
 use crate::kernels_cuda::jit::{Arg, ArgValue, Ctx, Fire, Launch, kernel, nonzero, refuse, stated};
+use crate::kernels_cuda::ssm::Carry;
 use crate::kernels_cuda::tensor::{RaggedTensor, RecurrentPool, Tensor};
 
 const FILE: &str = "gather/ngram.hip";
@@ -179,4 +180,84 @@ pub fn ngram_ids_chunked(
             ctx.stage(),
         ],
     )
+}
+
+/// The ids of a fire whose lanes buffer their rows ([`Carry`], plane 0 the
+/// ids): each lane's window reads the rows it carries past its state, its own
+/// rows land in its buffer, and the state is stored at the lane's commit
+/// length where it folds. `indptr` absent: a row a lane.
+#[allow(clippy::too_many_arguments)]
+pub fn ngram_ids_carried(
+    ctx: &Ctx,
+    ids: Tensor,
+    indptr: Option<Tensor>,
+    state: &RecurrentPool,
+    eos: u32,
+    mults: &[u64],
+    primes: &[u64],
+    offsets: &[u64],
+    heads_per_ngram: u32,
+    map: Option<Tensor>,
+    ngram_ids: &mut Tensor,
+    carry: &Carry,
+) -> Result<(), Error> {
+    const OP: &str = "gather.ngram_ids";
+    debug_assert_eq!(ids.dtype, Dtype::I32, "`{OP}` reads i32 token ids");
+    id_map(OP, map.as_ref())?;
+    debug_assert_eq!(ngram_ids.dtype, Dtype::I32, "`{OP}` lands i32 table rows");
+    let h = hash_arg(OP, eos, mults, primes, offsets, heads_per_ngram)?;
+    let lanes = indptr.map_or(ids.rows, |indptr| indptr.rows.saturating_sub(1));
+    let lanes = nonzero(OP, "request lanes", lanes)?;
+    let rows = state.rows(OP, state.slab, state.slot_stride_elems, 1)?;
+    ctx.fire(
+        OP,
+        Fire::at(kernel(FILE, "::pie::attn::ple_ngram_ids_carried"))
+            .apply(Launch::grid([lanes, 1, 1], [BLOCK, 1, 1])),
+        &[
+            ids.arg(),
+            rows.arg(),
+            ArgValue::Ptr(indptr.map_or(0, |indptr| indptr.ptr)),
+            ngram_ids.arg(),
+            stated(OP, lanes)?.arg(),
+            state.write_state.arg(),
+            state.write_state_mask.arg(),
+            carry.arg(),
+            ArgValue::of(&h),
+            ArgValue::Ptr(map.map_or(0, |t| t.ptr)),
+            ctx.stage(),
+        ],
+    )
+}
+
+/// Folds each beam group's shared rows into its window of `span` ids, ahead
+/// of the step that reads it.
+pub fn ngram_ids_fold(
+    ctx: &Ctx,
+    state: &RecurrentPool,
+    span: u32,
+    carry: &Carry,
+    folds: Tensor,
+    groups: u32,
+) -> Result<(), Error> {
+    const OP: &str = "gather.ngram_ids group fold";
+    if groups == 0 {
+        return Ok(());
+    }
+    let rows = state.rows(OP, state.slab, state.slot_stride_elems, 1)?;
+    ctx.fire(
+        OP,
+        Fire::at(fold_kernel()).apply(Launch::grid([1, 1, 1], [1, 1, 1])),
+        &[
+            rows.arg(),
+            stated(OP, span)?.arg(),
+            carry.arg(),
+            folds.arg(),
+            stated(OP, groups)?.arg(),
+        ],
+    )
+}
+
+/// The window's group fold kernel ([`ngram_ids_fold`]).
+pub(crate) fn fold_kernel() -> &'static crate::kernels_cuda::jit::Kernel {
+    kernel(FILE, "::pie::attn::ple_ngram_ids_fold")
 }

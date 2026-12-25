@@ -232,3 +232,70 @@ fn the_mhc_chain_norms_projects_gates_folds_and_collapses() {
     assert_close(&b.read_f32(folded), &w_fold, 1e-2, 1e-2);
     assert_close(&b.read_f32(col), &w_col, 1e-2, 1e-2);
 }
+
+/// The independent gates (Hunyuan 4's): the row is the pre and post logits
+/// alone, the post gate carries the eps the pre gate does, and the combine
+/// is the identity.
+#[test]
+fn independent_gates_weigh_the_streams_and_combine_by_the_identity() {
+    let mix_hc = 2 * M;
+    let streams = data(ROWS * M * H, 20);
+    let mixes: Vec<f32> = data(ROWS * mix_hc, 21).iter().map(|v| v * 3.0).collect();
+    let scale = [0.7f32, 1.3];
+    let base: Vec<f32> = data(mix_hc, 22).iter().map(|v| v * 0.5).collect();
+    let (gate_eps, alpha) = (0.003f32, 1.75f32);
+    let mut b = Bench::new();
+    let (r, h, mh) = (ROWS as u32, H as u32, (M * H) as u32);
+    let st = b.bf16(r, mh, &streams);
+    let mx = b.f32(r, mix_hc as u32, &mixes);
+    let sc = b.f32(1, 2, &scale);
+    let bs = b.f32(1, mix_hc as u32, &base);
+    let li = b.zeros(Dtype::Bf16, r, h);
+    let post = b.zeros(Dtype::F32, r, M as u32);
+    let comb = b.zeros(Dtype::F32, r, (M * M) as u32);
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (mixes_v, streams_v) = (l.read(mx)?, l.read(st)?);
+                let (scale_v, base_v) = (l.read(sc)?, l.read(bs)?);
+                let (v0, v1, v2) = hc::gates_with(
+                    l.f(),
+                    mixes_v,
+                    streams_v,
+                    scale_v,
+                    base_v,
+                    M as u32,
+                    gate_eps,
+                    alpha,
+                    0,
+                    false,
+                    li.landing(),
+                    post.landing(),
+                    comb.landing(),
+                )?;
+                l.land(post, v0)?;
+                l.land(comb, v1)?;
+                l.land(li, v2)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let (mut w_li, mut w_post, mut w_comb) = (Vec::new(), Vec::new(), Vec::new());
+    for n in 0..ROWS {
+        let mix = &mixes[n * mix_hc..(n + 1) * mix_hc];
+        let row = &streams[n * M * H..(n + 1) * M * H];
+        let pre: Vec<f32> = (0..M)
+            .map(|i| sigmoid(mix[i] * scale[0] + base[i]) + gate_eps)
+            .collect();
+        w_post.extend(
+            (0..M).map(|i| sigmoid(mix[M + i] * scale[1] + base[M + i]) * alpha + gate_eps),
+        );
+        w_comb.extend((0..M * M).map(|t| if t / M == t % M { 1.0 } else { 0.0 }));
+        w_li.extend((0..H).map(|k| round_bf16((0..M).map(|i| pre[i] * row[i * H + k]).sum())));
+    }
+    assert_close(&b.read_f32(post), &w_post, 1e-5, 1e-4);
+    assert_eq!(b.read_f32(comb), w_comb, "the combine is the identity");
+    assert_close(&b.read_f32(li), &w_li, 1e-2, 1e-2);
+}

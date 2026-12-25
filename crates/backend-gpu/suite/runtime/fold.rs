@@ -376,7 +376,7 @@ fn load(frames: u8, bound: Option<Duration>, tokens: u32) -> Option<(Model, Inst
         submit_bound: bound,
         ..crate::gpu::device_boot()
     };
-    if backend::Context::bind(&boot, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&boot).is_none() {
         eprintln!("not asked: no device");
         return None;
     }

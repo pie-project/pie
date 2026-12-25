@@ -10,6 +10,7 @@ mod lane_refusal;
 mod outputs;
 mod pooled_selection;
 mod port;
+mod prologue_once;
 mod scores;
 mod settle_key;
 mod slots;

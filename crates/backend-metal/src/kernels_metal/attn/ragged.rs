@@ -1,7 +1,10 @@
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse};
+use crate::kernels_metal::encode::{
+    Arg, ArgValue, Ctx, Fire, Grid, nonzero, refuse, stated, unstamped,
+};
 use crate::kernels_metal::error::Error;
+use crate::kernels_metal::linear::gemm::{BF16, Element, F16};
 use crate::kernels_metal::tensor::Tensor;
 use crate::kernels_metal::tuning::Tuning;
 
@@ -24,9 +27,11 @@ const SCALAR_THREADS: u32 = 128;
 #[derive(Clone, Copy, Debug)]
 pub enum RaggedMask {
     Segments,
+    /// `table[head, kv - q]`, times `gate[q row, head]` where one is stated.
     RelativeBias {
         table: Tensor,
         max_len: u32,
+        gate: Option<Tensor>,
     },
     /// Segment `s`'s pair `(q, k)` is kept where bit `q * kv_len + k` of `bits` (u8) from
     /// byte `indptr[s]` (i32) is set.
@@ -44,7 +49,8 @@ impl RaggedMask {
     const fn point(&self) -> (&'static str, u32) {
         match self {
             Self::Segments => ("none", 0),
-            Self::RelativeBias { .. } => ("bias", 1),
+            Self::RelativeBias { gate: None, .. } => ("bias", 1),
+            Self::RelativeBias { gate: Some(_), .. } => ("gated", 4),
             Self::Custom { .. } => CUSTOM,
         }
     }
@@ -54,8 +60,25 @@ impl RaggedMask {
 pub enum Arm {
     /// The tensor ops, as many simdgroups a head ([`nax_split`]).
     Nax(u32),
+    /// [`Arm::Nax`] over f16 rows.
+    NaxF16(u32),
     Tiled,
     Scalar,
+    /// The tiled form `attn.dense` takes, over f16 rows: it keeps its scores
+    /// and sums in f32, where [`Arm::Tiled`]'s are half, and reads no mask.
+    TiledF16,
+    /// The scalar form over f16 rows, a mask's.
+    ScalarF16,
+}
+
+impl Arm {
+    /// The element of the rows it reads and lands.
+    const fn element(self) -> Dtype {
+        match self {
+            Arm::Nax(_) | Arm::Tiled | Arm::Scalar => Dtype::Bf16,
+            Arm::NaxF16(_) | Arm::TiledF16 | Arm::ScalarF16 => Dtype::F16,
+        }
+    }
 }
 
 /// The simdgroups that share a `head_dim`-wide head on the tensor-op form,
@@ -74,11 +97,11 @@ pub fn nax_split(tuning: &Tuning, head_dim: u32) -> Option<u32> {
 
 fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
     match arm {
-        Arm::Nax(_) => Ok(""),
+        Arm::Nax(_) | Arm::NaxF16(_) => Ok(""),
         Arm::Tiled => match head_dim {
             64 => Ok("64"),
             128 => Ok("128"),
-            other => Err(refuse(
+            other => Err(unstamped(
                 OP,
                 format!(
                     "no tiled point is stamped at head width {other}; the tile is stamped at \
@@ -86,12 +109,17 @@ fn stamp(arm: Arm, head_dim: u32) -> Result<&'static str, Error> {
                 ),
             )),
         },
+        Arm::TiledF16 | Arm::ScalarF16 if head_dim <= 64 => Ok("64"),
+        Arm::TiledF16 | Arm::ScalarF16 => Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: Dtype::F16,
+        }),
         Arm::Scalar => match head_dim {
             0..=32 => Ok("32"),
             33..=64 => Ok("64"),
             65..=128 => Ok("128"),
             129..=256 => Ok("256"),
-            other => Err(refuse(
+            other => Err(unstamped(
                 OP,
                 format!(
                     "no point is stamped at head width {other}; the scalar arm walks any \
@@ -111,6 +139,7 @@ struct Shape {
 
 #[allow(clippy::too_many_arguments)]
 fn shape(
+    element: Dtype,
     q: Tensor,
     k: Tensor,
     v: Tensor,
@@ -124,7 +153,7 @@ fn shape(
     let rows = nonzero(OP, "query rows", q.rows)?;
     let kv_heads = nonzero(OP, "kv heads", kv_heads)?;
     for (what, t) in [("query", q), ("key", k), ("value", v), ("answer", o)] {
-        if t.dtype != Dtype::Bf16 {
+        if t.dtype != element {
             return Err(Error::DtypeUnsupported {
                 op: OP,
                 dtype: t.dtype,
@@ -195,6 +224,7 @@ fn shape(
 fn mask_args(
     ctx: &Ctx<'_>,
     mask: &RaggedMask,
+    rows: u32,
     q_heads: u32,
     segments: u32,
 ) -> Result<[ArgValue; 4], Error> {
@@ -218,7 +248,11 @@ fn mask_args(
             }
             Ok([ctx.absent()?, 0i32.arg(), bits.arg(), indptr.arg()])
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
             let max_len = nonzero(OP, "the bias table's reach", *max_len)?;
             let span = 2 * max_len - 1;
             if table.dtype != Dtype::F32 {
@@ -243,7 +277,24 @@ fn mask_args(
             }
             let stated = i32::try_from(max_len)
                 .map_err(|_| refuse(OP, format!("a reach of {max_len} does not fit an int")))?;
-            Ok([table.arg(), stated.arg(), ctx.absent()?, ctx.absent()?])
+            // The gate rides where a custom mask's bits would.
+            let gate = match gate {
+                None => ctx.absent()?,
+                Some(gate) => {
+                    if gate.dtype != Dtype::F32 || gate.rows < rows || gate.width != q_heads {
+                        return Err(refuse(
+                            OP,
+                            format!(
+                                "the bias' gate is {} x {} {:?}, and this launch reads one f32 \
+                                 row of {q_heads} heads for each of {rows} query rows",
+                                gate.rows, gate.width, gate.dtype
+                            ),
+                        ));
+                    }
+                    gate.arg()
+                }
+            };
+            Ok([table.arg(), stated.arg(), gate, ctx.absent()?])
         }
     }
 }
@@ -261,11 +312,17 @@ fn arm(tuning: &Tuning, head_dim: u32) -> Arm {
 fn kernel(arm: Arm, head_dim: u32, (suffix, code): (&str, u32)) -> Result<Fire, Error> {
     let width = stamp(arm, head_dim)?;
     Ok(match arm {
-        Arm::Nax(split) => {
+        Arm::Nax(split) | Arm::NaxF16(split) => {
             let symbol = crate::kernels_metal::linear::qmm::symbol;
-            let entry = symbol(&format!("ragged_nax_d{head_dim}_{suffix}"));
+            let element = if arm.element() == Dtype::F16 {
+                F16
+            } else {
+                BF16
+            };
+            let Element { suffix: of, name } = element;
+            let entry = symbol(&format!("ragged_nax_d{head_dim}_{suffix}{of}"));
             Fire::at(NAX_FILE, entry).stamp(symbol(&format!(
-                "PIE_RAGGED_NAX_POINT(\"{entry}\",{head_dim},{split},{code})"
+                "PIE_RAGGED_NAX_POINT(\"{entry}\",{name},{head_dim},{split},{code})"
             )))
         }
         Arm::Tiled => Fire::at(
@@ -275,6 +332,11 @@ fn kernel(arm: Arm, head_dim: u32, (suffix, code): (&str, u32)) -> Result<Fire, 
         Arm::Scalar => Fire::at(
             FILE,
             leaked(format!("ragged_scalar_bfloat16_d_{width}_{suffix}")),
+        ),
+        Arm::TiledF16 => Fire::at(FILE, "ragged_mma_float16_d_64_dense"),
+        Arm::ScalarF16 => Fire::at(
+            FILE,
+            leaked(format!("ragged_scalar_float16_d_{width}_{suffix}")),
         ),
     })
 }
@@ -305,7 +367,12 @@ pub fn forward(
 ) -> Result<(), Error> {
     fire(
         ctx,
-        arm(tuning, head_dim),
+        match (q.dtype, nax_split(tuning, head_dim), mask) {
+            (Dtype::F16, Some(split), _) => Arm::NaxF16(split),
+            (Dtype::F16, None, RaggedMask::Segments) => Arm::TiledF16,
+            (Dtype::F16, None, _) => Arm::ScalarF16,
+            _ => arm(tuning, head_dim),
+        },
         q,
         k,
         v,
@@ -334,15 +401,25 @@ pub fn fire(
     mask: &RaggedMask,
     o: Tensor,
 ) -> Result<(), Error> {
-    let s = shape(q, k, v, q_indptr, kv_indptr, head_dim, kv_heads, o)?;
+    let s = shape(
+        arm.element(),
+        q,
+        k,
+        v,
+        q_indptr,
+        kv_indptr,
+        head_dim,
+        kv_heads,
+        o,
+    )?;
     let kernel = kernel(arm, head_dim, mask.point())?;
-    let m = mask_args(ctx, mask, s.q_heads, s.segments)?;
+    let m = mask_args(ctx, mask, s.rows, s.q_heads, s.segments)?;
     let segments = i32::try_from(s.segments)
         .map_err(|_| refuse(OP, format!("{} segments do not fit an int", s.segments)))?;
     let kv_heads = i32::try_from(s.kv_heads).expect("a checked head count");
 
     match arm {
-        Arm::Nax(split) => {
+        Arm::Nax(split) | Arm::NaxF16(split) => {
             // The heads a threadgroup's four simdgroups hold together.
             let heads = (1..=4 / split)
                 .rev()
@@ -378,7 +455,12 @@ pub fn fire(
                 ],
             )
         }
-        Arm::Tiled => {
+        Arm::Tiled | Arm::TiledF16 => {
+            // The dense tile reads its heads' width where a bias's reach is.
+            let reach = match arm {
+                Arm::TiledF16 => stated(OP, head_dim)?.arg(),
+                _ => m[1],
+            };
             let lanes = s.q_heads.checked_mul(MMA_THREADS).ok_or_else(|| {
                 refuse(
                     OP,
@@ -402,7 +484,7 @@ pub fn fire(
                     kv_heads.arg(),
                     sm_scale.arg(),
                     m[0],
-                    m[1],
+                    reach,
                     rows.arg(),
                     m[2],
                     m[3],
@@ -411,7 +493,7 @@ pub fn fire(
                 ],
             )
         }
-        Arm::Scalar => {
+        Arm::Scalar | Arm::ScalarF16 => {
             let lanes = s.q_heads.checked_mul(SCALAR_THREADS).ok_or_else(|| {
                 refuse(
                     OP,

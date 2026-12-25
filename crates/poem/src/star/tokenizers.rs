@@ -77,6 +77,7 @@ fn spec(
         specials: specials.entries.into_iter().collect(),
         roles: roles.entries.into_iter().collect(),
         text: text.items.into_iter().collect(),
+        shown: Default::default(),
         offset: 0,
     })
 }
@@ -122,6 +123,8 @@ fn kinds(builder: &mut MethodsBuilder) {
     /// `text` (in every kind): the added tokens that are ordinary text to the
     /// release, matched in what a request says; any other is a marker, which
     /// only a template spells.
+    /// `shown`: the added tokens its release flags no special, which a GGUF
+    /// calls control all the same.
     fn byte_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
@@ -132,6 +135,8 @@ fn kinds(builder: &mut MethodsBuilder) {
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = UnpackListOrTuple::default())]
         text: UnpackListOrTuple<String>,
+        #[starlark(require = named, default = UnpackListOrTuple::default())]
+        shown: UnpackListOrTuple<String>,
         #[starlark(require = named, default = false)] prefer_whole_token: bool,
         #[starlark(require = named, default = false)] nfc: bool,
         #[starlark(require = named, default = false)] collapse_whitespace: bool,
@@ -139,7 +144,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] end_of_word: NoneOr<String>,
         #[starlark(require = named, default = 0)] offset: u32,
     ) -> anyhow::Result<SpecValue> {
-        Ok(shifted(
+        let mut spec = shifted(
             spec(
                 vocab,
                 specials,
@@ -155,7 +160,9 @@ fn kinds(builder: &mut MethodsBuilder) {
                 },
             ),
             offset,
-        ))
+        );
+        spec.0.shown = shown.items.into_iter().collect();
+        Ok(spec)
     }
 
     /// BPE over characters, split on whitespace; `space_as` the token each

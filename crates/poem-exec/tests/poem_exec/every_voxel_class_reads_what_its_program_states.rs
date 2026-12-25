@@ -1,4 +1,4 @@
-use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, VoxelLadder, compile_axes};
 use poem_exec::feeds::{VoxelNeed, voxel_needs};
 
 /// Each voxel class of `name` by its input, with what a fire of it reads.
@@ -7,7 +7,9 @@ fn needs(name: &str) -> Vec<(String, Option<VoxelNeed>)> {
         .or_else(|| poem_compiler::catalog::parse(name))
         .unwrap_or_else(|| panic!("no program serves `{name}`"))
         .trace(poem_ir::Platform::Cuda);
-    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let budgets = Budgets::of(Budget::new(4, 4096))
+        .with_patches(PatchLadder::new(4096, 4))
+        .with_voxels(VoxelLadder::new(65536, 4));
     let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default())
         .unwrap_or_else(|why| panic!("`{name}` bakes: {why}"));
     voxel_needs(&trace, &compiled)
@@ -156,16 +158,7 @@ fn silent_voxel_inputs(trace: &poem_ir::Trace) -> Vec<String> {
 /// Families whose programs still read a voxel input stating nothing: each
 /// branch stating one takes it off. A family not listed reads none, and a
 /// listed one still does.
-const SILENT: &[&str] = &[
-    "convnext",
-    "depth_anything2",
-    "flux3",
-    "kandinsky_sr",
-    "ltx2",
-    "minimax_h3",
-    "vjepa2",
-    "vocos",
-];
+const SILENT: &[&str] = &["flux3", "minimax_h3"];
 
 /// Every voxel input a program reads states the most a lane reads of it,
 /// or that its release states none (`rows = unbounded()`): none is bound
@@ -279,7 +272,9 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
             found.push(format!("{name}: its voxel inputs {silent:?} state nothing"));
         }
     }
-    let budgets = Budgets::of(Budget::new(4, 4096)).with_voxels(VoxelLadder::new(65536, 4));
+    let budgets = Budgets::of(Budget::new(4, 4096))
+        .with_patches(PatchLadder::new(4096, 4))
+        .with_voxels(VoxelLadder::new(65536, 4));
     let compiled = match compile_axes(trace, &budgets, &DeviceProfile::default()) {
         Ok(compiled) => compiled,
         Err(why) => {
@@ -299,9 +294,16 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         match class.need {
             Some(VoxelNeed::PerToken(..)) | None => {}
             Some(VoxelNeed::PerLane(n)) => {
-                if !stated.iter().any(|rows| {
-                    rows.and_then(poem_ir::RowCount::most)
-                        .is_some_and(|most| n % u64::from(most) == 0)
+                // (an exact count, that many times over its lanes)
+                if !class.read.iter().any(|&id| {
+                    let input = &trace.inputs[id as usize];
+                    let stated = match input.rows {
+                        Some(poem_ir::RowCount::Exact(rows)) => {
+                            Some(rows * input.lanes.unwrap_or(1))
+                        }
+                        rows => rows.and_then(poem_ir::RowCount::most),
+                    };
+                    stated.is_some_and(|most| n % u64::from(most) == 0)
                 }) {
                     found.push(format!(
                         "{name}: class {} reads {n} a lane, which none it reads states: {stated:?}",

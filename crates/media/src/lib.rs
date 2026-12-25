@@ -1,11 +1,14 @@
 pub mod clip;
 pub mod color;
 pub mod front;
+pub mod g711;
 pub mod gif;
 pub mod mel;
 pub mod mp4;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
 pub mod still;
+#[cfg(target_os = "macos")]
+pub mod videotoolbox;
 pub mod wav;
 pub mod y4m;

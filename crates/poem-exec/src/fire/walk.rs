@@ -36,18 +36,7 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
     let mut outs: Vec<poem_ir::ValueId> = Vec::new();
     // Precompute O(1) root-cover entry table once per fire rather than
     // rebuilding and linearly scanning `top_level_covers` per region/node.
-    let root_at: Vec<Option<poem_ir::CoverId>> = if trace.covers.is_empty() {
-        Vec::new()
-    } else {
-        let mut table = vec![None; trace.nodes.len()];
-        for cid in poem_ir::cover::top_level_covers(&trace.covers) {
-            let start = trace.covers[cid.0 as usize].span.start as usize;
-            if let Some(slot) = table.get_mut(start) {
-                *slot = Some(cid);
-            }
-        }
-        table
-    };
+    let root_at = root_covers(trace);
     let mut cut: Vec<(poem_ir::RowAxis, &poem_ir::ClassSet, Vec<MaskSpan>)> = Vec::new();
     for (index, region) in compiled.template().iter().enumerate() {
         match region.phase {
@@ -191,6 +180,7 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
                     passes,
                     tail_start,
                     dispatches,
+                    only: None,
                 },
                 &mut outs,
             )?;
@@ -215,11 +205,72 @@ pub fn walk<D: Dispatch + Serve, S: Sink>(
 }
 
 #[derive(Clone, Copy)]
-struct WalkCtx {
+struct WalkCtx<'a> {
     rows: u32,
     passes: u32,
     tail_start: u32,
     dispatches: bool,
+    /// The nodes this walk runs, where it runs some alone
+    /// ([`walk_nodes`]); `None`: every node of the span.
+    only: Option<&'a [bool]>,
+}
+
+/// Each top-level cover by the node its span starts at; empty where the
+/// trace has none.
+fn root_covers(trace: &Trace) -> Vec<Option<poem_ir::CoverId>> {
+    if trace.covers.is_empty() {
+        return Vec::new();
+    }
+    let mut table = vec![None; trace.nodes.len()];
+    for cid in poem_ir::cover::top_level_covers(&trace.covers) {
+        let start = trace.covers[cid.0 as usize].span.start as usize;
+        if let Some(slot) = table.get_mut(start) {
+            *slot = Some(cid);
+        }
+    }
+    table
+}
+
+/// Walks the nodes `only` marks and no others, over `rows` rows, offering
+/// each cover as a fire's walk does: a cover `only` marks whole is offered
+/// whole, one it marks none of is passed over, and one it cuts is not
+/// offered: its marked nodes run as its declined candidates' would, one by
+/// one, so a value inside it they read must hold a slot of its own. A
+/// readout program walks its slice so.
+///
+/// # Errors
+///
+/// A node or cover `dispatch` refuses.
+pub fn walk_nodes<D: Dispatch + Serve>(
+    trace: &Trace,
+    compiled: &CompiledModel,
+    dispatch: &mut D,
+    only: &[bool],
+    rows: u32,
+) -> Result<()> {
+    let root_at = root_covers(trace);
+    let end = trace.nodes.len() as u32;
+    walk_span(
+        trace,
+        compiled,
+        dispatch,
+        &mut crate::fire::sink::EagerSink,
+        if root_at.is_empty() {
+            None
+        } else {
+            Some(&root_at)
+        },
+        &[],
+        0..end,
+        WalkCtx {
+            rows,
+            passes: 1,
+            tail_start: end,
+            dispatches: true,
+            only: Some(only),
+        },
+        &mut Vec::new(),
+    )
 }
 
 /// Walks `range` through the laminar `covers` at the current tree level.
@@ -236,7 +287,7 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
     root_at: Option<&[Option<poem_ir::CoverId>]>,
     child_covers: &[poem_ir::CoverId],
     range: std::ops::Range<u32>,
-    ctx: WalkCtx,
+    ctx: WalkCtx<'_>,
     outs: &mut Vec<poem_ir::ValueId>,
 ) -> Result<()> {
     let mut node_at = range.start;
@@ -253,6 +304,31 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
         };
         if let Some(cid) = matched {
             let cover = &trace.covers[cid.0 as usize];
+            let marked = ctx.only.map(|only| {
+                (cover.span.clone())
+                    .filter(|&j| only.get(j as usize).copied().unwrap_or(false))
+                    .count()
+            });
+            if marked == Some(0) && cover.span.end <= range.end {
+                node_at = cover.span.end;
+                continue;
+            }
+            if marked.is_some_and(|marked| marked < cover.span.len()) && cover.span.end <= range.end
+            {
+                walk_span(
+                    trace,
+                    compiled,
+                    dispatch,
+                    sink,
+                    None,
+                    &cover.children,
+                    cover.span.clone(),
+                    ctx,
+                    outs,
+                )?;
+                node_at = cover.span.end;
+                continue;
+            }
             if cover.span.end <= range.end {
                 let active = ctx.rows > 0
                     || (cover.span.start..cover.span.end).any(|j| {
@@ -296,7 +372,10 @@ fn walk_span<D: Dispatch + Serve, S: Sink>(
             }
             .into());
         };
-        if ctx.dispatches {
+        let marked = ctx
+            .only
+            .is_none_or(|only| only.get(node_at as usize).copied().unwrap_or(false));
+        if ctx.dispatches && marked {
             if ctx.passes > 1 {
                 sink.tail(node_at >= ctx.tail_start);
             }

@@ -212,11 +212,9 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
                         scales: None,
-                        concat,
                         vocab,
                         ..
-                    }) if u64::from(*vocab) == param.shape[0]
-                        && (!*concat || affine_rows(param.dtype)))
+                    }) if u64::from(*vocab) == param.shape[0])
                 })
         })
         .collect();
@@ -236,8 +234,8 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
 }
 
 fn affine_rows(dtype: poem_ir::Dtype) -> bool {
-    use poem_ir::Dtype::{U4g32, U4g64, U8g64};
-    matches!(dtype, U4g32 | U4g64 | U8g64)
+    use poem_ir::Dtype::{U4g32, U4g64, U8g32, U8g64};
+    matches!(dtype, U4g32 | U4g64 | U8g32 | U8g64)
 }
 
 /// Whether a routed bank stored as `dtype` is one every routed arm reads
@@ -247,7 +245,13 @@ fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
     use poem_ir::Dtype;
     matches!(
         dtype,
-        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 | Dtype::U2g32 | Dtype::U2g128 | Dtype::Mxfp4
+        Dtype::U4g64
+            | Dtype::U8g64
+            | Dtype::U8g32
+            | Dtype::U2g64
+            | Dtype::U2g32
+            | Dtype::U2g128
+            | Dtype::Mxfp4
     )
 }
 
@@ -351,10 +355,17 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
 /// weight no shape of `recipe` streams, whole, and of the streamable ones
 /// only the floor each shape's slots keep; and the streamable weights'
 /// whole bytes, which a held set seats in pool slots and a streaming one
-/// reads a few atoms of at a time.
+/// reads a few atoms of at a time. A shape with a param the load computes
+/// (`computed`) has no file to fill a slot from: it is kept whole.
 #[must_use]
-pub fn resident_demand(trace: &Trace, recipe: &ChunkRecipe, plane_bytes: &[u64]) -> (u64, u64) {
-    let shapes = Shape::of(trace, recipe);
+pub fn resident_demand(
+    trace: &Trace,
+    recipe: &ChunkRecipe,
+    plane_bytes: &[u64],
+    computed: impl Fn(usize) -> bool,
+) -> (u64, u64) {
+    let mut shapes = Shape::of(trace, recipe);
+    shapes.retain(|shape| !shape.planes.iter().any(|plane| computed(plane.param)));
     let streamed: std::collections::BTreeSet<usize> = shapes
         .iter()
         .flat_map(|shape| shape.planes.iter().map(|plane| plane.param))

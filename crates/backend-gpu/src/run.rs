@@ -1124,7 +1124,11 @@ impl<'c, B: GpuApi> Run<'c, B> {
 
             Def::Op(_) | Def::Merge(_) => {
                 self.arena.0.get(at).copied().flatten().unwrap_or_else(|| {
-                    panic!("value {at} has no arena slot, which the compiler should have cut")
+                    let made = match self.values[at].def {
+                        Def::Op(node) => poem_ir::operands::Operands::name(&self.nodes[node as usize].op),
+                        _ => "a merge",
+                    };
+                    panic!("value {at}, {made}'s, has no arena slot, which the compiler should have cut")
                 })
             }
             Def::Cache(_) => panic!(
@@ -1226,10 +1230,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
         else {
             return None;
         };
-        if !matches!(
-            handle.dtype,
-            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k
-        ) {
+        if !matches!(handle.dtype, Dtype::U2g16k | Dtype::I3g16k) {
             return None;
         }
         let seated = self.cut(id, handle);

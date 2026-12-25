@@ -5,7 +5,9 @@
 # field in the model's state.
 
 load("../models/deepseek3.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/chat.poem", "templated")
+load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "passes_draft", "read_tensor", "read_weight", "notes_leaf", "told")
+load("./lib/rope.poem", "turns_at")
 
 def read_experts(b, w, names):
     """A routed bank: as the release stores it where `w` keeps its encoding,
@@ -23,6 +25,7 @@ def read(b, s):
     read_tensor(b, s.embed, "model.embed_tokens.weight")
     read_tensor(b, s.final_norm.w, "model.norm.weight")
     read_tensor(b, s.head, "lm_head.weight")
+    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, layer in enumerate(s.layers):
         at = lambda tail: "model.layers.{}.{}".format(l, tail)
         read_tensor(b, layer.attn_norm.w, at("input_layernorm.weight"))
@@ -72,8 +75,11 @@ def checkpoints(b, s, m):
         "hf",
         told = told,
         recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
-        # GLM-5 stores the same names: its configuration tells it, under the
-        # key of Transformers 4 and that of 5.
-        states = {"rope_theta": c.theta, "rope_parameters.rope_theta": c.theta},
+        # GLM-5 stores the same names: its configuration tells it. V3, R1 and
+        # V3.1, which is neither, state one configuration.
+        states = dict(turns_at(c.theta), **templated(c, {
+            "v3": wording(lacks = ["</think>"]),
+            "r1": wording(has = ["</think>"], lacks = ["thinking is defined"]),
+        })),
         extra = read,
     )]

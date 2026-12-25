@@ -17,7 +17,7 @@ load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/precisions.poem", "at_least_8_bits")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "default_voxels", "sized", "published")
 load("./lib/text_encoders.poem", "clip_encoder", "encoding", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_G_TOKENIZER", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 load("./lib/vae.poem", "vae")
@@ -207,7 +207,7 @@ def denoiser(c):
 
         txt = s.context_embed(txt_in.input("context", dtype.bf16, "row", c.context_in))
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
-        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)))
+        latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = most(latents_read(c)), default = default_voxels(c.sampling, 8))
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
         img = residual_add(img, ops.gather.embed(table_rows(arm, arm.token_grid(patch)), s.pos_embed, pos_len).on(~text))
 
@@ -265,7 +265,7 @@ def sd35(c, kv = dtype.bf16):
             readout = "split",
         ),
         te3 = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
-        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift, latents = latents_read(c), pixels = latents_read(c) * 8 * 8, latents_default = default_voxels(c.sampling, 8)),
         # A miniature's encoders embed too few rows to spell the releases' pieces.
         tokenizer = CLIP_L_TOKENIZER if c.clip1_vocab >= 49408 else None,
         tokenizer_2 = CLIP_G_TOKENIZER if c.clip2_vocab >= 49408 else None,
@@ -368,7 +368,8 @@ SIZES = {
     "large": struct(
         # What a request naming none of it is sampled at, as its release
         # samples one (a guidance it leaves at 1, unguided, stated by none).
-        sampling = {"steps": 28, "guidance": 3.5},
+        # (and its size, 1024x1024: diffusers@64e6f04 pipelines/stable_diffusion_3/pipeline_stable_diffusion_3.py:224-228, 927-928, at its default sample size of 128)
+        sampling = {"steps": 28, "guidance": 3.5, "size": {"width": 1024, "height": 1024}},
         layers = 38,
         vocab = 32128,
         dim = 2432,

@@ -123,15 +123,32 @@ SIZES = {
     "coder_480b_a35b": moe(62, 6144, 96, 8, 160, 2560, 10000000.0),
 }
 
+# The 2507 releases that think, whose prompts open the block.
+for _size in ["30b_a3b_2507", "235b_a22b_2507"]:
+    SIZES[_size + "_thinking"] = SIZES[_size]
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"235b_a22b": "qwen3", "235b_a22b_2507": "qwen3_instruct", "30b_a3b": "qwen3", "30b_a3b_2507": "qwen3_instruct", "coder_30b_a3b": "qwen3_coder", "coder_480b_a35b": "qwen3_coder"}
+FORMATS = {"235b_a22b": "qwen3", "235b_a22b_2507": "qwen3_instruct", "235b_a22b_2507_thinking": "qwen3_thinking", "30b_a3b": "qwen3", "30b_a3b_2507": "qwen3_instruct", "30b_a3b_2507_thinking": "qwen3_thinking", "coder_30b_a3b": "qwen3_coder", "coder_480b_a35b": "qwen3_coder"}
+
+# What each release samples by where a request says nothing
+# (`generation_config.json`), of the sizes whose release says.
+SAMPLING = {
+    "30b_a3b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "30b_a3b_2507": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "30b_a3b_2507_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "coder_30b_a3b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "235b_a22b": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "235b_a22b_2507": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+    "235b_a22b_2507_thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+    "coder_480b_a35b": {"temperature": 0.7, "top_p": 0.8, "top_k": 20},
+}
 
 def config(size = "30b_a3b", layers = None, experts = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "30b_a3b", layers = None, experts = None, **overrides):
     """Qwen 3 MoE of the size `size` names (`SIZES`), `layers` deep and

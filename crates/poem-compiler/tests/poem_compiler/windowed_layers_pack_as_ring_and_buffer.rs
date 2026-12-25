@@ -338,3 +338,31 @@ fn each_rank_holds_each_layer_ring_at_its_own_layers_cut() {
     );
     assert!(halves[1] < windowed.region.layer_bytes[1]);
 }
+
+// A plain ring cut no finer than a layer: Gemma 2's 4096-row ring of a
+// layer is 16 MiB, past twice a 4 MiB target. The range reaches that piece
+// for this plan, which else had no chunk to hold the record.
+#[test]
+fn a_ring_piece_past_the_range_takes_a_chunk_of_its_own() {
+    let trace = trace("gemma2(layers=4,size=2b)-bf16-kv-bf16");
+    let mut profile = ChunkProfile::SERVER_CUDA.paged(16, 32 * 1024);
+    profile.target_chunk_bytes = 4 << 20;
+    let (_, hi) = profile.range();
+    let recipe = chunk::plan_windowed(
+        &trace,
+        &Budgets::of(Budget::default()),
+        &on(profile),
+        &Plain(256),
+    )
+    .expect("a windowed recipe");
+    facts_hold(&recipe);
+    let windowed = recipe.windowed.as_ref().unwrap();
+    let layer = windowed.region.layer_bytes.iter().copied().max().unwrap();
+    assert!(layer > hi, "a layer's ring ({layer}) past the range ({hi})");
+    assert!(
+        recipe.chunk_bytes >= layer && recipe.chunk_bytes <= profile.most(),
+        "{} for a ring piece of {layer}: {}",
+        recipe.chunk_bytes,
+        recipe.shapes()
+    );
+}

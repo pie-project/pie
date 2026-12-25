@@ -1400,6 +1400,10 @@ pub struct Shell<B: Serve> {
     /// Serving fires whose walk matched no armed body, by what they were:
     /// each named once ([`Plan::Fill`]).
     unarmed_named: std::collections::BTreeSet<String>,
+    /// The load's kernels push a row count, so a fire of a row count no armed
+    /// body was recorded at matches none: stated eager at load by the
+    /// backend's arm walk, it walks eagerly, never recorded.
+    pub eager_unlaid: bool,
     /// The tier moves through the host since the last count that found
     /// frames in flight and waited for them ([`Shell::drained_serving`]).
     drained: u64,
@@ -1509,9 +1513,8 @@ pub struct Shell<B: Serve> {
 
     states_mrope: bool,
 
-    /// The lane classes that read a token grid: the voxel seat's token
-    /// patch packs their clips, and no other lane's.
-    token_gridded: poem_ir::ClassSet,
+    /// The token patch each class cuts its clips by, where it reads one.
+    token_patches: Vec<Option<[u32; 3]>>,
 
     gathers_readout: bool,
 
@@ -1951,9 +1954,11 @@ impl<B: Serve> Shell<B> {
                     .unwrap_or(0)
                     .max(1),
                 inputs: (voxel_inputs.len() as u64).max(1),
-                token_patch: boot.trace.values.iter().find_map(|decl| match decl.def {
-                    poem_ir::Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-                    _ => None,
+                token_grid: (boot.trace.values.iter()).any(|decl| {
+                    matches!(
+                        decl.def,
+                        poem_ir::Def::Input(RuntimeInput::TokenGrid { .. })
+                    )
                 }),
             });
         // An arm's inputs store for fires of a budget: where each input lies,
@@ -2330,7 +2335,7 @@ impl<B: Serve> Shell<B> {
                             name.clone(),
                             rect.width,
                             output.classes.clone(),
-                            u64::from(rect.rows) * u64::from(rect.width) * 2,
+                            (u64::from(rect.rows) * u64::from(rect.width) * 2).next_multiple_of(4),
                             grid_chain(&boot.trace, grid),
                         ));
                         continue;
@@ -2883,9 +2888,7 @@ impl<B: Serve> Shell<B> {
 
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
 
-        let token_gridded = poem_exec::feeds::classes_reading(&boot.trace, &compiled, |def| {
-            matches!(def, poem_ir::Def::Input(RuntimeInput::TokenGrid { .. }))
-        });
+        let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
 
         let mut masked = poem_ir::ClassSet::default();
         for region in compiled.template() {
@@ -3369,6 +3372,7 @@ impl<B: Serve> Shell<B> {
             armed: false,
             serving: false,
             unarmed_named: std::collections::BTreeSet::new(),
+            eager_unlaid: false,
             drained: 0,
             walked: (0, 0),
             walk_only: false,
@@ -3416,7 +3420,7 @@ impl<B: Serve> Shell<B> {
             patch_fold,
             drops_patch_rows,
             states_mrope,
-            token_gridded,
+            token_patches,
             gathers_readout,
             page_tables,
 
@@ -6991,7 +6995,9 @@ impl<B: Serve> Shell<B> {
             return Ok(PixelSpans::default());
         };
         let into = &self.pixel_out[p.arm];
-        let bytes = u64::from(rows) * u64::from(self.pixels[plane].width) * 2;
+        // Whole words: a plane of an odd count of bf16 values copies its
+        // last one with the half word past it (WebGPU copies 4-byte words).
+        let bytes = (u64::from(rows) * u64::from(self.pixels[plane].width) * 2).next_multiple_of(4);
         if bytes > into.bytes() {
             return Err(Fault::Ceiling {
                 what: "pixel plane bytes",
@@ -7637,6 +7643,22 @@ impl<B: Serve> Shell<B> {
             }
             clips_of[at].get_or_insert(tile);
             shots_of[at].push(tile);
+        }
+        // A clip a conv reflecting its pads has too few voxels to mirror is
+        // refused in its request's words, before the fire is built.
+        for (seated, tile) in lanes.iter().zip(&clips_of) {
+            let Some(tile) = tile else { continue };
+            let classes = &self.compiled.classes;
+            let Some(class) = classes.class_of(seated.lane.word & classes.mask) else {
+                continue;
+            };
+            for clip in tile.boxes {
+                if let Some(why) =
+                    poem_exec::feeds::reflect_refusal(&self.trace, classes, class, *clip)
+                {
+                    return Err(program("voxel grid", format!("lane {}: {why}", tile.lane)));
+                }
+            }
         }
         let submitted: Vec<FireLane> = lanes
             .iter()
@@ -8768,16 +8790,15 @@ impl<B: Serve> Shell<B> {
         let group_masks =
             self.group_masks_of(lanes, &composition, &group_of_lane, &packings, &clips_of)?;
         if composition.clips() > 0 {
-            let seat = self
-                .voxel_seat
-                .expect("a clip fire is refused without a voxel seat");
+            assert!(
+                self.voxel_seat.is_some(),
+                "a clip fire is refused without a voxel seat"
+            );
             for row in composition.lanes() {
                 let Some(tile) = clips_of[row.source as usize] else {
                     continue;
                 };
-                let patch = seat
-                    .token_patch
-                    .filter(|_| self.token_gridded.contains(row.class as usize));
+                let patch = self.token_patches[row.class as usize];
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
@@ -9380,6 +9401,13 @@ impl<B: Serve> Shell<B> {
             prepared.rung,
             prepared.arm,
         );
+        if self.eager_unlaid {
+            self.eager_next = true;
+            return Ok(Plan::Walk {
+                keep: None,
+                split: false,
+            });
+        }
         if cfg!(debug_assertions) && self.serving {
             return Err(Fault::Unbound {
                 what: format!(
@@ -10649,16 +10677,15 @@ impl<B: Serve> Shell<B> {
             ));
         }
         let fire = |fault| Fault::from(poem_exec::Error::Fire(fault));
-        let patch = self.voxel_seat.and_then(|seat| seat.token_patch);
         let mut guests = vec![poem_exec::fire::GuestRows::default(); lanes.len()];
         for row in composition.lanes() {
             // A lane outside the token grid reads its rows as they are.
-            let gridded = self.token_gridded.contains(row.class as usize);
+            let patch = self.token_patches[row.class as usize];
             let clips = clips_of
                 .get(row.source as usize)
                 .copied()
                 .flatten()
-                .filter(|_| gridded)
+                .filter(|_| patch.is_some())
                 .map(|clips| clips.boxes);
             guests[row.source as usize] =
                 poem_exec::fire::guest_rows(row, clips, patch).map_err(fire)?;
@@ -12123,9 +12150,19 @@ impl<B: Serve> Shell<B> {
         let clip = self
             .voxel_seat
             .filter(|_| self.class_runs(class, poem_ir::RowAxis::Voxels));
+        // The least clip of whole patches every conv reflecting its pads
+        // mirrors where it reads it: a smaller one is a fire's to refuse
+        // (`reflect_refusal`), not the walk's to lay.
         let boxes: Vec<[u32; 3]> = clip
             .iter()
-            .map(|seat| seat.token_patch.unwrap_or([1, 1, 1]))
+            .map(|_| {
+                poem_exec::feeds::reflect_least(
+                    &self.trace,
+                    &self.compiled.classes,
+                    class,
+                    self.token_patches[class].unwrap_or([1, 1, 1]),
+                )
+            })
             .collect();
         let voxels: u64 = boxes
             .iter()

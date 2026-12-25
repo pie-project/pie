@@ -916,7 +916,7 @@ async fn handle_server_message(msg: ServerMessage, inner: &Arc<ClientInner>) {
             status,
             headers,
         } => serve_part(inner, corr_id, Served::Head { status, headers }),
-        ServerMessage::ServeChunk { corr_id, data } => {
+        ServerMessage::ServeChunk { corr_id, data, .. } => {
             serve_part(inner, corr_id, Served::Chunk(Bytes::from(data)));
         }
         ServerMessage::ServeEnd { corr_id } => serve_part(inner, corr_id, Served::End),

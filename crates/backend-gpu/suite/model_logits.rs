@@ -480,6 +480,12 @@ fn allowed(
     while let Err(why) = Context::bind(device, backend::ALLOWANCE) {
         tries += 1;
         if tries == 5 {
+            if let Some(var) = crate::gpu::asked() {
+                panic!(
+                    "a {} device was asked for (`{var}`), and none binds: {why}",
+                    backend::NAME
+                );
+            }
             eprintln!("skipping: no {} device ({why})", backend::NAME);
             return None;
         }

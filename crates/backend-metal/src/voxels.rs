@@ -347,6 +347,7 @@ mod tests {
             rows: Some(rows),
             lanes,
             name: String::new(),
+            default: None,
             grid: None,
         };
         let tiled = |most| RowCount::Tiled { most, tile: 300 };

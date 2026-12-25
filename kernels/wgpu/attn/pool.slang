@@ -25,11 +25,15 @@
 [[vk::binding(4)]] StructuredBuffer<uint> row_valid;
 [[vk::binding(5)]] StructuredBuffer<int> req_of_token;
 
+// The window's row `t` is row `row0 + t` of the row-shaped values, bound
+// whole (a byte column binds from no row past a word): the request table
+// is the window's own.
 struct Params {
     int n;
     int ratio;
+    uint row0;
 };
-PIE_PARAMS(6, Params, params);
+PIE_PARAMS_FIRED(6, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
@@ -38,13 +42,14 @@ void main(uint3 gid : SV_DispatchThreadID) {
     if (t >= params.n) {
         return;
     }
-    int p = positions[uint(t)];
-    bool valid = ((row_valid[uint(t) >> 2] >> ((uint(t) & 3u) * 8u)) & 0xffu) != 0u;
+    uint r = PIE_FIRE(row0) + uint(t);
+    int p = positions[r];
+    bool valid = ((row_valid[r >> 2] >> ((r & 3u) * 8u)) & 0xffu) != 0u;
     bool boundary = valid && ((p + 1) % params.ratio) == 0;
-    out_pos[uint(t)] = boundary ? p : -1;
-    out_rope[uint(t)] = boundary ? (p / params.ratio) * params.ratio : 0;
+    out_pos[r] = boundary ? p : -1;
+    out_rope[r] = boundary ? (p / params.ratio) * params.ratio : 0;
     // The fire's request: the pages a block files into are the fire's.
-    out_req[uint(t)] = req_of_token[uint(t)];
+    out_req[r] = req_of_token[uint(t)];
 }
 
 #elif defined(PIE_STATE_WRITE)

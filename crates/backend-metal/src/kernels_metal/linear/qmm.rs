@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use dtype::Dtype;
 
 use crate::kernels_metal::Tuning;
-use crate::kernels_metal::encode::{Ctx, dtype_dispatch, refuse, stated};
+use crate::kernels_metal::encode::{Ctx, dtype_dispatch, refuse, stated, unstamped};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::{Bank, Tensor};
 use crate::kernels_metal::tuning::Qmm;
@@ -43,7 +43,7 @@ pub(crate) fn check(
     points
         .contains(&v)
         .then_some(())
-        .ok_or_else(|| refuse(op, format!("no point is stamped at {what} {v}")))
+        .ok_or_else(|| unstamped(op, format!("no point is stamped at {what} {v}")))
 }
 
 /// The most rows of a bank one tile of the quantized kernels reads.
@@ -215,7 +215,7 @@ fn act_x_wt_over(
         return qmv::ptq1_0::fire(ctx, tuning, op, act, w, y, rows, stride, contraction);
     }
     let Some(biases) = w.biases else {
-        return Err(refuse(
+        return Err(unstamped(
             op,
             format!(
                 "the weight is a symmetric {}-bit bank in groups of {}, and this plane \

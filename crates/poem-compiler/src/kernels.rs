@@ -666,9 +666,7 @@ mod tests {
         let mut total_covers = 0usize;
         let mut seen_symbols = BTreeSet::new();
         for row in smallest_by_pkg.into_values() {
-            let Ok(base) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
+            let base = row.trace(poem_ir::Platform::Cuda);
             let fused_a =
                 crate::fuse::select::annotate_specs(base.clone(), &all_cat, &BTreeMap::new());
             let fused_b = crate::fuse::select::annotate_specs(base, &all_cat, &BTreeMap::new());
@@ -728,9 +726,7 @@ mod tests {
         let profile = crate::DeviceProfile::default();
         let mut compiled_count = 0usize;
         for row in smallest_by_pkg.into_values() {
-            let Ok(mut trace) = row.try_trace(poem_ir::Platform::Cuda) else {
-                continue;
-            };
+            let mut trace = row.trace(poem_ir::Platform::Cuda);
             let _ = crate::regime::desugar_with_defaults(&mut trace, &[]).expect("desugar");
             let trace = crate::fuse::select::annotate_specs(trace, &empty, &BTreeMap::new());
             assert!(
@@ -1051,6 +1047,7 @@ mod tests {
                         call.attrs.insert("pw".into(), BoundAttr::U32(0));
                         call.attrs.insert("causal".into(), BoundAttr::Bool(false));
                         call.attrs.insert("replicate".into(), BoundAttr::U32(0));
+                        call.attrs.insert("reflect".into(), BoundAttr::U32(0));
                         call.attrs.insert("dt".into(), BoundAttr::U32(1));
                         call.attrs.insert("dh".into(), BoundAttr::U32(1));
                         call.attrs.insert("dw".into(), BoundAttr::U32(1));
@@ -2107,7 +2104,7 @@ mod tests {
                     }
                     "linear.matmul_kquant" => {
                         set_slot(&mut call, "act", Dtype::Bf16, 4, 256);
-                        set_slot(&mut call, "w", Dtype::U8, 128, 144);
+                        set_slot(&mut call, "w", Dtype::U8, 128, 84); // Q2_K
                         set_slot(&mut call, "y", Dtype::Bf16, 4, 128);
                     }
                     "linear.matmul_fp8_gemv" => {
@@ -3739,9 +3736,7 @@ kernel(
                 else {
                     continue;
                 };
-                let Ok(traced) = d.try_trace(*platform) else {
-                    continue;
-                };
+                let traced = d.trace(*platform);
                 let annotated = crate::fuse::select::annotate_specs(
                     traced,
                     &catalog,

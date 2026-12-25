@@ -67,6 +67,11 @@ impl Conv3d {
                 .cast_signed()
                 .arg(),
         );
+        v.push(
+            poem_ir::PadMode::reflecting(self.pad_mode)
+                .cast_signed()
+                .arg(),
+        );
         v.push(stated(OP, clips)?.arg());
         v.push(stated(OP, rows)?.arg());
         Ok(v)

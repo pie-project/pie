@@ -7,7 +7,9 @@
 //! Over every program at a bucket the side streams fork at.
 
 use poem_compiler::arena::Placement;
-use poem_compiler::{Budget, Budgets, CompiledModel, DeviceProfile, VoxelLadder, compile_axes};
+use poem_compiler::{
+    Budget, Budgets, CompiledModel, DeviceProfile, PatchLadder, VoxelLadder, compile_axes,
+};
 use poem_ir::{Dtype, Operands, Platform, Trace, ValueId};
 
 fn forking() -> DeviceProfile {
@@ -168,7 +170,7 @@ fn hazards(trace: &Trace, compiled: &CompiledModel) -> Vec<String> {
 fn regions_side_by_side_share_no_bytes() {
     let formats = [(Dtype::Bf16, Dtype::Bf16)];
     let checked = poem_compiler::testing::over_traced(&formats, Platform::Cuda, |row, trace| {
-        let mut budgets = Budgets::of(Budget::new(4, 64));
+        let mut budgets = Budgets::of(Budget::new(4, 64)).with_patches(PatchLadder::new(4096, 4));
         if let Some(ladder) = VoxelLadder::of(trace, Some(4096), None, 4) {
             budgets = budgets.with_voxels(ladder);
         }

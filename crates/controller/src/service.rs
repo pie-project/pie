@@ -151,6 +151,7 @@ pub(crate) async fn serve(
         let tcp_addr = listen_addr.strip_prefix("tcp://").unwrap_or(listen_addr);
         let incoming = tcp::listen(tcp_addr, Bincode::default).await?;
         let bound = incoming.local_addr().to_string();
+        let incoming = incoming.inspect(no_nagle);
         tracing::info!(listen = %bound, "controller serving Control (tarpc/tcp)");
         Ok((
             bound,
@@ -161,6 +162,20 @@ pub(crate) async fn serve(
                 }
             }),
         ))
+    }
+}
+
+/// An accepted connection's small replies go out at once: with Nagle's
+/// algorithm on, one sent before the last is acknowledged waits out the
+/// peer's delayed ACK (40 ms on Linux), as a gateway's view update did
+/// behind the reply before it.
+fn no_nagle<Item, SinkItem, Codec>(
+    conn: &io::Result<
+        tarpc::serde_transport::Transport<tokio::net::TcpStream, Item, SinkItem, Codec>,
+    >,
+) {
+    if let Ok(conn) = conn {
+        let _ = conn.get_ref().set_nodelay(true);
     }
 }
 
@@ -182,4 +197,38 @@ where
                 })
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use tarpc::serde_transport::tcp;
+    use tarpc::tokio_serde::formats::Bincode;
+
+    use fabric::control::{ControlRequest, ControlResponse};
+
+    /// A connection the listener accepts has Nagle's algorithm off.
+    #[tokio::test]
+    async fn an_accepted_connection_sends_without_delay() {
+        let incoming = tcp::listen("127.0.0.1:0", Bincode::<
+            tarpc::ClientMessage<ControlRequest>,
+            tarpc::Response<ControlResponse>,
+        >::default)
+        .await
+        .expect("a loopback listener");
+        let at = incoming.local_addr();
+        let mut incoming = incoming.inspect(super::no_nagle);
+        let _client = tcp::connect(at, Bincode::<
+            tarpc::Response<ControlResponse>,
+            tarpc::ClientMessage<ControlRequest>,
+        >::default)
+        .await
+        .expect("it connects");
+        let accepted = incoming
+            .next()
+            .await
+            .expect("a connection")
+            .expect("accepted");
+        assert!(accepted.get_ref().nodelay().expect("its option reads"));
+    }
 }

@@ -533,7 +533,23 @@ impl<B: GpuApi> ExpertCaches<B> {
                 }
             }
         }
-        self.fill(device, pools, host, planes, &mut fills)?;
+        let mut pieces = Vec::new();
+        for &(_, cache, atom) in &fills {
+            let shape = &self.caches[cache].shape;
+            let layer = shape.layers.iter().rfind(|l| l.first <= atom);
+            for (layer, plane) in layer
+                .iter()
+                .flat_map(|l| l.planes.iter().map(move |p| (l, p)))
+            {
+                if let Some(plane) = planes.get(&plane.param) {
+                    let expert = u64::from(atom - layer.first);
+                    plane.locate(expert..expert + 1, &mut pieces)?;
+                }
+            }
+        }
+        host.map().first_read(&pieces, || {
+            self.fill(device, pools, host, planes, &mut fills)
+        })?;
         let filled = fills.len();
         for (cache, named) in self.caches.iter_mut().zip(named) {
             cache.slots = named;

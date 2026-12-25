@@ -8,6 +8,7 @@
 
 #include "prim/device.hip"
 #include "prim/state_rows.hip"
+#include "ssm/carry.hip"
 
 namespace pie::attn {
 
@@ -173,6 +174,100 @@ __global__ void ple_ngram_ids_chunked(const int* __restrict__ ids, StateRows row
                                       const u32* __restrict__ win) {
     ple_ngram_ids_chunked_impl(ids, rows, qo_indptr, ngram_ids, write_state, write_state_mask,
                                commit_len, begin_at, h, map, snap, snap_rows, snap_slots, win);
+}
+
+// The ids of a fire whose lanes buffer their rows, a block a lane: its run is
+// the rows it carries past its state (`Carry`, plane 0, an id a row) then its
+// own, and a window reaching below the run reads the state's cells. Each own
+// row is hashed from its window and its id lands in the lane's buffer; the
+// state is then stored as it stands after `commit` rows of the run, where the
+// lane folds. `qo_indptr` null: a row a lane.
+__global__ void ple_ngram_ids_carried(
+    const int* __restrict__ ids,
+    StateRows rows,
+    const u32* __restrict__ qo_indptr,
+    int* __restrict__ ngram_ids,
+    int lanes,
+    bool write_state,
+    const u8* __restrict__ write_state_mask,
+    Carry carry,
+    PleHash h,
+    const i64* __restrict__ map,
+    const u32* __restrict__ win)
+{
+    const int r = blockIdx.x;
+    if (r >= lanes) return;
+    if (win != nullptr && r >= static_cast<int>(win[qo_indptr != nullptr ? 2 : 0])) return;
+    const int rl = win != nullptr ? r + static_cast<int>(win[3]) : r;
+    const int row0 = win != nullptr ? static_cast<int>(win[1]) : 0;
+    const int t0 = (qo_indptr != nullptr ? static_cast<int>(qo_indptr[r]) : r) + row0;
+    const int own = qo_indptr != nullptr ? static_cast<int>(qo_indptr[r + 1] - qo_indptr[r]) : 1;
+    if (own <= 0) return;
+
+    const CarryLane lane = carry.lane(rl);
+    for (int t = threadIdx.x; t < own; t += blockDim.x) {
+        if (int* dst = carry.own_row<int>(lane, t, 0)) *dst = ids[t0 + t];
+    }
+    const i32* rid = rows.row(rl);
+    if (rid[0] < 0) return;
+    int* state = rows.piece<int>(rid, 0);
+    const int span = h.ngram - 1;
+    const int n = carry.carried(lane);
+    // Row `t` of the run as the state stores an id: one past it, 0 none.
+    auto stored = [&](int t) -> int {
+        if (t < 0) return state[span + t];
+        return (t < n ? *carry.carried_row<int>(lane, t, 0) : ids[t0 + t - n]) + 1;
+    };
+    for (int t = threadIdx.x; t < own; t += blockDim.x) {
+        int window[kPleMaxNgram];
+        window[0] = ids[t0 + t];
+        for (int p = 1; p <= span; ++p) {
+            const int cell = stored(n + t - p);
+            window[p] = cell == 0 ? h.eos : cell - 1;
+        }
+        ple_prepare(h, map, window);
+        ple_hash_row(h, window, ngram_ids + static_cast<long long>(t0 + t) * h.heads);
+    }
+
+    // Every thread has read the state it needs before it is overwritten.
+    __syncthreads();
+    const int commit = carry.commit(rl, n + own);
+    if (threadIdx.x != 0 || commit <= 0 || !write_state) return;
+    if (write_state_mask != nullptr && write_state_mask[rl] == 0) return;
+    // Ascending, each cell reads one above it or a row.
+    for (int s = 0; s < span; ++s) state[s] = stored(commit - span + s);
+}
+
+// The beam groups' folds of the window ahead of the step ([`GroupFold`]): the
+// state as it stands after a group's fold rows, read through its
+// representative lane's pages. One thread, the groups in turn; the folding
+// ones lead the table, and the first of no rows ends it.
+__global__ void ple_ngram_ids_fold(
+    StateRows rows, int span, Carry carry, const GroupFold* __restrict__ folds, int groups)
+{
+    for (int g = 0; g < groups; ++g) {
+        const GroupFold f = folds[g];
+        const int n = static_cast<int>(f.rows);
+        if (n <= 0) break;
+        const int rl = static_cast<int>(f.lane);
+        const i32* rid = rows.row(rl);
+        if (rid[0] < 0) continue;
+        const CarryLane lane = carry.lane(rl);
+        int* state = rows.piece<int>(rid, 0);
+        // In place, ascending: cell s takes run position n - span + s, an old
+        // cell only above it (n >= 1).
+        for (int s = 0; s < span; ++s) {
+            const int t = n - span + s;
+            if (t < 0) {
+                state[s] = state[span + t];
+                continue;
+            }
+            u64 slot;
+            u32 row;
+            carry.fold_at(lane, f.fold_off, t, slot, row);
+            state[s] = *carry.plane_at<const int>(slot, row, 0) + 1;
+        }
+    }
 }
 
 __device__ __forceinline__ u64 pie_u64(u32 lo, u32 hi) {

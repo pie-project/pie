@@ -3,7 +3,7 @@ use dtype::Dtype;
 use poem_ir::RouteGroups;
 
 use crate::kernels_metal::encode::{
-    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
+    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated, unstamped,
 };
 use crate::kernels_metal::tensor::{Bank, BankFormat, Tensor};
 
@@ -676,7 +676,12 @@ pub fn matmul_select_tabled(
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "select_gemv" });
-    debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
+    if bank.dtype != x.dtype {
+        return Err(Error::DtypeUnsupported {
+            op: OP,
+            dtype: bank.dtype,
+        });
+    }
     let fan = selected(OP, x, routes, y)?;
     // Whole eights of inputs, each row on 16 bytes: eight a load.
     let entry = if x.width.is_multiple_of(8)
@@ -842,7 +847,7 @@ fn routed_point(
             return Ok("tile_fp8_qmv_routed_bfloat16_gs_128_b_8");
         }
         Some(format @ (BankFormat::Nvfp4 | BankFormat::Mxfp8 | BankFormat::TileFp8)) => {
-            return Err(refuse(
+            return Err(unstamped(
                 op,
                 format!(
                     "the bank is {format:?}{}{}, and `qmv.metal` instantiates its routed select \
@@ -869,6 +874,10 @@ fn routed_point(
         (true, 64, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_4"),
         (true, 64, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) => Ok("affine_qmv_routed_bfloat16_gs_64_b_4"),
+        (true, 32, 4) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_32_b_4"),
+        (true, 32, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_32_b_4"),
+        (true, 32, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_32_b_4"),
+        (true, 32, 4) => Ok("affine_qmv_routed_bfloat16_gs_32_b_4"),
         (true, 64, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_2"),
         (true, 64, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_2"),
@@ -887,11 +896,11 @@ fn routed_point(
         (false, MXFP4_BLOCK, 4) if biased => Ok("mxfp4_qmv_routed_bias_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) if slots => Ok("mxfp4_qmv_routed_slots_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) => Ok("mxfp4_qmv_routed_bfloat16_gs_32_b_4"),
-        (affine, group, bits) => Err(refuse(
+        (affine, group, bits) => Err(unstamped(
             op,
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \
-                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}}, \
+                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/{{32,64}}/4, affine/64/8, \
                  mxfp4/32/4, nvfp4/16/4, mxfp8/32/8 and block FP8 only",
                 if affine { "affine" } else { "symmetric" }
             ),
@@ -1134,7 +1143,8 @@ fn block_mpp_point(
 const NAX_COLUMNS: u32 = 64;
 
 /// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
-/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
+/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 32- or 64-wide groups, of an 8-bit one of
+/// 64-wide groups or of an MXFP4
 /// bank, of an NVFP4, an MXFP8 or a block FP8 one, either with or without an expert bias.
 fn nax_point(
     x: Tensor,
@@ -1148,8 +1158,7 @@ fn nax_point(
     let plane = u64::from(y.width) * u64::from(x.width);
     let whole = bank.ld == x.width || [plane, plane / 2].contains(&u64::from(bank.ld));
     let affine = bank.affine()
-        && bank.bits == 4
-        && bank.group == 64
+        && matches!((bank.bits, bank.group), (4, 32 | 64) | (8, 64))
         && bank.scales.dtype == Dtype::Bf16
         && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
     let block = matches!(
@@ -1415,6 +1424,8 @@ pub fn matmul_select_batched(
         let biased = bias.is_some();
         // `qmm_nax.metal`'s `FMT`.
         let format = match bank.format() {
+            Some(BankFormat::Affine) if bank.bits == 8 => 6,
+            Some(BankFormat::Affine) if bank.group == 32 => 5,
             Some(BankFormat::Affine) => 0,
             Some(BankFormat::Mxfp4) => 1,
             Some(BankFormat::Nvfp4) => 2,

@@ -953,6 +953,13 @@ impl Run<'_> {
                 v_head_dim,
                 q_latent,
             } => {
+                let held = self.tensor(*kv_b)?.dtype;
+                if held != poem_ir::Dtype::Bf16 {
+                    return Err(crate::kernels_metal::Error::DtypeUnsupported {
+                        op: "attn.mla_absorb_q",
+                        dtype: held,
+                    });
+                }
                 if self.try_attn_primitive(
                     "attn.mla_absorb_q",
                     vec![Some(*q_nope), Some(*kv_b)],
@@ -987,6 +994,13 @@ impl Run<'_> {
                 nope_dim,
                 o,
             } => {
+                let held = self.tensor(*kv_b)?.dtype;
+                if held != poem_ir::Dtype::Bf16 {
+                    return Err(crate::kernels_metal::Error::DtypeUnsupported {
+                        op: "attn.mla_absorb_out",
+                        dtype: held,
+                    });
+                }
                 if self.try_attn_primitive(
                     "attn.mla_absorb_out",
                     vec![Some(*latent), Some(*kv_b)],
@@ -1053,7 +1067,6 @@ impl Run<'_> {
                 }
             }
             // The per-head log-sum-exp a sink rescales by is landed for a selection alone.
-            // No kernel here: named at load too (`dispatch::unserved`).
             Attn::MlaPaged {
                 lse: Some(_),
                 selection: None,
@@ -1238,8 +1251,16 @@ impl Run<'_> {
                                 .to_string(),
                         });
                     }
-                    (RaggedMask::RelativeBias { table, max_len }, None) => {
+                    (
+                        RaggedMask::RelativeBias {
+                            table,
+                            max_len,
+                            gate,
+                        },
+                        None,
+                    ) => {
                         if manifest
+                            && gate.is_none()
                             && self.try_attn_primitive(
                                 "attn.ragged",
                                 vec![
@@ -1267,6 +1288,7 @@ impl Run<'_> {
                         attn::ragged::RaggedMask::RelativeBias {
                             table: self.tensor(*table)?,
                             max_len: *max_len,
+                            gate: gate.map(|gate| self.uncut(gate)).transpose()?,
                         }
                     }
                 };
@@ -1435,11 +1457,7 @@ impl Run<'_> {
                 ratio,
                 entries,
             } => {
-                let Some(state) = self.pool_state(*pages)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.pool_gather",
-                    });
-                };
+                let state = self.pool_state(*pages)?;
                 attn::pool::gather(
                     self.ctx(),
                     self.tensor(*boundary_pos)?,
@@ -1461,11 +1479,7 @@ impl Run<'_> {
                 head_dim,
                 ratio,
             } => {
-                let Some(state) = self.pool_state(*pages)? else {
-                    return Err(crate::kernels_metal::Error::Unsupported {
-                        op: "attn.pool_state_write",
-                    });
-                };
+                let state = self.pool_state(*pages)?;
                 attn::pool::state_write(
                     self.ctx(),
                     self.tensor(*kv)?,

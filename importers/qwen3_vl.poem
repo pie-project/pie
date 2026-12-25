@@ -6,7 +6,9 @@
 # path of its field in the model's state.
 
 load("../models/qwen3_vl.poem", "config")
+load("./lib/chat.poem", "UNTHINKING")
 load("./lib/codec.poem", "flattened", "kept", "land", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -202,6 +204,7 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.language_model.layers.0.self_attn.q_norm.weight") and has("model.visual.patch_embed.proj.weight"),
+            states = dict(computes(c.theta, c.eps), **{"chat_template": UNTHINKING}),
             extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
         ),
         # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
@@ -210,6 +213,7 @@ def checkpoints(b, s, m):
             "mlx",
             told = told,
             recognizes = lambda ckpt: has("language_model.model.layers.0.self_attn.q_norm.weight") and has("vision_tower.patch_embed.proj.weight"),
+            states = dict(computes(c.theta, c.eps), **{"chat_template": UNTHINKING}),
             extra = lambda b, s: read_mlx(b, s, c),
         ),
     ]

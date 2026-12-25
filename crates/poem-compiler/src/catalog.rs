@@ -271,6 +271,20 @@ impl Deployment {
                 .chain([None])
                 .collect(),
         };
+        // A weight whose object holds bare elements no weight computes in
+        // (`e4m3` codes, their scales another object) is laid out as no
+        // format this version reads.
+        if let Some((weight, stored)) = program
+            .artifact_precisions(formats, &[])
+            .into_iter()
+            .find(|(_, held)| poem::compute_dtype(held.dtype).is_none())
+        {
+            return Err(said(&format!(
+                "`{weight}` is stored as bare {} elements: this artifact lays its weights out \
+                 in a layout this version does not read. Import it again.",
+                word(stored.dtype)
+            )));
+        }
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
         let mut tried = Vec::new();
@@ -287,21 +301,17 @@ impl Deployment {
             };
             // A canonical artifact stores each weight under its own name,
             // through no join.
-            if let Err(why) = program.trace(name, platform, &nominal) {
-                tried.push(format!("{candidate:?}: {why:#}"));
-                continue;
-            }
-            // A weight stored at a format the platform (or, `unread`, the
-            // engine serving it) reads only widened lands at the model's own
-            // precision.
+            let traced = match program.trace(name, platform, &nominal) {
+                Ok(traced) => traced,
+                Err(why) => {
+                    tried.push(format!("{candidate:?}: {why:#}"));
+                    continue;
+                }
+            };
+            let tables: BTreeSet<&str> =
+                traced.gathered_tables().map(|p| p.name.as_str()).collect();
             let axes = |name: &str| src.tensor(name).map_or(0, |tensor| tensor.shape().len());
-            let read: BTreeMap<String, Dtype> = formats
-                .iter()
-                .filter(|(name, dtype)| {
-                    platform.reads_stored(**dtype, axes(name)) && !unread.contains(dtype)
-                })
-                .map(|(name, dtype)| (name.clone(), *dtype))
-                .collect();
+            let read = canonical_reads(formats, &tables, axes, platform, unread);
             let precisions = program.artifact_precisions(&read, &[]);
             let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
             let knobs = Knobs {
@@ -1404,4 +1414,101 @@ fn is_package(dir: &Path) -> bool {
                 .flatten()
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "poem"))
         })
+}
+
+/// The dtype each of a canonical artifact's objects (`formats`, each of
+/// `axes(name)` axes) is read as on `platform`, those it reads only widened
+/// left out, to land at the model's own precision: a format the platform,
+/// or (`unread`) the engine serving it, has no kernel for as stored, and a
+/// table (`tables`) at one its row gather does not read. A head tied to
+/// such a table lands widened with it.
+fn canonical_reads(
+    formats: &BTreeMap<String, Dtype>,
+    tables: &BTreeSet<&str>,
+    axes: impl Fn(&str) -> usize,
+    platform: Platform,
+    unread: &[Dtype],
+) -> BTreeMap<String, Dtype> {
+    formats
+        .iter()
+        .filter(|(_, dtype)| !unread.contains(dtype))
+        .filter_map(|(name, dtype)| {
+            let read = platform.reads_stored(*dtype, axes(name))?;
+            let gathered = !tables.contains(name.as_str()) || platform.gathers_stored(read);
+            gathered.then(|| (name.clone(), read))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod canonical_reads_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use poem::star::{Knobs, Program, Source};
+    use poem::{Dtype, Platform};
+
+    /// Qwen3 0.6B one layer deep, its table tied as its head.
+    fn program() -> Program {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let args = poem::Args::parse(["size=0p6b", "layers=1"]).expect("the arguments parse");
+        Program::open_with_args(&Source::dir(models), "qwen3.poem", &args).expect("qwen3 opens")
+    }
+
+    /// The dtype `weight` lands as when the artifact stores the table and a
+    /// projection as Q2_K blocks, everything else bf16.
+    fn landed(platform: Platform, weight: &str) -> Dtype {
+        let program = program();
+        let nominal = Knobs {
+            kv: Some(Dtype::Bf16),
+            weights: Some(Dtype::Bf16),
+            ..Knobs::default()
+        };
+        let traced = program.trace("probe", platform, &nominal).expect("traces");
+        let tables: BTreeSet<&str> = traced.gathered_tables().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            tables,
+            BTreeSet::from(["embed"]),
+            "the table the gather reads"
+        );
+        let formats: BTreeMap<String, Dtype> = traced
+            .params
+            .iter()
+            .map(|p| {
+                let q2k = p.name == "embed" || p.name == "layers.0.mlp.down";
+                (p.name.clone(), if q2k { Dtype::U2g16k } else { p.dtype })
+            })
+            .collect();
+        assert_eq!(
+            formats.get("layers.0.mlp.down"),
+            Some(&Dtype::U2g16k),
+            "{formats:?}"
+        );
+        let read = super::canonical_reads(&formats, &tables, |_| 2, platform, &[]);
+        let knobs = Knobs {
+            kv: Some(Dtype::Bf16),
+            precisions: program.artifact_precisions(&read, &[]),
+            ..Knobs::default()
+        };
+        let traced = program
+            .trace("probe", platform, &knobs)
+            .expect("traces as landed");
+        let param = traced.params.iter().find(|p| p.name == weight);
+        param
+            .unwrap_or_else(|| panic!("the trace holds `{weight}`"))
+            .dtype
+    }
+
+    /// On XLA, whose row gather decodes no K-quant block, a Q2_K table lands
+    /// at the model's precision, and the gather then reads it; a Q2_K
+    /// projection beside it stays stored. CUDA's gather reads the table as
+    /// stored.
+    #[test]
+    fn a_table_at_a_format_its_gather_does_not_read_lands_widened() {
+        assert_eq!(landed(Platform::Xla, "embed"), Dtype::Bf16);
+        assert!(Platform::Xla.gathers_stored(Dtype::Bf16));
+        assert_eq!(landed(Platform::Xla, "layers.0.mlp.down"), Dtype::U2g16k);
+        assert_eq!(landed(Platform::Cuda, "embed"), Dtype::U2g16k);
+        assert_eq!(landed(Platform::Cuda, "layers.0.mlp.down"), Dtype::U2g16k);
+    }
 }

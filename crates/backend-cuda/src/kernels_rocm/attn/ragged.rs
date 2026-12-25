@@ -30,9 +30,11 @@ pub enum RaggedMask {
         bits: Tensor,
         indptr: Tensor,
     },
+    /// `table[head, kv - q]`, times `gate[q row, head]` where one is stated.
     RelativeBias {
         table: Tensor,
         max_len: u32,
+        gate: Option<Tensor>,
     },
 }
 
@@ -51,6 +53,7 @@ struct Operands {
     mask_indptr: ArgValue<'static>,
     bias: ArgValue<'static>,
     max_len: u32,
+    gate: ArgValue<'static>,
 }
 
 impl Operands {
@@ -61,6 +64,7 @@ impl Operands {
             mask_indptr: ArgValue::ABSENT,
             bias: ArgValue::ABSENT,
             max_len: 0,
+            gate: ArgValue::ABSENT,
         }
     }
 }
@@ -176,7 +180,11 @@ pub fn ragged(
                 ..Operands::of(Arm::Custom)
             }
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
             let span = max_len
                 .checked_mul(2)
                 .and_then(|n| n.checked_sub(1))
@@ -197,9 +205,22 @@ pub fn ragged(
                     ),
                 ));
             }
+            if let Some(gate) = gate
+                && (gate.dtype != Dtype::F32 || gate.rows < q.rows || gate.width != num_q_heads)
+            {
+                return Err(refuse(
+                    OP,
+                    format!(
+                        "the relative bias' gate is {} x {} {:?}; the arm reads one f32 row of \
+                         {num_q_heads} heads for each of {} query rows",
+                        gate.rows, gate.width, gate.dtype, q.rows
+                    ),
+                ));
+            }
             Operands {
                 bias: table.arg(),
                 max_len,
+                gate: gate.map_or(ArgValue::ABSENT, |gate| gate.arg()),
                 ..Operands::of(Arm::Bias)
             }
         }
@@ -235,6 +256,7 @@ pub fn ragged(
             operands.mask_indptr,
             operands.bias,
             stated(OP, operands.max_len)?.arg(),
+            operands.gate,
         ],
     )
 }

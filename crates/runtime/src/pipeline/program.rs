@@ -142,6 +142,22 @@ pub enum RegisterError {
     },
 }
 
+impl RegisterError {
+    /// The refusal as text, led by [`crate::planner::NEVER_FITS`] where the
+    /// program is past what the device holds or runs in one submission: the
+    /// request's to shrink, whoever else is served.
+    #[must_use]
+    pub fn coded(&self) -> String {
+        match self {
+            RegisterError::ChannelsPastRoom { .. }
+            | RegisterError::Bind(
+                ValidateError::StagePastRoom { .. } | ValidateError::StagePastSubmit { .. },
+            ) => crate::planner::lead_code(crate::planner::NEVER_FITS, self.to_string()),
+            _ => self.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for RegisterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -724,6 +740,8 @@ mod budget_tests {
             "{refused}"
         );
         assert!(refused.to_string().contains("state room"), "{refused}");
+        // A client's 400: no wait makes room for it.
+        assert!(refused.coded().starts_with("[never_fits] "), "{refused}");
         assert_eq!(registry.inner.len(), 0, "a refused program is not held");
 
         let fits = registry

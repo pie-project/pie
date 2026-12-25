@@ -35,7 +35,8 @@ pub struct VoxelSeat {
     /// The voxel inputs the plan reads: each its own rectangle of `rows`
     /// rows, in the order of their ids.
     pub inputs: u64,
-    pub token_patch: Option<[u32; 3]>,
+    /// Whether a class reads a token grid: each clip then lays one.
+    pub token_grid: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -534,7 +535,7 @@ impl Laid {
             },
             stride: (seat.rows * seat.row_bytes).next_multiple_of(ALIGN),
             grid: take(seat.clips * 4 * 4),
-            token_grid: if seat.token_patch.is_some() {
+            token_grid: if seat.token_grid {
                 take(seat.clips * 4 * 4)
             } else {
                 0
@@ -1355,11 +1356,7 @@ impl<B: GpuApi> Inputs<B> {
                     (
                         "voxel token grid",
                         (staged.token_grid.len() / 4) as u64,
-                        if seat.token_patch.is_some() {
-                            seat.clips
-                        } else {
-                            0
-                        },
+                        if seat.token_grid { seat.clips } else { 0 },
                     ),
                     ("voxel clip slots", staged.slots.len() as u64, seat.clips),
                 ] {
@@ -1404,7 +1401,7 @@ impl<B: GpuApi> Inputs<B> {
                         4,
                         Dtype::I32,
                     ),
-                    token_grid: if seat.token_patch.is_some() {
+                    token_grid: if seat.token_grid {
                         Some(Tensor::new(
                             handles.bind(
                                 &self.store,

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 
 use crate::kernels_metal::Tensor;
@@ -8,11 +9,11 @@ use checkpoint::executor::{Execution, sink::TensorSink};
 use checkpoint::file::Metadata;
 use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve;
-use checkpoint::file::serve::Artifact;
+use checkpoint::file::serve::{Artifact, Reads};
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
-use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
-use checkpoint::types::{BackendKind, ScaleForm, TensorId};
+use checkpoint::plan::{StorageTarget, compile_streaming};
+use checkpoint::types::{BackendKind, ScaleForm};
 use poem_ir::{Dtype, Trace};
 
 use crate::device::{Buffer, Context, Handles};
@@ -61,6 +62,9 @@ pub struct Weights {
     /// mapping and each one's offset in it, so a pool slot is filled from
     /// the file without touching the mapping's pages.
     filed: BTreeMap<usize, (std::sync::Arc<Mapping>, u64, u64)>,
+    /// The file `filed` is read from, until its weights are checked against
+    /// its digests ([`Weights::check_filed`]).
+    unchecked: Option<Artifact>,
     /// Of `filed`, the tensor-parallel rank's shares of planes the file
     /// stores whole that lie in no one run of it: each is read only into
     /// the weight cache's slots, an entry's runs at a time
@@ -150,13 +154,8 @@ impl Weights {
         let landing = compile_streaming(&metadata, contract, target.clone())?;
 
         let places = places(trace)?;
-        let index: BTreeMap<&str, usize> = trace
-            .params
-            .iter()
-            .enumerate()
-            .map(|(at, param)| (param.name.as_str(), at))
-            .collect();
-        let pairings = pairings(trace, &landing, &index)?;
+        let index = index_of(trace);
+        let pairings = pairings(trace, &index)?;
         // A warm load keeps each streamable weight out of the mapped
         // windows, read out of the serving file through a window of its own
         // that only a miss opens: a held set seats it in the pool, a
@@ -237,55 +236,20 @@ impl Weights {
             .run()?;
         let landed = sink.landed;
 
-        let mut weight_table = Vec::with_capacity(places.len());
-        for (at, place) in places.iter().enumerate() {
-            if !landed[at] {
-                return Err(Fault::Param {
-                    name: trace.params[at].name.clone(),
-                    why: "is a plan param the load contract never published",
-                });
-            }
-            let dense = |index: usize| -> Result<Tensor> {
-                let place = &places[index];
-                let handle = match hosted.get(&index) {
-                    Some(own) => handles.bind(own, 0, place.bytes)?,
-                    None => store.bind(handles, place.offset, place.bytes)?,
-                };
-                Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
-            };
-            weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
-                Some(pairing) => WeightRow::Planes(crate::kernels_metal::Bank {
-                    mpp_codes: None,
-                    gains: pairing.gains.map(dense).transpose()?,
-                    codes: dense(at)?,
-                    scales: dense(pairing.scales)?,
-                    biases: pairing.biases.map(dense).transpose()?,
-                    group: pairing.group,
-                    bits: pairing.bits,
-                    ld: place.width,
-                }),
-                // PTQ1_0 is a single-inline-plane ternary codec (its fp16 scale
-                // lives inside each 28-byte block), so it pairs with no separate
-                // `.scales`/`.biases` plane — but it must still resolve as a
-                // quantized BANK, or the matmul dispatch reads its ternary bytes as
-                // bf16. The decode-in-dot kernel keys off `codes.dtype == Ptq1_0`
-                // and never touches `scales`/`group`/`bits`, so the codes plane
-                // doubles as the (unused) scales placeholder.
-                None if place.dtype == Dtype::Ptq1_0 => {
-                    WeightRow::Planes(crate::kernels_metal::Bank {
-                        codes: dense(at)?,
-                        scales: dense(at)?,
-                        biases: None,
-                        group: 128,
-                        bits: 2,
-                        mpp_codes: None,
-                        gains: None,
-                        ld: place.width,
-                    })
-                }
-                None => WeightRow::Dense(dense(at)?),
-            }));
+        if let Some(at) = landed.iter().position(|landed| !landed) {
+            return Err(Fault::Param {
+                name: trace.params[at].name.clone(),
+                why: "is a plan param the load contract never published",
+            });
         }
+        let weight_table = table_rows(trace, &pairings, |index: usize| -> Result<Tensor> {
+            let place = &places[index];
+            let handle = match hosted.get(&index) {
+                Some(own) => handles.bind(own, 0, place.bytes)?,
+                None => store.bind(handles, place.offset, place.bytes)?,
+            };
+            Ok(Tensor::new(handle, place.rows, place.width, place.dtype))
+        })?;
         Ok(Weights {
             partition: (rank, world),
             store,
@@ -297,6 +261,7 @@ impl Weights {
             decoded: Vec::new(),
             hosted,
             filed: BTreeMap::new(),
+            unchecked: None,
             shares: BTreeMap::new(),
             pieces: BTreeMap::new(),
             window_ceiling: None,
@@ -623,6 +588,28 @@ impl Weights {
             .collect()
     }
 
+    /// Checks the weights kept apart against the serving file's digests, but
+    /// for the `streamed` ones, which are read as fires miss them: a load
+    /// does not read those.
+    pub fn check_filed(&mut self, streamed: &std::collections::BTreeSet<usize>) -> Result<()> {
+        let Some(artifact) = self.unchecked.take() else {
+            return Ok(());
+        };
+        let mut reads = Vec::new();
+        for (param, &(_, offset, bytes)) in &self.filed {
+            if streamed.contains(param) {
+                continue;
+            }
+            match self.shares.get(param) {
+                Some(share) => {
+                    reads.extend((share.spans()).map(|(at, len)| offset + at..offset + at + len));
+                }
+                None => reads.push(offset..offset + bytes),
+            }
+        }
+        check(&artifact, reads, streamed.len())
+    }
+
     /// Opens the window of every weight kept apart that `claimed` (the
     /// weight cache's params) does not take: such a weight is read whole,
     /// in place, and the load says which. A weight kept apart that neither
@@ -744,6 +731,7 @@ impl Weights {
         handles: &Handles,
         trace: &Trace,
     ) -> Result<()> {
+        relabelled_convs(trace)?;
         for (at, param) in trace.params.iter().enumerate() {
             let poem_ir::ParamLayout::ConvTapsMajor { c_in, taps } = param.layout else {
                 continue;
@@ -754,12 +742,6 @@ impl Weights {
                     why: "is a convolution weight that did not land as one dense plane",
                 });
             };
-            if plane.dtype != Dtype::Bf16 {
-                return Err(Fault::Param {
-                    name: param.name.clone(),
-                    why: "is a convolution weight this plane relabels only in bf16",
-                });
-            }
             let pitch = (c_in as usize).saturating_mul(taps as usize);
             if pitch == 0 || plane.width as usize != pitch {
                 return Err(Fault::Param {
@@ -787,7 +769,7 @@ impl Weights {
                 handle,
                 plane.rows,
                 plane.width,
-                Dtype::Bf16,
+                plane.dtype,
             )));
             self.decoded.push(("relabelled conv weights", buffer));
         }
@@ -868,22 +850,12 @@ impl Weights {
     ) -> Result<()> {
         let started = std::time::Instant::now();
         let mut decoded_bytes = 0u64;
-        let mut wanted = crate::decoded::absorbed_weights(trace);
-        wanted.extend(crate::decoded::lane_axis_weights(trace));
-        for at in wanted {
+        for at in decoded_at_load(trace) {
             let Some(Some(WeightRow::Planes(bank))) = self.table.0.get(at).copied() else {
                 continue;
             };
             let param = &trace.params[at];
-            let (n, k) = match param.shape.as_slice() {
-                [n, k] => (*n as usize, *k as usize),
-                _ => {
-                    return Err(Fault::Param {
-                        name: param.name.clone(),
-                        why: "is not a two-axis plane, the only shape decoded at load",
-                    });
-                }
-            };
+            let (n, k) = decodable(param, &bank)?;
             let bits = bank.bits as usize;
             let group = bank.group as usize;
             let codes = handles.read(bank.codes.buf, (n * k * bits / 8) as u64)?;
@@ -993,117 +965,95 @@ struct Pairing {
     bits: u32,
 }
 
+/// The planes each quantized weight of `trace` is read by, at the point its
+/// dtype states: its scales' and zero points' params, by its name.
 fn pairings<'a>(
     trace: &'a Trace,
-    landing: &'a LoadPlan,
     index: &BTreeMap<&str, usize>,
 ) -> Result<BTreeMap<&'a str, Pairing>> {
-    let named: BTreeMap<u32, &str> = landing
-        .tensors
-        .iter()
-        .map(|decl| (decl.id.0, decl.name.as_str()))
-        .collect();
     let mut out = BTreeMap::new();
-    for attachment in &landing.attachments {
-        let Some(of) = named.get(&attachment.tensor.0) else {
-            continue;
-        };
-        if !index.contains_key(of) {
+    for param in &trace.params {
+        if !matches!(
+            param.dtype,
+            Dtype::Mxfp4
+                | Dtype::Nvfp4
+                | Dtype::E4m3tensor
+                | Dtype::U4g64
+                | Dtype::U8g64
+                | Dtype::U8g32
+                | Dtype::U4g32
+                | Dtype::I4g32
+                | Dtype::I8g32
+                | Dtype::U2g32
+                | Dtype::U2g64
+                | Dtype::U2g128
+        ) {
             continue;
         }
-        let name = of;
-        let row = |id: TensorId, what: &'static str| -> Result<usize> {
-            named
-                .get(&id.0)
-                .and_then(|plane| index.get(plane))
-                .copied()
-                .ok_or_else(|| Fault::Param {
-                    name: (*name).to_string(),
-                    why: what,
-                })
+        let refused = |why: &'static str| Fault::Param {
+            name: param.name.clone(),
+            why,
         };
-        let bits = match attachment.scale_form {
-            ScaleForm::RawE8M0 | ScaleForm::E4m3TensorScaled => 4,
-            ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
-                Some((_, bits)) => bits,
-                None => {
-                    return Err(Fault::Param {
-                        name: (*name).to_string(),
-                        why: "carries affine scale factors and no quantized encoding for \
-                              them to be factors OF; the point a kernel is selected at is \
-                              the tensor's own `QuantSpec`, and this one has none",
-                    });
-                }
-            },
+        let row = |suffix: &str, why: &'static str| -> Result<usize> {
+            (index
+                .get(format!("{}{suffix}", param.name).as_str())
+                .copied())
+            .ok_or_else(|| refused(why))
+        };
+        let point = poem::import::scaling(&poem::Weight::of_plane(param));
+        let (biases, gains) = match point.form {
+            ScaleForm::RawE8M0 => (None, None),
+            ScaleForm::Bf16AffineFactors => {
+                let biases = row(
+                    poem_ir::BIASES,
+                    "is an affine bank whose zero points this plan does not publish as a \
+                     param of their own",
+                )?;
+                (Some(biases), None)
+            }
+            // An NVFP4 bank's second companion is its tensor scales, not zero
+            // points.
+            ScaleForm::E4m3TensorScaled => {
+                let gains = row(
+                    poem_ir::GLOBAL_SCALES,
+                    "is an NVFP4 bank whose tensor scales this plan does not publish as a \
+                     param of their own",
+                )?;
+                (None, Some(gains))
+            }
             ScaleForm::F32Factors => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "wants its scales expanded to f32 factors, and every quantized \
-                          point this shell stamps reads them in the width they are stored",
-                });
+                return Err(refused(
+                    "wants its scales expanded to f32 factors, and every quantized \
+                     point this shell stamps reads them in the width they are stored",
+                ));
             }
             ScaleForm::F32Tensor => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an e4m3 table under one f32 scale, and no point this shell \
-                          stamps reads one; it serves on cuda",
-                });
+                return Err(refused(
+                    "is an e4m3 table under one f32 scale, and no point this shell \
+                     stamps reads one; it serves on cuda",
+                ));
             }
             ScaleForm::F16Gains => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
-                          and no point this shell stamps reads one; it serves on cuda, rocm \
-                          and the host",
-                });
+                return Err(refused(
+                    "is an i4g32 or i8g32 bank (offset-binary codes under f16 gains), \
+                     and no point this shell stamps reads one; it serves on cuda, rocm \
+                     and the host",
+                ));
             }
         };
-        // An NVFP4 bank's second companion is its tensor scales, not zero
-        // points.
-        let gains = match (attachment.scale_form, attachment.zero_point_tensor) {
-            (ScaleForm::E4m3TensorScaled, Some(id)) => Some(row(
-                id,
-                "is an NVFP4 bank whose tensor scales this plan does not publish as a \
-                 param of their own",
-            )?),
-            (ScaleForm::E4m3TensorScaled, None) => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank whose attachment names no tensor scales; its e4m3 \
-                          scales are half of each weight",
-                });
-            }
-            _ => None,
-        };
-        let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
-            (ScaleForm::E4m3TensorScaled, _) => None,
-            (_, Some(id)) => Some(row(
-                id,
-                "is an affine bank whose zero points this plan does not publish as a \
-                 param of their own",
-            )?),
-            (ScaleForm::Bf16AffineFactors, None) => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an affine bank whose scales are half of its dequantization, \
-                          and this plan names no zero points for the other half; a \
-                          contract states them with `TensorContract::offsetting`",
-                });
-            }
-            (_, None) => None,
-        };
+        let scales = row(
+            poem_ir::SCALES,
+            "is a quantized weight whose scales this plan does not publish as a \
+             param of their own",
+        )?;
         out.insert(
-            *name,
+            param.name.as_str(),
             Pairing {
-                scales: row(
-                    attachment.scale_tensor,
-                    "is a quantized weight whose scales this plan does not publish as a \
-                     param of their own",
-                )?,
+                scales,
                 biases,
                 gains,
-                group: attachment.group_size,
-                bits,
+                group: point.group_size,
+                bits: u32::try_from(param.dtype.bits()).unwrap_or(0),
             },
         );
     }
@@ -1111,47 +1061,157 @@ fn pairings<'a>(
     Ok(out)
 }
 
-/// The routed e4m3 banks of `trace` (three axes or more), which a bank stated
-/// plane by plane pairs by the codes' scales name (no load attachment names
-/// them): codes `[.., n, k]` beside e8m0 exponents `[.., n, k / block]`
-/// (MXFP8), or beside f32 factors `[.., n / 128, k / 128]` (block FP8).
+/// The rows `trace`'s params are read by, a quantized one's planes as
+/// `pairings` pairs them, each plane bound by `row`.
+fn table_rows<E>(
+    trace: &Trace,
+    pairings: &BTreeMap<&str, Pairing>,
+    row: impl Fn(usize) -> std::result::Result<Tensor, E>,
+) -> std::result::Result<Vec<Option<WeightRow>>, E> {
+    (trace.params.iter().enumerate())
+        .map(|(at, param)| {
+            let codes = row(at)?;
+            Ok(Some(match pairings.get(param.name.as_str()) {
+                Some(pairing) => WeightRow::Planes(crate::kernels_metal::Bank {
+                    mpp_codes: None,
+                    gains: pairing.gains.map(&row).transpose()?,
+                    ld: codes.width,
+                    codes,
+                    scales: row(pairing.scales)?,
+                    biases: pairing.biases.map(&row).transpose()?,
+                    group: pairing.group,
+                    bits: pairing.bits,
+                }),
+                // PTQ1_0 is a single-inline-plane ternary codec (its fp16 scale
+                // lives inside each 28-byte block), so it pairs with no separate
+                // `.scales`/`.biases` plane — but it must still resolve as a
+                // quantized BANK, or the matmul dispatch reads its ternary bytes as
+                // bf16. The decode-in-dot kernel keys off `codes.dtype == Ptq1_0`
+                // and never touches `scales`/`group`/`bits`, so the codes plane
+                // doubles as the (unused) scales placeholder.
+                None if param.dtype == Dtype::Ptq1_0 => {
+                    WeightRow::Planes(crate::kernels_metal::Bank {
+                        ld: codes.width,
+                        codes,
+                        scales: codes,
+                        biases: None,
+                        group: 128,
+                        bits: 2,
+                        mpp_codes: None,
+                        gains: None,
+                    })
+                }
+                None => WeightRow::Dense(codes),
+            }))
+        })
+        .collect()
+}
+
+/// `trace`'s weights as a load would read them, bound to nothing: each
+/// plane at its rows, columns and element.
+///
+/// # Errors
+///
+/// A weight stored in a form no kernel here reads, by its name.
+pub(crate) fn unbound(trace: &Trace) -> Result<WeightTable> {
+    readable_plane_orders(trace)?;
+    relabelled_convs(trace)?;
+    let pairings = pairings(trace, &index_of(trace))?;
+    let places = places(trace)?;
+    let row = |at: usize| -> Result<Tensor> {
+        let place = &places[at];
+        let nil = crate::device::handles::NIL;
+        Ok(Tensor::new(nil, place.rows, place.width, place.dtype))
+    };
+    let mut rows = table_rows(trace, &pairings, row)?;
+    for at in decoded_at_load(trace) {
+        if let Some(Some(WeightRow::Planes(bank))) = rows.get(at).copied() {
+            let (n, k) = decodable(&trace.params[at], &bank)?;
+            let [n, k] = [n, k].map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+            let nil = crate::device::handles::NIL;
+            rows[at] = Some(WeightRow::Dense(Tensor::new(nil, n, k, Dtype::Bf16)));
+        }
+    }
+    let mut adapters = vec![None; trace.banks.len()];
+    for bank in banks(trace, &places).values() {
+        let [rows, cols] = [bank.rows, bank.cols].map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let nil = crate::device::handles::NIL;
+        adapters[bank.bank_idx] = Some(Tensor::new(nil, rows, cols, bank.dtype));
+    }
+    Ok(WeightTable(rows, Vec::new(), adapters))
+}
+
+/// The params a load decodes to bf16 where they are quantized.
+fn decoded_at_load(trace: &Trace) -> std::collections::BTreeSet<usize> {
+    let mut wanted = crate::decoded::absorbed_weights(trace);
+    wanted.extend(crate::decoded::lane_axis_weights(trace));
+    wanted
+}
+
+/// The rows and columns of `param`, a quantized weight the load decodes to
+/// bf16: a two-axis affine bank, the only form `decode_affine` reads.
+fn decodable(param: &poem_ir::Param, bank: &crate::kernels_metal::Bank) -> Result<(usize, usize)> {
+    let refused = |why: &'static str| Fault::Param {
+        name: param.name.clone(),
+        why,
+    };
+    let [n, k] = param.shape[..] else {
+        return Err(refused(
+            "is not a two-axis plane, the only shape decoded at load",
+        ));
+    };
+    if bank.biases.is_none() {
+        return Err(refused(
+            "is read by a kernel that takes it in bf16, and only an affine bank is decoded at load",
+        ));
+    }
+    Ok((n as usize, k as usize))
+}
+
+/// Each param's place in `trace`, by its name.
+fn index_of(trace: &Trace) -> BTreeMap<&str, usize> {
+    (trace.params.iter().enumerate())
+        .map(|(at, param)| (param.name.as_str(), at))
+        .collect()
+}
+
+/// The routed e4m3 banks of `trace`, which a bank stated plane by plane pairs
+/// by the codes' scales name (no load attachment names them).
 fn e4m3_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a str, Pairing)> {
     trace
         .params
         .iter()
-        .filter(|param| param.dtype == Dtype::E4m3 && param.shape.len() >= 3)
         .filter_map(|param| {
             let scales = *index.get(format!("{}{}", param.name, poem_ir::SCALES).as_str())?;
-            let exponents = &trace.params[scales];
-            let (&k, lead) = param.shape.split_last()?;
-            let (&blocks, exponent_lead) = exponents.shape.split_last()?;
-            let group = k.checked_div(blocks)?;
-            let tiled = || {
-                let (Some((&n, over)), Some((&rows, scales_over))) =
-                    (lead.split_last(), exponent_lead.split_last())
-                else {
-                    return false;
-                };
-                group == 128 && rows == n.div_ceil(128) && over == scales_over
-            };
-            let paired = match exponents.dtype {
-                Dtype::E8m0 => lead == exponent_lead,
-                Dtype::F32 => tiled(),
-                _ => false,
-            };
-            (paired && group * blocks == k).then_some(())?;
+            let group = poem_exec::metal::e4m3_group(param, &trace.params[scales])?;
             Some((
                 param.name.as_str(),
                 Pairing {
                     scales,
                     biases: None,
                     gains: None,
-                    group: u32::try_from(group).ok()?,
+                    group,
                     bits: 8,
                 },
             ))
         })
         .collect()
+}
+
+/// Refuses a convolution weight [`Weights::relabel_conv_weights`] does not
+/// lay taps first: one of no 16-bit element.
+fn relabelled_convs(trace: &Trace) -> Result<()> {
+    let relabelled = |param: &&poem_ir::Param| {
+        matches!(param.layout, poem_ir::ParamLayout::ConvTapsMajor { .. })
+            && !matches!(param.dtype, Dtype::Bf16 | Dtype::F16)
+    };
+    match trace.params.iter().find(relabelled) {
+        None => Ok(()),
+        Some(param) => Err(Fault::Param {
+            name: param.name.clone(),
+            why: "is a convolution weight this plane relabels only in bf16 or f16",
+        }),
+    }
 }
 
 pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
@@ -1201,7 +1261,7 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
                     rows.saturating_mul(width).div_ceil(4)
                 }
-                Dtype::U8g64 => rows.saturating_mul(width),
+                Dtype::U8g64 | Dtype::U8g32 => rows.saturating_mul(width),
                 // PTQ1_0 is block-interleaved: each 128-weight row-segment is a
                 // 28-byte block (`qs[24]` + `qh[2]` + inline fp16 scale), so a
                 // K-wide row is `ceil(K/128) * 28` bytes across a single plane.
@@ -1502,7 +1562,6 @@ fn warm(
     let mut objects: Vec<&str> = Vec::with_capacity(places.len());
     let mut landed: Vec<TensorContract> = Vec::new();
     let mut store_bytes = 0u64;
-    let mut residue_bytes = 0u64;
     // Each plane read out of the file, where the artifact stores it whole:
     // its offset and its stored bytes, which a probe compares with the ones
     // the container publishes.
@@ -1515,7 +1574,6 @@ fn warm(
     // run by run ([`Shared::Filled`]): each one's share and the bytes of
     // the stored plane it lies in.
     let mut shares: BTreeMap<usize, (Share, u64)> = BTreeMap::new();
-    let mut stored = 0u64;
     for (index, param) in trace.params.iter().enumerate() {
         let place = &places[index];
         // A plane the contract derives or re-encodes lands through it: only
@@ -1553,7 +1611,6 @@ fn warm(
             seats.push(Seat::Store(store_bytes));
             objects.push(param.name.as_str());
             store_bytes += place.reserved;
-            residue_bytes += place.full;
             continue;
         };
         let (object, (offset, length, shape)) = object;
@@ -1608,7 +1665,6 @@ fn warm(
             .into());
         }
         from_file[index] = Some((offset, length));
-        stored += place.full;
         objects.push(object);
         let offset = match share {
             None => offset,
@@ -1633,18 +1689,6 @@ fn warm(
         }
         covers.push((param.name.as_str(), offset, place.full));
         seats.push(Seat::Artifact(offset));
-    }
-
-    if residue_bytes.saturating_mul(16) > stored {
-        return Err(Some(format!(
-            "{} of its {} plane(s) are ones this load computes rather than reads — {} \
-             bytes against {stored} stored, which is not a warm load with a residue but \
-             a cold load with a mapping",
-            landed.len(),
-            places.len(),
-            residue_bytes,
-        ))
-        .into());
     }
 
     let map = Mapping::of(path).map_err(|why| Some(why.to_string()))?;
@@ -1688,6 +1732,18 @@ fn warm(
             .into());
         }
     }
+
+    // The planes read where they lie, or gathered from there, are checked
+    // against the file's digests; the landed ones, as they are read; one
+    // kept apart, once the load knows whether it reads it
+    // (`Weights::check_filed`).
+    let mut reads: Vec<Range<u64>> = covers.iter().map(|&(_, at, len)| at..at + len).collect();
+    reads.extend(
+        gathered
+            .iter()
+            .flat_map(|(_, runs)| runs)
+            .map(|&(at, len)| at..at + len),
+    );
 
     let spans: Vec<(u64, u64)> = places
         .iter()
@@ -1765,10 +1821,12 @@ fn warm(
             .streaming()
             .sink(&mut sink)
             .run()
-            .map_err(|why| {
-                Some(format!(
+            .map_err(|why| match why {
+                // A file that is not what it states reads no better whole.
+                LoadError::Checkpoint(_) => Unwarmed::Refused(Fault::Load(why)),
+                why => Unwarmed::Cold(Some(format!(
                     "the plane(s) it does not store do not land ({why})"
-                ))
+                ))),
             })?;
         if sink.landed != only.tensors.len() {
             return Err(Some(format!(
@@ -1810,9 +1868,16 @@ fn warm(
     // residency set now, so the system wires their pages at load rather
     // than the IOGPU mapping thread faulting them in under a fire.
     let window_bytes: u64 = files.iter().map(Buffer::bytes).sum();
-    let held = device
-        .hold_resident(files.iter().map(Buffer::slab), true)
-        .map_err(|why| Some(why.to_string()))?;
+    // Checked while the residency set reads the same bytes in.
+    let (checked, held) = std::thread::scope(|scope| {
+        let checking = scope.spawn(|| check(&artifact, reads, 0));
+        let held = device.hold_resident(files.iter().map(Buffer::slab), true);
+        (checking.join(), held)
+    });
+    checked
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .map_err(Unwarmed::Refused)?;
+    let held = held.map_err(|why| Some(why.to_string()))?;
     tracing::info!(
         windows = files.len(),
         bytes = window_bytes,
@@ -1878,47 +1943,7 @@ fn warm(
     let rows: Vec<Tensor> = (0..trace.params.len())
         .map(row)
         .collect::<std::result::Result<_, _>>()?;
-    let row = |index: usize| -> std::result::Result<Tensor, Option<String>> { Ok(rows[index]) };
-    let mut table = Vec::with_capacity(places.len());
-    for (index, param) in trace.params.iter().enumerate() {
-        let entry = match pairings.get(param.name.as_str()) {
-            Some(pairing) => {
-                let codes = row(index)?;
-                WeightRow::Planes(crate::kernels_metal::Bank {
-                    mpp_codes: None,
-                    gains: pairing.gains.map(row).transpose()?,
-                    ld: codes.width,
-                    codes,
-                    scales: row(pairing.scales)?,
-                    biases: pairing.biases.map(row).transpose()?,
-                    group: pairing.group,
-                    bits: pairing.bits,
-                })
-            }
-            // PTQ1_0 is a single-inline-plane ternary codec: the fp16 scale lives
-            // INSIDE each 28-byte block, so it pairs with no `.scales`/`.biases`
-            // plane. It must still resolve as a quantized BANK (not a dense plane),
-            // or the matmul dispatch mistakes the ternary bytes for bf16 and reads
-            // garbage. The decode-in-dot kernel keys off `codes.dtype == Ptq1_0`
-            // and never touches `scales`/`group`/`bits`, so the codes plane doubles
-            // as the (unused) scales placeholder.
-            None if param.dtype == Dtype::Ptq1_0 => {
-                let codes = row(index)?;
-                WeightRow::Planes(crate::kernels_metal::Bank {
-                    ld: codes.width,
-                    codes,
-                    scales: row(index)?,
-                    biases: None,
-                    group: 128,
-                    bits: 2,
-                    mpp_codes: None,
-                    gains: None,
-                })
-            }
-            None => WeightRow::Dense(row(index)?),
-        };
-        table.push(Some(entry));
-    }
+    let table = table_rows(trace, pairings, |at| Ok::<_, Unwarmed>(rows[at]))?;
     Ok(Weights {
         partition,
         store,
@@ -1929,6 +1954,7 @@ fn warm(
         zero_plane: 0,
         decoded: Vec::new(),
         hosted,
+        unchecked: (!filed.is_empty()).then_some(artifact),
         filed,
         shares: shares
             .into_iter()
@@ -1938,6 +1964,24 @@ fn warm(
         window_ceiling: None,
         places: Vec::new(),
     })
+}
+
+/// Checks the file's blocks that `reads` takes whole against the digests it
+/// states, and says how much of what the load reads goes unchecked: the
+/// blocks a cut takes in part, and the `streamed` weights.
+fn check(artifact: &Artifact, reads: Vec<Range<u64>>, streamed: usize) -> Result<()> {
+    let started = std::time::Instant::now();
+    let bytes: u64 = reads.iter().map(|run| run.end - run.start).sum();
+    let parts = artifact.verify_reads(&Reads::of(reads))?;
+    tracing::info!(
+        bytes,
+        ms = started.elapsed().as_millis() as u64,
+        unchecked_blocks = parts,
+        unchecked_weights = streamed,
+        "backend-metal: the weights read where they lie in the file match its digests; \
+         blocks a cut reads in part and weights streamed later are not checked"
+    );
+    Ok(())
 }
 
 fn residue_of(contract: &ModelContract, name: &str) -> Option<TensorContract> {

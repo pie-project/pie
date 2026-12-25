@@ -31,7 +31,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -44,7 +44,10 @@ async fn serve(
 - `embed`: `/v1/embeddings` (texts, and pictures for a model that reads them)
   and `/v1/rerank` (a reranker's, as its meta's `rerank` pairs and scores)
 - `latent`: `/v1/images/generations` (diffusion models) and
-  `/v1/images/edits` (its pictures read in the model's `reference` stream),
+  `/v1/images/edits` (its pictures read in the model's `reference` stream;
+  for a one-step restorer, a super-resolution model, its one picture drawn
+  larger, at a `size` of the picture's sides times a factor the model
+  states, its prompt not read),
   `/v1/audio/generations` for one whose latent decodes to audio, and
   `/v1/videos/generations` for one whose latent is a clip
 - `florence`: Florence-2 tasks over the chat API
@@ -52,13 +55,94 @@ async fn serve(
 - `asr`: `/v1/audio/transcriptions`, `/v1/audio/translations`
   (a transcript kept short of its audio, a pass stopping at the most tokens
   the model writes, says `x-transcript-cut: start=Ss length=Ss tokens=N` for
-  each such piece, and a streamed one ends with a `transcript_cut` error event)
+  each such piece, and a streamed one ends with a `transcript_cut` error event;
+  `timestamp_granularities[]=word` for a model that times words, and the form
+  field `transcript_mode` for one that writes a transcript more than one way,
+  such as `verbatim` and `clean`)
 - `tts`: `/v1/audio/speech`
   (speech that reaches the most frames a request may speak, short of its
   end, is cut: an answer sent whole says `x-speech-cut: max_frames=N`, and a
   streamed one ends without a mark but in the worker's log)
+- `realtime`: `/v1/realtime`, a live spoken conversation over a WebSocket in
+  OpenAI's realtime events, for a model that listens while it speaks, or one
+  that hears whose turn it is beside a chat model and a voice
 
 Each crate's docs list its `args`.
+
+## A request that streams
+
+A request's `body` comes whole (`req.json().await`, `req.body.whole().await`)
+or as its client sends it (`req.body.next().await`). A WebSocket is a request
+too: `req.websocket` says so, and a response opened with status 101 accepts
+it. What a side has not read holds the other back, 4 MiB at each hop; a
+request that passes nothing either way for 300 s is ended.
+
+## A live conversation
+
+`realtime` serves a model whose meta says how it converses.
+
+### One model that listens while it speaks (`meta.duplex`)
+
+The client streams 16-bit mono at the model's rate and gets the same back:
+
+```toml
+[routes."/v1/realtime"]
+driver = "realtime.wasm"
+args = { instructions = "You are Ann.", references = { ann = { audio = "<base64 WAV>" } } }
+```
+
+- The model decides when to speak and stops when it is spoken over, so a
+  client neither commits audio nor cancels a response; those events, tools,
+  text input and transcripts of the user are refused by name.
+- `instructions` and `voice` are read as the conversation begins: at the first
+  audio, or at a `response.create`, which has the model speak first.
+- A model whose meta states `period_ms` is served on time beside other
+  requests: a prompt that shares the card with any goes in pieces the load
+  timed to a sixth of the period (alone, it goes as wide as ever).
+- Ours, not the release's: a response opens at the first frame with text and
+  closes after `quiet_frames` (8) silent ones, and the silence between two is
+  not sent; a session more than `max_lag_ms` (2000) behind its audio ends with
+  the error `behind`, and makes up less by leaving out silent frames of a reply.
+
+### A turn detector, a chat model and a voice (`meta.turns`)
+
+The driver runs on the worker of the detector, and asks the other two by
+their OpenAI routes, wherever they are served:
+
+```toml
+[routes."/v1/realtime"]
+driver = "realtime.wasm"
+
+[routes."/v1/realtime".args]
+instructions = "You answer the phone of a bakery."
+default_voice = "ann"
+chat = { url = "http://10.0.0.2:8000/v1/chat/completions", body = { model = "default", temperature = 0.6 } }
+speech = { url = "http://10.0.0.3:8000/v1/audio/speech", rate = 24000 }
+```
+
+- `chat` streams, and hears the user's turns as `input_audio` parts, WAV at
+  the client's rate; `speech` answers 16-bit mono at its `rate`. `body` is
+  what their requests carry besides, `headers` a key.
+- The client's audio is 16-bit mono at `rate` (24000), or a telephone's
+  (`audio/pcmu`, `audio/pcma`, 8 kHz), each way as the session states before
+  the first of it. It has to keep coming, silence included: it is the
+  conversation's clock. One that sends faster than time goes is held back.
+- A user who seems to be done has a reply drafted; it is played at the turn's
+  end, or thrown away where they go on. One who takes the floor stops the
+  assistant, and the history keeps the words they heard: by the clock, or by
+  the client's `conversation.item.truncate`.
+- A reply's audio goes out as it falls due, each event with the audio it
+  belongs to. Tools work as OpenAI's do; once every result is in the turn goes
+  on, with or without a `response.create`.
+- Each request carries the conversation, the user's audio with it. Past what
+  the chat model takes (its context), or 56 MiB (a quarter of an hour of the
+  user's own speech at 24 kHz, three times that over a telephone), the oldest
+  turns are forgotten, a fifth of it at a time; the log says how many. One turn
+  too long by itself goes unanswered, with an error.
+- A detector that is late tells the turns late and ends nothing, unless the
+  route states a `max_lag_ms`.
+- Refused by name: turns the client ends itself, transcripts of the user,
+  answers in text alone.
 
 ## Routes by model
 
@@ -86,9 +170,10 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke.wasm"` | |
 | `ergo` | `driver = "ergo.wasm"` | |
 | `ernie5` | `driver = "invoke.wasm"` | |
-| `falcon` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `falcon` | `driver = "turns.wasm"` | |
 | `falcon(size=7b_instruct)` | `driver = "turns.wasm"` | |
 | `fish_drama3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `fishaudio/drama-3` with its `codec.pth` written as `codec.safetensors` beside the shards, without which it does not speak; `voice` is a speaker, `0` to `15`, and `input` may turn to another by its tag (`<\|speaker:3\|>`), where a sampled turn can hold a pause of many seconds, as the release's own does; long `input` is spoken in one go, to at most 2048 frames (95 s), where the release speaks it in chunks, and what is cut there says so; no voice is cloned from a clip. [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE): check its terms before serving |
+| `fish_realtime(size=mini_thinker)` | `driver = "chatml.wasm"` | hears a user's `input_audio` (base64 WAV) and `audio_url` parts beside its text; the clips of earlier turns are kept and not heard again, but for the latest, which the next turn may hear once more. [Fish Audio Community License](https://huggingface.co/fishaudio/realtime1-mini-thinker/blob/main/LICENSE): commercial use at USD 500,000 of yearly revenue or more, and serving it to others, need a written license. The `mini_atd` size, a turn detector, runs with `examples/turn-detection` |
 | `florence2` | `driver = "florence.wasm"` | |
 | `flux(size=dev)` | `driver = "latent.wasm"` | |
 | `flux(size=schnell)` | `driver = "latent.wasm"` | |
@@ -113,23 +198,27 @@ template of its own.
 | `glm4(size=v4p7)` | `driver = "glm.wasm"` | |
 | `glm5(experts=8,layers=7,size=v5p3)` | `driver = "glm.wasm"` | |
 | `glm5(size=v5p3)` | `driver = "glm.wasm"` | |
+| `glm5(size=v5p4)` | `driver = "glm.wasm"` | |
 | `glm5_next(size=v5p3_flash)` | `driver = "glm.wasm"` | |
-| `gpt2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `gpt2` | `driver = "turns.wasm"` | |
+| `gpt_neox` | `driver = "turns.wasm"` | |
 | `gpt_oss` | `driver = "harmony.wasm"` | |
 | `granite_docling` | `driver = "turns.wasm"` | |
+| `haru` | `driver = "realtime.wasm"` (`/v1/realtime`) | import `higurashi-ai/Haru-4B`; `voice` is a clip of the route's `references` |
 | `hunyuan4(size=preview)` | `driver = "hunyuan.wasm"` | |
-| `infix` | `driver = "turns.wasm"` | `args = { stop = "<｜end▁of▁sentence｜>" }` |
+| `infix` | `driver = "turns.wasm"` | |
 | `inkling` | `driver = "inkling.wasm"` | |
 | `inkling2` | `driver = "inkling.wasm"` | |
+| `inkling2(size=neutrino2)` | `driver = "inkling.wasm"` | |
 | `kimi_k3(size=2p8t)` | `driver = "kimi.wasm"` | |
 | `kimi_k3(size=k3p1_pro)` | `driver = "kimi.wasm"` | |
 | `kokoro` | `driver = "tts.wasm"` (`/v1/audio/speech`) | `input` is phonemes: IPA as the release's G2P (misaki) writes them |
 | `krea2(size=12b)` | `driver = "latent.wasm"` | |
+| `lfm2_moe(size=1p2b)` | `driver = "lfm.wasm"` | |
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm.wasm"` | |
 | `lfm2_moe(size=8b_a1b)` | `driver = "lfm.wasm"` | |
 | `lfm3` | `driver = "lfm.wasm"` | |
-| `llama` | `driver = "turns.wasm"` | `args = { stop = "</s>" }` |
+| `llama` | `driver = "turns.wasm"` | |
 | `llama(size=2_13b_instruct)` | `driver = "inst.wasm"` | |
 | `llama(size=2_70b_instruct)` | `driver = "inst.wasm"` | |
 | `llama(size=2_7b_instruct)` | `driver = "inst.wasm"` | |
@@ -139,8 +228,11 @@ template of its own.
 | `llama(size=mixtral_8x7b_instruct)` | `driver = "inst.wasm"` | |
 | `llama3` | `driver = "llama.wasm"` | |
 | `llama3(size=1b)` | `driver = "llama.wasm"` | |
+| `llama3(size=3_70b)` | `driver = "llama.wasm"` | |
+| `llama3(size=3_8b)` | `driver = "llama.wasm"` | |
 | `llama3(size=3b)` | `driver = "llama.wasm"` | |
 | `llama4` | `driver = "llama.wasm"` | |
+| `ltx2(size=2p5)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | its distilled DiT, on its eight sigmas, unguided; an `mp4` carries the clip's sound, 48 kHz stereo |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo.wasm"` | |
 | `mimo2(size=flash)` | `driver = "mimo.wasm"` | |
 | `mimo2(size=pro)` | `driver = "mimo.wasm"` | |
@@ -159,11 +251,12 @@ template of its own.
 | `mistral5(size=nano)` | `driver = "inst.wasm"` | |
 | `modernbert(size=base)` | `driver = "embed.wasm"` | |
 | `modernbert(size=large)` | `driver = "embed.wasm"` | |
-| `moondream2` | `driver = "turns.wasm"` | |
+| `moondream2` | `driver = "turns.wasm"` | A last user message opening on `<\|md_reserved_0\|>detect<\|md_reserved_1\|> <object>` or `<\|md_reserved_0\|>point<\|md_reserved_1\|> <object>` is answered as boxes or points in the picture's pixels (`places`), as the release reads a task: that message and its picture alone (earlier turns unread; a system message is refused, as in a chat), greedily, at most 50 places within `max_tokens`. |
 | `muse_glimmer(size=1p5_30b)` | `driver = "muse.wasm"` | |
 | `nanbeige4` | `driver = "chatml.wasm"` | |
 | `nemotron_h(size=nano)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=nano_4b)` | `driver = "nemotron.wasm"` | |
+| `nemotron_h(size=cascade3_30b)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=super)` | `driver = "nemotron.wasm"` | |
 | `nemotron_h(size=ultra)` | `driver = "nemotron.wasm"` | |
 | `nomic_embed(size=gte_multilingual_base)` | `driver = "embed.wasm"` | |
@@ -171,7 +264,7 @@ template of its own.
 | `nomic_embed(size=text_v1p5)` | `driver = "embed.wasm"` | |
 | `p_image(size=oss)` | `driver = "latent.wasm"` | |
 | `paddleocr_vl` | `driver = "turns.wasm"` | |
-| `phi2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
+| `phi2` | `driver = "turns.wasm"` | |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | |
 | `phi4(size=mini_3p8b)` | `driver = "turns.wasm"` | |
 | `qwen25(size=0p5b)` | `driver = "chatml.wasm"` | |
@@ -189,12 +282,14 @@ template of its own.
 | `qwen3(size=32b)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=4b)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=4b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3(size=4b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3(size=8b)` | `driver = "chatml.wasm"` | |
 | `qwen35` | `driver = "chatml.wasm"` | |
 | `qwen35(size=d4b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_27b)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=3p8_max)` | `driver = "chatml.wasm"` | |
-| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | the Instruct release's template: the Thinking one opens `<think>` itself and needs its own format |
+| `qwen35(size=next_80b_a3b)` | `driver = "chatml.wasm"` | |
+| `qwen35(size=next_80b_a3b_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen35(size=ornith1p5_397b)` | `driver = "chatml.wasm"` | |
 | `qwen36_bonsai(size=27b_2p5)` | `driver = "chatml.wasm"` | |
 | `qwen3_embed(size=embedding_0p6b)` | `driver = "embed.wasm"` | |
@@ -205,8 +300,10 @@ template of its own.
 | `qwen3_embed(size=reranker_8b)` | `driver = "embed.wasm"` | `/v1/rerank`, its score P(yes): the sigmoid of its "yes" logit less its "no". |
 | `qwen3_moe(size=235b_a22b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=235b_a22b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3_moe(size=235b_a22b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=30b_a3b_2507)` | `driver = "chatml.wasm"` | |
+| `qwen3_moe(size=30b_a3b_2507_thinking)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_30b_a3b)` | `driver = "chatml.wasm"` | |
 | `qwen3_moe(size=coder_480b_a35b)` | `driver = "chatml.wasm"` | |
 | `qwen3_vl` | `driver = "chatml.wasm"` | |
@@ -222,7 +319,8 @@ template of its own.
 | `xlm_roberta(size=bge_reranker_v2_m3)` | `driver = "embed.wasm"` | `/v1/rerank`, its score the sigmoid of its one label. |
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed.wasm"` | |
 | `z_image(size=turbo)` | `driver = "latent.wasm"` | |
-| `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Mini-hf`: the release's other forms hold no codec and do not speak; `voice` is one of its 27; `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
+| `zonos3` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Mini-hf`: the release's other forms hold no codec and do not speak; `voice` is one of its 27, or one of the route's `references`, a clip whose first 30 s it speaks like (text in another language than the clip's may come out garbled); `input` is read as written: numbers, dates and abbreviations are the client's to spell out (the release's text normalizer is not run) |
+| `zonos3(size=small)` | `driver = "tts.wasm"` (`/v1/audio/speech`) | import `Zyphra/ZONOS3-Small`'s `zonos3/` files, one precision of its experts, beside the root's `tokenizer.json`; it holds no voices: `voice` is `default`, one the `seed` draws and `instructions` describe, or one of the route's `references`, a clip of 1 to 68 s and what it says; `[speaker:1]` in `input` turns to another speaker; it reads no `[pause:s]` and transcribes nothing here |
 
 Known gaps against the release templates:
 
@@ -232,6 +330,5 @@ Known gaps against the release templates:
 - `mistral5`: `reasoning_effort` `minimal` and `xhigh` read as `low` and `max`,
   which the release refuses; a JSON `response_format` is held only once the
   model closes a `[THINK]` block.
-- `qwen3_*_2507`: the Instruct template; the Thinking releases differ.
 - `muse_glimmer(size=1p5_30b)`: no video; a forced `tool_choice` is refused,
   and a chat's `response_format` document is stated, not grammar-held.
