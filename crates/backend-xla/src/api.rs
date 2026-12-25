@@ -1999,7 +1999,8 @@ impl Xla {
         let records: Vec<engine::chunk::ShapeId> =
             shell.pools().fixed_shapes().map(|(id, _)| id).collect();
         let bits = crate::snapshot::Bits::of(&shell.trace().facts);
-        let pieces = crate::snapshot::pieces(step, bits, &records).map_err(fault)?;
+        let pieces = crate::snapshot::pieces(step, bits, &records, shell.paging().page_size)
+            .map_err(fault)?;
         let last = pieces.len() - 1;
         for (at, piece) in pieces.into_iter().enumerate() {
             let fired = self.fire_step(&piece.step, latch)?;
