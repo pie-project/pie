@@ -470,7 +470,11 @@ impl Serve for Api {
         let hosted: Vec<(u64, u64, u64)> = layout
             .iter()
             .filter(|span| span.hosted && span.rows > 0)
-            .map(|span| (span.at, span.at, span.bytes()))
+            .map(|span| {
+                let from = span.at / 4 * 4;
+                let end = (span.at + span.bytes()).next_multiple_of(4);
+                (from, from, end - from)
+            })
             .collect();
         backend_gpu::backend::Frame::copy_regions(
             &mut frame,
