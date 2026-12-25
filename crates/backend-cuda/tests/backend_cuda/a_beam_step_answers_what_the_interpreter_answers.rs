@@ -125,9 +125,9 @@ fn a_beam_step_answers_what_the_interpreter_answers() {
             assert_eq!(got, want, "{}: channel {channel}", case.name);
         }
     }
-    // A seat no row of the program reaches is refused by name, not dropped:
-    // lanes 0 and 3 of an output read at lane 0 are no rows 0 and 1.
-    let case = &beam_stage()[0];
+    // Where an output's lanes are the program's rows, a seat no row reaches
+    // is refused by name, not dropped: lane 3 is no row beside 0 and 1.
+    let case = &beam_stage()[2];
     let mut seats = case.seats();
     seats.push(Seat {
         lane: 3,

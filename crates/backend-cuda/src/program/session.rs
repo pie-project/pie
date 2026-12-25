@@ -720,10 +720,10 @@ impl Session {
     }
 
     /// An unbound output would make the emitted kernel dereference the side
-    /// table's zero; a seat no read of the program reaches is refused, not
-    /// dropped. Seats past lane 0 of an output the program reads only at
-    /// lane 0 are its rows, lane `r` the row `r`, unless lane 0 holds every
-    /// row read: those are its own.
+    /// table's zero. A seat no read of the program reaches is passed over
+    /// where lane 0 holds every row read of its output (the others are other
+    /// lanes' own), and refused otherwise: seats past lane 0 of an output
+    /// read only at lane 0 are its rows then, lane `r` the row `r`.
     fn outputs_bound(&mut self, plan: &ExecPlan, rows_read: &[(&str, u32, u32)]) -> Result<()> {
         let reads = plan.outputs();
         let read = |name: &str, lane: u32| reads.iter().any(|&(n, l)| n == name && l == lane);
