@@ -2356,10 +2356,11 @@ impl<'c> Run<'c> {
         };
         let seated = self.window()?;
         let window = seated.span;
+        let tokens = seated.tokens;
         let patch = seated.patch;
         let (skip, keep) = match shape.first() {
-            Some(Dim::Tokens) => (window.row_offset, window.rows),
-            Some(Dim::TokensTimes(k)) => (window.row_offset * k, window.rows * k),
+            Some(Dim::Tokens) => (tokens.row_offset, tokens.rows),
+            Some(Dim::TokensTimes(k)) => (tokens.row_offset * k, tokens.rows * k),
             Some(Dim::Lanes) => (window.lane_offset, window.lanes),
             Some(Dim::LanesPlus(k)) => (window.lane_offset, window.lanes + k),
             Some(Dim::Readouts) => {
@@ -2526,7 +2527,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Patches) => seated.patch.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             Some(&Dim::VoxelsScaled(n, d)) => {
@@ -2552,7 +2553,7 @@ impl<'c> Run<'c> {
             return Ok(0);
         };
         Ok(match shape.first() {
-            Some(Dim::Tokens) => seated.span.row_offset,
+            Some(Dim::Tokens) => seated.tokens.row_offset,
             Some(Dim::Voxels) => seated.voxel.row_offset,
             _ => 0,
         })

@@ -29,6 +29,10 @@ pub struct Window {
     pub patch: MaskSpan,
 
     pub voxel: MaskSpan,
+
+    /// The token rows it reads: `span`'s, or a region's on another axis
+    /// ([`fallback::token_reach`]).
+    pub tokens: MaskSpan,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +154,7 @@ pub const CARRIES: fallback::Carries = fallback::Carries {
 fn seat(windows: &mut Vec<Window>, window: Window) -> u32 {
     let same = |held: &Window| {
         held.span == window.span
+            && [held.patch, held.voxel, held.tokens] == [window.patch, window.voxel, window.tokens]
             && held.pass == window.pass
             && held.passes == window.passes
             && held.gathered.as_ref().map(|g| &g.runs) == window.gathered.as_ref().map(|g| &g.runs)
@@ -234,13 +239,15 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         })
         .collect();
 
+    let span = MaskSpan {
+        row_offset: 0,
+        rows: rows_host.len() as u32,
+        lane_offset: 0,
+        lanes: lanes.len() as u32,
+    };
     Window {
-        span: MaskSpan {
-            row_offset: 0,
-            rows: rows_host.len() as u32,
-            lane_offset: 0,
-            lanes: lanes.len() as u32,
-        },
+        span,
+        tokens: span,
         indptr_host: bounds,
         indptr: Tensor::new(NIL, 0, 1, Dtype::I32),
         indptr_at: 0,
@@ -346,10 +353,13 @@ impl Windows {
                 }
                 (capped, 1)
             };
+            let reach = (axis != poem_ir::RowAxis::Tokens)
+                .then(|| fallback::token_reach(classes, &region.mask));
             of_region.push((runs.len() as u32, spans.len() as u32));
             for (i, &span) in spans.iter().enumerate() {
                 let window = Window {
                     span,
+                    tokens: reach.unwrap_or(span),
                     indptr_host: match axis {
                         poem_ir::RowAxis::Tokens if capped => vec![0, span.rows as i32],
                         poem_ir::RowAxis::Tokens => rebase(indptr_host, span)?,
