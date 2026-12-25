@@ -326,6 +326,24 @@ impl Pixels {
             .collect()
     }
 
+    /// Its last `rows` rows of every frame (all where it holds fewer): what
+    /// the row of tiles below it blends from.
+    #[must_use]
+    pub fn last_rows(&self, rows: usize) -> Pixels {
+        let rows = rows.min(self.height);
+        let line = self.width * self.colours;
+        let mut values = Vec::with_capacity(self.frames * rows * line);
+        for frame in 0..self.frames {
+            let from = self.at(frame, self.height - rows, 0);
+            values.extend_from_slice(&self.values[from..from + rows * line]);
+        }
+        Pixels {
+            height: rows,
+            values,
+            ..*self
+        }
+    }
+
     fn at(&self, frame: usize, y: usize, x: usize) -> usize {
         ((frame * self.height + y) * self.width + x) * self.colours
     }
@@ -385,8 +403,41 @@ pub fn blend_row(
     tiling: &Tiling,
     tiles: &[Tile],
     above: Option<&[Pixels]>,
-    mut row: Vec<Pixels>,
+    row: Vec<Pixels>,
     into: &mut Pixels,
+) -> Vec<Pixels> {
+    let (height, width) = (into.height, into.width);
+    blend_row_into(tiling, tiles, above, row, (height, width), |tile, kept| {
+        for frame in 0..into.frames.min(tile.frames) {
+            for y in 0..kept.rows {
+                let from = tile.at(frame, y, 0);
+                let to = into.at(frame, kept.top + y, kept.left);
+                let n = kept.cols * into.colours;
+                into.values[to..to + n].copy_from_slice(&tile.values[from..from + n]);
+            }
+        }
+    })
+}
+
+/// What of a blended tile a picture keeps: its first `rows` and `cols`,
+/// at pixel `top`, `left` of the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    pub top: usize,
+    pub left: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// [`blend_row`], each blended tile handed to `keep` with what of it a
+/// picture of `height x width` pixels keeps, in place of a picture written.
+pub fn blend_row_into(
+    tiling: &Tiling,
+    tiles: &[Tile],
+    above: Option<&[Pixels]>,
+    mut row: Vec<Pixels>,
+    (height, width): (usize, usize),
+    mut keep: impl FnMut(&Pixels, Kept),
 ) -> Vec<Pixels> {
     let made = (tiling.min_overlap > 0).then(|| row.clone());
     for j in 0..row.len() {
@@ -406,18 +457,19 @@ pub fn blend_row(
         );
         let rows = (place.keep_height as usize)
             .min(tile.height)
-            .min(into.height - top);
+            .min(height - top);
         let cols = (place.keep_width as usize)
             .min(tile.width)
-            .min(into.width - at_left);
-        for frame in 0..into.frames.min(tile.frames) {
-            for y in 0..rows {
-                let from = tile.at(frame, y, 0);
-                let to = into.at(frame, top + y, at_left);
-                let n = cols * into.colours;
-                into.values[to..to + n].copy_from_slice(&tile.values[from..from + n]);
-            }
-        }
+            .min(width - at_left);
+        keep(
+            tile,
+            Kept {
+                top,
+                left: at_left,
+                rows,
+                cols,
+            },
+        );
     }
     made.unwrap_or(row)
 }
@@ -517,15 +569,154 @@ impl ClipTiling {
             .map(|at| (at, (self.latents + 1).min(frames - at)))
             .collect()
     }
+}
 
-    /// The clip of `frames` pixel frames its runs make, each as its decode
-    /// made it (`runs`, in [`Self::runs`]' order): every run past the first
-    /// without its first frame, blended over `blend` frames from the run
-    /// before it as blended (the release's `blend_t` writes into its run),
-    /// cut to its stride's frames (the first run one more), the clip cut to
-    /// `frames`.
+/// A clip's frames made a run at a time, as its runs' release stitches
+/// them ([`ClipTiling`]), each run handed on as it is decoded, a region of
+/// it at a time (a tile's kept part, or the whole frame), its finished
+/// frames written as 8 bits and of the run only what the next run blends
+/// from kept: the last `blend` frames of it as blended (the release's
+/// `blend_t` writes into its run). Every run past the first is without its
+/// first frame, blended over `blend` frames from the run before it, and
+/// cut to its stride's frames (the first run one more); the clip cut to
+/// its frames. A value is rounded to 8 bits once, after its blend, as
+/// [`Pixels::rgb8`] rounds it.
+#[derive(Debug, Clone)]
+pub struct Stitcher {
+    runs: ClipTiling,
+    frames: usize,
+    plane: usize,
+    line: usize,
+    clip: Vec<u8>,
+    tail: Vec<f32>,
+    tail_frames: usize,
+    next: Vec<f32>,
+    next_frames: usize,
+    /// The clip's frame the run's first kept frame is.
+    at: usize,
+    /// The runs handed on before this one.
+    run: usize,
+    /// The frames this run's decode made.
+    made: usize,
+}
+
+impl Stitcher {
+    /// A clip of `frames` frames of `height x width`, `colours` values a
+    /// pixel, stitched by `runs`.
     #[must_use]
-    pub fn stitch(&self, runs: Vec<Pixels>, frames: usize) -> Pixels {
+    pub fn new(
+        runs: ClipTiling,
+        frames: usize,
+        (height, width, colours): (usize, usize, usize),
+    ) -> Stitcher {
+        let plane = height * width * colours;
+        Stitcher {
+            runs,
+            frames,
+            plane,
+            line: width * colours,
+            clip: vec![0; frames * plane],
+            tail: Vec::new(),
+            tail_frames: 0,
+            next: Vec::new(),
+            next_frames: 0,
+            at: 0,
+            run: 0,
+            made: 0,
+        }
+    }
+
+    /// The run's first frame of its own (past the first run, the frame
+    /// its decode makes before is dropped), its frames, and the frames of
+    /// it the clip keeps.
+    fn own(&self) -> (usize, usize, usize) {
+        let skip = usize::from(self.run > 0);
+        let frames = self.made.saturating_sub(skip);
+        let keep = (self.runs.stride * self.runs.period) as usize + usize::from(self.run == 0);
+        (skip, frames, keep.min(frames))
+    }
+
+    /// The next run, of `made` frames as its decode makes them.
+    pub fn begin(&mut self, made: usize) {
+        self.made = made;
+        let (_, frames, _) = self.own();
+        self.next_frames = (self.runs.blend as usize).min(frames);
+        self.next = vec![0.0; self.next_frames * self.plane];
+    }
+
+    /// A region of the run: of `made` (its frames the run's), the first
+    /// `kept.rows` and `kept.cols`, at `kept.top`, `kept.left` of the
+    /// frame.
+    pub fn put(&mut self, made: &Pixels, kept: Kept) {
+        let (skip, frames, keep) = self.own();
+        let extent = (self.runs.blend as usize).min(self.tail_frames).min(frames);
+        let n = kept.cols * made.colours;
+        let mut line = vec![0.0f32; n];
+        for g in 0..frames.min(made.frames.saturating_sub(skip)) {
+            let weights = (g < extent).then(|| {
+                let r = g as f64 / extent as f64;
+                ((1.0 - r) as f32, r as f32)
+            });
+            let tail_at = (self.tail_frames + g).checked_sub(extent);
+            let next_at = (g + self.next_frames).checked_sub(frames);
+            let clip_at = (g < keep && self.at + g < self.frames).then_some(self.at + g);
+            if clip_at.is_none() && next_at.is_none() {
+                continue;
+            }
+            for y in 0..kept.rows {
+                let from = made.at(g + skip, y, 0);
+                line.copy_from_slice(&made.values[from..from + n]);
+                let to = (kept.top + y) * self.line + kept.left * made.colours;
+                if let (Some((wa, wb)), Some(t)) = (weights, tail_at) {
+                    let tail = &self.tail[t * self.plane + to..t * self.plane + to + n];
+                    for (v, a) in line.iter_mut().zip(tail) {
+                        *v = a * wa + *v * wb;
+                    }
+                }
+                if let Some(f) = clip_at {
+                    let into = &mut self.clip[f * self.plane + to..f * self.plane + to + n];
+                    for (b, v) in into.iter_mut().zip(&line) {
+                        *b = (((v + 1.0) * 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+                if let Some(t) = next_at {
+                    self.next[t * self.plane + to..t * self.plane + to + n].copy_from_slice(&line);
+                }
+            }
+        }
+    }
+
+    /// The run handed on whole.
+    pub fn end(&mut self) {
+        let (_, _, keep) = self.own();
+        self.at += keep;
+        self.tail = std::mem::take(&mut self.next);
+        self.tail_frames = self.next_frames;
+        self.run += 1;
+    }
+
+    /// The clip's frames as 8 bits, `frames x height x width x colours`:
+    /// as many as its runs made, its frames at most.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u8> {
+        self.clip.truncate(self.at.min(self.frames) * self.plane);
+        self.clip
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The clip of `frames` pixel frames `runs_of` stitches its runs into,
+    /// every run held whole in f32 at once: every run past the first
+    /// without its first frame, blended over `blend` frames from the run
+    /// before it as blended, cut to its stride's frames (the first run one
+    /// more), the clip cut to `frames`. What [`Stitcher`] makes a run at a
+    /// time is checked against it.
+    fn stitch(runs_of: &ClipTiling, runs: Vec<Pixels>, frames: usize) -> Pixels {
         let mut runs = runs.into_iter();
         let Some(first) = runs.next() else {
             return Pixels {
@@ -538,7 +729,7 @@ impl ClipTiling {
         };
         let (height, width, colours) = (first.height, first.width, first.colours);
         let plane = height * width * colours;
-        let keep = (self.stride * self.period) as usize;
+        let keep = (runs_of.stride * runs_of.period) as usize;
         let mut values = first.values[..plane * first.frames.min(keep + 1)].to_vec();
         let mut before = first;
         for run in runs {
@@ -547,7 +738,7 @@ impl ClipTiling {
                 values: run.values[plane.min(run.values.len())..].to_vec(),
                 ..run
             };
-            let extent = (self.blend as usize).min(before.frames).min(run.frames);
+            let extent = (runs_of.blend as usize).min(before.frames).min(run.frames);
             for x in 0..extent {
                 let r = x as f64 / extent as f64;
                 let (wa, wb) = ((1.0 - r) as f32, r as f32);
@@ -569,13 +760,6 @@ impl ClipTiling {
             values,
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
 
     /// HunyuanVideo's temporal tiled decode as its maker's code reads it
     /// (hyvideo/vae/autoencoder_kl_causal_3d.py:500-527, sample_tsize 64):
@@ -604,7 +788,7 @@ mod tests {
                 }
             })
             .collect();
-        let clip = hv.stitch(made, 129);
+        let clip = stitch(&hv, made, 129);
         assert_eq!(clip.frames, 129);
         // The first run's 49 frames as made.
         assert_eq!(
@@ -642,14 +826,14 @@ mod tests {
         let made: Vec<Pixels> = (hv.runs(25).iter())
             .map(|&(_, n)| flat(((n - 1) * 4 + 1) as usize, 0.0))
             .collect();
-        assert_eq!(hv.stitch(made, 97).frames, 97);
+        assert_eq!(stitch(&hv, made, 97).frames, 97);
         // At its diffusers port's numbers (runs of 5, 3 apart, blended
         // over 4), the shortest clip it tiles, five latent frames: a run of
         // two after the first, its four frames all blended.
         let port = json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 3, "blend": 4}}});
         let port = ClipTiling::stated(&port, 4).unwrap()[0];
         assert_eq!(port.runs(5), [(0, 5), (3, 2)]);
-        let short = port.stitch(vec![flat(17, 0.0), flat(5, 1.0)], 17);
+        let short = stitch(&port, vec![flat(17, 0.0), flat(5, 1.0)], 17);
         assert_eq!(short.frames, 17);
         assert_eq!(short.values[13..], [0.0, 0.25, 0.5, 0.75]);
         assert!(
@@ -659,6 +843,106 @@ mod tests {
         );
         let past = json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 5, "blend": 4}}});
         assert!(ClipTiling::stated(&past, 4).is_err());
+    }
+
+    /// A run's values, each a value of its own in [-1.1, 1.1] (a seeded
+    /// sequence, past [-1, 1] so a frame's clamp is met), `frames` frames of
+    /// `height x width x 3`.
+    fn noisy(frames: usize, (height, width): (usize, usize), seed: u64) -> Pixels {
+        let mut at = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let values = (0..frames * height * width * 3)
+            .map(|_| {
+                at = at
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((at >> 40) as f32 / (1u64 << 24) as f32) * 2.2 - 1.1
+            })
+            .collect();
+        Pixels {
+            frames,
+            height,
+            width,
+            colours: 3,
+            values,
+        }
+    }
+
+    /// A run at a time, a region of it at a time, the stitched clip's
+    /// bytes are those of the clip stitched from every run held whole:
+    /// HunyuanVideo's maker's runs over 33 and 25 latent frames (a short
+    /// last run, and one of a single latent frame), its port's over 5, each
+    /// frame handed on in four regions of unequal sides.
+    #[test]
+    fn a_clip_stitched_a_run_at_a_time_is_the_clip_stitched_whole() {
+        let maker = ClipTiling::stated(
+            &json!({"latent": {"decode_clip_tile": {"latents": 16, "stride": 12, "blend": 16}}}),
+            4,
+        )
+        .unwrap()[0];
+        let port = ClipTiling::stated(
+            &json!({"latent": {"decode_clip_tile": {"latents": 4, "stride": 3, "blend": 4}}}),
+            4,
+        )
+        .unwrap()[0];
+        let (height, width) = (5, 7);
+        for (runs, latents) in [(maker, 33), (maker, 25), (port, 5), (port, 9)] {
+            let made: Vec<Pixels> = (runs.runs(latents).iter().enumerate())
+                .map(|(i, &(_, n))| noisy(((n - 1) * 4 + 1) as usize, (height, width), i as u64))
+                .collect();
+            let frames = ((latents - 1) * 4 + 1) as usize;
+            let whole = stitch(&runs, made.clone(), frames).rgb8();
+            let mut stitched = Stitcher::new(runs, frames, (height, width, 3));
+            for run in &made {
+                stitched.begin(run.frames);
+                for (top, rows) in [(0, 2), (2, 3)] {
+                    for (left, cols) in [(0, 4), (4, 3)] {
+                        let mut region = Pixels {
+                            height: rows,
+                            width: cols,
+                            values: Vec::new(),
+                            ..*run
+                        };
+                        for f in 0..run.frames {
+                            for y in 0..rows {
+                                let from = run.at(f, top + y, left);
+                                region
+                                    .values
+                                    .extend_from_slice(&run.values[from..from + cols * 3]);
+                            }
+                        }
+                        let kept = Kept {
+                            top,
+                            left,
+                            rows,
+                            cols,
+                        };
+                        stitched.put(&region, kept);
+                    }
+                }
+                stitched.end();
+            }
+            let bytes = stitched.finish();
+            assert_eq!(bytes.len(), whole.len(), "{latents} latent frames");
+            assert!(bytes == whole, "{latents} latent frames: the bytes differ");
+        }
+    }
+
+    /// A tile's last rows are what the row of tiles below it blends from,
+    /// every frame of them.
+    #[test]
+    fn a_tile_keeps_its_last_rows_for_the_row_below() {
+        let tile = noisy(3, (6, 4), 7);
+        let last = tile.last_rows(2);
+        assert_eq!((last.frames, last.height, last.width), (3, 2, 4));
+        for f in 0..3 {
+            for y in 0..2 {
+                let (a, b) = (last.at(f, y, 0), tile.at(f, 4 + y, 0));
+                assert_eq!(last.values[a..a + 12], tile.values[b..b + 12]);
+            }
+        }
+        assert_eq!(tile.last_rows(9), tile);
     }
 
     /// The runs a load decodes by are the first stated whose widest run a
