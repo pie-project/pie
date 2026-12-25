@@ -74,9 +74,34 @@ impl Run<'_> {
             }
             // No lowering runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
+            Attn::RelPos { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let grid_v = l.read(self.tensor(*grid))?;
+                let q_v = l.read(self.tensor(*q))?;
+                let k_v = l.read(self.tensor(*k))?;
+                let v_v = l.read(self.tensor(*v))?;
+                let o_y = self.tensor(*o);
+                let v = crate::lower::stablehlo::attn::channel::attention(
+                    l.f(),
+                    q_v,
+                    k_v,
+                    v_v,
+                    grid_v,
+                    *head_dim,
+                    o_y.landing(),
+                    self.grid_base(*grid, *q),
+                )?;
+                l.land(o_y, v)
+            }),
             Attn::Voxel {
                 q,
                 k,
