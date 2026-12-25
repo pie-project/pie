@@ -42,7 +42,7 @@ fn an_f32_table_gathers_its_rows() {
         let ids = |rows, wide| Tensor::new(ids_h, rows, wide, Dtype::I32);
         let vocab = vocab as u32;
         gather::embed(&sink, ids(6, 1), table_t, vocab, y(rows, 6, 1)).expect("by id");
-        gather::embed_concat(&sink, ids(2, 3), table_t, vocab, y(beside, 2, 3))
+        gather::embed_concat(&sink, ids(2, 3), table_t, None, vocab, y(beside, 2, 3))
             .expect("side by side");
         frame.commit().expect("the commit");
     }

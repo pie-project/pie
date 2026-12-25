@@ -323,29 +323,33 @@ impl Run<'_> {
                 None => {
                     let plane = self.tensor(*table)?;
                     let guard = plane.rows.min(*vocab);
-                    if self.try_gather_primitive(
-                        "gather.embed",
-                        vec![Some(*ids), Some(*table), None],
-                        vec![Some(*y)],
-                        vec![
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(guard),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::Bool(true),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                            poem_ir::BoundAttr::U32(0),
-                        ],
-                    )? {
+                    let rows = self.row_table(*table);
+                    if rows.is_none()
+                        && self.try_gather_primitive(
+                            "gather.embed",
+                            vec![Some(*ids), Some(*table), None],
+                            vec![Some(*y)],
+                            vec![
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(guard),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::Bool(true),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                                poem_ir::BoundAttr::U32(0),
+                            ],
+                        )?
+                    {
                         return Ok(());
                     }
                     gather::embed_concat(
                         self.ctx(),
                         self.tensor(*ids)?,
                         plane,
+                        rows,
                         guard,
                         self.tensor(*y)?,
                     )

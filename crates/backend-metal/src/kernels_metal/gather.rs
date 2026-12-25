@@ -234,10 +234,12 @@ fn concat_slices(op: &'static str, ids: Tensor, y: Tensor) -> Result<(u32, u32),
     Ok((slices, y.width / heads))
 }
 
+/// [`embed_tabled`] landing each row's ids side by side.
 pub fn embed_concat(
     ctx: &Ctx<'_>,
     ids: Tensor,
     table: Tensor,
+    rows: Option<RowTable>,
     vocab: u32,
     y: Tensor,
 ) -> Result<(), Error> {
@@ -250,19 +252,20 @@ pub fn embed_concat(
     });
     nonzero(OP, "the row count this embedding table states", vocab)?;
     let (slices, width) = concat_slices(OP, ids, y)?;
+    let [rows_at, block_rows, hits, counting] = row_args(ctx, OP, rows)?;
     ctx.fire(
         Fire::at("gather/embed.metal", entry)
             .apply(Grid::of(elementwise_rows(OP, width, slices)?, [256, 1, 1])),
         &[
             ids.arg(),
-            table.arg(),
+            rows.map_or(table, |rows| rows.at).arg(),
             y.arg_mut(),
             stated(OP, width)?.arg(),
             stated(OP, vocab)?.arg(),
-            ctx.absent()?,
-            0i32.arg(),
-            ctx.absent()?,
-            0i32.arg(),
+            rows_at,
+            block_rows,
+            hits,
+            counting,
         ],
     )
 }

@@ -212,11 +212,9 @@ fn token_rows(trace: &Trace) -> Vec<usize> {
                     matches!(op, Operation::Gather(Gather::Embed {
                         weights: None,
                         scales: None,
-                        concat,
                         vocab,
                         ..
-                    }) if u64::from(*vocab) == param.shape[0]
-                        && (!*concat || affine_rows(param.dtype)))
+                    }) if u64::from(*vocab) == param.shape[0])
                 })
         })
         .collect();
