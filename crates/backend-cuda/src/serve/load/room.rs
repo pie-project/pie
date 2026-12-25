@@ -994,6 +994,32 @@ pub(super) fn voxel_slabs(
     slabs.retain(|key, _| !on_side(key));
     if let Some(side) = forking_fire(compiled, budgets) {
         let forked = slabs_at(trace, compiled, &side, packs, kernels, snapshots, asked);
+        // (a kernel whose side-stream slab needs more at fewer rows would be
+        // replayed past what is laid: every narrower forking fire's is asked)
+        #[cfg(debug_assertions)]
+        for rung in side.tokens.buckets.iter().copied() {
+            if rung >= side.tokens.max_tokens || !forks_at(compiled, rung) {
+                continue;
+            }
+            let fewer = slabs_at(
+                trace,
+                compiled,
+                &fire_of(&side.tokens, rung),
+                packs,
+                kernels,
+                snapshots,
+                asked,
+            );
+            for (key, bytes) in fewer.into_iter().filter(|(key, _)| on_side(key)) {
+                let laid = forked.get(&key).copied().unwrap_or(0);
+                debug_assert!(
+                    bytes <= laid,
+                    "the side-stream slab {key:?} needs {bytes} bytes at {rung} rows, \
+                     past the {laid} laid at {} rows",
+                    side.tokens.max_tokens
+                );
+            }
+        }
         slabs.extend(forked.into_iter().filter(|(key, _)| on_side(key)));
     }
     slabs
@@ -1007,20 +1033,29 @@ fn forking_fire(compiled: &CompiledModel, budgets: &Budgets) -> Option<Budgets> 
     let tokens = &budgets.tokens;
     let bucket = (std::iter::once(tokens.max_tokens).chain(tokens.buckets.iter().copied()))
         .filter(|&bucket| bucket <= tokens.max_tokens)
-        .filter(|&bucket| {
-            let key = crate::record::BodyKey {
-                bucket,
-                media: false,
-                ..crate::record::BodyKey::default()
-            };
-            crate::record::walked_schedules(compiled, &key).contains(&true)
-        })
+        .filter(|&bucket| forks_at(compiled, bucket))
         .max()?;
+    Some(fire_of(tokens, bucket))
+}
+
+/// Whether the walk walks a fire of `bucket` rows holding no voxel or
+/// patch rows forked.
+fn forks_at(compiled: &CompiledModel, bucket: u32) -> bool {
+    let key = crate::record::BodyKey {
+        bucket,
+        media: false,
+        ..crate::record::BodyKey::default()
+    };
+    crate::record::walked_schedules(compiled, &key).contains(&true)
+}
+
+/// The budgets of a fire of `bucket` rows of `tokens`' ladder.
+fn fire_of(tokens: &Budget, bucket: u32) -> Budgets {
     let mut side = tokens.clone();
     side.max_tokens = bucket;
     side.max_lanes = side.max_lanes.min(bucket);
     side.buckets.retain(|&rung| rung <= bucket);
-    Some(Budgets::of(side))
+    Budgets::of(side)
 }
 
 /// [`voxel_slabs`]'s slabs, every one counted at the fires of `budgets`.
