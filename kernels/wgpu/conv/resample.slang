@@ -35,7 +35,7 @@ struct Params {
     uint x_base;
     uint y_base;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 // Output column `col` of the voxel `o` from input clip `ig`.
 float sample(Clip ig, Voxel o, uint col) {
@@ -87,8 +87,8 @@ float sample(Clip ig, Voxel o, uint col) {
 [numthreads(256, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     uint col = 2u * gid.x;
-    uint row = clip_row(group, params.row_span);
-    if (row >= params.rows) {
+    uint row = clip_row(group, PIE_FIRE(row_span));
+    if (row >= PIE_FIRE(rows)) {
         return;
     }
 #if defined(PIE_UNSHUFFLE)
@@ -103,13 +103,13 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 group : SV_GroupID) {
     }
     bool both = col + 1u < width;
     Clip og;
-    int fire_row = int(row) + int(params.y_base);
-    int l = clip_of(o_grid, int(params.clips), fire_row, og);
+    int fire_row = int(row) + int(PIE_FIRE(y_base));
+    int l = clip_of(o_grid, int(PIE_FIRE(clips)), fire_row, og);
     if (l < 0) {
         return;
     }
     Clip ig = clip_at(grid, l);
-    ig.off -= int(params.x_base);
+    ig.off -= int(PIE_FIRE(x_base));
     Voxel o = unravel(og, fire_row - og.off);
     float2 v = float2(sample(ig, o, col), both ? sample(ig, o, col + 1u) : 0.0);
     pair_put(y, row * width + col, both, v);

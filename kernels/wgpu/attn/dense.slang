@@ -61,11 +61,11 @@ struct Params {
     int gated;
 #endif
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 
 // Boundary `i` of the query CSR, counted from `q`'s row 0.
 int q_seg(uint i) {
-    return segments[i] - params.seg_base;
+    return segments[i] - PIE_FIRE(seg_base);
 }
 
 #ifdef PIE_RAGGED
@@ -109,9 +109,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         int begin = -1;
         int end = -1;
         int seg = -1;
-        if (row >= q_seg(0u) && row < q_seg(uint(params.num_segments))) {
+        if (row >= q_seg(0u) && row < q_seg(uint(PIE_FIRE(num_segments)))) {
             int lo = 0;
-            int hi = params.num_segments - 1;
+            int hi = PIE_FIRE(num_segments) - 1;
             while (lo < hi) {
                 int mid = (lo + hi + 1) >> 1;
                 if (q_seg(uint(mid)) <= row) {

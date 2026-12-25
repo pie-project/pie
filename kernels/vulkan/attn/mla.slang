@@ -30,7 +30,7 @@ struct Params {
     int src_row_stride;
     float eps;
 };
-PIE_PARAMS(4, Params, params);
+PIE_PARAMS_FIRED(4, Params, params);
 
 // One workgroup a row.
 [shader("compute")]
@@ -69,13 +69,13 @@ struct Params {
     int nope;
     int rope;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 gid : SV_DispatchThreadID) {
     int i = int(gid.x) * 2;
-    if (i >= params.total) {
+    if (i >= PIE_FIRE(total)) {
         return;
     }
     int per = params.nope + params.rope;
@@ -110,7 +110,7 @@ struct Params {
     int rope;
     int rows;
 };
-PIE_PARAMS(8, Params, params);
+PIE_PARAMS_FIRED(8, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_WRITE(uint, params.seg_words)
 PIE_POOL_VIEW(ckv_pages, uint, params.ckv_origin)
@@ -121,7 +121,7 @@ PIE_POOL_VIEW(kpe_pages, uint, params.kpe_origin)
 void main(uint3 gid : SV_DispatchThreadID) {
     int d = int(gid.x) * 2;
     uint row = gid.y;
-    if (row >= uint(params.rows)) {
+    if (row >= uint(PIE_FIRE(rows))) {
         return;
     }
     int page = int(w_page[row]);
@@ -149,7 +149,7 @@ struct Params {
     int nope;
     int v_dim;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 // `q_latent[t, h, i] = sum_j q_nope[t, h, j] * kv_b[h, j, i]`, two latent
 // columns a lane; the grid is (latent words, heads, rows).
@@ -186,7 +186,7 @@ struct Params {
     int v_dim;
     int nope;
 };
-PIE_PARAMS(3, Params, params);
+PIE_PARAMS_FIRED(3, Params, params);
 
 // `o[t, h, j] = sum_i latent[t, h, i] * kv_b[h, nope + j, i]`, two value
 // columns a lane; the grid is (value words, heads, rows).
@@ -249,7 +249,7 @@ struct Params {
     int top_k;
 #endif
 };
-PIE_PARAMS(PIE_PARAMS_AT, Params, params);
+PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
 PIE_POOL_READ(uint, params.seg_words)
 PIE_POOL_VIEW_RO(ckv_pages, uint, params.ckv_origin)
 PIE_POOL_VIEW_RO(kpe_pages, uint, params.kpe_origin)

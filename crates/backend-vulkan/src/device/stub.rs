@@ -259,7 +259,6 @@ pub struct Fill {
     pub image: Image,
     pub cuts: usize,
     pub picks: u64,
-    pub kernels: u64,
     pub room_pasts: Vec<u64>,
 }
 
@@ -444,11 +443,6 @@ impl Kept {
 
     #[must_use]
     pub fn picks(&self) -> u64 {
-        match self.never {}
-    }
-
-    #[must_use]
-    pub fn kernels(&self) -> u64 {
         match self.never {}
     }
 

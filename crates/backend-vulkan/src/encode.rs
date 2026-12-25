@@ -605,7 +605,6 @@ impl Sink<'_> {
         // follow from those, and the group counts are held to the recording
         // (`Recording::serves`). A lay-only walk lays no more.
         self.frame.pick(&(&key, &pushed));
-        self.frame.pick_kernel(&key);
         if self.frame.lay_only() {
             self.frame.dispatches.set(self.frame.dispatches.get() + 1);
             return Ok(());
