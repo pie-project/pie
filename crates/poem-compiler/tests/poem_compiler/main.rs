@@ -18,6 +18,7 @@ mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_norm_of_routed_rows_covers_every_route;
 mod a_pool_of_lanes_reads_the_rows_its_bounds_pack;
 mod a_program_s_readings_compile_alike_in_either_order;
+mod a_refused_target_names_the_targets_it_takes;
 mod a_release_stored_at_mixed_code_widths_keeps_each;
 mod a_routed_mlp_lands_as_one_mega_moe;
 mod a_score_output_states_its_heads_and_keys;
