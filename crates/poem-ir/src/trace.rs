@@ -52,8 +52,8 @@ impl Platform {
             Dtype::I8g32 if self == Metal && !routed => return Some(Dtype::U8g32),
             Dtype::I8g32 => self == Cuda,
             Dtype::U8g32 => self == Metal && !routed,
-            // A ternary bank only these decode in the dot.
-            Dtype::Ptq1_0 => matches!(self, Cuda | Metal),
+            // A ternary weight only these decode in the dot, Metal no routed one.
+            Dtype::Ptq1_0 => self == Cuda || (self == Metal && !routed),
             // Block FP8 under f32 factors, one a 128x128 block.
             Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
             Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
