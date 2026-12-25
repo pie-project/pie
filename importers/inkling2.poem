@@ -248,8 +248,13 @@ def scaled(b, w, name, factor):
     if w.dtype == dtype.bf16 or has(name.removesuffix("weight") + "scales"):
         b.read_scaled(w, name, factor)
     else:
-        values = computed(b, w.name + ".f32", src(name).cast(raw(dtype.f32)))
-        landed(b, w, computed(b, w.name + ".scaled", values.scale(factor)))
+        # Declared under the tensor's name, and bf16 as it: `w` then lands as a
+        # weight read unscaled does, and the two are stored as one where a
+        # load joins them.
+        values = computed(b, name + ".f32", src(name).cast(raw(dtype.f32)))
+        rounded = computed(b, name + ".scaled", values.scale(factor)).cast(raw(dtype.bf16))
+        b.push(tensor(name + ".bf16", rounded, raw(dtype.bf16), internal = True))
+        land(b, w, out(name + ".bf16"))
 
 def coded_bank(b, w, l, leaf, column, factor = 1.0):
     """A bank of experts, times `factor`: trellis streams, each expert's
