@@ -213,6 +213,62 @@ pub(crate) fn elem_bytes(name: &str, dtype: Dtype) -> Result<u64> {
     })
 }
 
+/// The width a buffered recurrence input's rows of `width` elements of
+/// `elem` bytes lie at: its own, or as much wider as a page of them takes to
+/// fill whole pool rows. Its content is the leading `width` columns.
+#[must_use]
+pub fn rs_pitch(width: u32, elem: u64, page: u32) -> u32 {
+    let step = ROW_BYTES / gcd(ROW_BYTES, u64::from(page) * elem);
+    narrow(u64::from(width).next_multiple_of(step))
+}
+
+/// Each state row's block, `rows.state`'s own where the plane runs share a
+/// chunk. Where they share none, every block is laid one row padded past its
+/// stride (the kernels read it at the row's front) to a run of few leading
+/// bits, however many make the smallest chunk.
+fn paced<'a>(
+    rows: &Rows<'_>,
+    lists: impl Iterator<Item = &'a Shape>,
+    unit: u64,
+) -> Result<Vec<Option<(u32, u32, Dtype)>>> {
+    let mut lists_grain = lcm(TILE_BYTES, unit.max(1));
+    for plane in lists.flat_map(|shape| &shape.planes) {
+        lists_grain = lcm(lists_grain, plane.run);
+    }
+    let mut blocks = Vec::new();
+    for (at, state) in rows.state.iter().enumerate() {
+        if let Some((per, width, dtype)) = *state {
+            let elem = elem_bytes(cache_name(rows.trace, at), dtype)?;
+            blocks.push((at, u64::from(per) * u64::from(width) * elem, elem, dtype));
+        }
+    }
+    let grain = |bits: u32| {
+        (blocks.iter()).fold(lists_grain, |grain, &(_, run, ..)| {
+            lcm(grain, rounded(run, bits))
+        })
+    };
+    let own = u64::BITS;
+    if grain(own) <= MOST_CHUNK {
+        return Ok(rows.state.clone());
+    }
+    // The rounding of the smallest chunk, the least padded of two alike.
+    let bits = (1..=5).rev().min_by_key(|&bits| grain(bits)).unwrap_or(own);
+    let mut state = rows.state.clone();
+    for (at, run, elem, dtype) in blocks {
+        let to = rounded(run, bits);
+        if to != run {
+            state[at] = Some((1, narrow(to / elem), dtype));
+        }
+    }
+    Ok(state)
+}
+
+/// `run` rounded up to a number of at most `bits` leading bits.
+fn rounded(run: u64, bits: u32) -> u64 {
+    let low = (u64::BITS - run.leading_zeros()).saturating_sub(bits);
+    run.next_multiple_of(1 << low)
+}
+
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
@@ -344,10 +400,30 @@ impl Layout {
             shapes.push(buffer);
             shapes.extend(ring);
         }
+        let mut rs_shape: Option<Shape> = None;
+        if !rows.rs.is_empty() {
+            let mut planes = Vec::new();
+            for (at, &(width, dtype)) in rows.rs.iter().enumerate() {
+                let width = rs_pitch(width, elem_bytes("rs buffer", dtype)?, page);
+                let run = u64::from(page) * u64::from(width) * elem_bytes("rs buffer", dtype)?;
+                planes.push(Plane {
+                    what: What::Rs { plane: at as u32 },
+                    dtype,
+                    width,
+                    per: page,
+                    run,
+                    piece: 0,
+                    offset: 0,
+                });
+            }
+            rs_shape = Some(lay(ShapeId(0), Kind::Rs, page, planes, Vec::new()));
+        }
+
         // One fixed shape a distinct state block size, in row order of its
         // first row.
         let mut blocks: Vec<(u64, Vec<Plane>, Vec<u32>)> = Vec::new();
-        for (at, state) in rows.state.iter().enumerate() {
+        let state = paced(rows, shapes.iter().chain(rs_shape.as_ref()), unit)?;
+        for (at, state) in state.iter().enumerate() {
             let Some((per, width, dtype)) = *state else {
                 continue;
             };
@@ -370,24 +446,6 @@ impl Layout {
                 None => blocks.push((run, vec![plane], vec![at as u32])),
             }
         }
-        let mut rs_shape: Option<Shape> = None;
-        if !rows.rs.is_empty() {
-            let mut planes = Vec::new();
-            for (at, &(width, dtype)) in rows.rs.iter().enumerate() {
-                let run = u64::from(page) * u64::from(width) * elem_bytes("rs buffer", dtype)?;
-                planes.push(Plane {
-                    what: What::Rs { plane: at as u32 },
-                    dtype,
-                    width,
-                    per: page,
-                    run,
-                    piece: 0,
-                    offset: 0,
-                });
-            }
-            rs_shape = Some(lay(ShapeId(0), Kind::Rs, page, planes, Vec::new()));
-        }
-
         // The chunk: a multiple of every run, of a tile, and of the kv list
         // slot where that costs nothing past the target; never smaller than
         // a list slot or a state block.
@@ -403,12 +461,16 @@ impl Layout {
             grain = lcm(grain, *run);
             least = least.max(*run);
         }
-        if grain > MOST_CHUNK {
+        // A state block lies whole in a chunk: one past the bound (a video
+        // decoder's frame cache) takes a chunk of its size.
+        let largest = blocks.iter().map(|&(run, ..)| run).max().unwrap_or(0);
+        let most = MOST_CHUNK.max(largest);
+        if grain > most {
             return Err(Fault::Unbound {
                 what: format!(
                     "a pool whose plane runs share no chunk size under {} MiB (their least \
                      common multiple is {grain} bytes)",
-                    MOST_CHUNK >> 20
+                    most >> 20
                 ),
             });
         }
