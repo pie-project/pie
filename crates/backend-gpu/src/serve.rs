@@ -1400,6 +1400,10 @@ pub struct Shell<B: Serve> {
     /// Serving fires whose walk matched no armed body, by what they were:
     /// each named once ([`Plan::Fill`]).
     unarmed_named: std::collections::BTreeSet<String>,
+    /// The load's kernels push a row count, so a fire of a row count no armed
+    /// body was recorded at matches none: stated eager at load by the
+    /// backend's arm walk, it walks eagerly, never recorded.
+    pub eager_unlaid: bool,
     /// The tier moves through the host since the last count that found
     /// frames in flight and waited for them ([`Shell::drained_serving`]).
     drained: u64,
@@ -3368,6 +3372,7 @@ impl<B: Serve> Shell<B> {
             armed: false,
             serving: false,
             unarmed_named: std::collections::BTreeSet::new(),
+            eager_unlaid: false,
             drained: 0,
             walked: (0, 0),
             walk_only: false,
@@ -9396,6 +9401,13 @@ impl<B: Serve> Shell<B> {
             prepared.rung,
             prepared.arm,
         );
+        if self.eager_unlaid {
+            self.eager_next = true;
+            return Ok(Plan::Walk {
+                keep: None,
+                split: false,
+            });
+        }
         if cfg!(debug_assertions) && self.serving {
             return Err(Fault::Unbound {
                 what: format!(
