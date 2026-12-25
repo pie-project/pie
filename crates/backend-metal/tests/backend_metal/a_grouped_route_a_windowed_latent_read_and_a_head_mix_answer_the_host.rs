@@ -197,7 +197,8 @@ fn slot(keys: u32, page: u32, lane: u32, j: usize) -> usize {
 }
 
 /// The latent attention of two lanes in one fire, over every key its window
-/// holds or over a selection of them.
+/// holds or over a selection of them; a selection's and a window's land each
+/// head's log-sum-exp.
 fn latent_read(bench: &mut Bench, latent: u32, window: Option<u32>, selected: bool) {
     const HEADS: u32 = 10;
     const ROPE: u32 = 32;
@@ -260,7 +261,18 @@ fn latent_read(bench: &mut Bench, latent: u32, window: Option<u32>, selected: bo
             )
         } else {
             mla::attention_decode(
-                sink, qt, pt, &pool, window, at_t, of, HEADS, latent, scale, o,
+                sink,
+                qt,
+                pt,
+                &pool,
+                window,
+                at_t,
+                of,
+                HEADS,
+                latent,
+                scale,
+                o,
+                window.map(|_| lse),
             )
         }
         .expect("the latent attention");
@@ -282,7 +294,7 @@ fn latent_read(bench: &mut Bench, latent: u32, window: Option<u32>, selected: bo
                 })
                 .collect();
             let sum: f32 = read.iter().map(|(p, _)| p).sum();
-            if selected {
+            if selected || window.is_some() {
                 let got = f32::from_le_bytes(lse[row * 4..][..4].try_into().unwrap());
                 assert!(
                     (got - sum.log2()).abs() < 1e-3,
