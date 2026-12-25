@@ -4716,10 +4716,12 @@ fn names_a_plane(dtype: Dtype) -> bool {
 }
 
 /// Whether an import writes a weight at `dtype` from a wide one: a
-/// quantized dtype naming one plane, of a scheme the encoder writes.
+/// quantized dtype naming one plane, of a scheme the encoder writes. u8g32
+/// is what Metal reads i8g32 as, and no artifact holds it.
 #[must_use]
 pub fn encoded_on_import(dtype: Dtype) -> bool {
     !dtype.placed()
+        && dtype != Dtype::U8g32
         && crate::compute_dtype(dtype).is_some_and(|wide| wide != dtype)
         && names_a_plane(dtype)
         && matches!(encoding(dtype), Encoding::Quant(spec) if spec.scheme.encodes())
