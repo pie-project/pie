@@ -1,5 +1,6 @@
-//! MiniMax-H3 as diffusers releases it (a pipeline's `transformer` and
-//! `text_encoder` and `vae` under `dit.`, `te.` and `vae.`): each attention's q, k and v
+//! MiniMax-H3 as diffusers releases it (a pipeline's `transformer`,
+//! `text_encoder`, `vae` and `audio_vae` under `dit.`, `te.`, `vae.` and
+//! `avae.`, the last's kernels weight-normed): each attention's q, k and v
 //! apart, each feed-forward's packed input `[up | gate]`, each block's
 //! adaLN rows shift before scale. Imported, a block's q, k and v land as
 //! its one `qkv`, its feed-forward's halves as `[gate | up]`, and each
@@ -116,10 +117,56 @@ fn release() -> Vec<Held> {
     put(l("mlp.gate_proj.weight"), vec![25_600, TE], "BF16");
     put(l("mlp.up_proj.weight"), vec![25_600, TE], "BF16");
     put(l("mlp.down_proj.weight"), vec![TE, 25_600], "BF16");
+    for (name, shape) in audio_vae() {
+        put(name, shape, "F32");
+    }
     t
 }
 
-/// The statistics its VAE's config states of its latent's channels, its
+/// Its audio VAE's decoder as its release holds it, f32: the 1x1
+/// `dec_in_proj`, then BigVGAN's, each kernel a weight norm's `weight_g`
+/// and `weight_v`, each anti-aliased activation its SnakeBeta's scales and
+/// its two filters.
+fn audio_vae() -> Vec<(String, Vec<u64>)> {
+    let mut t = Vec::new();
+    let mut normed = |stem: String, out: u64, c_in: u64, taps: u64, bias: Option<u64>| {
+        t.push((format!("{stem}.weight_g"), vec![out, 1, 1]));
+        t.push((format!("{stem}.weight_v"), vec![out, c_in, taps]));
+        if let Some(n) = bias {
+            t.push((format!("{stem}.bias"), vec![n]));
+        }
+    };
+    let d = |leaf: &str| format!("avae.decoder.{leaf}");
+    normed(d("conv_pre"), 1024, 2048, 7, Some(1024));
+    let mut acts = Vec::new();
+    for (i, k) in [9, 9, 4, 4, 4, 4, 4].into_iter().enumerate() {
+        let c_in = 1024 >> i;
+        let ch = c_in / 2;
+        // (a transposed kernel `[in, out, taps]`, normed over its inputs)
+        normed(d(&format!("ups.{i}.0")), c_in, ch, k, Some(ch));
+        for (j, kernel) in [3, 7, 11].into_iter().enumerate() {
+            let rb = d(&format!("resblocks.{}", 3 * i + j));
+            for n in 0..3 {
+                normed(format!("{rb}.convs1.{n}"), ch, ch, kernel, Some(ch));
+                normed(format!("{rb}.convs2.{n}"), ch, ch, kernel, Some(ch));
+            }
+            acts.extend((0..6).map(|n| (format!("{rb}.activations.{n}"), ch)));
+        }
+    }
+    acts.push((d("activation_post"), 8));
+    normed(d("conv_post"), 1, 8, 7, None);
+    for (stem, ch) in acts {
+        t.push((format!("{stem}.act.alpha"), vec![ch]));
+        t.push((format!("{stem}.act.beta"), vec![ch]));
+        t.push((format!("{stem}.upsample.filter"), vec![1, 1, 12]));
+        t.push((format!("{stem}.downsample.lowpass.filter"), vec![1, 1, 12]));
+    }
+    t.push(("avae.dec_in_proj.weight".into(), vec![2048, 32, 1]));
+    t.push(("avae.dec_in_proj.bias".into(), vec![2048]));
+    t
+}
+
+/// The statistics each VAE's config states of its latent's channels, its
 /// components under their prefixes as a pipeline's are: seeded, not the
 /// release's.
 fn config() -> serde_json::Value {
@@ -130,7 +177,7 @@ fn config() -> serde_json::Value {
             .collect();
         serde_json::json!({"latents_mean": mean, "latents_std": std})
     };
-    serde_json::json!({"vae": stats(24, 0.37)})
+    serde_json::json!({"vae": stats(24, 0.37), "avae": stats(32, 0.61)})
 }
 
 /// The rows `[from, from + count)` of a `width`-byte-row plane.
