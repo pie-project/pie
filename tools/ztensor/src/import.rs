@@ -292,10 +292,27 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let args = args;
     let serves = runtime::engine::load::deployment(&deployment)?;
-    let contract = serves
-        .canonical_contract(&opened)
-        .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
+    let contract = serves.canonical_contract(&opened).map_err(|why| {
+        let program = &serves.program().program;
+        let tune = match (program.names_size(), program.restating(&opened)) {
+            (true, Some(args)) => format!("; a tune of it built so is imported with `-a {}`", {
+                args.to_string().replace(' ', " -a ")
+            }),
+            (false, _) if !program.sizes().is_empty() => {
+                "; a tune of one of its sizes is imported as the one `-a size=...` names"
+                    .to_string()
+            }
+            _ => String::new(),
+        };
+        anyhow!("`{deployment}` does not read this checkpoint: {why}{tune}")
+    })?;
     let consulted = poem::import::consulted();
+    for differs in poem::import::format::differing() {
+        eprintln!(
+            "convert: WARNING - it is imported and served as `{deployment}`, as named, though \
+             {differs}"
+        );
+    }
     runtime::catalog::whole(&serves.program().program, &opened, &contract)
         .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
     for told in requantized(&contract, &opened)? {

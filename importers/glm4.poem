@@ -8,6 +8,7 @@
 load("../models/glm4.poem", "config")
 load("./lib/chat.poem", "templated")
 load("./lib/codec.poem", "passes_draft", "read_bank", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read(b, s):
     """A Transformers checkpoint under `model.`: each expert apart, a dense
@@ -58,9 +59,9 @@ def checkpoints(b, s, m):
         told = told,
         recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has(last),
         # 4.7 dropped the word that turns thinking off.
-        states = templated(c, {
+        states = dict(computes(c.theta, c.norm_eps), **templated(c, {
             "glm45": wording(has = ["/nothink"]),
             "glm47": wording(lacks = ["/nothink"]),
-        }),
+        })),
         extra = read,
     )]

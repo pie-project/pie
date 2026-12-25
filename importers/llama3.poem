@@ -54,7 +54,7 @@ def checkpoints(b, s, m):
     states = dict(turns_at(c.theta), **{
         "rope_scaling.factor": c.rope_factor,
         "chat_template": UNTHINKING,
-        "max_position_embeddings": 8192 if c.rope_factor == None else 131072,
+        "max_position_embeddings": telltale(8192 if c.rope_factor == None else 131072),
     })
     return [
         checkpoint(

@@ -7,7 +7,7 @@
 load("../models/qwen25.poem", "config")
 load("./lib/chat.poem", "UNTHINKING", "templated")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_hf(b, s):
     read_weight(b, s.embed, "model.embed_tokens.weight")
@@ -32,7 +32,7 @@ def checkpoints(b, s, m):
     (`config(**m.args)` its dimensions)."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     c = config(**m.args)
-    states = dict(turns_at(c.theta), **templated(c, {"qwen25": UNTHINKING}))
+    states = dict(computes(c.theta, c.norm_eps, m.args.get("yarn")), **templated(c, {"qwen25": UNTHINKING}))
     return [
         checkpoint(
             "hf",

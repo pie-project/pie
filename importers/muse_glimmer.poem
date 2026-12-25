@@ -9,6 +9,7 @@
 
 load("../models/muse_glimmer.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def widened(b, w, name, part = None):
     """`w` at the compute dtype, a quantized leg widened as it is read."""
@@ -107,8 +108,9 @@ def gated(trunk):
 def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     # 1.5's trunk is of the same shapes, over a longer context.
-    context = 1048576 if hasattr(config(**m.args), "vision") else 131072
-    states = {"text_config.max_position_embeddings": context}
+    c = config(**m.args)
+    context = 1048576 if hasattr(c, "vision") else 131072
+    states = dict(computes(c.theta, c.norm_eps), **{"text_config.max_position_embeddings": telltale(context)})
     return [
         checkpoint(
             "hf",

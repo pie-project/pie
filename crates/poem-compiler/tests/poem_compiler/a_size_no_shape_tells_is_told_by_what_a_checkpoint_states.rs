@@ -7,7 +7,7 @@ use std::path::Path;
 
 use poem::Arg;
 use poem::star::{Knobs, Program, Source};
-use poem_compiler::catalog::{entries, models_dir};
+use poem_compiler::catalog::{Deployment, entries, models_dir};
 use poem_compiler::identify::identify_entry;
 use serde_json::{Map, Value, json};
 
@@ -285,4 +285,59 @@ fn a_checkpoint_is_the_size_and_form_it_states_and_refused_where_it_states_neith
         cut.is_ok(),
         "a miniature is cut to its first layers: {cut:?}"
     );
+}
+
+/// A tune may state otherwise than the model it was made of. Named to be one
+/// of its sizes it is read as that one where only what tells releases apart
+/// differs, each difference told; a number the program computes with has to be
+/// stated of it, and the refusal's arguments are those that do.
+#[test]
+fn a_tune_named_to_be_a_size_is_read_as_it_unless_it_computes_otherwise() {
+    let template = json!({"chat_template": "a <think> b"});
+    let states = [
+        ("config.json", json!({"rope_theta": 3e4, "context": 9})),
+        ("tokenizer_config.json", template),
+    ];
+    let tune = release(tensors(2, "weight", false), &states);
+    let source = checkpoint::file::snapshot::open(tune.path()).unwrap();
+    let family = FAMILY
+        .replace(
+            "def model(size = \"a\",",
+            "def model(size = \"a\", theta = None,",
+        )
+        .replace(
+            "    c = SIZES[size]\n",
+            "    c = SIZES[size]\n    theta = theta or c.theta\n",
+        )
+        .replace(
+            "\"rope_theta\": c.theta,",
+            "\"rope_theta\": theta, \"context\": telltale(8),",
+        );
+    let files = Source::files([("tiny.poem", family)]).unwrap();
+    let open = |args: poem::Args| Program::open_with_args(&files, "tiny.poem", &args).unwrap();
+    let read = |args: poem::Args| {
+        let served = Deployment::of_program(open(args), "tiny", &source, None, None, 1, 1);
+        let read = served
+            .map_err(|why| why.0)
+            .and_then(|served| (served.canonical_contract(&source)).map_err(|why| why.to_string()));
+        (read, poem::import::format::differing())
+    };
+    let size = poem::Args::new().with("size", Arg::Str("a".into()));
+    let (refused, _) = read(size.clone());
+    let refused = refused.expect_err("it turns otherwise");
+    assert!(refused.contains("as 30000"), "{refused}");
+    let restating = open(size.clone()).restating(&source).expect("a field");
+    assert_eq!(restating.to_string(), "theta=30000");
+
+    let told = size.with("theta", Arg::Int(30000));
+    let (read_as_a, differs) = read(told.clone());
+    assert_eq!(read_as_a.expect("it is read").tensors.len(), 4);
+    assert_eq!(differs.len(), 2, "{differs:?}");
+    for told in ["`context` as 9", "<think>"] {
+        assert!(differs.iter().any(|d| d.contains(told)), "{differs:?}");
+    }
+    let unnamed = poem::Args::new().with("theta", Arg::Int(30000));
+    let (refused, differs) = read(unnamed);
+    assert!(refused.expect_err("no size is named").contains("`context`"));
+    assert!(differs.is_empty(), "{differs:?}");
 }

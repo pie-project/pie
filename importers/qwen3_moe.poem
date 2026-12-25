@@ -10,7 +10,7 @@ load("../models/qwen3_moe.poem", "config")
 load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "cuts_experts", "read_bank", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
-load("./lib/rope.poem", "turns_at")
+load("./lib/rope.poem", "computes")
 
 def read_trunk(b, s, n):
     read_weight(b, s.attn_norm.w, n("input_layernorm.weight"))
@@ -45,7 +45,7 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     c = config(**m.args)
     # The 2507 releases and Coder turn alike.
-    states = dict(turns_at(c.theta), **templated(c, QWEN3))
+    states = dict(computes(c.theta, 1e-6, m.args.get("yarn")), **templated(c, QWEN3))
     return [
         checkpoint(
             "hf",

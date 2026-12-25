@@ -1483,6 +1483,45 @@ impl fmt::Display for WordingValue {
 #[starlark_value(type = "wording")]
 impl<'v> StarlarkValue<'v> for WordingValue {}
 
+/// What only tells a release from another ([`Stated::tells`]).
+#[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
+pub struct TelltaleValue(#[allocative(skip)] pub(crate) crate::import::format::Want);
+
+starlark_simple_value!(TelltaleValue);
+
+impl fmt::Display for TelltaleValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "telltale({:?})", self.0)
+    }
+}
+
+#[starlark_value(type = "telltale")]
+impl<'v> StarlarkValue<'v> for TelltaleValue {}
+
+/// What a `states` wants at a path: a number, a list of them, a text, a
+/// `wording(...)`, or None for nothing; `None` of any other value.
+pub(crate) fn wanted(want: Value<'_>) -> Option<crate::import::format::Want> {
+    use crate::import::format::Want;
+    use starlark::values::{UnpackValue as _, float::UnpackFloat};
+    let number = |v: Value<'_>| UnpackFloat::unpack_value_opt(v).map(|n| n.0);
+    if want.is_none() {
+        return Some(Want::Nothing);
+    }
+    if let Some(wording) = want.downcast_ref::<WordingValue>() {
+        return Some(wording.0.clone());
+    }
+    if let Some(text) = want.unpack_str() {
+        return Some(Want::Text(text.to_string()));
+    }
+    if let Some(one) = number(want) {
+        return Some(Want::Number(one));
+    }
+    let many = starlark::values::list::ListRef::from_value(want)?;
+    Some(Want::Numbers(
+        many.iter().map(number).collect::<Option<_>>()?,
+    ))
+}
+
 #[starlark_module]
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// A text holding each of `has` and none of `lacks`, as a checkpoint's
@@ -1496,6 +1535,16 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             has: has.items,
             lacks: lacks.items,
         }))
+    }
+
+    /// A value of a checkpoint's `states` that only tells releases apart, the
+    /// program computing nothing of it (`{"model_type": telltale("mistral")}`):
+    /// a tune named to be the model may state another.
+    fn telltale<'v>(#[starlark(require = pos)] value: Value<'v>) -> anyhow::Result<TelltaleValue> {
+        let want = wanted(value).ok_or_else(|| {
+            anyhow::anyhow!("`telltale(value)` takes what a `states` holds, not {value}")
+        })?;
+        Ok(TelltaleValue(want))
     }
 
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
