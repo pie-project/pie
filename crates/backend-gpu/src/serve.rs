@@ -10838,9 +10838,8 @@ struct NamingLane<B: Serve> {
     adapter: Option<u32>,
     media: Option<NamingMedia>,
     boxes: Vec<[u32; 3]>,
-    payload: Vec<u8>,
-    /// The voxel input `payload` feeds.
-    voxel_input: u32,
+    /// What each voxel input its class reads is fed over `boxes`, by its id.
+    payloads: Vec<(u32, Vec<u8>)>,
     inputs: Vec<(engine::fire::InputFeed, InputCell<B>)>,
     /// The score rows the class writes: a capturing lane named reads them
     /// all, so its fire names every kernel a capture asks for.
@@ -10962,11 +10961,13 @@ fn lane_views<B: Serve>(
         .iter()
         .enumerate()
         .filter(|(_, lane)| !lane.boxes.is_empty())
-        .map(|(at, lane)| Clips {
-            lane: at as u32,
-            boxes: &lane.boxes,
-            payload: &lane.payload,
-            input: lane.voxel_input,
+        .flat_map(|(at, lane)| {
+            (lane.payloads.iter()).map(move |(input, payload)| Clips {
+                lane: at as u32,
+                boxes: &lane.boxes,
+                payload,
+                input: *input,
+            })
         })
         .collect();
     (seated, media, clips)
@@ -12168,17 +12169,22 @@ impl<B: Serve> Shell<B> {
             .iter()
             .map(|b| u64::from(b[0]) * u64::from(b[1]) * u64::from(b[2]))
             .sum();
-        // The voxel input the class reads, at its own row.
-        let voxel_input = (self.feeds.inputs.iter())
-            .find(|(input, readers)| input.voxel() && readers.contains(class))
-            .map(|(input, _)| *input);
-        let payload = clip.map_or_else(Vec::new, |seat| {
-            let row_bytes = voxel_input.map_or(seat.row_bytes, |input| input.row_bytes());
-            vec![0u8; (voxels * row_bytes) as usize]
-        });
+        // Each voxel input the class reads, at its own row.
+        let zeros = |row_bytes: u64| vec![0u8; (voxels * row_bytes) as usize];
+        let mut payloads: Vec<(u32, Vec<u8>)> = Vec::new();
+        if let Some(seat) = clip {
+            payloads.extend(
+                (self.feeds.inputs.iter())
+                    .filter(|(input, readers)| input.voxel() && readers.contains(class))
+                    .map(|(input, _)| (input.id, zeros(input.row_bytes()))),
+            );
+            if payloads.is_empty() {
+                payloads.push((0, zeros(seat.row_bytes)));
+            }
+        }
         let mut inputs = Vec::new();
         for (seat, readers) in &self.feeds.inputs {
-            if !readers.contains(class) || (seat.voxel() && !payload.is_empty()) {
+            if !readers.contains(class) || (seat.voxel() && !payloads.is_empty()) {
                 continue;
             }
             let cells = if seat.per_lane() {
@@ -12228,8 +12234,7 @@ impl<B: Serve> Shell<B> {
             adapter: self.corrected.contains(class).then_some(0),
             media,
             boxes,
-            payload,
-            voxel_input: voxel_input.map_or(0, |input| input.id),
+            payloads,
             inputs,
             reads: self
                 .readouts
