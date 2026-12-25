@@ -6627,9 +6627,10 @@ mod lane_share_tests {
         );
         let met: Vec<_> = met.into_iter().flatten().collect();
         // (hunyuan_video's 720x1280 at 129 frames is 118800 patches a lane,
-        // which no fire takes whole: no card holds its `n`, and its seat is
-        // the share of the top its lane gets)
-        let past_top = ["hunyuan_video-"];
+        // and minimax_h3's 15 s at 768x1344 102816, which no fire takes
+        // whole: no card holds their `n`, and a seat is the share of the top
+        // a lane gets)
+        let past_top = ["hunyuan_video-", "minimax_h3-"];
         for (name, stated, lane, seated) in &met {
             let fires = *lane <= u64::from(super::MOST_FIRE_ROWS);
             assert_eq!(
