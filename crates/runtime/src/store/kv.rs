@@ -3436,8 +3436,36 @@ impl KvStore {
         }
     }
 
+    /// The entry kept at the same pages as `ws`'s first `pages`, on the device.
+    fn equal_entry(&self, ws: WorkingSetId, pages: u64) -> Option<(u64, KeptEntry)> {
+        let terminal = self.table.terminal(ws).ok()??;
+        let keys: Option<Vec<_>> = (self.table.path_pages(terminal).into_iter())
+            .take(pages as usize)
+            .map(|(_, key)| key)
+            .collect();
+        let run = self.table.sealed_run(&keys?, true);
+        let last = *run.last().filter(|_| run.len() as u64 == pages)?;
+        let end = |path: &KeptPath| self.table.path_pages(path.terminal).last().map(|p| p.0);
+        (self.cache_node_keys.get(&last.node)?.iter()).find_map(|&id| {
+            let entry = *self.cache.get(&id)?;
+            (entry.path.pages == pages && end(&entry.path) == Some(last)).then_some((id, entry))
+        })
+    }
+
+    /// An entry kept at the same pages is taken over, so equal releases keep
+    /// one copy; one whose row is stronger stays, used now.
     fn keep(&mut self, ws: WorkingSetId, pages: u64, owner: Option<ProcessId>) {
-        let Ok(path) = self.table.keep_prefix(ws, pages) else {
+        let taken = self.equal_entry(ws, pages);
+        let key = |owner| retention::Installed.key_at(owner, self.key_token(pages));
+        if let Some((id, old)) = taken.filter(|(_, old)| key(old.owner) > key(owner)) {
+            self.note_order(old.owner.ok_or(id));
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.last_use = Instant::now();
+            }
+            return;
+        }
+        let held = taken.map(|(_, old)| old.path);
+        let Some(path) = held.or_else(|| self.table.keep_prefix(ws, pages).ok()) else {
             return;
         };
         self.table.lease_cache_root(path.terminal);
@@ -3459,6 +3487,12 @@ impl KvStore {
             },
         );
         self.note_change(terminal, true);
+        if let Some((id, _)) = taken {
+            let heads: Vec<_> = self.splits.iter().filter(|s| s.0 == id).copied().collect();
+            self.splits
+                .extend(heads.into_iter().map(|s| (self.kept, s.1)));
+            self.drop_entries(vec![id], By::Policy);
+        }
     }
 
     /// The device pages of each of `groups` that would leave the device
