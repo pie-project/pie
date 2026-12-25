@@ -897,8 +897,9 @@ SIZES = {
     ),
 }
 
-# Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
+# Qwen3 Next 80B Thinking: the Instruct's dimensions, its own release.
 SIZES["next_80b_a3b_thinking"] = SIZES["next_80b_a3b"]
+# Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
 # The chat format each size's release writes its prompts in, by its name
