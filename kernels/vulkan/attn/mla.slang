@@ -226,9 +226,17 @@ void main(uint3 gid : SV_DispatchThreadID) {
 [[vk::binding(6)]] StructuredBuffer<uint> kv_page_indptr;
 #if defined(PIE_SELECTED)
 [[vk::binding(7)]] StructuredBuffer<int> selection;
-#define MLA_SEGMENTS_AT 8
+#define MLA_NEXT_AT 8
 #else
-#define MLA_SEGMENTS_AT 7
+#define MLA_NEXT_AT 7
+#endif
+// `PIE_LSE`: each (row, head)'s log-sum-exp of its scores, base 2 (as CUDA
+// lands it), minus infinity where it read no key: `[rows, heads]` f32.
+#if defined(PIE_LSE)
+[[vk::binding(MLA_NEXT_AT)]] RWStructuredBuffer<float> lse;
+#define MLA_SEGMENTS_AT (MLA_NEXT_AT + 1)
+#else
+#define MLA_SEGMENTS_AT MLA_NEXT_AT
 #endif
 // The latent and rope pages, in the chunk pool's segments.
 PIE_POOL_SEGMENTS(StructuredBuffer, uint, MLA_SEGMENTS_AT)
@@ -247,6 +255,9 @@ struct Params {
     float sm_scale;
 #if defined(PIE_SELECTED)
     int top_k;
+#else
+    // The keys a row reads back through, itself included; 0 for all.
+    int window;
 #endif
 };
 PIE_PARAMS_FIRED(PIE_PARAMS_AT, Params, params);
@@ -306,12 +317,15 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     }
     float m = -3.0e38;
     float lsum = 0.0;
+#if !defined(PIE_SELECTED)
+    int first_key = params.window > 0 ? max(j_end - params.window, 0) : 0;
+#endif
 
     if (lane == 0u) {
 #if defined(PIE_SELECTED)
         mla_steps = params.top_k;
 #else
-        mla_steps = j_end;
+        mla_steps = j_end - first_key;
 #endif
     }
     GroupMemoryBarrierWithGroupSync();
@@ -321,7 +335,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint srow = row * uint(params.top_k);
 #endif
     for (int n = 0; n < steps; n++) {
+#if defined(PIE_SELECTED)
         int j = n;
+#else
+        int j = first_key + n;
+#endif
         bool live = true;
 #if defined(PIE_SELECTED)
         j = selection[srow + uint(n)];
@@ -368,6 +386,14 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     for (uint p = 0u; p < pairs; p++) {
         o[o_base + lane + p * uint(MLA_LANES)] = pack_bf16(acc[p].x * inv, acc[p].y * inv);
     }
+#if defined(PIE_LSE)
+    if (lane == 0u) {
+        // Minus infinity from a word the shader reads, not a constant: WGSL
+        // refuses an infinite constant.
+        float none = asfloat(0xff800000u | uint(lsum));
+        lse[row * heads + h] = lsum > 0.0 ? (m + log(lsum)) * 1.4426950408889634 : none;
+    }
+#endif
 }
 
 #endif
@@ -379,3 +405,5 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_mla_absorb_out_bf16 PIE_ABSORB_OUT=1 PIE_GROUP_X=64
 // pie:instantiate attn_mla_paged_bf16 PIE_GROUP_X=32
 // pie:instantiate attn_mla_paged_selected_bf16 PIE_SELECTED=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_lse_bf16 PIE_LSE=1 PIE_GROUP_X=32
+// pie:instantiate attn_mla_paged_selected_lse_bf16 PIE_SELECTED=1 PIE_LSE=1 PIE_GROUP_X=32
