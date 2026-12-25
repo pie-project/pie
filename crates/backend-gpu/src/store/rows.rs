@@ -51,7 +51,8 @@ fn fill_threads() -> usize {
 
 /// The tables a plain token-id gather alone reads: bf16, two axes, from
 /// the checkpoint, every reader a `Gather::Embed` with no weights, scales or
-/// concat over the table's own rows.
+/// concat over the table's own rows. A table of one row is none: every gather
+/// reads it whole.
 #[must_use]
 pub fn streamed(trace: &Trace) -> Vec<usize> {
     use poem_ir::residency::{Residency, residency};
@@ -62,6 +63,7 @@ pub fn streamed(trace: &Trace) -> Vec<usize> {
         if !matches!(classes[at], Residency::Rows(_))
             || param.dtype != Dtype::Bf16
             || param.shape.len() != 2
+            || param.shape[0] < 2
         {
             continue;
         }
