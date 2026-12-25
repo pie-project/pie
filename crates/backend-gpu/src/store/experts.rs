@@ -913,6 +913,15 @@ impl<B: GpuApi> ExpertCaches<B> {
                 have: u64::from(cache.shape.seats),
             });
         }
+        let mut pieces = Vec::new();
+        for plane in &layer.planes {
+            if let Some(plane) = host_planes.get(&plane.param) {
+                for &e in seated.keys() {
+                    plane.locate(u64::from(e)..u64::from(e) + 1, &mut pieces)?;
+                }
+            }
+        }
+        host.map().missed(&pieces)?;
         let mut image = vec![0u8; usize::try_from(cache.shape.slot_bytes).unwrap_or(0)];
         let mut entries = vec![0xffu8; layer.experts as usize * 4];
         for (&e, &seat) in &seated {

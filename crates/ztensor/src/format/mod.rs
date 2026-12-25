@@ -169,10 +169,27 @@ impl std::fmt::Debug for Digest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Blocks {
     pub size: u64,
-    pub digests: Vec<Vec<u8>>,
+    /// Each block's digest, one after another, `width` bytes each.
+    pub(crate) digests: Vec<u8>,
+    pub(crate) width: usize,
 }
 
 impl Blocks {
+    /// How many digests it states.
+    pub fn len(&self) -> u64 {
+        self.digests.len().checked_div(self.width).unwrap_or(0) as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.digests.is_empty()
+    }
+
+    /// Block `which`'s digest.
+    pub fn digest(&self, which: u64) -> Option<&[u8]> {
+        let from = usize::try_from(which).ok()?.checked_mul(self.width)?;
+        (self.width > 0).then(|| self.digests.get(from..from + self.width))?
+    }
+
     pub fn count(size: u64, decoded: u64) -> u64 {
         decoded.div_ceil(size)
     }
@@ -190,18 +207,18 @@ impl Blocks {
             ));
         }
         let expected = Self::count(self.size, decoded);
-        if self.digests.len() as u64 != expected {
+        if self.len() != expected {
             return Err(Error::reject(
                 Rule::Schema,
                 format!(
                     "blocks holds {} digests, {expected} blocks of {} cover {decoded} bytes",
-                    self.digests.len(),
+                    self.len(),
                     self.size
                 ),
             ));
         }
         if let Ok(algo) = digest.algorithm() {
-            if self.digests.iter().any(|d| d.len() != algo.width()) {
+            if !self.is_empty() && self.width != algo.width() {
                 return Err(Error::reject(
                     Rule::Schema,
                     format!("every block digest must be {} bytes", algo.width()),
@@ -216,7 +233,10 @@ impl Blocks {
             (text("size"), Value::Uint(self.size)),
             (
                 text("digests"),
-                Value::Array(self.digests.iter().cloned().map(Value::Bytes).collect()),
+                Value::Strings {
+                    width: self.width,
+                    bytes: self.digests.clone(),
+                },
             ),
         ])
     }
@@ -229,25 +249,28 @@ impl Blocks {
             match k.as_text() {
                 Some("size") => size = Some(val.u64_or("blocks.size")?),
                 Some("digests") => {
-                    digests = Some(
-                        val.array_or("blocks.digests")?
-                            .iter()
-                            .map(|d| match d {
-                                Value::Bytes(b) => Ok(b.clone()),
-                                _ => {
-                                    Err(Error::reject(Rule::Schema, "block digests must be bytes"))
-                                }
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    )
+                    digests = Some(match val {
+                        Value::Strings { width, bytes } => (*width, bytes.clone()),
+                        Value::Array(none) if none.is_empty() => (0, Vec::new()),
+                        _ => {
+                            return Err(Error::reject(
+                                Rule::Schema,
+                                "block digests must be byte strings of one length",
+                            ))
+                        }
+                    })
                 }
                 _ => {}
             }
         }
-        let (Some(size), Some(digests)) = (size, digests) else {
+        let (Some(size), Some((width, digests))) = (size, digests) else {
             return missing("blocks", "size/digests");
         };
-        Ok(Blocks { size, digests })
+        Ok(Blocks {
+            size,
+            digests,
+            width,
+        })
     }
 }
 
