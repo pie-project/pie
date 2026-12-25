@@ -284,15 +284,22 @@ SIZES = {
     ),
 }
 
-# What the release samples by where a request says nothing
+# The Thinking release beside each Instruct (`Qwen/Qwen3-VL-2B-Thinking`): its
+# graph, its prompts opening the block.
+THINKING = [_size + "_thinking" for _size in SIZES]
+for _size in THINKING:
+    SIZES[_size] = SIZES[_size.removesuffix("_thinking")]
+
+# What each release samples by where a request says nothing
 # (`generation_config.json`).
 SAMPLING = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
+THINKING_SAMPLING = {_size: {"temperature": 0.8 if _size == "30b_a3b_thinking" else 1.0, "top_p": 0.95, "top_k": 20} for _size in THINKING}
 
 def config(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "qwen3_vl")
+    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = THINKING_SAMPLING.get(size, SAMPLING), format = "qwen3_vl_thinking" if size in THINKING else "qwen3_vl")
     if experts != None and not c.routed:
         fail("Qwen3-VL `{}` routes no experts: `experts` is a routed size's".format(size))
     return c

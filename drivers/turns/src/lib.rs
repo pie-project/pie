@@ -7,7 +7,7 @@
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! what the template cannot hold (tools, above all) is refused, the prompt
 //! is the template's ([`prompt`]), and every token of the answer is
-//! content.
+//! content, but for the thinking block of a model that opens one.
 //!
 //! A program that publishes places (its meta's `places`) is asked for them
 //! by a task's template at the start of the last user message; such a
@@ -69,6 +69,8 @@ struct Model {
     stops: Vec<u32>,
     /// The token its tokenizer opens a text on, if any.
     bos: Option<u32>,
+    /// The tokens of the thinking block it opens, where it does.
+    think: Option<(u32, u32)>,
 }
 
 /// The grammar a request holds the output to, live.
@@ -89,7 +91,17 @@ impl Model {
     fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The template the model's meta states, under its route's `args`: never the request's.
         let template = Template::stated(&inferlet::meta::meta_value()?, args)?;
+        let token = |literal: &str| {
+            inferlet::tokenizer::token_id(literal).ok_or_else(|| {
+                format!("this tokenizer has no `{literal}`, which its model thinks in")
+            })
+        };
+        let think = match template.thinks {
+            true => Some((token("<think>")?, token("</think>")?)),
+            false => None,
+        };
         Ok(Self {
+            think,
             stops: template.stop_ids(inferlet::tokenizer::token_id, || {
                 inferlet::tokenizer::role("eos")
             })?,
@@ -121,12 +133,17 @@ impl Model {
         Ok(Opened {
             prompt,
             guide,
-            read: Plain::new(req, |token| inferlet::model::token_bytes(&[token]).concat()),
+            read: Plain::new(
+                req,
+                |token| inferlet::model::token_bytes(&[token]).concat(),
+                self.think,
+            ),
         })
     }
 }
 
-/// An answer read as text alone: each token's bytes, decoded.
+/// An answer read as text, but for a thinking block it opens: each token's
+/// bytes, decoded.
 struct Plain {
     /// The bytes a token stands for, each kept: a completion's first space
     /// parts it from its prompt, where a tokenizer's decode may drop it.
@@ -135,14 +152,23 @@ struct Plain {
     /// Drop the whitespace a chat's answer opens on: the cue ends where the
     /// model writes it. A completion keeps its own.
     strip_leading: bool,
+    /// The tokens of the block a chat's answer may open, and whether it is
+    /// inside one.
+    think: Option<(u32, u32)>,
+    inside: bool,
+    reasoning: String,
 }
 
 impl Plain {
-    fn new(req: &ChatRequest, bytes: fn(u32) -> Vec<u8>) -> Self {
+    fn new(req: &ChatRequest, bytes: fn(u32) -> Vec<u8>, think: Option<(u32, u32)>) -> Self {
+        let chat = req.raw_prompt.is_none() && req.prompt_tokens.is_none();
         Self {
             bytes,
             decoder: TextDecoder::new(),
-            strip_leading: req.raw_prompt.is_none() && req.prompt_tokens.is_none(),
+            strip_leading: chat,
+            think: think.filter(|_| chat),
+            inside: false,
+            reasoning: String::new(),
         }
     }
 
@@ -157,12 +183,30 @@ impl Plain {
             return Vec::new();
         }
         self.strip_leading = false;
+        if self.inside {
+            self.reasoning.push_str(text);
+            return vec![Event::Reasoning(text.to_string())];
+        }
         vec![Event::Text(text.to_string())]
     }
 }
 
 impl Read for Plain {
     fn feed(&mut self, token: u32) -> Vec<Event> {
+        let marks = (self.think)
+            .is_some_and(|(open, close)| token == if self.inside { close } else { open });
+        if marks {
+            // What each side of a mark opens on is the model's to space.
+            let rest = self.decoder.finish();
+            let mut events = self.text(&rest);
+            if self.inside {
+                events.push(Event::ReasoningEnd);
+                self.think = None;
+            }
+            self.inside = !self.inside;
+            self.strip_leading = true;
+            return events;
+        }
         let text = self.decoder.feed_bytes(&(self.bytes)(token));
         self.text(&text)
     }
@@ -176,7 +220,7 @@ impl Read for Plain {
     }
 
     fn reasoning(&mut self) -> String {
-        String::new()
+        std::mem::take(&mut self.reasoning)
     }
 }
 
@@ -288,8 +332,10 @@ mod tests {
     #[test]
     fn a_completion_keeps_its_first_space_and_a_chat_answer_opens_on_its_word() {
         static T: LazyLock<Tokenizer> = LazyLock::new(llama2);
+        let think = None;
         let content = |req: &ChatRequest, ids: &[u32]| {
-            let read = |_: &Host| Plain::new(req, |id| T.id_to_text(id).unwrap().into_owned());
+            let read =
+                |_: &Host| Plain::new(req, |id| T.id_to_text(id).unwrap().into_owned(), think);
             compat::turn::answer(req, read, ids.iter().copied(), None).content
         };
         let byte = |b: u8| 1 + u32::from(b);
@@ -303,5 +349,30 @@ mod tests {
         let mut tokens = ChatRequest::new(Vec::new());
         tokens.prompt_tokens = Some(vec![1, 2]);
         assert_eq!(content(&tokens, &ids), " Paris is \u{e9}");
+    }
+
+    /// A block the model opens is its reasoning, and the answer behind it is
+    /// content; a completion's marks are its text.
+    #[test]
+    fn a_block_the_model_opens_is_read_apart_from_its_answer() {
+        let bytes = |id: u32| match id {
+            1 => b"<think>".to_vec(),
+            2 => b"</think>".to_vec(),
+            id => vec![u8::try_from(id).unwrap()],
+        };
+        let ids: Vec<u32> = ([1].into_iter())
+            .chain(b"\nhm\n".map(u32::from))
+            .chain([2])
+            .chain(b"\n\nYes".map(u32::from))
+            .collect();
+        let answer = |req: &ChatRequest| {
+            let read = |_: &Host| Plain::new(req, bytes, Some((1, 2)));
+            compat::turn::answer(req, read, ids.iter().copied(), None)
+        };
+        let chat = answer(&ChatRequest::new(vec![Message::text(Role::User, "hi")]));
+        assert_eq!((chat.reasoning.trim(), &*chat.content), ("hm", "Yes"));
+        let mut raw = ChatRequest::new(Vec::new());
+        raw.raw_prompt = Some("Go".into());
+        assert_eq!(answer(&raw).content, "<think>\nhm\n</think>\n\nYes");
     }
 }

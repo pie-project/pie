@@ -32,7 +32,10 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen3_instruct",
     "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
+    "chatml/qwen3_vl_thinking",
+    "chatml/qwq",
     "deepseek/r1",
+    "deepseek/r1_0528",
     "deepseek/r1_distill",
     "deepseek/v3",
     "deepseek/v32",
@@ -80,6 +83,8 @@ pub const NAMES: &[&str] = &[
     "turns/paddleocr_vl",
     "turns/phi4",
     "turns/phi4_mini",
+    "turns/phi4_mini_reasoning",
+    "turns/phi4_reasoning",
     "turns/unlimited_ocr",
 ];
 

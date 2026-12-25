@@ -5,12 +5,13 @@
 //! Where neither states a `stop`, a text ends on the token the model's
 //! tokenizer gives the role `eos`.
 //!
-//! Where an output's thinking or tool calls would be read, there is
-//! nothing: these templates write neither.
+//! Where an output's tool calls would be read, there is nothing: these
+//! templates write none. A model that opens a thinking block itself states
+//! so (`thinks`), and the block is read apart from its answer.
 
 use crate::args::{Args, one_of};
 use crate::vision::Vision;
-use crate::{ChatRequest, Message, Part, Role, ToolChoice};
+use crate::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
 use inferlet::pieces::Pieces;
 use serde_json::{Value, json};
 
@@ -72,7 +73,13 @@ pub struct Template {
     pub end: Option<String>,
     /// How the release reads a picture; `None` refuses one.
     pub vision: Option<Vision>,
+    /// The model answers inside a `<think>` block of its own first, whatever
+    /// a request asks: one that asks not to is refused.
+    pub thinks: bool,
 }
+
+/// What Phi-4-reasoning's template opens every chat on, word for word.
+const PHI4_REASONING: &str = "<|im_start|>system<|im_sep|>You are Phi, a language model trained by Microsoft to help users. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracing, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> {Thought section} </think> {Solution section}. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion. Now, try to solve the following question through the above guidelines:<|im_end|>";
 
 /// A release's knobs, and how it reads a picture.
 #[derive(Clone, Copy)]
@@ -104,6 +111,35 @@ const FORMATS: &[Named] = &[
                 "cue": "<|im_start|>assistant<|im_sep|>",
                 "stop": "<|im_end|>",
                 "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    // The template writes a system message behind its own, in one turn.
+    (
+        "phi4_mini_reasoning",
+        plain(|| {
+            json!({
+                "open": "<|system|>Your name is Phi, an AI math expert developed by Microsoft.<|end|>",
+                "user": "<|user|>{}<|end|>",
+                "assistant": "<|assistant|>{}<|end|>",
+                "cue": "<|assistant|>",
+                "stop": "<|end|>",
+                "end": "<|endoftext|>",
+            })
+        }),
+    ),
+    // The template drops a system message for its own.
+    (
+        "phi4_reasoning",
+        plain(|| {
+            json!({
+                "open": PHI4_REASONING,
+                "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+                "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+                "cue": "<|im_start|>assistant<|im_sep|>",
+                "stop": "<|im_end|>",
+                "end": "<|endoftext|>",
+                "thinks": true,
             })
         }),
     ),
@@ -234,6 +270,7 @@ impl Template {
             Some(value) => Err(format!("`args.{key}` is a boolean, not {value}")),
         };
         let (strip, squeeze) = (flag("strip")?, flag("squeeze")?);
+        let thinks = flag("thinks")?.unwrap_or(false);
         let pictures = match knob("pictures") {
             None => None,
             Some(value) if value == "first" => Some(true),
@@ -289,6 +326,7 @@ impl Template {
             stop,
             end,
             vision,
+            thinks,
         })
     }
 
@@ -331,6 +369,9 @@ impl Template {
         }
         if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
             return None;
+        }
+        if self.thinks && req.thinking == Thinking::Disabled {
+            return Some("this model thinks whatever a request asks".into());
         }
         let Some(chat) = &self.chat else {
             return Some(

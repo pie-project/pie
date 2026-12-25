@@ -298,6 +298,25 @@ mod tests {
         }
     }
 
+    /// QwQ's template drops every past turn's reasoning, the current tool
+    /// loop's too, where Qwen 3's Thinkings replay that one; and its tools
+    /// open on an empty system text's blank line.
+    #[test]
+    fn a_template_that_replays_no_loop_drops_its_reasoning() {
+        let mut call = Message::text(Role::Assistant, "Look.");
+        call.reasoning = "hm".into();
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi"), call]);
+        let written = |format, req: &ChatRequest| build(req, &of(format)).unwrap().tokens;
+        let blocks = |tokens: &[u32]| tokens.iter().filter(|t| **t == 1003).count();
+        assert_eq!(blocks(&written("qwen3_thinking", &req)), 2);
+        assert_eq!(blocks(&written("qwq", &req)), 1);
+        req.messages.truncate(1);
+        assert_eq!(written("qwq", &req), written("qwen3_thinking", &req));
+        req.tools = vec!["{}".into()];
+        let [ours, plain] = ["qwq", "qwen3_thinking"].map(|format| written(format, &req));
+        assert_eq!(ours.len(), plain.len() + 2);
+    }
+
     #[test]
     fn a_template_that_always_thinks_refuses_a_request_not_to() {
         let t = of("qwen38_max");

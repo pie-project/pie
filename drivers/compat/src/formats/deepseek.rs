@@ -205,6 +205,8 @@ pub struct Variant {
     pub unanswered: Unanswered,
     /// A thinking request at the most effort opens on [`MOST_EFFORT`] (V4).
     pub most_effort: bool,
+    /// A blank line parts one system message from the next (R1-0528).
+    pub systems_apart: bool,
 }
 
 /// What a model's `format` names.
@@ -212,6 +214,14 @@ const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
     ("r1_distill", Variant::of(ThinkCue::Open, ToolSyntax::None)),
+    // Its distill: the model opens the block itself.
+    (
+        "r1_0528",
+        Variant {
+            systems_apart: true,
+            ..Variant::of(ThinkCue::None, ToolSyntax::None)
+        },
+    ),
     (
         "v32",
         Variant {
@@ -245,6 +255,7 @@ impl Variant {
             system_turn: false,
             unanswered: Unanswered::Turn,
             most_effort: false,
+            systems_apart: false,
         }
     }
 
@@ -377,7 +388,12 @@ impl Template {
         if !tools.is_empty() && self.calls_tools() {
             text.push_str(&tools_prompt(tools));
         }
-        text.extend(further.iter().copied());
+        let apart = if self.variant.systems_apart {
+            "\n\n"
+        } else {
+            ""
+        };
+        text.extend(further.iter().flat_map(|more| [apart, more]));
         let mut tokens = self.prefix();
         tokens.extend(self.system(&text));
         tokens
