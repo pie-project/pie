@@ -877,6 +877,33 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self.cut(id, self.whole(id))
     }
 
+    /// Value `id`, cut as `cut` ([`Self::tensor`]), as a kernel that reads
+    /// or lands bf16 values by halves binds it: the cut, and the halves of another
+    /// window before the cut's first value in the word the binding starts
+    /// at. A bf16 cut that starts mid-word (a one-wide value's rows past an
+    /// odd row) is bound from the word below, one half of another window
+    /// first, where a binding of words names no window inside a word
+    /// (backend-vulkan and backend-wgpu refuse it); any other cut is bound
+    /// as it stands, none before it.
+    pub fn halves(&self, id: ValueId, cut: Tensor) -> (Tensor, u32) {
+        if cut.dtype != Dtype::Bf16 || self.window().gathered.is_some() {
+            return (cut, 0);
+        }
+        let whole = self.whole(id);
+        let at = |handle: u32| self.handles.get(handle).map(|binding| binding.offset());
+        let (Some(at), Some(from)) = (at(cut.buf), at(whole.buf)) else {
+            return (cut, 0);
+        };
+        if at % 4 != 2 || at < from + 2 {
+            return (cut, 0);
+        }
+        let bytes = u64::from(cut.rows) * u64::from(cut.width) * 2;
+        match self.handles.window(whole.buf, at - 2 - from, bytes + 2) {
+            Ok(word) => (Tensor::new(word, cut.rows, cut.width, cut.dtype), 1),
+            Err(_) => (cut, 0),
+        }
+    }
+
     /// `dst = src` ahead of an arm that then updates `dst` in place. A `dst` the
     /// planner seated over `src` already holds it, and copying a view onto itself
     /// binds it twice writable, which WebGPU refuses.
