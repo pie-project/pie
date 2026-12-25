@@ -4143,10 +4143,9 @@ impl engine::frame::Shell for Shell {
         // A fire that commits its work in parts as it is encoded (the host
         // reads or fills between them, or each kernel is timed) can't map
         // its rs scratch after: all of it is mapped here.
-        let parts = self.pools.rings()
-            || self.host_comm.is_some()
-            || self.tp.is_some()
-            || crate::encode::profiling();
+        let parts = self.pools.rings() || self.host_comm.is_some();
+        #[cfg(target_vendor = "apple")]
+        let parts = parts || self.tp.is_some() || crate::encode::profiling();
         if let Some(seat) = prepared.bindings.rs.as_ref().filter(|_| parts) {
             self.pools.touch(&seat.laid())?;
         }
