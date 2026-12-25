@@ -3749,12 +3749,15 @@ impl Frame {
     pub fn flush(&self) -> Result<()> {
         self.bake(&"flush");
         if self.dry {
-            // A cut the fill's body was recorded with: counted, nothing run.
+            // A cut the fill's body was recorded with: counted, nothing run,
+            // and the hazards settled as the recording's segment settled
+            // them, so the commands after it bake as the body's did.
             self.inner
                 .cuts
                 .lock()
                 .expect("cuts lock poisoned")
                 .push(vk::CommandBuffer::null());
+            self.hazards_settled();
             return Ok(());
         }
         let core = &self.inner.core;
