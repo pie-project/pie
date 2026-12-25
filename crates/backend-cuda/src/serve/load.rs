@@ -3702,6 +3702,10 @@ impl Shell {
         shell.programs.set_fire_readouts(
             u32::try_from(u64::from(shell.budget.max_tokens).max(voxel_rows)).unwrap_or(u32::MAX),
         );
+        let layout = shell.pools.layout();
+        shell
+            .programs
+            .set_run_bytes(u64::from(layout.segment_chunks) * layout.chunk_bytes);
         // A fire that replays a recorded body carves for the body's lane
         // capacity, not its own lanes: the rungs stated to the runtime
         // follow that carve, so state is never lent under a carve a fire
