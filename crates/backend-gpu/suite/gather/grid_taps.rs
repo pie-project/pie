@@ -1,0 +1,65 @@
+//! `gather.grid_taps` over the stills of a window behind another's patches:
+//! each patch taps by its own still's grid, the segments counting the fire's
+//! rows and the positions the window's.
+
+use backend_gpu::kernels_slang::Tensor;
+use backend_gpu::kernels_slang::gather::pixels;
+use poem_ir::Dtype;
+
+use crate::gpu::Gpu;
+
+/// The table's side, and each still's `(rows, cols)` of patches.
+const SIDE: i32 = 5;
+const STILLS: [(i32, i32); 3] = [(3, 3), (5, 9), (9, 2)];
+
+#[test]
+fn a_window_behind_other_patches_taps_by_its_own_stills() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (mut positions, mut grids, mut segments, mut want) = (vec![], vec![], vec![700], vec![]);
+    for (rows, cols) in STILLS {
+        grids.extend([1, rows, cols]);
+        for (row, col) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
+            positions.extend([0, row, col]);
+            // Stretched corner to corner: each axis's place on the table.
+            let place = |at: i32, size: i32| at as f32 * (SIDE - 1) as f32 / (size - 1) as f32;
+            want.push([place(row, rows), place(col, cols)]);
+        }
+        segments.push(segments.last().unwrap() + rows * cols);
+    }
+    let n = want.len();
+    let t = |b: u32, r: usize, w: usize, d: Dtype| Tensor::new(b, r as u32, w as u32, d);
+    let (p, g, s) = (
+        gpu.up_i32(&positions),
+        gpu.up_i32(&grids),
+        gpu.up_i32(&segments),
+    );
+    let (ids, weights) = (gpu.up_i32(&vec![0; 4 * n]), gpu.up_f32(&vec![0.0; 4 * n]));
+    gpu.run(|c| {
+        pixels::grid_taps(
+            c,
+            t(p, n, 3, Dtype::I32),
+            t(g, STILLS.len(), 3, Dtype::I32),
+            t(s, segments.len(), 1, Dtype::I32),
+            0,
+            SIDE as u32,
+            t(ids, n, 4, Dtype::I32),
+            t(weights, n, 4, Dtype::F32),
+        )
+    });
+    let (ids, weights) = (gpu.down_u32(ids, 4 * n), gpu.down_f32(weights, 4 * n));
+    for (patch, want) in want.iter().enumerate() {
+        // The taps' mean place, which a bilinear tap's is.
+        let mut got = [0.0f32; 2];
+        for tap in 4 * patch..4 * patch + 4 {
+            got[0] += weights[tap] * (ids[tap] / SIDE as u32) as f32;
+            got[1] += weights[tap] * (ids[tap] % SIDE as u32) as f32;
+        }
+        assert!(
+            (got[0] - want[0]).abs() < 1e-4 && (got[1] - want[1]).abs() < 1e-4,
+            "patch {patch}: {got:?}, not {want:?}"
+        );
+    }
+}
