@@ -614,6 +614,118 @@ fn a_channel_attends_its_group_within_its_clip() {
     }
 }
 
+/// A row scores its clip's keys, or its chunks', by content and by distance:
+/// the host's answer, over clips of either order, a row of no clip zero.
+#[test]
+fn a_row_scores_the_keys_of_its_clip_by_their_distance() {
+    use attn::rel_pos::{Rel, attention};
+    use poem_ir::Chunks;
+    const BASE: f32 = 10_000.0;
+    let (heads, d, scale) = (2usize, 6usize, 0.4f32);
+    let c = heads * d;
+    let rows = 56usize;
+    let [q, k, v] = [31, 32, 33].map(|seed| data(rows * c, seed));
+    let proj = data(c * c, 34);
+    let [u, w] = [35, 36].map(|seed| data(c, seed));
+    // `rel(r)`: the projection of the sinusoid of distance `r`.
+    let rel = |r: i64| -> Vec<f64> {
+        let wave: Vec<f64> = (0..c)
+            .map(|i| {
+                let angle = r as f64 / f64::from(BASE).powf((i / 2 * 2) as f64 / c as f64);
+                if i % 2 == 0 { angle.sin() } else { angle.cos() }
+            })
+            .collect();
+        (proj.chunks(c))
+            .map(|row| row.iter().zip(&wave).map(|(a, b)| f64::from(*a) * b).sum())
+            .collect()
+    };
+    for (clips, chunks) in [
+        ([[35, 1, 1, 0], [18, 1, 1, 35], [0, 0, 0, 53]], None),
+        (
+            [[18, 1, 1, 0], [35, 1, 1, 18], [0, 0, 0, 53]],
+            Some(Chunks { size: 4, left: 2 }),
+        ),
+    ] {
+        let mut b = Bench::new();
+        let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+        let pt = b.bf16(c as u32, c as u32, &proj);
+        let [ut, wt] = [&u, &w].map(|x| b.f32(heads as u32, d as u32, x));
+        let grid = b.i32(clips.len() as u32, 4, &flat(&clips));
+        let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+        if !b
+            .run(|ctx| {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                    let gv = l.read(grid)?;
+                    let rel = Rel {
+                        proj: l.read(pt)?,
+                        u: l.read(ut)?,
+                        v: l.read(wt)?,
+                        base: BASE,
+                    };
+                    let y = attention(
+                        l.f(),
+                        qv,
+                        kv,
+                        vv,
+                        gv,
+                        rel,
+                        heads as u32,
+                        scale,
+                        chunks,
+                        o.landing(),
+                        0,
+                    )?;
+                    l.land(o, y)
+                })
+            })
+            .unwrap()
+        {
+            return;
+        }
+        let mut want = vec![0.0f32; rows * c];
+        for [n, .., off] in clips {
+            for i in 0..n {
+                let (first, last) = match chunks {
+                    None => (0, n),
+                    Some(Chunks { size, left }) => {
+                        let (size, left) = (size as i32, left as i32);
+                        (
+                            (i / size - left).max(0) * size,
+                            ((i / size + 1) * size).min(n),
+                        )
+                    }
+                };
+                let row = (off + i) as usize * c;
+                for h in 0..heads {
+                    let scores: Vec<f64> = (first..last)
+                        .map(|j| {
+                            let (key, far) = ((off + j) as usize * c, rel(i64::from(i - j)));
+                            let sum: f64 = (h * d..(h + 1) * d)
+                                .map(|x| {
+                                    let q = f64::from(q[row + x]);
+                                    (q + f64::from(u[x])) * f64::from(k[key + x])
+                                        + (q + f64::from(w[x])) * far[x]
+                                })
+                                .sum();
+                            (sum * f64::from(scale)).exp()
+                        })
+                        .collect();
+                    let sum: f64 = scores.iter().sum();
+                    for x in h * d..(h + 1) * d {
+                        let mixed: f64 = (first..last)
+                            .zip(&scores)
+                            .map(|(j, s)| s * f64::from(v[(off + j) as usize * c + x]))
+                            .sum();
+                        want[row + x] = round_bf16((mixed / sum) as f32);
+                    }
+                }
+            }
+        }
+        assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
+    }
+}
+
 /// Planes resized to a larger and a smaller extent, and one row to one, the
 /// corners aligned and not: the host's bilinear answer, a row of no clip zero.
 #[test]
