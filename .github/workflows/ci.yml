@@ -63,7 +63,7 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p server --no-default-features -- -D warnings
 
   apple:
-    name: "apple: backend-metal clippy + libpie for iOS"
+    name: "apple: backend-metal clippy + libpie for iOS + Swift package"
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,6 +77,15 @@ jobs:
         run: cargo clippy --no-deps --all-targets -p backend-metal -- -D warnings
       - name: cargo check (libpie for iOS)
         run: cargo check -p pie-c --target aarch64-apple-ios
+      # An app links the frameworks libpie calls by what Package.swift names,
+      # which no cargo build reads.
+      - name: swift build (macOS)
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          packages/swift/build-xcframework.sh dev aarch64-apple-darwin
+          swift build --package-path packages/swift
 
   workspace-test:
     name: "workspace: build + test"
