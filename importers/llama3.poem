@@ -6,6 +6,7 @@
 # field in the model's state.
 
 load("../models/llama3.poem", "config")
+load("./lib/chat.poem", "UNTHINKING")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 load("./lib/gguf.poem", "gguf", "plain", "read_decoder")
 load("./lib/rope.poem", "turns_at")
@@ -52,6 +53,7 @@ def checkpoints(b, s, m):
     # Llama 3's own context, and the one its scaled rope reaches.
     states = dict(turns_at(c.theta), **{
         "rope_scaling.factor": c.rope_factor,
+        "chat_template": UNTHINKING,
         "max_position_embeddings": 8192 if c.rope_factor == None else 131072,
     })
     return [

@@ -9,3 +9,14 @@ def templated(c, words):
     if format == None:
         return {"chat_template": None}
     return {"chat_template": words.get(format, wording())}
+
+# The words of the chat formats Qwen 3's releases share between them.
+QWEN3 = {
+    "qwen3": wording(has = ["enable_thinking"]),
+    "qwen3_instruct": wording(lacks = ["<function=", "<think>"]),
+    "qwen3_thinking": wording(has = ["<think>"], lacks = ["enable_thinking"]),
+    "qwen3_coder": wording(has = ["<function="], lacks = ["<think>"]),
+}
+
+# Of a format that never thinks: a tune of its model that does is another's.
+UNTHINKING = wording(lacks = ["<think>"])
