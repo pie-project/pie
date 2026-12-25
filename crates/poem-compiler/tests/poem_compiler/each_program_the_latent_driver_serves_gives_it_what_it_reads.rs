@@ -50,30 +50,33 @@ const SERVED: [&str; 13] = [
     "z_image(size=turbo)",
 ];
 
-/// Those of [`SERVED`] whose release samples without guidance: distilled, its pipeline
-/// guiding none of it (`latent.guidance` `none`).
-const UNGUIDED: [&str; 5] = [
+/// Those of [`SERVED`] and [`FILMED`] whose release samples without guidance: distilled, its
+/// pipeline guiding none of it (`latent.guidance` `none`).
+const UNGUIDED: [&str; 6] = [
     "flux(size=schnell)",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
     "flux3(size=klein)",
     "p_image(size=oss)",
+    "ltx2(size=2p5)",
 ];
 
 /// The sound families it serves (`/v1/audio/generations`).
 const SOUNDED: [&str; 1] = ["stable_audio(size=open_1p0)"];
 
 /// The video families it serves (`/v1/videos/generations`).
-const FILMED: [&str; 2] = ["wan2(size=t2v_1p3b)", "hunyuan_video(size=13b)"];
+const FILMED: [&str; 3] = [
+    "wan2(size=t2v_1p3b)",
+    "hunyuan_video(size=13b)",
+    "ltx2(size=2p5)",
+];
 
 /// Those it cannot sample: a prompt read under tokenizers no condition states, a conditioning
-/// the driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
-/// encoder or tokenizer (a one-step restorer, served apart: [`RESTORERS`]), or a canvas in the
-/// language model's own lane.
-const APART: [&str; 5] = [
+/// the driver does not bind or does not meet, a clip, no text encoder or tokenizer (a one-step
+/// restorer, served apart: [`RESTORERS`]), or a canvas in the language model's own lane.
+const APART: [&str; 4] = [
     "hunyuan3_image(size=80b_a13b)",
     "kandinsky_sr(size=2p0)",
-    "ltx2(size=2p5)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
 ];
@@ -688,7 +691,8 @@ fn stable_audio_guides_beside_zeros_its_seconds_rows_too() {
 /// A clip's sound decoded as its meta states it (`latent.sound`): its stream a value of the
 /// `stream` switch the denoiser samples a latent on, rows of its own, and its reading one the
 /// program states, reading that stream out as the output it names, at a rate, channels and
-/// rows a latent row all past 0. A program stating none is served silent.
+/// rows a latent row all past 0, and the rows its decoder makes fewer in all (`fewer`, where
+/// stated) a count under a latent row's. A program stating none is served silent.
 #[test]
 fn each_stated_sound_is_one_its_program_decodes() {
     let every = (SERVED.iter())
@@ -720,6 +724,14 @@ fn each_stated_sound_is_one_its_program_decodes() {
             meta["latent"]["stream_rates"].get(&stream).is_some(),
             "{entry}: its sound's stream `{stream}` states no `latent.stream_rates`"
         );
+        if let Some(fewer) = sound.get("fewer") {
+            assert!(
+                fewer
+                    .as_u64()
+                    .is_some_and(|n| n < sound["hop"].as_u64().unwrap_or(0)),
+                "{entry}: `latent.sound.fewer` is {fewer}, not a count under its `hop`"
+            );
+        }
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));

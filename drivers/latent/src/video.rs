@@ -593,7 +593,9 @@ pub fn decode_passes(
 /// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
 /// through the reading `reading` (on that stream), which reads it out as
 /// `hop` rows of `output` a row of it, each `channels` samples, one a
-/// channel, at `rate` Hz.
+/// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
+/// them (a causal one's first latent row decodes to fewer samples than
+/// the rest), 0 where the meta states none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -602,6 +604,7 @@ pub struct SoundDecode {
     pub rate: u32,
     pub channels: u32,
     pub hop: u32,
+    pub fewer: u32,
 }
 
 impl SoundDecode {
@@ -629,7 +632,21 @@ impl SoundDecode {
             rate: count("rate")?,
             channels: count("channels")?,
             hop: count("hop")?,
+            fewer: match sound.get("fewer") {
+                None => 0,
+                Some(n) => (n.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        format!("this model's `latent.sound` states `fewer` of {n}, not a count")
+                    })?,
+            },
         }))
+    }
+
+    /// The samples a channel its decode of `rows` latent rows reads out.
+    #[must_use]
+    pub fn samples(&self, rows: u32) -> u32 {
+        (rows * self.hop).saturating_sub(self.fewer)
     }
 }
 
@@ -678,12 +695,24 @@ async fn decoded_sound(
     if decl.state {
         pass.state(&[&ws], StateGeometry::default())?;
     }
-    let latent = Channel::new([rows, width], dtype::f32).queued();
+    // (a decode of convolutions reads its rows as a clip of as many frames)
+    let voxels = (decl.inputs.iter()).any(|i| i.name == input && i.axis == InputAxis::Voxel);
+    let latent = if voxels {
+        Channel::new([rows, 1, 1, width], dtype::f32)
+    } else {
+        Channel::new([rows, width], dtype::f32)
+    }
+    .queued();
     pass.input(0, input, &latent)?;
     pass.prologue(move || {
-        latent.put(reshape(x.read(), [rows, width]));
+        let read = x.read();
+        latent.put(if voxels {
+            reshape(read, [rows, 1, 1, width])
+        } else {
+            reshape(read, [rows, width])
+        });
     });
-    let out = rows * sound.hop;
+    let out = sound.samples(rows);
     let wave = Channel::new([out, sound.channels], dtype::f32);
     let output = sound.output.clone();
     pass.epilogue(move || {
@@ -957,6 +986,18 @@ pub async fn generate(
         || (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)));
     if let Some(refused) = samples_rows_refusal("denoise", sampled(), (frames, fps)) {
         return Err(refused.into());
+    }
+    // So is a sound longer than its decode reads, where the reply carries it.
+    if let Some(stated) = SoundDecode::of(&inferlet::model::meta_value()?)?
+        && req.reply == Reply::Mp4
+    {
+        let decode = lane(&stated.reading, &stated.stream)?;
+        let sound = sampled()
+            .filter(|(name, ..)| *name == stated.stream)
+            .map(|(name, sample, _)| (name, sample, &decode));
+        if let Some(refused) = samples_rows_refusal(&stated.reading, sound, (frames, fps)) {
+            return Err(refused.into());
+        }
     }
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
@@ -1571,12 +1612,25 @@ mod tests {
                 rate: 24000,
                 channels: 2,
                 hop: 960,
+                fewer: 0,
             }))
+        );
+        // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
+        // 48 kHz, 1920 a latent row and 1440 fewer in all.
+        let mut causal = stated.clone();
+        causal["latent"]["sound"]["hop"] = json!(1920);
+        causal["latent"]["sound"]["fewer"] = json!(1440);
+        let causal = SoundDecode::of(&causal).unwrap().unwrap();
+        assert_eq!((causal.fewer, causal.samples(9)), (1440, 480 * (4 * 9 - 3)));
+        assert_eq!(
+            SoundDecode::of(&stated).unwrap().unwrap().samples(9),
+            9 * 960
         );
         for (key, bad) in [
             ("reading", json!(null)),
             ("rate", json!(0)),
             ("hop", json!("x")),
+            ("fewer", json!(-1)),
         ] {
             let mut meta = stated.clone();
             meta["latent"]["sound"][key] = bad;
