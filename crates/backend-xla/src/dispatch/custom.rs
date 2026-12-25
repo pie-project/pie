@@ -1011,20 +1011,19 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The refusal of a convolution's frame cache, whose place no kernel here
-    /// is told yet: a clip is staged the slot of its record's first piece,
-    /// whichever piece its cache lies in, and a slot of several pool rows is
-    /// read as one.
+    /// The fire's clip slot table, or a refusal naming `op`.
     fn clip_slot_table(
         &self,
         op: &'static str,
+        state: poem_ir::ValueId,
     ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
-        Err(crate::lower::stablehlo::Error::Backend {
-            op,
-            detail: "a convolution's frame cache (a streamed decode): XLA does not seat a clip's \
-                     own cache yet"
-                .to_string(),
-        })
+        self.clip_slots(state)
+            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
+                op,
+                detail:
+                    "a frame cache needs the fire's clip slot table, which no lane of it staged"
+                        .to_string(),
+            })
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables
@@ -1102,7 +1101,7 @@ impl Run<'_> {
                 let frames = conv.pad[0];
                 let slab_pool = self.recurrent(*state);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.conv3d")?;
+                let slot_ids = self.clip_slot_table("conv.conv3d", *state)?;
                 let frame_cache = self.temp(x.rows.saturating_mul(frames), x.width, x.dtype);
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(grid)?;
@@ -1112,6 +1111,7 @@ impl Run<'_> {
                     let v = conv::cache::cache_gather(
                         l.f(),
                         slab_v,
+                        slab_pool.per,
                         slot_ids_v,
                         grid_v,
                         frames,
@@ -1156,6 +1156,7 @@ impl Run<'_> {
                         grid_v,
                         frames,
                         slab_v,
+                        slab_pool.per,
                         bases[0],
                     )?;
                     l.land(o_slab, v)
@@ -1295,7 +1296,7 @@ impl Run<'_> {
                 let x = self.tensor(*x);
                 let slab_pool = self.recurrent(*cache);
                 let slab = slab_pool.state;
-                let slot_ids = self.clip_slot_table("conv.cache_store")?;
+                let slot_ids = self.clip_slot_table("conv.cache_store", *cache)?;
                 crate::lower::lower(self.ctx(), |l| {
                     let grid_v = l.read(self.tensor(*grid))?;
                     let slot_ids_v = l.read_slots(slot_ids, slab_pool.map)?;
@@ -1311,6 +1312,7 @@ impl Run<'_> {
                         grid_v,
                         *frames,
                         slab_v,
+                        slab_pool.per,
                         base,
                     )?;
                     l.land(o_slab, v)

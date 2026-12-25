@@ -150,9 +150,10 @@ pub struct FireBindings {
 
     pub mrope_positions: Option<Tensor>,
 
-    /// The slot of each clip (voxel lane), i32, for the frame caches of
-    /// causal video convolutions; `None` when the fire stages no voxels.
-    pub clip_slots: Option<Tensor>,
+    /// The slot of each clip (voxel lane), i32, of each record piece, for
+    /// the frame caches of causal video convolutions; none when the fire
+    /// stages no voxels.
+    pub clip_slots: Vec<Tensor>,
 
     pub patches: Option<PatchBindings>,
 
@@ -685,6 +686,14 @@ impl<'c> Run<'c> {
             .iter()
             .find(|mask| mask.q == q && mask.kv == kv)
             .copied()
+    }
+
+    /// The fire's table of the clips' slots of the record piece `state` lies
+    /// in, cut to this window's clips.
+    pub(crate) fn clip_slots(&self, state: ValueId) -> Option<Tensor> {
+        let voxel = self.window().voxel;
+        let slots = *self.fire.clip_slots.get(self.record_of(state))?;
+        Some(self.slice(slots, voxel.lane_offset, voxel.lanes))
     }
 
     /// A fresh per-fire array of `rows × width` `dtype`, zeros until
