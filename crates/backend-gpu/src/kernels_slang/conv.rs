@@ -13,6 +13,7 @@ pub mod conv3d;
 pub mod group_norm;
 pub mod resample;
 pub mod rule;
+pub mod windows;
 
 /// Rows past 65535 workgroups ride the z axis: row = `group.y + group.z *
 /// span`.
