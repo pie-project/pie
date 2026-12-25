@@ -34,11 +34,11 @@ def read_phases(reads, up, name, ch, ratio, taps):
         expr = src(name).transmute([1, k], held).gather(1, idx).gather(0, [0] * ch)
         reads.read_expr(up.phases[j], expr, names = name)
 
-def read_aa_filters(reads, f, stem, ch, ratio, taps):
+def read_aa_filters(reads, f, stem, ch, ratio, taps, down = "downsample.filter"):
     """`aa_filters`' from the anti-aliased activation at `stem` (its
-    `upsample.filter` and `downsample.filter`)."""
+    `upsample.filter` and its downsample's, `down`)."""
     read_phases(reads, f.up, stem + ".upsample.filter", ch, ratio, taps // ratio)
-    down = stem + ".downsample.filter"
+    down = stem + "." + down
     held = stored(down)
     reads.read_expr(f.down, src(down).transmute([1, taps], held).gather(0, [0] * ch), names = down)
 
