@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::backend::{Lane, Seated};
-use crate::model_logits::{CONTEXT, fixture_in, load, near, word};
+use crate::model_logits::{CONTEXT, fixture_in, folds_all, load, near, word};
 
 const ENTRY: &str = r#"
 load("./glm5.poem", glm5 = "model")
@@ -111,5 +111,51 @@ fn a_looped_mla_layer_answers_alike_in_one_fire_and_a_row_a_fire() {
             }
         });
         near("beside another class's lane", &got, &want);
+    }
+    // Two lanes of different texts fed together, a row and two a fire, each
+    // fire's rows folded into the rings: the last layer's ring ends its
+    // lane's record, and a fold past it would land in the other lane's. Each
+    // lane against its own text in one fire, at every row.
+    let windowed = shell.pools().rings().is_some();
+    let every: Vec<u32> = (0..24).collect();
+    let texts: [Vec<u32>; 2] =
+        [11u32, 23].map(|seed| (0..24u32).map(|at| (at * 37 + seed) % 512).collect());
+    let mut fed = |lanes: &[(u32, usize)], step: usize, fold: bool| {
+        let mut rows_of = vec![Vec::new(); lanes.len()];
+        for at in (0..24).step_by(step) {
+            let end = (at + step).min(24);
+            let (held, brought) = (at as u32, (end - at) as u32);
+            let seated: Vec<Seated<'_>> = lanes
+                .iter()
+                .map(|&(slot, text)| Seated {
+                    held: Some(held),
+                    folded: if fold { held } else { 0 },
+                    window: folds_all(windowed && fold, held, brought),
+                    readout: Some(&every[..brought as usize]),
+                    ..Seated::of(Lane {
+                        slot,
+                        word: word(&fixture.trace, brought),
+                        tokens: &texts[text][at..end],
+                    })
+                })
+                .collect();
+            // A lane's readout rows come back as its logits, laid end to end.
+            let got = shell.fire_seated(&seated).expect("the rows land");
+            for (lane, read) in got.iter().enumerate() {
+                let width = read.len() / brought as usize;
+                rows_of[lane].extend(read.chunks(width).map(<[f32]>::to_vec));
+            }
+        }
+        rows_of
+    };
+    let whole = fed(&[(0, 0), (1, 1)], 24, false);
+    for step in [1, 2] {
+        for (lane, got) in fed(&[(2, 0), (3, 1)], step, true).iter().enumerate() {
+            near(
+                &format!("two lanes, {step} a fire, folded: lane {lane}"),
+                got,
+                &whole[lane],
+            );
+        }
     }
 }

@@ -71,11 +71,21 @@ pub fn fold(ctx: &Ctx<'_>, layers: &[&KvPool], jobs: Tensor, most: u32) -> Resul
                 "a ring folds bf16 rows of slots whose keys and values share a stride",
             ));
         }
-        // The values' own width; the keys' where one plane is both.
+        // The values' own width; the keys' where one plane is both. Their
+        // words are bf16 pairs as the keys' are.
         let values = match u64::from(pool.values.width) {
             0 => pool.seq_stride,
             width => width,
         };
+        if pool.values.width != 0 && pool.values.dtype != Dtype::Bf16 {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a ring folds bf16 values, and these are {:?}",
+                    pool.values.dtype
+                ),
+            ));
+        }
         let mut words = 0u32;
         for elems in [pool.seq_stride, values] {
             if elems == 0 || !elems.is_multiple_of(2) {
