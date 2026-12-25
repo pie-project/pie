@@ -392,9 +392,9 @@ def decoder_block(dim, kv_dim, qkv_dim, heads, gated, selves):
 
     return module(s, forward)
 
-def sampled(c, arm):
+def sampled(c, arm, lanes = None):
     """The latents as LiTo made them, of those sampled."""
-    x = arm.input("latents", dtype.f32, "row", c.latent_dim, rows = c.latents)
+    x = arm.input("latents", dtype.f32, "row", c.latent_dim, rows = c.latents, lanes = lanes)
     return (x * c.latent_std + c.latent_mean).cast(dtype.bf16)
 
 CUBE = conv3d(k = [3, 3, 3], stride = [1, 1, 1], pad = [1, 1, 1], pad_back = [1, 1, 1])
@@ -501,8 +501,10 @@ def gaussian_decoder(c):
     def forward(s, arm):
         lat = fact.switch("stream", "latents")
         lat_in, q_in = arm.on(lat), arm.on(~lat)
-        kv = sampled(c, lat_in)
-        centers = q_in.input("centers", dtype.f32, "row", 3, rows = most(c.cells))
+        # The widest pass, never cut: every cell reads the latents and the
+        # cells of its windows.
+        kv = sampled(c, lat_in, lanes = 1)
+        centers = q_in.input("centers", dtype.f32, "row", 3, rows = most(c.cells), lanes = 1)
         x = ops.gather.concat_cols([centers, fourier(centers, s.freqs, 3, c.point_freqs)])
         x = s.point_mlp(s.point(x.cast(dtype.bf16)))
         g, kv_g = rows_of(q_in), rows_of(lat_in)
