@@ -7,7 +7,16 @@ use crate::run::Run;
 
 impl<B: GpuApi> DispatchGather for Run<'_, B> {
     fn dispatch(&mut self, op: &Gather) -> Result<(), KernelError> {
-        self.gather(op).map_err(crate::error::kernel)
+        if !matches!(
+            op,
+            Gather::Slice { .. }
+                | Gather::SplitCols { .. }
+                | Gather::SplitHeads { .. }
+                | Gather::ConcatCols { .. }
+        ) {
+            return self.gather(op).map_err(crate::error::kernel);
+        }
+        self.op_in_runs(op, |run| run.gather(op))
     }
 }
 
