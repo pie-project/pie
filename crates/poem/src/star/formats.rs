@@ -1610,6 +1610,31 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         })
     }
 
+    /// What the checkpoint's configuration holds at the dotted `path` (a
+    /// pipeline's components under their prefix: `"vae.latents_mean"`) as
+    /// Starlark spells it (a bool, number, text, or a list of them), or `None`
+    /// where it holds nothing there. Unlike `config(path, want)`, which
+    /// asserts one number and is not held against a checkpoint silent on it,
+    /// it gives the value itself, for the caller to refuse by name where it
+    /// is absent or not what it reads; unlike `attribute_value`, it reads
+    /// into the configuration, not the container's own attributes.
+    fn config_value<'v>(
+        #[starlark(require = pos)] path: &str,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        let found = source(|src| {
+            (src.attributes.as_ref())
+                .and_then(|a| crate::import::format::configured(a, path))
+                .cloned()
+        })?;
+        match found {
+            Some(v) => cbor(&v, heap).map_err(|why| {
+                anyhow::anyhow!("the configuration's `{path}` is no value read here: {why}")
+            }),
+            None => Ok(Value::new_none()),
+        }
+    }
+
     /// A tensor the contract states itself: `values` in `shape`, stored as
     /// raw `dtype`, each value rounded to it; `name` names it in a refusal.
     fn constant(
