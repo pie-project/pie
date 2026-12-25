@@ -1019,7 +1019,7 @@ fn bank_pieces<B: GpuApi>(
     while first < rows {
         let n = per.min(rows - first);
         out.push((
-            u32::try_from(first).unwrap_or(u32::MAX),
+            crate::inputs::count("bank rows", first)?,
             crate::kernels_slang::Bank {
                 codes: view(&places[at], first, n)?,
                 scales: view(&places[pairing.scales], first, n)?,

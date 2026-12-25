@@ -1727,7 +1727,29 @@ impl<B: Serve> Shell<B> {
             .iter()
             .sum();
         let room = device.left().saturating_sub(weights) / 2;
+        let stated = budgets
+            .voxels
+            .as_ref()
+            .map_or(0, |ladder| ladder.max_voxels);
         let mut budgets = poem_compiler::fit_voxels(&boot.trace, budgets, &profile, room);
+        // A fire's voxel inputs are staged in its inputs store, which one
+        // binding holds and 32-bit words address: a ceiling stated past them
+        // is refused by name (one fitted to memory stops where the store
+        // does, once the store is laid).
+        if stated > 0 {
+            let seats = poem_exec::feeds::voxel_inputs(&boot.trace);
+            let row_bytes = (seats.iter())
+                .map(poem_exec::feeds::Seat::row_bytes)
+                .max()
+                .unwrap_or(0)
+                .max(1);
+            let inputs = (seats.len() as u64).max(1);
+            if let Some(refused) =
+                crate::inputs::voxel_ceiling_refusal(stated, row_bytes, inputs, device.max_buffer())
+            {
+                return Err(refused);
+            }
+        }
         if boot.slots == 0 {
             boot.slots = poem_compiler::fit_frame_slots(
                 &boot.trace,
@@ -1944,25 +1966,35 @@ impl<B: Serve> Shell<B> {
 
         // Each voxel input, by id: staged at its own width and element.
         let voxel_inputs = poem_exec::feeds::voxel_inputs(&boot.trace);
-        let voxel_seat = budgets
-            .voxels
-            .as_ref()
-            .map(|ladder| crate::inputs::VoxelSeat {
+        let voxel_row_bytes = (voxel_inputs.iter())
+            .map(poem_exec::feeds::Seat::row_bytes)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let voxel_inputs_n = (voxel_inputs.len() as u64).max(1);
+        let voxel_token_grid = (boot.trace.values.iter()).any(|decl| {
+            matches!(
+                decl.def,
+                poem_ir::Def::Input(RuntimeInput::TokenGrid { .. })
+            )
+        });
+        let seat_of = move |ladder: Option<&poem_compiler::VoxelLadder>| {
+            ladder.map(|ladder| crate::inputs::VoxelSeat {
                 rows: u64::from(ladder.max_voxels),
                 clips: u64::from(ladder.max_clips),
-                row_bytes: (voxel_inputs.iter())
-                    .map(poem_exec::feeds::Seat::row_bytes)
-                    .max()
-                    .unwrap_or(0)
-                    .max(1),
-                inputs: (voxel_inputs.len() as u64).max(1),
-                token_grid: (boot.trace.values.iter()).any(|decl| {
-                    matches!(
-                        decl.def,
-                        poem_ir::Def::Input(RuntimeInput::TokenGrid { .. })
-                    )
-                }),
-            });
+                row_bytes: voxel_row_bytes,
+                inputs: voxel_inputs_n,
+                token_grid: voxel_token_grid,
+            })
+        };
+        let mut voxel_seat = seat_of(budgets.voxels.as_ref());
+        // A ceiling the load states, or one fitted to memory, which the
+        // inputs store may cut where a fire's store would lie past one
+        // binding or its 32-bit words.
+        let fitted_to_memory = boot
+            .voxels
+            .as_ref()
+            .is_some_and(|ladder| ladder.max_voxels == 0);
         // An arm's inputs store for fires of a budget: where each input lies,
         // and its bytes.
         let binding = device.max_buffer();
@@ -1970,7 +2002,8 @@ impl<B: Serve> Shell<B> {
         let lay_inputs = |budget: &poem_compiler::Budget,
                           compiled: &CompiledModel,
                           feeds: &poem_exec::feeds::Feeds,
-                          capture: bool| {
+                          capture: bool,
+                          voxel_seat: Option<crate::inputs::VoxelSeat>| {
             crate::inputs::Laid::lay(
                 budget,
                 asked,
@@ -2247,6 +2280,50 @@ impl<B: Serve> Shell<B> {
                     "each rung's activation holds its fires' own windowed rows: (tokens, bytes)"
                 );
             }
+            // A ceiling fitted to memory whose voxel rows lay even the least
+            // rung's inputs store past one binding or its 32-bit words: every
+            // rung would be refused. The rows are cut to the most that leave
+            // the top rung's store within them (every rung's then, a store
+            // growing with its tokens; the least rung's where not even the
+            // top's other inputs fit), and the model compiled again at them.
+            if fitted_to_memory && let Some(seat) = voxel_seat {
+                let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
+                let capture = span.capture().is_some();
+                let store = |budget: &poem_compiler::Budget, seat| {
+                    lay_inputs(budget, &compiled, &feeds, capture, Some(seat))
+                        .map_or(u64::MAX, |laid| laid.bytes())
+                };
+                let least = crate::arena::bounded_budget(
+                    &budgets.tokens,
+                    rung_tokens.first().copied().unwrap_or(top),
+                );
+                let (limit, what) = crate::inputs::voxel_store_limit(binding);
+                if store(&least, seat) > limit {
+                    let bare = crate::inputs::VoxelSeat { rows: 0, ..seat };
+                    let mut rows =
+                        crate::inputs::voxel_rows_within(seat, limit, store(&budgets.tokens, bare));
+                    if rows == 0 {
+                        rows = crate::inputs::voxel_rows_within(seat, limit, store(&least, bare));
+                    }
+                    if rows == 0 {
+                        return Err(Fault::Residency(format!(
+                            "a fire's inputs at the least rung lay {} bytes before any voxel \
+                             row, past {what}: {limit} bytes",
+                            store(&least, bare)
+                        )));
+                    }
+                    tracing::info!(
+                        fitted = seat.rows,
+                        rows,
+                        limit,
+                        "the voxel ceiling fitted to memory stops where a fire's inputs store \
+                         lies within {what}"
+                    );
+                    budgets.voxels = budgets.voxels.take().map(|ladder| ladder.at(rows));
+                    voxel_seat = seat_of(budgets.voxels.as_ref());
+                    continue;
+                }
+            }
             // A capturing lane's row is as wide as the load's context, in its
             // pages: the widths the span lays its rows at.
             let class_outputs = poem_exec::feeds::class_outputs(
@@ -2384,7 +2461,16 @@ impl<B: Serve> Shell<B> {
             let reserved = |tokens: u32| {
                 let cut = crate::arena::bounded_budget(&budgets.tokens, tokens);
                 let seat = readout_seat(&readouts, &cut, budgets.max_voxels(), span.capture());
-                let store = lay_inputs(&cut, &compiled, &feeds, span.capture().is_some()).bytes();
+                // (a store past its 32-bit words lies in no binding: the
+                // rung is refused with the rest past one)
+                let store = lay_inputs(
+                    &cut,
+                    &compiled,
+                    &feeds,
+                    span.capture().is_some(),
+                    voxel_seat,
+                )
+                .map_or(u64::MAX, |laid| laid.bytes());
                 (seat, store)
             };
             let spans: Vec<(u32, u64)> = span
@@ -3039,7 +3125,13 @@ impl<B: Serve> Shell<B> {
                 ),
             });
         }
-        let laid = lay_inputs(&boot.budget, &compiled, &feeds, span.capture().is_some());
+        let laid = lay_inputs(
+            &boot.budget,
+            &compiled,
+            &feeds,
+            span.capture().is_some(),
+            voxel_seat,
+        )?;
         let inputs = (0..arms)
             .map(|_| Inputs::reserve(&device, laid.clone()))
             .collect::<Result<Vec<_>>>()?;
@@ -6869,7 +6961,7 @@ impl<B: Serve> Shell<B> {
                     store: crate::kernels_slang::Tensor::new(
                         whole,
                         1,
-                        u32::try_from(store.bytes() / 4).unwrap_or(u32::MAX),
+                        crate::inputs::count("inputs store words", store.bytes() / 4)?,
                         Dtype::U32,
                     ),
                     pool: self.pools.segments(&self.handles)?,
@@ -6904,7 +6996,7 @@ impl<B: Serve> Shell<B> {
         })?;
         let sink = B::sink(&self.device, frame, &self.pipelines, &self.handles);
         let whole = self.handles.bind(store, 0, store.bytes())?;
-        let words = u32::try_from(store.bytes() / 4).unwrap_or(u32::MAX);
+        let words = crate::inputs::count("inputs store words", store.bytes() / 4)?;
         let pool = self.pools.segments(&self.handles)?;
         let records = |runs: u32, count: u32| crate::kernels_slang::runtime::beam::Records {
             store: crate::kernels_slang::Tensor::new(whole, 1, words, Dtype::U32),
@@ -9070,7 +9162,7 @@ impl<B: Serve> Shell<B> {
             let handle = self.handles.bind(held, 0, whole)?;
             Some(crate::kernels_slang::Tensor::new(
                 handle,
-                u32::try_from(whole / 4).unwrap_or(u32::MAX),
+                crate::inputs::count("table ints", whole / 4)?,
                 1,
                 Dtype::I32,
             ))

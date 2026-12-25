@@ -8,6 +8,74 @@ use crate::error::{Fault, Result};
 use crate::store::TableSeat;
 use crate::store::kv::{Geometry, Paging};
 
+/// The most bytes a store's 32-bit word offsets address: every input lies
+/// at a word `u32` names and runs no further than the last one.
+pub const WORD_BYTES: u64 = u32::MAX as u64 * 4;
+
+/// The 32-bit word at byte `bytes` of a laid store: [`Laid::lay`] refuses
+/// a store past [`WORD_BYTES`], so every place in one names a word.
+fn word_of(bytes: u64) -> u32 {
+    u32::try_from(bytes / 4).expect("`Laid::lay` refuses a store past 32-bit words")
+}
+
+/// What bounds a voxel ceiling a load fits to memory: the least of one
+/// binding of the device (`binding`, which holds a fire's whole inputs
+/// store) and what the store's 32-bit word offsets address
+/// ([`WORD_BYTES`]), and which of the two it is.
+#[must_use]
+pub fn voxel_store_limit(binding: u64) -> (u64, &'static str) {
+    if binding < WORD_BYTES {
+        (binding, "one binding of the device")
+    } else {
+        (WORD_BYTES, "the inputs store's 32-bit word offsets")
+    }
+}
+
+/// The most voxel rows of `seat` a fire's inputs store holds within
+/// `limit` bytes ([`voxel_store_limit`]), its other inputs laying `rest`
+/// bytes (the store laid at no voxel rows): each of its inputs' regions
+/// whole words of `ALIGN`, its rows no more than `seat`'s.
+#[must_use]
+pub fn voxel_rows_within(seat: VoxelSeat, limit: u64, rest: u64) -> u32 {
+    let inputs = seat.inputs.max(1);
+    let room = limit.saturating_sub(rest + inputs * ALIGN);
+    let most = room / (seat.row_bytes.max(1) * inputs);
+    u32::try_from(most.min(seat.rows)).expect("a seat's rows are a ladder's u32 ceiling")
+}
+
+/// The refusal of a voxel ceiling a load states (`rows`) whose payload
+/// (each of `inputs` inputs `rows` rows of `row_bytes`) is past
+/// [`voxel_store_limit`]: by name, with the bytes it asks and the limit.
+#[must_use]
+pub fn voxel_ceiling_refusal(
+    rows: u32,
+    row_bytes: u64,
+    inputs: u64,
+    binding: u64,
+) -> Option<Fault> {
+    let (limit, what) = voxel_store_limit(binding);
+    let asked = u64::from(rows) * row_bytes.max(1) * inputs.max(1);
+    (asked > limit).then(|| {
+        Fault::Residency(format!(
+            "the voxel ceiling this load states, {rows} rows of {} voxel input(s) of {row_bytes} \
+             bytes a row, stages {asked} bytes a fire, past {what}: {limit} bytes; state a \
+             ceiling of at most {} rows",
+            inputs.max(1),
+            limit / (row_bytes.max(1) * inputs.max(1))
+        ))
+    })
+}
+
+/// `n` of `what` as the 32-bit count a kernel reads, or the fire refused
+/// by name with the count it asks and the most one holds.
+pub(crate) fn count(what: &'static str, n: u64) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Fault::Ceiling {
+        what,
+        need: n,
+        have: u64::from(u32::MAX),
+    })
+}
+
 const ALIGN: u64 = 256;
 
 const AXES: u64 = 3;
@@ -352,6 +420,44 @@ pub struct BeamFacts {
     pub frames: u32,
 }
 
+/// A [`BeamRoom`] as [`Laid::lay`] lays it, each part's first word and
+/// words in u64 until the store is known to lie within 32-bit words.
+#[derive(Debug, Clone, Copy)]
+struct BeamWords {
+    parents: (u64, u64),
+    faults: (u64, u64),
+    commons: (u64, u64),
+    steps: (u64, u64),
+    lists: (u64, u64),
+    rs_lists: (u64, u64),
+    copies: (u64, u64),
+    rs_copies: (u64, u64),
+    planes: (u64, u64),
+    trans: (u64, u64),
+    rs_bases: (u64, u64),
+}
+
+impl BeamWords {
+    /// As the 32-bit words a beam's kernels read, of a store within them:
+    /// each part lies in the store, so its first word and its words do.
+    fn room(self) -> BeamRoom {
+        let at = |(word, words): (u64, u64)| (word_of(word * 4), word_of(words * 4));
+        BeamRoom {
+            parents: at(self.parents),
+            faults: at(self.faults),
+            commons: at(self.commons),
+            steps: at(self.steps),
+            lists: at(self.lists),
+            rs_lists: at(self.rs_lists),
+            copies: at(self.copies),
+            rs_copies: at(self.rs_copies),
+            planes: at(self.planes),
+            trans: at(self.trans),
+            rs_bases: at(self.rs_bases),
+        }
+    }
+}
+
 /// Where a fire's beam groups' parts lie in the store, each its first u32
 /// word (from the store's first byte) and the words laid for it: a fire's
 /// most, its lanes all beams of groups.
@@ -400,8 +506,13 @@ impl Laid {
     /// Lays a fire's inputs for fires of `budget`: where each lies in the
     /// store, and the store's bytes; no one input past `binding`, the most
     /// one reservation of the device binds.
+    ///
+    /// # Errors
+    ///
+    /// A store past what its 32-bit word offsets address ([`WORD_BYTES`]),
+    /// refused by name with its bytes: its kernels could not name a place
+    /// in it.
     #[allow(clippy::too_many_arguments)]
-    #[must_use]
     pub fn lay(
         budget: &Budget,
         paging: Paging,
@@ -420,7 +531,7 @@ impl Laid {
         rings: Option<u32>,
         binding: u64,
         beams: Option<BeamFacts>,
-    ) -> Laid {
+    ) -> Result<Laid> {
         let pieces = pieces.max(1);
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(budget.max_lanes);
@@ -564,20 +675,15 @@ impl Laid {
                 let per_page = u64::from(paging.page_size).div_ceil(u64::from(tokens.max(1)));
                 lanes * (frames + 2) * (per_page + 1) + rows.div_ceil(u64::from(tokens.max(1)))
             });
-            let mut word = |words: u64| {
-                let at = take(words.max(1) * 4);
-                (
-                    u32::try_from(at / 4).unwrap_or(u32::MAX),
-                    u32::try_from(words).unwrap_or(u32::MAX),
-                )
-            };
+            // (each a first word and its words, as u64 until the store is
+            // known to lie within 32-bit words)
+            let mut word = |words: u64| (take(words.max(1) * 4) / 4, words);
             let parents = word(lanes);
             let both = word(2 * lanes);
-            let lanes32 = u32::try_from(lanes).unwrap_or(u32::MAX);
-            BeamRoom {
+            BeamWords {
                 parents,
-                faults: (both.0, lanes32),
-                commons: (both.0 + lanes32, lanes32),
+                faults: (both.0, lanes),
+                commons: (both.0 + lanes, lanes),
                 steps: word(lanes * u64::from(kb::STEP_WORDS)),
                 lists: word(lanes * tables * u64::from(kb::LIST_WORDS)),
                 rs_lists: word(if rs_page_tokens.is_some() {
@@ -605,8 +711,17 @@ impl Laid {
             (lanes_at, jobs_at, most, rings)
         });
         let total = at;
+        if total > WORD_BYTES {
+            return Err(Fault::Residency(format!(
+                "a fire's inputs for this load's budget ({} lanes, {} tokens) lay {total} \
+                 bytes, and their kernels name a place in them by a 32-bit word: at most \
+                 {WORD_BYTES} bytes",
+                budget.max_lanes, budget.max_tokens
+            )));
+        }
+        let beams = beams.map(BeamWords::room);
 
-        Laid {
+        Ok(Laid {
             ring,
             rooms,
             total,
@@ -639,7 +754,7 @@ impl Laid {
             voxels,
             capture,
             beams,
-        }
+        })
     }
 
     /// Where a fire's beam groups' parts lie, where the load lays them.
@@ -653,16 +768,18 @@ impl Laid {
     #[must_use]
     pub fn table_words(&self, table: usize) -> Option<(u32, u32, u32)> {
         let at = self.page_tables.get(table)?;
-        let word = |bytes: u64| u32::try_from(bytes / 4).unwrap_or(u32::MAX);
-        Some((word(at.indices), word(at.write_page), word(at.write_offset)))
+        Some((
+            word_of(at.indices),
+            word_of(at.write_page),
+            word_of(at.write_offset),
+        ))
     }
 
     /// Where the beam groups' folds' rs table lies: its first u32 word in
     /// the store.
     #[must_use]
     pub fn rs_folds_word(&self) -> Option<u32> {
-        self.rs_folds
-            .map(|((at, _), _)| u32::try_from(at / 4).unwrap_or(u32::MAX))
+        self.rs_folds.map(|((at, _), _)| word_of(at))
     }
 
     /// The ints the rs table and the folds' table each hold a fire.
@@ -677,8 +794,7 @@ impl Laid {
     /// Where the rs table lies: its first u32 word in the store.
     #[must_use]
     pub fn rs_carry_word(&self) -> Option<u32> {
-        self.rs_carry
-            .map(|(at, _)| u32::try_from(at / 4).unwrap_or(u32::MAX))
+        self.rs_carry.map(|(at, _)| word_of(at))
     }
 
     /// The store's bytes.
@@ -762,7 +878,7 @@ impl<B: GpuApi> Inputs<B> {
                     kv: *kv,
                     bits: Tensor::new(
                         handles.bind(buffer, bits as u64, words * 4)?,
-                        u32::try_from(words * 4).unwrap_or(u32::MAX),
+                        count("mask bytes of a group", words * 4)?,
                         1,
                         Dtype::U8,
                     ),
@@ -770,7 +886,7 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         buffer,
                         indptr as u64,
-                        u32::try_from(mask.indptr.len()).unwrap_or(u32::MAX),
+                        count("mask offsets of a group", mask.indptr.len() as u64)?,
                         mask.indptr.len() as u64 * 4,
                     )?,
                 })
@@ -898,7 +1014,7 @@ impl<B: GpuApi> Inputs<B> {
                 handles,
                 &self.store,
                 at,
-                u32::try_from(fire.capture.len()).unwrap_or(u32::MAX),
+                count("captured score ints", fire.capture.len() as u64)?,
                 self.laid.room(at)?,
             )?)
         };
@@ -939,7 +1055,7 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         &self.store,
                         jobs_at,
-                        u32::try_from(room / 4).unwrap_or(u32::MAX),
+                        count("ring job ints", room / 4)?,
                         room,
                     )?,
                     most,
@@ -993,7 +1109,7 @@ impl<B: GpuApi> Inputs<B> {
                     handles,
                     &self.store,
                     at,
-                    u32::try_from(ints).unwrap_or(u32::MAX),
+                    count("rs table ints", ints)?,
                     self.laid.room(at)?,
                 )?)
             }
@@ -1023,14 +1139,14 @@ impl<B: GpuApi> Inputs<B> {
                         handles,
                         &self.store,
                         table_at,
-                        u32::try_from(table_ints).unwrap_or(u32::MAX),
+                        count("rs fold table ints", table_ints)?,
                         self.laid.room(table_at)?,
                     )?,
                     i32s(
                         handles,
                         &self.store,
                         slots_at,
-                        u32::try_from(slots_ints).unwrap_or(u32::MAX),
+                        count("rs fold slot ints", slots_ints)?,
                         self.laid.room(slots_at)?,
                     )?,
                 ))
@@ -1135,10 +1251,12 @@ impl<B: GpuApi> Inputs<B> {
                 self.store.write(at.grids, bytes_of(staged.grids))?;
                 self.store.write(at.places, bytes_of(staged.places))?;
                 self.store.write(at.runs, bytes_of(staged.runs))?;
-                let rows32 = u32::try_from(rows).unwrap_or(u32::MAX);
+                let rows32 = count("patch rows", rows)?;
                 let element = poem_compiler::arena::elem_bytes(seat.dtype).unwrap_or(1);
-                let width = u32::try_from(seat.row_bytes.checked_div(element).unwrap_or(0))
-                    .unwrap_or(u32::MAX);
+                let width = count(
+                    "patch row elements",
+                    seat.row_bytes.checked_div(element).unwrap_or(0) as u64,
+                )?;
                 Some(PatchHandles {
                     patches: Tensor::new(
                         handles.bind(&self.store, at.payload, self.laid.room(at.payload)?)?,
@@ -1384,15 +1502,15 @@ impl<B: GpuApi> Inputs<B> {
                         id,
                         Tensor::new(
                             handles.bind(&self.store, first, self.laid.room(first)?)?,
-                            u32::try_from(seat.rows).unwrap_or(u32::MAX),
+                            count("voxel rows", seat.rows)?,
                             // Its bytes: the input reads them at its own
                             // width and element.
-                            u32::try_from(seat.row_bytes).unwrap_or(u32::MAX),
+                            count("voxel row bytes", seat.row_bytes)?,
                             Dtype::U8,
                         ),
                     ));
                 }
-                let clips32 = u32::try_from(clips).unwrap_or(u32::MAX);
+                let clips32 = count("voxel clips", clips)?;
                 Some(VoxelHandles {
                     payloads,
                     grid: Tensor::new(
@@ -1569,7 +1687,7 @@ impl<B: GpuApi> Inputs<B> {
                     self.laid.room(self.laid.mask_planes)?,
                 )?,
                 1,
-                u32::try_from(self.laid.mask_plane_bytes.max(4)).unwrap_or(u32::MAX),
+                count("mask plane bytes", self.laid.mask_plane_bytes.max(4))?,
                 Dtype::U8,
             ),
             mask_words: Tensor::new(
@@ -1724,4 +1842,162 @@ fn rows_table(into: &mut Vec<i32>, staged: &[i32], rows: u32) {
     into.clear();
     into.extend_from_slice(staged);
     into.resize(rows as usize, -1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fire's inputs laid for 4 lanes of 256 tokens, its beams' room
+    /// among them, and `rows` voxel rows of 128 bytes; the device's binding
+    /// no bound.
+    fn laid(rows: u64) -> Result<Laid> {
+        laid_at(256, rows)
+    }
+
+    /// [`laid`] for fires of `tokens` tokens: a token rung of the load.
+    fn laid_at(tokens: u32, rows: u64) -> Result<Laid> {
+        Laid::lay(
+            &Budget::new(4, tokens),
+            Paging {
+                page_size: 16,
+                pages_per_slot: 4,
+                slots: 4,
+                pages: 16,
+                window: None,
+            },
+            1,
+            4,
+            1,
+            0,
+            None,
+            false,
+            &[],
+            0,
+            Some(VoxelSeat {
+                rows,
+                clips: 1,
+                row_bytes: 128,
+                inputs: 1,
+                token_grid: false,
+            }),
+            1,
+            false,
+            None,
+            None,
+            u64::MAX,
+            Some(BeamFacts {
+                planes: 2,
+                rs_planes: 0,
+                frames: 1,
+            }),
+        )
+    }
+
+    /// A load that states no voxel ceiling, on a device whose memory holds
+    /// 32 GiB of voxel rows (as a host's does to lavapipe), stops where its
+    /// whole inputs store lies within the store's 32-bit words, or within
+    /// one binding where that binds first: the store laid at the rows it
+    /// stops at lies within them, every beam part's words in it, and three
+    /// rows more (past each region's alignment) lie past them.
+    #[test]
+    fn a_voxel_ceiling_fitted_to_memory_stops_where_its_whole_store_lies_within_its_words() {
+        let seat = |rows: u64| VoxelSeat {
+            rows,
+            clips: 1,
+            row_bytes: 128,
+            inputs: 1,
+            token_grid: false,
+        };
+        let memory_rows = 1u64 << 28; // 2^28 rows of 128 bytes: 32 GiB
+        let rest = laid(0).expect("the store lays at no voxel rows").bytes();
+        for binding in [u64::MAX, 2 << 30] {
+            let (limit, what) = voxel_store_limit(binding);
+            let rows = u64::from(voxel_rows_within(seat(memory_rows), limit, rest));
+            assert!(rows < memory_rows, "cut where {what} binds");
+            let store = laid(rows).expect("the store lays at the rows it stops at");
+            assert!(
+                store.bytes() <= limit,
+                "{} bytes within {what}",
+                store.bytes()
+            );
+            let beams = store.beams().expect("its beams' room");
+            let words = u64::from(beams.rs_bases.0) + u64::from(beams.rs_bases.1);
+            assert!(words * 4 <= store.bytes(), "{beams:?}");
+            assert!(
+                laid(rows + 3).map_or(true, |past| past.bytes() > limit),
+                "{what}"
+            );
+        }
+        assert_eq!(
+            voxel_store_limit(u64::MAX).1,
+            "the inputs store's 32-bit word offsets"
+        );
+        assert_eq!(voxel_store_limit(2 << 30).1, "one binding of the device");
+        // A ceiling whose store lies within the limit already is not cut.
+        assert_eq!(voxel_rows_within(seat(4096), 2 << 30, rest), 4096);
+    }
+
+    /// The rows a ceiling fitted to memory is cut to, sized by the top
+    /// token rung's store laid at no voxel rows, leave that rung's whole
+    /// store (and every narrower one's) within the binding, so the token
+    /// top stays where it was; sized by the least rung's store instead, the
+    /// top rung's lies past the binding, and a load cut so keeps only its
+    /// one-token rung (as an L40S load showed: a top of 1 token).
+    #[test]
+    fn a_cut_voxel_ceiling_leaves_the_token_top_where_it_was() {
+        let seat = VoxelSeat {
+            rows: 1 << 28,
+            clips: 1,
+            row_bytes: 128,
+            inputs: 1,
+            token_grid: false,
+        };
+        let (limit, _) = voxel_store_limit(2 << 30);
+        let bare = |tokens| laid_at(tokens, 0).expect("lays at no voxel rows").bytes();
+        let rows = u64::from(voxel_rows_within(seat, limit, bare(256)));
+        for tokens in [1, 16, 256] {
+            let store = laid_at(tokens, rows).expect("lays").bytes();
+            assert!(
+                store <= limit,
+                "{tokens} tokens: {store} bytes past {limit}"
+            );
+        }
+        let flawed = u64::from(voxel_rows_within(seat, limit, bare(1)));
+        assert!(flawed > rows);
+        let top = laid_at(256, flawed).expect("lays").bytes();
+        assert!(
+            top > limit,
+            "sized by the least rung, the top rung's {top} bytes lie past {limit}"
+        );
+    }
+
+    /// Voxel rows staged past 16 GiB are refused by name, with the bytes the
+    /// store asks and the most its words address, and a stated ceiling past
+    /// the limit with the rows it may state: never a place clamped to the
+    /// last word, nor a sum past it.
+    #[test]
+    fn a_store_past_its_32_bit_words_is_refused_by_name() {
+        let rows = (WORD_BYTES / 128) + 1;
+        let Err(Fault::Residency(why)) = laid(rows) else {
+            panic!("{} rows of 128 bytes lay past 32-bit words", rows);
+        };
+        assert!(
+            why.contains(&format!("at most {WORD_BYTES} bytes")),
+            "{why}"
+        );
+        assert!(why.contains("32-bit word"), "{why}");
+
+        let stated = u32::try_from(rows).unwrap();
+        let Some(Fault::Residency(why)) = voxel_ceiling_refusal(stated, 128, 1, u64::MAX) else {
+            panic!("a stated ceiling past the store's words is refused");
+        };
+        assert!(why.contains(&format!("{stated} rows")), "{why}");
+        assert!(why.contains(&format!("{WORD_BYTES} bytes")), "{why}");
+        assert!(
+            why.contains(&format!("at most {} rows", WORD_BYTES / 128)),
+            "{why}"
+        );
+        assert!(voxel_ceiling_refusal(4096, 128, 1, u64::MAX).is_none());
+    }
 }
