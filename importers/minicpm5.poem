@@ -4,7 +4,9 @@
 # `mlp.switch_mlp.`. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
+load("../models/minicpm5.poem", "config")
 load("./lib/codec.poem", "read_expr", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read_bank(b, w, names):
     """The routed bank `w` from each expert's leg `names[e]`, stacked."""
@@ -55,11 +57,14 @@ def read_hf(b, s):
 
 def checkpoints(b, s, m):
     """The formats a MiniCPM-5 MoE release is read in, onto the model `m`."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = computes(c.theta, c.eps)
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             # GLM-4.5-Air stores these names too, its projections biased;
             # MiMo-V2-Flash too, its windowed layers holding attention sinks.
             recognizes = lambda ckpt: (

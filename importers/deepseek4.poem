@@ -8,6 +8,7 @@
 
 load("../models/deepseek4.poem", "config")
 load("./lib/codec.poem", "cuts_experts", "mxfp4_widened", "read_cut", "read_expr", "read_ids", "read_tensor", landed = "land", "notes_leaf", "told")
+load("./lib/rope.poem", "computes")
 
 # How a DeepSeek-V4 checkpoint is read. V4.1-Flash: its per-expert release
 # layout, MLX's stacked one, or an artifact DSpark's head is overlaid onto.
@@ -324,19 +325,20 @@ def unsupported_gguf():
         extra = lambda b, s: fail("DeepSeek-V4's GGUF format is not supported; import it from the safetensors release"),
     )
 
-def flash_checkpoints(b, s, cut):
+def flash_checkpoints(b, s, cut, states):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         # Its hyper-connections, whose head V4.1 drops: ESM-C's table is
         # `embed.weight` too.
-        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and has("hc_head_base"), extra = lambda b, s: release(b, s, cut)),
+        checkpoint("hf", told = told, states = states, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and has("hc_head_base"), extra = lambda b, s: release(b, s, cut)),
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("aux.e_proj.weight") and not has("embed.weight") and not has("model.embed_tokens.weight"),
             extra = own_with_aux,
         ),
-        checkpoint("mlx", told = told, recognizes = lambda ckpt: has("model.hc_head.base"), extra = flash_mlx),
+        checkpoint("mlx", told = told, states = states, recognizes = lambda ckpt: has("model.hc_head.base"), extra = flash_mlx),
         unsupported_gguf(),
     ]
 
@@ -437,15 +439,16 @@ def read_v41(b, s, mlx, cut, onto = False):
         hd.read(ds.markov_embed, "{}.{}.markov_head.embed.weight".format(mtp, last))
         hd.read(ds.markov_head, "{}.{}.markov_head.head.weight".format(mtp, last))
 
-def v41_checkpoints(b, s, cut):
+def v41_checkpoints(b, s, cut, states):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         # Its hyper-connections, without V4's head of them: ESM-C's table is
         # `embed.weight` too.
-        checkpoint("hf", told = told, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and not has("hc_head_base"), extra = lambda b, s: read_v41(b, s, False, cut)),
+        checkpoint("hf", told = told, states = states, recognizes = lambda ckpt: has("layers.0.hc_attn_base") and not has("hc_head_base"), extra = lambda b, s: read_v41(b, s, False, cut)),
         checkpoint(
             "mlx",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
             extra = lambda b, s: read_v41(b, s, True, cut),
         ),
@@ -453,6 +456,7 @@ def v41_checkpoints(b, s, cut):
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("aux.mtp.0.main_proj.weight") and not has("embed.weight"),
             extra = lambda b, s: read_v41(b, s, False, cut, onto = True),
         ),
@@ -462,8 +466,10 @@ def v41_checkpoints(b, s, cut):
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`config(**m.args)` its dimensions, `config(**m.args).variant` which of the family's)."""
-    variant = config(**m.args).variant
+    c = config(**m.args)
+    # (each stretches its rope sixteen times)
+    states = dict(computes(c.theta, c.norm_eps, 16.0), **{under + "compress_rope_theta": c.compress_theta for under in ["", "text_config."]})
     cut = cuts_experts(m)
-    if variant == "v41":
-        return v41_checkpoints(b, s, cut)
-    return flash_checkpoints(b, s, cut)
+    if c.variant == "v41":
+        return v41_checkpoints(b, s, cut, states)
+    return flash_checkpoints(b, s, cut, states)

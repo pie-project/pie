@@ -114,10 +114,12 @@ def read_hf(b, s, c, cut):
 def checkpoints(b, s, m):
     c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    states = {"text_config.rms_norm_eps": c.norm_eps}
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             # Its relative-bias projection and its short convolutions
             # are its own.
             recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.layers.0.mlp_sconv.weight"),

@@ -156,10 +156,17 @@ def checkpoints(b, s, m):
         read_rows(reads, m.predictor, under("talker.code_predictor.model.", stack_rows))
         read_codec(reads, m.codec)
 
+    states = {
+        "talker_config.rope_theta": c.theta,
+        "talker_config.rms_norm_eps": c.eps,
+        "talker_config.code_predictor_config.rope_theta": c.pred_theta,
+        "talker_config.code_predictor_config.rms_norm_eps": c.pred_eps,
+    }
     return [
         checkpoint(
             "hf",
             told = told,
+            states = states,
             recognizes = lambda ckpt: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (s.pred_proj != None),
             extra = lambda b, s: read(b, s),
         ),
