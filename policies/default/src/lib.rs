@@ -65,11 +65,11 @@ impl Policy for Default {
         self.pressure_since = pressured.then_some(since);
         let confirm = self.pressure_since.map(|since| since + 500 * MILLISECOND);
         let dropping = confirm.is_some_and(|at| at <= now);
+        let scheduling = self.defaults.plan(now, |_| 0);
         if dropping || self.dropping {
             self.defaults.cache.rewrite(dropping);
         }
         self.dropping = dropping;
-        let scheduling = self.defaults.plan(now, |_| 0);
         wake([scheduling, confirm.filter(|&at| at > now)]);
     }
 }

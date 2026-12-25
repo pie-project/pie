@@ -54,12 +54,7 @@ impl IdleCache {
 
     /// Writes the rows of each set still kept again or, with `drop`, lets
     /// its cache sit on no tier, prompt included.
-    pub fn rewrite(&mut self, drop: bool) {
-        let kept: Vec<WorkingSetId> = snapshot::get_working_sets()
-            .into_iter()
-            .map(|set| set.id)
-            .collect();
-        self.written.retain(|set, _| kept.contains(set));
+    pub fn rewrite(&self, drop: bool) {
         for (set, &prompt) in &self.written {
             if !drop {
                 Self::write(set, prompt);
@@ -92,10 +87,12 @@ impl IdleCache {
 
     /// Forgets the exited that left nothing cached: a process is in the
     /// snapshot through the call that delivers its exit, and its retention
-    /// comes no later than the next call's.
+    /// comes no later than the next call's. Forgets the sets no longer kept.
     pub fn plan(&mut self) {
         self.exited
             .retain(|process, _| snapshot::get_process(process).is_some());
+        self.written
+            .retain(|set, _| snapshot::get_working_set(set).is_some());
     }
 }
 
