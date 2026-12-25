@@ -104,7 +104,28 @@ impl Run<'_> {
             },
         ) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(crate::kernels_cuda::Error::Unsupported { op }),
+            Ok(false) => {
+                let shape = |v: &Option<poem_ir::ValueId>| {
+                    v.map_or_else(
+                        || "none".to_string(),
+                        |v| {
+                            let t = self.tensor(v);
+                            format!("{} x {} {}", t.rows, t.width, t.dtype)
+                        },
+                    )
+                };
+                let shapes = |vs: &[Option<poem_ir::ValueId>]| {
+                    vs.iter().map(shape).collect::<Vec<_>>().join(", ")
+                };
+                Err(crate::kernels_cuda::Error::Backend {
+                    op,
+                    detail: format!(
+                        "its kernels take no call of ({}) into ({})",
+                        shapes(&call.ins),
+                        shapes(&call.outs)
+                    ),
+                })
+            }
             Err(e) => Err(crate::kernels_cuda::Error::Backend {
                 op,
                 detail: format!("{e}"),
