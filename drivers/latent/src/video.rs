@@ -1169,54 +1169,61 @@ pub async fn generate(
             keep_height: lh * sc,
             keep_width: lw * sc,
         };
-        let mut made = Vec::new();
+        // Each run handed on as its rows of tiles are decoded, the clip's
+        // frames finished as 8 bits; of a run only what the next blends
+        // from kept, and of a row of tiles only the rows the row below it
+        // blends from.
+        let shape = (height as usize, width as usize, 3);
+        let mut stitched = tile::Stitcher::new(runs, frames as usize, shape);
         for (start, n) in runs.runs(lt) {
             let (latent, pixel) = grid.run_pass(n, least);
-            let mut run = tile::Pixels {
-                frames: pixel as usize,
-                height: height as usize,
-                width: width as usize,
-                colours: 3,
-                values: vec![0.0; (pixel * height * width * 3) as usize],
-            };
+            stitched.begin(pixel as usize);
             let rows = space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw));
             let mut above: Option<Vec<tile::Pixels>> = None;
-            for row in rows {
+            for (i, row) in rows.iter().enumerate() {
                 let decoded = decode_run_row(
                     &pipe,
                     &clip.name,
                     x,
                     [lt, lh, lw, c],
                     (start, latent, pixel),
-                    &row,
+                    row,
                     sc,
                     (&appended, one_fire),
                 )
                 .await?;
                 match space {
                     Some(space) => {
-                        above = Some(tile::blend_row(
+                        let made = tile::blend_row_into(
                             &space,
-                            &row,
+                            row,
                             above.as_deref(),
                             decoded,
-                            &mut run,
-                        ));
+                            (shape.0, shape.1),
+                            |tile, kept| stitched.put(tile, kept),
+                        );
+                        above = rows.get(i + 1).map(|below| {
+                            let blend = below.first().map_or(0, |t| t.blend_top as usize);
+                            made.iter().map(|t| t.last_rows(blend)).collect()
+                        });
                     }
                     None => {
-                        run = decoded
-                            .into_iter()
-                            .next()
-                            .ok_or("a run decoded no pixels")?
+                        let run = decoded.first().ok_or("a run decoded no pixels")?;
+                        let kept = tile::Kept {
+                            top: 0,
+                            left: 0,
+                            rows: shape.0,
+                            cols: shape.1,
+                        };
+                        stitched.put(run, kept);
                     }
                 }
             }
-            made.push(run);
+            stitched.end();
         }
         pipe.close();
-        let clip_pixels = runs.stitch(made, frames as usize);
         let frames =
-            inferlet::frames::Frames::from_rgb8(&clip_pixels.rgb8(), width, height, frames, fps)?;
+            inferlet::frames::Frames::from_rgb8(&stitched.finish(), width, height, frames, fps)?;
         return Ok(Clip {
             frames,
             sound,
