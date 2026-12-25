@@ -1066,8 +1066,16 @@ impl Seat {
         handles: &Handles,
         value: ValueId,
     ) -> Option<crate::kernels_metal::ssm::Paged> {
+        self.paged_plane(handles, *self.layout.in_of.get(&value.0)?)
+    }
+
+    /// [`Seat::paged`] of plane `plane`.
+    pub fn paged_plane(
+        &self,
+        handles: &Handles,
+        plane: usize,
+    ) -> Option<crate::kernels_metal::ssm::Paged> {
         let pages = self.pages?;
-        let plane = *self.layout.in_of.get(&value.0)?;
         let at = self.plane_at[plane];
         let view = handles
             .cut(*self.pool.first()?, at, self.first_bytes.checked_sub(at)?)
