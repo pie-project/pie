@@ -35,8 +35,9 @@ pub(crate) fn admit(trace: &Trace) -> Result<()> {
 /// The nodes of `trace` whose own dispatch says no kernel here runs them, or
 /// none at their element. Each is dispatched over a fire that stages nothing
 /// and an encode that launches nothing, its operands at their declared widths
-/// and elements and the rows of one token, lane and clip; a `Backend` refusal is of what this fire leaves out (a
-/// cache's pool, a segment list), and says nothing of the kernels.
+/// and elements and the rows of one token, lane and clip; a `Backend`
+/// refusal is of what this fire leaves out (a cache's pool, a segment list),
+/// and says nothing of the kernels.
 fn without_a_kernel(trace: &Trace) -> Result<Vec<(usize, KernelError)>> {
     let width = |dims: &[u64]| u32::try_from(dims.iter().product::<u64>()).unwrap_or(u32::MAX);
     let arena = SlotTable(

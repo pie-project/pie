@@ -5,8 +5,8 @@
 
 use engine::load::{f16_reads_f16, refuse_unserved_products};
 use poem_ir::{
-    ActQuant, Def, Dtype, Elemwise, Linear, Node, Operands as _, Operation, Param, ParamLayout,
-    Trace, Turn, Ty, ValueId,
+    ActQuant, Def, Dtype, Elemwise, Gather, Linear, Node, Operands as _, Operation, Param,
+    ParamLayout, Trace, Turn, Ty, ValueId,
 };
 
 use super::{Feature, admit as features, unserved};
@@ -160,6 +160,21 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             Dtype::Ptq1_0,
         ])
         .and_then(unread),
+        // Ternary blocks are decoded a row a token, neither summed nor laid
+        // side by side.
+        "gather.embed"
+            if matches!(
+                &node.op,
+                Operation::Gather(Gather::Embed {
+                    weights: None,
+                    scales: None,
+                    concat: false,
+                    ..
+                })
+            ) && weights.contains(&Dtype::Ptq1_0) =>
+        {
+            None
+        }
         "gather.embed" => holds(&[
             Dtype::E4m3,
             Dtype::Mxfp4,
