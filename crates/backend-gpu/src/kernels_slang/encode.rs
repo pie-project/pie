@@ -109,6 +109,12 @@ pub trait Encode {
     /// bf16 a word at a time, so its host refuses what a word would tear.
     fn target(&self) -> Target;
 
+    /// Whether what is fired builds what a load's fires bind and runs
+    /// nothing.
+    fn binds_only(&self) -> bool {
+        false
+    }
+
     /// The communicator this device's collectives run over; a device in
     /// no group has none.
     fn comm(&self, op: &'static str) -> Result<Comm, Error> {

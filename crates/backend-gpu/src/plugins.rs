@@ -566,11 +566,13 @@ impl LoadedGpuPacks {
                 return Ok(None);
             };
             // Enforce storage buffer (accounting for WGPU `.s1` one-segment pool builds)
-            // and workgroup memory caps on every pass before firing.
+            // and workgroup memory caps on every pass before firing, and the
+            // workgroups one axis launches (a picture's rows may pass them).
             for op in &plan.passes {
                 if let poem_ir::PassOp::Launch(pass) = op
                     && (count_storage_buffers_for(pass, one_segment) > self.max_storage_buffers
-                        || pass.shared_mem_bytes > self.max_workgroup_mem)
+                        || pass.shared_mem_bytes > self.max_workgroup_mem
+                        || pass.grid.iter().any(|&groups| groups > crate::run::GROUPS_AN_AXIS))
                 {
                     return Ok(None);
                 }
@@ -594,6 +596,18 @@ impl LoadedGpuPacks {
                 .filter(|&r| r >= 1 && r <= most_rows)
                 .collect();
             probes.push(bucket_rows);
+            // A voxel op's rows are its clips', past any token rung: where
+            // its plan launches a group a row, the kernels it falls to.
+            let voxels = call.ins.iter().chain(&call.outs).flatten().any(|vid| {
+                matches!(
+                    run.values().get(vid.0 as usize).map(|decl| &decl.ty),
+                    Some(poem_ir::Ty::Tensor { shape, .. })
+                        if shape.first().is_some_and(|dim| dim.axis() == Some(poem_ir::RowAxis::Voxels))
+                )
+            });
+            if voxels {
+                probes.push(crate::run::GROUPS_AN_AXIS + 1);
+            }
             probes.sort_unstable();
             probes.dedup();
 

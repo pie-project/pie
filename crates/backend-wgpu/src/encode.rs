@@ -275,6 +275,10 @@ impl Encode for Sink<'_> {
         Target::Wgsl
     }
 
+    fn binds_only(&self) -> bool {
+        self.frame.bind_only
+    }
+
     fn binds_overlap(&self) -> bool {
         !crate::device::pipelines::exact_views(self.device.core().one_segment())
     }
