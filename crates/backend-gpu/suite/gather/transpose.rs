@@ -95,3 +95,41 @@ fn a_transpose_moves_each_row_s_axes_as_the_cpu_engine() {
         }
     }
 }
+
+/// More lanes than 65535 workgroups along x carry: the grid spills into y
+/// (`flat_grid`) and each lane reads its place over both, f32 (a lane an
+/// element) and bf16 (a lane a word), narrow rows many enough to pass it.
+#[test]
+fn a_transpose_past_one_axis_of_workgroups_moves_every_row() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    let (dims, perm): (&[u32], &[u8]) = (&[3, 5], &[1, 0]);
+    let width = 15usize;
+    let most = 65_535 * 256;
+    const REST: u32 = 0xdead_beef;
+    for (dtype, half, mask, rows) in [
+        (Dtype::F32, false, u32::MAX, most / width + 1),
+        (Dtype::Bf16, true, 0xffff, 2 * most / width + 1),
+    ] {
+        let lanes = if half {
+            (rows * width).div_ceil(2)
+        } else {
+            rows * width
+        };
+        assert!(lanes > most, "{lanes} lanes pass one axis of workgroups");
+        let x = seeded(rows as u64, rows * width, mask);
+        let want = words(&reference(&x, rows, dims, perm), half, REST);
+        let xb = gpu.up_u32(&words(&x, half, 0));
+        let yb = gpu.up_u32(&vec![REST; want.len()]);
+        let t = |b: u32| Tensor::new(b, rows as u32, width as u32, dtype);
+        gpu.run(|c| transpose(c, t(xb), dims, perm, t(yb)));
+        let got = gpu.down_u32(yb, want.len());
+        let first = got.iter().zip(&want).position(|(g, w)| g != w);
+        assert!(
+            first.is_none(),
+            "{dtype:?}, {rows} rows: word {first:?} differs"
+        );
+    }
+}

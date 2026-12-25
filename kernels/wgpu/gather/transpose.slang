@@ -1,3 +1,4 @@
+#include "prim/flat.slang"
 #include "prim/params.slang"
 
 // `gather.transpose`: the axes of each row permuted, the rows kept. A row
@@ -54,22 +55,23 @@ void main(uint3 gid : SV_DispatchThreadID) {
     // The rows are a fire's: read from the fire block, so a recording
     // serves every row count.
     uint total = PIE_FIRE(rows) * params.width;
+    uint lane = PIE_FLAT_LANE(gid);
 #if defined(PIE_HALF)
-    uint lo = 2u * gid.x;
+    uint lo = 2u * lane;
     if (lo >= total) {
         return;
     }
     uint low = half_at(source(lo));
     if (lo + 1u < total) {
-        y[gid.x] = low | (half_at(source(lo + 1u)) << 16u);
+        y[lane] = low | (half_at(source(lo + 1u)) << 16u);
     } else {
-        y[gid.x] = (y[gid.x] & 0xffff0000u) | low;
+        y[lane] = (y[lane] & 0xffff0000u) | low;
     }
 #else
-    if (gid.x >= total) {
+    if (lane >= total) {
         return;
     }
-    y[gid.x] = x[source(gid.x)];
+    y[lane] = x[source(lane)];
 #endif
 }
 

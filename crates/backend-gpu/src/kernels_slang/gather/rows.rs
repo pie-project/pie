@@ -529,6 +529,44 @@ pub fn concat_cols(ctx: &Ctx<'_>, xs: &[Tensor], y: Tensor) -> Result<(), Error>
     if y.rows == 0 {
         return Ok(());
     }
+    // A 16-bit row of odd width, or a part of one at an odd column, starts
+    // or ends mid-word: each part lands value by value, a word of the output
+    // (of one row or of two) an invocation, keeping the other part's half.
+    let halves = y.dtype.elem().is_some() && y.dtype.bits() == 16;
+    let mut odd = y.width % 2 == 1;
+    let mut at = 0u32;
+    for x in xs {
+        odd |= x.width % 2 == 1 || at % 2 == 1;
+        at += x.width;
+    }
+    if halves && odd {
+        let total = u64::from(y.rows) * u64::from(y.width);
+        let lanes = u32::try_from(total.div_ceil(2)).map_err(|_| {
+            refuse(
+                OP,
+                format!("{total} values is more than one launch addresses"),
+            )
+        })?;
+        let mut at = 0u32;
+        for x in xs {
+            if x.width > 0 {
+                ctx.fire(
+                    Fire::at(ROWS, "gather_rows_place_halves")
+                        .apply(crate::kernels_slang::encode::flat_grid(lanes)),
+                    &[
+                        x.arg(),
+                        y.arg_mut(),
+                        y.rows.arg(),
+                        y.width.arg(),
+                        at.arg(),
+                        x.width.arg(),
+                    ],
+                )?;
+            }
+            at += x.width;
+        }
+        return Ok(());
+    }
     let stride = words(OP, "output row", y.dtype, y.width)?;
     let mut at = 0u32;
     for x in xs {
@@ -734,7 +772,7 @@ pub fn transpose(
         )
     })?;
     ctx.fire(
-        Fire::at(TRANSPOSE, entry).threads([lanes, 1, 1], [GROUP, 1, 1]),
+        Fire::at(TRANSPOSE, entry).apply(crate::kernels_slang::encode::flat_grid(lanes)),
         &[
             x.arg(),
             y.arg_mut(),

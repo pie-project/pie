@@ -534,7 +534,8 @@ impl<B: GpuApi> Run<'_, B> {
             Gather::ConcatCols { xs, y } => {
                 if xs.len() > 1 && xs.iter().all(|v| *v == xs[0]) {
                     let x0 = self.tensor(xs[0]);
-                    if x0.dtype == poem_ir::Dtype::Bf16 {
+                    // (a whole-word fan: an odd width lands as any concat)
+                    if x0.dtype == poem_ir::Dtype::Bf16 && x0.width % 2 == 0 {
                         return crate::kernels_slang::elemwise::hc::expand(
                             self.ctx,
                             x0,
