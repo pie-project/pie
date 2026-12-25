@@ -7,7 +7,7 @@ use backend_cuda::program::launch::INTRINSIC_STORAGE_F32;
 use backend_cuda::program::session::Fired;
 use engine::{ChannelId, ProgramRegistration};
 use eta_compiler::codegen::program::{Backend, emit_program};
-use eta_compiler::contract::{Accuracy, Binding, Case, Seat, beam_stage, split_stage};
+use eta_compiler::contract::{Accuracy, Binding, Case, Seat, beam_stage, split_stage, table_stage};
 use eta_compiler::plan::compile_bound;
 use eta_exec::Extents;
 use eta_ir::registry::GeometryClass;
@@ -163,4 +163,25 @@ fn a_split_row_answers_what_the_interpreter_answers() {
                 .unwrap_or_else(|why| panic!("{why}"));
         }
     }
+}
+
+/// The table cases (`contract::table_stage`): the rows of a table a channel
+/// holds, or a vector's view is, are the interpreter's byte for byte, the
+/// scratch poisoned.
+#[test]
+fn a_tables_rows_answer_what_the_interpreter_answers() {
+    if !crate::common::require_device() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for case in table_stage() {
+        let got = fired_over(&case, &case.seats(), &poisoned_span)
+            .unwrap_or_else(|why| panic!("{}: {why}", case.name));
+        for ((channel, got), want) in case.readers.iter().zip(&got).zip(&case.expected()) {
+            if got != want {
+                wrong.push(format!("{}: channel {channel}", case.name));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
