@@ -162,6 +162,7 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
         .and_then(unread),
         "gather.embed" => holds(&[
             Dtype::E4m3,
+            Dtype::Mxfp4,
             Dtype::Nvfp4,
             Dtype::Ptq1_0,
             Dtype::U2g32,
