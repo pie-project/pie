@@ -2597,8 +2597,16 @@ impl PreparedLoad<'_> {
         // A load whose weights the runtime holds seats every atom in pool
         // slots itself, from the serving file where it reads them there,
         // and states where (`WeightShape::seated`); the runtime adopts it.
-        if boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed()) {
-            match pools.preseat_plan() {
+        let held =
+            boot.residency.weights_held() && pools.weight_caches().iter().any(|c| !c.ringed());
+        let preseat = held.then(|| pools.preseat_plan()).flatten();
+        let streamed: std::collections::BTreeSet<usize> = (pools.weight_caches().iter())
+            .filter(|cache| cache.ringed() || preseat.is_none())
+            .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
+            .collect();
+        weights.check_filed(&streamed)?;
+        if held {
+            match preseat {
                 Some(plan) => {
                     let started = std::time::Instant::now();
                     let mut frame = device.frame()?;

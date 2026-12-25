@@ -224,6 +224,39 @@ impl Artifact {
         self.hash(&work)
     }
 
+    /// Verifies each block a load takes whole among the bytes it `reads` of
+    /// the file, those it maps included, and answers how many it takes a part
+    /// of, which no digest checks. An object stating none is passed over, as
+    /// a walk passes it.
+    pub fn verify_reads(&self, reads: &Reads) -> Result<usize, Error> {
+        // Two objects of the same bytes lie in one span: one is checked.
+        let (mut whole, mut parts) = (BTreeMap::new(), BTreeSet::new());
+        for (name, object) in &self.manifest().objects {
+            let blob = &object.blob;
+            if blob.encoding.is_some() || blob.shard.is_some() {
+                continue;
+            }
+            let Ok(table) = Blocks::of(name, object) else {
+                continue;
+            };
+            for (which, (span, _)) in (0u64..).zip(table.iter()) {
+                let at = blob.offset + span.start..blob.offset + span.end;
+                match reads.whole(&at) {
+                    Some(true) => {
+                        whole.entry(at.start).or_insert((name.as_str(), which));
+                    }
+                    Some(false) => {
+                        parts.insert(at.start);
+                    }
+                    None => {}
+                }
+            }
+        }
+        let blocks: Vec<(&str, u64)> = whole.into_values().collect();
+        self.verify_blocks(&blocks)?;
+        Ok(parts.len())
+    }
+
     pub fn verify_all(&self) -> Result<(), Error> {
         let sequence = self.sequence();
         self.verify(&sequence)?;
