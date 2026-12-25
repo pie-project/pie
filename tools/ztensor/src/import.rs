@@ -3326,9 +3326,8 @@ def model():
 
     /// An artifact that loads on some platform but not on every one is
     /// kept, each other platform warned of; one asked for a platform it
-    /// does not load on is refused and removed. A dense NVFP4 projection is
-    /// multiplied as stored on CUDA and lands in bf16 on Vulkan; Metal reads
-    /// NVFP4 as stored, and has no kernel for a dense product of it.
+    /// does not load on is refused and removed. A split of f16 rows by heads
+    /// has a kernel on CUDA and none on Metal, and Vulkan computes no f16.
     #[test]
     fn an_artifact_kept_loads_on_some_platform_and_on_the_one_named() {
         let _served = SERVED
@@ -3336,26 +3335,24 @@ def model():
             .expect("another import test failed while serving its program");
         let home = tempfile::tempdir().expect("home");
         tiny_lm(home.path());
-        let entry = home.path().join("tiny_nvfp4.poem");
+        let entry = home.path().join("tiny_f16.poem");
         std::fs::write(
             &entry,
             r#"
-load("./lib/checkpoints.poem", "read_weight", "told")
+load("./lib/checkpoints.poem", "read_weight")
 
 def forward(s, inputs):
-    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
-
-def read(b, s):
-    read_weight(b, s.embed, "embed.weight")
-    read_weight(b, s.proj, "proj.weight", quantized = "read")
-    read_weight(b, s.head, "head.weight")
+    rows = s.embed(inputs.tokens()).cast(dtype.f16)
+    left, _ = ops.gather.split_heads(rows, 2, 16, 16)
+    output("logits", s.head(left.cast(dtype.bf16)))
 
 def checkpoints(b, s):
-    return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
 
 def model():
     return program(
-    struct(embed = embed(64, 64), proj = linear(64, 64, group = "proj"), head = linear(64, 64), layers = [1]),
+    struct(embed = embed(64, 64), head = linear(32, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
 )
@@ -3364,10 +3361,10 @@ def model():
         .expect("entry");
         let snapshot = home.path().join("snapshot");
         std::fs::create_dir_all(&snapshot).expect("snapshot");
-        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8192,16384]},"proj.weight_scale_2":{"dtype":"F32","shape":[],"data_offsets":[16384,16388]},"proj.input_scale":{"dtype":"F32","shape":[],"data_offsets":[16388,16392]},"proj.weight":{"dtype":"U8","shape":[64,32],"data_offsets":[16392,18440]},"proj.weight_scale":{"dtype":"F8_E4M3","shape":[64,4],"data_offsets":[18440,18696]}}"#;
+        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,32],"data_offsets":[8192,12288]}}"#;
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(header.as_bytes());
-        file.extend(std::iter::repeat_n(0u8, 18696));
+        file.extend(std::iter::repeat_n(0u8, 12288));
         std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
         let import = |out: &Path, platform| {
             run(
@@ -3394,10 +3391,11 @@ def model():
         assert!(kept.is_file(), "an artifact CUDA loads is kept");
         let last = said.lines().last().unwrap_or_default();
         assert!(
-            last.contains("does not load on Metal: ")
-                && last.contains("`linear.matmul`")
-                && last.ends_with("It loads on Cuda, Vulkan."),
-            "the platform it does not load on is said last: {said}"
+            said.contains("does not load on Metal: ")
+                && last.contains("does not load on Vulkan: ")
+                && said.matches("`gather.split_heads`").count() == 1
+                && last.ends_with("It loads on Cuda."),
+            "the platforms it does not load on are said last: {said}"
         );
         let named = home.path().join("for_cuda.zt");
         import(&named, Some(Platform::Cuda)).unwrap_or_else(|why| panic!("{why:#}"));

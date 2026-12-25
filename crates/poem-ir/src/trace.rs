@@ -57,7 +57,8 @@ impl Platform {
             // Block FP8 under f32 factors, one a 128x128 block.
             Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
             Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
-            Dtype::Nvfp4 => matches!(self, Cuda | Metal),
+            // Metal has no kernel for a dense product of it.
+            Dtype::Nvfp4 => self == Cuda || (self == Metal && routed),
             // GGUF's K-quant blocks, of a dense product alone.
             Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
                 self == Cuda || (self == Xla && !routed)

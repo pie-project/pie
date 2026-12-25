@@ -185,9 +185,14 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
             Dtype::U2g128,
         ])
         .and_then(unread),
-        "linear.matmul_grouped" => {
-            holds(&[Dtype::F16, Dtype::E4m3, Dtype::Ptq1_0]).and_then(unread)
-        }
+        "linear.matmul_grouped" => holds(&[
+            Dtype::F16,
+            Dtype::E4m3,
+            Dtype::Ptq1_0,
+            // A routed kernel reads 8-bit codes in groups of 64.
+            Dtype::U8g32,
+        ])
+        .and_then(unread),
         "linear.indexed_matmul" if f16 && !weights.is_empty() => no(Dtype::F16),
         "linear.indexed_matmul" => {
             // e4m3 codes are read under the factors beside them; a static
