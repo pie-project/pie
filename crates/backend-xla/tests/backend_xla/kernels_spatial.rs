@@ -71,7 +71,7 @@ fn conv_ref(
     y_clips: &[Clip],
     y_rows: usize,
 ) -> Vec<f32> {
-    let [kt, kh, kw] = conv.held().map(|v| v as i32);
+    let [kt, kh, kw] = conv.k.map(|v| v as i32);
     let [dt, dh, dw] = conv.dilation.map(|v| v as i32);
     let [st, sh, sw] = conv.stride.map(|v| v as i32);
     let [pt, ph, pw] = conv.pad.map(|v| v as i32);
@@ -282,13 +282,13 @@ fn conv3d_answers_by_gather_and_by_convolution() {
     conv3d_answers(&cases, 8, 12);
 }
 
-/// Taps set apart, dense and a channel alone, `k` the extent they span: in a
+/// Taps set apart, dense and a channel alone: in a
 /// clip's frames behind a cache, and over an edge that repeats.
 #[test]
 fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
     let cases = [
         Conv3d {
-            k: [3, 5, 3],
+            k: [2, 3, 3],
             stride: [1, 1, 1],
             pad: [1, 2, 1],
             pad_back: [1, 2, 1],
@@ -298,7 +298,7 @@ fn a_conv_spreads_its_taps_and_convolves_a_channel_alone() {
             depthwise: false,
         },
         Conv3d {
-            k: [3, 1, 5],
+            k: [2, 1, 2],
             stride: [1, 1, 2],
             pad: [2, 0, 2],
             pad_back: [0, 0, 2],
