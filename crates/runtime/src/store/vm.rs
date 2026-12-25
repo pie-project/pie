@@ -311,6 +311,7 @@ impl AskAgain {
 /// Per-engine logical VM tracker bridging `KvStore`/`ShapePool`/`ResidencyPlanner`
 /// with `Engine::vm_memory()`.
 pub struct VmTracker {
+    pub(crate) trim_epoch: AtomicU64,
     has_pending: AtomicBool,
     has_idle_unpinned: AtomicBool,
     max_fire_tokens: AtomicU32,
@@ -356,6 +357,7 @@ impl VmTracker {
     #[must_use]
     pub fn new(initial_max_fire_tokens: u32) -> Self {
         Self {
+            trim_epoch: AtomicU64::new(0),
             has_pending: AtomicBool::new(false),
             has_idle_unpinned: AtomicBool::new(false),
             max_fire_tokens: AtomicU32::new(initial_max_fire_tokens.max(1)),
