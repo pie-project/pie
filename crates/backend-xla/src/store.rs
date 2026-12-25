@@ -316,7 +316,9 @@ pub fn window_of(trace: &Trace) -> Result<Option<u32>> {
 /// planes too.
 pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
     let mut total = 0u128;
-    for row in &trace.caches {
+    let rs = crate::rs::Layout::read(trace)?;
+    let laid = layout_of(trace, paging, rs.as_ref(), layout::TARGET_CHUNK)?;
+    for (at, row) in (0u32..).zip(&trace.caches) {
         total += u128::from(match row {
             CacheRow::Kv {
                 name,
@@ -342,13 +344,10 @@ pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
                 let values = if values == 0 { 0 } else { pitch(values) };
                 cells * (lanes(pitch(planes.keys)) + lanes(values)) * elem_bytes(name, *dtype)?
             }
-            CacheRow::State {
-                name, slab, dtype, ..
-            } => {
-                // a slot as the layout lays it: whole pool rows
-                let elem = elem_bytes(name, state_dtype(*dtype))?;
-                let (per, width) = state_block(slab, elem);
-                total += u128::from(per * width * elem) * (u128::from(paging.slots) + 1);
+            CacheRow::State { .. } => {
+                // A slot as the layout lays it, padded where it is.
+                let block = laid.find(What::State { row: at }).map_or(0, |(_, p)| p.run);
+                total += u128::from(block) * (u128::from(paging.slots) + 1);
                 continue;
             }
         });
@@ -358,8 +357,12 @@ pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
         // Its `[kv, score]` pair, both bf16.
         total += u128::from(2 * cells * lanes(width) * 2);
     }
-    if let Some(layout) = crate::rs::Layout::read(trace)? {
-        total += u128::from(rs_rows(paging) * layout.token_bytes);
+    if let Some(layout) = rs {
+        for plane in &layout.planes {
+            let elem = elem_bytes("rs buffer", plane.dtype)?;
+            let pitch = layout::rs_pitch(plane.width, elem, paging.page_size);
+            total += u128::from(rs_rows(paging)) * u128::from(u64::from(pitch) * elem);
+        }
     }
     u64::try_from(total).map_err(|_| {
         Fault::Residency(format!(

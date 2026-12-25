@@ -42,6 +42,7 @@ mod a_padded_decode_leaves_another_lanes_state;
 mod a_padded_head_split_lowers;
 mod a_parked_working_set_decodes_on_as_it_would_have;
 mod a_plane_is_read_back_on_the_clips_own_grid;
+mod a_pool_pads_blocks_that_share_no_chunk;
 mod a_pooled_encoder_s_fire_lowers;
 mod a_prompt_length_reuses_its_programs;
 mod an_epilogue_agrees_with_the_host_interpreter;
