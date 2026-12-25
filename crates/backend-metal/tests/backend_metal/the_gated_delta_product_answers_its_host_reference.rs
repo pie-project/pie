@@ -29,6 +29,15 @@ const Y: u32 = V_HEADS * V_DIM;
 const BANK: u64 = V_HEADS as u64 * V_DIM as u64 * K_DIM as u64;
 const SLOTS: u32 = 3;
 
+/// The key and value heads, their widths and the updates a row.
+type Dims = (u32, u32, u32, u32, u32);
+const DIMS: Dims = (K_HEADS, V_HEADS, K_DIM, V_DIM, N);
+
+/// The widths of a row of `q k v`, of gates and of a bank.
+fn widths((kh, vh, dk, dv, n): Dims) -> (u32, u32, u32) {
+    (kh * dk * (1 + n) + vh * n * dv, vh * (1 + n), vh * dv * dk)
+}
+
 /// The degenerate segment table's length in words: its head and one base.
 const STATE_MAP: [u64; StateMap::HEAD + 1] = [0; StateMap::HEAD + 1];
 
@@ -63,14 +72,14 @@ fn l2normed(x: &[f32], scale: f32) -> Vec<f32> {
 
 /// One row through a bank: its output; its corrected values pushed on `u`
 /// (`householder` a value head).
-fn host_row(bank: &mut [f32], qkv: &[f32], gates: &[f32], u: &mut Vec<f32>) -> Vec<f32> {
-    let (kh, vh, dk, dv, n) = (
-        K_HEADS as usize,
-        V_HEADS as usize,
-        K_DIM as usize,
-        V_DIM as usize,
-        N as usize,
-    );
+fn host_row(
+    (kh, vh, dk, dv, n): Dims,
+    bank: &mut [f32],
+    qkv: &[f32],
+    gates: &[f32],
+    u: &mut Vec<f32>,
+) -> Vec<f32> {
+    let [kh, vh, dk, dv, n] = [kh, vh, dk, dv, n].map(|d| d as usize);
     let keys = kh * dk;
     let values_at = keys * (1 + n);
     let mut out = vec![0f32; vh * dv];
@@ -135,18 +144,19 @@ fn host_fold(bank: &mut [f32], gates: &[f32], keys: &[f32], u: &[f32]) {
 }
 
 /// `rows` rows of bf16 `q k v` (their bits and values) and of gates.
-fn rows_of(rows: u32, seed: u64) -> (Vec<[u8; 2]>, Vec<f32>, Vec<f32>) {
-    let qkv_bits: Vec<[u8; 2]> = (0..u64::from(rows * QKV))
+fn rows_of(dims: Dims, rows: u32, seed: u64) -> (Vec<[u8; 2]>, Vec<f32>, Vec<f32>) {
+    let (qkv_width, gates_width, _) = widths(dims);
+    let qkv_bits: Vec<[u8; 2]> = (0..u64::from(rows * qkv_width))
         .map(|at| bf16_nearest(unit(at ^ (seed << 40))))
         .collect();
     let qkv: Vec<f32> = qkv_bits
         .iter()
         .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
         .collect();
-    let gates: Vec<f32> = (0..u64::from(rows * GATES))
+    let gates: Vec<f32> = (0..u64::from(rows * gates_width))
         .map(|at| {
             let x = unit(at ^ (seed << 44) ^ 0xA5A5);
-            if at % u64::from(GATES) < u64::from(V_HEADS) {
+            if at % u64::from(gates_width) < u64::from(dims.1) {
                 -0.05 - 0.2 * x.abs()
             } else {
                 0.5 + 0.5 * x
@@ -156,8 +166,8 @@ fn rows_of(rows: u32, seed: u64) -> (Vec<[u8; 2]>, Vec<f32>, Vec<f32>) {
     (qkv_bits, qkv, gates)
 }
 
-fn banks_of(seed: u64) -> Vec<f32> {
-    (0..u64::from(SLOTS) * BANK)
+fn banks_of(bank: u64, seed: u64) -> Vec<f32> {
+    (0..u64::from(SLOTS) * bank)
         .map(|at| 0.1 * unit(at ^ (seed << 48) ^ 0xC3C3))
         .collect()
 }
@@ -196,8 +206,24 @@ fn the_gated_delta_product_answers_its_host_reference() {
     };
     // A decode step of three lanes, then a prompt of two lanes of 3 and 2,
     // the first landing its state after 2 rows in slot 2.
-    check(&device, None, &[2, 0, 1], None, 0x11);
-    check(&device, Some(&[3, 2]), &[1, 0], Some((0, 2, 2)), 0x22);
+    check(&device, DIMS, None, &[2, 0, 1], None, 0x11);
+    check(&device, DIMS, Some(&[3, 2]), &[1, 0], Some((0, 2, 2)), 0x22);
+    // A long prompt beside short ones, and heads neither of whose widths
+    // fills its last simdgroup.
+    check(&device, DIMS, Some(&[1, 300, 17]), &[2, 0, 1], None, 0x55);
+    // One lane, its state carried from a first pass to a second.
+    check(&device, DIMS, Some(&[70]), &[1], None, 0x88);
+    for dims in [(2, 2, 40, 6, 2), (1, 3, 200, 9, 3)] {
+        check(&device, dims, None, &[1, 2], None, 0x66);
+        check(
+            &device,
+            dims,
+            Some(&[9, 33]),
+            &[0, 1],
+            Some((1, 7, 2)),
+            0x77,
+        );
+    }
     // A buffering fire: lane 0 carries 2 rows ahead of its 2 and commits 3;
     // lane 1 carries none ahead of its 3, commits 1 and snapshots after 2
     // into slot 2.
@@ -207,21 +233,25 @@ fn the_gated_delta_product_answers_its_host_reference() {
 }
 
 /// Lanes of `lens` rows (none: a decode step, a lane a row) over the banks
-/// `slots` name; the outputs and banks against the host's.
+/// `slots` name, a lane alone in two passes; the outputs and banks against the host's.
 /// `snap`: a lane, the row it lands its state after, and the slot.
 fn check(
     device: &Context,
+    dims: Dims,
     lens: Option<&[u32]>,
     slots: &[i32],
     snap: Option<(usize, i32, i32)>,
     seed: u64,
 ) {
+    let (_, v_heads, k_dim, v_dim, _) = dims;
+    let (qkv_width, gates_width, bank) = widths(dims);
+    let (y_width, bank) = (v_heads * v_dim, u64::from(bank));
     let handles = Handles::new();
     let pipelines = Pipelines::new();
     let lane_rows: Vec<u32> = lens.map_or_else(|| vec![1; slots.len()], <[u32]>::to_vec);
     let rows: u32 = lane_rows.iter().sum();
-    let (qkv_bits, qkv, gates) = rows_of(rows, seed);
-    let mut banks = banks_of(seed);
+    let (qkv_bits, qkv, gates) = rows_of(dims, rows, seed);
+    let mut banks = banks_of(bank, seed);
     // The slot table a row: each row its lane's bank.
     let row_slots: Vec<i32> = lane_rows
         .iter()
@@ -242,9 +272,13 @@ fn check(
     let gates_b = upload(&as_bytes(&gates));
     let state_b = upload(&as_bytes(&banks));
     let slots_b = upload(&ints(&row_slots));
-    let indptr_b = upload(&ints(&indptr));
-    let y_b = Buffer::zeroed(device, u64::from(rows * Y) * 4).expect("y");
-    let map_b = upload(&StateMap::whole(BANK).bytes());
+    let passes = match indptr[..] {
+        [0, end] if end > 1 => vec![vec![0, end / 3], vec![end / 3, end]],
+        _ => vec![indptr],
+    };
+    let indptrs: Vec<Buffer> = passes.iter().map(|p| upload(&ints(p))).collect();
+    let y_b = Buffer::zeroed(device, u64::from(rows * y_width) * 4).expect("y");
+    let map_b = upload(&StateMap::whole(bank).bytes());
     let snap_table: Vec<i32> = (0..slots.len())
         .flat_map(|lane| match snap {
             Some((at, row, slot)) if at == lane => snap_row(&[(row, slot)]),
@@ -254,7 +288,7 @@ fn check(
     let snaps_b = upload(&ints(&snap_table));
     let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("a handle");
 
-    let state = Tensor::new(bind(&state_b), SLOTS * V_HEADS * V_DIM, K_DIM, Dtype::F32);
+    let state = Tensor::new(bind(&state_b), SLOTS * v_heads * v_dim, k_dim, Dtype::F32);
     let pool = RecurrentPool {
         state,
         slots: Tensor::new(bind(&slots_b), rows, 1, Dtype::U32),
@@ -265,49 +299,56 @@ fn check(
     let h_y = bind(&y_b);
     let frame = device.frame().expect("a frame");
     let sink = Sink::new(device, &frame, &pipelines, &handles);
-    ssm::gated_delta_product(
-        &sink,
-        Tensor::new(bind(&qkv_b), rows, QKV, Dtype::Bf16),
-        lens.map(|_| Tensor::new(bind(&indptr_b), slots.len() as u32 + 1, 1, Dtype::I32)),
-        Tensor::new(bind(&gates_b), rows, GATES, Dtype::F32),
-        &pool,
-        (K_HEADS, V_HEADS, K_DIM, V_DIM, N),
-        Tensor::new(h_y, rows, Y, Dtype::F32),
-        snap.map(|_| ssm::Snapshots {
-            table: Tensor::new(bind(&snaps_b), snap_table.len() as u32, 1, Dtype::I32),
-            lane0: 0,
-        }),
-    )
-    .expect("the product");
+    for indptr_b in &indptrs {
+        ssm::gated_delta_product(
+            &sink,
+            Tensor::new(bind(&qkv_b), rows, qkv_width, Dtype::Bf16),
+            lens.map(|_| Tensor::new(bind(indptr_b), slots.len() as u32 + 1, 1, Dtype::I32)),
+            Tensor::new(bind(&gates_b), rows, gates_width, Dtype::F32),
+            &pool,
+            dims,
+            Tensor::new(h_y, rows, y_width, Dtype::F32),
+            snap.map(|_| ssm::Snapshots {
+                table: Tensor::new(bind(&snaps_b), snap_table.len() as u32, 1, Dtype::I32),
+                lane0: 0,
+            }),
+        )
+        .expect("the product");
+    }
     frame.commit().expect("the commit");
 
     let mut want = Vec::new();
     let mut row = 0usize;
     for (lane, &len) in lane_rows.iter().enumerate() {
-        let at = slots[lane] as usize * BANK as usize;
+        let at = slots[lane] as usize * bank as usize;
         for t in 0..len {
-            let (q0, g0) = (row * QKV as usize, row * GATES as usize);
+            let (q0, g0) = (row * qkv_width as usize, row * gates_width as usize);
             want.extend(host_row(
-                &mut banks[at..at + BANK as usize],
-                &qkv[q0..q0 + QKV as usize],
-                &gates[g0..g0 + GATES as usize],
+                dims,
+                &mut banks[at..at + bank as usize],
+                &qkv[q0..q0 + qkv_width as usize],
+                &gates[g0..g0 + gates_width as usize],
                 &mut Vec::new(),
             ));
             if let Some((who, after, slot)) = snap
                 && who == lane
                 && t + 1 == after as u32
             {
-                let to = slot as usize * BANK as usize;
-                let landed = banks[at..at + BANK as usize].to_vec();
-                banks[to..to + BANK as usize].copy_from_slice(&landed);
+                let to = slot as usize * bank as usize;
+                let landed = banks[at..at + bank as usize].to_vec();
+                banks[to..to + bank as usize].copy_from_slice(&landed);
             }
             row += 1;
         }
     }
-    let got_y = floats(&handles.read(h_y, u64::from(rows * Y) * 4).expect("read y"));
+    let got_y = floats(
+        &handles
+            .read(h_y, u64::from(rows * y_width) * 4)
+            .expect("read y"),
+    );
     let got_banks = floats(
         &handles
-            .read(state.buf, u64::from(SLOTS) * BANK * 4)
+            .read(state.buf, u64::from(SLOTS) * bank * 4)
             .expect("read banks"),
     );
     agree("output", &got_y, &want);
@@ -326,8 +367,8 @@ fn committed(device: &Context, seed: u64) {
     let lanes: [(u32, u32, i32, i32); 2] = [(2, 2, 3, 1), (3, 0, 1, 0)];
     let ext: u32 = lanes.iter().map(|l| l.0 + l.1).sum();
     let own: u32 = lanes.iter().map(|l| l.0).sum();
-    let (qkv_bits, qkv, gates) = rows_of(ext, seed);
-    let mut banks = banks_of(seed);
+    let (qkv_bits, qkv, gates) = rows_of(DIMS, ext, seed);
+    let mut banks = banks_of(BANK, seed);
     let mut indptr = vec![0i32];
     for l in &lanes {
         indptr.push(indptr.last().copied().unwrap_or(0) + l.0 as i32);
@@ -410,6 +451,7 @@ fn committed(device: &Context, seed: u64) {
             let (q0, g0) = (row * QKV as usize, row * GATES as usize);
             let mut u = Vec::new();
             want_y.extend(host_row(
+                DIMS,
                 &mut walk,
                 &qkv[q0..q0 + QKV as usize],
                 &gates[g0..g0 + GATES as usize],
@@ -457,10 +499,10 @@ fn fold(device: &Context, seed: u64) {
     const FOLDED: u32 = 3;
     let handles = Handles::new();
     let pipelines = Pipelines::new();
-    let (qkv_bits, qkv, gates) = rows_of(FOLDED, seed);
-    let mut banks = banks_of(seed);
+    let (qkv_bits, qkv, gates) = rows_of(DIMS, FOLDED, seed);
+    let mut banks = banks_of(BANK, seed);
     // The rows' corrected values, from a walk of their own.
-    let mut walk = banks_of(seed ^ 0xF00D)[..BANK as usize].to_vec();
+    let mut walk = banks_of(BANK, seed ^ 0xF00D)[..BANK as usize].to_vec();
     let key_width = (K_HEADS * K_DIM * N) as usize;
     let mut keys_bits: Vec<[u8; 2]> = Vec::new();
     let mut keys: Vec<f32> = Vec::new();
@@ -468,6 +510,7 @@ fn fold(device: &Context, seed: u64) {
     for t in 0..FOLDED as usize {
         let (q0, g0) = (t * QKV as usize, t * GATES as usize);
         host_row(
+            DIMS,
             &mut walk,
             &qkv[q0..q0 + QKV as usize],
             &gates[g0..g0 + GATES as usize],
@@ -496,7 +539,7 @@ fn fold(device: &Context, seed: u64) {
     let gate_row = u64::from(GATES) * 4;
     let key_row = key_width as u64 * 2;
     let u_row = u_width as u64 * 4;
-    let state_b = upload(&as_bytes(&banks_of(seed)), 0);
+    let state_b = upload(&as_bytes(&banks_of(BANK, seed)), 0);
     let gates_b = upload(&as_bytes(&gates), u64::from(PAGE) * gate_row);
     let keys_b = upload(&keys_bits.concat(), u64::from(PAGE) * key_row);
     let u_b = upload(&as_bytes(&us), u64::from(PAGE) * u_row);

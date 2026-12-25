@@ -34,6 +34,12 @@ const fn recurrence_grid(heads: u32, rows: u32) -> Grid {
     Grid::of([SCAN_WIDTH, heads, rows], [SCAN_WIDTH, 1, 1])
 }
 
+/// The gated delta product's launch: a simdgroup each four value columns of a
+/// head of a lane.
+const fn product_grid(heads: u32, v_dim: u32, lanes: u32) -> Grid {
+    Grid::of([32 * v_dim.div_ceil(4), heads, lanes], [32, 1, 1])
+}
+
 macro_rules! gdn_scan_points {
     ($(($l:literal, $v:literal, $p:literal)),+ $(,)?) => {
         fn gdn_scan_point(lanes: u32, vrows: u32, per: u32) -> Option<(&'static str, &'static str)> {
@@ -877,9 +883,14 @@ pub fn gated_delta_product(
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta";
-    let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gdn_product_bfloat16" });
+    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
     let n = product_shape(OP, qkv, gates, y, dims)?;
     let (k_heads, v_heads, k_dim, v_dim, _) = dims;
+    let entry = if k_dim <= 128 {
+        "gdn_product_bfloat16_d_128"
+    } else {
+        "gdn_product_bfloat16_d_256"
+    };
     let (lanes, rowwise, indptr) = match indptr {
         Some(indptr) => (
             requests(OP, RaggedTensor { data: qkv, indptr })?,
@@ -890,7 +901,7 @@ pub fn gated_delta_product(
     };
     let [snaps, lane0] = snapshot_args(ctx, OP, snapshots.filter(|_| rowwise == 0))?;
     ctx.fire(
-        Fire::at("ssm/gated_delta.metal", entry).apply(recurrence_grid(v_heads, lanes)),
+        Fire::at("ssm/gated_delta.metal", entry).apply(product_grid(v_heads, v_dim, lanes)),
         &[
             qkv.arg(),
             indptr.arg(),

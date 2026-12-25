@@ -275,10 +275,11 @@ inline float gdn_product_sum(threadgroup float* fold, float v, int tid) {
 // The gated delta product: each row decays a head's state once, then folds
 // its `householder` updates in order (`k` and `v` hold that many heads' worth
 // a head, `beta` that many a head, each head's run together), and reads the
-// state after the last by its `q`. A threadgroup a (value head, lane), a
-// thread a value column; the lane's rows are `indptr`'s, or with `rowwise`
-// its own row alone (a decode step).
-template <typename T, int WIDTH, int KMAX>
+// state after the last by its `q`. A head's value columns do not read one
+// another, so each four are a simdgroup's own, held in its registers over the
+// lane's rows and stored after the last. The lane's rows are `indptr`'s, or
+// with `rowwise` its own row alone (a decode step).
+template <typename T, int KMAX>
 [[kernel]] void gdn_product(
     const device T* qkv             [[buffer(0)]],
     const device int* indptr        [[buffer(1)]],
@@ -295,23 +296,21 @@ template <typename T, int WIDTH, int KMAX>
     const device ulong* map         [[buffer(12)]],
     const device int* snaps         [[buffer(13)]],
     const constant int& snap_lane0  [[buffer(14)]],
-    uint3 pos [[thread_position_in_grid]],
-    uint3 lpos [[thread_position_in_threadgroup]]) {
-  threadgroup float sq[KMAX];
-  threadgroup float sk[KMAX];
-  threadgroup float fold[WIDTH];
-
-  const int tid = int(lpos.x);
-  const int hv = int(pos.y);
-  const int r = int(pos.z);
+    uint3 gpos [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int PER = KMAX / 32;
+  const int dk = k_dim;
+  const int dv = v_dim;
+  const int n = householder;
+  const int c0 = 4 * int(gpos.x);
+  const int cols = metal::min(4, dv - c0);
+  const int hv = int(gpos.y);
+  const int r = int(gpos.z);
   const int begin = rowwise != 0 ? r : indptr[r];
   const int end = rowwise != 0 ? r + 1 : indptr[r + 1];
   if (end <= begin) {
     return;
   }
-  const int dk = k_dim;
-  const int dv = v_dim;
-  const int n = householder;
   const int hk = hv / (v_heads / k_heads);
 
   const size_t keys = size_t(k_heads) * size_t(dk);
@@ -321,7 +320,9 @@ template <typename T, int WIDTH, int KMAX>
   const float scale = 1.0f / metal::sqrt(float(dk));
   const uint pieces = pie_state_pieces(map);
   const ulong head = ulong(dv) * ulong(dk);
-  device float* state = pie_state_atom(rstate, map, slots + size_t(begin) * pieces, uint(hv), head);
+  const size_t at = size_t(c0) * size_t(dk) + size_t(lane);
+  device float* state =
+      pie_state_atom(rstate, map, slots + size_t(begin) * pieces, uint(hv), head) + at;
   // The rows whose state lands in a slot of its own, ascending; 0 ends them.
   const device int* snap =
       snap_lane0 >= 0 && rowwise == 0
@@ -330,96 +331,93 @@ template <typename T, int WIDTH, int KMAX>
   int snapped = 0;
   int snap_at = snap != nullptr ? begin + snap[0] : -1;
 
+  // This thread's keys (`lane + 32 p`) of the simdgroup's columns.
+  float4 s[PER];
+  for (int p = 0; p < PER; ++p) {
+    s[p] = float4(0.0f);
+    for (int c = 0; c < cols && int(lane) + 32 * p < dk; ++c) {
+      s[p][c] = state[size_t(c) * size_t(dk) + size_t(32 * p)];
+    }
+  }
+
   for (int t = begin; t < end; ++t) {
-    const size_t row = size_t(t) * pitch;
+    const device T* row = qkv + size_t(t) * pitch;
     const device float* g = gates + size_t(t) * gate_pitch;
-
-    const size_t qbase = row + size_t(hk) * size_t(dk);
-    float sums = 0.0f;
-    for (int i = tid; i < dk; i += WIDTH) {
-      const float qv = float(qkv[qbase + size_t(i)]);
-      sq[i] = qv;
-      sums += qv * qv;
-    }
-    const float qinv = metal::rsqrt(gdn_product_sum<WIDTH>(fold, sums, tid) + 1e-6f) * scale;
-    for (int i = tid; i < dk; i += WIDTH) {
-      sq[i] *= qinv;
-    }
-
     const float decay = metal::exp(g[hv]);
-    for (int c = tid; c < dv; c += WIDTH) {
-      device float* cell = state + size_t(c) * size_t(dk);
-      for (int i = 0; i < dk; ++i) {
-        cell[i] *= decay;
-      }
+    for (int p = 0; p < PER; ++p) {
+      s[p] *= decay;
     }
 
+    float k[PER];
     for (int j = 0; j < n; ++j) {
-      const size_t kbase = row + keys + (size_t(hk) * size_t(n) + size_t(j)) * size_t(dk);
-      sums = 0.0f;
-      for (int i = tid; i < dk; i += WIDTH) {
-        const float kv = float(qkv[kbase + size_t(i)]);
-        sk[i] = kv;
-        sums += kv * kv;
+      const device T* key = row + keys + (size_t(hk) * size_t(n) + size_t(j)) * size_t(dk) + lane;
+      float4 held = float4(0.0f);
+      float sums = 0.0f;
+      for (int p = 0; p < PER; ++p) {
+        k[p] = int(lane) + 32 * p < dk ? float(key[32 * p]) : 0.0f;
+        held += s[p] * k[p];
+        sums += k[p] * k[p];
       }
-      const float kinv = metal::rsqrt(gdn_product_sum<WIDTH>(fold, sums, tid) + 1e-6f);
-      for (int i = tid; i < dk; i += WIDTH) {
-        sk[i] *= kinv;
+      const float inv = metal::rsqrt(simd_sum(sums) + 1e-6f);
+      const device T* value =
+          row + values_at + (size_t(hv) * size_t(n) + size_t(j)) * size_t(dv) + c0;
+      float4 v = float4(0.0f);
+      for (int c = 0; c < cols; ++c) {
+        v[c] = float(value[c]);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
       const float beta = g[size_t(v_heads) + size_t(hv) * size_t(n) + size_t(j)];
-      const size_t vbase = row + values_at + (size_t(hv) * size_t(n) + size_t(j)) * size_t(dv);
-      for (int c = tid; c < dv; c += WIDTH) {
-        device float* cell = state + size_t(c) * size_t(dk);
-        float kv_mem = 0.0f;
-        for (int i = 0; i < dk; ++i) {
-          kv_mem += cell[i] * sk[i];
-        }
-        const float delta = (float(qkv[vbase + size_t(c)]) - kv_mem) * beta;
-        for (int i = 0; i < dk; ++i) {
-          cell[i] += sk[i] * delta;
-        }
+      const float4 delta = (v - simd_sum(held) * inv) * (beta * inv);
+      for (int p = 0; p < PER; ++p) {
+        s[p] += k[p] * delta;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const size_t out = (size_t(t) * size_t(v_heads) + size_t(hv)) * size_t(dv);
-    for (int c = tid; c < dv; c += WIDTH) {
-      const device float* cell = state + size_t(c) * size_t(dk);
-      float acc = 0.0f;
-      for (int i = 0; i < dk; ++i) {
-        acc += cell[i] * sq[i];
-      }
-      y[out + size_t(c)] = acc;
+    const device T* query = row + size_t(hk) * size_t(dk) + lane;
+    float4 read = float4(0.0f);
+    float sums = 0.0f;
+    for (int p = 0; p < PER; ++p) {
+      const float q = int(lane) + 32 * p < dk ? float(query[32 * p]) : 0.0f;
+      read += s[p] * q;
+      sums += q * q;
     }
+    read = simd_sum(read) * (metal::rsqrt(simd_sum(sums) + 1e-6f) * scale);
+    if (int(lane) < cols) {
+      y[(size_t(t) * size_t(v_heads) + size_t(hv)) * size_t(dv) + size_t(c0) + size_t(lane)] =
+          read[lane];
+    }
+
     if (t + 1 == snap_at) {
-      device float* landed =
-          pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + snapped * int(pieces), uint(hv),
-                         head);
-      for (int c = tid; c < dv; c += WIDTH) {
-        for (int i = 0; i < dk; ++i) {
-          landed[size_t(c) * size_t(dk) + size_t(i)] = state[size_t(c) * size_t(dk) + size_t(i)];
+      device float* landed = pie_state_atom(rstate, map,
+                                            snap + PIE_RS_SNAPSHOTS + snapped * int(pieces),
+                                            uint(hv), head) + at;
+      for (int p = 0; p < PER && int(lane) + 32 * p < dk; ++p) {
+        for (int c = 0; c < cols; ++c) {
+          landed[size_t(c) * size_t(dk) + size_t(32 * p)] = s[p][c];
         }
       }
       ++snapped;
       snap_at = snapped < PIE_RS_SNAPSHOTS && snap[snapped] > 0 ? begin + snap[snapped] : -1;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  for (int p = 0; p < PER && int(lane) + 32 * p < dk; ++p) {
+    for (int c = 0; c < cols; ++c) {
+      state[size_t(c) * size_t(dk) + size_t(32 * p)] = s[p][c];
+    }
   }
 }
 
-#define instantiate_gdn_product(name, itype, width, kmax)                \
-  template [[host_name("gdn_product_" #name)]]                           \
-  [[kernel]] void gdn_product<itype, width, kmax>(                       \
+#define instantiate_gdn_product(name, itype, kmax)                       \
+  template [[host_name("gdn_product_" #name "_d_" #kmax)]]               \
+  [[kernel]] void gdn_product<itype, kmax>(                              \
       const device itype*, const device int*, const device float*,       \
       device float*, const device uint*, device float*,                  \
       const constant int&, const constant int&, const constant int&,     \
       const constant int&, const constant int&, const constant int&,     \
       const device ulong*, const device int*, const constant int&,       \
-      uint3, uint3);
+      uint3, uint);
 
-instantiate_gdn_product(bfloat16, bfloat, 128, 256)
+instantiate_gdn_product(bfloat16, bfloat, 128)
+instantiate_gdn_product(bfloat16, bfloat, 256)
 
 // The gated delta product over a buffering fire's extended rows: each lane's
 // carried rows (re-stepped from their convolved `q k v` and their gates,
@@ -431,7 +429,7 @@ instantiate_gdn_product(bfloat16, bfloat, 128, 256)
 // (`u_j = beta_j (v_j - S^T k_j)`, `householder` a value head) in `u`, at its
 // own row `indptr[r] + e`, for the fire to scatter into its buffer: a beam
 // group's fold reads them there. A threadgroup a (value head, lane), a thread
-// a value column, as `gdn_product`.
+// a value column.
 template <typename T, int WIDTH, int KMAX>
 [[kernel]] void gdn_product_committed(
     const device T* qkv             [[buffer(0)]],
