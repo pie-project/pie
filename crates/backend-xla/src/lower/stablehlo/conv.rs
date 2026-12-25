@@ -24,6 +24,7 @@ pub mod conv3d;
 pub mod group_norm;
 pub mod resample;
 pub mod rule;
+pub mod windows;
 
 use dtype::Dtype;
 

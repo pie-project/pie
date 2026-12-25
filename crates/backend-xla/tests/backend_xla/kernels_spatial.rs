@@ -623,3 +623,75 @@ fn a_block_keeps_each_channel_s_largest() {
     }
     assert_close(&b.read_f32(y), &want, 0.0, 0.0);
 }
+
+/// Two clips cut into windows, the plane padded to whole ones, and laid back:
+/// each window's rows and bound where the host writes them, the raster rows
+/// again after. An axis of 0 is one window across it.
+#[test]
+fn a_plane_cut_into_windows_is_laid_back() {
+    let clips: Vec<Clip> = vec![[2, 5, 7, 1], [1, 4, 3, 71]];
+    let (rows, c) = (86usize, 4usize);
+    let x = data(rows * c, 23);
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let gt = b.i32(2, 4, &flat(&clips));
+    let mut runs = Vec::new();
+    for size in [[2u32, 3u32], [0, 2]] {
+        let (mut cut, mut bounds) = (Vec::new(), vec![0i32]);
+        for clip in &clips {
+            let side = |size: u32, n: i32| if size == 0 { n } else { size as i32 };
+            let (wh, ww) = (side(size[0], clip[1]), side(size[1], clip[2]));
+            for t in 0..clip[0] {
+                for h0 in (0..clip[1]).step_by(wh as usize) {
+                    for w0 in (0..clip[2]).step_by(ww as usize) {
+                        for at in 0..wh * ww {
+                            let (h, w) = (h0 + at / ww, w0 + at % ww);
+                            let held = h < clip[1] && w < clip[2];
+                            let row = held.then(|| ravel(*clip, t, h, w) as usize * c);
+                            cut.extend((0..c).map(|col| row.map_or(0.0, |row| x[row + col])));
+                        }
+                        bounds.push((cut.len() / c) as i32);
+                    }
+                }
+            }
+        }
+        // two rows and two bounds past the last window's
+        let end = *bounds.last().unwrap();
+        cut.extend(std::iter::repeat_n(0.0, 2 * c));
+        bounds.extend([end; 2]);
+        let y = b.bf16((cut.len() / c) as u32, c as u32, &vec![7.0; cut.len()]);
+        let ends = b.i32(bounds.len() as u32, 1, &vec![7; bounds.len()]);
+        let back = b.bf16(rows as u32, c as u32, &vec![7.0; rows * c]);
+        runs.push((size, y, ends, back, cut, bounds));
+    }
+    if !b
+        .run(|ctx| {
+            for (size, y, ends, back, ..) in &runs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (xv, gv) = (l.read(xt)?, l.read(gt)?);
+                    let (landing, bounds) = (y.landing(), ends.landing());
+                    let (v, p) = conv::windows::windows(l.f(), xv, gv, *size, landing, bounds, 0)?;
+                    l.land(*y, v)?;
+                    l.land(*ends, p)
+                })?;
+                backend_xla::lower::lower(ctx, |l| {
+                    let (yv, gv) = (l.read(*y)?, l.read(gt)?);
+                    let v = conv::windows::unwindows(l.f(), yv, gv, *size, back.landing(), 0)?;
+                    l.land(*back, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    for (_, y, ends, back, cut, bounds) in &runs {
+        assert_close(&b.read_f32(*y), cut, 0.0, 0.0);
+        assert_eq!(&b.read_i32(*ends), bounds);
+        let raster: Vec<f32> = (0..rows * c)
+            .map(|i| lane_of(&clips, (i / c) as i32).map_or(0.0, |_| x[i]))
+            .collect();
+        assert_close(&b.read_f32(*back), &raster, 0.0, 0.0);
+    }
+}
