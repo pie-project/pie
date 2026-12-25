@@ -117,6 +117,16 @@ pub struct Media<'a> {
     pub grids: &'a [i32],
 
     pub token_positions: &'a [i32],
+
+    /// Each token row's image mark, or none marked.
+    pub marks: &'a [i32],
+
+    /// The run of the lane each image is a still of.
+    pub runs: &'a [u32],
+
+    /// Each patch row's `(row, col, rows, cols)` in its run's mosaic, or no
+    /// still placed.
+    pub places: &'a [i32],
 }
 
 /// What the plan's patch input looks like.
@@ -433,6 +443,10 @@ pub struct Shell {
     adapters: crate::adapter::Landings,
     held: Vec<u32>,
     states_mrope: bool,
+    /// Whether the plan reads each token row's image mark.
+    states_marks: bool,
+    /// Whether the plan reads where a run's stills are placed.
+    states_places: bool,
     patch_seat: Option<PatchSeat>,
     patch_fold: u32,
     drops_patch_rows: bool,
@@ -586,12 +600,51 @@ fn declared_width(trace: &Trace, want: poem_ir::RuntimeInput) -> u64 {
         .unwrap_or(0)
 }
 
-/// What a trace may ask of this backend beyond the ops every backend runs: no
-/// stage here fills a fire's image marks.
+/// Each token row's image mark: 0 but where a lane's media marks it.
+fn image_marks(composition: &poem_exec::fire::Composition, lanes: &[Seated<'_>]) -> Vec<i32> {
+    let mut marks = vec![0i32; composition.rows() as usize];
+    for row in composition.lanes() {
+        let shot = lanes.get(row.source as usize).and_then(|s| s.media);
+        if let Some(shot) = shot {
+            let at = row.row_offset as usize;
+            marks[at..at + shot.marks.len()].copy_from_slice(shot.marks);
+        }
+    }
+    marks
+}
+
+/// Each of `patch_rows` patch rows' place in its run's mosaic, `-1` where no
+/// still is placed, and the patch rows by run (`engine::fire::run_segments`)
+/// over the images' rows `per_image`.
+fn patch_places(
+    composition: &poem_exec::fire::Composition,
+    lanes: &[Seated<'_>],
+    patch_rows: usize,
+    per_image: &[u32],
+) -> (Vec<i32>, Vec<i32>) {
+    let mut places = vec![-1i32; patch_rows * 4];
+    let mut runs = vec![None; per_image.len()];
+    for row in composition.lanes() {
+        let Some(shot) = lanes.get(row.source as usize).and_then(|s| s.media) else {
+            continue;
+        };
+        for (i, &run) in shot.runs.iter().enumerate() {
+            runs[row.image_offset as usize + i] = Some((row.source, run));
+        }
+        let at = row.patch_offset as usize * 4;
+        places[at..at + shot.places.len()].copy_from_slice(shot.places);
+    }
+    (places, engine::fire::run_segments(per_image, &runs))
+}
+
+/// What a trace may ask of this backend beyond the ops every backend runs,
+/// by name: a feature added later is refused until it is written here.
 const SERVES: &[poem_exec::Feature] = &[
     poem_exec::Feature::RelPosAttn,
     poem_exec::Feature::ChannelAttn,
     poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+    poem_exec::Feature::PatchPlaces,
 ];
 
 impl Shell {
@@ -1283,6 +1336,15 @@ impl Shell {
             )
         });
         let states_mrope = declared_width(&boot.trace, poem_ir::RuntimeInput::MropePositions) > 0;
+        let reads = |which: &[poem_ir::RuntimeInput]| {
+            (boot.trace.values.iter())
+                .any(|v| matches!(&v.def, poem_ir::Def::Input(input) if which.contains(input)))
+        };
+        let states_marks = reads(&[poem_ir::RuntimeInput::ImageMarks]);
+        let states_places = reads(&[
+            poem_ir::RuntimeInput::PatchPlaces,
+            poem_ir::RuntimeInput::RunSegments,
+        ]);
 
         let gathers_readout = boot.trace.values.iter().any(|decl| {
             matches!(
@@ -1390,6 +1452,8 @@ impl Shell {
             adapters,
             held: vec![0; slots as usize],
             states_mrope,
+            states_marks,
+            states_places,
             patch_seat,
             patch_fold,
             drops_patch_rows,
@@ -3638,6 +3702,8 @@ impl Shell {
             }
             inputs.i32s(handles, &triples, 3)
         });
+        let marks_t =
+            (self.states_marks).then(|| inputs.i32s(handles, &image_marks(&composition, lanes), 1));
         let patch_bindings = self.stage_patches(&composition, lanes, &mut inputs)?;
         let feeds: Vec<crate::dit::Feed<'_>> = lanes
             .iter()
@@ -3877,6 +3943,7 @@ impl Shell {
             adapter_routes: adapter_t,
             adapter_planes,
             mrope_positions: mrope_t,
+            image_marks: marks_t,
             patches: patch_bindings,
             clip_slots,
             geometry,
@@ -4755,6 +4822,7 @@ impl Shell {
             adapter_routes: None,
             adapter_planes: None,
             mrope_positions: None,
+            image_marks: None,
             clip_slots: Vec::new(),
             patches: None,
             geometry: Vec::new(),
@@ -5311,6 +5379,19 @@ impl Shell {
                     want: rows_here * 3,
                 });
             }
+            for (what, have, want) in [
+                ("image marks", shot.marks.len() as u64, rows_here),
+                ("patch places", shot.places.len() as u64, patch_rows * 4),
+            ] {
+                if have != 0 && have != want {
+                    return Err(Fault::PatchPayload {
+                        lane: at as u32,
+                        what,
+                        have,
+                        want,
+                    });
+                }
+            }
             let drop = self.drops_patch_rows;
             if let Some((j, &route)) = shot.routes.iter().enumerate().find(|&(_, &route)| {
                 !(drop && route == PATCH_ROUTE_DROP) && (route < 0 || route as u64 >= rows_here)
@@ -5382,6 +5463,9 @@ impl Shell {
                 per_image[row.image_offset as usize + i] = rows;
             }
         }
+        let mosaics = self
+            .states_places
+            .then(|| patch_places(composition, lanes, patch_rows, &per_image));
         let mut segments = Vec::with_capacity(per_image.len() + 1);
         let mut at = 0i32;
         segments.push(at);
@@ -5396,6 +5480,8 @@ impl Shell {
             routes: inputs.i32s(handles, &routes, 1),
             positions: inputs.i32s(handles, &positions, 3),
             grids: inputs.i32s(handles, &grids, 3),
+            places: (mosaics.as_ref()).map(|(places, _)| inputs.i32s(handles, places, 4)),
+            run_segments: (mosaics.as_ref()).map(|(_, runs)| inputs.i32s(handles, runs, 1)),
         }))
     }
 
@@ -5928,5 +6014,106 @@ mod append_runs_tests {
             .expect_err("a skipped offset")
             .to_string();
         assert!(why.contains("not the next offset"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod mosaic_tests {
+    use poem::ops::{elemwise, gather};
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, output};
+    use poem_compiler::{Budget, Budgets, DeviceProfile, PatchLadder, compile_axes};
+    use poem_exec::fire::{Lane as FireLane, compose_axes};
+
+    use super::*;
+
+    struct Marked;
+
+    impl ForwardHybrid for Marked {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let table = Weight::sym("embed", [8, 4], Dtype::Bf16);
+            let rows = gather::embed(&inputs.image_marks(), &table, 8);
+            let places = elemwise::cast(&inputs.patch_places(), Dtype::Bf16);
+            let rows = gather::scatter_live_rows(&places, &inputs.patch_routes(), &rows);
+            output("rows", &rows, None);
+        }
+    }
+
+    /// Two lanes of pictures and one of none: each row's mark and each
+    /// patch's place lie where the composition seats its lane, and a run's
+    /// stills are one segment, no other lane's run of that number in it.
+    #[test]
+    fn a_fire_s_marks_and_places_lie_at_its_lanes_rows() {
+        let trace = poem::trace_hybrid("marks", &Marked, Platform::Xla);
+        let budgets = Budgets::of(Budget::new(4, 16)).with_patches(PatchLadder::new(16, 8));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let fire = compose_axes(
+            &compiled,
+            &budgets,
+            &[
+                FireLane::with_images(0, 3, 2, 3),
+                FireLane::new(0, 2),
+                FireLane::with_images(0, 2, 1, 1),
+            ],
+        )
+        .unwrap();
+        let media = |rows, marks, runs, places| Media {
+            rows,
+            patches: &[],
+            routes: &[],
+            positions: &[],
+            grids: &[],
+            token_positions: &[],
+            marks,
+            runs,
+            places,
+        };
+        let first = [0, 0, 1, 2, 0, 1, 1, 2, 0, 1, 1, 2];
+        let shots = [
+            Some(media(&[1, 2], &[0, 1, 2], &[0, 0], &first)),
+            None,
+            Some(media(&[1], &[], &[0], &[])),
+        ];
+        let lanes = shots.map(|media| Seated {
+            media,
+            ..Seated::of(Lane {
+                slot: 0,
+                word: 0,
+                tokens: &[],
+            })
+        });
+        let marks = image_marks(&fire, &lanes);
+        let mut per_image = vec![0; fire.images() as usize];
+        for row in fire.lanes() {
+            let shot = lanes.get(row.source as usize).and_then(|lane| lane.media);
+            for (i, rows) in shot.map_or(&[][..], |shot| shot.rows).iter().enumerate() {
+                per_image[row.image_offset as usize + i] = *rows;
+            }
+        }
+        let (places, segments) =
+            patch_places(&fire, &lanes, fire.patch_rows() as usize, &per_image);
+        for row in fire.lanes() {
+            let rows = row.row_offset as usize..(row.row_offset + row.rows) as usize;
+            let at = row.patch_offset as usize;
+            match row.source {
+                0 => {
+                    assert_eq!(marks[rows], [0, 1, 2]);
+                    assert_eq!(places[4 * at..4 * (at + 3)], first);
+                    // Its two stills, of one patch and two, are one run.
+                    let open = segments.iter().position(|&s| s == at as i32).unwrap();
+                    assert_eq!(segments[open + 1], at as i32 + 3);
+                }
+                1 => assert_eq!(marks[rows], [0, 0]),
+                2 => {
+                    assert_eq!(marks[rows], [0, 0]);
+                    assert_eq!(places[4 * at..4 * (at + 1)], [-1; 4]);
+                    assert!(segments.windows(2).any(|w| w == [at as i32, at as i32 + 1]));
+                }
+                _ => {}
+            }
+        }
     }
 }
