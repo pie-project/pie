@@ -777,7 +777,7 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
     let contract = served
-        .canonical_contract(&opened)
+        .canonical_contract(&opened, None)
         .unwrap_or_else(|why| panic!("{entry}: {why}"));
     let declared = served
         .declared_weights()

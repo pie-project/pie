@@ -669,14 +669,17 @@ impl Deployment {
     /// How a release lands as this deployment's canonical artifact: each
     /// weight the program declares under its own name, at its declared
     /// dtype, those one rank reads joined stored as one
-    /// ([`stored_joins`](Self::stored_joins)), laid out for no platform.
+    /// ([`stored_joins`](Self::stored_joins)); laid out for no platform, or
+    /// in the row order `platform` reads ([`stored_rows`](Self::stored_rows)).
     pub fn canonical_contract(
         &self,
         src: &ztensor::Source,
+        platform: Option<Platform>,
     ) -> Result<ModelContract, poem::import::Error> {
         let s = &self.served;
         let lowering = poem::Lowering {
             joins: self.stored_joins(),
+            interleaved: self.stored_rows(platform),
             ..poem::Lowering::default()
         };
         s.program.import_canonical(src, &s.knobs, None, &lowering)
@@ -712,6 +715,14 @@ impl Deployment {
             first.name,
             first.legs.join("`, `")
         ))
+    }
+
+    /// The `[gate | up]` weights an artifact imported for `platform` stores
+    /// interleaved, as its kernels read them, each with its block of rows:
+    /// none where the import is told no platform.
+    #[must_use]
+    pub fn stored_rows(&self, platform: Option<Platform>) -> Vec<(String, u32)> {
+        platform.map_or_else(Vec::new, |platform| self.lowering(platform).interleaved)
     }
 
     /// The weights this deployment's canonical artifact stores, each by its

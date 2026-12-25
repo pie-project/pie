@@ -143,8 +143,10 @@ pub struct ImportArgs {
 
     /// The platform the artifact is for (`cuda`, `rocm`, `metal`, `vulkan`, `wgpu`, `xla`, `cerebras`),
     /// needed when it is for another machine than this one: an import that does not load on it is
-    /// refused. None named (here or as the config's `[engine].type`), an artifact that loads on any
-    /// platform is kept, and each platform it does not load on is warned of last.
+    /// refused. Typed here, `metal` also lays the rows of gated units in the order Metal's kernels
+    /// read: the artifact then starts faster there and loads on no other platform. None named (here
+    /// or as the config's `[engine].type`), an artifact that loads on any platform is kept, and each
+    /// platform it does not load on is warned of last.
     #[arg(long, short = 'p', value_name = "PLATFORM")]
     pub platform: Option<String>,
 }
@@ -242,6 +244,7 @@ impl ui::Report for CheckedReport {
             ("deployment", self.0.deployment.clone()),
             ("backend", self.0.backend.clone()),
             ("reads", self.0.reads.clone()),
+            ("laid", self.0.laid.clone()),
             ("stale", self.0.stale.clone()),
             ("package", self.0.package.clone()),
             ("base", self.0.base.clone()),
@@ -472,6 +475,9 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 consume_source: args.consume_source,
                 keep_source: args.keep_source,
                 platform: check::named_platform(args.platform.as_deref(), cli.config.as_deref())?,
+                rows_for: (args.platform.as_deref())
+                    .map(import::parse_platform)
+                    .transpose()?,
             };
             let mut observer = CliObserver::new(cli.json);
             match import::run(opts, &mut observer)? {

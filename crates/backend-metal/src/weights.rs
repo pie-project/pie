@@ -1791,6 +1791,17 @@ fn warm(
         );
     }
     if !landed.is_empty() {
+        let interleaved = (landed.iter())
+            .filter_map(|tensor| trace.params.iter().find(|param| param.name == tensor.name))
+            .filter(|param| matches!(param.layout, poem_ir::ParamLayout::GateUpBlocks { .. }))
+            .count();
+        if interleaved > 0 {
+            tracing::info!(
+                "backend-metal: {interleaved} weights of {} are laid in these kernels' row order \
+                 at load; imported with `--platform metal`, it stores them so and starts faster",
+                path.display()
+            );
+        }
         let into: BTreeMap<&str, (u64, u64)> = trace
             .params
             .iter()

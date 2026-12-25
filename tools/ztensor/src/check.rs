@@ -60,6 +60,9 @@ pub struct Checked {
     /// The stored formats of a `.zt` its platform's kernels do not read as they
     /// are, and what each lands as there.
     pub reads: Option<String>,
+    /// That its rows are laid in the order one platform's kernels read, and
+    /// so load on no other.
+    pub laid: Option<String>,
     /// That it was imported by other rules than are held now, and should be
     /// again.
     pub stale: Option<String>,
@@ -237,6 +240,7 @@ pub(crate) fn of_zt_file(
             let checked = Checked {
                 package: Some(entry),
                 reads: reads(path, &served, platform),
+                laid: laid(path, platform),
                 stale: runtime::catalog::rules_changed(arch, path).or_else(|| {
                     let source = checkpoint::file::snapshot::open(path).ok()?;
                     served.held_apart(&source)
@@ -273,6 +277,15 @@ fn reads(path: &Path, served: &runtime::catalog::Deployment, platform: Platform)
         .map(|(lands, weights)| format!("{lands} ({weights} weights)"))
         .collect();
     (!told.is_empty()).then(|| told.join(", "))
+}
+
+/// [`Checked::laid`] of the artifact at `path`, which loads on `platform`.
+fn laid(path: &Path, platform: Platform) -> Option<String> {
+    let source = checkpoint::file::snapshot::open(path).ok()?;
+    let weights = (source.names())
+        .filter(|name| poem::import::interleaved_in(&source, name).is_some())
+        .count();
+    (weights > 0).then(|| format!("for {platform:?} alone ({weights} weights in its row order)"))
 }
 
 /// The architecture `arch` serving the artifact at `path` imported to a
@@ -347,6 +360,7 @@ fn blank(source: &str, kind: Kind) -> Checked {
         reason: None,
         unchecked: None,
         reads: None,
+        laid: None,
         stale: None,
         package: None,
         deployment: None,

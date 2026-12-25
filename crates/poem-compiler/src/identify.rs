@@ -383,7 +383,7 @@ fn read_whole(
     let served =
         Deployment::of_program(program, entry, source, None, None, 1, 1).map_err(|why| why.0)?;
     let contract = served
-        .canonical_contract(source)
+        .canonical_contract(source, None)
         .map_err(|why| why.to_string())?;
     checkpoint::plan::compile(metadata, &contract, importing()).map_err(|why| why.to_string())?;
     whole(&served.program().program, source, &contract)?;

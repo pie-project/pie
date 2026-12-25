@@ -31,6 +31,11 @@ pub const RULES_KEY: &str = "pie_import_rules";
 /// `axis` those rows run along.
 pub const JOINED_KEY: &str = "joined";
 
+/// The attribute of a stored `[gate | up]` weight whose halves' rows an import
+/// laid interleaved for the platform it was told, naming the block of rows
+/// each is laid in; stored in row order, it has none.
+pub const GATE_UP_BLOCK_KEY: &str = "gate_up_block";
+
 /// The object an artifact carries its release's configuration under
 /// (`ztensor::vocab::CONFIG`).
 pub const CONFIG_OBJECT: &str = "model/config";

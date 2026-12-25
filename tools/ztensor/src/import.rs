@@ -8,7 +8,8 @@ use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::serve::{
-    CONFIG_OBJECT, JOINED_KEY, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY, VERSION_KEY,
+    CONFIG_OBJECT, GATE_UP_BLOCK_KEY, JOINED_KEY, RULES_KEY, SOURCE_ENCODING_KEY, SOURCE_KEY,
+    VERSION_KEY,
 };
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
@@ -46,6 +47,9 @@ pub struct ImportOptions {
     /// config's `[engine].type`): an artifact that does not load on it is
     /// refused. None named, one that loads on any platform is kept.
     pub platform: Option<Platform>,
+    /// The platform whose kernels' row order the artifact is laid in, to load
+    /// on no other: the one typed (`--platform`), never a config's.
+    pub rows_for: Option<Platform>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,20 +296,24 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let args = args;
     let serves = runtime::engine::load::deployment(&deployment)?;
-    let contract = serves.canonical_contract(&opened).map_err(|why| {
-        let program = &serves.program().program;
-        let tune = match (program.names_size(), program.restating(&opened)) {
-            (true, Some(args)) => format!("; a tune of it built so is imported with `-a {}`", {
-                args.to_string().replace(' ', " -a ")
-            }),
-            (false, _) if !program.sizes().is_empty() => {
-                "; a tune of one of its sizes is imported as the one `-a size=...` names"
-                    .to_string()
-            }
-            _ => String::new(),
-        };
-        anyhow!("`{deployment}` does not read this checkpoint: {why}{tune}")
-    })?;
+    let contract = serves
+        .canonical_contract(&opened, args.rows_for)
+        .map_err(|why| {
+            let program = &serves.program().program;
+            let tune = match (program.names_size(), program.restating(&opened)) {
+                (true, Some(args)) => {
+                    format!("; a tune of it built so is imported with `-a {}`", {
+                        args.to_string().replace(' ', " -a ")
+                    })
+                }
+                (false, _) if !program.sizes().is_empty() => {
+                    "; a tune of one of its sizes is imported as the one `-a size=...` names"
+                        .to_string()
+                }
+                _ => String::new(),
+            };
+            anyhow!("`{deployment}` does not read this checkpoint: {why}{tune}")
+        })?;
     let consulted = poem::import::consulted();
     for differs in poem::import::format::differing() {
         eprintln!(
@@ -321,6 +329,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let declared = serves
         .declared_weights()
         .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
+    let interleaved = serves.stored_rows(args.rows_for);
     let deployment = deployment.as_str();
     let arch = &arch;
     drop(opened);
@@ -356,8 +365,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             &source.origin,
             deployment,
             arch,
-            &declared,
             &serves,
+            &interleaved,
             args.platform,
         ) {
             eprintln!(
@@ -635,9 +644,19 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             )
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
+    if let (Some(platform), false) = (args.rows_for, interleaved.is_empty()) {
+        eprintln!(
+            "import: laid for {platform:?} ({} weights in its kernels' row order); it loads on no \
+             other platform. Import it without `--platform` for one that loads on any",
+            interleaved.len()
+        );
+    }
     for join in serves.stored_joins() {
         let stated = poem::import::stating_join(&join);
         writer.state(join.name, JOINED_KEY, stated);
+    }
+    for (name, block) in &interleaved {
+        writer.state(name.clone(), GATE_UP_BLOCK_KEY, u64::from(*block).into());
     }
     if consume {
         eprintln!(
@@ -2025,8 +2044,8 @@ fn staleness(
     source: &str,
     deployment: &str,
     arch: &runtime::arch::Arch,
-    declared: &[poem::Weight],
     serves: &runtime::catalog::Deployment,
+    interleaved: &[(String, u32)],
     named: Option<Platform>,
 ) -> Option<String> {
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
@@ -2054,6 +2073,20 @@ fn staleness(
     };
     if let Some(apart) = serves.held_apart(&src) {
         return Some(apart);
+    }
+    let declared = match serves.declared_weights() {
+        Ok(declared) => declared,
+        Err(why) => return Some(format!("`{deployment}`: {why}")),
+    };
+    if let Some(weight) = declared.iter().find(|w| {
+        let wanted = interleaved.iter().find(|(name, _)| *name == w.name);
+        formats.contains_key(&w.name)
+            && poem::import::interleaved_in(&src, &w.name) != wanted.map(|(_, block)| *block)
+    }) {
+        return Some(format!(
+            "`{}`'s rows are not in the order this import lays them",
+            weight.name
+        ));
     }
     if let Some(weight) = declared.iter().find(|w| {
         formats
@@ -3383,6 +3416,130 @@ def model():
                 why.0
             );
         }
+        runtime::catalog::clear_program();
+    }
+
+    /// An import told a platform whose kernels read a gated unit's rows
+    /// interleaved lays them so, for that platform to read as they lie and
+    /// every other to refuse; told none, it lays them in row order.
+    #[test]
+    fn a_gated_unit_is_laid_in_the_row_order_of_the_platform_told() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        tiny_lm(home.path());
+        std::fs::write(
+            home.path().join("lib/mlp.poem"),
+            include_str!("../../../models/lib/mlp.poem"),
+        )
+        .expect("mlp.poem");
+        let entry = home.path().join("tiny_gated.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight")
+load("./lib/mlp.poem", "gating", "glu")
+
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    output("logits", s.head(s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x)))))
+
+def checkpoints(b, s):
+    for name in ["embed", "gate", "up", "down", "head"]:
+        read_weight(b, getattr(s, name), name + ".weight")
+
+def model():
+    return program(
+    struct(
+        embed = embed(64, 128),
+        gate = linear(128, 128),
+        up = linear(128, 128),
+        down = linear(128, 128),
+        head = linear(128, 64),
+        layers = [1],
+    ),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let tensors = [
+            ("embed", [64, 128]),
+            ("gate", [128, 128]),
+            ("up", [128, 128]),
+            ("down", [128, 128]),
+            ("head", [64, 128]),
+        ];
+        let (mut header, mut data) = (serde_json::Map::new(), Vec::new());
+        for (name, shape) in &tensors {
+            let start = data.len();
+            let count: usize = shape.iter().product();
+            data.extend((0..count).flat_map(|at| (0x3c00 + (at / 128) as u16).to_le_bytes()));
+            header.insert(
+                format!("{name}.weight"),
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, data.len()]}),
+            );
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let file = [
+            &(header.len() as u64).to_le_bytes(),
+            header.as_bytes(),
+            &data,
+        ]
+        .concat();
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+
+        let out = home.path().join("gated.zt");
+        let import = |platform| {
+            let options = ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(out.clone()),
+                platform,
+                rows_for: platform,
+                ..ImportOptions::default()
+            };
+            let did = run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
+            let src = checkpoint::file::snapshot::open(&out).expect("it opens");
+            let name = "gate_up";
+            let rows = src
+                .get(name)
+                .expect("it is stored joined")
+                .bytes()
+                .expect("its rows");
+            let arch = runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new());
+            let metal = Some(Platform::Metal);
+            let served = runtime::catalog::serve_program(&arch, &out, metal, &[])
+                .unwrap_or_else(|why| panic!("{}", why.0));
+            let contract = served.contract(&src, Platform::Metal);
+            let lies = contract.expect("Metal reads it").reads_as_stored(name);
+            let block = poem::import::interleaved_in(&src, name);
+            (did, rows.to_vec(), block, lies)
+        };
+        let (_, plain, block, lies) = import(None);
+        assert_eq!((block, lies), (None, false), "Metal lays it at load");
+        let (did, laid, block, lies) = import(Some(Platform::Metal));
+        assert!(lies, "Metal reads it where it lies");
+        let block = u64::from(block.expect("it is laid as Metal reads it"));
+        for row in 0..256 {
+            let at = poem_ir::gate_up_row(row, 256, block) as usize * 256;
+            let from = row as usize * 256;
+            assert_eq!(laid[at..at + 256], plain[from..from + 256], "row {row}");
+        }
+        assert!(
+            matches!(&did, Outcome::Did(said) if said.contains("does not load on Cuda: ")
+                && said.contains("again without `--platform metal`")),
+            "{did:?}"
+        );
+        assert!(matches!(import(Some(Platform::Metal)).0, Outcome::Noop(_)));
+        assert_eq!(import(None).1, plain, "told no platform, it is laid again");
         runtime::catalog::clear_program();
     }
 

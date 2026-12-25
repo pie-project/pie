@@ -317,9 +317,9 @@ fn a_tune_named_to_be_a_size_is_read_as_it_unless_it_computes_otherwise() {
     let open = |args: poem::Args| Program::open_with_args(&files, "tiny.poem", &args).unwrap();
     let read = |args: poem::Args| {
         let served = Deployment::of_program(open(args), "tiny", &source, None, None, 1, 1);
-        let read = served
-            .map_err(|why| why.0)
-            .and_then(|served| (served.canonical_contract(&source)).map_err(|why| why.to_string()));
+        let read = served.map_err(|why| why.0).and_then(|served| {
+            (served.canonical_contract(&source, None)).map_err(|why| why.to_string())
+        });
         (read, poem::import::format::differing())
     };
     let size = poem::Args::new().with("size", Arg::Str("a".into()));

@@ -8,7 +8,7 @@ use crate::{Dtype, Platform, Split, Weight};
 use checkpoint::contract::{
     BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType,
 };
-use checkpoint::file::serve::JOINED_KEY;
+use checkpoint::file::serve::{GATE_UP_BLOCK_KEY, JOINED_KEY};
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
     TILED_BAND,
@@ -819,15 +819,39 @@ pub fn stated_joins(src: &ztensor::Source) -> Vec<crate::Join> {
     src.tensors().filter_map(stated).collect()
 }
 
+/// The block of rows `src` holds the `[gate | up]` weight `name` interleaved
+/// by, where it does.
+pub fn interleaved_in(src: &ztensor::Source, name: &str) -> Option<u32> {
+    let stated = src.get(name)?.attributes()?.get(GATE_UP_BLOCK_KEY)?;
+    u32::try_from(stated.as_u64()?).ok()
+}
+
 /// Each joined `[gate | up]` weight `interleaved` names stored with its
 /// halves' rows interleaved in its block (`poem_ir::ParamLayout::GateUpBlocks`):
 /// its plane gathered by rows, stored row `r` the logical row
-/// `poem_ir::gate_up_row` lays there.
+/// `poem_ir::gate_up_row` lays there. One `src` holds in that order already
+/// is read as it lies; one it holds so that is not wanted so is refused.
 pub fn interleave_rows(
+    src: &ztensor::Source,
     contract: &mut ModelContract,
     interleaved: &[(String, u32)],
 ) -> Result<(), String> {
+    let laid = |name: &str| interleaved_in(src, name);
+    for tensor in &contract.tensors {
+        let block = (interleaved.iter().find(|(name, _)| *name == tensor.name)).map(|(_, b)| *b);
+        for name in tensor.expr.sources() {
+            if let Some(stored) = laid(name).filter(|stored| Some(*stored) != block) {
+                return Err(format!(
+                    "`{name}` is stored for `--platform metal`, its gate and up rows interleaved \
+                     in blocks of {stored}: import it again without `--platform metal`"
+                ));
+            }
+        }
+    }
     for (name, block) in interleaved {
+        if laid(name).is_some() {
+            continue;
+        }
         let tensor = contract
             .tensors
             .iter_mut()
@@ -5124,13 +5148,14 @@ mod tests {
             composite_axis: None,
             visibility: checkpoint::types::Visibility::Public,
         };
+        let none = ztensor::Source::merge(Vec::new()).expect("an empty source opens");
         let mut contract = ModelContract {
             alignment: 64,
             tensors: vec![tensor("mlp.gate_up", 8), tensor("mlp.down", 8)],
             groups: Vec::new(),
             factors: Default::default(),
         };
-        super::interleave_rows(&mut contract, &[("mlp.gate_up".to_string(), 2)])
+        super::interleave_rows(&none, &mut contract, &[("mlp.gate_up".to_string(), 2)])
             .expect("whole blocks");
         let Expr::Gather { src, axis, indices } = &contract.tensors[0].expr else {
             panic!("{:?}", contract.tensors[0].expr)
@@ -5146,7 +5171,9 @@ mod tests {
             groups: Vec::new(),
             factors: Default::default(),
         };
-        assert!(super::interleave_rows(&mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err());
+        assert!(
+            super::interleave_rows(&none, &mut odd, &[("mlp.gate_up".to_string(), 2)]).is_err()
+        );
     }
 
     const ROWS: u64 = 32;
