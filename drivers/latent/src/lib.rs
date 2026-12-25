@@ -24,7 +24,7 @@
 //! a classifier where the request's `guidance` is past 1 (one that states `"embedded"` reads `guidance`
 //! itself; a request naming no `steps` or `guidance` samples at its
 //! release's, where the meta states them, `sampling`): each picture denoised beside the empty prompt (zeros where a
-//! prompt's inputs go, where its latent space says `negative = "zeros"`).
+//! prompt's inputs go, where its latent space says `negative = "zeros"`, as for a sound: [`audio`]).
 //! A denoiser reading `image_size` reads the picture's `[height, width]`
 //! in pixels. A stream whose rows beside a picture the model's latent
 //! states (`stream_rows`), reading a latent of its own in rows, is denoised
@@ -663,6 +663,30 @@ pub(crate) fn decode_refusal(
     ))
 }
 
+/// Each prompt's inputs (`made`), and, where the unconditional is zeros
+/// (`zeros`: its latent space says `negative = "zeros"` and the request
+/// names no negative), after each a group of zeros in their shapes, the
+/// channels to zero beside them.
+pub(crate) fn beside_zeros(
+    made: Vec<BTreeMap<String, Channel>>,
+    zeros: bool,
+) -> (Vec<BTreeMap<String, Channel>>, Vec<Channel>) {
+    if !zeros {
+        return (made, Vec::new());
+    }
+    let mut zeroed = Vec::new();
+    let made = (made.into_iter())
+        .flat_map(|cond| {
+            let uncond: BTreeMap<String, Channel> = (cond.iter())
+                .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
+                .collect();
+            zeroed.extend(uncond.values().copied());
+            [cond, uncond]
+        })
+        .collect();
+    (made, zeroed)
+}
+
 /// The negative prompt a request names (`named`), as its sampler reads one:
 /// the text its unconditional lanes read where it guides beside them (`cfg`,
 /// under its model's `guidance` at `scale`), the empty one where it names
@@ -1174,19 +1198,8 @@ async fn generate(
             std::iter::once(req.prompt.as_str()).chain((cfg && !zeros).then_some(negative))
         })
         .collect();
-    let mut made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
-    let mut zeroed = Vec::new();
-    if zeros {
-        made = (made.into_iter())
-            .flat_map(|cond| {
-                let uncond: BTreeMap<String, Channel> = (cond.iter())
-                    .map(|(name, ch)| (name.clone(), Channel::new(ch.shape(), ch.dtype()).queued()))
-                    .collect();
-                zeroed.extend(uncond.values().copied());
-                [cond, uncond]
-            })
-            .collect();
-    }
+    let made = sampler::prompted(&pipe, &streams, template, &texts, &mut trace)?;
+    let (mut made, zeroed) = beside_zeros(made, zeros);
     // (the picture's `[height, width]`, where the denoiser reads it)
     let size = Channel::from_shaped([2], [height as f32, width as f32]);
     for inputs in &mut made {

@@ -656,6 +656,30 @@ fn each_denoiser_reads_one_timestep_a_lane() {
     }
 }
 
+/// Stable Audio guides as its release does where a request names no negative: beside zeros where
+/// the prompt's rows go (`latent.negative = "zeros"`), its seconds' context rows zeroed with them
+/// (read where its context's `length` is a prompt's, which the zeros make 0), its global row the
+/// prompt's.
+#[test]
+fn stable_audio_guides_beside_zeros_its_seconds_rows_too() {
+    let entry = SOUNDED[0];
+    let program = opened(entry);
+    assert_eq!(
+        meta(&program)["latent"]["negative"],
+        "zeros",
+        "{entry}: its release's unconditional is zeros"
+    );
+    let trace = program
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    for input in ["context", "length", "seconds_start", "seconds_total"] {
+        assert!(
+            trace.inputs.iter().any(|i| i.name == input),
+            "{entry}: its denoiser reads `{input}`"
+        );
+    }
+}
+
 /// A clip's sound decoded as its meta states it (`latent.sound`): its stream a value of the
 /// `stream` switch the denoiser samples a latent on, rows of its own, and its reading one the
 /// program states, reading that stream out as the output it names, at a rate, channels and
