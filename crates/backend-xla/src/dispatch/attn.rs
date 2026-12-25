@@ -301,8 +301,8 @@ impl Run<'_> {
             Attn::Paged {
                 ceiling: _,
                 ahead: None,
-                // A lane stating a mask is refused beside a selection
-                // (`Fault::MaskUnread`), so the masks state none.
+                // The decode plan holds the fire's masks, and the walk hides
+                // their keys among those the selection names.
                 mask: _,
                 q,
                 plan,
@@ -346,7 +346,7 @@ impl Run<'_> {
                 kv_heads,
                 sm_scale,
                 o,
-                mask: None,
+                mask,
                 bias: None,
                 floor: None,
                 causal: true,
@@ -355,9 +355,11 @@ impl Run<'_> {
                 lse: None,
             } => {
                 let pool = *self.pool(*cache);
+                let mut plan = self.prefill_plan(*plan);
+                plan.mask = self.cut_rows(self.mask_bits(*mask));
                 let call = attn::prefill_selected(
                     self.ragged(*q),
-                    &self.prefill_plan(*plan),
+                    &plan,
                     self.tensor(*selection),
                     &pool,
                     *window,

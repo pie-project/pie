@@ -1086,3 +1086,104 @@ fn a_lanes_mask_hides_its_keys_from_every_walk() {
         check_rows(&b.read_f32(o), &want, qh * d, live, 2e-3);
     }
 }
+
+/// A lane's mask hides its keys among those a block selection names, in a
+/// decode and a prompt, the selection each row's or each kv head's.
+#[test]
+fn a_lanes_mask_hides_its_keys_among_the_blocks_selected() {
+    let mut rng = Rng(59);
+    let (qh, kvh, d, stride) = (4usize, 2usize, 64usize, 256usize);
+    let (ratio, top_k) = (4usize, 3usize);
+    let lanes: Vec<Vec<i32>> = vec![(0..4).collect(), (4..8).collect(), (8..12).collect()];
+    let pool = Pool::new(&mut rng, 16, kvh, d, 12, lanes, 4);
+    // Lanes 0 and 2 state masks, lane 1 none.
+    let state = |rows: &[(i32, i32)], held: [i32; 3]| {
+        let mut fire = Fire::plain(rows);
+        fire.kv_len = held.to_vec();
+        fire.stride = stride as u32;
+        fire.mask = vec![0; rows.len() * stride];
+        for (r, &(lane, position)) in rows.iter().enumerate() {
+            if position >= 0 && lane != 1 {
+                fire.enabled[r] = 1;
+                for key in (0..=position).filter(|key| (key + lane) % 3 != 1) {
+                    fire.mask[r * stride + key as usize] = 1;
+                }
+            }
+        }
+        fire
+    };
+    let runs = [(0, 20, 30), (1, 0, 40), (2, 0, 50)];
+    let ones = state(&[(0, 40), (1, 9), (2, 63), (0, -1)], [41, 10, 64]);
+    let prompt = state(&prefill_rows(&runs, 8), [50, 40, 50]);
+    let blocks = |r: usize| [0i32, 2, 3 + (r % 6) as i32];
+    let (w, scale) = ((qh * d) as u32, 0.125f32);
+    for per_head in [false, true] {
+        let mut b = Bench::new();
+        let kv = pool.bind(&mut b);
+        let mut fires = Vec::new();
+        for fire in [&ones, &prompt] {
+            let n = fire.positions.len();
+            let q = rng.bf16s(n * qh * d, 1.0);
+            let named: Vec<i32> = (0..n)
+                .flat_map(|r| blocks(r).repeat(if per_head { kvh } else { 1 }))
+                .collect();
+            let selection = b.i32(n as u32, (named.len() / n) as u32, &named);
+            let qt = b.bf16(n as u32, w, &q);
+            fires.push((fire, q, qt, selection, b.zeros(Dtype::Bf16, n as u32, w)));
+        }
+        let (decode, prefill) = (ones.decode(&mut b), prompt.prefill(&mut b));
+        let qr = ragged(&mut b, &runs, fires[1].2);
+        let (h, k, blk) = (d as u32, kvh as u32, ratio as u32);
+        if !b
+            .run(|ctx| {
+                let (_, _, q, named, o) = &fires[0];
+                let call =
+                    attn::decode_selected(*q, &decode, *named, None, h, scale, blk, per_head, *o)?;
+                low::attend(ctx, call, kv)?;
+                let (.., named, o) = &fires[1];
+                let call = attn::prefill_selected(
+                    qr, &prefill, *named, &kv, None, h, k, scale, blk, per_head, *o,
+                )?;
+                low::attend(ctx, call, kv)
+            })
+            .unwrap()
+        {
+            return;
+        }
+        for (fire, q, _, _, o) in &fires {
+            let rows = fire.positions.len();
+            let (want, _) = sdpa(
+                q,
+                rows,
+                qh,
+                kvh,
+                d,
+                d,
+                &pool.keys,
+                &pool.values,
+                f64::from(scale),
+                &|r| {
+                    if fire.positions[r] < 0 {
+                        return Vec::new();
+                    }
+                    // the closed blocks named, then the open one's keys
+                    let upto = fire.positions[r] as usize + 1;
+                    let closed = upto / ratio;
+                    let lane = fire.req[r] as usize;
+                    let named = blocks(r);
+                    (named[..top_k.min(closed)].iter())
+                        .filter(|&&block| (block as usize) < closed)
+                        .flat_map(|&block| (0..ratio).map(move |at| block as usize * ratio + at))
+                        .chain(closed * ratio..upto)
+                        .filter(|key| fire.enabled[r] == 0 || fire.mask[r * stride + key] != 0)
+                        .map(|key| pool.slot(lane, key))
+                        .collect()
+                },
+                &no_bias,
+                &unit,
+            );
+            let live = fire.positions.iter().filter(|&&p| p >= 0).count();
+            check_rows(&b.read_f32(*o), &want, qh * d, live, 2e-3);
+        }
+    }
+}
