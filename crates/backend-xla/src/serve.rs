@@ -3642,7 +3642,13 @@ impl Shell {
             lands,
             pixels: pixels_seat,
             key: dit_key,
-        } = self.dit.stage(&composition, &feeds, &mut inputs, handles)?;
+        } = self.dit.stage(
+            &composition,
+            &feeds,
+            self.sizing.is_some(),
+            &mut inputs,
+            handles,
+        )?;
         let row_valid: Vec<i32> = (0..rows).map(|_| 1).collect();
         let row_valid_t = inputs.i32s(handles, &row_valid, 1);
 

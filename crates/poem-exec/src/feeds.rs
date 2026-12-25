@@ -573,6 +573,37 @@ pub fn token_patches(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option
     patches
 }
 
+/// Each class's first read of a clip's own grid or rows (the voxel grid or
+/// a voxel input), by value, where it reads one. The token grid is not one:
+/// token rows read their cells off it whether or not a lane carries a clip.
+#[must_use]
+pub fn clip_reads(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option<u32>> {
+    let mut first = vec![None; classes.classes.len()];
+    let mut reads = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        for read in &reads {
+            let clip = matches!(
+                trace.values[read.0 as usize].def,
+                Def::Input(
+                    RuntimeInput::Grid
+                        | RuntimeInput::Guest {
+                            axis: InputAxis::Voxel,
+                            ..
+                        }
+                )
+            );
+            if clip {
+                for class in mask.iter() {
+                    first[class].get_or_insert(read.0);
+                }
+            }
+        }
+    }
+    first
+}
+
 #[must_use]
 pub fn lane_classes(
     trace: &Trace,

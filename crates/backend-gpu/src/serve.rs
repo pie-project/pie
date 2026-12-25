@@ -1158,37 +1158,6 @@ struct PixelPlane {
     chain: Option<Vec<poem_ir::GridRule>>,
 }
 
-/// Each class's first read of a clip's own grid or rows (the voxel grid or
-/// a voxel input), by value, where it reads one. The token grid is not one:
-/// token rows read their cells off it whether or not a lane carries a clip.
-fn clip_reads(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option<u32>> {
-    use poem_ir::Operands as _;
-    let mut first = vec![None; classes.classes.len()];
-    let mut reads = Vec::new();
-    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
-        reads.clear();
-        node.op.inputs(&mut reads);
-        for read in &reads {
-            let clip = matches!(
-                trace.values[read.0 as usize].def,
-                poem_ir::Def::Input(
-                    RuntimeInput::Grid
-                        | RuntimeInput::Guest {
-                            axis: poem_ir::InputAxis::Voxel,
-                            ..
-                        }
-                )
-            );
-            if clip {
-                for class in mask.iter() {
-                    first[class].get_or_insert(read.0);
-                }
-            }
-        }
-    }
-    first
-}
-
 fn grid_chain(trace: &Trace, mut at: ValueId) -> Option<Vec<poem_ir::GridRule>> {
     let mut rules = Vec::new();
     loop {
@@ -3021,7 +2990,7 @@ impl<B: Serve> Shell<B> {
         crate::window::no_schedule_straddles_its_readers(&boot.trace, &compiled)?;
 
         let token_patches = poem_exec::feeds::token_patches(&boot.trace, &compiled.classes);
-        let clip_reads = clip_reads(&boot.trace, &compiled.classes);
+        let clip_reads = poem_exec::feeds::clip_reads(&boot.trace, &compiled.classes);
 
         let mut masked = poem_ir::ClassSet::default();
         for region in compiled.template() {
