@@ -79,10 +79,11 @@ __global__ void grid_taps(
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= patches) return;
 
+    // (the segments count the fire's patches, the first the row 0 bound)
     int lo = 0, hi = images;
     while (hi - lo > 1) {
         const int mid = (lo + hi) / 2;
-        if (segments[mid] <= n) lo = mid; else hi = mid;
+        if (segments[mid] - segments[0] <= n) lo = mid; else hi = mid;
     }
     const int row = positions[n * 3 + 1];
     const int col = positions[n * 3 + 2];

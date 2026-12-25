@@ -118,11 +118,12 @@ void main(uint3 gid : SV_DispatchThreadID) {
         return;
     }
     // The image this patch belongs to: the last segment start at or before it.
+    // The segments count the fire's patches, the first the row 0 bound.
     int lo = 0;
     int hi = PIE_FIRE(images);
     while (hi - lo > 1) {
         int mid = (lo + hi) / 2;
-        if (segments[mid] <= n) {
+        if (segments[mid] - segments[0] <= n) {
             lo = mid;
         } else {
             hi = mid;
