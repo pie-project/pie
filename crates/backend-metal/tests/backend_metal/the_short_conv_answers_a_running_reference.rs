@@ -10,9 +10,18 @@ use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::ssm;
 use backend_metal::kernels_metal::tensor::{RaggedTensor, RecurrentPool};
 use backend_metal::kernels_metal::{StateMap, Tensor};
-use poem_ir::Dtype;
+use poem_ir::{ConvOut, Dtype};
 
 const WIDTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Step,
+    Prompt,
+    /// A buffering fire's, its lanes carrying no row and committing all.
+    Committed,
+    Verify,
+}
 
 fn unit(at: u64) -> f32 {
     let mut x = at.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678_9ABC_DEF0;
@@ -85,13 +94,17 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         buffer.write(0, bytes).expect("upload");
         buffer
     };
-    for (channels, spans, groups, step, adds_input) in [
-        (2304usize, vec![5usize], 0usize, false, true),
-        (1024, vec![3, 20, 1], 8, false, true),
-        (2304, vec![1, 1, 1], 0, true, true),
-        (1024, vec![1, 1], 8, true, true),
-        (2048, vec![3, 20, 1], 0, false, false),
-        (2048, vec![1, 1, 1], 0, true, false),
+    for (channels, spans, groups, form, adds_input) in [
+        (2304usize, vec![5usize], 0usize, Form::Prompt, true),
+        (1024, vec![3, 20, 1], 8, Form::Prompt, true),
+        (2304, vec![1, 1, 1], 0, Form::Step, true),
+        (1024, vec![1, 1], 8, Form::Step, true),
+        (2048, vec![3, 20, 1], 0, Form::Prompt, false),
+        (2048, vec![1, 1, 1], 0, Form::Step, false),
+        (2048, vec![3, 20, 1], 0, Form::Committed, true),
+        (2048, vec![3, 20, 1], 0, Form::Committed, false),
+        (2048, vec![3, 20, 1], 0, Form::Verify, true),
+        (2048, vec![3, 20, 1], 0, Form::Verify, false),
     ] {
         // A conv landed alone is about a tenth of its input here, as LFM3's
         // are: `conv(x) + x` less `x` keeps too few of its bits.
@@ -142,6 +155,7 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         );
         let y_bytes = (rows * channels * 2) as u64;
         let y_b = upload(&vec![0xa5; y_bytes as usize + 64]);
+        let ext_b = upload(&vec![0; y_bytes as usize]);
         let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
         let bank = Tensor::new(
             bind(&s_b),
@@ -172,15 +186,33 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
         let y_t = Tensor::new(yh, rows as u32, channels as u32, Dtype::Bf16);
         let frame = device.frame().expect("frame");
         let sink = Sink::new(&device, &frame, &pipelines, &handles);
-        if step {
-            ssm::short_conv(&sink, x_t, w_t, k_t, &pool, WIDTH as u32, adds_input, y_t)
-                .expect("conv");
+        let indptr_t = Tensor::new(bind(&i_b), lanes as u32 + 1, 1, Dtype::I32);
+        let per_lane = |values: Vec<i32>| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Tensor::new(bind(&upload(&bytes)), lanes as u32, 1, Dtype::I32)
+        };
+        let committed = ssm::Committed {
+            replay: per_lane(vec![0; lanes]),
+            commit: per_lane(spans.iter().map(|&span| span as i32).collect()),
+            slots: per_lane((0..lanes as i32).collect()),
+            lane0: 0,
+            ext_replay: per_lane(vec![0; lanes]),
+        };
+        let epilogue = if adds_input {
+            ConvOut::Residual
         } else {
-            ssm::short_conv_chunked(
+            ConvOut::Plain
+        };
+        match form {
+            Form::Step => {
+                ssm::short_conv(&sink, x_t, w_t, k_t, &pool, WIDTH as u32, adds_input, y_t)
+                    .expect("conv")
+            }
+            Form::Prompt => ssm::short_conv_chunked(
                 &sink,
                 RaggedTensor {
                     data: x_t,
-                    indptr: Tensor::new(bind(&i_b), lanes as u32 + 1, 1, Dtype::I32),
+                    indptr: indptr_t,
                 },
                 w_t,
                 k_t,
@@ -190,7 +222,37 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
                 y_t,
                 None,
             )
-            .expect("conv");
+            .expect("conv"),
+            Form::Committed => ssm::causal_conv1d_committed(
+                &sink,
+                x_t,
+                indptr_t,
+                &committed,
+                w_t,
+                &pool,
+                WIDTH as u32,
+                1,
+                epilogue,
+                y_t,
+            )
+            .expect("conv"),
+            Form::Verify => ssm::causal_conv1d_verify(
+                &sink,
+                x_t,
+                None,
+                indptr_t,
+                &committed,
+                w_t,
+                &pool,
+                WIDTH as u32,
+                1,
+                epilogue,
+                Tensor::new(bind(&ext_b), rows as u32, channels as u32, Dtype::Bf16),
+                y_t,
+                None,
+                false,
+            )
+            .expect("conv"),
         }
         frame.commit().expect("commit");
         let got = handles.read(yh, y_bytes + 64).expect("read");
@@ -211,7 +273,7 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
                 f32::from_bits(u32::from(u16::from_le_bytes([got[2 * at], got[2 * at + 1]])) << 16);
             assert!(
                 near(actual, want),
-                "{channels} channels, {spans:?}, groups {groups}, step {step}, adds input {adds_input}: row {} channel {}: {actual} vs {want}",
+                "{channels} channels, {spans:?}, groups {groups}, {form:?}, adds input {adds_input}: row {} channel {}: {actual} vs {want}",
                 at / channels,
                 at % channels
             );
@@ -221,10 +283,7 @@ fn every_short_conv_row_and_carried_state_answers_a_running_reference() {
             .expect("state");
         for (at, want) in want_state.iter().enumerate() {
             let actual = f32::from_le_bytes(carried[4 * at..4 * at + 4].try_into().unwrap());
-            assert_eq!(
-                actual, *want,
-                "{spans:?} step {step}: carried state at {at}"
-            );
+            assert_eq!(actual, *want, "{spans:?} {form:?}: carried state at {at}");
         }
     }
 }

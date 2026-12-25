@@ -536,6 +536,7 @@ impl Run<'_> {
                 &self.recurrent(conv.state)?,
                 conv.conv_width,
                 conv.dilation,
+                conv.epilogue,
                 ext_y,
                 self.tensor(y)?,
                 self.rs_snapshots(conv.state)?,
@@ -560,6 +561,7 @@ impl Run<'_> {
             &self.recurrent(conv.state)?,
             conv.conv_width,
             conv.dilation,
+            conv.epilogue,
             ext_y,
             self.rs_snapshots(conv.state)?,
         )?;

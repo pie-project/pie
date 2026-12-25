@@ -363,22 +363,12 @@ impl<B: GpuApi> Run<'_, B> {
                 coeff: Some(_), ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Ssm::CausalConv1d {
-                epilogue: poem_ir::ConvOut::Residual | poem_ir::ConvOut::Plain,
-                ..
-            } if self.rs_carrying().is_some() || self.rs_extending().is_some() => {
-                Err(crate::kernels_slang::Error::Backend {
-                    op: op.name(),
-                    detail: "a short conv in a window that buffers its rows: no buffered form \
-                             of it is written"
-                        .to_string(),
-                })
-            }
-            Ssm::CausalConv1d {
                 x,
                 weight,
                 state,
                 conv_width,
                 dilation,
+                epilogue,
                 y,
                 ..
             } if self.is_step_window()
@@ -419,6 +409,7 @@ impl<B: GpuApi> Run<'_, B> {
                     plane,
                     *conv_width,
                     *dilation,
+                    *epilogue,
                     self.attended(*y),
                     self.row_span(),
                 )
@@ -439,6 +430,7 @@ impl<B: GpuApi> Run<'_, B> {
                 state,
                 conv_width,
                 dilation,
+                epilogue,
                 y,
                 ..
             } if self
@@ -463,6 +455,7 @@ impl<B: GpuApi> Run<'_, B> {
                     &self.state_pool(*state),
                     *conv_width,
                     *dilation,
+                    *epilogue,
                     ext_y,
                 )?;
                 self.rs_land(OP, &seat, ext_y, *y)

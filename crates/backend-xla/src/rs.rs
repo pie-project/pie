@@ -163,6 +163,12 @@ impl Layout {
                 Ok(())
             };
 
+        // The chunk plan's rule. This engine replays Mamba-2.
+        for conv in poem_compiler::rs::buffered_convs(trace, true) {
+            let cache = cache_of(trace, conv.state)?;
+            plane(&mut layout, cache, Role::ConvX, conv.x)?;
+            region(&mut layout, cache, "conv", conv.y)?;
+        }
         for node in &trace.nodes {
             match &node.op {
                 Operation::Ssm(Ssm::GatedDelta { householder, .. }) if *householder > 1 => {
@@ -172,17 +178,6 @@ impl Layout {
                              this backend lays no planes for"
                         ),
                     });
-                }
-                Operation::Ssm(Ssm::CausalConv1d {
-                    x,
-                    state,
-                    epilogue: poem_ir::ConvOut::Silu,
-                    y,
-                    ..
-                }) => {
-                    let cache = cache_of(trace, *state)?;
-                    plane(&mut layout, cache, Role::ConvX, *x)?;
-                    region(&mut layout, cache, "conv", *y)?;
                 }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,

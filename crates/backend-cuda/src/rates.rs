@@ -1120,6 +1120,7 @@ mod on_device {
                 &pools[set],
                 conv_width,
                 1,
+                poem_ir::ConvOut::Silu,
                 &mut Tensor::new(conv_y.ptr(), tokens, channels, Dtype::Bf16),
             )?;
             crate::kernels_cuda::ssm::gated_delta_chunked(
