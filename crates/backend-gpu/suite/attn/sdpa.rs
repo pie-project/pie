@@ -7,7 +7,8 @@
 //! and 8 rows (16 lanes a row too, folded by shuffles where subgroups hold
 //! 16 lanes, 32 on WGSL), a request straddling a tile, and walked a row a
 //! workgroup (the few-rows arm), with and without its LSE, its second
-//! request masked past a boundary.
+//! request masked past a boundary; and that tile over keys each row states,
+//! past its own among them.
 
 use backend_gpu::kernels_slang::Tensor;
 use backend_gpu::kernels_slang::attn::sdpa;
@@ -75,6 +76,47 @@ fn causal(b: &Batch, window: Option<usize>) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// The keys `[first, end)` each row states: its request's every key, but for
+/// a few rows from past key 0 on, and one ending before its own.
+fn spans(b: &Batch) -> Vec<i32> {
+    (0..b.positions.len())
+        .flat_map(|r| {
+            let end = 1
+                + (b.owner.iter().zip(&b.positions))
+                    .filter(|&(owner, _)| *owner == b.owner[r])
+                    .map(|(_, &pos)| pos)
+                    .max()
+                    .unwrap();
+            match r % 7 {
+                3 => [5, end],
+                6 => [0, 3],
+                _ => [0, end],
+            }
+        })
+        .collect()
+}
+
+/// The keys a row stating `spans` reads: inside them, its window, `ahead`
+/// past its own where stated, and its mask.
+fn stated(b: &Batch, window: Option<usize>, ahead: Option<u32>) -> Vec<Vec<usize>> {
+    let spans = spans(b);
+    (0..b.positions.len())
+        .map(|r| {
+            let pos = b.positions[r] as usize;
+            let start = window.map_or(0, |w| (pos + 1).saturating_sub(w));
+            let end = (spans[2 * r + 1] as usize)
+                .min(ahead.map_or(usize::MAX, |ahead| pos + ahead as usize + 1));
+            (start.max(spans[2 * r] as usize)..end)
+                .filter(|&kp| {
+                    b.masks[r]
+                        .as_ref()
+                        .is_none_or(|(origin, m)| kp < *origin || m[kp - origin] != 0)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// The keys of the blocks `sel` names (a negative id or one past the row's
 /// whole blocks skipped), then the row's open block.
 fn selected(b: &Batch, sel: &[i32]) -> Vec<Vec<usize>> {
@@ -132,7 +174,7 @@ fn reference(
                     .zip(&s)
                     .map(|(&kp, x)| (x - top).exp() * v[at(kp) + d])
                     .sum::<f64>()
-                    / z;
+                    / z.max(f64::MIN_POSITIVE);
             }
         }
     }
@@ -147,6 +189,8 @@ enum Form {
     Split,
     Selected,
     Tiled,
+    /// The tile over stated keys, at most so many past a row's own.
+    Stated(Option<u32>),
 }
 
 const SPLITS: usize = 8;
@@ -188,7 +232,7 @@ fn paged_attention_answers_the_reference() {
             .collect(),
     };
     let narrow = gpu.subgroup() < 32;
-    for hd in [64usize, 128] {
+    for hd in [32usize, 64, 128] {
         let scale = 1.0 / (hd as f64).sqrt();
         let one = gpu.one_segment();
         let ((keys, kr), (values, vr)) = gpu.up_planes(
@@ -273,8 +317,19 @@ fn paged_attention_answers_the_reference() {
                 part_lse: t(part_lse, SPLITS * rows, QH, Dtype::F32),
             };
 
-            let forms: &[Form] = if prefilling {
-                &[Form::Tiled, Form::Decode]
+            // Two i32 a row.
+            let sb = gpu.up_i32(&spans(batch));
+            let forms: &[Form] = if prefilling && hd < 64 {
+                &[Form::Stated(None)]
+            } else if hd < 64 {
+                &[]
+            } else if prefilling {
+                &[
+                    Form::Tiled,
+                    Form::Decode,
+                    Form::Stated(None),
+                    Form::Stated(Some(4)),
+                ]
             } else {
                 &[Form::Decode, Form::Split, Form::Selected]
             };
@@ -286,28 +341,30 @@ fn paged_attention_answers_the_reference() {
                     }
                     let keys = match form {
                         Form::Selected => selected(batch, &selection),
+                        Form::Stated(ahead) => stated(batch, window, ahead),
                         _ => causal(batch, window),
                     };
                     let (want_o, want_l) = reference(batch, &keys, &qr, &kr, &vr, hd, scale);
                     let win = window.map(|w| w as u32);
                     let shape = format!("{what} {form:?} d {hd} window {window:?}");
 
-                    let tactics: &[(bool, u32, u32, u32)] = if matches!(form, Form::Tiled) {
-                        &[
-                            (false, 256, 32, 32),
-                            (false, 256, 16, 32),
-                            (false, 256, 8, 32),
-                            (false, 256, 16, 16),
-                            (true, 256, 16, 16),
-                        ]
-                    } else {
-                        &[
-                            (true, 256, 32, 32),
-                            (true, 128, 32, 32),
-                            (false, 256, 32, 32),
-                            (false, 128, 32, 32),
-                        ]
-                    };
+                    let tactics: &[(bool, u32, u32, u32)] =
+                        if matches!(form, Form::Tiled | Form::Stated(_)) {
+                            &[
+                                (false, 256, 32, 32),
+                                (false, 256, 16, 32),
+                                (false, 256, 8, 32),
+                                (false, 256, 16, 16),
+                                (true, 256, 16, 16),
+                            ]
+                        } else {
+                            &[
+                                (true, 256, 32, 32),
+                                (true, 128, 32, 32),
+                                (false, 256, 32, 32),
+                                (false, 128, 32, 32),
+                            ]
+                        };
                     for &(subgroup, threads, tile, lanes) in tactics {
                         // The subgroup tile folds a row's 16 lanes in one
                         // subgroup; WGSL's subgroup kernels fold 32.
@@ -335,7 +392,7 @@ fn paged_attention_answers_the_reference() {
                             split_min_keys: MIN_KEYS,
                             prefill_work: 0,
                         };
-                        let lses: &[bool] = if matches!(form, Form::Selected) {
+                        let lses: &[bool] = if matches!(form, Form::Selected | Form::Stated(_)) {
                             &[false]
                         } else {
                             &[false, true]
@@ -351,13 +408,20 @@ fn paged_attention_answers_the_reference() {
                                  tables: &sdpa::Tables,
                                  ot: Tensor,
                                  lse: Option<Tensor>| match form {
-                                    Form::Tiled => sdpa::prefill(
+                                    Form::Tiled | Form::Stated(_) => sdpa::prefill(
                                         c,
                                         tactic,
                                         qt,
                                         tables,
                                         &spool,
                                         win,
+                                        match form {
+                                            Form::Stated(ahead) => sdpa::Reach::Span {
+                                                rows: t(sb, rows, 2, Dtype::I32),
+                                                ahead,
+                                            },
+                                            _ => sdpa::Reach::Causal,
+                                        },
                                         hd as u32,
                                         scale as f32,
                                         ot,

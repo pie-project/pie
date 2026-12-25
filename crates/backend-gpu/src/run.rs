@@ -170,6 +170,10 @@ pub struct FireTables {
     /// Two words a row: its boundary (`mask::NONE` stating no mask) and its
     /// offset in the plane; a window cuts them by its rows.
     pub mask_words: Tensor,
+
+    /// Two i32 a row: the keys `[first, end)` its lane holds; a window cuts
+    /// them by its rows.
+    pub spans: Tensor,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -538,6 +542,9 @@ impl<'c, B: GpuApi> Run<'c, B> {
             }
             if handle.buf == self.fire.tables.mask_words.buf {
                 return gathered.mask_words;
+            }
+            if handle.buf == self.fire.tables.spans.buf {
+                return gathered.spans;
             }
         }
         let span = self.window().span;

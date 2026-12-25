@@ -63,6 +63,11 @@ pub struct Gathered {
 
     pub mask_words: Tensor,
 
+    /// The window's rows' keys (two ints a row), relayed as its positions.
+    pub spans_host: Vec<i32>,
+
+    pub spans: Tensor,
+
     pub page_tables: Vec<GatheredTable>,
 }
 
@@ -103,6 +108,9 @@ pub struct Copies<'a> {
     /// empty where no lane states a mask, every row's entry then stating
     /// none.
     pub mask_words: &'a [u32],
+
+    /// The fire's rows' keys, two ints a row; empty where none is read.
+    pub spans: &'a [i32],
 }
 
 impl Copies<'_> {
@@ -116,6 +124,7 @@ impl Copies<'_> {
             rotations: &[],
             request_of_token: &[],
             mask_words: &[],
+            spans: &[],
         }
     }
 }
@@ -209,6 +218,14 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
         })
         .collect();
 
+    let spans_host: Vec<i32> = rows_host
+        .iter()
+        .flat_map(|&row| {
+            let at = 2 * row as usize;
+            copies.spans.get(at..at + 2).unwrap_or(&[]).iter().copied()
+        })
+        .collect();
+
     let page_tables = copies
         .page_tables
         .iter()
@@ -263,6 +280,8 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
             request_of_token_host,
             mask_words: Tensor::new(NIL, 0, 2, Dtype::U32),
             mask_words_host,
+            spans: Tensor::new(NIL, 0, 2, Dtype::I32),
+            spans_host,
             page_tables,
         }),
 
@@ -408,6 +427,7 @@ impl Windows {
             out.extend_from_slice(&gathered.rotations_host);
             out.extend_from_slice(&gathered.request_of_token_host);
             out.extend_from_slice(&gathered.mask_words_host);
+            out.extend_from_slice(&gathered.spans_host);
             for table in &gathered.page_tables {
                 out.extend_from_slice(&table.page_indptr_host);
                 out.extend_from_slice(&table.page_indices_host);
@@ -441,6 +461,8 @@ impl Windows {
             gathered.request_of_token = take(&mut at, &gathered.request_of_token_host)?;
             let words = take(&mut at, &gathered.mask_words_host)?;
             gathered.mask_words = Tensor::new(words.buf, words.rows / 2, 2, Dtype::U32);
+            let spans = take(&mut at, &gathered.spans_host)?;
+            gathered.spans = Tensor::new(spans.buf, spans.rows / 2, 2, Dtype::I32);
             for table in &mut gathered.page_tables {
                 table.page_indptr = take(&mut at, &table.page_indptr_host)?;
                 table.page_indices = take(&mut at, &table.page_indices_host)?;

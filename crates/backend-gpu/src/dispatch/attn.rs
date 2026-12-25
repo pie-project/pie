@@ -196,7 +196,17 @@ impl<B: GpuApi> Run<'_, B> {
         let (q, pool, o) = (q, *pool, o);
         let tiled = || {
             sdpa::prefill(
-                self.ctx, tactic, q, &tables, &pool, window, head_dim, sm_scale, o, lse,
+                self.ctx,
+                tactic,
+                q,
+                &tables,
+                &pool,
+                window,
+                sdpa::Reach::Causal,
+                head_dim,
+                sm_scale,
+                o,
+                lse,
             )
         };
         let walked = || {
@@ -221,6 +231,42 @@ impl<B: GpuApi> Run<'_, B> {
             self.pick(|| format!("prefill attention walked: {tactic:?}"));
             walked()
         }
+    }
+
+    /// Attention whose rows read their lane's keys to its last, or `ahead`
+    /// past their own: tiled whatever the rows a request brings.
+    #[allow(clippy::too_many_arguments)]
+    fn wide_attention(
+        &self,
+        q: poem_ir::ValueId,
+        plan: poem_ir::ValueId,
+        mask: Option<crate::kernels_slang::Tensor>,
+        cache: poem_ir::ValueId,
+        window: Option<u32>,
+        ahead: Option<u32>,
+        head_dim: u32,
+        kv_heads: u32,
+        sm_scale: f32,
+        o: crate::kernels_slang::Tensor,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        const OP: &str = "attn.paged";
+        let pool = self.pool(cache);
+        Self::kv_heads_agree(OP, pool, kv_heads)?;
+        Self::mask_is_bytes(OP, mask)?;
+        let rows = self.attended_rows(self.bindings().tables.spans);
+        sdpa::prefill(
+            self.ctx,
+            self.tuning().sdpa(self.tier(), head_dim),
+            self.attended(q),
+            &self.tables_over(q, self.prefill_tables(plan, mask)),
+            pool,
+            window,
+            sdpa::Reach::Span { rows, ahead },
+            head_dim,
+            sm_scale,
+            o,
+            None,
+        )
     }
 
     /// Decode attention, split into key ranges where the rows are too few.
@@ -783,12 +829,36 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Attn::Paged {
+                ceiling: _,
+                ahead,
+                mask,
+                q,
+                plan,
+                cache,
+                window,
+                head_dim,
+                kv_heads,
                 causal: false,
-                mask: Some(_),
+                floor: _,
+                sm_scale,
+                o,
                 selection: None,
                 bias: None,
-                ..
-            } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                selected: None,
+                rel: None,
+                lse: None,
+            } => self.wide_attention(
+                *q,
+                *plan,
+                mask.map(|mask| self.tensor(mask)),
+                *cache,
+                *window,
+                *ahead,
+                *head_dim,
+                *kv_heads,
+                *sm_scale,
+                self.attended(*o),
+            ),
             Attn::Paged {
                 selection: None,
                 bias: Some(_),

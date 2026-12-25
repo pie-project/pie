@@ -14,6 +14,9 @@ pub struct LaneMask<'a> {
     pub folded: u32,
 
     pub rows: u32,
+
+    /// Its rows read their lane's keys to its last, not each to its own.
+    pub wide: bool,
 }
 
 impl LaneMask<'_> {
@@ -31,8 +34,8 @@ impl LaneMask<'_> {
 }
 
 /// A fire's masks, per-row data: each masked row's columns, a byte each from
-/// its lane's committed boundary through its own key (the keys it may read
-/// past the boundary), packed row after row; and two words a row, the key
+/// its lane's committed boundary through its own key, or a wide lane's last
+/// (the keys it may read past the boundary), packed row after row; and two words a row, the key
 /// its column 0 is (the boundary, or [`NONE`] where its lane states no mask)
 /// and the byte its columns start at. A row stating none reads no plane, and
 /// a fire's kernels are the same whichever of its rows state one.
@@ -104,8 +107,12 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
         let buffer = lane.buffer();
         for q in 0..lane.rows as usize {
             // A row reads no own row after it, whatever its bits say: its
-            // columns end at its own key.
-            let columns = buffer + q as u64 + 1;
+            // columns end at its own key; a wide lane's at the lane's last.
+            let columns = if lane.wide {
+                extent
+            } else {
+                buffer + q as u64 + 1
+            };
             let offset = u32::try_from(out.bytes.len()).map_err(|_| Fault::Ceiling {
                 what: "bytes of one fire's mask plane",
                 need: out.bytes.len() as u64,
@@ -149,6 +156,7 @@ mod tests {
             have: 12,
             folded: 10,
             rows: 2,
+            wide: false,
         };
         let staged = stage(&[lane(&mask)]).unwrap().unwrap();
         assert_eq!(staged.words, vec![10, 0, 10, 3]);
@@ -157,6 +165,14 @@ mod tests {
         let rows = Masking::Rows(vec![Mask::new(vec![1, 3], 4), Mask::new(vec![1, 3], 4)]);
         let staged = stage(&[lane(&rows)]).unwrap().unwrap();
         assert_eq!(staged.bytes, vec![0, 1, 1, 0, 1, 1, 1]);
+        // A wide lane's rows read each other: the lane's columns, each.
+        let wide = LaneMask {
+            wide: true,
+            ..lane(&mask)
+        };
+        let staged = stage(&[wide]).unwrap().unwrap();
+        assert_eq!(staged.words, vec![10, 0, 10, 4]);
+        assert_eq!(staged.bytes, vec![0, 1, 1, 1, 0, 1, 1, 1]);
         // Its extent is its buffer and its rows, not its keys.
         let short = Masking::Extent(Mask::new(vec![0, 3], 3));
         let refused = stage(&[lane(&short)]);

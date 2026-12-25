@@ -406,6 +406,10 @@ pub struct Handles {
     /// start at, `mask::NONE` where it states no mask, and its byte offset.
     pub mask_words: Tensor,
 
+    /// Two i32 a row: the keys `[first, end)` its lane holds for it to read,
+    /// staged where an attention of the program is not causal.
+    pub spans: Tensor,
+
     pub patches: Option<PatchHandles>,
 
     pub mrope_positions: Option<Tensor>,
@@ -487,6 +491,8 @@ pub struct Fire<'a> {
 
     pub mask: Option<&'a crate::mask::Staged>,
 
+    pub spans: &'a [i32],
+
     pub patches: Option<PatchFire<'a>>,
 
     pub mrope_positions: Option<&'a [i32]>,
@@ -552,6 +558,7 @@ pub struct Laid {
     mask_planes: u64,
     mask_plane_bytes: u64,
     mask_words: u64,
+    spans: u64,
     /// The leading rows whose words state no mask as the store holds them:
     /// a fire stating none rewrites only past them.
     words_none: u32,
@@ -753,6 +760,7 @@ impl Laid {
         let mask_planes = take(mask_plane_bytes.max(4));
 
         let mask_words = take(rows * 8);
+        let spans = take(rows * 8);
         let page_tables: Vec<TableAt> = (0..page_tables)
             .map(|_| TableAt {
                 indptr: take((lanes + 1) * 4),
@@ -917,6 +925,7 @@ impl Laid {
             mask_planes,
             mask_plane_bytes,
             mask_words,
+            spans,
             words_none: 0,
             page_tables,
             patch,
@@ -1338,6 +1347,10 @@ impl<B: GpuApi> Inputs<B> {
                 Some(routes.len() as u32)
             }
         };
+
+        if !fire.spans.is_empty() {
+            self.store.write(self.laid.spans, bytes_of(fire.spans))?;
+        }
 
         match fire.mask {
             None => {
@@ -1876,6 +1889,16 @@ impl<B: GpuApi> Inputs<B> {
                 rows,
                 2,
                 Dtype::U32,
+            ),
+            spans: Tensor::new(
+                handles.bind(
+                    &self.store,
+                    self.laid.spans,
+                    self.laid.room(self.laid.spans)?,
+                )?,
+                rows,
+                2,
+                Dtype::I32,
             ),
             patches,
             mrope_positions,
