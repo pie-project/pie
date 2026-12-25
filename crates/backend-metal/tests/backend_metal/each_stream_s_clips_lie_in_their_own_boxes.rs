@@ -1,9 +1,9 @@
 #![cfg(target_vendor = "apple")]
 
-//! Three streams of one fire each patch a clip of their own, the first and
-//! the last read together past it: their tokens then lie in another order
-//! than their voxels, and each clip's row of the fire's grids is still its
-//! own box. backend-gpu's suite holds the same test
+//! Three streams of one fire each patch a clip of their own and lay it back,
+//! the first and the last read together: their tokens then lie in another
+//! order than their voxels, and the last's voxels start past the token rows
+//! a fire holds. Each reads its own box and its own rows. backend-gpu's suite holds the same test
 //! (`runtime/clip_streams.rs`); this is Metal's, through its own engine.
 
 use engine::Engine;
@@ -15,7 +15,7 @@ use poem::{Dtype, ForwardHybrid, Input, InputAxis, Platform, Request, StateRows,
 use crate::a_refused_lane_is_refused_alone::{contract_for, table, write};
 
 const STREAMS: [&str; 3] = ["first", "alone", "last"];
-const CLIPS: [[u32; 3]; 3] = [[1, 2, 2], [1, 2, 4], [1, 4, 4]];
+const CLIPS: [[u32; 3]; 3] = [[1, 2, 4], [1, 4, 4], [1, 4, 6]];
 const PATCH: [u32; 3] = [1, 2, 2];
 
 struct Streams;
@@ -30,7 +30,10 @@ impl ForwardHybrid for Streams {
         let [first, alone, last] = STREAMS.map(|stream| {
             let own = inputs.on(fact::switch_is("stream", stream));
             let x = own.input(stream, Dtype::F32, InputAxis::Voxel, 1, None);
-            conv::patchify(&x, &own.grid(), PATCH, &own.token_grid(PATCH))
+            let (grid, tokens) = (own.grid(), own.token_grid(PATCH));
+            let rows = conv::patchify(&x, &grid, PATCH, &tokens);
+            let back = conv::unpatchify(&rows, &tokens, PATCH, &grid);
+            conv::patchify(&back, &grid, PATCH, &tokens)
         });
         let both = Value::merge(vec![first, last]);
         let rows = Value::merge(vec![elemwise::add(&both, &both), alone]);
@@ -71,7 +74,7 @@ fn each_stream_s_clips_lie_in_their_own_boxes() {
                 slots: 3,
                 max_patches: None,
                 max_images: None,
-                max_voxels: Some(64),
+                max_voxels: Some(48),
                 max_clips: Some(3),
             },
             residency: Residency {
