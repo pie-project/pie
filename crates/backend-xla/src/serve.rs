@@ -426,6 +426,9 @@ pub struct Shell {
     corrected: poem_ir::ClassSet,
     /// The classes whose lanes read kv (`poem_ir::LaneClass::reads_kv`).
     kv_classes: poem_ir::ClassSet,
+    /// The classes whose lanes keep a recurrent state, a frame cache too
+    /// (`poem_ir::LaneClass::reads_state`): what the runtime binds one by.
+    state_classes: poem_ir::ClassSet,
     adapter_fact: Option<u32>,
     adapters: crate::adapter::Landings,
     held: Vec<u32>,
@@ -1340,17 +1343,16 @@ impl Shell {
             crate::rows::readout_probe(&boot.trace),
         );
         let packing_rowed = std::sync::Arc::new(poem_ir::packing_rowed(&boot.trace));
+        let lane_classes = poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports);
+        let classes_where = |holds: fn(&poem_ir::LaneClass) -> bool| {
+            let classes = lane_classes.classes.iter().enumerate();
+            poem_ir::ClassSet::of(classes.filter(|(_, c)| holds(c)).map(|(at, _)| at))
+        };
         // the classes whose lanes read kv: a lane of another (a float lane,
         // an encoder's or a DiT's) reads its every row out through the
         // readout planes, with no final hidden rows to read again
-        let kv_classes = poem_ir::ClassSet::of(
-            poem_exec::feeds::lane_classes(&boot.trace, &compiled, &exports)
-                .classes
-                .iter()
-                .enumerate()
-                .filter(|(_, class)| class.reads_kv)
-                .map(|(at, _)| at),
-        );
+        let kv_classes = classes_where(|class| class.reads_kv);
+        let state_classes = classes_where(|class| class.reads_state);
         Ok(Shell {
             tuning,
             pad,
@@ -1383,6 +1385,7 @@ impl Shell {
             wide,
             corrected,
             kv_classes,
+            state_classes,
             adapter_fact,
             adapters,
             held: vec![0; slots as usize],
@@ -2962,7 +2965,20 @@ impl Shell {
                 engine::fire::RsReset::Fresh => true,
                 engine::fire::RsReset::Held => false,
             };
-            for &(id, piece) in &records {
+            // A lane that names no record (the runtime's null one), its class
+            // keeping no state: no node of its class reads or writes a state
+            // row, so it is staged the padding lanes' slot, in the sink
+            // chunk, past every chunk the runtime seats a record in.
+            // However many lanes share it, none is copied or zeroed.
+            let stateless = seated.fixed.is_empty()
+                && (self.compiled.classes)
+                    .class_of(seated.lane.word & self.compiled.classes.mask)
+                    .is_some_and(|class| !self.state_classes.contains(class));
+            for (&(id, piece), &sink) in records.iter().zip(&record_sinks) {
+                if stateless {
+                    slots.push(sink);
+                    continue;
+                }
                 let pair = seated
                     .fixed
                     .iter()
