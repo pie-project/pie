@@ -1196,6 +1196,16 @@ impl<'c, B: GpuApi> Run<'c, B> {
         )
     }
 
+    pub fn channel_weights(&self, rows: u32, dim: u32) -> Option<Tensor> {
+        Some(
+            self.scratch
+                .channel_weights(self.handles, rows, dim)?
+                .unwrap_or_else(|fault| {
+                    panic!("the channel weights this load reserved do not mint: {fault}")
+                }),
+        )
+    }
+
     /// The fire's voxel handles: a fire with no clip carries them where its
     /// token rows read the token grid (one clip of no rows), and one whose
     /// lane reads a clip's own grid or rows is refused before it is staged

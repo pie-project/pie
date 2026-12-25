@@ -99,6 +99,10 @@ pub struct Rooms {
 
     spatial: Option<Room>,
 
+    /// The softmaxes a channel attention lands: a row a (clip, channel), an
+    /// f32 a channel of its group.
+    channels: Option<Room>,
+
     /// A score capture's normalisers: a maximum and an inverse sum for each
     /// (capturing lane, query head, observed row), a lane of the rung's
     /// fires a row.
@@ -268,6 +272,19 @@ impl Rooms {
                 Room::lay(&mut at, floats.div_ceil(4).max(1), 4, Dtype::F32)
             });
 
+        let channels = (trace.nodes.iter())
+            .filter_map(|node| match &node.op {
+                Operation::Attn(Attn::Channel { q, head_dim, .. }) => {
+                    Some(u64::from(of(*q)?.width) * u64::from(*head_dim))
+                }
+                _ => None,
+            })
+            .max()
+            .map(|floats| {
+                let clips = u64::from(budgets.max_clips().max(1));
+                Room::lay(&mut 0, clips, floats, Dtype::F32)
+            });
+
         let score = trace
             .nodes
             .iter()
@@ -324,6 +341,7 @@ impl Rooms {
             .max(index.map_or(0, |r| r.at + r.bytes()))
             .max(split.map_or(0, |r| r.part_lse.at + r.part_lse.bytes()))
             .max(spatial.map_or(0, |r| r.at + r.bytes()))
+            .max(channels.map_or(0, |r| r.at + r.bytes()))
             .max(score.map_or(0, |r| r.at + r.bytes()))
             .max(logits.map_or(0, |r| r.at + r.bytes()));
 
@@ -340,6 +358,7 @@ impl Rooms {
             index,
             split,
             spatial,
+            channels,
             score,
             logits,
             copy,
@@ -440,6 +459,23 @@ impl<'a, B: GpuApi> FireScratch<'a, B> {
         Some((|| {
             Ok((self.bind(handles, partials)?, self.bind(handles, stats)?))
         })())
+    }
+
+    /// The softmaxes of `rows` (clip, channel) rows over groups of `dim`;
+    /// `None` where the load reserved no room for them.
+    pub fn channel_weights(
+        &self,
+        handles: &Handles<B>,
+        rows: u32,
+        dim: u32,
+    ) -> Option<Result<Tensor>> {
+        let room = self.rooms.channels?;
+        let weights = Room {
+            rows,
+            width: dim,
+            ..room
+        };
+        (weights.bytes() <= room.bytes()).then(|| self.bind(handles, weights))
     }
 
     #[must_use]
