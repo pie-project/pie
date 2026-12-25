@@ -12279,7 +12279,7 @@ impl<B: Serve> Shell<B> {
             .map(|seat| seat.images);
         let clips = self
             .voxel_seat
-            .filter(|_| self.class_runs(class, poem_ir::RowAxis::Voxels))
+            .filter(|_| self.carries_clip(class))
             .map(|seat| seat.clips);
         let most = match (images, clips) {
             (Some(a), Some(b)) => a.min(b),
@@ -12291,17 +12291,25 @@ impl<B: Serve> Shell<B> {
     /// Whether a walk's fire of `lanes` holds no more images and no more
     /// clips than the load's seats take.
     fn media_fit(&self, lanes: &[(usize, u32)]) -> bool {
-        let carrying = |axis: poem_ir::RowAxis| {
-            lanes
-                .iter()
-                .filter(|&&(class, _)| self.class_runs(class, axis))
-                .count() as u64
+        let carrying = |carries: &dyn Fn(usize) -> bool| {
+            lanes.iter().filter(|&&(class, _)| carries(class)).count() as u64
         };
-        self.patch_seat
-            .is_none_or(|seat| carrying(poem_ir::RowAxis::Patches) <= seat.images)
-            && self
-                .voxel_seat
-                .is_none_or(|seat| carrying(poem_ir::RowAxis::Voxels) <= seat.clips)
+        self.patch_seat.is_none_or(|seat| {
+            carrying(&|class| self.class_runs(class, poem_ir::RowAxis::Patches)) <= seat.images
+        }) && self
+            .voxel_seat
+            .is_none_or(|seat| carrying(&|class| self.carries_clip(class)) <= seat.clips)
+    }
+
+    /// Whether a lane of `class` carries a clip: where it reads a clip's own
+    /// grid or rows (the voxel grid or a voxel input), on whichever row axis
+    /// it reads them, and where it runs a voxel region (a decoder whose
+    /// voxel rows come from a channel and read no grid of their own: SD 1.5's
+    /// and SDXL's VAE decode, which the first alone would leave none). A
+    /// class whose token rows read only their cells off the token grid
+    /// carries none: a fire of no clip lays it one of no rows.
+    fn carries_clip(&self, class: usize) -> bool {
+        self.clip_reads[class].is_some() || self.class_runs(class, poem_ir::RowAxis::Voxels)
     }
 
     /// Whether a lane of `class` runs a region of `axis`.
@@ -12315,7 +12323,7 @@ impl<B: Serve> Shell<B> {
 
     /// A lane of `class` over `rows` token rows, carrying what a lane of
     /// the class must: its mask, its adapter, an image where the class runs
-    /// the patch tower, a clip where it runs the voxel plane, and a cell for
+    /// the patch tower, a clip where it reads a clip's own grid or rows, and a cell for
     /// every guest input its class reads.
     fn naming_lane(&self, class: usize, rows: u32) -> Result<NamingLane<B>> {
         let word = self.compiled.classes.classes[class].word();
@@ -12342,9 +12350,7 @@ impl<B: Serve> Shell<B> {
                     grids: vec![1, patches as i32, 1],
                 }
             });
-        let clip = self
-            .voxel_seat
-            .filter(|_| self.class_runs(class, poem_ir::RowAxis::Voxels));
+        let clip = self.voxel_seat.filter(|_| self.carries_clip(class));
         // The least clip of whole patches every conv reflecting its pads
         // mirrors where it reads it: a smaller one is a fire's to refuse
         // (`reflect_refusal`), not the walk's to lay.
@@ -12477,7 +12483,9 @@ impl<B: Serve> Shell<Named<B>> {
     /// patch or voxel mask in runs is a fire the shell refuses.
     ///
     /// A mask's three are classes whose fires the kernels admit where there
-    /// are such: a class in `refused` only where no other three cut it.
+    /// are such: a class in `refused` only where no other three cut it. Three
+    /// whose lanes carry more clips (or images) than the seats hold are none:
+    /// no serving fire is such, so a mask only they would cut is never cut.
     fn cuts(&self, refused: &[bool]) -> Vec<Cut> {
         let axis = poem_ir::RowAxis::Tokens;
         let Some(order) = self.compiled.order_for(axis) else {
@@ -12509,8 +12517,12 @@ impl<B: Serve> Shell<Named<B>> {
                         }
                         for &c in &order[between + 1..] {
                             let trio = [a as usize, b as usize, c as usize];
+                            // Three lanes of one row each, as the walk fires
+                            // them: no more clips (or images) than the seats
+                            // hold, as no serving fire does.
                             if region.mask.contains(c as usize)
                                 && !(admitted && trio.iter().any(|class| refused[*class]))
+                                && self.media_fit(&trio.map(|class| (class, 1)))
                             {
                                 return Some(trio);
                             }
@@ -12707,7 +12719,11 @@ impl<B: Serve> Shell<Named<B>> {
                     .filter(|&c| !unservable.iter().any(|held| held.class == c))
                     .collect();
                 for class in servable {
-                    let step: Vec<(usize, u32)> = (0..lanes.max(1)).map(|_| (class, 1)).collect();
+                    // A class whose lanes each carry a clip (or an image)
+                    // steps no more of them than the seat holds.
+                    let most = self.media_lanes(class).unwrap_or(u32::MAX);
+                    let step: Vec<(usize, u32)> =
+                        (0..lanes.clamp(1, most)).map(|_| (class, 1)).collect();
                     if let Some(refusal) = self.name_fire(&step, &mut found, None)? {
                         tracing::warn!(
                             class,
