@@ -24,6 +24,7 @@ mod a_program_traces_what_its_knobs_state;
 mod a_quantized_leg_s_reader_states_the_dtype_it_holds;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
 mod a_read_resizes_a_table_as_torch_does;
+mod a_row_input_read_whole_sizes_the_fire_top;
 mod a_split_must_cover_its_row;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod a_tensor_kept_permuted_is_read_in_its_own_order;

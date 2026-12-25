@@ -1470,7 +1470,8 @@ impl Program {
             traced.facts.image_block = image.as_ref().map(|image| image.block);
             traced.facts.split_picture_rows = image.as_ref().is_some_and(|image| image.split_rows);
             traced.facts.picture_rows = image.as_ref().and_then(Image::largest_span);
-            traced.facts.fire_rows = crate::meta::fire_rows(&self.meta());
+            traced.facts.fire_rows =
+                crate::meta::fire_rows(&self.meta()).max(whole_row_inputs(&traced));
             traced.facts.picture_ceilings = traced.values.iter().any(|decl| {
                 matches!(
                     decl.def,
@@ -4176,4 +4177,30 @@ fn affine_group(dtype: Dtype) -> Option<u64> {
         Dtype::U2g128 => Some(128),
         _ => None,
     }
+}
+
+/// The rows of the widest row input a lane reads whole, where the program
+/// bounds one (`rows = most(n)`, `n` times its stated `lanes`): a float lane
+/// reads such an input out in one fire, which no guest cuts (Whisper's
+/// encoder over its 1500 rows), so a fire top must hold it.
+fn whole_row_inputs(trace: &poem_ir::Trace) -> Option<u32> {
+    trace
+        .values
+        .iter()
+        .filter_map(|decl| match decl.def {
+            poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+                id,
+                axis: poem_ir::InputAxis::Row,
+                ..
+            }) => {
+                let input = trace.inputs.get(id as usize)?;
+                let rows = match input.rows? {
+                    poem_ir::RowCount::Exact(n) => n,
+                    rows => rows.most()?,
+                };
+                Some(rows.saturating_mul(input.lanes.unwrap_or(1).max(1)))
+            }
+            _ => None,
+        })
+        .max()
 }
