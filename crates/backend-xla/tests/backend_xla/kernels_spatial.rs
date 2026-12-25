@@ -3,6 +3,7 @@
 //! of different boxes and trailing rows no lane covers.
 
 use backend_xla::bench::{Bench, assert_close, round_bf16};
+use backend_xla::lower::stablehlo::attn;
 use backend_xla::lower::stablehlo::conv::{self, Conv3d};
 use poem_ir::PadMode;
 
@@ -383,5 +384,64 @@ fn a_conv_reflecting_its_pads_answers_what_torch_answers_by_gather_and_by_convol
         eprintln!("case {i}");
         assert_close(&b.read_f32(*y), want, 2e-2, 1e-2);
         assert_close(&b.read_f32(*yb), want, 2e-2, 1e-2);
+    }
+}
+
+/// A channel attends its group's within its clip, over each clip's own rows:
+/// the host's answer, whichever order the clips lie in and whatever the rows
+/// of none hold.
+#[test]
+fn a_channel_attends_its_group_within_its_clip() {
+    let (c, d) = (12usize, 4usize);
+    // (the last is a padding lane's, of no voxels)
+    for clips in [
+        [[1, 5, 7, 0], [2, 3, 3, 35], [0, 0, 0, 53]],
+        [[2, 3, 3, 0], [1, 5, 7, 18], [0, 0, 0, 53]],
+    ] {
+        let rows = 56usize;
+        let [q, k, v] = [11, 12, 13].map(|seed| data(rows * c, seed));
+        let mut b = Bench::new();
+        let [qt, kt, vt] = [&q, &k, &v].map(|x| b.bf16(rows as u32, c as u32, x));
+        let grid = b.i32(clips.len() as u32, 4, &flat(&clips));
+        let o = b.zeros(dtype::Dtype::Bf16, rows as u32, c as u32);
+        if !b
+            .run(|ctx| {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (qv, kv, vv) = (l.read(qt)?, l.read(kt)?, l.read(vt)?);
+                    let gv = l.read(grid)?;
+                    let y =
+                        attn::channel::attention(l.f(), qv, kv, vv, gv, d as u32, o.landing(), 0)?;
+                    l.land(o, y)
+                })
+            })
+            .unwrap()
+        {
+            return;
+        }
+        let mut want = vec![0.0f32; rows * c];
+        for clip in clips {
+            let n = (clip[0] * clip[1] * clip[2]) as usize;
+            let held = clip[3] as usize..clip[3] as usize + n;
+            for i in 0..c {
+                let group = i / d * d;
+                let scores: Vec<f64> = (0..d)
+                    .map(|j| {
+                        let dot: f64 = held
+                            .clone()
+                            .map(|r| f64::from(q[r * c + i]) * f64::from(k[r * c + group + j]))
+                            .sum();
+                        dot / (n as f64).sqrt()
+                    })
+                    .collect();
+                let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                for r in held.clone() {
+                    let mixed: f64 = (0..d)
+                        .map(|j| scores[j].exp() * f64::from(v[r * c + group + j]))
+                        .sum();
+                    want[r * c + i] = round_bf16((mixed / sum) as f32);
+                }
+            }
+        }
+        assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
     }
 }
