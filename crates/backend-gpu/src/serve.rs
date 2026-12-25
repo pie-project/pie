@@ -501,7 +501,7 @@ pub enum Plan<B: Serve> {
         seq: u64,
         rows: Vec<ReadSpan>,
         launches: u32,
-        pixels: PixelSpans,
+        pixels: Vec<PixelSpans>,
     },
 
     /// The step walks; `keep` keeps it under its key, `split` submits it a
@@ -527,7 +527,7 @@ pub struct Launch<'l, B: Serve> {
     /// The host step of each segment the walk's expert stages cut.
     pub cuts: Vec<crate::store::experts::Cut<B>>,
 
-    pub pixels: &'l PixelSpans,
+    pub pixels: &'l [PixelSpans],
 
     pub keep: Option<B::Keep>,
 
@@ -1156,6 +1156,8 @@ struct PixelPlane {
     dtype: Dtype,
     classes: poem_ir::ClassSet,
     chain: Option<Vec<poem_ir::GridRule>>,
+    /// Its first byte in an arm's seat ([`pixel_seats`]).
+    at: u64,
 }
 
 fn grid_chain(trace: &Trace, mut at: ValueId) -> Option<Vec<poem_ir::GridRule>> {
@@ -1265,8 +1267,9 @@ impl ReadSpan {
     }
 }
 
-/// The pixel plane a fire writes (by index), its element count, and each
-/// lane's (byte, element count) span of it.
+/// A pixel plane a fire writes (by index), its element count, and each
+/// lane's (byte, element count) span of the arm's seat, where the plane lies
+/// ([`PixelPlane::at`]).
 #[derive(Clone, Debug, Default)]
 pub struct PixelSpans {
     pub plane: usize,
@@ -2431,7 +2434,7 @@ impl<B: Serve> Shell<B> {
             // and each arm's readout seat, pixel plane and inputs store for
             // the fires cut to it. Those arms' reservations and the weights
             // come out of what the device leaves the pool.
-            let pixel_bytes = pixels.iter().map(|plane| plane.4).max().unwrap_or(0);
+            let pixel_bytes = pixel_seats(pixels.iter().map(|plane| plane.4)).1;
             let feeds = poem_exec::feeds::Feeds::of(&boot.trace, &compiled);
             let reserved = |tokens: u32| {
                 let cut = crate::arena::bounded_budget(&budgets.tokens, tokens);
@@ -3211,11 +3214,12 @@ impl<B: Serve> Shell<B> {
                 }
             }
         }
-        let pixel_out = match pixels.iter().map(|plane| plane.4).max() {
-            Some(bytes) => (0..arms)
-                .map(|_| B::Buffer::host(&device, bytes, crate::books::owners::READOUT))
+        let (pixel_at, pixel_bytes) = pixel_seats(pixels.iter().map(|plane| plane.4));
+        let pixel_out = match pixels.is_empty() {
+            false => (0..arms)
+                .map(|_| B::Buffer::host(&device, pixel_bytes, crate::books::owners::READOUT))
                 .collect::<Result<Vec<_>>>()?,
-            None => Vec::new(),
+            true => Vec::new(),
         };
 
         // Sized for what a fire reads out (`readout_seat`); a fire reading
@@ -3599,14 +3603,16 @@ impl<B: Serve> Shell<B> {
             voxel_inputs,
             pixels: pixels
                 .into_iter()
+                .zip(pixel_at)
                 .map(
-                    |(plane, output, width, classes, _, chain, dtype)| PixelPlane {
+                    |((plane, output, width, classes, _, chain, dtype), at)| PixelPlane {
                         plane,
                         output,
                         width,
                         dtype,
                         classes,
                         chain,
+                        at,
                     },
                 )
                 .collect(),
@@ -6449,8 +6455,8 @@ impl<B: Serve> Shell<B> {
             .collect())
     }
 
-    /// Fires `lanes` over their VAE `clips` and reads back the pixel plane
-    /// the fire wrote, as f32 (widened where it lands bf16): the fire's
+    /// Fires `lanes` over their VAE `clips` and reads back the first pixel
+    /// plane the fire wrote, as f32 (widened where it lands bf16): the fire's
     /// output voxel rows, each [`Shell::pixels_width`] wide, in clip order.
     /// Empty where it wrote none.
     pub fn fire_voxels(
@@ -6479,22 +6485,24 @@ impl<B: Serve> Shell<B> {
             .inflight
             .iter()
             .find(|f| f.seq == landed.seq)
-            .filter(|flight| flight.pixels.values > 0)
-            .map(|flight| {
-                (
+            .and_then(|flight| {
+                let first = flight.pixels.first()?;
+                let plane = &self.pixels[first.plane];
+                Some((
                     self.pixel_out[flight.arm].clone(),
-                    flight.pixels.values,
-                    self.pixels[flight.pixels.plane].dtype,
-                )
+                    plane.at,
+                    first.values,
+                    plane.dtype,
+                ))
             });
         self.harvest_through(landed.seq)?;
         // The pixel plane is this fire's answer: nobody asks for its rows.
         self.landed.remove(&landed.seq);
-        let Some((seat, count, dtype)) = plane else {
+        let Some((seat, at, count, dtype)) = plane else {
             return Ok(Vec::new());
         };
         let mut raw = vec![0u8; count as usize * elem(dtype) as usize];
-        seat.read(0, &mut raw)?;
+        seat.read(at, &mut raw)?;
         Ok(if dtype == Dtype::F32 {
             raw.as_chunks::<4>()
                 .0
@@ -7097,33 +7105,37 @@ impl<B: Serve> Shell<B> {
         Ok(())
     }
 
-    fn pixel_rect(&self, p: &Prepared<'_, B>) -> Result<Option<(u64, u32, usize)>> {
-        let written = self.pixels.iter().position(|pixels| {
-            p.slots.0[pixels.plane.0 as usize].is_some()
-                && p.classes
-                    .iter()
-                    .any(|&class| pixels.classes.contains(class))
-        });
-        let Some(plane) = written else {
-            return Ok(None);
-        };
-        let rect = p.slots.0[self.pixels[plane].plane.0 as usize].expect("checked just above");
-        let row = self.handles.get(rect.buf).ok_or_else(|| Fault::Unbound {
-            what: format!(
-                "handle {}, a pixel plane's, which this fire minted no row for",
-                rect.buf
-            ),
-        })?;
-        Ok(Some((row.offset(), rect.rows, plane)))
+    /// Each pixel plane the fire writes: its byte in the span, its rows and
+    /// its index.
+    fn pixel_rects(&self, p: &Prepared<'_, B>) -> Result<Vec<(u64, u32, usize)>> {
+        let mut rects = Vec::new();
+        for (plane, pixels) in self.pixels.iter().enumerate() {
+            let Some(rect) = p.slots.0[pixels.plane.0 as usize]
+                .filter(|_| (p.classes.iter()).any(|&class| pixels.classes.contains(class)))
+            else {
+                continue;
+            };
+            let row = self.handles.get(rect.buf).ok_or_else(|| Fault::Unbound {
+                what: format!(
+                    "handle {}, a pixel plane's, which this fire minted no row for",
+                    rect.buf
+                ),
+            })?;
+            rects.push((row.offset(), rect.rows, plane));
+        }
+        Ok(rects)
     }
 
-    /// The pixel plane the fire writes and each lane's span of it. A lane's
-    /// clips start where the plane's `conv.grid` chain, replayed over the
-    /// fire's grid, puts its first clip.
-    pub fn pixel_spans(&self, p: &Prepared<'_, B>) -> Result<PixelSpans> {
-        let Some((_, rows, plane)) = self.pixel_rect(p)? else {
-            return Ok(PixelSpans::default());
-        };
+    /// The pixel planes the fire writes and each lane's span of them. A
+    /// lane's clips start where a plane's `conv.grid` chain, replayed over
+    /// the fire's grid, puts its first clip.
+    pub fn pixel_spans(&self, p: &Prepared<'_, B>) -> Result<Vec<PixelSpans>> {
+        (self.pixel_rects(p)?.into_iter())
+            .map(|(_, rows, plane)| self.plane_spans(p, rows, plane))
+            .collect()
+    }
+
+    fn plane_spans(&self, p: &Prepared<'_, B>, rows: u32, plane: usize) -> Result<PixelSpans> {
         let pixels = &self.pixels[plane];
         let table = match &pixels.chain {
             Some(chain) => {
@@ -7177,7 +7189,7 @@ impl<B: Serve> Shell<B> {
             }
             if let Some(span) = spans.get_mut(row.source as usize) {
                 *span = (
-                    first * u64::from(pixels.width) * elem(pixels.dtype),
+                    pixels.at + first * u64::from(pixels.width) * elem(pixels.dtype),
                     u32::try_from(count * u64::from(pixels.width)).unwrap_or(u32::MAX),
                 );
             }
@@ -7189,24 +7201,25 @@ impl<B: Serve> Shell<B> {
         })
     }
 
-    fn copy_pixels(&self, frame: &mut B::Frame, p: &Prepared<'_, B>) -> Result<PixelSpans> {
-        let Some((at, rows, plane)) = self.pixel_rect(p)? else {
-            return Ok(PixelSpans::default());
-        };
-        let into = &self.pixel_out[p.arm];
-        // Whole words: a plane of an odd count of bf16 values copies its
-        // last one with the half word past it (WebGPU copies 4-byte words).
-        let pixels = &self.pixels[plane];
-        let bytes =
-            (u64::from(rows) * u64::from(pixels.width) * elem(pixels.dtype)).next_multiple_of(4);
-        if bytes > into.bytes() {
-            return Err(Fault::Ceiling {
-                what: "pixel plane bytes",
-                need: bytes,
-                have: into.bytes(),
-            });
+    fn copy_pixels(&self, frame: &mut B::Frame, p: &Prepared<'_, B>) -> Result<Vec<PixelSpans>> {
+        for (at, rows, plane) in self.pixel_rects(p)? {
+            let into = &self.pixel_out[p.arm];
+            // Whole words: a plane of an odd count of bf16 values copies its
+            // last one with the half word past it (WebGPU copies 4-byte
+            // words).
+            let pixels = &self.pixels[plane];
+            let bytes = (u64::from(rows) * u64::from(pixels.width) * elem(pixels.dtype))
+                .next_multiple_of(4);
+            let end = (self.pixels.get(plane + 1)).map_or(into.bytes(), |next| next.at);
+            if pixels.at + bytes > end {
+                return Err(Fault::Ceiling {
+                    what: "pixel plane bytes",
+                    need: bytes,
+                    have: end - pixels.at,
+                });
+            }
+            frame.copy(self.span.buffer()?, at, into, pixels.at, bytes)?;
         }
-        frame.copy(self.span.buffer()?, at, into, 0, bytes)?;
         self.pixel_spans(p)
     }
 
@@ -7258,27 +7271,29 @@ impl<B: Serve> Shell<B> {
         )
     }
 
-    /// Lane `lane`'s span of the pixel plane `landed`'s fire wrote: its
+    /// Lane `lane`'s span of each pixel plane `landed`'s fire wrote: its
     /// seat, the offset, the element count, the plane's element (bf16 or
     /// f32) and its output.
     #[must_use]
-    pub fn pixels_row(
-        &self,
-        landed: &Landed,
-        lane: u32,
-    ) -> Option<(&B::Buffer, u64, u32, Dtype, &str)> {
-        let flight = self.inflight.iter().find(|f| f.seq == landed.seq)?;
-        let &(at, values) = flight.pixels.spans.get(lane as usize)?;
-        let plane = self.pixels.get(flight.pixels.plane)?;
-        (values > 0).then(|| {
-            (
-                &self.pixel_out[flight.arm],
-                at,
-                values,
-                plane.dtype,
-                plane.output.as_str(),
-            )
-        })
+    pub fn pixels_rows(&self, landed: &Landed, lane: u32) -> Vec<ReadSeat<'_, B>> {
+        let Some(flight) = self.inflight.iter().find(|f| f.seq == landed.seq) else {
+            return Vec::new();
+        };
+        (flight.pixels.iter())
+            .filter_map(|written| {
+                let &(at, values) = written.spans.get(lane as usize)?;
+                let plane = self.pixels.get(written.plane)?;
+                (values > 0).then(|| {
+                    (
+                        &self.pixel_out[flight.arm],
+                        at,
+                        values,
+                        plane.dtype,
+                        plane.output.as_str(),
+                    )
+                })
+            })
+            .collect()
     }
 
     #[must_use]
@@ -9978,7 +9993,7 @@ pub struct Enqueued<'a, B: Serve> {
 
     rows: Vec<ReadSpan>,
     launches: u32,
-    pixels: PixelSpans,
+    pixels: Vec<PixelSpans>,
 
     step: PhantomData<&'a ()>,
 }
@@ -10299,7 +10314,7 @@ pub struct Flight<B: Serve> {
     /// Read back at the landing: the arm is given back once it was.
     pub fed_check: Option<crate::settle::FedCheck>,
     pub rows: Vec<ReadSpan>,
-    pub pixels: PixelSpans,
+    pub pixels: Vec<PixelSpans>,
     pub api: B::Flight,
     /// Under a stated submit bound, the step's estimate at a ratio of 1,
     /// which its measured device time is read against once it lands
@@ -11196,6 +11211,20 @@ struct NamingMedia {
     routes: Vec<i32>,
     positions: Vec<i32>,
     grids: Vec<i32>,
+}
+
+/// Where each pixel plane of `bytes` lies in an arm's seat, one after the
+/// other (a fire may write several), and the bytes they take together.
+fn pixel_seats(bytes: impl Iterator<Item = u64>) -> (Vec<u64>, u64) {
+    let mut end = 0;
+    let at = bytes
+        .map(|bytes| {
+            let at = end;
+            end += bytes.next_multiple_of(crate::arena::ALIGN);
+            at
+        })
+        .collect();
+    (at, end)
 }
 
 /// What a load's guest plane reserves by, which a backend's shelf reserves

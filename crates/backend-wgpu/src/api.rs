@@ -286,9 +286,7 @@ fn defer_attachments(
                                 },
                             )
                             .collect();
-                        if let Some((seat, at, width, dtype, output)) =
-                            shell.pixels_row(landed, lane)
-                        {
+                        for (seat, at, width, dtype, output) in shell.pixels_rows(landed, lane) {
                             seats.push(crate::guest::run::Readout {
                                 output,
                                 seat,
