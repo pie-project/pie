@@ -443,8 +443,35 @@ impl<B: GpuApi> Run<'_, B> {
             }
             // No Slang kernel runs relative-position attention yet: refused by name, never
             // read as a plain attention over the clip.
-            Attn::RelPos { .. } | Attn::Channel { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            Attn::RelPos { .. } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+            Attn::Channel {
+                q,
+                k,
+                v,
+                grid,
+                head_dim,
+                o,
+            } => {
+                let (tq, table) = (self.tensor(*q), self.tensor(*grid));
+                let weights = self
+                    .channel_weights(table.rows.saturating_mul(tq.width), *head_dim)
+                    .ok_or_else(|| crate::kernels_slang::Error::Backend {
+                        op: "attn.channel",
+                        detail: format!(
+                            "the load reserved no room for the weights of {} clip(s) of {} \
+                             channels in groups of {head_dim}",
+                            table.rows, tq.width
+                        ),
+                    })?;
+                crate::kernels_slang::attn::channel::attention(
+                    self.ctx,
+                    [tq, self.tensor(*k), self.tensor(*v)],
+                    table,
+                    *head_dim,
+                    weights,
+                    self.tensor(*o),
+                    self.grid_base(*grid, *q),
+                )
             }
             Attn::Voxel {
                 q,
