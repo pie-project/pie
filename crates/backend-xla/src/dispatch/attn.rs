@@ -841,16 +841,11 @@ impl Run<'_> {
             },
 
             Attn::MlaPaged {
-                window: Some(_),
-                selection: None,
-                ..
-            } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),
-            Attn::MlaPaged {
                 q,
                 plan: _,
                 q_pe,
                 cache,
-                window: None,
+                window,
                 heads,
                 kv_lora_rank,
                 sm_scale,
@@ -884,7 +879,8 @@ impl Run<'_> {
                         *sm_scale,
                         self.tensor(*o),
                     )
-                };
+                }
+                .within(*window);
                 // the per-head log-sum-exp a sink rescales by, where asked
                 match lse {
                     Some(lse) => crate::lower::attn::mla::flash_lse(
