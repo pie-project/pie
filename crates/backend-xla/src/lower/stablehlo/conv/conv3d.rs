@@ -198,7 +198,7 @@ pub fn conv3d(
     parts.push(zero);
     let table = f.concat(&parts, 0)?;
 
-    let [_, kh, kw] = conv.held().map(i64::from);
+    let [_, kh, kw] = conv.k.map(i64::from);
     let [dt, dh, dw] = conv.dilation.map(i64::from);
     let [st, sh, sw] = conv.stride.map(i64::from);
     let [pt, ph, pw] = conv.pad.map(i64::from);
@@ -380,7 +380,7 @@ pub fn conv3d_boxed(
     }
     let c_in = i64::from(x.width);
     let c_out = i64::from(y.width);
-    let [kt, kh, kw] = conv.held().map(i64::from);
+    let [kt, kh, kw] = conv.k.map(i64::from);
     let [dt, dh, dw] = conv.dilation;
     let (groups, read) = if conv.depthwise { (c_in, 1) } else { (1, c_in) };
     let wv = w.val;
