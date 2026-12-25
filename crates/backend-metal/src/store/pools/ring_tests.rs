@@ -182,7 +182,8 @@ fn the_ring_publishes_the_triggering_table_last() {
 fn a_damaged_expert_is_refused_where_a_slot_is_first_filled_from_it() {
     use checkpoint::file::emit::{self, Object};
     use checkpoint::file::serve::{Artifact, FirstReads};
-    const EXPERT: u64 = 4096;
+    // (a digest covers 1 MiB: each expert a block of its own)
+    const EXPERT: u64 = 1 << 20;
     let device = Context::bind().expect("Metal");
     let path = std::env::temp_dir().join(format!("pie-damaged-expert-{}.zt", std::process::id()));
     let bytes: Vec<u8> = (0..3 * EXPERT).map(|at| (at % 251) as u8).collect();
