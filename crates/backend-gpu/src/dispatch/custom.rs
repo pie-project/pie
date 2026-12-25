@@ -539,7 +539,7 @@ impl<B: GpuApi> Run<'_, B> {
     }
 
     fn conv(&mut self, op: &poem_ir::Conv) -> Result<(), crate::kernels_slang::Error> {
-        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule};
+        use crate::kernels_slang::conv::{conv3d, group_norm, resample, rule, windows};
         use poem_ir::Conv;
         let ctx = self.ctx;
         match op {
@@ -949,13 +949,54 @@ impl<B: GpuApi> Run<'_, B> {
                     self.grid_base(*tgrid, *y),
                 )
             }
-            Conv::CacheStore { .. }
-            | Conv::MaxDown { .. }
-            | Conv::ResizeBilinear { .. }
-            | Conv::Windows { .. }
-            | Conv::Unwindows { .. } => {
+            Conv::CacheStore { .. } | Conv::MaxDown { .. } | Conv::ResizeBilinear { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
+            Conv::Windows {
+                x,
+                grid,
+                tiling,
+                y,
+                indptr,
+            } => {
+                self.whole_windows(op.name(), *grid, *y)?;
+                windows::windows(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    tiling.size,
+                    self.tensor(*y),
+                    self.tensor(*indptr),
+                    self.grid_base(*grid, *x),
+                )
+            }
+            Conv::Unwindows { x, grid, tiling, y } => {
+                self.whole_windows(op.name(), *grid, *x)?;
+                windows::unwindows(
+                    ctx,
+                    self.tensor(*x),
+                    self.tensor(*grid),
+                    tiling.size,
+                    self.tensor(*y),
+                    self.grid_base(*grid, *y),
+                )
+            }
+        }
+    }
+}
+
+impl<B: GpuApi> Run<'_, B> {
+    /// Window-major `rows` start at the first clip's: a cut of them is no
+    /// window of a fire-wide grid's.
+    fn whole_windows(
+        &self,
+        op: &'static str,
+        grid: poem_ir::ValueId,
+        rows: poem_ir::ValueId,
+    ) -> Result<(), crate::kernels_slang::Error> {
+        match self.grid_base(grid, rows) {
+            0 => Ok(()),
+            _ => Err(crate::kernels_slang::Error::Unsupported { op }),
         }
     }
 }
