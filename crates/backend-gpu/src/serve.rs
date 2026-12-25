@@ -10185,12 +10185,15 @@ fn readout_seat(
     });
     // A fire lays each kind's rows after the other's: the widest readout
     // plane's readouts, the widest row plane's every row its lanes carry
-    // (the fire's tokens), the widest voxel plane's voxels.
+    // (the fire's tokens), the widest voxel plane's voxels, each row of a
+    // plane of several layers (a text encoder's hidden layers) once a layer.
     let widest = |kind: fn(&ReadoutPlane) -> bool, rows: u64| {
         planes
             .iter()
             .filter(|plane| plane.hosts() && kind(plane))
-            .map(|plane| rows * u64::from(plane.width) * elem(plane.dtype))
+            .map(|plane| {
+                rows * u64::from(plane.width) * elem(plane.dtype) * plane.values.len() as u64
+            })
             .max()
             .unwrap_or(0)
     };
@@ -13005,8 +13008,41 @@ mod held_tables {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadSpan, SpanCopy, span_copies};
+    use super::{Kind, ReadSpan, ReadoutPlane, SpanCopy, readout_seat, span_copies};
     use poem_ir::Dtype;
+
+    /// An arm's readout seat holds a fire's every kind of row beside the
+    /// others, each row of a plane of several layers once a layer: the
+    /// readout plane at the readouts ceiling, the row plane (three hidden
+    /// layers) at the fire's tokens, as the fire's spans count them.
+    #[test]
+    fn a_readout_seat_holds_each_kind_and_each_layer() {
+        let plane = |seam: Kind, layers: u32, width: u32| ReadoutPlane {
+            values: (0..layers).map(poem_ir::ValueId).collect(),
+            output: String::new(),
+            seam,
+            classes: poem_ir::ClassSet::default(),
+            width,
+            dtype: Dtype::Bf16,
+            voxels: false,
+            captured: None,
+        };
+        let budget = poem_compiler::Budget {
+            max_lanes: 4,
+            max_tokens: 64,
+            buckets: vec![16, 64],
+            max_adapters: 0,
+            readouts_per_lane: 4,
+            lane_readouts: 0,
+        };
+        let planes = [plane(Kind::Readout, 1, 32), plane(Kind::Rows, 3, 8)];
+        let readouts = poem_compiler::arena::readouts_ceiling(&budget);
+        assert_eq!(readouts, 16);
+        assert_eq!(
+            readout_seat(&planes, &budget, 0, None),
+            16 * 32 * 2 + 64 * 8 * 2 * 3
+        );
+    }
 
     const SENTINEL: u8 = 0xAA;
     const ROW_BYTES: u64 = 16;
