@@ -9,6 +9,10 @@
 
 #if defined(PIE_RMS)
 
+#ifndef PIE_NORM_FOLD
+#define PIE_NORM_FOLD 32768
+#endif
+
 // RMS norm over a row's `axis_size`-wide runs, one workgroup a run:
 // `y = gain * x / rms(x) * (plus_one ? 1 + w : w)`, the weight read every
 // `w_stride` (1: a bank as wide as the run; 0: one scalar). Grouped, each run
@@ -29,6 +33,8 @@ struct Params {
     int axis_size;
     // The runs a row holds.
     uint groups;
+    // The runs the fire's rows hold: the workgroups past them idle.
+    uint runs;
     // The window's first row in the bound rows (the fire's whole, bound
     // once whatever window a fire cuts): the fire's data.
     uint first;
@@ -50,6 +56,8 @@ struct Params {
     float gain;
     // The runs a row holds; grouped, each reads its own slice of the bank.
     uint groups;
+    // The runs the fire's rows hold: the workgroups past them idle.
+    uint runs;
     // The window's first row in the bound rows (the fire's whole, bound
     // once whatever window a fire cuts): the fire's data.
     uint first;
@@ -65,10 +73,15 @@ float gain_at(uint i, uint plane) {
 [shader("compute")]
 [numthreads(PIE_GROUP_X, 1, 1)]
 void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
+    // A run past `PIE_NORM_FOLD` workgroups rides y (the host's `grid`).
+    uint run = group.x + group.y * uint(PIE_NORM_FOLD);
+    if (run >= params.runs) {
+        return;
+    }
     uint axis_size = uint(max(params.axis_size, 0));
-    uint base = (PIE_FIRE(first) * max(params.groups, 1u) + group.x) * axis_size;
+    uint base = (PIE_FIRE(first) * max(params.groups, 1u) + run) * axis_size;
 #ifdef PIE_GROUPED
-    uint plane = (group.x % max(params.groups, 1u)) * axis_size * params.w_stride;
+    uint plane = (run % max(params.groups, 1u)) * axis_size * params.w_stride;
 #else
     uint plane = 0u;
 #endif

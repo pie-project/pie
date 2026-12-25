@@ -28,7 +28,17 @@ fn first(window: RowSpan) -> u32 {
     window.row0
 }
 
-fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<Grid, Error> {
+/// Workgroups an RMS norm's x axis carries before its runs ride y
+/// (`PIE_NORM_FOLD` in `elemwise/norm.slang`), under the 65535 a dimension
+/// may launch.
+const FOLD: u32 = 32_768;
+
+/// The grid of an RMS norm's runs, one workgroup a run (`width / axis` of
+/// each of `rows`), and the runs: along x where they fit one dimension
+/// (65535, the most wgpu and many Vulkan drivers launch), else rows of
+/// [`FOLD`] over y, the kernel reading its run as `x + y * FOLD` and the
+/// runs past the last idle.
+fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<(Grid, u32), Error> {
     nonzero(op, "width", width)?;
     nonzero(op, "rows", rows)?;
     nonzero(op, "the normed axis", axis)?;
@@ -47,10 +57,14 @@ fn grid(op: &'static str, width: u32, axis: u32, rows: u32) -> Result<Grid, Erro
     let groups = (width / axis)
         .checked_mul(rows)
         .ok_or_else(|| refuse(op, format!("{rows} rows of {width} will not launch")))?;
-    let lanes = groups
+    let along = if groups <= 65_535 { groups } else { FOLD };
+    let lanes = along
         .checked_mul(GROUP)
         .ok_or_else(|| refuse(op, format!("{groups} workgroups will not launch")))?;
-    Ok(Grid::of([lanes, 1, 1], [GROUP, 1, 1]))
+    Ok((
+        Grid::of([lanes, groups.div_ceil(along), 1], [GROUP, 1, 1]),
+        groups,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -68,8 +82,9 @@ fn rms(
     const OP: &str = "elemwise.rmsnorm";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_bf16" });
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, axis, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, axis, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             weight.arg(),
@@ -80,6 +95,7 @@ fn rms(
             u32::from(plus_one).arg(),
             1.0f32.arg(),
             (x.width / axis).arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )
@@ -170,8 +186,9 @@ pub fn rmsnorm_grouped_plus_one(
     }
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_grouped_bf16" });
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, axis, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, axis, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             weight.arg(),
@@ -182,6 +199,7 @@ pub fn rmsnorm_grouped_plus_one(
             1u32.arg(),
             1.0f32.arg(),
             stated(OP, groups)?.arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )
@@ -199,14 +217,16 @@ pub fn rmsnorm_no_scale(
     const OP: &str = "elemwise.rmsnorm";
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "elemwise_norm_rms_unscaled_bf16" });
     let rows = window.held(OP, x)?;
+    let (grid, runs) = grid(OP, x.width, head_dim, rows)?;
     ctx.fire(
-        Fire::at(NORM, entry).apply(grid(OP, x.width, head_dim, rows)?),
+        Fire::at(NORM, entry).apply(grid),
         &[
             x.arg(),
             y.arg_mut(),
             eps.arg(),
             stated(OP, head_dim)?.arg(),
             (x.width / head_dim).arg(),
+            runs.arg(),
             first(window).arg(),
         ],
     )

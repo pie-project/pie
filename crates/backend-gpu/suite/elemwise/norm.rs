@@ -300,3 +300,49 @@ fn a_windowed_norm_lands_from_its_first_row() {
         "windowed layernorm no scale",
     );
 }
+
+/// A per-head RMS norm of more runs than one dimension launches (4,095
+/// rows of 32 heads: 131,040 workgroups, a text encoder's queries at a top
+/// of 4,096): its runs ride y, each normed as the reference, and the
+/// workgroups past the last write nothing.
+#[test]
+fn a_per_head_norm_past_one_dimension_of_workgroups_answers_the_reference() {
+    let Some(mut gpu) = Gpu::open() else {
+        eprintln!("not asked: no device");
+        return;
+    };
+    use backend_gpu::kernels_slang::elemwise::norm as slang;
+    use backend_gpu::kernels_slang::ssm::RowSpan;
+    let (rows, head, heads, eps) = (4095usize, 4usize, 32usize, 1e-6f32);
+    let width = head * heads;
+    let n = rows * width;
+    let (x, xv) = gpu.up(&noise(47, n));
+    let (hw, hwv) = gpu.up(&noise(53, head));
+    let st = |buf: u32, rows: usize, width: usize| {
+        Tensor::new(buf, rows as u32, width as u32, Dtype::Bf16)
+    };
+    let xs = st(x, rows, width);
+    // One row past the output's rows, kept zero: no idle workgroup writes.
+    let y = gpu.zeros(n + width);
+    gpu.run(|s| {
+        slang::rmsnorm_per_head(
+            s,
+            xs,
+            st(hw, 1, head),
+            head as u32,
+            eps,
+            st(y, rows, width),
+            RowSpan::whole(xs),
+        )
+    });
+    let got = gpu.down(y, n + width);
+    close(
+        &got[..n],
+        &reference(&xv, width, head, eps, |c| f64::from(hwv[c % head])),
+        "rmsnorm per head, 131040 runs",
+    );
+    assert!(
+        got[n..].iter().all(|&v| v == 0.0),
+        "the workgroups past the last run write nothing"
+    );
+}
