@@ -6,7 +6,9 @@
 //! lands; nothing is reserved while serving. A pass larger than the whole
 //! ring is refused by name; one that does not fit beside the passes still
 //! in flight waits for one of them to land (each was submitted, so each
-//! lands).
+//! lands), but a pass recorded beside passes of its own frame, not yet
+//! submitted, takes its berth without waiting ([`Ring::try_take`]): where
+//! there is no room, its frame goes first.
 
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -60,9 +62,24 @@ impl<T> Ring<T> {
         self.taken.lock().expect("ring lock poisoned").len()
     }
 
-    /// A berth of `bytes`: refused by name past the ring, and, where the
-    /// passes in flight leave no room for it, taken once enough of them land.
-    pub fn take(self: &Arc<Self>, bytes: u64) -> Result<Berth<T>> {
+    /// A berth of `bytes` where the ring has room for it now, else `None`:
+    /// refused by name past the ring. A pass recorded beside passes of its
+    /// own frame, which land only once that frame is submitted, takes its
+    /// berth so, never waiting on them.
+    pub fn try_take(self: &Arc<Self>, bytes: u64) -> Result<Option<Berth<T>>> {
+        let want = self.wanted(bytes)?;
+        let mut taken = self.taken.lock().expect("ring lock poisoned");
+        Ok(room(&taken, want, self.bytes).map(|(index, at)| {
+            taken.insert(index, (at, want));
+            Berth {
+                ring: Arc::clone(self),
+                at,
+                bytes: want,
+            }
+        }))
+    }
+
+    fn wanted(&self, bytes: u64) -> Result<u64> {
         let want = berth_bytes(bytes);
         if want > self.bytes {
             return Err(Fault::Ceiling {
@@ -71,6 +88,13 @@ impl<T> Ring<T> {
                 have: self.bytes,
             });
         }
+        Ok(want)
+    }
+
+    /// A berth of `bytes`: refused by name past the ring, and, where the
+    /// passes in flight leave no room for it, taken once enough of them land.
+    pub fn take(self: &Arc<Self>, bytes: u64) -> Result<Berth<T>> {
+        let want = self.wanted(bytes)?;
         let mut taken = self.taken.lock().expect("ring lock poisoned");
         loop {
             if let Some((index, at)) = room(&taken, want, self.bytes) {

@@ -1381,16 +1381,13 @@ impl Plane {
         let instances = &self.instances;
         let tally = &self.tally;
         let mut departs: Vec<(InstanceId, crate::device::Pending)> = Vec::new();
-        let record = |pass: DeferredPass<'_>, frame: Option<crate::device::ctx::Frame>| {
-            let DeferredPass {
-                instance,
-                lanes,
-                seats,
-            } = pass;
+        let record = |pass: &DeferredPass<'_>, frame: Option<crate::device::ctx::Frame>| {
+            let (instance, lanes, seats) = (pass.instance, pass.lanes.clone(), pass.seats.clone());
             let Some(seat) = instances.get(&instance) else {
                 return Recording {
                     frame,
                     pass: Err(format!("instance {instance} is closed")),
+                    full: false,
                 };
             };
             let mut half = seat.half.lock().expect("half lock poisoned");
@@ -1415,12 +1412,14 @@ impl Plane {
                     return Recording {
                         frame,
                         pass: Err(backend_gpu::program::unread(instance, &output, lane).to_string()),
+                        full: false,
                     };
                 }
                 Err(fault) => {
                     return Recording {
                         frame,
                         pass: Err(fault.to_string()),
+                        full: false,
                     };
                 }
             }
@@ -1430,13 +1429,26 @@ impl Plane {
                     frame,
                     backend_gpu::program::read_at_fire(seat.geometry, seat.device),
                 );
+            let was_poisoned = inst.poisoned;
             let outcome = eta_exec::step_with(inst, plan, &inputs, &mut runner, Stage::Epilogue);
             let crate::guest::run::Deferral {
                 frame,
                 pass,
                 landings,
+                full,
                 ..
             } = runner.take_deferral().unwrap_or_default();
+            if full {
+                // It recorded nothing and changed nothing of its instance
+                // but the poison its refusal set (a poisoned instance runs
+                // no pass, so it had none before): it is recorded again.
+                inst.poisoned = was_poisoned;
+                return Recording {
+                    frame,
+                    pass: Ok(None),
+                    full,
+                };
+            }
             if inst.poisoned {
                 poisoned.store(true, Ordering::Release);
             }
@@ -1451,7 +1463,11 @@ impl Plane {
                     )
                 })
             });
-            Recording { frame, pass }
+            Recording {
+                frame,
+                pass,
+                full: false,
+            }
         };
         backend_gpu::guest::defer::fire_deferred::<crate::device::Api, _, _>(
             passes,
