@@ -41,6 +41,7 @@ mod flux_s_blocks_leave_its_text_rows_unturned;
 mod hunyuan_video_s_guidance_is_its_release_s_bf16_product;
 mod hunyuan_video_s_single_blocks_leave_its_text_rows_unturned;
 mod moondream2_s_place_rows_read_what_they_carry;
+mod phases_interleave_into_frames_every_value_moved_whole;
 mod qwen35_micro;
 mod schedule;
 mod sd35_s_clip_l_reads_out_its_rows_projected;
