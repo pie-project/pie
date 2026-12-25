@@ -42,6 +42,7 @@ use inferlet::model::InputAxis;
 use compat::formats::latent as template;
 
 mod audio;
+mod compose;
 mod reference;
 mod restore;
 mod sampler;

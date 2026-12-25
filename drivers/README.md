@@ -48,7 +48,8 @@ async fn serve(
   for a one-step restorer, a super-resolution model, its one picture drawn
   larger, at a `size` of the picture's sides times a factor the model
   states, its prompt not read),
-  `/v1/audio/generations` for one whose latent decodes to audio, and
+  `/v1/audio/generations` for one whose latent decodes to audio (`lyrics`
+  where it sings them), and
   `/v1/videos/generations` for one whose latent is a clip
 - `florence`: Florence-2 tasks over the chat API
 - `seq2seq`: a text encoder-decoder (T5, BART) over the chat and completions APIs
@@ -151,6 +152,7 @@ template of its own.
 
 | Model | | |
 |---|---|---|
+| `ace_music(size=v1_flash)` | `driver = "latent.wasm"` (at `/v1/audio/generations`) | `prompt` is the style and `lyrics` the words, with `[Verse]` tags; none, or tags alone, make an instrumental; `seconds` at most 600, or none for the length the song's own plan gives it, and a sequence holds the whole song (`max_context = 20480` for the longest); `decoder_dtype=f16` is the release's own decoder (CUDA), nearer its sound than the bf16 every backend runs; no score, cover or voice is read. [ACE Music Community License](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE): offering it to others as a music service, or past 500,000 USD of revenue a year, takes a licence of its makers, a product shows "ACE Music" with a link to `https://acemusic.ai`, and its songs train no other model |
 | `bart` | `driver = "seq2seq.wasm"` | |
 | `bert(size=all_minilm_l6_v2)` | `driver = "embed.wasm"` | |
 | `bert(size=all_mpnet_base_v2)` | `driver = "embed.wasm"` | Serves 512 tokens; its library cuts a text at 384, past which its makers did not train it. |
