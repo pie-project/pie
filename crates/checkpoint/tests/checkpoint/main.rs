@@ -16,6 +16,7 @@ mod a_sum_keeps_its_axes_and_scales_through_them;
 mod a_torch_voice_beside_a_release_reads_as_its_own;
 mod a_view_of_a_view_windows_the_buffer_beneath;
 mod a_widened_bank_holds_one_tensor_at_a_time;
+mod an_encode_by_ranges_lands_what_a_whole_one_lands;
 mod an_fp8_plane_beside_e8m0_exponents_reads_under_them;
 mod groups;
 mod memory_mount;

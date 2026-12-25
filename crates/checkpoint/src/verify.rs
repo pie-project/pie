@@ -771,6 +771,39 @@ pub fn view_of(plan: &crate::plan::LoadPlan) -> PlanView<'_> {
         .collect();
 
     let buf_bytes: HashMap<u32, u64> = buffers.iter().map(|b| (b.id, b.bytes)).collect();
+    let windows: HashMap<u32, (u32, &crate::plan::DestExtent)> = (plan.instrs.iter())
+        .filter_map(|instr| match instr {
+            StorageInstr::CreateView {
+                input,
+                output,
+                view,
+                ..
+            } => Some((output.0, (input.0, view))),
+            _ => None,
+        })
+        .collect();
+    // The bytes a write of all of `buffer` covers, in the buffer that holds
+    // them: its own, or those a view windows.
+    let written = |buffer: u32| {
+        let Some((mut root, view)) = windows.get(&buffer).copied() else {
+            return (buffer, 0, buf_bytes.get(&buffer).copied().unwrap_or(0));
+        };
+        let mut start = view.offset.saturating_add(view.stride.base_offset);
+        for _ in 0..MAX_VIEW_HOPS {
+            let Some((input, view)) = windows.get(&root) else {
+                break;
+            };
+            start = start
+                .saturating_add(view.offset)
+                .saturating_add(view.stride.base_offset);
+            root = *input;
+        }
+        (
+            root,
+            start,
+            start.saturating_add(extent_bytes(&view.stride)),
+        )
+    };
     let mut persistent_windows: Vec<(u64, u64, u32)> = buffers
         .iter()
         .filter_map(|b| {
@@ -869,8 +902,8 @@ pub fn view_of(plan: &crate::plan::LoadPlan) -> PlanView<'_> {
                 }
                 for out_buf in outputs {
                     if dest.as_ref().is_none_or(|d| d.buffer != *out_buf) {
-                        let len = buf_bytes.get(&out_buf.0).copied().unwrap_or(0);
-                        writes.push(WriteView::new(id.0, step, out_buf.0, 0, len));
+                        let (root, start, end) = written(out_buf.0);
+                        writes.push(WriteView::new(id.0, step, root, start, end));
                     }
                 }
                 tile_maps.push(TileMapView {
