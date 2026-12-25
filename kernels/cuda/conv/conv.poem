@@ -47,10 +47,10 @@ def _upsample(call, dev):
         return None
     if call.cols("y") != c or call.dtype("y") != call.dtype("x"):
         return None
+    if o_rows > 2147483647 // c:
+        return None
     total = o_rows * c
     blocks = (total + 255) // 256
-    if blocks > 2147483647:
-        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::upsample_nearest<{}>".format(t),
@@ -260,10 +260,10 @@ def _avg_down(call, dev):
         return None
     if call.dtype("y") != call.dtype("x"):
         return None
+    if o_rows > 2147483647 // c_out:
+        return None
     total = o_rows * c_out
     blocks = (total + 255) // 256
-    if blocks > 2147483647:
-        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::avg_down<{}>".format(t),
@@ -311,10 +311,10 @@ def _resize_bilinear(call, dev):
     o_rows = call.rows("y")
     if c <= 0 or o_rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
         return None
+    if o_rows > 2147483647 // c:
+        return None
     total = o_rows * c
     blocks = (total + 255) // 256
-    if blocks > 2147483647:
-        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::resize_bilinear<{}>".format(t),
@@ -364,10 +364,10 @@ def _max_down(call, dev):
     o_rows = call.rows("y")
     if c <= 0 or o_rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
         return None
+    if o_rows > 2147483647 // c:
+        return None
     total = o_rows * c
     blocks = (total + 255) // 256
-    if blocks > 2147483647:
-        return None
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::max_down<{}>".format(t),
@@ -428,9 +428,9 @@ def _windows(call, dev):
         return None
     if call.dtype("indptr") != dtype.i32 or call.cols("indptr") != 1:
         return None
-    total = rows * c
-    if (total + 255) // 256 > 2147483647:
+    if rows > 2147483647 // c:
         return None
+    total = rows * c
     return plan(passes = [
         launch(
             source = "resample.cu",
@@ -475,9 +475,9 @@ def _unwindows(call, dev):
     rows = call.rows("y")
     if c <= 0 or rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
         return None
-    total = rows * c
-    if (total + 255) // 256 > 2147483647:
+    if rows > 2147483647 // c:
         return None
+    total = rows * c
     return launch(
         source = "resample.cu",
         entry = "::pie::conv::unwindows<{}>".format(t),
@@ -632,10 +632,10 @@ def _cache_store(call, dev):
         return None
     if call.dtype("cache_in") != dtype.bf16 or call.cols("x") != c:
         return None
+    if cache_rows > 2147483647 // c:
+        return None
     total = cache_rows * c
     blocks = (total + 255) // 256
-    if blocks > 2147483647:
-        return None
     return launch(
         source = "cache.cu",
         entry = "pie_cache_store",
@@ -751,9 +751,9 @@ def _conv3d(call, dev):
         dw,
     ]
     if depthwise:
-        blocks = (rows_out * c_out + 255) // 256
-        if blocks > 2147483647:
+        if rows_out > 2147483647 // c_out:
             return None
+        blocks = (rows_out * c_out + 255) // 256
         return launch(
             source = "conv3d.cu",
             entry = "pie_conv3d_depthwise_f16" if half else "pie_conv3d_depthwise",

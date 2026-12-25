@@ -7,19 +7,19 @@
 // record, and rows of the fire it does not fold into its buffer slots. The
 // grid's z is the layer: `jobs` opens with `layers` entries of
 // `LAYER_INTS` ints, a layer's geometry (its keys' and values' origins, its
-// slot unit and its keys' row words, the pieces and words its ring's keys and
-// values lie at, its ring rows, its values' row words), then the jobs' count and four ints a job, which
-// every layer moves alike: the source slot (units of the layer's
-// `page_stride` words from its origins) and its row there; the destination,
-// a slot unit (`>= 0`) or the ring of lane `-1 - dst` (its record's piece
-// at its unit `lanes[(6 + pieces) lane + 6 + piece]`, units of
-// `slot_stride` words into the pool), and its row there: a slot's row, or
-// the ring's row `r` itself, which lands at place `r % ring_rows` unless it
-// lies `ring_rows` or more below the lane's folded index after the fire
-// (`lanes[(6 + pieces) lane + 3]`), so a layer of a narrower ring than the
-// jobs were laid for drops the rows past it. A job moves one row's keys and
-// values, a u32 word a lane. No two jobs of a fire land on one destination
-// row, and none reads a row another writes.
+// slot unit and its keys' row words, the pieces and words its ring's keys
+// and values lie at, its ring rows, its values' row words), then the jobs'
+// count and four ints a job, which every layer moves alike: the source slot
+// (units of the layer's `page_stride` words from its origins) and its row
+// there; the destination, a slot unit (`>= 0`) or the ring of lane `-1 -
+// dst` (its record's piece at its unit `lanes[(6 + pieces) lane + 6 +
+// piece]`, units of `slot_stride` words into the pool), and its row there: a
+// slot's row, or the ring's row `r` itself, which lands at place `r %
+// ring_rows` unless it lies `ring_rows` or more below the lane's folded
+// index after the fire (`lanes[(6 + pieces) lane + 3]`), so a layer of a
+// narrower ring than the jobs were laid for drops the rows past it. A job
+// moves one row's keys and values, a u32 word a lane. No two jobs of a fire
+// land on one destination row, and none reads a row another writes.
 
 [[vk::binding(0)]] StructuredBuffer<int> jobs;
 [[vk::binding(1)]] StructuredBuffer<int> lanes;
