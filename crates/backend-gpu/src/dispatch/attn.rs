@@ -762,6 +762,7 @@ impl<B: GpuApi> Run<'_, B> {
                             poem_ir::BoundAttr::F32(*sm_scale),
                             poem_ir::BoundAttr::Bool(self_kv),
                             poem_ir::BoundAttr::Bool(false),
+                            poem_ir::BoundAttr::U32(self.uncut(*q).rows),
                         ],
                     )? {
                         return Ok(());
