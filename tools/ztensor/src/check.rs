@@ -354,6 +354,16 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
     checked
 }
 
+/// What `trace`, `platform`'s, asks that no kernel of that engine runs, where
+/// a shared crate states the engine's: Metal's. `None` says nothing of the rest.
+pub(crate) fn lacks_a_kernel(platform: Platform, trace: poem_ir::Trace) -> Option<String> {
+    let why = match platform {
+        Platform::Metal => poem_exec::metal::admit(&poem_exec::metal::a16(trace)).err()?,
+        _ => return None,
+    };
+    Some(format!("this model asks for what no kernel runs: {why}"))
+}
+
 /// `served` as `platform`'s engine would load it: ready, or refused by what
 /// that load refuses before it reads a weight.
 fn admitted(
@@ -372,19 +382,15 @@ fn admitted(
         Ok(trace) => trace,
         Err(why) => return unsupported(ready, &why.0),
     };
+    if let Some(why) = lacks_a_kernel(platform, trace) {
+        return unsupported(ready, &why);
+    }
     let unchecked = match platform {
         Platform::Metal => {
-            if let Err(why) = poem_exec::metal::admit(&poem_exec::metal::a16(trace)) {
-                return unsupported(
-                    ready,
-                    &format!("this model asks for what no kernel runs: {why}"),
-                );
-            }
             "whether it fits in memory, the kernels attention reads its KV cache by, and what \
              only reading the weights tells"
         }
         _ => {
-            drop(trace);
             "whether it fits in memory, and whether this engine has a kernel for every op at \
              these weights"
         }

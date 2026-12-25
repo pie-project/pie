@@ -1420,7 +1420,9 @@ const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vul
 /// the artifact at `artifact`, a program's target imported to `deployment`,
 /// does not serve on as that target, with why: on it the program `arch`
 /// serving it as stored (`Deployment::of_canonical`) builds no load
-/// contract, or the artifact lacks a plane the contract reads.
+/// contract, the artifact lacks a plane the contract reads, or the engine
+/// has no kernel for an op at these weights, where that is told without it
+/// ([`crate::check::lacks_a_kernel`]).
 fn refusals(
     deployment: &str,
     arch: &runtime::arch::Arch,
@@ -1457,11 +1459,9 @@ fn refusals(
             )
         })
         .and_then(|stored| {
-            stored
+            let contract = stored
                 .contract(&src, platform)
-                .map_err(|why| format!("its weights do not lay out there ({why})"))
-        })
-        .and_then(|contract| {
+                .map_err(|why| format!("its weights do not lay out there ({why})"))?;
             checkpoint::plan::compile(&metadata, &contract, decode_target())
                 .map(|_| ())
                 .map_err(|why| {
@@ -1469,7 +1469,9 @@ fn refusals(
                         "a weight is stored in a form that platform reads only converted, \
                          and its load converts no such weight ({why})"
                     )
-                })
+                })?;
+            let trace = stored.try_trace(platform).map_err(|why| why.0)?;
+            crate::check::lacks_a_kernel(platform, trace).map_or(Ok(()), Err)
         });
         if let Err(why) = lands {
             refused.push((platform, why));
@@ -3324,37 +3326,36 @@ def model():
 
     /// An artifact that loads on some platform but not on every one is
     /// kept, each other platform warned of; one asked for a platform it
-    /// does not load on is refused and removed. A table held as e4m3 codes
-    /// under one scale is gathered as stored on CUDA, and on Metal only
-    /// once decoded, which no import does.
+    /// does not load on is refused and removed. A dense NVFP4 projection is
+    /// multiplied as stored on CUDA and lands in bf16 on Vulkan; Metal reads
+    /// NVFP4 as stored, and has no kernel for a dense product of it.
     #[test]
     fn an_artifact_kept_loads_on_some_platform_and_on_the_one_named() {
         let _served = SERVED
             .lock()
             .expect("another import test failed while serving its program");
         let home = tempfile::tempdir().expect("home");
-        let entry = home.path().join("tiny_e4m3.poem");
+        tiny_lm(home.path());
+        let entry = home.path().join("tiny_nvfp4.poem");
         std::fs::write(
             &entry,
             r#"
+load("./lib/checkpoints.poem", "read_weight", "told")
+
 def forward(s, inputs):
-    output("logits", s.head(s.embed(inputs.tokens())))
+    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
+
+def read(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.proj, "proj.weight", quantized = "read")
+    read_weight(b, s.head, "head.weight")
 
 def checkpoints(b, s):
-    shards = ["embed.0.weight", "embed.1.weight"]
-    if not b.reads_weights:
-        b.reads_leaf(s.embed, shards, yields = dtype.e4m3tensor)
-    else:
-        codes = grouped(s.embed)
-        b.extend([
-            tensor(s.embed.name, concat(0, [src(n).transmute([32, 64], codes) for n in shards]), codes, shape = [64, 64]),
-            tensor(scales_name(s.embed.name), src("embed.weight_scale"), raw(dtype.f32), shape = [1], scaling = s.embed),
-        ])
-    b.read(s.head, "head.weight")
+    return [checkpoint("hf", told = told, recognizes = lambda ckpt: has("proj.weight"), extra = read)]
 
 def model():
     return program(
-    struct(embed = embed(64, 64), head = linear(64, 64), layers = [1]),
+    struct(embed = embed(64, 64), proj = linear(64, 64, group = "proj"), head = linear(64, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
 )
@@ -3363,10 +3364,10 @@ def model():
         .expect("entry");
         let snapshot = home.path().join("snapshot");
         std::fs::create_dir_all(&snapshot).expect("snapshot");
-        let header = r#"{"embed.0.weight":{"dtype":"F8_E4M3","shape":[32,64],"data_offsets":[0,2048]},"embed.1.weight":{"dtype":"F8_E4M3","shape":[32,64],"data_offsets":[2048,4096]},"embed.weight_scale":{"dtype":"F32","shape":[1],"data_offsets":[4096,4100]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[4100,12292]}}"#;
+        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8192,16384]},"proj.weight_scale_2":{"dtype":"F32","shape":[],"data_offsets":[16384,16388]},"proj.input_scale":{"dtype":"F32","shape":[],"data_offsets":[16388,16392]},"proj.weight":{"dtype":"U8","shape":[64,32],"data_offsets":[16392,18440]},"proj.weight_scale":{"dtype":"F8_E4M3","shape":[64,4],"data_offsets":[18440,18696]}}"#;
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(header.as_bytes());
-        file.extend(std::iter::repeat_n(0u8, 12292));
+        file.extend(std::iter::repeat_n(0u8, 18696));
         std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
         let import = |out: &Path, platform| {
             run(
@@ -3393,7 +3394,8 @@ def model():
         assert!(kept.is_file(), "an artifact CUDA loads is kept");
         let last = said.lines().last().unwrap_or_default();
         assert!(
-            last.contains("does not load on Metal: a weight is stored in a form")
+            last.contains("does not load on Metal: ")
+                && last.contains("`linear.matmul`")
                 && last.ends_with("It loads on Cuda, Vulkan."),
             "the platform it does not load on is said last: {said}"
         );
