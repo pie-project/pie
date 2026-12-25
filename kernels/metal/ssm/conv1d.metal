@@ -15,6 +15,12 @@ inline float causal_conv1d_silu(float z) {
   return z / (1.0f + metal::exp(-z));
 }
 
+// A conv's `epilogue` (`conv_epilogue`): 0 its SiLU, 1 a short conv's input
+// `x` added back, 2 the conv alone.
+inline float causal_conv1d_out(float acc, float x, int epilogue) {
+  return epilogue == 0 ? causal_conv1d_silu(acc) : epilogue == 1 ? acc + x : acc;
+}
+
 template <typename T>
 [[kernel]] void causal_conv1d(
     const device T* x              [[buffer(0)]],
@@ -315,6 +321,7 @@ template <typename T>
     const device int* snaps        [[buffer(13)]],
     const constant int& snap_lane0 [[buffer(14)]],
     const device ulong* map        [[buffer(15)]],
+    const constant int& epilogue   [[buffer(16)]],
     uint2 pos [[thread_position_in_grid]]) {
   const int c = int(pos.x);
   const int r = int(pos.y);
@@ -355,7 +362,8 @@ template <typename T>
           : float(x[size_t(begin + src) * chans + col]);
       acc += tap * float(weight[tap0 + size_t(k)]);
     }
-    y[size_t(begin + t) * chans + col] = T(causal_conv1d_silu(acc));
+    y[size_t(begin + t) * chans + col] =
+        T(causal_conv1d_out(acc, float(x[size_t(begin + t) * chans + col]), epilogue));
   }
 
   // A lane that snapshots folds its own rows, none replayed.
@@ -403,7 +411,7 @@ template <typename T>
       const device itype*, const device float*, device float*,          \
       device itype*, const constant int&, const constant int&,          \
       const constant int&, const device int*, const constant int&,      \
-      const device ulong*, uint2);
+      const device ulong*, const constant int&, uint2);
 
 instantiate_causal_conv1d_committed(bfloat16, bfloat)
 
@@ -466,6 +474,7 @@ template <typename T>
     // scan reads its own row alone): only the own rows' outputs are made.
     const constant int& own_only   [[buffer(23)]],
     const device int* ext_replay   [[buffer(24)]],
+    const constant int& epilogue   [[buffer(25)]],
     uint3 pos [[thread_position_in_grid]],
     uint3 at [[thread_position_in_threadgroup]],
     uint3 shape [[threads_per_threadgroup]]) {
@@ -553,8 +562,11 @@ template <typename T>
         acc.z += in.z * w[k].z;
         acc.w += in.w * w[k].w;
       }
-      const vec<T, 4> out(T(causal_conv1d_silu(acc.x)), T(causal_conv1d_silu(acc.y)),
-                          T(causal_conv1d_silu(acc.z)), T(causal_conv1d_silu(acc.w)));
+      const float4 in = epilogue == 1 ? tap(t) : float4(0.0f);
+      const vec<T, 4> out(T(causal_conv1d_out(acc.x, in.x, epilogue)),
+                          T(causal_conv1d_out(acc.y, in.y, epilogue)),
+                          T(causal_conv1d_out(acc.z, in.z, epilogue)),
+                          T(causal_conv1d_out(acc.w, in.w, epilogue)));
       *reinterpret_cast<device vec<T, 4>*>(y + size_t(begin + t) * chans + col) = out;
       if (t >= rep) {
         *reinterpret_cast<device vec<T, 4>*>(land + size_t(own + t) * chans + col) = out;
@@ -606,7 +618,7 @@ template <typename T>
       const constant int&, device uchar*, const device int*,            \
       const constant uint&, const constant uint&, const constant uint&, \
       const constant int&, const device ulong*, const constant int&,    \
-      const device int*, uint3, uint3, uint3);
+      const device int*, const constant int&, uint3, uint3, uint3);
 
 instantiate_causal_conv1d_verify(bfloat16, bfloat)
 

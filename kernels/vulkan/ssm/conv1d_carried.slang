@@ -3,8 +3,9 @@
 #include "prim/pool.slang"
 
 // The causal depthwise conv's decode step over a lane's buffered rows then
-// its own (`prim/carry.slang`), SiLU after, a pair of channels (one bf16
-// word) a lane, a lane of the fire a grid row. Position `t` of the lane's
+// its own (`prim/carry.slang`), SiLU after (or a short conv's epilogue,
+// `PIE_SHORT` and `PIE_ADDS_INPUT` as `ssm/conv1d.slang`'s), a pair of
+// channels (one bf16 word) a lane, a lane of the fire a grid row. Position `t` of the lane's
 // run is a buffered row (`t < n`, its input read from the lane's rs buffer
 // pages where it lies) or its own (`t = n`); positions below 0 are the
 // committed history's rows (`ssm/conv1d.slang` keeps `hist = (conv_width -
@@ -163,7 +164,14 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 local : SV_GroupThreadID) {
         float2 w = float2(bf16_at(weight, tap0 + uint(k)), bf16_at(weight, tap1 + uint(k)));
         acc += tap * w;
     }
+#if defined(PIE_SHORT)
+#if defined(PIE_ADDS_INPUT)
+    acc += own;
+#endif
+    y[(row * chans + c) >> 1] = pack_bf16(acc.x, acc.y);
+#else
     y[(row * chans + c) >> 1] = pack_bf16(silu(acc.x), silu(acc.y));
+#endif
 #endif
     if (commit <= 0) {
         return;
@@ -183,4 +191,6 @@ void main(uint3 gid : SV_DispatchThreadID, uint3 local : SV_GroupThreadID) {
 }
 
 // pie:instantiate ssm_conv1d_carried_bf16 PIE_GROUP_X=128
+// pie:instantiate ssm_conv1d_carried_short_add_bf16 PIE_GROUP_X=128 PIE_SHORT=1 PIE_ADDS_INPUT=1
+// pie:instantiate ssm_conv1d_carried_short_bf16 PIE_GROUP_X=128 PIE_SHORT=1
 // pie:instantiate ssm_conv1d_carried_fold_bf16 PIE_GROUP_X=128 PIE_FOLD_ONLY=1

@@ -1542,6 +1542,16 @@ fn committed_lanes(op: &'static str, indptr: Tensor) -> Result<u32, Error> {
     }
 }
 
+/// A conv's epilogue as its committed kernels read it
+/// (`causal_conv1d_out`).
+const fn conv_epilogue(epilogue: poem_ir::ConvOut) -> i32 {
+    match epilogue {
+        poem_ir::ConvOut::Silu => 0,
+        poem_ir::ConvOut::Residual => 1,
+        poem_ir::ConvOut::Plain => 2,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn causal_conv1d_committed(
     ctx: &Ctx<'_>,
@@ -1552,10 +1562,11 @@ pub fn causal_conv1d_committed(
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
 ) -> Result<(), Error> {
     causal_conv1d_committed_landing(
-        ctx, x, indptr, committed, weight, state, conv_width, dilation, y, None,
+        ctx, x, indptr, committed, weight, state, conv_width, dilation, epilogue, y, None,
     )
 }
 
@@ -1571,6 +1582,7 @@ pub fn causal_conv1d_committed_landing(
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
@@ -1610,6 +1622,7 @@ pub fn causal_conv1d_committed_landing(
             snaps,
             lane0,
             state.segments.arg(),
+            conv_epilogue(epilogue).arg(),
         ],
     )
 }
@@ -2663,6 +2676,7 @@ pub fn causal_conv1d_verify(
     state: &RecurrentPool,
     conv_width: u32,
     dilation: u32,
+    epilogue: poem_ir::ConvOut,
     y: Tensor,
     land: Tensor,
     snapshots: Option<Snapshots>,
@@ -2775,6 +2789,7 @@ pub fn causal_conv1d_verify(
             state.segments.arg(),
             i32::from(own_only).arg(),
             committed.ext_replay.arg(),
+            conv_epilogue(epilogue).arg(),
         ],
     )
 }

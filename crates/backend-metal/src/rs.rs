@@ -118,6 +118,9 @@ pub fn compact(trace: &Trace) -> bool {
                 if matches!(trace.caches.get(*row as usize), Some(poem_ir::CacheRow::State { .. }))
         )
     };
+    let buffered: std::collections::HashSet<u32> = poem_compiler::rs::buffered_convs(trace, false)
+        .map(|conv| conv.y.0)
+        .collect();
     let mut reads = Vec::new();
     let mut any = false;
     let paged = trace.nodes.iter().all(|node| {
@@ -133,9 +136,9 @@ pub fn compact(trace: &Trace) -> bool {
                 bias: None,
                 conv_width,
                 dilation,
-                epilogue: poem_ir::ConvOut::Silu,
+                y,
                 ..
-            }) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
+            }) if buffered.contains(&y.0) => row_of(trace, *x).is_ok_and(|(width, _, _)| {
                 crate::kernels_metal::ssm::causal_conv1d_verify_fits(width, *conv_width, *dilation)
             }),
             Operation::Ssm(Ssm::GatedDelta {
@@ -904,6 +907,7 @@ pub struct Convolved {
     pub state: ValueId,
     pub conv_width: u32,
     pub dilation: u32,
+    pub epilogue: poem_ir::ConvOut,
 }
 
 impl Seat {
