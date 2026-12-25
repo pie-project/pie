@@ -10,13 +10,12 @@
 # `modulation`, its encoder's layers' projections `text`, the rest of its
 # projections and the encoder's table `proj`, its VAE's `vae`.
 # Its video VAE's decoder, the `vae.decode` reading, is a ViT over every
-# latent voxel of a clip and the registers it appends: a clip of fewer than
-# `vae_clip` latent frames is held out to that many, its last repeated
-# (`latent.decode_frames`), and decoded as one chunk, its first
-# `vae_pre_pad` pixel frames dropped. A clip of more latent frames, or a
-# frame of more than `latent.decode_pixels` a side, the reference decodes in
-# cross-faded chunks and blended tiles, which this decoder does not: the meta
-# states both bounds for a caller to refuse past.
+# latent voxel of a run of `vae_clip` latent frames and the registers it
+# appends, the clip's last repeated past its end (`latent.decode_frames`),
+# its first `vae_pre_pad` pixel frames dropped. Its release decodes a clip in
+# such runs every chunk, cross-faded (`latent.decode_clip_chunks`), and a
+# frame in blended tiles (`latent.decode_tile`); the meta states both for a
+# caller to read the clip by.
 # `def model(size)` is the program its argument names (`-a size=image`); a
 # release is read onto it by importers/minimax_h3.poem.
 
@@ -553,7 +552,20 @@ def minimax_h3(c):
                 # rows are counted at it (modular_pipeline.py:147).
                 "fps_rates": [c.fps],
                 "decode_frames": c.vae_clip,
-                "decode_pixels": c.vae_pixels,
+                # Its release decodes a clip in chunks, as its encoder read
+                # it: `clip_length` 17 pixel frames a chunk, the last
+                # `token_drop` 3 latent frames of each dropped, so a run of
+                # 7 latent frames every 5, each run's last 5 pixel frames
+                # (past 3 more dropped) cross-faded into the next's first
+                # (diffusers 0.43.0 models/autoencoders/
+                # autoencoder_kl_minimax_h3.py:566-567, :604-610, :804-853).
+                "decode_clip_chunks": {"frames": c.vae_chunk_frames, "dropped": c.vae_token_drop},
+                # And every frame in tiles of 256 pixels, as few as overlap
+                # by at least 64, each blended over its overlap: tiling on
+                # by default, its released frames the blended ones
+                # (:619-626, `_split_tiles` :656-677, `_stitch_tiles`
+                # :699-719, `_decode_clip` :746-771).
+                "decode_tile": {"pixels": c.vae_tile, "min_overlap": c.vae_tile_min_overlap, "always": True},
                 "decode_streams": {"registers": c.vae_registers},
             } if c.temporal_compression > 1 else {}) | ({
                 "stream_rates": {"audio": c.audio_rate},
@@ -615,7 +627,10 @@ SIZES = {
         vae_eps = 1e-5,
         vae_clip = 7,
         vae_pre_pad = 3,
-        vae_pixels = 256,
+        vae_chunk_frames = 17,
+        vae_token_drop = 3,
+        vae_tile = 256,
+        vae_tile_min_overlap = 64,
         # 17n + 5 pixel frames are 5n + 2 latent frames, at 24 a second; the
         # soundtrack is 40 latent rows a second a track, its two tracks one
         # after the other.
