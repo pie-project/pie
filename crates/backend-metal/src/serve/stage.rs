@@ -1789,6 +1789,18 @@ impl Shell {
                 let mut offset = row.voxel_offset;
                 let mut token_row = row.row_offset;
                 for boxed in tile.boxes {
+                    // One a conv reflecting its pads cannot mirror.
+                    if let Some(why) = poem_exec::feeds::reflect_refusal(
+                        &self.trace,
+                        &self.compiled.classes,
+                        row.class as usize,
+                        *boxed,
+                    ) {
+                        return Err(Fault::Program {
+                            at: "voxel grid",
+                            why,
+                        });
+                    }
                     if !(self.tilings.iter()).all(|tiled| tiled.admits(row.class as usize, *boxed))
                     {
                         let [t, h, w] = boxed;

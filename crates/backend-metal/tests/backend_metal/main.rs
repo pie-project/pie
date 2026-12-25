@@ -31,6 +31,7 @@ mod a_block_fp8_bank_s_routed_rows_answer_their_dots;
 mod a_carried_convolution_answers_the_whole_clips;
 mod a_catalog_load_times_no_dense_curve;
 mod a_channel_attention_answers_its_host_reference;
+mod a_clip_too_small_to_mirror_is_refused;
 mod a_convolution_answers_its_host_reference;
 mod a_fire_of_several_lanes_meets_only_built_kernels;
 mod a_grid_tap_answers_the_host_reference;

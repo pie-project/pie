@@ -46,6 +46,7 @@ template <int M, int N, int K>
     const constant int& dt            [[buffer(26)]],
     const constant int& dh            [[buffer(27)]],
     const constant int& dw            [[buffer(28)]],
+    const constant int& reflect       [[buffer(30)]],
     uint2 position                    [[threadgroup_position_in_grid]],
     uint simd_gid                     [[simdgroup_index_in_threadgroup]],
     uint simd_lid                     [[thread_index_in_simdgroup]]) {
@@ -59,7 +60,7 @@ template <int M, int N, int K>
   g.kt = kt; g.kh = kh; g.kw = kw;
   g.st = st; g.sh = sh; g.sw = sw;
   g.pt = pt; g.ph = ph; g.pw = pw;
-  g.causal = causal; g.replicate = replicate;
+  g.causal = causal; g.replicate = replicate; g.reflect = reflect;
   g.clips = clips; g.rows_out = rows_out; g.has_cache = has_cache;
   g.dt = dt; g.dh = dh; g.dw = dw;
 
@@ -174,4 +175,5 @@ template <int M, int N, int K>
       const constant int&, const constant int&, const constant int&, const constant int&,          \
       const constant int&, const constant int&, const constant uint&, const constant int&,         \
       const constant int&,                                                                         \
-      const constant int&, const constant int&, const constant int&, uint2, uint, uint);
+      const constant int&, const constant int&, const constant int&, const constant int&,          \
+      uint2, uint, uint);
