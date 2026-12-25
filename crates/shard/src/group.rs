@@ -1759,7 +1759,8 @@ impl ShardGroup {
             .values()
             .filter_map(|shard| match &mut *shard.transport.lock().unwrap() {
                 crate::Transport::Local(core) => core.idle_pressure(trim),
-                _ => None,
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::Transport::Loopback(_) | crate::Transport::Remote(_) => None,
             })
             .reduce(f64::max)
     }
