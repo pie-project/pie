@@ -485,6 +485,24 @@ fn importers() -> Vec<PathBuf> {
         .collect()
 }
 
+/// That the artifact at `artifact` was imported by other rules than the
+/// importer of `arch` holds now, said; None where they are the same, where it
+/// records none, and where there is no importer to compare with.
+#[must_use]
+pub fn rules_changed(arch: &crate::arch::Arch, artifact: &Path) -> Option<String> {
+    use checkpoint::file::{serve::RULES_KEY, zt::read_attributes};
+    let importer = arch.open().ok()?.importer()?;
+    let recorded = read_attributes(artifact).ok()?.remove(RULES_KEY)?;
+    let now = poem::star::rules::digest(&importer).ok()?;
+    (recorded != now).then(|| {
+        format!(
+            "it was imported by other rules than `{}` holds now, and its weights may be laid \
+             otherwise than this program reads them: import it again",
+            importer.display()
+        )
+    })
+}
+
 /// Serves the architecture `arch` names under its arguments over the
 /// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
 /// own: the deployment every lookup by its name finds from now on. A `.zt`
@@ -512,6 +530,9 @@ pub fn serve_program(
     let src = checkpoint::file::snapshot::open_read(checkpoint, program.checkpoint_files())
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
+        if let Some(changed) = rules_changed(arch, checkpoint) {
+            tracing::warn!("{}: {changed}", checkpoint.display());
+        }
         let formats = checkpoint::file::formats::artifact_formats(&src)
             .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
         let platform = platform.ok_or_else(|| {
