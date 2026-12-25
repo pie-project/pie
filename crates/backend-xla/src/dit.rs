@@ -69,7 +69,8 @@ pub struct Dit {
 /// One lane's feeds, as the fire hands them to [`Dit::stage`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Feed<'a> {
-    pub slot: u32,
+    /// The lane's slot of each record piece (`crate::store::Pools::records`).
+    pub slots: &'a [u32],
     pub group: Option<u32>,
     pub inputs: &'a [InputCell<'a>],
     pub clips: Option<Clips<'a>>,
@@ -101,7 +102,8 @@ pub struct PixelsSeat {
 #[derive(Debug, Default)]
 pub struct Staged {
     pub bindings: DitBindings,
-    pub clip_slots: Option<Tensor>,
+    /// Each record piece's table of the clips' slots.
+    pub clip_slots: Vec<Tensor>,
     pub lands: Vec<Land>,
     pub pixels: Option<PixelsSeat>,
     /// What of this staging the program text depends on.
@@ -276,7 +278,9 @@ impl Dit {
                 staged.bindings.voxels.push((fed.id, tensor));
             }
             key.push(';');
-            staged.clip_slots = Some(inputs.i32s(handles, &tables.slots, 1));
+            staged.clip_slots = (tables.slots.iter())
+                .map(|slots| inputs.i32s(handles, slots, 1))
+                .collect();
             staged.pixels = pixels;
         } else {
             for (at, feed) in feeds.iter().enumerate() {
@@ -636,7 +640,9 @@ impl Dit {
         } else {
             Vec::new()
         };
-        let mut slots = vec![0i32; clips_total];
+        // A padding clip's slot is none: it holds no voxel.
+        let pieces = feeds.iter().map(|f| f.slots.len()).max().unwrap_or(0);
+        let mut slots = vec![vec![-1i32; clips_total]; pieces];
         for row in lanes {
             let Some(feed) = feeds.get(row.source as usize) else {
                 continue;
@@ -661,7 +667,9 @@ impl Dit {
             let patch = self.token_patches[row.class as usize];
             for (c, [t, h, w]) in shot.clips.iter().enumerate() {
                 let clip = row.clip_offset as usize + c;
-                slots[clip] = feed.slot as i32;
+                for (table, &slot) in slots.iter_mut().zip(feed.slots) {
+                    table[clip] = slot as i32;
+                }
                 grid[clip * 4..clip * 4 + 4].copy_from_slice(&[
                     *t as i32,
                     *h as i32,
@@ -758,7 +766,7 @@ struct VoxelTables {
     token_grid: Vec<i32>,
     /// Each voxel input the fire is fed, in the order first laid.
     fed: Vec<FedVoxels>,
-    slots: Vec<i32>,
+    slots: Vec<Vec<i32>>,
 }
 
 pub fn land(
@@ -839,4 +847,64 @@ pub fn pixels_of(
         out[lane] = (values, boxes);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::{ForwardHybrid, Input, Platform, StateRows};
+    use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
+    use poem_exec::fire::{Lane, compose_axes};
+
+    use super::*;
+
+    struct Plane;
+
+    impl ForwardHybrid for Plane {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+
+        fn forward(&self, inputs: Input) {
+            let grid = inputs.grid();
+            let x = inputs.input("x", Dtype::Bf16, poem_ir::InputAxis::Voxel, 2, None);
+            poem::output("x", &x, Some(&grid));
+        }
+    }
+
+    /// Caches of two sizes lie in two pieces of a lane's record: each piece's
+    /// table names every clip's slot of that piece, a lane's clips the lane's.
+    #[test]
+    fn each_record_piece_names_the_clips_slots_of_its_own() {
+        let trace = poem::trace_hybrid("a plane", &Plane, Platform::Xla);
+        let budgets = Budgets::of(Budget::new(4, 16)).with_voxels(VoxelLadder::new(64, 4));
+        let compiled = compile_axes(&trace, &budgets, &DeviceProfile::default()).unwrap();
+        let dit = Dit::of(&trace, &compiled).unwrap();
+        let lanes = [Lane::with_clips(0, 1, 2, 12), Lane::with_clips(0, 1, 1, 4)];
+        let fire = compose_axes(&compiled, &budgets, &lanes).unwrap();
+        let payload = [0u8; 12 * 4];
+        let boxes: [&[[u32; 3]]; 2] = [&[[2, 2, 2], [1, 2, 2]], &[[4, 1, 1]]];
+        let shots = [0usize, 1].map(|lane| Clips {
+            lane: lane as u32,
+            clips: boxes[lane],
+            payload: &payload[..if lane == 0 { 48 } else { 16 }],
+            input: 0,
+        });
+        let feeds = [0usize, 1].map(|lane| Feed {
+            slots: [&[5, 70], &[6, 80]][lane],
+            clips: Some(shots[lane]),
+            shots: std::slice::from_ref(&shots[lane]),
+            ..Feed::default()
+        });
+        let (tables, _) = dit.stage_voxels(&fire, &feeds).unwrap();
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for row in fire.lanes() {
+            let at = row.clip_offset as usize..(row.clip_offset + row.clips) as usize;
+            first.push((row.source, tables.slots[0][at.clone()].to_vec()));
+            second.push((row.source, tables.slots[1][at].to_vec()));
+        }
+        first.sort_unstable();
+        second.sort_unstable();
+        assert_eq!(first, [(0, vec![5, 5]), (1, vec![6])]);
+        assert_eq!(second, [(0, vec![70, 70]), (1, vec![80])]);
+    }
 }

@@ -3644,7 +3644,7 @@ impl Shell {
             .zip(&clips_of)
             .enumerate()
             .map(|(at, (s, shot))| crate::dit::Feed {
-                slot: lane_records[at].first().copied().unwrap_or(0),
+                slots: &lane_records[at],
                 group: s.group,
                 inputs: s.inputs,
                 clips: *shot,
@@ -4755,7 +4755,7 @@ impl Shell {
             adapter_routes: None,
             adapter_planes: None,
             mrope_positions: None,
-            clip_slots: None,
+            clip_slots: Vec::new(),
             patches: None,
             geometry: Vec::new(),
             window_table: 0,

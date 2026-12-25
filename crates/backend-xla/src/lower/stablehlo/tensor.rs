@@ -251,6 +251,9 @@ pub struct RecurrentPool<T> {
     /// Where each slot's block of rows lies in `state` (and the conv
     /// planes, the same plane): slot `s` is block `map(s)` ([`PageMap`]).
     pub map: PageMap,
+
+    /// The rows of `state` a slot's block holds.
+    pub per: u32,
 }
 
 /// A quantized weight: codes with per-group scales (and zero points when

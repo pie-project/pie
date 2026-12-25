@@ -275,6 +275,7 @@ fn pool(state: Tensor, slots: Tensor) -> RecurrentPool {
         conv_state: state,
         new_conv_state: state,
         map: backend_xla::lower::stablehlo::tensor::PageMap::IDENTITY,
+        per: 1,
     }
 }
 
