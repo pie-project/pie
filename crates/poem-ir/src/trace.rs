@@ -67,6 +67,37 @@ impl Platform {
         as_stored.then_some(dtype)
     }
 
+    /// Whether this platform's token row gather (`gather.embed`, its plain
+    /// form) reads a table its kernels read as `read`
+    /// ([`Platform::reads_stored`]) as it is; a table it does not lands at
+    /// the model's own precision, and a head tied to it with it. Each
+    /// engine's tests hold this to what its gather serves.
+    #[must_use]
+    pub fn gathers_stored(self, read: Dtype) -> bool {
+        use Platform::{Cerebras, Cuda, Metal, Vulkan, Wgpu, Xla};
+        match read {
+            Dtype::Bf16 => true,
+            // CUDA's gather reads rows of the activations' own float; the
+            // wafer cuts its rows to bf16 from bf16 or f32.
+            Dtype::F16 => matches!(self, Cuda | Metal | Xla),
+            Dtype::F32 => matches!(self, Metal | Xla | Cerebras),
+            // Affine codes under scales and biases: CUDA's and Metal's gathers
+            // decode 4 and 8 bits, the wafer decodes at load no u8g32.
+            Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64 => true,
+            Dtype::U8g32 => self != Cerebras,
+            Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
+                matches!(self, Xla | Vulkan | Wgpu | Cerebras)
+            }
+            // Offset-binary codes under f16 gains.
+            Dtype::I4g32 | Dtype::I8g32 => self == Cuda,
+            // A ternary table, its blocks decoded as its rows land.
+            Dtype::Ptq1_0 => matches!(self, Cuda | Metal),
+            // GGUF's Q2_K and Q3_K blocks.
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda,
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub fn placement(self, dtype: Dtype) -> Dtype {
         if self.reads_placement(dtype) {
@@ -504,6 +535,28 @@ impl Trace {
             let param = self.params.get(at as usize)?;
             let compute = dtype(*act)?;
             (!serves(compute, param.dtype)).then_some((param.name.as_str(), compute, param.dtype))
+        })
+    }
+
+    /// The weights a token row gather (`gather.embed`, its plain form: no
+    /// taps, scales or concatenation) reads whole rows of, each once.
+    pub fn gathered_tables(&self) -> impl Iterator<Item = &crate::Param> + '_ {
+        let mut seen = std::collections::BTreeSet::new();
+        self.nodes.iter().filter_map(move |node| {
+            let Operation::Gather(crate::ops::Gather::Embed {
+                table,
+                weights: None,
+                scales: None,
+                concat: false,
+                ..
+            }) = &node.op
+            else {
+                return None;
+            };
+            let crate::Def::Weight(at) = self.values.get(table.0 as usize)?.def else {
+                return None;
+            };
+            seen.insert(at).then(|| self.params.get(at as usize))?
         })
     }
 

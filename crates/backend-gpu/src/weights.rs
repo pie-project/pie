@@ -1213,4 +1213,38 @@ mod stored_tests {
             }
         }
     }
+
+    /// A packed table `Platform::gathers_stored` says these engines' row
+    /// gather reads binds as an affine bank, codes beside bf16 scales and
+    /// biases, at a group and width the gather is instantiated at.
+    #[test]
+    fn a_table_said_to_be_gathered_binds_as_the_bank_the_gather_decodes() {
+        for platform in [Platform::Vulkan, Platform::Wgpu] {
+            let packed = Dtype::ALL
+                .into_iter()
+                .filter(|d| !d.placed() && d.elem().is_none());
+            for read in packed.filter(|d| platform.gathers_stored(*d)) {
+                assert!(
+                    matches!(
+                        paired(read),
+                        Some(checkpoint::types::ScaleForm::Bf16AffineFactors)
+                    ),
+                    "{platform:?} {read:?} binds as {:?}",
+                    paired(read)
+                );
+                let group = match read.repr() {
+                    dtype::Fmt::Q {
+                        g: dtype::Group::N(group),
+                        ..
+                    } => *group,
+                    other => panic!("{read:?} is {other:?}"),
+                };
+                assert!(
+                    [32, 64, 128].contains(&group) && [2, 4, 8].contains(&read.bits()),
+                    "{platform:?} {read:?}: no gather at group {group}, {} bits",
+                    read.bits()
+                );
+            }
+        }
+    }
 }
