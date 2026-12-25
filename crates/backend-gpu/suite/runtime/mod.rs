@@ -16,5 +16,6 @@ mod row_planes;
 mod scores;
 mod settle_key;
 mod slots;
+mod staged_roots;
 mod tables;
 mod unplaced;
