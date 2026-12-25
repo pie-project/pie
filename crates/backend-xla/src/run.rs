@@ -59,6 +59,10 @@ pub struct PatchBindings {
     pub routes: Tensor,
     pub positions: Tensor,
     pub grids: Tensor,
+    /// Each patch row's place in its run's mosaic and the patch rows by run,
+    /// where the plan reads them.
+    pub places: Option<Tensor>,
+    pub run_segments: Option<Tensor>,
 }
 
 /// One packing of a fire's rows by attention group (`poem_exec::fire::pack`),
@@ -149,6 +153,9 @@ pub struct FireBindings {
     pub adapter_planes: Option<AdapterPlanes>,
 
     pub mrope_positions: Option<Tensor>,
+
+    /// Each token row's image mark, where the plan reads them.
+    pub image_marks: Option<Tensor>,
 
     /// The slot of each clip (voxel lane), i32, of each record piece, for
     /// the frame caches of causal video convolutions; none when the fire
@@ -926,19 +933,16 @@ impl<'c> Run<'c> {
                     )
                 })
             }
-            Def::Input(RuntimeInput::ImageMarks) => unreachable!(
-                "value {at} reads this fire's image marks, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
-            Def::Input(RuntimeInput::PatchPlaces | RuntimeInput::RunSegments) => unreachable!(
-                "value {at} reads this fire's patch places, which this backend does not stage: \
-                 its load admits no trace reading them (`poem_exec::admit`)"
-            ),
+            Def::Input(RuntimeInput::ImageMarks) => self.fire.image_marks.unwrap_or_else(|| {
+                panic!("value {at} reads this fire's image marks, which it staged none of")
+            }),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments
                 | RuntimeInput::PatchRoutes
                 | RuntimeInput::PatchPositions
+                | RuntimeInput::PatchPlaces
+                | RuntimeInput::RunSegments
                 | RuntimeInput::ImageGrids),
             ) => {
                 let seat = self.fire.patches.unwrap_or_else(|| {
@@ -949,6 +953,15 @@ impl<'c> Run<'c> {
                     RuntimeInput::PatchSegments => seat.segments,
                     RuntimeInput::PatchRoutes => seat.routes,
                     RuntimeInput::PatchPositions => seat.positions,
+                    RuntimeInput::PatchPlaces | RuntimeInput::RunSegments => {
+                        let held = match which {
+                            RuntimeInput::PatchPlaces => seat.places,
+                            _ => seat.run_segments,
+                        };
+                        held.unwrap_or_else(|| {
+                            panic!("value {at} reads {which:?}, which this fire staged none of")
+                        })
+                    }
                     _ => seat.grids,
                 }
             }

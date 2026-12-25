@@ -2079,6 +2079,9 @@ impl Xla {
                 positions: &row.positions,
                 grids: &row.grids,
                 token_positions: &row.token_positions,
+                marks: &row.marks,
+                runs: &row.runs,
+                places: &row.places,
             });
         }
         let id = FireId(self.next_fire);
