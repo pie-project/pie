@@ -1,11 +1,12 @@
 //! A conv reflecting its pads refuses a clip whose side, where that conv
 //! reads it (here halved by a strided conv first), is no longer than its
-//! pad: torch refuses it, and a backend refuses the request before its fire.
+//! pad: torch refuses it, and a backend refuses the request before its fire;
+//! a load lays the least clip it mirrors.
 
 use poem::ops::conv::{self, ConvShape};
 use poem::{Dtype, ForwardHybrid, Input, Platform, StateRows, Weight};
 use poem_compiler::{Budget, Budgets, DeviceProfile, VoxelLadder, compile_axes};
-use poem_exec::feeds::reflect_refusal;
+use poem_exec::feeds::{reflect_least, reflect_refusal};
 use poem_ir::{InputAxis, PadMode};
 
 struct Halved {
@@ -50,5 +51,10 @@ fn a_clip_too_small_to_mirror_is_refused_where_its_conv_reads_it() {
     assert!(
         why.contains("1x2x6 clip, 1x1x3 where") && why.contains("height"),
         "{why}"
+    );
+    // The least clip of whole 1x2x2 patches it mirrors: 2x2 where it reads.
+    assert_eq!(
+        reflect_least(&trace, &compiled.classes, 0, [1, 2, 2]),
+        [1, 4, 4]
     );
 }

@@ -75,6 +75,24 @@ impl PadMode {
         extent: [u32; 3],
     ) -> Option<String> {
         const AXES: [&str; 3] = ["time", "height", "width"];
+        let (axis, widest) = Self::short(modes, pad, pad_back, causal_t, extent)?;
+        Some(format!(
+            "a conv reflecting its {} pads it by {widest}, and a clip {} long has too few \
+             voxels to mirror (each side reflected must be shorter than its axis)",
+            AXES[axis], extent[axis]
+        ))
+    }
+
+    /// The first axis of `extent` too short to mirror ([`PadMode::refusal`]),
+    /// and the widest side reflected along it.
+    #[must_use]
+    pub fn short(
+        modes: [PadMode; 3],
+        pad: [u32; 3],
+        pad_back: [u32; 3],
+        causal_t: bool,
+        extent: [u32; 3],
+    ) -> Option<(usize, u32)> {
         (0..3).find_map(|axis| {
             let back = if causal_t && axis == 0 {
                 0
@@ -82,14 +100,8 @@ impl PadMode {
                 pad_back[axis]
             };
             let widest = pad[axis].max(back);
-            (modes[axis] == PadMode::Reflect && widest > 0 && widest >= extent[axis]).then(|| {
-                format!(
-                    "a conv reflecting its {} pads it by {widest}, and a clip {} long has \
-                     too few voxels to mirror (each side reflected must be shorter than its \
-                     axis)",
-                    AXES[axis], extent[axis]
-                )
-            })
+            (modes[axis] == PadMode::Reflect && widest > 0 && widest >= extent[axis])
+                .then_some((axis, widest))
         })
     }
 }

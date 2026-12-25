@@ -85,8 +85,14 @@ pub(super) fn fire(
         eprintln!("not asked: no device");
         return None;
     }
-    let dir =
-        std::env::temp_dir().join(format!("pie-{}-pads-{}", backend::NAME, std::process::id()));
+    // A directory of each fire's own: the tests of a process run at once.
+    static FIRES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "pie-{}-pads-{}-{}",
+        backend::NAME,
+        std::process::id(),
+        FIRES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let container = dir.join("w.zt");

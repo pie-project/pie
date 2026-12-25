@@ -1,7 +1,7 @@
 //! Served by the shell on the first device: a conv reflecting every axis, and
 //! one reflecting only past its far sides (`pad_back` alone), alike at stride
 //! 2, against torch's `conv3d` over `F.pad(x, ..., mode="reflect")`
-//! (backend-cpu's test's numbers); and a clip with a reflected side as wide as
+//! (CUDA's test's numbers); and a clip with a reflected side as wide as
 //! its axis refused before its fire, as torch refuses it.
 
 use super::pads::{fire, near};
@@ -12,13 +12,15 @@ use poem_ir::{InputAxis, PadMode};
 const C_IN: usize = 2;
 const C_OUT: usize = 1;
 
-/// Torch's `conv3d` over `F.pad(x, (2, 1, 1, 2, 1, 1), mode="reflect")` of a
-/// `3x4x3` clip, taps `3x3x3`, `[t, h, w, c]`.
-const EVERY: [f32; 60] = [
-    -33.0, 18.0, -2.0, 17.0, -18.0, 13.0, -7.0, 12.0, -8.0, -2.0, 3.0, 7.0, 7.0, -7.0, -2.0, 2.0,
-    -8.0, -2.0, 3.0, 7.0, -13.0, 13.0, -7.0, 7.0, -13.0, 8.0, -2.0, 7.0, -8.0, 3.0, -2.0, 7.0,
-    -8.0, -2.0, 3.0, 7.0, -8.0, 3.0, -2.0, 7.0, -13.0, 13.0, -2.0, 2.0, -13.0, 13.0, -7.0, 7.0,
-    -18.0, 8.0, -2.0, 12.0, -18.0, 8.0, -7.0, 17.0, -18.0, 8.0, -2.0, 12.0,
+/// Torch's `conv3d` over `F.pad(x, (2, 0, 0, 2, 1, 1), mode="reflect")` of a
+/// `3x4x3` clip, taps `3x3x3`, `[t, h, w, c]`: time reflected front and back,
+/// height behind alone and width in front alone, each axis padded `k - 1` in
+/// all, so the plane is the clip's size (a grid grown has no rows carved:
+/// [`poem_ir::GridRule::row_scale`]).
+const EVERY: [f32; 36] = [
+    -18.0, 13.0, -7.0, -8.0, -2.0, 3.0, 7.0, -7.0, -2.0, -8.0, -2.0, 3.0, -13.0, 8.0, -2.0, -8.0,
+    3.0, -2.0, -8.0, -2.0, 3.0, -8.0, 3.0, -2.0, -13.0, 13.0, -7.0, -18.0, 8.0, -2.0, -18.0, 8.0,
+    -7.0, -18.0, 8.0, -2.0,
 ];
 /// Torch's `conv3d` over `F.pad(x, (0, 1, 0, 2), mode="reflect")` of a `1x4x3`
 /// clip, taps `1x3x3`.
@@ -58,8 +60,8 @@ fn reflect(shape: ConvShape, taps: u32) -> Reflect {
 }
 
 fn every() -> Reflect {
-    let shape = ConvShape::conv3d([3, 3, 3], [1, 1, 1], [1, 1, 2])
-        .pad_back([1, 2, 1])
+    let shape = ConvShape::conv3d([3, 3, 3], [1, 1, 1], [1, 0, 2])
+        .pad_back([1, 2, 0])
         .time_pad(PadMode::Reflect)
         .space_pad(PadMode::Reflect);
     reflect(shape, 27)

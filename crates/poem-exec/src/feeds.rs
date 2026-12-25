@@ -1180,6 +1180,39 @@ pub fn reflect_refusal(
     class: usize,
     extent: [u32; 3],
 ) -> Option<String> {
+    reflect_short(trace, classes, class, extent).map(|(_, why)| why)
+}
+
+/// The least clip of whole `steps` (a plan's token patch) that every conv
+/// reflecting its pads over `class`'s lanes mirrors where it reads it
+/// ([`reflect_refusal`]): a step longer on each axis read too short.
+#[must_use]
+pub fn reflect_least(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    steps: [u32; 3],
+) -> [u32; 3] {
+    let steps = steps.map(|step| step.max(1));
+    let mut extent = steps;
+    // Each rule is monotone along each axis, so a conv's read too short
+    // grows with its clip; the bound only stops a rule that never grows.
+    for _ in 0..1 << 12 {
+        let Some((axis, _)) = reflect_short(trace, classes, class, extent) else {
+            break;
+        };
+        extent[axis] += steps[axis];
+    }
+    extent
+}
+
+/// [`reflect_refusal`], with the clip's axis too short.
+fn reflect_short(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    extent: [u32; 3],
+) -> Option<(usize, String)> {
     use poem_ir::{Conv, Operation, PadMode};
 
     let runs = |node: &poem_ir::Node| {
@@ -1235,15 +1268,19 @@ pub fn reflect_refusal(
             // A box with no voxels has nothing to read, mirrored or not.
             let read = boxed(*grid).filter(|read| !read.contains(&0))?;
             let why = PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, read)?;
+            let (axis, _) = PadMode::short(*pad_mode, *pad, *pad_back, *causal_t, read)?;
             let side = |e: [u32; 3]| format!("{}x{}x{}", e[0], e[1], e[2]);
-            Some(if read == extent {
-                format!("a {} clip: {why}", side(extent))
-            } else {
-                format!(
-                    "a {} clip, {} where that conv reads it: {why}",
-                    side(extent),
-                    side(read)
-                )
-            })
+            Some((
+                axis,
+                if read == extent {
+                    format!("a {} clip: {why}", side(extent))
+                } else {
+                    format!(
+                        "a {} clip, {} where that conv reads it: {why}",
+                        side(extent),
+                        side(read)
+                    )
+                },
+            ))
         })
 }
