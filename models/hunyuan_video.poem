@@ -349,7 +349,7 @@ def vae(c):
 
     def forward(s, decode_arm, encode_arm):
         dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(latents_read(c)))
+        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch, rows = made_for(decode_run(c), of = latents_read(c)))
         z = (z.cast(dtype.f32) * (1.0 / c.vae_scale)).cast(z.dtype)
         h = s.dec_mid(s.dec_in(s.post_quant_conv(z, dgrid, shape1)[0], dgrid, shape3)[0], dgrid)
         for i, (stage, upc) in enumerate(zip(s.dec_up_res, s.dec_up_conv)):
@@ -364,7 +364,7 @@ def vae(c):
         output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
 
         egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(c.largest * c.largest_frames)), egrid, shape3)[0]
+        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3, rows = made_for(encode_run(c), of = c.largest * c.largest_frames)), egrid, shape3)[0]
         for i, (stage, dnc) in enumerate(zip(s.enc_dn_res, s.enc_dn_conv)):
             for res in stage:
                 eh = res(eh, egrid)
@@ -465,13 +465,27 @@ def hunyuan_video(c, kv = dtype.bf16):
                 # 5 every 3 blended over 4 (autoencoder_kl_hunyuan_video.py:
                 # 711-722, :1014-1048).
                 "decode_clip_tile": [
-                    {"latents": 16, "stride": 12, "blend": 16},
+                    {"latents": c.vae_tile_frames // 4, "stride": c.vae_tile_frames // 4 * 3 // 4, "blend": c.vae_tile_frames // 4},
                     {"latents": 4, "stride": 3, "blend": 4},
                 ],
-                # And a frame in tiles of 256, 192 apart, blended over 64, as
-                # both read it (`enable_tiling`, autoencoder_kl_hunyuan_video.py:
-                # 725-762, :925-977), here only past what one fire seats.
-                "decode_tile": {"pixels": 256, "stride": 192, "blend": 64},
+                # And a frame in tiles of `vae_tile`, `vae_tile_stride` apart,
+                # as both read it (`enable_tiling`,
+                # autoencoder_kl_hunyuan_video.py:725-762, :925-977), here only
+                # past what one fire seats.
+                "decode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_tile_source,
+                },
+                # And its tiled encode, the same tiles, each of a run of
+                # `vae_tile_frames` frames past its first.
+                "encode_tile": {
+                    "pixels": c.vae_tile,
+                    "stride": c.vae_tile_stride,
+                    "blend": c.vae_tile_blend,
+                    "source": c.vae_encode_tile_source,
+                },
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "embedded" if c.guidance_embeds else "cfg",
@@ -485,6 +499,19 @@ def hunyuan_video(c, kv = dtype.bf16):
             ],
         }),
     )
+
+def encode_run(c):
+    """The most pixels a fire of its encode reads: its maker's run, a tile of
+    `vae_tile` pixels a side over `vae_tile_frames` frames past its first
+    (hyvideo/vae/autoencoder_kl_causal_3d.py:361-415, :465-498)."""
+    return (c.vae_tile_frames + 1) * c.vae_tile * c.vae_tile
+
+def decode_run(c):
+    """The most latents a fire of its decode reads: its maker's run, a tile
+    of `vae_tile` pixels a side, 8 pixels a latent, over the
+    `vae_tile_frames // 4` latent frames past its first
+    (hyvideo/vae/autoencoder_kl_causal_3d.py:417-463, :500-531)."""
+    return (c.vae_tile_frames // 4 + 1) * (c.vae_tile // 8) * (c.vae_tile // 8)
 
 def latents_read(c):
     """The most latents a lane reads: the largest clip's, 8 pixels a side and
@@ -549,6 +576,17 @@ SIZES = {
         # Its VAE's `scaling_factor`, which its import holds its release's
         # vae/config.json to.
         vae_scale = 0.476986,
+        # Its VAE's tile, a side's pixels, a quarter of it blended into the
+        # tiles above and left of it, and a run's frames past its first
+        # (tencent/HunyuanVideo@6204ad6a hunyuan-video-t2v-720p/vae/
+        # config.json `sample_size`, `sample_tsize`; hyvideo/vae/
+        # autoencoder_kl_causal_3d.py:122-132)
+        vae_tile = 256,
+        vae_tile_stride = 192,
+        vae_tile_blend = 256 - 192,
+        vae_tile_frames = 64,
+        vae_tile_source = "Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/vae/autoencoder_kl_causal_3d.py:122-132,417-463,500-531 (AutoencoderKLCausal3D.temporal_tiled_decode, spatial_tiled_decode)",
+        vae_encode_tile_source = "Tencent-Hunyuan/HunyuanVideo@4eda9cb4 hyvideo/vae/autoencoder_kl_causal_3d.py:122-132,361-415,465-498 (AutoencoderKLCausal3D.temporal_tiled_encode, spatial_tiled_encode)",
     ),
 }
 
