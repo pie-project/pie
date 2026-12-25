@@ -1339,6 +1339,20 @@ impl Session {
         Ok(())
     }
 
+    /// Whether a pass of stage `stage` reading back `values` finds room in
+    /// `frame`'s readback buffer beside what its earlier passes reserved.
+    pub fn reads_back_into(&self, frame: &Frame, stage: usize, values: &[u32]) -> Result<bool> {
+        let mut need = STATUS_SPAN;
+        for &value in values {
+            let (_, len) = self.span(stage, value).ok_or_else(|| Fault::Program {
+                at: "guest::session",
+                why: format!("value {value} is not stage {stage}'s"),
+            })?;
+            need += len.next_multiple_of(4);
+        }
+        Ok(frame.guest_outbox(&self.library.outboxes)?.left() >= need)
+    }
+
     /// Copies the stage's status and `values` into the frame's readback
     /// buffer, each from a word: what the pass reads back once its frame
     /// lands, which it holds until it drops.
