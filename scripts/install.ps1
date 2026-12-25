@@ -243,7 +243,8 @@ try {
     Write-Heading "Next steps"
     Write-Detail "pie --version"
     Write-Detail "pie-doctor"
-    Write-Detail "ztensor import .\checkpoint -o .\model.zt; pie-server .\model.zt"
+    Write-Detail "ztensor import --arch <family>.poem -a size=... .\checkpoint -o .\model.zt"
+    Write-Detail "pie-server --arch <family>.poem -a size=... --weights .\model.zt --driver chatml.wasm"
 } finally {
     if (Test-Path $tmp) {
         Remove-Item -Recurse -Force $tmp
