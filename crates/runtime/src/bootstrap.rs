@@ -397,7 +397,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     if !config.skip_tracing {
         init_tracing(config.log_dir.as_deref(), config.verbose, &config.telemetry)?;
     }
-    crate::inferlet::host::forward::set_prefix_caching(config.runtime.prefix_caching);
+    crate::policy::share::set_prefix_caching(config.runtime.prefix_caching);
     let max_upload_bytes = config.runtime.max_upload_mb.saturating_mul(1024 * 1024);
     server::init(
         max_upload_bytes,
