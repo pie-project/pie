@@ -50,7 +50,8 @@
 //! is decoded in its runs, stitched as the release stitches them. A sample
 //! beside the clip that the meta names the clip's sound (`latent.sound`,
 //! [`SoundDecode`]) is decoded by the reading it names into the clip's
-//! sound track, which an `mp4` reply carries (a `y4m` or `png` reply has
+//! sound track, its tracks (the stream's channels) each a frame's row
+//! ([`by_frame`]), which an `mp4` reply carries (a `y4m` or `png` reply has
 //! no track for it); any other sample beside the clip is denoised and not
 //! decoded.
 
@@ -599,7 +600,10 @@ pub fn decode_passes(
 /// `hop` rows of `output` a row of it, each `channels` samples, one a
 /// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
 /// them (a causal one's first latent row decodes to fewer samples than
-/// the rest), 0 where the meta states none.
+/// the rest), 0 where the meta states none. A stream of `tracks` channels
+/// (`latent.stream_channels`, by default one) holds a track's rows after
+/// another's, and `hop` and `fewer` count a track's: each track's latent
+/// row is a frame's (the decode reads `[rows / tracks, tracks, 1]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -609,6 +613,7 @@ pub struct SoundDecode {
     pub channels: u32,
     pub hop: u32,
     pub fewer: u32,
+    pub tracks: u32,
 }
 
 impl SoundDecode {
@@ -629,8 +634,21 @@ impl SoundDecode {
                 .filter(|&n| n > 0)
                 .ok_or_else(|| format!("this model's `latent.sound` states no `{key}` past 0"))
         };
+        let stream = text("stream")?;
+        let tracks = match (meta["latent"].get("stream_channels")).and_then(|c| c.get(&stream)) {
+            None => 1,
+            Some(n) => (n.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "this model's `latent.stream_channels` states {n} channels of \
+                         `{stream}`, not a count past 0"
+                    )
+                })?,
+        };
         Ok(Some(Self {
-            stream: text("stream")?,
+            stream,
             reading: text("reading")?,
             output: text("output")?,
             rate: count("rate")?,
@@ -644,6 +662,7 @@ impl SoundDecode {
                         format!("this model's `latent.sound` states `fewer` of {n}, not a count")
                     })?,
             },
+            tracks,
         }))
     }
 
@@ -652,6 +671,33 @@ impl SoundDecode {
     pub fn samples(&self, rows: u32) -> u32 {
         (rows * self.hop).saturating_sub(self.fewer)
     }
+
+    /// A track's rows of the stream's `rows`, refused by name where its
+    /// tracks don't share them.
+    pub fn track_rows(&self, rows: u32) -> std::result::Result<u32, String> {
+        if !rows.is_multiple_of(self.tracks) {
+            return Err(format!(
+                "the stream `{}` holds {rows} rows, not {} tracks of as many",
+                self.stream, self.tracks
+            ));
+        }
+        Ok(rows / self.tracks)
+    }
+}
+
+/// The row of a stream of `tracks` tracks of `frames` rows each, a
+/// track's after another's, that its row `r` a frame at a time reads:
+/// frame `t`'s row of track `k` (at `r = t · tracks + k`) is row `k ·
+/// frames + t`. Of a row's index, or of a tensor of them.
+pub fn by_frame<T>(r: T, (frames, tracks): (u32, u32)) -> T
+where
+    T: Clone
+        + core::ops::Rem<u32, Output = T>
+        + core::ops::Div<u32, Output = T>
+        + core::ops::Mul<u32, Output = T>
+        + core::ops::Add<T, Output = T>,
+{
+    r.clone() % tracks * frames + r / tracks
 }
 
 /// Where in `streams` the sound `stated` names is sampled, its decode's
@@ -699,24 +745,32 @@ async fn decoded_sound(
     if decl.state {
         pass.state(&[&ws], StateGeometry::default())?;
     }
-    // (a decode of convolutions reads its rows as a clip of as many frames)
+    // (a decode of convolutions reads its rows as a clip of as many frames,
+    // each track's row of a frame beside the others')
     let voxels = (decl.inputs.iter()).any(|i| i.name == input && i.axis == InputAxis::Voxel);
+    let (frames, tracks) = (sound.track_rows(rows)?, sound.tracks);
     let latent = if voxels {
-        Channel::new([rows, 1, 1, width], dtype::f32)
+        Channel::new([frames, tracks, 1, width], dtype::f32)
     } else {
         Channel::new([rows, width], dtype::f32)
     }
     .queued();
     pass.input(0, input, &latent)?;
     pass.prologue(move || {
-        let read = x.read();
+        let mut read = x.read();
+        if tracks > 1 {
+            read = gather(
+                reshape(read, [rows, width]),
+                by_frame(iota(rows), (frames, tracks)),
+            );
+        }
         latent.put(if voxels {
-            reshape(read, [rows, 1, 1, width])
+            reshape(read, [frames, tracks, 1, width])
         } else {
             reshape(read, [rows, width])
         });
     });
-    let out = sound.samples(rows);
+    let out = sound.samples(frames);
     let wave = Channel::new([out, sound.channels], dtype::f32);
     let output = sound.output.clone();
     pass.epilogue(move || {
@@ -1697,6 +1751,7 @@ mod tests {
                 channels: 2,
                 hop: 960,
                 fewer: 0,
+                tracks: 1,
             }))
         );
         // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
@@ -1721,6 +1776,50 @@ mod tests {
             let why = SoundDecode::of(&meta).unwrap_err();
             assert!(why.contains(&format!("`{key}`")), "{key}: {why}");
         }
+    }
+
+    /// A sound of a stream of several tracks (MiniMax H3's stereo: 40
+    /// rows a second a track, the left's then the right's, each decoded
+    /// alone) is decoded a frame of its tracks a latent row: its samples
+    /// a track's rows' hops, each frame's rows the left's then the right's,
+    /// never a track's row beside its own next; its rows refused by name
+    /// where its tracks don't share them. A stream of one track (LTX-2's)
+    /// reads as it did.
+    #[test]
+    fn a_sound_of_tracks_is_decoded_a_frame_of_them_a_row() {
+        let meta = |channels: Value| {
+            json!({"latent": {
+                "stream_channels": channels,
+                "sound": {
+                    "stream": "audio", "reading": "sound.decode", "output": "wave",
+                    "rate": 32000, "channels": 2, "hop": 800,
+                },
+            }})
+        };
+        let stereo = SoundDecode::of(&meta(json!({"audio": 2})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stereo.tracks, 2);
+        assert_eq!(stereo.track_rows(80), Ok(40));
+        assert_eq!(stereo.samples(stereo.track_rows(80).unwrap()), 32000);
+        let why = stereo.track_rows(81).unwrap_err();
+        assert!(why.contains("`audio`") && why.contains("81"), "{why}");
+        // Frame `t` reads the left's row `t`, then the right's (row
+        // `rows + t`): three frames of two tracks.
+        let rows = |frames: u32, tracks: u32| -> Vec<u32> {
+            (0..frames * tracks)
+                .map(|r| by_frame(r, (frames, tracks)))
+                .collect()
+        };
+        assert_eq!(rows(3, 2), [0, 3, 1, 4, 2, 5]);
+        assert_eq!(rows(3, 1), [0, 1, 2]);
+        // Another stream's channels, or none stated, leave it one track.
+        for channels in [json!({"latents": 2}), json!(null)] {
+            let one = SoundDecode::of(&meta(channels.clone())).unwrap().unwrap();
+            assert_eq!((one.tracks, one.track_rows(81)), (1, Ok(81)), "{channels}");
+        }
+        let why = SoundDecode::of(&meta(json!({"audio": 0}))).unwrap_err();
+        assert!(why.contains("`latent.stream_channels`"), "{why}");
     }
 
     /// One clip a request: `n` 1, or none, passes; more is refused by name.
