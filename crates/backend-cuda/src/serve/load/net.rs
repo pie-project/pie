@@ -308,7 +308,7 @@ pub(super) fn readings(
         let said = format!("class {} (`{}`)", c.class, c.input);
         match c.need {
             _ if unbounded => apart.push((said, carried(c.class))),
-            Some(VoxelNeed::PerLane(most)) if most > 0 => {
+            Some(VoxelNeed::PerLane(most, _)) if most > 0 => {
                 members.push((said, most, carried(c.class).min(most)));
             }
             Some(VoxelNeed::Tiled { most, tile }) if most > 0 => {
@@ -419,7 +419,7 @@ pub(super) fn lane_carries(
                 carries = carries.min(rows * u64::from(d) / u64::from(n.max(1)));
             }
             // (an exact count too bounds a lane: no request is past it)
-            if let Some(VoxelNeed::PerLane(whole)) = class.need {
+            if let Some(VoxelNeed::PerLane(whole, _)) = class.need {
                 carries = carries.min(whole);
             }
             if let Some(VoxelNeed::PerToken(n, d)) = class.need {
@@ -481,7 +481,12 @@ pub(super) fn uniform_seated(
                 .ok()
                 .filter(|&carried| sized || u64::from(carried) < most)?;
             let seated = match stated {
-                RowCount::Most(_) | RowCount::Sized(_) => RowCount::Most(carried),
+                RowCount::Most(_) | RowCount::Sized { of: None, .. } => RowCount::Most(carried),
+                // (a run of a clip read in runs, still a run a pass)
+                RowCount::Sized { of: Some(of), .. } => RowCount::Sized {
+                    most: carried,
+                    of: Some(of),
+                },
                 RowCount::MultipleUpTo { multiple, .. } => RowCount::MultipleUpTo {
                     multiple,
                     most: carried / multiple.max(1) * multiple,
@@ -820,8 +825,8 @@ mod tests {
         let classes = [
             class(0, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
             class(1, Some(VoxelNeed::PerToken(4, 1)), vec![0]),
-            class(2, Some(VoxelNeed::PerLane(262144)), vec![1]),
-            class(3, Some(VoxelNeed::PerLane(16777216)), vec![2]),
+            class(2, Some(VoxelNeed::PerLane(262144, None)), vec![1]),
+            class(3, Some(VoxelNeed::PerLane(16777216, None)), vec![2]),
         ];
         let at = |carries: [u64; 4]| {
             let lanes: Vec<(usize, String, u64)> =
@@ -871,7 +876,7 @@ mod tests {
                 tile: 4096,
             }),
         )];
-        let one = [class(0, Some(VoxelNeed::PerLane(4096)), vec![0])];
+        let one = [class(0, Some(VoxelNeed::PerLane(4096, None)), vec![0])];
         let seated = floors(&one, &[(0, "in0".into(), 4096)], &tiled);
         assert_eq!(seated[0].default, 4096);
         assert_eq!(floor_short(&seated), None);
@@ -912,7 +917,7 @@ mod tests {
             ..class(at, Some(need), read)
         };
         let classes = [
-            grown(0, (1, 1), VoxelNeed::PerLane(65536), vec![0]),
+            grown(0, (1, 1), VoxelNeed::PerLane(65536, None), vec![0]),
             grown(1, (4, 1), VoxelNeed::PerToken(1, 1), vec![0]),
             grown(
                 2,
@@ -923,8 +928,8 @@ mod tests {
                 },
                 vec![1],
             ),
-            grown(3, (1, 1), VoxelNeed::PerLane(512), vec![2, 3]),
-            grown(4, (1, 1), VoxelNeed::PerLane(4096), vec![4]),
+            grown(3, (1, 1), VoxelNeed::PerLane(512, None), vec![2, 3]),
+            grown(4, (1, 1), VoxelNeed::PerLane(4096, None), vec![4]),
         ];
         let seated = super::uniform_seated(
             &classes,

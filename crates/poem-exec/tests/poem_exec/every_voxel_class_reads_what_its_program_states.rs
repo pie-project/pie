@@ -46,7 +46,7 @@ fn a_decode_and_an_encode_read_what_the_denoiser_patches() {
         (wan2.iter())
             .filter(|(input, need)| {
                 input == "latents"
-                    && matches!(need, Some(VoxelNeed::PerLane(_) | VoxelNeed::Tiled { .. }))
+                    && matches!(need, Some(VoxelNeed::PerLane(..) | VoxelNeed::Tiled { .. }))
             })
             .map(|(_, need)| need.unwrap().voxels(tokens, 1))
             .max()
@@ -293,7 +293,7 @@ fn misread(name: &str, trace: &poem_ir::Trace) -> Vec<String> {
         }
         match class.need {
             Some(VoxelNeed::PerToken(..)) | None => {}
-            Some(VoxelNeed::PerLane(n)) => {
+            Some(VoxelNeed::PerLane(n, _)) => {
                 // (an exact count, that many times over its lanes)
                 if !class.read.iter().any(|&id| {
                     let input = &trace.inputs[id as usize];
@@ -334,7 +334,7 @@ fn a_clip_vae_reads_its_largest_clip() {
     let classes = needs("hunyuan_video-bf16-kv-bf16");
     let read = |input: &str, tokens| -> Vec<u64> {
         (classes.iter())
-            .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(_))))
+            .filter(|(at, need)| at == input && matches!(need, Some(VoxelNeed::PerLane(..))))
             .map(|(_, need)| need.unwrap().voxels(tokens, 1))
             .collect()
     };

@@ -691,8 +691,16 @@ pub enum RowCount {
     /// refuses none larger. Nothing refuses a clip past it by the
     /// statement; a deployment that seats it states its seat as its `Most`
     /// (what one lane can use of the class as laid), one that does not
-    /// serves what its own rows hold.
-    Sized(u32),
+    /// serves what its own rows hold. With `of`, `most` is one run of a
+    /// clip of `of` voxels its release reads a run a pass (`made_for(run,
+    /// of = whole)`, a VAE's decode in runs of frames): no clip is refused
+    /// by it, but a pass past one run is, by the input's name and the run;
+    /// a deployment seating a share `k` of its lanes' needs seats a run of
+    /// `min(most, of × k)` and states it here.
+    Sized {
+        most: u32,
+        of: Option<u32>,
+    },
     /// A voxel input's clips' patches and `rows` rows after them, which the
     /// program makes from their index (a class token, registers); exactly
     /// `patches` patches where it states them (a fixed position table).
@@ -743,7 +751,7 @@ impl RowCount {
     pub fn most(self) -> Option<u32> {
         match self {
             RowCount::Most(n)
-            | RowCount::Sized(n)
+            | RowCount::Sized { most: n, .. }
             | RowCount::Tiled { most: n, .. }
             | RowCount::MultipleUpTo { most: n, .. } => Some(n),
             _ => None,
@@ -752,12 +760,24 @@ impl RowCount {
 
     /// The most a lane may bind, past which it is refused by the input's
     /// name: the input's `most`, but where it is its makers' largest
-    /// (`made_for(n)`), which refuses nothing.
+    /// (`made_for(n)`), which refuses nothing; one run of a clip read in
+    /// runs (`made_for(n, of = whole)`) a pass past which is refused.
     #[must_use]
     pub fn refused_past(self) -> Option<u32> {
         match self {
-            RowCount::Sized(_) | RowCount::MultipleUpTo { sized: true, .. } => None,
+            RowCount::Sized { most, of: Some(_) } => Some(most),
+            RowCount::Sized { of: None, .. } | RowCount::MultipleUpTo { sized: true, .. } => None,
             rows => rows.most(),
+        }
+    }
+
+    /// The voxels a run holds, where the input is one run of a clip read
+    /// in runs (`made_for(n, of = whole)`).
+    #[must_use]
+    pub fn run(self) -> Option<u32> {
+        match self {
+            RowCount::Sized { most, of: Some(_) } => Some(most),
+            _ => None,
         }
     }
 }
