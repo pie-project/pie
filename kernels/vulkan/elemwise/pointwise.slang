@@ -401,6 +401,46 @@ void main(uint3 gid : SV_DispatchThreadID) {
     pair_put(o, i, both, float2(x[i], both ? x[i + 1u] : 0.0));
 }
 
+#elif defined(PIE_CAST_HALVES)
+
+// f32 values rounded into bf16 ones where the bf16 window starts mid-word (a
+// one-wide value's rows past an odd row): `o` is bound from the word below,
+// its first `lead` (0 or 1) halves another window's. A lane writes one word
+// of `o` whole, each half this window's value or, outside it, the bits it
+// held, so no word is written by two invocations of a fire. The word a
+// window shares with its neighbour is also written by the neighbour's own
+// fire: no atomics guard it, the two fires are ordered instead. Vulkan's
+// hazard tracking owes a barrier to a fire whose writes overlap an earlier
+// one's (this binding, rounded down, overlaps the neighbour's), and a
+// recording carries it; wgpu makes each dispatch of a pass its own usage
+// scope. So the later fire reads the earlier one's half back, as
+// `elemwise_pointwise_add_bias_halves_bf16` and the odd-width concat do.
+
+[[vk::binding(0)]] StructuredBuffer<float> x;
+[[vk::binding(1)]] RWStructuredBuffer<uint> o;
+
+struct Params {
+    uint n;
+    uint lead;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint w = PIE_FLAT_LANE(gid);
+    uint lead = PIE_FIRE(lead);
+    uint end = lead + PIE_FIRE(n);
+    uint h = 2u * w;
+    if (h >= end) {
+        return;
+    }
+    uint was = o[w];
+    uint lo = h >= lead ? f32_to_bf16(x[h - lead]) : (was & 0xffffu);
+    uint hi = h + 1u < end ? f32_to_bf16(x[h + 1u - lead]) : (was >> 16u);
+    o[w] = lo | (hi << 16u);
+}
+
 #elif defined(PIE_CLAMP)
 
 // `x = min(max(x, lo), hi)` in place over a whole tensor, a pair of elements
@@ -924,6 +964,31 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
+#elif defined(PIE_CAST_BF16_F32_HALVES)
+
+// bf16 values widened to f32 where the bf16 window starts mid-word: `x` is
+// bound from the word below, its first `lead` (0 or 1) halves another
+// window's, and a lane reads its own value's half.
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] RWStructuredBuffer<float> o;
+
+struct Params {
+    uint n;
+    uint lead;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint i = PIE_FLAT_LANE(gid);
+    if (i >= PIE_FIRE(n)) {
+        return;
+    }
+    o[i] = bf16_at(x, PIE_FIRE(lead) + i);
+}
+
 #elif defined(PIE_CAST_I32_F32)
 
 // i32 values converted to f32, a pair per lane.
@@ -1015,6 +1080,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_snake_f32 PIE_SNAKE=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_cast_f32_to_bf16 PIE_CAST=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_bf16_to_f32 PIE_CAST_BF16_F32=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_cast_f32_to_bf16_halves PIE_CAST_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_cast_bf16_to_f32_halves PIE_CAST_BF16_F32_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_i32_to_f32 PIE_CAST_I32_F32=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_cast_f32_to_i32 PIE_CAST_F32_I32=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_clamp_bf16 PIE_CLAMP=1 PIE_GROUP_X=256

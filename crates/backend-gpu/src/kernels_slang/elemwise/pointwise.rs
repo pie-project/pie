@@ -245,17 +245,30 @@ pub fn snake(ctx: &Ctx<'_>, x: Tensor, alpha: Tensor, beta: Tensor) -> Result<()
     )
 }
 
-/// f32 values rounded into bf16 ones.
-pub fn cast_f32_to_bf16(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+/// f32 values rounded into bf16 ones. `lead` is the halves of another
+/// window before `o`'s first value in the word its binding starts at
+/// ([`crate::run::Run::halves`]): 0 lands `o` a pair a lane, 1 a word a
+/// lane, the half before kept.
+pub fn cast_f32_to_bf16(ctx: &Ctx<'_>, x: Tensor, o: Tensor, lead: u32) -> Result<(), Error> {
     const OP: &str = "elemwise.cast";
     if x.dtype != Dtype::F32 || o.dtype != Dtype::Bf16 {
         return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, o.dtype)));
     }
     let (n, grid) = flat(OP, o)?;
-    ctx.fire(
-        Fire::at(POINTWISE, "elemwise_pointwise_cast_f32_to_bf16").apply(grid),
-        &[x.arg(), o.arg_mut(), n.arg()],
-    )
+    let pairs = Fire::at(POINTWISE, "elemwise_pointwise_cast_f32_to_bf16").apply(grid);
+    let halves = Fire::at(POINTWISE, "elemwise_pointwise_cast_f32_to_bf16_halves")
+        .apply(crate::kernels_slang::encode::flat_grid((n + 1).div_ceil(2)));
+    if let Some(names) = ctx.naming() {
+        return names.either(&[pairs, halves]);
+    }
+    match lead {
+        0 => ctx.fire(pairs, &[x.arg(), o.arg_mut(), n.arg()]),
+        1 => ctx.fire(halves, &[x.arg(), o.arg_mut(), n.arg(), lead.arg()]),
+        _ => Err(refuse(
+            OP,
+            format!("{lead} halves before a bf16 window's first"),
+        )),
+    }
 }
 
 /// `x = min(max(x, lo), hi)`, the bounds rounded as `x` holds them.
@@ -558,17 +571,30 @@ pub fn peer_gather(ctx: &Ctx<'_>, x: Tensor, at: Tensor, out: Tensor) -> Result<
     )
 }
 
-/// bf16 values widened to f32.
-pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor) -> Result<(), Error> {
+/// bf16 values widened to f32. `lead` is the halves of another window
+/// before `x`'s first value in the word its binding starts at
+/// ([`crate::run::Run::halves`]): 0 reads `x` a pair a lane, 1 a value a
+/// lane.
+pub fn cast_bf16_to_f32(ctx: &Ctx<'_>, x: Tensor, o: Tensor, lead: u32) -> Result<(), Error> {
     const OP: &str = "elemwise.cast";
     if x.dtype != Dtype::Bf16 || o.dtype != Dtype::F32 {
         return Err(refuse(OP, format!("{:?} into {:?}", x.dtype, o.dtype)));
     }
     let (n, grid) = flat(OP, o)?;
-    ctx.fire(
-        Fire::at(POINTWISE, "elemwise_pointwise_cast_bf16_to_f32").apply(grid),
-        &[x.arg(), o.arg_mut(), n.arg()],
-    )
+    let pairs = Fire::at(POINTWISE, "elemwise_pointwise_cast_bf16_to_f32").apply(grid);
+    let halves = Fire::at(POINTWISE, "elemwise_pointwise_cast_bf16_to_f32_halves")
+        .apply(crate::kernels_slang::encode::flat_grid(n));
+    if let Some(names) = ctx.naming() {
+        return names.either(&[pairs, halves]);
+    }
+    match lead {
+        0 => ctx.fire(pairs, &[x.arg(), o.arg_mut(), n.arg()]),
+        1 => ctx.fire(halves, &[x.arg(), o.arg_mut(), n.arg(), lead.arg()]),
+        _ => Err(refuse(
+            OP,
+            format!("{lead} halves before a bf16 window's first"),
+        )),
+    }
 }
 
 /// i32 values converted to f32.
