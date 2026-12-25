@@ -9,6 +9,16 @@
 #define PIE_FLAT_SPAN 8388608u
 #define PIE_FLAT_LANE(gid) ((gid).x + (gid).y * PIE_FLAT_SPAN)
 
+// The floored remainder (Python's `%`): `a / b` rounded over a whole number
+// is a step off, which the remainder's range tells.
+float floored_mod(float a, float b) {
+    float r = a - b * floor(a / b);
+    if (r != 0.0 && (r < 0.0) != (b < 0.0)) {
+        r += b;
+    }
+    return abs(r) >= abs(b) ? r - b : r;
+}
+
 #if defined(PIE_ADD)
 
 // `PIE_OP` 0 adds, 1 multiplies, 2 divides, 3 takes the floored modulo (Python's `%`).
@@ -25,7 +35,7 @@ float2 combine(float2 a, float2 b) {
 #elif PIE_OP == 2
     return a / b;
 #else
-    return a - b * floor(a / b);
+    return float2(floored_mod(a.x, b.x), floored_mod(a.y, b.y));
 #endif
 }
 
@@ -538,7 +548,7 @@ float apply_binary(uint op, float a, float b) {
         case 1u: return a - b;
         case 2u: return a * b;
         case 3u: return a / b;
-        case 4u: return a - b * floor(a / b);
+        case 4u: return floored_mod(a, b);
         case 5u: return max(a, b);
         case 6u: return min(a, b);
         case 7u: {
