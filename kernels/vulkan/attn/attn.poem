@@ -549,7 +549,8 @@ def _vk_attn_mla_paged(call, dev):
         grid = [heads, rows, 1],
         block = [32, 1, 1],
         smem = 256,
-        args = base_args + [POOL_SEGMENTS("kv", mutable = False)],
+        # (a window of 0: every key; a windowed read is not this kernel's)
+        args = base_args + [i32_val(0), POOL_SEGMENTS("kv", mutable = False)],
     )
 
 kernel(

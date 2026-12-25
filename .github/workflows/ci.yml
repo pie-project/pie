@@ -174,6 +174,10 @@ jobs:
           cargo nextest run -p backend-cuda --features cuda --no-fail-fast
           cargo nextest run -p backend-cuda --lib
           cargo check -p backend-cuda --tests
+      # The kernels' manifests against the modules slangc builds, which the
+      # workspace's own build of the crate has none of.
+      - name: cargo test (backend-gpu, its shaders built)
+        run: cargo nextest run -p backend-gpu --features spirv,wgsl --lib
       - name: audits
         run: |
           python3 scripts/dag-audit.py
