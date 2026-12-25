@@ -983,9 +983,9 @@ pub struct ProductPlanes {
 /// The gated delta product over a buffering fire's extended rows (each
 /// lane's carried rows, re-stepped from their convolved `q k v` and their
 /// buffered gates, then its own): the state stored as it stands after each
-/// lane's commit and as of each of `snapshots`' rows, `work` a lane's state
-/// as it steps; each own row's keys and `u` landed in `planes` at its own
-/// row, for the fire to scatter into its buffer.
+/// lane's commit and as of each of `snapshots`' rows; each own row's keys and
+/// `u` landed in `planes` at its own row, for the fire to scatter into its
+/// buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_product_committed(
     ctx: &Ctx<'_>,
@@ -994,16 +994,20 @@ pub fn gated_delta_product_committed(
     committed: &Committed,
     gates: Tensor,
     state: &RecurrentPool,
-    work: Tensor,
     dims: (u32, u32, u32, u32, u32),
     y: Tensor,
     planes: ProductPlanes,
     snapshots: Option<Snapshots>,
 ) -> Result<(), Error> {
     const OP: &str = "ssm.gated_delta_committed";
-    let entry = dtype_dispatch!(OP, qkv.dtype, { Bf16 => "gdn_product_committed_bfloat16" });
+    dtype_dispatch!(OP, qkv.dtype, { Bf16 => () });
     let n = product_shape(OP, qkv, gates, y, dims)?;
     let (k_heads, v_heads, k_dim, v_dim, _) = dims;
+    let entry = if k_dim <= 128 {
+        "gdn_product_committed_bfloat16_d_128"
+    } else {
+        "gdn_product_committed_bfloat16_d_256"
+    };
     dtype_dispatch!(OP, planes.keys.dtype, { Bf16 => () });
     dtype_dispatch!(OP, planes.u.dtype, { F32 => () });
     let widths = |heads: u32, width: u32| u64::from(heads) * u64::from(width) * u64::from(n);
@@ -1023,22 +1027,10 @@ pub fn gated_delta_product_committed(
             ),
         ));
     }
-    let head = u64::from(k_dim) * u64::from(v_dim);
-    if u64::from(work.width) < u64::from(v_heads) * head {
-        return Err(refuse(
-            OP,
-            format!(
-                "a lane's work of {} floats, where its {v_heads} heads of {k_dim} by {v_dim} \
-                 take {}",
-                work.width,
-                u64::from(v_heads) * head
-            ),
-        ));
-    }
     let lanes = committed_lanes(OP, indptr)?;
     let [snaps, lane0] = snapshot_args(ctx, OP, snapshots)?;
     ctx.fire(
-        Fire::at("ssm/gated_delta.metal", entry).apply(recurrence_grid(v_heads, lanes)),
+        Fire::at("ssm/gated_delta.metal", entry).apply(product_grid(v_heads, v_dim, lanes)),
         &[
             qkv.arg(),
             indptr.arg(),
@@ -1048,7 +1040,6 @@ pub fn gated_delta_product_committed(
             stated(OP, committed.lane0)?.arg(),
             gates.arg(),
             state.state.arg_mut(),
-            work.arg_mut(),
             y.arg_mut(),
             planes.keys.arg_mut(),
             planes.u.arg_mut(),
@@ -1096,7 +1087,7 @@ pub fn gated_delta_product_group_fold(
     head_width(OP, k_dim, "the key head width")?;
     ctx.fire(
         Fire::at("ssm/gated_delta.metal", "gdn_product_group_fold_bfloat16")
-            .apply(Grid::of([SCAN_WIDTH, v_heads, 1], [SCAN_WIDTH, 1, 1])),
+            .apply(product_grid(v_heads, v_dim, 1)),
         &[
             folds.table.arg(),
             stated(OP, lane0)?.arg(),
@@ -1850,7 +1841,7 @@ pub fn gdn_work_lane_groups(v_heads: u32, k_dim: u32, v_dim: u32) -> u64 {
 }
 
 /// [`gdn_work_lane_groups`] of a committed scan launching a threadgroup a
-/// (head, lane): KDA's and the gated delta product's.
+/// (head, lane): KDA's.
 #[must_use]
 pub fn recurrence_work_lane_groups(heads: u32) -> u64 {
     recurrence_grid(heads, 1).groups()

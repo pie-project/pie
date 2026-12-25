@@ -255,23 +255,6 @@ instantiate_gated_delta(bfloat16, bfloat, 128, 256)
 
 instantiate_gated_delta_chunked(bfloat16, bfloat, 128, 256)
 
-// `v` summed over the threadgroup's WIDTH threads, every thread answered;
-// `fold` free again on return.
-template <int WIDTH>
-inline float gdn_product_sum(threadgroup float* fold, float v, int tid) {
-  fold[tid] = v;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int off = WIDTH / 2; off > 0; off >>= 1) {
-    if (tid < off) {
-      fold[tid] += fold[tid + off];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  const float sum = fold[0];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  return sum;
-}
-
 // The gated delta product: each row decays a head's state once, then folds
 // its `householder` updates in order (`k` and `v` hold that many heads' worth
 // a head, `beta` that many a head, each head's run together), and reads the
@@ -421,16 +404,16 @@ instantiate_gdn_product(bfloat16, bfloat, 256)
 
 // The gated delta product over a buffering fire's extended rows: each lane's
 // carried rows (re-stepped from their convolved `q k v` and their gates,
-// buffered beside their conv input) then its own, from its committed state
-// copied to `work`; the state stored once, as it stands after the lane's
-// first `commit` rows (none where that is 0), and as of each snapshot row in
-// that row's slot. Each own row (past the carried ones) lands its raw keys
-// (`householder` a key head) in `keys` and its corrected values
+// buffered beside their conv input) then its own, its state held as
+// `gdn_product` holds it; the state stored once, as it stands after the
+// lane's first `commit` rows (none where that is 0), and as of each snapshot
+// row in that row's slot. Each own row (past the carried ones) lands its raw
+// keys (`householder` a key head) in `keys` and its corrected values
 // (`u_j = beta_j (v_j - S^T k_j)`, `householder` a value head) in `u`, at its
 // own row `indptr[r] + e`, for the fire to scatter into its buffer: a beam
-// group's fold reads them there. A threadgroup a (value head, lane), a thread
-// a value column.
-template <typename T, int WIDTH, int KMAX>
+// group's fold reads them there. A carried row's output is not read, and not
+// made.
+template <typename T, int KMAX>
 [[kernel]] void gdn_product_committed(
     const device T* qkv             [[buffer(0)]],
     const device int* indptr        [[buffer(1)]],
@@ -440,25 +423,25 @@ template <typename T, int WIDTH, int KMAX>
     const constant int& lane0       [[buffer(5)]],
     const device float* gates       [[buffer(6)]],
     device float* rstate            [[buffer(7)]],
-    device float* work              [[buffer(8)]],
-    device float* y                 [[buffer(9)]],
-    device T* keys_out              [[buffer(10)]],
-    device float* u_out             [[buffer(11)]],
-    const constant int& k_heads     [[buffer(12)]],
-    const constant int& v_heads     [[buffer(13)]],
-    const constant int& k_dim       [[buffer(14)]],
-    const constant int& v_dim       [[buffer(15)]],
-    const constant int& householder [[buffer(16)]],
-    const device int* snaps         [[buffer(17)]],
-    const constant int& snap_lane0  [[buffer(18)]],
-    const device ulong* map         [[buffer(19)]],
+    device float* y                 [[buffer(8)]],
+    device T* keys_out              [[buffer(9)]],
+    device float* u_out             [[buffer(10)]],
+    const constant int& k_heads     [[buffer(11)]],
+    const constant int& v_heads     [[buffer(12)]],
+    const constant int& k_dim       [[buffer(13)]],
+    const constant int& v_dim       [[buffer(14)]],
+    const constant int& householder [[buffer(15)]],
+    const device int* snaps         [[buffer(16)]],
+    const constant int& snap_lane0  [[buffer(17)]],
+    const device ulong* map         [[buffer(18)]],
     uint3 gpos [[threadgroup_position_in_grid]],
-    uint3 lpos [[thread_position_in_threadgroup]]) {
-  threadgroup float sq[KMAX];
-  threadgroup float sk[KMAX];
-  threadgroup float fold[WIDTH];
-
-  const int tid = int(lpos.x);
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int PER = KMAX / 32;
+  const int dk = k_dim;
+  const int dv = v_dim;
+  const int n = householder;
+  const int c0 = 4 * int(gpos.x);
+  const int cols = metal::min(4, dv - c0);
   const int hv = int(gpos.y);
   const int r = int(gpos.z);
   int begin = indptr[r];
@@ -475,15 +458,11 @@ template <typename T, int WIDTH, int KMAX>
   if (ids[0] < 0) {
     return;
   }
-  int keep = commit[lane0 + r];
-  if (keep > span) {
-    keep = span;
-  }
-  const int dk = k_dim;
-  const int dv = v_dim;
-  const int n = householder;
+  const int keep = metal::min(commit[lane0 + r], span);
   const int group = v_heads / k_heads;
   const int hk = hv / group;
+  // One simdgroup of a key head's lands its keys.
+  const bool lands_keys = c0 == 0 && hv % group == 0;
 
   const size_t keys = size_t(k_heads) * size_t(dk);
   const size_t values_at = keys * size_t(1 + n);
@@ -492,131 +471,114 @@ template <typename T, int WIDTH, int KMAX>
   const size_t key_pitch = keys * size_t(n);
   const size_t u_pitch = size_t(v_heads) * size_t(n) * size_t(dv);
   const float scale = 1.0f / metal::sqrt(float(dk));
-  const size_t head = size_t(dv) * size_t(dk);
-  device float* bank = pie_state_atom(rstate, map, ids, uint(hv), ulong(head));
-  device float* state = work + (size_t(r) * size_t(v_heads) + size_t(hv)) * head;
-  // A lane that snapshots folds its own rows, none replayed.
+  const ulong head = ulong(dv) * ulong(dk);
+  const size_t at = size_t(c0) * size_t(dk) + size_t(lane);
+  device float* bank = pie_state_atom(rstate, map, ids, uint(hv), head) + at;
   const device int* snap =
       snap_lane0 >= 0
           ? snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS
           : nullptr;
-  for (int c = tid; c < dv; c += WIDTH) {
-    for (int i = 0; i < dk; ++i) {
-      state[size_t(c) * size_t(dk) + size_t(i)] = bank[size_t(c) * size_t(dk) + size_t(i)];
+
+  // This thread's keys (`lane + 32 p`) of the simdgroup's columns.
+  float4 s[PER];
+  for (int p = 0; p < PER; ++p) {
+    s[p] = float4(0.0f);
+    for (int c = 0; c < cols && int(lane) + 32 * p < dk; ++c) {
+      s[p][c] = bank[size_t(c) * size_t(dk) + size_t(32 * p)];
     }
   }
+  auto store = [&](device float* to) {
+    for (int p = 0; p < PER && int(lane) + 32 * p < dk; ++p) {
+      for (int c = 0; c < cols; ++c) {
+        to[size_t(c) * size_t(dk) + size_t(32 * p)] = s[p][c];
+      }
+    }
+  };
 
   for (int t = 0; t < span; ++t) {
-    const int at = begin + t;
-    const size_t row = size_t(at) * pitch;
-    const device float* g = gates + size_t(at) * gate_pitch;
+    const device T* row = qkv + size_t(begin + t) * pitch;
+    const device float* g = gates + size_t(begin + t) * gate_pitch;
     // The own row's place in the fire's rows, where it lands its planes.
     const int own = t >= carried ? indptr[r] + (t - carried) : -1;
-
-    const size_t qbase = row + size_t(hk) * size_t(dk);
-    float sums = 0.0f;
-    for (int i = tid; i < dk; i += WIDTH) {
-      const float qv = float(qkv[qbase + size_t(i)]);
-      sq[i] = qv;
-      sums += qv * qv;
-    }
-    const float qinv = metal::rsqrt(gdn_product_sum<WIDTH>(fold, sums, tid) + 1e-6f) * scale;
-    for (int i = tid; i < dk; i += WIDTH) {
-      sq[i] *= qinv;
-    }
-
     const float decay = metal::exp(g[hv]);
-    for (int c = tid; c < dv; c += WIDTH) {
-      device float* cell = state + size_t(c) * size_t(dk);
-      for (int i = 0; i < dk; ++i) {
-        cell[i] *= decay;
-      }
+    for (int p = 0; p < PER; ++p) {
+      s[p] *= decay;
     }
 
+    float k[PER];
     for (int j = 0; j < n; ++j) {
-      const size_t kbase = row + keys + (size_t(hk) * size_t(n) + size_t(j)) * size_t(dk);
-      sums = 0.0f;
-      for (int i = tid; i < dk; i += WIDTH) {
-        const T raw = qkv[kbase + size_t(i)];
-        const float kv = float(raw);
-        sk[i] = kv;
-        sums += kv * kv;
-        if (own >= 0 && hv % group == 0) {
-          keys_out[size_t(own) * key_pitch + (size_t(hk) * size_t(n) + size_t(j)) * size_t(dk) +
-                   size_t(i)] = raw;
+      const size_t key_at = (size_t(hk) * size_t(n) + size_t(j)) * size_t(dk) + size_t(lane);
+      const device T* key = row + keys + key_at;
+      float4 held = float4(0.0f);
+      float sums = 0.0f;
+      for (int p = 0; p < PER; ++p) {
+        const bool in = int(lane) + 32 * p < dk;
+        const T raw = in ? key[32 * p] : T(0.0f);
+        k[p] = float(raw);
+        held += s[p] * k[p];
+        sums += k[p] * k[p];
+        if (in && lands_keys && own >= 0) {
+          keys_out[size_t(own) * key_pitch + key_at + size_t(32 * p)] = raw;
         }
       }
-      const float kinv = metal::rsqrt(gdn_product_sum<WIDTH>(fold, sums, tid) + 1e-6f);
-      for (int i = tid; i < dk; i += WIDTH) {
-        sk[i] *= kinv;
+      const float inv = metal::rsqrt(simd_sum(sums) + 1e-6f);
+      const size_t value_at = (size_t(hv) * size_t(n) + size_t(j)) * size_t(dv) + size_t(c0);
+      const device T* value = row + values_at + value_at;
+      float4 v = float4(0.0f);
+      for (int c = 0; c < cols; ++c) {
+        v[c] = float(value[c]);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
       const float beta = g[size_t(v_heads) + size_t(hv) * size_t(n) + size_t(j)];
-      const size_t vbase = row + values_at + (size_t(hv) * size_t(n) + size_t(j)) * size_t(dv);
-      for (int c = tid; c < dv; c += WIDTH) {
-        device float* cell = state + size_t(c) * size_t(dk);
-        float kv_mem = 0.0f;
-        for (int i = 0; i < dk; ++i) {
-          kv_mem += cell[i] * sk[i];
-        }
-        const float delta = (float(qkv[vbase + size_t(c)]) - kv_mem) * beta;
-        for (int i = 0; i < dk; ++i) {
-          cell[i] += sk[i] * delta;
-        }
-        if (own >= 0) {
-          u_out[size_t(own) * u_pitch + (size_t(hv) * size_t(n) + size_t(j)) * size_t(dv) +
-                size_t(c)] = delta;
-        }
+      const float4 delta = (v - simd_sum(held) * inv) * beta;
+      for (int p = 0; p < PER; ++p) {
+        s[p] += k[p] * (delta * inv);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (own >= 0 && int(lane) < cols) {
+        u_out[size_t(own) * u_pitch + value_at + size_t(lane)] = delta[lane];
+      }
     }
 
-    const size_t out = (size_t(at) * size_t(v_heads) + size_t(hv)) * size_t(dv);
-    for (int c = tid; c < dv; c += WIDTH) {
-      const device float* cell = state + size_t(c) * size_t(dk);
-      float acc = 0.0f;
-      for (int i = 0; i < dk; ++i) {
-        acc += cell[i] * sq[i];
+    if (own >= 0) {
+      const device T* query = row + size_t(hk) * size_t(dk) + lane;
+      float4 read = float4(0.0f);
+      float sums = 0.0f;
+      for (int p = 0; p < PER; ++p) {
+        const float q = int(lane) + 32 * p < dk ? float(query[32 * p]) : 0.0f;
+        read += s[p] * q;
+        sums += q * q;
       }
-      y[out + size_t(c)] = acc;
+      read = simd_sum(read) * (metal::rsqrt(simd_sum(sums) + 1e-6f) * scale);
+      if (int(lane) < cols) {
+        y[(size_t(begin + t) * size_t(v_heads) + size_t(hv)) * size_t(dv) + size_t(c0) +
+          size_t(lane)] = read[lane];
+      }
     }
+
     for (int e = 0; snap != nullptr && e < PIE_RS_SNAPSHOTS && snap[e] > 0; ++e) {
-      if (t + 1 != snap[e]) {
-        continue;
-      }
-      device float* landed =
-          pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + e * int(pieces), uint(hv),
-                         ulong(head));
-      for (int c = tid; c < dv; c += WIDTH) {
-        for (int i = 0; i < dk; ++i) {
-          landed[size_t(c) * size_t(dk) + size_t(i)] = state[size_t(c) * size_t(dk) + size_t(i)];
-        }
+      if (t + 1 == snap[e]) {
+        store(pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + e * int(pieces), uint(hv),
+                             head) + at);
       }
     }
     if (t + 1 == keep) {
-      for (int c = tid; c < dv; c += WIDTH) {
-        for (int i = 0; i < dk; ++i) {
-          bank[size_t(c) * size_t(dk) + size_t(i)] = state[size_t(c) * size_t(dk) + size_t(i)];
-        }
-      }
+      store(bank);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
-#define instantiate_gdn_product_committed(name, itype, width, kmax)      \
-  template [[host_name("gdn_product_committed_" #name)]]                 \
-  [[kernel]] void gdn_product_committed<itype, width, kmax>(             \
+#define instantiate_gdn_product_committed(name, itype, kmax)             \
+  template [[host_name("gdn_product_committed_" #name "_d_" #kmax)]]     \
+  [[kernel]] void gdn_product_committed<itype, kmax>(                    \
       const device itype*, const device int*, const device int*,         \
       const device int*, const device int*, const constant int&,         \
-      const device float*, device float*, device float*, device float*,  \
+      const device float*, device float*, device float*,                 \
       device itype*, device float*,                                      \
       const constant int&, const constant int&, const constant int&,     \
       const constant int&, const constant int&, const device int*,       \
-      const constant int&, const device ulong*, uint3, uint3);
+      const constant int&, const device ulong*, uint3, uint);
 
-instantiate_gdn_product_committed(bfloat16, bfloat, 128, 256)
+instantiate_gdn_product_committed(bfloat16, bfloat, 128)
+instantiate_gdn_product_committed(bfloat16, bfloat, 256)
 
 // Buffered row `e` of a lane's plane through its page table row `pages`
 // (the in-page token of its first extended row, then its pages' slots):
@@ -636,9 +598,10 @@ inline device uchar* gdp_buffered_row(
 // for each update, each key normed as the scan norms it, no value
 // recomputed. That lane's page table row starts `n` rows past them, so row
 // `t` is its extended row `t - n`. `folds` holds `[lane, n]` a group: the
-// folding groups lead it and the first entry of no rows ends it. A
-// threadgroup a value head, a thread a value column.
-template <typename T, int WIDTH, int KMAX>
+// folding groups lead it and the first entry of no rows ends it. Each
+// four value columns are a simdgroup's own, held in its registers over a
+// group's rows.
+template <typename T, int KMAX>
 [[kernel]] void gdn_product_group_fold(
     const device int* folds          [[buffer(0)]],
     const constant int& lane0        [[buffer(1)]],
@@ -662,14 +625,13 @@ template <typename T, int WIDTH, int KMAX>
     const device ulong* map          [[buffer(19)]],
     const constant uint& page_ints   [[buffer(20)]],
     uint3 gpos [[threadgroup_position_in_grid]],
-    uint3 lpos [[thread_position_in_threadgroup]]) {
-  threadgroup float sk[KMAX];
-  threadgroup float fold[WIDTH];
-
-  const int tid = int(lpos.x);
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int PER = KMAX / 32;
+  const int c0 = 4 * int(gpos.x);
   const int hv = int(gpos.y);
   const int dk = k_dim;
   const int dv = v_dim;
+  const int cols = metal::min(4, dv - c0);
   const int hn = householder;
   const int hk = hv / (v_heads / k_heads);
   const size_t head = size_t(dv) * size_t(dk);
@@ -684,7 +646,15 @@ template <typename T, int WIDTH, int KMAX>
       continue;
     }
     const device int* pages = page_table + size_t(at_lane) * page_ints;
-    device float* bank = pie_state_atom(rstate, map, ids, uint(hv), ulong(head));
+    device float* bank = pie_state_atom(rstate, map, ids, uint(hv), ulong(head)) +
+                         size_t(c0) * size_t(dk) + size_t(lane);
+    float4 s[PER];
+    for (int p = 0; p < PER; ++p) {
+      s[p] = float4(0.0f);
+      for (int c = 0; c < cols && int(lane) + 32 * p < dk; ++c) {
+        s[p][c] = bank[size_t(c) * size_t(dk) + size_t(32 * p)];
+      }
+    }
     for (int t = 0; t < rows; ++t) {
       const int e = t - rows;
       const device float* grow = reinterpret_cast<const device float*>(
@@ -694,47 +664,46 @@ template <typename T, int WIDTH, int KMAX>
       const device float* urow = reinterpret_cast<const device float*>(
           gdp_buffered_row(u_slab, pages, e, page_tokens, page_bytes, u_row_bytes));
       const float decay = metal::exp(grow[hv]);
-      for (int c = tid; c < dv; c += WIDTH) {
-        device float* cell = bank + size_t(c) * size_t(dk);
-        for (int i = 0; i < dk; ++i) {
-          cell[i] *= decay;
-        }
+      for (int p = 0; p < PER; ++p) {
+        s[p] *= decay;
       }
       for (int j = 0; j < hn; ++j) {
-        const size_t kbase = (size_t(hk) * size_t(hn) + size_t(j)) * size_t(dk);
+        const device T* key =
+            krow + (size_t(hk) * size_t(hn) + size_t(j)) * size_t(dk) + size_t(lane);
+        float k[PER];
         float sums = 0.0f;
-        for (int i = tid; i < dk; i += WIDTH) {
-          const float kv = float(krow[kbase + size_t(i)]);
-          sk[i] = kv;
-          sums += kv * kv;
+        for (int p = 0; p < PER; ++p) {
+          k[p] = int(lane) + 32 * p < dk ? float(key[32 * p]) : 0.0f;
+          sums += k[p] * k[p];
         }
-        const float kinv = metal::rsqrt(gdn_product_sum<WIDTH>(fold, sums, tid) + 1e-6f);
-        for (int i = tid; i < dk; i += WIDTH) {
-          sk[i] *= kinv;
+        const device float* value =
+            urow + (size_t(hv) * size_t(hn) + size_t(j)) * size_t(dv) + size_t(c0);
+        float4 u = float4(0.0f);
+        for (int c = 0; c < cols; ++c) {
+          u[c] = value[c];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const size_t ubase = (size_t(hv) * size_t(hn) + size_t(j)) * size_t(dv);
-        for (int c = tid; c < dv; c += WIDTH) {
-          device float* cell = bank + size_t(c) * size_t(dk);
-          const float u = urow[ubase + size_t(c)];
-          for (int i = 0; i < dk; ++i) {
-            cell[i] += sk[i] * u;
-          }
+        u *= metal::rsqrt(simd_sum(sums) + 1e-6f);
+        for (int p = 0; p < PER; ++p) {
+          s[p] += k[p] * u;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+    for (int p = 0; p < PER && int(lane) + 32 * p < dk; ++p) {
+      for (int c = 0; c < cols; ++c) {
+        bank[size_t(c) * size_t(dk) + size_t(32 * p)] = s[p][c];
       }
     }
   }
 }
 
 template [[host_name("gdn_product_group_fold_bfloat16")]]
-[[kernel]] void gdn_product_group_fold<bfloat, 128, 256>(
+[[kernel]] void gdn_product_group_fold<bfloat, 256>(
     const device int*, const constant int&, const constant int&, const device int*,
     device float*, const constant int&, const constant int&, const constant int&,
     const constant int&, const constant int&, device uchar*, const device int*,
     const constant uint&, const constant uint&, const constant uint&, device uchar*,
     const constant uint&, device uchar*, const constant uint&, const device ulong*,
-    const constant uint&, uint3, uint3);
+    const constant uint&, uint3, uint);
 
 template <typename T, int WIDTH, int KMAX>
 [[kernel]] void gated_delta_committed(

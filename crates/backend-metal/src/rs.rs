@@ -400,14 +400,15 @@ impl Layout {
                         }
                     }
                     region(&mut layout, cache, "scan", *y)?;
-                    layout.work_elems = layout
-                        .work_elems
-                        .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
-                    layout.read_work(if *householder > 1 {
-                        crate::kernels_metal::ssm::recurrence_work_lane_groups(*v_heads)
-                    } else {
-                        crate::kernels_metal::ssm::gdn_work_lane_groups(*v_heads, *k_dim, *v_dim)
-                    });
+                    // The product holds its state in registers.
+                    if *householder == 1 {
+                        layout.work_elems = layout
+                            .work_elems
+                            .max(u64::from(*v_heads) * u64::from(*v_dim) * u64::from(*k_dim));
+                        layout.read_work(crate::kernels_metal::ssm::gdn_work_lane_groups(
+                            *v_heads, *k_dim, *v_dim,
+                        ));
+                    }
                 }
                 Operation::Ssm(Ssm::Kda {
                     f,

@@ -357,8 +357,8 @@ fn check(
 
 /// A buffering fire's extended rows: lane 0 (bank 1) carries 2 rows ahead
 /// of its own 2 and commits 3 of its 4; lane 1 (bank 0) carries none ahead
-/// of its own 3, commits 1 and lands its state after 2 in bank 2. Every
-/// extended row's output, the banks, and the own rows' keys and corrected
+/// of its own 3, commits 1 and lands its state after 2 in bank 2. The own
+/// rows' outputs, the banks, and the own rows' keys and corrected
 /// values against the host's.
 fn committed(device: &Context, seed: u64) {
     let handles = Handles::new();
@@ -392,7 +392,6 @@ fn committed(device: &Context, seed: u64) {
     let slots_b = upload(&ints(&lane_slots));
     let snaps_b = upload(&ints(&snap_table));
     let map_b = upload(&StateMap::whole(BANK).bytes());
-    let work_b = Buffer::zeroed(device, lanes.len() as u64 * BANK * 4).expect("work");
     let y_b = Buffer::zeroed(device, u64::from(ext * Y) * 4).expect("y");
     let key_width = K_HEADS * K_DIM * N;
     let u_width = V_HEADS * V_DIM * N;
@@ -427,7 +426,6 @@ fn committed(device: &Context, seed: u64) {
         &committed,
         Tensor::new(bind(&gates_b), ext, GATES, Dtype::F32),
         &pool,
-        Tensor::new(bind(&work_b), lanes.len() as u32, BANK as u32, Dtype::F32),
         (K_HEADS, V_HEADS, K_DIM, V_DIM, N),
         Tensor::new(h_y, ext, Y, Dtype::F32),
         ssm::ProductPlanes {
@@ -450,13 +448,15 @@ fn committed(device: &Context, seed: u64) {
         for t in 0..own_rows + carried {
             let (q0, g0) = (row * QKV as usize, row * GATES as usize);
             let mut u = Vec::new();
-            want_y.extend(host_row(
+            let out = host_row(
                 DIMS,
                 &mut walk,
                 &qkv[q0..q0 + QKV as usize],
                 &gates[g0..g0 + GATES as usize],
                 &mut u,
-            ));
+            );
+            // A carried row's output is not made.
+            want_y.extend(out.iter().map(|v| if t < carried { 0.0 } else { *v }));
             if t >= carried {
                 let k0 = q0 + (K_HEADS * K_DIM) as usize;
                 want_keys.extend_from_slice(&qkv[k0..k0 + key_width as usize]);
@@ -473,7 +473,7 @@ fn committed(device: &Context, seed: u64) {
         }
     }
     let read = |h: u32, n: u32| floats(&handles.read(h, u64::from(n) * 4).expect("a read"));
-    agree("extended output", &read(h_y, ext * Y), &want_y);
+    agree("own output", &read(h_y, ext * Y), &want_y);
     agree(
         "committed bank",
         &read(state.buf, (u64::from(SLOTS) * BANK) as u32),
