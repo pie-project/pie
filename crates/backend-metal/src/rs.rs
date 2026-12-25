@@ -1060,6 +1060,14 @@ impl Seat {
         crate::arena::merged(self.taken.borrow().clone())
     }
 
+    /// All the rs scratch the fire's rows lay, as [`Seat::touched`] gives it:
+    /// what a fire maps that commits its work part by part as it is encoded.
+    #[must_use]
+    pub fn laid(&self) -> Vec<(u64, u64)> {
+        let rows = self.ext_in.iter().chain(&self.ext_out);
+        crate::arena::merged(rows.chain([&self.work]).map(|&(_, range)| range).collect())
+    }
+
     /// The buffer of the plane `value` is read into, as a verify arm reads
     /// it through the page table; `None` without a page table or a plane.
     pub fn paged(

@@ -1924,6 +1924,12 @@ impl Pools {
         self.pool.touch(ranges)
     }
 
+    /// Whether `ranges` are mapped ([`Pool::touched`]).
+    #[must_use]
+    pub fn touched(&self, ranges: &[(u64, u64)]) -> bool {
+        self.pool.touched(ranges)
+    }
+
     /// Gives back what the fires mapped of the carve ([`Pool::untouch`]).
     ///
     /// # Safety

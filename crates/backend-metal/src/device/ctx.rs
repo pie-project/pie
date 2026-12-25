@@ -1981,6 +1981,40 @@ mod tests {
             "no Apple Silicon GPU has fewer than 7 cores: {cores}"
         );
     }
+
+    /// A frame's head waits, past the launches it is counted by, until what
+    /// they read and write is mapped.
+    #[test]
+    fn a_head_waits_for_what_its_launches_were_given() {
+        let device = super::Context::bind().expect("a device");
+        let handles = crate::device::Handles::new();
+        let pipelines = crate::device::Pipelines::new();
+        let cell = crate::device::Buffer::zeroed(&device, 16).expect("a cell");
+        let cell = crate::kernels_metal::Tensor::new(
+            handles.bind(&cell, 0, 16).expect("bound"),
+            1,
+            4,
+            poem_ir::Dtype::U32,
+        );
+        let frame = device.frame().expect("a frame");
+        let mapped = std::cell::Cell::new(false);
+        let answers = || mapped.get();
+        let sink = crate::encode::Sink::new(&device, &frame, &pipelines, &handles)
+            .flushing_after(1, &answers);
+        let launch = || {
+            crate::kernels_metal::runtime::resident::resident_groups(&sink, cell, cell, 1, 1)
+                .expect("encodes");
+            frame.flushed.borrow().len()
+        };
+        assert_eq!(
+            [launch(), launch()],
+            [0, 0],
+            "the head went before its memory"
+        );
+        mapped.set(true);
+        assert_eq!([launch(), launch()], [1, 1], "the head goes once");
+        frame.commit().expect("commits");
+    }
 }
 
 /// Declares `slabs` read and written through addresses in `encoder`'s

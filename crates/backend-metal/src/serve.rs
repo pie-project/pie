@@ -4140,6 +4140,16 @@ impl engine::frame::Shell for Shell {
         crate::encode::reset_kernel_profile();
         // What the fire touches of the carve is mapped before it runs.
         self.pools.touch(&prepared.touched)?;
+        // A fire that commits its work in parts as it is encoded (the host
+        // reads or fills between them, or each kernel is timed) can't map
+        // its rs scratch after: all of it is mapped here.
+        let parts = self.pools.rings()
+            || self.host_comm.is_some()
+            || self.tp.is_some()
+            || crate::encode::profiling();
+        if let Some(seat) = prepared.bindings.rs.as_ref().filter(|_| parts) {
+            self.pools.touch(&seat.laid())?;
+        }
         let walked = self.walk_once(&prepared)?;
         // What its kernels were handed of the rs scratch, mapped before the
         // frame is committed: the slots the fire's path binds, at its rows.

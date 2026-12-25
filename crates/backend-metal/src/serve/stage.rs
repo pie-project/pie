@@ -3046,6 +3046,11 @@ impl Shell {
             frame.next_pass()?;
         }
         {
+            // The rs scratch is mapped once the fire is encoded.
+            let mapped = || {
+                let seat = p.bindings.rs.as_ref();
+                seat.is_none_or(|seat| self.pools.touched(&seat.touched()))
+            };
             let sink = Sink::new(&self.device, &frame, &self.pipelines, &self.handles);
             #[cfg(target_vendor = "apple")]
             let sink = sink
@@ -3057,7 +3062,7 @@ impl Shell {
                 )
                 .dry(dry)
                 .with_tp(self.tp.as_ref().filter(|_| !dry))
-                .flushing_after(if dry { 0 } else { HEAD_LAUNCHES });
+                .flushing_after(if dry { 0 } else { HEAD_LAUNCHES }, &mapped);
             let host_ran = std::cell::Cell::new(0u64);
             // A routed bank the pool does not seat whole has a fire's routed
             // experts seated before its select reads them: the routes come
