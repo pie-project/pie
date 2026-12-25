@@ -1011,18 +1011,20 @@ impl Run<'_> {
         Ok(out)
     }
 
-    /// The fire's clip slot table, or a refusal naming `op`.
+    /// The refusal of a convolution's frame cache, whose place no kernel here
+    /// is told yet: a clip is staged the slot of its record's first piece,
+    /// whichever piece its cache lies in, and a slot of several pool rows is
+    /// read as one.
     fn clip_slot_table(
         &self,
         op: &'static str,
     ) -> Result<crate::handle::Tensor, crate::lower::stablehlo::Error> {
-        self.clip_slots()
-            .ok_or_else(|| crate::lower::stablehlo::Error::Backend {
-                op,
-                detail:
-                    "a frame cache needs the fire's clip slot table, which no lane of it staged"
-                        .to_string(),
-            })
+        Err(crate::lower::stablehlo::Error::Backend {
+            op,
+            detail: "a convolution's frame cache (a streamed decode): XLA does not seat a clip's \
+                     own cache yet"
+                .to_string(),
+        })
     }
 
     /// backend-cuda's `dispatch/spatial.rs`, entry for entry. The lane tables

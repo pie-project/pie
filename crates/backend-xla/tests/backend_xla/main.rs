@@ -4,6 +4,7 @@ mod a_batched_decode_answers_what_each_lane_answers_alone;
 mod a_beam_step_matches_the_host_replay;
 mod a_binary_lowers_a_grouped_and_a_vector_operand;
 mod a_conv_with_its_own_taps_lowers;
+mod a_convolution_s_frame_cache_is_refused;
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_grouped_route_lowers;
 mod a_guest_reading_no_plane_is_refused_at_registration;
