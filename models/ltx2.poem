@@ -759,6 +759,19 @@ def ltx2(c, kv = None):
                 # audio_latents_per_second)`).
                 "fps": 24,
                 "stream_rates": {"audio": c.audio_rate / (c.mel_hop * 4)},
+                # Its sound, decoded as its release decodes it ("sound.decode"
+                # on the audio stream, `sound_decoder`): stereo at 48 kHz, each
+                # latent row four mel frames of 480 samples, the causal audio
+                # VAE's first three fewer (`480 (4 L - 3)` samples a channel).
+                "sound": {
+                    "stream": "audio",
+                    "reading": "sound.decode",
+                    "output": "wave",
+                    "rate": c.sound.out_rate,
+                    "channels": c.sound.wave_channels,
+                    "hop": 4 * c.mel_hop * (c.sound.out_rate // c.audio_rate),
+                    "fewer": 3 * c.mel_hop * (c.sound.out_rate // c.audio_rate),
+                },
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1; `none`: its
                 # release samples unguided)

@@ -232,6 +232,7 @@ template of its own.
 | `llama3(size=3_8b)` | `driver = "llama.wasm"` | |
 | `llama3(size=3b)` | `driver = "llama.wasm"` | |
 | `llama4` | `driver = "llama.wasm"` | |
+| `ltx2(size=2p5)` | `driver = "latent.wasm"` (at `/v1/videos/generations`) | its distilled DiT, on its eight sigmas, unguided; an `mp4` carries the clip's sound, 48 kHz stereo |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo.wasm"` | |
 | `mimo2(size=flash)` | `driver = "mimo.wasm"` | |
 | `mimo2(size=pro)` | `driver = "mimo.wasm"` | |
