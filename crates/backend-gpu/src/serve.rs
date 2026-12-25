@@ -3304,6 +3304,11 @@ impl<B: Serve> Shell<B> {
                 max_lanes: boot.budget.max_lanes,
                 planes: u32::try_from(readouts.len() + pixels.len()).unwrap_or(u32::MAX),
                 max_tokens: boot.budget.max_tokens,
+                whole: crate::guest::ring::guest_whole(lane_planes(
+                    &boot.trace,
+                    pixels.iter().map(|plane| (plane.4, plane.6)),
+                    budgets.max_voxels(),
+                )),
             },
         )?;
 
@@ -11160,6 +11165,46 @@ pub struct GuestRoom {
     pub planes: u32,
     /// The most token rows a fire carries.
     pub max_tokens: u32,
+    /// The bytes one pass takes of a lane's whole plane, beside the chunk
+    /// ([`crate::guest::ring::guest_whole`]): 0 for a load that reads none
+    /// whole.
+    pub whole: u64,
+}
+
+/// The bytes, as f32, of each plane a guest pass may take whole for one
+/// lane: each pixel plane (`(bytes, dtype)` as laid), and each voxel input
+/// at the most one lane is admitted with, the load's `voxels` or the fewer
+/// its program states.
+fn lane_planes(
+    trace: &poem_ir::Trace,
+    pixels: impl IntoIterator<Item = (u64, Dtype)>,
+    voxels: u32,
+) -> Vec<u64> {
+    let mut planes: Vec<u64> = pixels
+        .into_iter()
+        .map(|(bytes, dtype)| bytes / elem(dtype) * 4)
+        .collect();
+    for decl in &trace.values {
+        if let poem_ir::Def::Input(poem_ir::RuntimeInput::Guest {
+            id,
+            axis: poem_ir::InputAxis::Voxel,
+            width,
+            ..
+        }) = decl.def
+        {
+            let stated = trace
+                .inputs
+                .get(id as usize)
+                .and_then(|input| input.rows)
+                .and_then(|rows| match rows {
+                    poem_ir::RowCount::Exact(n) => Some(n),
+                    rows => rows.most(),
+                });
+            let rows = stated.map_or(voxels, |most| most.min(voxels));
+            planes.push(u64::from(rows) * u64::from(width) * 4);
+        }
+    }
+    planes
 }
 
 /// The views a fire of `owned` lanes stages: its seated lanes, their media
