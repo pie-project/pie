@@ -289,6 +289,11 @@ pub struct Run<'c, B: GpuApi> {
     row_ids: std::cell::RefCell<Option<(u32, Vec<i32>)>>,
     staged_layer: std::cell::RefCell<crate::store::experts::Staged<B>>,
 
+    /// The walk's expert stages land the experts their routes name: a walk
+    /// whose fire runs. A walk that runs nothing (an arm walk's, a fill
+    /// walk's) cuts its segments alone, its stages repeated where it replays.
+    stages: bool,
+
     arena: &'c SlotTable,
 
     caches: &'c CacheTable,
@@ -386,6 +391,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
             cache_pool: None,
             row_ids: std::cell::RefCell::new(None),
             staged_layer: std::cell::RefCell::new(crate::store::experts::Staged::default()),
+            stages: true,
             arena,
             caches,
             structs: vec![None; values.len() * windows.max_runs() as usize],
@@ -1294,6 +1300,14 @@ impl<'c, B: GpuApi> Run<'c, B> {
         self
     }
 
+    /// This run's expert stages landing their experts (`stages`) or only
+    /// cutting their segments, for a walk that runs nothing.
+    #[must_use]
+    pub fn with_stages(mut self, stages: bool) -> Self {
+        self.stages = stages;
+        self
+    }
+
     /// This run with the weight cache's row tables and routed experts:
     /// `planes` their host copies by param, `pool` the pool their slots
     /// lie in.
@@ -1355,6 +1369,7 @@ impl<'c, B: GpuApi> Run<'c, B> {
                 (self.place.region.get(), self.place.run.get()),
                 &self.staged_layer,
                 pool,
+                self.stages,
             )
             .map_err(|why| crate::kernels_slang::Error::Backend {
                 op,

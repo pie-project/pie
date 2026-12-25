@@ -9704,6 +9704,7 @@ impl<B: Serve> Shell<B> {
                 self.weights.host(),
             )
             .with_packing_rowed(&self.packing_rowed)
+            .with_stages(!dry && !self.arming)
             .with_cache(
                 &self.row_caches,
                 &self.expert_caches,

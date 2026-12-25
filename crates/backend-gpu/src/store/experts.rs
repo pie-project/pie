@@ -763,6 +763,7 @@ impl<B: GpuApi> ExpertCaches<B> {
         at: (u32, u32),
         read: &std::cell::RefCell<Staged<B>>,
         pool: crate::kernels_slang::Segments,
+        stages: bool,
     ) -> Result<Option<ExpertTable>> {
         let Some(lead) = planes.iter().flatten().next() else {
             return Ok(None);
@@ -798,7 +799,7 @@ impl<B: GpuApi> ExpertCaches<B> {
         if missing {
             let key: StageKey = (routes.buf, routes.rows, routes.width, c, l, at.0, at.1);
             if read.borrow().last != Some(key) {
-                let cut = self.stage(handles, host, host_planes, (c, l), routes)?;
+                let cut = self.stage(handles, host, host_planes, (c, l), routes, stages)?;
                 let mut read = read.borrow_mut();
                 read.last = Some(key);
                 read.cuts.push(cut);
@@ -842,8 +843,16 @@ impl<B: GpuApi> ExpertCaches<B> {
         host_planes: &BTreeMap<usize, &HostPlane>,
         at: (usize, usize),
         routes: Tensor,
+        stages: bool,
     ) -> Result<Cut<B>> {
-        B::with_frame(B::Frame::flush_settled)
+        // A walk that runs nothing cuts the segment alone: neither waits for
+        // the device nor stages, the step its replay repeats.
+        let cut_only: fn(&B::Frame) -> Result<()> = if stages {
+            B::Frame::flush_settled
+        } else {
+            B::Frame::flush
+        };
+        B::with_frame(cut_only)
             .ok_or_else(|| Fault::Residency("no frame is recording on this thread".into()))??;
         let binding = handles.get(routes.buf).ok_or_else(|| Fault::Unbound {
             what: format!("handle {}, the routes of a staged layer", routes.buf),
@@ -866,7 +875,9 @@ impl<B: GpuApi> ExpertCaches<B> {
         };
         B::with_frame(|frame| frame.note_stage(what));
         drop(binding);
-        self.stage_cut(host, host_planes, &cut)?;
+        if stages {
+            self.stage_cut(host, host_planes, &cut)?;
+        }
         Ok(cut)
     }
 
