@@ -28,6 +28,9 @@
 //   (two values, of one row or of two) an invocation, so no two write one
 //   word; a value of another part, or past the output, is kept as it was.
 //   For widths or offsets a bf16 row cannot move as whole words.
+// - `PIE_TAKE_HALVES`: its inverse, the 16-bit values at columns `[offset,
+//   offset + width)` of each `stride`-wide row, landed flat a word an
+//   invocation; a value past the output is kept as it was.
 // - `PIE_SPLIT`: each row cut into a left and a right part; `PIE_SPLIT_QKV`:
 //   into q, k and v; `PIE_SPLIT_Q_GATE`: each `2 * head`-word head into its
 //   query half and its gate half.
@@ -303,6 +306,38 @@ void main(uint3 gid : SV_DispatchThreadID) {
     }
 }
 
+#elif defined(PIE_TAKE_HALVES)
+
+[[vk::binding(0)]] StructuredBuffer<uint> x;
+[[vk::binding(1)]] RWStructuredBuffer<uint> y;
+
+struct Params {
+    uint rows;
+    uint width;
+    uint offset;
+    uint stride;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+uint taken(uint at) {
+    uint row = at / params.width;
+    uint from = row * params.stride + params.offset + (at - row * params.width);
+    return (x[from >> 1u] >> ((from & 1u) * 16u)) & 0xffffu;
+}
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint total = PIE_FIRE(rows) * params.width;
+    uint lane = PIE_FLAT_LANE(gid);
+    uint lo = 2u * lane;
+    if (lo >= total) {
+        return;
+    }
+    uint high = lo + 1u < total ? taken(lo + 1u) << 16u : y[lane] & 0xffff0000u;
+    y[lane] = taken(lo) | high;
+}
+
 #elif defined(PIE_PLACE_HALVES)
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
@@ -471,6 +506,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate gather_rows_select_words PIE_SELECT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_words PIE_PLACE=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_place_halves PIE_PLACE_HALVES=1 PIE_GROUP_X=256
+// pie:instantiate gather_rows_take_halves PIE_TAKE_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_words PIE_SPLIT=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_qkv_words PIE_SPLIT_QKV=1 PIE_GROUP_X=256
 // pie:instantiate gather_rows_split_q_gate_words PIE_SPLIT_Q_GATE=1 PIE_GROUP_X=256
