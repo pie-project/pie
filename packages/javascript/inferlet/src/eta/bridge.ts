@@ -317,6 +317,32 @@ export class WorkingSet {
       typeof scope === 'string' ? { tag: scope } : { tag: 'group', val: scope.group };
     wit('share', () => this.ws.share(wire));
   }
+
+  /**
+   * Maps in what this set's scope holds of the sequence `prefix` begins (runs
+   * of token ids, or of a clip heard), and answers how many of its rows the
+   * set now holds; go on from there. Ask before its first pass, on the
+   * pipeline it runs on.
+   */
+  hold(on: Pipeline, prefix: (ArrayLike<number> | HeardRun)[]): number {
+    const runs = prefix.map((run): witWs.Run =>
+      'clip' in run
+        ? { tag: 'heard', val: { clip: run.clip.handle, rows: run.rows, switches: run.switches ?? [], how: run.how } }
+        : { tag: 'tokens', val: Uint32Array.from(run) },
+    );
+    return wit('hold', () => this.ws.hold(on.wit, runs));
+  }
+}
+
+/**
+ * `rows` rows of `clip` from its first, as a pass stated it heard them
+ * (`ForwardPass.heard`, with the same `how`) on a lane set to `switches`.
+ */
+export interface HeardRun {
+  clip: Audio;
+  rows: number;
+  switches?: [string, string][];
+  how: Uint8Array;
 }
 
 /** Who a working set shares with: its session, its tenant, or a named group. */
@@ -571,6 +597,16 @@ export class ForwardPass {
       throw new TypeError('media span must be a media.Image or media.Audio');
     });
     wit('media', () => this.wit.media(lane, wrapped));
+  }
+
+  /**
+   * States that this pass's one lane is fed `clip`'s rows, from its row `first`
+   * on, so that a set that shares keeps them for `WorkingSet.hold`. `how` names
+   * all that shaped them but the clip and the lane's switches: what it leaves
+   * out is read back wrong. Before the program.
+   */
+  heard(clip: Audio, first: number, how: Uint8Array): void {
+    wit('heard', () => this.wit.heard(0, clip.handle, first, how));
   }
 
   /** Bind one working set per lane, in lane order; lanes sharing a set must state `slots`. */
