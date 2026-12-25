@@ -115,6 +115,36 @@ void main(uint3 gid : SV_DispatchThreadID) {
     pair_put(out_, i, both, pair_at(out_, i, both) + bias_pair(c, both));
 }
 
+#elif defined(PIE_ADD_BIAS_HALVES)
+
+// `out[r, c] += bias[c]` over bf16 rows of odd width, which start or end
+// mid-word: the rows read flat, a pair of values (of one row or of two) a
+// lane, each with its own column's bias.
+
+[[vk::binding(0)]] RWStructuredBuffer<PIE_ACT> out_;
+[[vk::binding(1)]] StructuredBuffer<PIE_ACT> bias;
+
+struct Params {
+    uint rows;
+    uint width;
+};
+PIE_PARAMS_FIRED(2, Params, params);
+
+[shader("compute")]
+[numthreads(PIE_GROUP_X, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint n = PIE_FIRE(rows) * params.width;
+    uint i = 2u * PIE_FLAT_LANE(gid);
+    if (i >= n) {
+        return;
+    }
+    bool both = i + 1u < n;
+    uint c = i % params.width;
+    uint next = c + 1u < params.width ? c + 1u : 0u;
+    float2 add = float2(bf16_at(bias, c), bf16_at(bias, next));
+    pair_put(out_, i, both, pair_at(out_, i, both) + add);
+}
+
 #elif defined(PIE_SCALE)
 
 // `x *= s` in place over a whole tensor, a pair of elements a lane. The
@@ -951,6 +981,7 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_pointwise_residual_add_bf16 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_residual_add_f32 PIE_RESIDUAL_ADD=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256
+// pie:instantiate elemwise_pointwise_add_bias_halves_bf16 PIE_ADD_BIAS_HALVES=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_pointwise_add_bias_f32 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1
 // pie:instantiate elemwise_pointwise_add_bias_f32_bf16 PIE_ADD_BIAS=1 PIE_GROUP_X=256 PIE_ACT_F32=1 PIE_BIAS_BF16=1
 // pie:instantiate elemwise_pointwise_scale_bf16 PIE_SCALE=1 PIE_GROUP_X=256

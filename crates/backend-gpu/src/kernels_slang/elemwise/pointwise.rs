@@ -109,11 +109,13 @@ pub fn add_bias(ctx: &Ctx<'_>, bias: Tensor, out: Tensor) -> Result<(), Error> {
         (row, bank) => return Err(refuse(OP, format!("a {bank:?} bias on a {row:?} row"))),
     };
     let [width, rows, _] = elementwise_rows(OP, out.width, out.rows)?;
+    // A bf16 row of odd width starts or ends mid-word: the rows land flat.
     if out.dtype == Dtype::Bf16 && !width.is_multiple_of(2) {
-        return Err(refuse(
-            OP,
-            format!("a {width}-wide bf16 row is odd; rows land two values a word"),
-        ));
+        let (_, grid) = flat(OP, out)?;
+        return ctx.fire(
+            Fire::at(POINTWISE, "elemwise_pointwise_add_bias_halves_bf16").apply(grid),
+            &[out.arg_mut(), bias.arg(), rows.arg(), width.arg()],
+        );
     }
     ctx.fire(
         Fire::at(POINTWISE, entry).apply(Grid::of([width.div_ceil(2), rows, 1], [GROUP, 1, 1])),

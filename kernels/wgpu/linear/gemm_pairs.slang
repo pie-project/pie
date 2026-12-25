@@ -1,4 +1,5 @@
 #include "prim/bf16.slang"
+#include "prim/flat.slang"
 #include "prim/params.slang"
 #include "prim/shuffle.slang"
 
@@ -9,8 +10,10 @@
 // pairs land from the even strip. Otherwise a `PIE_BM` x 64 tile a
 // workgroup of 16 x 16, k-major float4 tiles in workgroup memory so an
 // invocation writes whole vectors (a store to one component of a workgroup
-// vector is a read-modify-write of the whole vector on Metal). The host
-// refuses an odd column count.
+// vector is a read-modify-write of the whole vector on Metal). `PIE_HALVES`:
+// an odd column count, whose rows start or end mid-word: the landing read
+// flat, a word of it (two values, of one row or of two) an invocation, so no
+// two write one word; a value outside the window's rows is kept as it was.
 
 [[vk::binding(0)]] StructuredBuffer<uint> x;
 [[vk::binding(1)]] StructuredBuffer<uint> w;
@@ -46,7 +49,38 @@ void write_pair(uint row, uint col, float lo, float hi) {
     out_[(bound_row(row) * uint(params.n) + col) >> 1] = pack_bf16(lo, hi);
 }
 
-#if defined(PIE_GEMV)
+#if defined(PIE_HALVES)
+
+// The value of the landing's column `at % n` in the bound row `at / n`.
+uint dot_half(uint at) {
+    uint k = uint(params.k);
+    uint row = at / uint(params.n);
+    uint col = at - row * uint(params.n);
+    float acc = 0.0;
+    for (uint kk = 0u; kk < k; kk++) {
+        acc += bf16_at(x, row * k + kk) * load_w(col, kk);
+    }
+    return f32_to_bf16(acc);
+}
+
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_DispatchThreadID) {
+    uint first = bound_row(0u) * uint(params.n);
+    uint end = bound_row(uint(params.m)) * uint(params.n);
+    uint word = (first >> 1u) + PIE_FLAT_LANE(gid);
+    uint lo = 2u * word;
+    if (lo >= end) {
+        return;
+    }
+    bool ours_lo = lo >= first;
+    bool ours_hi = lo + 1u < end;
+    uint was = (ours_lo && ours_hi) ? 0u : out_[word];
+    uint low = ours_lo ? dot_half(lo) : (was & 0xffffu);
+    uint high = ours_hi ? dot_half(lo + 1u) : (was >> 16u);
+    out_[word] = low | (high << 16u);
+}
+
+#elif defined(PIE_GEMV)
 
 #define PIE_KLANES 32u
 #define PIE_NLANES 8u
@@ -260,3 +294,4 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate linear_gemm_pairs_gemv_v16_bf16 PIE_GEMV=1 PIE_VROWS=16u PIE_TIER=subgroup PIE_TARGET=wgsl
 // pie:instantiate linear_gemm_pairs_tiled_bf16 PIE_BM=64 PIE_TARGET=wgsl
 // pie:instantiate linear_gemm_pairs_tiled_bm_16_bf16 PIE_BM=16 PIE_TARGET=wgsl
+// pie:instantiate linear_gemm_pairs_halves_bf16 PIE_HALVES=1 PIE_TARGET=wgsl
