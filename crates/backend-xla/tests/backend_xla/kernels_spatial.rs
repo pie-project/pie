@@ -575,3 +575,51 @@ fn a_plane_resized_answers_the_host_s_bilinear() {
         assert_close(&b.read_f32(y), &want, 1e-3, 8e-3);
     }
 }
+
+/// Each block's largest value, a channel at a time, over a clip whose frames
+/// are padded in front and one whose are whole: values below zero stay the
+/// largest where a padded frame, or a row of no clip, holds none.
+#[test]
+fn a_block_keeps_each_channel_s_largest() {
+    let clips: Vec<Clip> = vec![[3, 4, 6, 2], [2, 2, 3, 74]];
+    let pooled: Vec<Clip> = vec![[2, 2, 2, 0], [1, 1, 1, 8]];
+    let (rows, y_rows, c) = (90usize, 11usize, 5usize);
+    let x: Vec<f32> = data(rows * c, 22).iter().map(|v| v - 3.0).collect();
+    let x: Vec<f32> = x.into_iter().map(round_bf16).collect();
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let (gt, yt) = (b.i32(2, 4, &flat(&clips)), b.i32(2, 4, &flat(&pooled)));
+    let y = b.bf16(y_rows as u32, c as u32, &vec![7.0; y_rows * c]);
+    let block = [2, 2, 3];
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let (xv, gv, yv) = (l.read(xt)?, l.read(gt)?, l.read(yt)?);
+                let v = conv::resample::max_down(l.f(), xv, gv, block, y.landing(), yv, [0, 0])?;
+                l.land(y, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let mut want = vec![0.0f32; y_rows * c];
+    for m in 0..y_rows as i32 {
+        let Some((l, og)) = lane_of(&pooled, m) else {
+            continue;
+        };
+        let ig = clips[l];
+        let (t, h, w) = unravel(og, m - og[3]);
+        let pad = (2 - ig[0] % 2) % 2;
+        for col in 0..c {
+            let held = (0..12).filter_map(|i| {
+                let at = t * 2 + i / 6 - pad;
+                (at >= 0).then(|| ravel(ig, at, h * 2 + i / 3 % 2, w * 3 + i % 3))
+            });
+            want[m as usize * c + col] = held
+                .map(|row| x[row as usize * c + col])
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+    }
+    assert_close(&b.read_f32(y), &want, 0.0, 0.0);
+}
