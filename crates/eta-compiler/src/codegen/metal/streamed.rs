@@ -2163,6 +2163,17 @@ pub fn emit_streamed_region(
     source.push_str("  switch (m4_step_index(step.index)) {\n");
     source.push_str(&sched.cases);
     source.push_str("  default: return;\n  }\n}\n");
+    // The partials lie in a plane only a Partial step declares
+    // ([`streamed_temporary_needs`]): without one they would run past the
+    // temporary area.
+    if planes_used > 0
+        && !sched
+            .steps
+            .iter()
+            .any(|&step| step_kind(step) == Some(StepKind::Partial))
+    {
+        return Err(EmitError::StreamedPlaneUndeclared);
+    }
     let mut table = sched.steps;
     // A chain's folded nodes are published in the step that stands for
     // them: the sum's for its centred row, the output pass's for the rest.
