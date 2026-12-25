@@ -39,27 +39,29 @@ impl Platform {
     }
 
     /// The dtype this platform's kernels read a weight of `axes` axes stored
-    /// at `dtype` as, its codes as they are; `None` where it lands widened. A
-    /// PTQ1_0 ternary bank only CUDA and Metal decode in the dot. Offset-binary
-    /// codes under f16 gains CUDA alone reads: i4g32 is the u4g32 of the same
-    /// codes elsewhere, its gains in bf16, and i8g32 on Metal the u8g32, of
-    /// no routed bank (three axes). Of codes under f32 factors Metal reads
-    /// block FP8, of a routed bank; GGUF's K-quant blocks it reads none of.
+    /// at `dtype` as, its codes as they are; `None` where it lands widened.
+    /// Each engine's tests hold this to what its load accepts.
     #[must_use]
     pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
+        use Platform::{Cuda, Metal, Xla};
+        let routed = axes >= 3;
         let as_stored = match dtype {
-            Dtype::I4g32 if self != Platform::Cuda => return Some(Dtype::U4g32),
-            Dtype::I8g32 if self == Platform::Metal && axes <= 2 => return Some(Dtype::U8g32),
-            Dtype::I8g32 => self == Platform::Cuda,
-            Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
-            Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
-            Dtype::E4m3g128
-            | Dtype::E4m3tensor
-            | Dtype::U2g16k
-            | Dtype::I3g16k
-            | Dtype::U4g32k
-            | Dtype::U5g32k
-            | Dtype::I6g16k => !matches!(self, Platform::Metal),
+            // Offset-binary codes under f16 gains CUDA alone reads. i4g32 is
+            // the u4g32 of the same codes elsewhere, its gains in bf16.
+            Dtype::I4g32 if self != Cuda => return Some(Dtype::U4g32),
+            Dtype::I8g32 if self == Metal && !routed => return Some(Dtype::U8g32),
+            Dtype::I8g32 => self == Cuda,
+            Dtype::U8g32 => self == Metal && !routed,
+            // A ternary bank only these decode in the dot.
+            Dtype::Ptq1_0 => matches!(self, Cuda | Metal),
+            // Block FP8 under f32 factors, one a 128x128 block.
+            Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
+            Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
+            Dtype::Nvfp4 => matches!(self, Cuda | Metal),
+            // GGUF's K-quant blocks, of a dense product alone.
+            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => {
+                self == Cuda || (self == Xla && !routed)
+            }
             _ => true,
         };
         as_stored.then_some(dtype)
@@ -831,6 +833,9 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
         ] {
             assert_eq!(platform.reads_stored(Dtype::I4g32, 2), Some(four));
             assert_eq!(platform.reads_stored(Dtype::I8g32, 2), eight);
+            let cuda = platform == Platform::Cuda;
+            let table = platform.reads_stored(Dtype::E4m3tensor, 2);
+            assert_eq!(table, cuda.then_some(Dtype::E4m3tensor));
         }
     }
 

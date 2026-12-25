@@ -276,10 +276,29 @@ fn entry_serves(
     runtime::catalog::clear_program();
     let source =
         runtime::engine::load::open_source(path, served.program().program.checkpoint_files())?;
-    served
+    let contract = served
         .contract(&source, platform)
         .map_err(|why| anyhow::anyhow!("{why}"))?;
+    // What the engine's load compiles of it first.
+    let target = checkpoint::plan::StorageTarget::for_backend(storage(platform), 0, 1);
+    checkpoint::plan::compile(
+        &crate::import::checkpoint_metadata(path)?,
+        &contract,
+        target,
+    )?;
     Ok(served)
+}
+
+fn storage(platform: Platform) -> checkpoint::types::BackendKind {
+    use checkpoint::types::BackendKind;
+    match platform {
+        Platform::Cuda => BackendKind::Cuda,
+        Platform::Metal => BackendKind::Metal,
+        Platform::Vulkan => BackendKind::Vulkan,
+        Platform::Wgpu => BackendKind::Wgpu,
+        Platform::Xla => BackendKind::Xla,
+        Platform::Cerebras => BackendKind::Cerebras,
+    }
 }
 
 /// The precision an entry's deployment is packed at: the last it states.

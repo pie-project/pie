@@ -205,3 +205,20 @@ pub fn lacks(trace: &Trace, node: &Node) -> Option<KernelError> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use poem_ir::{Dtype, ParamLayout, Platform};
+
+    /// A stored format `Platform::reads_stored` says Metal reads is one its
+    /// load takes. Its products of one are asked op by op ([`super::lacks`]).
+    #[test]
+    fn a_format_said_to_be_read_is_one_a_load_takes() {
+        let every = Dtype::ALL.into_iter().filter(|d| !d.placed());
+        for (stored, axes) in every.flat_map(|d| [(d, 2), (d, 3)]) {
+            if let Some(read) = Platform::Metal.reads_stored(stored, axes) {
+                assert!(super::stored(read, &ParamLayout::Natural), "{stored:?}");
+            }
+        }
+    }
+}

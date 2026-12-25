@@ -144,6 +144,22 @@ mod tests {
         }
     }
 
+    /// A stored format `Platform::reads_stored` says the wafer reads is one
+    /// its load takes.
+    #[test]
+    fn a_format_said_to_be_read_is_one_a_load_takes() {
+        for stored in Dtype::ALL.into_iter().filter(|d| !d.placed()) {
+            let packed = poem::import::paired(stored).is_some() || stored.gguf_block().is_some();
+            let Some(read) = Platform::Cerebras
+                .reads_stored(stored, 2)
+                .filter(|_| packed)
+            else {
+                continue;
+            };
+            assert!(unpacks(read) || affine_bits(read).is_some(), "{stored:?}");
+        }
+    }
+
     #[test]
     fn a_relative_position_attention_is_refused_by_name() {
         let trace = trace_hybrid("rel-pos", &RelPos, Platform::Cerebras);
