@@ -1607,7 +1607,7 @@ fn resolve(src: &ztensor::Source, claim: Claim) -> Result<Vec<TensorContract>, E
 }
 /// How the codes `name` is stored as pair with the gains beside them, where
 /// it is read at the float `want`: offset-binary ones (i4g32, i8g32), e4m3
-/// ones under one f32 scale, or NVFP4's.
+/// ones under one f32 scale, or MXFP4's or NVFP4's.
 fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Option<Scales> {
     let Encoding::Quant(spec) = stored else {
         return None;
@@ -1616,6 +1616,7 @@ fn apart(name: &str, stored: &Encoding, shape: &[i64], want: &Encoding) -> Optio
         QuantScheme::Int4B8 | QuantScheme::Int8B128 => ScaleForm::F16Gains,
         QuantScheme::Fp8E4M3Tensor => ScaleForm::F32Tensor,
         QuantScheme::Nvfp4E2M1E4M3 => ScaleForm::E4m3TensorScaled,
+        QuantScheme::Mxfp4E2M1E8M0 => ScaleForm::RawE8M0,
         _ => return None,
     };
     (matches!(want, Encoding::Raw(_)) && !shape.is_empty()).then(|| Scales {
@@ -5016,6 +5017,14 @@ mod tests {
         writer
             .object("y", |o| o.shape([2, 64]).term(term).planes(bank))
             .expect("the bank lands");
+        // Its codes under an exponent a 32.
+        let term = ztensor::Term::parse(Dtype::Mxfp4.term()).expect("a type");
+        let powers = [127u8, 125, 130, 120];
+        writer
+            .object("z", |o| {
+                (o.shape([2, 64]).term(term)).planes([&nibbles[..], &powers[..]])
+            })
+            .expect("the bank lands");
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let param = |name: &str, dtype| crate::Param {
@@ -5034,6 +5043,7 @@ mod tests {
             param("wide", Dtype::Bf16),
             param("x", Dtype::Bf16),
             param("y", Dtype::Bf16),
+            param("z", Dtype::Bf16),
         ];
         let contract = own_contract(&src, &params, 1, Platform::Metal).expect("a contract");
         let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
@@ -5060,17 +5070,23 @@ mod tests {
             .map(|&c| 0.5 * checkpoint::codec::fp8::fp8_e4m3_to_f32(c))
             .collect();
         assert_eq!(floats("x"), want);
-        for (at, got) in floats("y").into_iter().enumerate() {
+        let e2m1 = |at: usize| {
             let code = nibbles[at / 2] >> (4 * (at % 2)) & 0xf;
             let size = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][usize::from(code & 7)];
-            let code = if code & 8 == 0 { size } else { -size };
+            if code & 8 == 0 { size } else { -size }
+        };
+        for (at, got) in floats("y").into_iter().enumerate() {
             let scale = checkpoint::codec::fp8::fp8_e4m3_to_f32(blocks[at / 16]);
-            let want = code * scale * rows[at / 64];
+            let want = e2m1(at) * scale * rows[at / 64];
             assert!(
                 (got - want).abs() <= want.abs() / 256.0,
                 "{at}: {got}, {want}"
             );
         }
+        let want: Vec<f32> = (0..128)
+            .map(|at| e2m1(at) * f32::exp2(f32::from(powers[at / 32]) - 127.0))
+            .collect();
+        assert_eq!(floats("z"), want);
     }
 
     /// Q4_K or Q8_0 columns read 128 at a time in another order (a GGUF's tiled

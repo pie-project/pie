@@ -57,8 +57,9 @@ impl Platform {
             // Block FP8 under f32 factors, one a 128x128 block.
             Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
             Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
-            // Metal has no kernel for a dense product of it.
+            // Metal has a kernel for a routed product of either alone.
             Dtype::Nvfp4 => self == Cuda || (self == Metal && routed),
+            Dtype::Mxfp4 => self != Metal || routed,
             // GGUF's Q2_K and Q3_K blocks, of a dense product alone; Q4_K to
             // Q6_K land widened on every engine (an import lands them in
             // affine codes).
