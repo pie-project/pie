@@ -5062,6 +5062,7 @@ impl Shell {
                 })?;
             }
         }
+        let clip_grids = (bindings.dit.grid, bindings.dit.token_grid);
         let probed = {
             let mut run = Run::new(
                 &tracer,
@@ -5167,7 +5168,14 @@ impl Shell {
         }
         if let Some(seat) = pixels {
             for (value, what) in [(seat.plane, "plane"), (seat.grid, "grid")] {
-                let handle = slots.0[value.0 as usize].ok_or_else(|| Fault::Unbound {
+                // A plane that keeps its clips' boxes answers on the fire's
+                // own grid.
+                let staged = match self.trace.values[value.0 as usize].def {
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::Grid) => clip_grids.0,
+                    poem_ir::Def::Input(poem_ir::RuntimeInput::TokenGrid { .. }) => clip_grids.1,
+                    _ => slots.0[value.0 as usize],
+                };
+                let handle = staged.ok_or_else(|| Fault::Unbound {
                     what: format!(
                         "value {}, the pixels output's {what}, which the carve gave no rectangle",
                         value.0
