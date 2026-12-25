@@ -15,13 +15,14 @@ load("./lib/nn.poem", "layernorm")
 load("./lib/sizes.poem", "sized")
 
 # Phi-2's tokenizer: GPT-2's byte-level BPE, 50257 ids then its added
-# whitespace runs.
+# whitespace runs; `<|endoftext|>` the token its text ends on (`eos`).
 GPT2_SPLIT_REGEX = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
 
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50295,
     split = GPT2_SPLIT_REGEX,
     specials = {"<|endoftext|>": 50256},
+    roles = {"eos": "<|endoftext|>"},
 )
 
 def phi2_attention(c, kv):

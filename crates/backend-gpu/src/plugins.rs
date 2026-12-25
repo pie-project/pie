@@ -1148,9 +1148,6 @@ fn visit_gpu_call<B: crate::backend::GpuApi>(
         let tag = match scheme {
             crate::kernels_slang::linear::kquant::Scheme::Q2K => "q2k",
             crate::kernels_slang::linear::kquant::Scheme::Q3K => "q3k",
-            crate::kernels_slang::linear::kquant::Scheme::Q4K => "q4k",
-            crate::kernels_slang::linear::kquant::Scheme::Q5K => "q5k",
-            crate::kernels_slang::linear::kquant::Scheme::Q6K => "q6k",
         };
         sink.tuning("stored_scheme", Tune::Str(tag));
     }
@@ -2171,6 +2168,7 @@ mod tests {
                     }
                     c.attrs.insert("causal".into(), BoundAttr::Bool(false));
                     c.attrs.insert("replicate".into(), BoundAttr::U32(0));
+                    c.attrs.insert("reflect".into(), BoundAttr::U32(0));
                     c.attrs.insert("depthwise".into(), BoundAttr::Bool(false));
                 }
                 "gather.rows" => {

@@ -68,6 +68,7 @@ template <typename T, bool ZERO_OOB>
       uint2);
 
 instantiate_embed_dense(bfloat16, bfloat)
+instantiate_embed_dense(float32, float)
 
 // An MXFP8 table's rows side by side (an Engram table): e4m3 codes, one
 // e8m0 exponent a 1x32 block of each row, each element decoded on the gather

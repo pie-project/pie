@@ -1,8 +1,10 @@
 #![allow(unsafe_code)]
 use half::{bf16, f16};
 
+use crate::error::Error;
 use crate::types::DType;
 
+use super::cast::decode_values;
 use super::fp8::fp8_e4m3_to_f32;
 #[cfg(target_arch = "x86_64")]
 use super::mxfp4::avx2;
@@ -12,21 +14,27 @@ pub enum EncodeOperand<'a> {
         bytes: &'a [u8],
         dtype: DType,
     },
-    /// FP8 codes under square `group`-wide block factors. The factor grid
-    /// restarts every `chunk_rows` rows at `chunk_blocks` rows of its own (a
-    /// checkpoint stored pre-sharded, each shard scaled apart); one chunk of
-    /// every row is the plain grid. The operand's rows start at the weight's
-    /// `first_row` and its columns at `first_col`.
+    /// Values as they are held, not narrowed to bf16.
+    Exact {
+        bytes: &'a [u8],
+        dtype: DType,
+    },
+    /// FP8 codes read under `blocks`, `ahead` rows into them.
     BlockScaledFp8 {
         bytes: &'a [u8],
-        factors: Vec<f32>,
-        scale_cols: usize,
-        group: usize,
-        chunk_rows: usize,
-        chunk_blocks: usize,
-        first_row: usize,
-        first_col: usize,
+        blocks: &'a Fp8Blocks,
+        ahead: usize,
     },
+}
+
+/// The factors of an FP8 weight and the grid they lie on. The rows read
+/// start at the weight's `first_row` and their columns at `first_col`.
+pub struct Fp8Blocks {
+    pub factors: Vec<f32>,
+    pub scale_cols: usize,
+    pub grid: Fp8BlockGrid,
+    pub first_row: usize,
+    pub first_col: usize,
 }
 
 /// How an FP8 weight's block factors cover it: `group`-wide square blocks,
@@ -103,9 +111,16 @@ pub fn fp8_block_grid(
 }
 
 impl EncodeOperand<'_> {
-    pub fn row_bf16(&self, row: usize, cols: usize, buf: &mut [f32]) {
+    pub fn row(&self, row: usize, cols: usize, buf: &mut [f32]) -> Result<(), Error> {
         match self {
-            EncodeOperand::Widened { bytes, dtype } => {
+            EncodeOperand::Exact { bytes, dtype } if *dtype != DType::Bf16 => {
+                let width = cols * dtype.bytes_ceil() as usize;
+                let values = decode_values(&bytes[row * width..(row + 1) * width], *dtype)?;
+                for (value, out) in values.iter().zip(buf) {
+                    *out = *value as f32;
+                }
+            }
+            EncodeOperand::Widened { bytes, dtype } | EncodeOperand::Exact { bytes, dtype } => {
                 let width = dtype.bytes_ceil() as usize;
                 let row_bytes = &bytes[row * cols * width..(row + 1) * cols * width];
                 let buf = &mut buf[..cols];
@@ -116,7 +131,7 @@ impl EncodeOperand<'_> {
                             // SAFETY: avx2 was just detected, and `row_bytes` is
                             // `cols` bf16s for the `cols` floats of `buf`.
                             unsafe { avx2::decode_bf16_row(row_bytes, buf) };
-                            return;
+                            return Ok(());
                         }
                         for (le, out) in row_bytes.as_chunks::<2>().0.iter().zip(buf.iter_mut()) {
                             let bits = u16::from_le_bytes(*le);
@@ -139,28 +154,33 @@ impl EncodeOperand<'_> {
             }
             EncodeOperand::BlockScaledFp8 {
                 bytes,
-                factors,
-                scale_cols,
-                group,
-                chunk_rows,
-                chunk_blocks,
-                first_row,
-                first_col,
+                blocks,
+                ahead,
             } => {
+                let Fp8BlockGrid {
+                    group,
+                    chunk_rows,
+                    chunk_blocks,
+                } = blocks.grid;
                 let row_bytes = &bytes[row * cols..(row + 1) * cols];
-                let at = first_row + row;
+                let at = blocks.first_row + ahead + row;
                 let block = (at / chunk_rows) * chunk_blocks + (at % chunk_rows) / group;
-                let scale_row = block * scale_cols;
+                let scale_row = block * blocks.scale_cols;
                 for (col, (&code, out)) in row_bytes.iter().zip(buf.iter_mut()).enumerate() {
-                    let factor = factors[scale_row + (first_col + col) / group];
+                    let factor = blocks.factors[scale_row + (blocks.first_col + col) / group];
                     *out = bf16::from_f32(fp8_e4m3_to_f32(code) * factor).to_f32();
                 }
             }
         }
+        Ok(())
     }
 }
 
-pub type EncodeRowJob<'a> = dyn Fn(usize, &mut [f32], &mut [u8], &mut [u8]) + Sync + 'a;
+/// Codes a row of values into its codes and the planes beside them.
+pub type EncodeRow = dyn Fn(&[f32], &mut [u8], &mut [u8]) -> Result<(), Error> + Sync;
+
+pub type EncodeRowJob<'a> =
+    dyn Fn(usize, &mut [f32], &mut [u8], &mut [u8]) -> Result<(), Error> + Sync + 'a;
 
 #[allow(
     clippy::disallowed_methods,
@@ -174,7 +194,7 @@ pub fn encode_rows(
     out: &mut [u8],
     scales: &mut [u8],
     job: &EncodeRowJob<'_>,
-) {
+) -> Result<(), Error> {
     let workers = if rows * cols < (1 << 20) {
         1
     } else {
@@ -187,14 +207,15 @@ pub fn encode_rows(
         for row in 0..rows {
             let out = &mut out[row * out_row_bytes..(row + 1) * out_row_bytes];
             let scale = &mut scales[row * scale_row_bytes..(row + 1) * scale_row_bytes];
-            job(row, &mut buf, out, scale);
+            job(row, &mut buf, out, scale)?;
         }
-        return;
+        return Ok(());
     }
     let rows_per = rows.div_ceil(workers);
     std::thread::scope(|scope| {
         let mut out_rest = out;
         let mut scale_rest = scales;
+        let mut workers = Vec::new();
         let mut start = 0usize;
         while start < rows {
             let count = rows_per.min(rows - start);
@@ -205,17 +226,21 @@ pub fn encode_rows(
                 std::mem::take(&mut scale_rest).split_at_mut(count * scale_row_bytes);
             scale_rest = next;
             let first = start;
-            scope.spawn(move || {
+            workers.push(scope.spawn(move || {
                 let mut buf = vec![0.0f32; cols];
                 for i in 0..count {
                     let out = &mut out_chunk[i * out_row_bytes..(i + 1) * out_row_bytes];
                     let scale = &mut scale_chunk[i * scale_row_bytes..(i + 1) * scale_row_bytes];
-                    job(first + i, &mut buf, out, scale);
+                    job(first + i, &mut buf, out, scale)?;
                 }
-            });
+                Ok(())
+            }));
             start += count;
         }
-    });
+        workers
+            .into_iter()
+            .try_for_each(|worker| worker.join().expect("an encode worker does not panic"))
+    })
 }
 
 #[cfg(test)]
@@ -269,21 +294,23 @@ mod tests {
         assert_eq!((grid.chunk_rows, grid.chunk_blocks), (320, 3));
         // 0x38 is 1.0 in e4m3
         let codes = vec![0x38u8; 66 * 128];
-        let operand = EncodeOperand::BlockScaledFp8 {
-            bytes: &codes,
+        let blocks = Fp8Blocks {
             factors: vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0],
             scale_cols: 1,
-            group: grid.group,
-            chunk_rows: grid.chunk_rows,
-            chunk_blocks: grid.chunk_blocks,
-            first_row: 255,
+            grid,
+            first_row: 200,
             first_col: 0,
+        };
+        let operand = EncodeOperand::BlockScaledFp8 {
+            bytes: &codes,
+            blocks: &blocks,
+            ahead: 55,
         };
         let mut buf = vec![0.0f32; 128];
         // rows 255, 256, 319 and 320 of the weight: the first chunk's second
         // block, its short tail, then the second chunk's first block
         for (row, want) in [(0, 2.0), (1, 4.0), (64, 4.0), (65, 8.0)] {
-            operand.row_bf16(row, 128, &mut buf);
+            operand.row(row, 128, &mut buf).unwrap();
             assert_eq!(buf[0], want, "operand row {row}");
         }
     }

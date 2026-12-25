@@ -985,14 +985,9 @@ pub struct MemoryConfig {
     /// (the tiers are the device and, where there is one, the host), so kv
     /// pressure on a device with no host tier restarts processes.
     pub budget_disk: Option<ByteSize>,
-    /// Where the disk tier's slot files go. Omit for
-    /// `<cache_dir>/kv/<checkpoint digest>`.
+    /// Where the disk tier's slot files go. Omit for a directory of the
+    /// checkpoint's own under `<cache_dir>/kv`.
     pub disk_path: Option<PathBuf>,
-    /// Keeps the disk tier for the next run: its slot files stay under
-    /// `disk_path` with a journal of the sealed pages they hold, and a
-    /// restart takes those pages back as cache. Off by default; cuda only,
-    /// and not for a model with recurrent state or a window.
-    pub disk_persistent: bool,
     /// How much of the device budget this load gives back to the system's
     /// memory pressure, in `[0, 1]`: the device target is
     /// `floor + (budget - floor) * (1 - yield * pressure)`, with pressure
@@ -1053,7 +1048,6 @@ impl MemoryConfig {
             // Absent: the engine's derived tier; a stated 0: none.
             disk_kv_budget: self.budget_disk.map(|b| b.as_bytes()),
             disk_kv_dir: self.disk_path.clone(),
-            disk_kv_persistent: self.disk_persistent,
             kv_export: false,
             host_programs: None,
             weights_held: true,
@@ -1083,9 +1077,9 @@ impl MemoryConfig {
         );
         let none = self.budget_disk.is_some_and(|b| b.as_bytes() == 0);
         ensure!(
-            !none || (self.disk_path.is_none() && !self.disk_persistent),
-            "engine.memory.disk_path or disk_persistent names a disk tier, but budget_disk \
-             = 0 states none; omit budget_disk (a derived tier) or remove them"
+            !none || self.disk_path.is_none(),
+            "engine.memory.disk_path names a disk tier, but budget_disk \
+             = 0 states none; omit budget_disk (a derived tier) or remove it"
         );
         for (key, budget) in [
             ("budget_device", self.budget_device),
@@ -1368,8 +1362,8 @@ device = ["metal:0"]
     /// to the engine (derived from what can be parked, within the free
     /// disk), on unified and discrete devices alike, so kv pressure
     /// suspends to disk rather than restarting processes. A stated 0 is no
-    /// disk tier, a positive budget is its size, and a disk path or
-    /// persistence beside a stated 0 is refused by name.
+    /// disk tier, a positive budget is its size, and a disk path beside a
+    /// stated 0 is refused by name.
     #[test]
     fn a_default_home_has_a_disk_tier_and_0_states_none() {
         let unset = Config::parse(MINIMAL_METAL).unwrap();
@@ -1388,16 +1382,15 @@ device = ["metal:0"]
         let sized = format!("{MINIMAL_METAL}\n[engine.memory]\nbudget_disk = \"2GiB\"\n");
         let cfg = Config::parse(&sized).unwrap();
         assert_eq!(cfg.engine.memory.residency().disk_kv_budget, Some(2 << 30));
-        for stray in ["disk_path = \"/nvme/pie\"", "disk_persistent = true"] {
-            let derived = format!("{MINIMAL_METAL}\n[engine.memory]\n{stray}\n");
-            Config::parse(&derived).expect("a path or persistence for the derived tier");
-            let toml = format!("{MINIMAL_METAL}\n[engine.memory]\nbudget_disk = \"0B\"\n{stray}\n");
-            let refused = Config::parse(&toml).expect_err(stray);
-            assert!(
-                format!("{refused:#}").contains("budget_disk = 0 states none"),
-                "{stray}: {refused:#}"
-            );
-        }
+        let path = "disk_path = \"/nvme/pie\"";
+        let derived = format!("{MINIMAL_METAL}\n[engine.memory]\n{path}\n");
+        Config::parse(&derived).expect("a path for the derived tier");
+        let toml = format!("{MINIMAL_METAL}\n[engine.memory]\nbudget_disk = \"0B\"\n{path}\n");
+        let refused = Config::parse(&toml).expect_err(path);
+        assert!(
+            format!("{refused:#}").contains("budget_disk = 0 states none"),
+            "{refused:#}"
+        );
     }
 
     /// A staged engine keeps the 64-bit ring's 15 frames.

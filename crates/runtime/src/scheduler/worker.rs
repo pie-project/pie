@@ -1892,19 +1892,30 @@ impl BatchScheduler {
                                 .saturating_add(Duration::from_secs(60) * stall_dumps)
                         {
                             stall_dumps += 1;
-                            tracing::error!(
-                                engine_id,
-                                "stalled for {stalled_for:?} (no progress, work queued or \
-                                 in flight); state:\n{}",
-                                Self::render_debug_dump(
+                            let firing = in_flight_launches.front().is_some_and(|front| {
+                                matches!(&front.state, LaunchState::Accepted(c) if !c.is_settled())
+                            });
+                            if firing {
+                                // Long rows on a slow device, not a stall.
+                                tracing::warn!(
                                     engine_id,
-                                    &pending,
-                                    &in_flight_launches,
-                                    &in_flight_control,
-                                    &instances,
-                                    &frame_policy,
-                                ),
-                            );
+                                    "the device has been on one fire for {stalled_for:?}"
+                                );
+                            } else {
+                                tracing::error!(
+                                    engine_id,
+                                    "stalled for {stalled_for:?} (no progress, work queued or \
+                                     in flight); state:\n{}",
+                                    Self::render_debug_dump(
+                                        engine_id,
+                                        &pending,
+                                        &in_flight_launches,
+                                        &in_flight_control,
+                                        &instances,
+                                        &frame_policy,
+                                    ),
+                                );
+                            }
                         }
                         None
                     }

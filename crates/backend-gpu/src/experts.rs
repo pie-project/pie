@@ -2,6 +2,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use checkpoint::file::serve::{Artifact, FirstReads, is_artifact};
 use checkpoint::plan::{LoadPlan, StorageInstr};
 use engine::load::Tiers;
 use poem_ir::{Def, Operation, Trace, ValueId};
@@ -30,6 +32,9 @@ fn copy_threads() -> usize {
 pub struct Mapping {
     /// Each mapped checkpoint file, by its id in the streaming plan.
     maps: BTreeMap<u32, memmap2::Mmap>,
+    /// What checks the bytes the weight cache's slots are filled with, of
+    /// the file that states its blocks' digests (a `.zt` artifact).
+    reads: Option<(u32, std::sync::Mutex<FirstReads>)>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -69,6 +74,14 @@ impl Mapping {
     pub fn release(&self) {
         match self.never {}
     }
+
+    pub fn first_read<T>(
+        &self,
+        _pieces: &[(u32, u64, u64)],
+        _read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match self.never {}
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,6 +95,7 @@ impl Mapping {
         used: &std::collections::BTreeSet<u32>,
     ) -> Result<Mapping> {
         let mut maps = BTreeMap::new();
+        let mut reads = None;
         for decl in files.iter().filter(|decl| used.contains(&decl.id.0)) {
             let path = std::path::Path::new(&decl.path);
             let path = if path.is_absolute() {
@@ -90,8 +104,33 @@ impl Mapping {
                 snapshot.join(path)
             };
             maps.insert(decl.id.0, Mapping::map(&path)?);
+            if is_artifact(&path) {
+                let artifact = std::sync::Arc::new(Artifact::open(&path)?);
+                // Its reads are named by their places in the file.
+                let first = FirstReads::of(artifact, 0);
+                reads = Some((decl.id.0, std::sync::Mutex::new(first)));
+            }
         }
-        Ok(Mapping { maps })
+        Ok(Mapping { maps, reads })
+    }
+
+    /// Runs `read`, which copies `pieces` (`(file, offset, bytes)`) out of
+    /// the mapping, and beside it checks the artifact's blocks they cover
+    /// that were not yet read.
+    pub fn first_read<T>(
+        &self,
+        pieces: &[(u32, u64, u64)],
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let Some((file, first)) = &self.reads else {
+            return read();
+        };
+        let mine = pieces.iter().filter(|(of, ..)| of == file);
+        first.lock().expect("lock poisoned").beside(
+            mine.map(|&(_, at, bytes)| (at, bytes)),
+            read,
+            Fault::Residency,
+        )
     }
 
     fn map(path: &std::path::Path) -> Result<memmap2::Mmap> {
@@ -146,6 +185,9 @@ impl Mapping {
             // SAFETY: a read-only private file mapping; dropping its pages
             // makes the next read fault them back in from the file, unchanged.
             let _ = unsafe { map.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+        if let Some((_, first)) = &self.reads {
+            first.lock().expect("lock poisoned").let_go();
         }
     }
 }
@@ -235,6 +277,37 @@ impl HostPlane {
         end: u64,
         mut put: impl FnMut(u64, &[u8]),
     ) -> Result<()> {
+        self.pieces(start, end, |rel, (file, src, take)| {
+            let bytes = map.bytes(file, src, take).ok_or(Fault::Ceiling {
+                what: "bytes of the mapped checkpoint",
+                need: src + take,
+                have: map.len(file),
+            })?;
+            put(rel, bytes);
+            Ok(())
+        })
+    }
+
+    /// Adds where rows `rows` lie, `(file, offset, bytes)` a piece.
+    pub fn locate(
+        &self,
+        rows: std::ops::Range<u64>,
+        into: &mut Vec<(u32, u64, u64)>,
+    ) -> Result<()> {
+        self.pieces(rows.start * self.per, rows.end * self.per, |_, piece| {
+            into.push(piece);
+            Ok(())
+        })
+    }
+
+    /// Where the plane's bytes `[start, end)` lie, each contiguous piece
+    /// (`(file, offset, bytes)`) handed to `put` with its place past `start`.
+    fn pieces(
+        &self,
+        start: u64,
+        end: u64,
+        mut put: impl FnMut(u64, (u32, u64, u64)) -> Result<()>,
+    ) -> Result<()> {
         let mut at = start;
         let first = self.runs.partition_point(|run| run.virt + run.len <= at);
         for run in &self.runs[first..] {
@@ -244,12 +317,7 @@ impl HostPlane {
                 }
                 let (src, avail) = run.at(at);
                 let take = avail.min(end - at);
-                let bytes = map.bytes(run.file, src, take).ok_or(Fault::Ceiling {
-                    what: "bytes of the mapped checkpoint",
-                    need: src + take,
-                    have: map.len(run.file),
-                })?;
-                put(at - start, bytes);
+                put(at - start, (run.file, src, take))?;
                 at += take;
             }
             if at >= end || run.virt > at {

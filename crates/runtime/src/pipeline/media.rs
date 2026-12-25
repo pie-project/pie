@@ -216,6 +216,31 @@ impl std::fmt::Display for RunRefusal {
 impl std::error::Error for RunRefusal {}
 
 impl Run {
+    /// What it is, hashed: each still as it was prepared, where it goes, and
+    /// the rows the program makes.
+    #[must_use]
+    pub fn name(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"pie:media-rows:v1");
+        h.update(&self.rows.to_le_bytes());
+        h.update(&(self.stills.len() as u64).to_le_bytes());
+        for laid in &self.stills {
+            h.update(&crate::inferlet::host::media::span_digest(&laid.span));
+            let (kind, a, b) = match laid.lay {
+                Lay::At(at) => (1u8, at.offset, at.stride),
+                Lay::Placed { row, col } => (2, row, col),
+            };
+            h.update(&[kind]);
+            h.update(&a.to_le_bytes());
+            h.update(&b.to_le_bytes());
+        }
+        for &(row, mark) in &self.marks {
+            h.update(&row.to_le_bytes());
+            h.update(&mark.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
     /// Its stills, each laid at rows of its own: a fire may hold some of
     /// its rows and only the stills landing in them.
     #[must_use]

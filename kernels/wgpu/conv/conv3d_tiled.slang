@@ -48,6 +48,8 @@ struct Params {
     int pw;
     int causal;
     int replicate;
+    // The axes padded by reflection: the same bits.
+    int reflect;
     int clips;
     int rows_out;
     uint has_bias;
@@ -72,37 +74,49 @@ groupshared int4 clip_box[BM];
 groupshared int src[BM];
 groupshared int live;
 
+// Index `at` past an edge of an axis `n` long: mirrored about the edge, the
+// edge not repeated (torch's `reflect`), where `reflect` is set; else the
+// edge voxel. The host refuses a clip too small to mirror its pads; the
+// clamp keeps such a read inside the axis.
+int past_edge(int at, int n, int reflect) {
+    if (reflect != 0) {
+        at = at < 0 ? -at : 2 * (n - 1) - at;
+    }
+    return clamp(at, 0, n - 1);
+}
+
 int tap_row(int4 box, int4 at, int it, int ih, int iw) {
     int hi = at.y + ih * params.dh;
     int wi = at.z + iw * params.dw;
     if (at.w < 0) {
         return -1;
     }
-    // Past a spatial edge: the edge voxel where the axis replicates.
+    // Past a spatial edge: the edge voxel where the axis replicates, the
+    // voxel mirrored inside it where it reflects.
     if (hi < 0 || hi >= box.y) {
-        if ((params.replicate & 2) == 0) {
+        if (((params.replicate | params.reflect) & 2) == 0) {
             return -1;
         }
-        hi = clamp(hi, 0, box.y - 1);
+        hi = past_edge(hi, box.y, params.reflect & 2);
     }
     if (wi < 0 || wi >= box.z) {
-        if ((params.replicate & 4) == 0) {
+        if (((params.replicate | params.reflect) & 4) == 0) {
             return -1;
         }
-        wi = clamp(wi, 0, box.z - 1);
+        wi = past_edge(wi, box.z, params.reflect & 4);
     }
     int ti = at.x + it * params.dt;
     if (ti < 0) {
-        if ((params.replicate & 1) == 0) {
+        if (((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = 0;
+        ti = past_edge(ti, box.x, params.reflect & 1);
     }
     if (ti >= box.x) {
-        if (params.causal != 0 || (params.replicate & 1) == 0) {
+        if (params.causal != 0 || ((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = box.x - 1;
+        ti = past_edge(ti, box.x, params.reflect & 1);
     }
     return box.w + (ti * box.y + hi) * box.z + wi;
 }

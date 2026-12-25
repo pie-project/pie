@@ -356,6 +356,13 @@ fn into_turn(payload: ClientMessage) -> Result<TurnInput, String> {
             client::ServeBody::INLINE_MAX
         ));
     }
+    if let ClientMessage::Serve {
+        body: client::ServeBody::Open { .. },
+        ..
+    } = &payload
+    {
+        return Err("a request served here comes with its whole body".to_string());
+    }
     Ok(TurnInput {
         message: payload,
         blobs: Vec::new(),

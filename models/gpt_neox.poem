@@ -16,11 +16,12 @@ load("./lib/sizes.poem", "sized")
 
 # The GPT-NeoX-20B tokenizer Pythia shares: byte-level BPE over NFC text,
 # 50254 merges' tokens and 23 added runs of spaces after them, its two
-# specials first.
+# specials first, `<|endoftext|>` the token its text ends on (`eos`).
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50277,
     nfc = True,
     specials = {"<|endoftext|>": 0, "<|padding|>": 1},
+    roles = {"eos": "<|endoftext|>"},
 )
 
 def neox_attention(c):

@@ -56,7 +56,7 @@ def convnext_rows(dim, ffn, eps, taps = 7):
 def vocos(c, rows = None):
     """Vocos of dimensions `c`: its reading takes a clip of mel frames
     (`mel`, time along the clip, `[t, 1, 1, mels]`), as many as `rows`
-    states (the cap of the family it vocodes for; none stated alone), and
+    states (the cap of the family it vocodes for; no most alone), and
     writes each frame's `n_fft / 2 + 1` STFT bins, their `magnitude` and
     `phase`."""
     s = struct(

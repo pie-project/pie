@@ -104,6 +104,19 @@ impl ChatProtocol {
         }
     }
 
+    /// What no request to this deployment can be served, by how its server
+    /// is set up, in this protocol's error shape: a 501 whose reason the
+    /// client reads ([`ApiError::openai_unservable`]).
+    pub fn unservable(&self, message: impl Into<String>) -> ApiError {
+        match self {
+            Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {
+                ApiError::openai_unservable(message)
+            }
+            Self::Anthropic => ApiError::anthropic_unservable(message),
+            Self::Gemini { .. } => ApiError::gemini_unservable(message),
+        }
+    }
+
     /// The reply is frames rather than one body.
     pub fn streams(&self, req: &ChatRequest) -> bool {
         match self {

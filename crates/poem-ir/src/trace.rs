@@ -38,19 +38,66 @@ impl Platform {
         }
     }
 
-    /// Whether this platform's kernels read a weight of `axes` axes stored at
-    /// `dtype` as stored: a PTQ1_0 ternary bank only CUDA and Metal decode in
-    /// the dot, and of codes under f32 or f16 factors Metal reads block FP8
-    /// alone, of a routed bank (three axes); elsewhere it lands widened.
+    /// The dtype this platform's kernels read a weight of `axes` axes stored
+    /// at `dtype` as, its codes as they are; `None` where it lands widened.
+    /// Each engine's tests hold this to what its load accepts.
     #[must_use]
-    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> bool {
-        match dtype {
-            Dtype::Ptq1_0 => matches!(self, Platform::Cuda | Platform::Metal),
-            Dtype::E4m3tile128 => !matches!(self, Platform::Metal) || axes >= 3,
-            Dtype::E4m3g128 | Dtype::E4m3tensor | Dtype::I4g32 | Dtype::I8g32 => {
-                !matches!(self, Platform::Metal)
-            }
+    pub fn reads_stored(self, dtype: Dtype, axes: usize) -> Option<Dtype> {
+        use Platform::{Cuda, Metal, Xla};
+        let routed = axes >= 3;
+        let as_stored = match dtype {
+            // Offset-binary codes under f16 gains CUDA alone reads. i4g32 is
+            // the u4g32 of the same codes elsewhere, its gains in bf16.
+            Dtype::I4g32 if self != Cuda => return Some(Dtype::U4g32),
+            Dtype::I8g32 if self == Metal && !routed => return Some(Dtype::U8g32),
+            Dtype::I8g32 => self == Cuda,
+            Dtype::U8g32 => self == Metal && !routed,
+            // A ternary weight only these decode in the dot, Metal no routed one.
+            Dtype::Ptq1_0 => self == Cuda || (self == Metal && !routed),
+            // Block FP8 under f32 factors, one a 128x128 block.
+            Dtype::E4m3tile128 => matches!(self, Cuda | Xla) || (self == Metal && routed),
+            Dtype::E4m3g128 | Dtype::E4m3tensor => self == Cuda,
+            // Metal has a kernel for a routed product of either alone.
+            Dtype::Nvfp4 => self == Cuda || (self == Metal && routed),
+            Dtype::Mxfp4 => self != Metal || routed,
+            // GGUF's Q2_K and Q3_K blocks, of a dense product alone; Q4_K to
+            // Q6_K land widened on every engine (an import lands them in
+            // affine codes).
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda || (self == Xla && !routed),
+            Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k => false,
             _ => true,
+        };
+        as_stored.then_some(dtype)
+    }
+
+    /// Whether this platform's token row gather (`gather.embed`, its plain
+    /// form) reads a table its kernels read as `read`
+    /// ([`Platform::reads_stored`]) as it is; a table it does not lands at
+    /// the model's own precision, and a head tied to it with it. Each
+    /// engine's tests hold this to what its gather serves.
+    #[must_use]
+    pub fn gathers_stored(self, read: Dtype) -> bool {
+        use Platform::{Cerebras, Cuda, Metal, Vulkan, Wgpu, Xla};
+        match read {
+            Dtype::Bf16 => true,
+            // CUDA's gather reads rows of the activations' own float; the
+            // wafer cuts its rows to bf16 from bf16 or f32.
+            Dtype::F16 => matches!(self, Cuda | Metal | Xla),
+            Dtype::F32 => matches!(self, Metal | Xla | Cerebras),
+            // Affine codes under scales and biases: CUDA's and Metal's gathers
+            // decode 4 and 8 bits, the wafer decodes at load no u8g32.
+            Dtype::U4g64 | Dtype::U4g32 | Dtype::U8g64 => true,
+            Dtype::U8g32 => self != Cerebras,
+            Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
+                matches!(self, Xla | Vulkan | Wgpu | Cerebras)
+            }
+            // Offset-binary codes under f16 gains.
+            Dtype::I4g32 | Dtype::I8g32 => self == Cuda,
+            // A ternary table, its blocks decoded as its rows land.
+            Dtype::Ptq1_0 => matches!(self, Cuda | Metal),
+            // GGUF's Q2_K and Q3_K blocks.
+            Dtype::U2g16k | Dtype::I3g16k => self == Cuda,
+            _ => false,
         }
     }
 
@@ -494,6 +541,28 @@ impl Trace {
         })
     }
 
+    /// The weights a token row gather (`gather.embed`, its plain form: no
+    /// taps, scales or concatenation) reads whole rows of, each once.
+    pub fn gathered_tables(&self) -> impl Iterator<Item = &crate::Param> + '_ {
+        let mut seen = std::collections::BTreeSet::new();
+        self.nodes.iter().filter_map(move |node| {
+            let Operation::Gather(crate::ops::Gather::Embed {
+                table,
+                weights: None,
+                scales: None,
+                concat: false,
+                ..
+            }) = &node.op
+            else {
+                return None;
+            };
+            let crate::Def::Weight(at) = self.values.get(table.0 as usize)?.def else {
+                return None;
+            };
+            seen.insert(at).then(|| self.params.get(at as usize))?
+        })
+    }
+
     /// How many patch rows fold into one row a tower hands the trunk: the
     /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
     /// after another on a path, each `side * side`. Merges side by side
@@ -561,11 +630,18 @@ impl Trace {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInput {
     pub name: String,
     #[serde(default)]
     pub rows: Option<RowCount>,
+    /// The voxels a lane of it reads at the program's default size (the
+    /// size its meta publishes, which a request naming none is drawn at):
+    /// the floor a load seats of it where it can, a deployment seating less
+    /// said by name. Stated on the readings an ordinary request passes
+    /// through, whatever `rows` states; at most its most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<u32>,
     /// The lanes of it one pass carries that is never cut (a guided pair:
     /// the conditional and the unconditional, read together), where the
     /// program states them: each such input's rows, as `rows` states them,
@@ -577,6 +653,26 @@ pub struct GuestInput {
     /// by the input's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<[u32; 2]>,
+}
+
+/// Its `Debug` text leaves out a `default` it does not state, so a trace
+/// stating none reads, and is digested, as before the field was.
+impl std::fmt::Debug for GuestInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let GuestInput {
+            name,
+            rows,
+            default,
+            lanes,
+            grid,
+        } = self;
+        let mut s = f.debug_struct("GuestInput");
+        s.field("name", name).field("rows", rows);
+        if let Some(default) = default {
+            s.field("default", default);
+        }
+        s.field("lanes", lanes).field("grid", grid).finish()
+    }
 }
 
 /// The rows a lane binding an input carries; the guest pads its rows on device to them.
@@ -781,6 +877,24 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
     use super::Platform;
     use crate::value::Dtype;
 
+    /// Codes under f16 gains are read as they are on CUDA alone.
+    #[test]
+    fn codes_under_f16_gains_are_affine_ones_past_cuda() {
+        for (platform, four, eight) in [
+            (Platform::Cuda, Dtype::I4g32, Some(Dtype::I8g32)),
+            (Platform::Metal, Dtype::U4g32, Some(Dtype::U8g32)),
+            (Platform::Vulkan, Dtype::U4g32, None),
+            (Platform::Wgpu, Dtype::U4g32, None),
+            (Platform::Xla, Dtype::U4g32, None),
+        ] {
+            assert_eq!(platform.reads_stored(Dtype::I4g32, 2), Some(four));
+            assert_eq!(platform.reads_stored(Dtype::I8g32, 2), eight);
+            let cuda = platform == Platform::Cuda;
+            let table = platform.reads_stored(Dtype::E4m3tensor, 2);
+            assert_eq!(table, cuda.then_some(Dtype::E4m3tensor));
+        }
+    }
+
     /// A PTQ1_0 artifact lands as stored on CUDA and Metal, and widened
     /// (its weights at the model's own precision) on every other platform.
     #[test]
@@ -795,11 +909,14 @@ mod a_ternary_bank_is_read_as_stored_only_where_decoded_in_the_dot {
         ] {
             let decodes = matches!(platform, Platform::Cuda | Platform::Metal);
             assert_eq!(
-                platform.reads_stored(Dtype::Ptq1_0, 2),
+                platform.reads_stored(Dtype::Ptq1_0, 2).is_some(),
                 decodes,
                 "{platform:?}"
             );
-            assert!(platform.reads_stored(Dtype::Bf16, 2), "{platform:?}");
+            assert!(
+                platform.reads_stored(Dtype::Bf16, 2).is_some(),
+                "{platform:?}"
+            );
         }
     }
 }

@@ -134,6 +134,7 @@ pub enum RaggedArm {
 pub(crate) fn prefill_ragged_symbol(
     op: &'static str,
     g: &PrefillGeometry,
+    head_dim: u32,
     arm: RaggedArm,
     half: bool,
 ) -> Result<String, Error> {
@@ -152,11 +153,10 @@ pub(crate) fn prefill_ragged_symbol(
         }
     };
     let traits = if half { "HalfTraits" } else { "PagedTraits" };
-    Ok(format!(
-        "::pie::attn::fa2::BatchPrefillWithRaggedKVCacheKernel<\
-         ::pie::attn::fa2::{traits}<::pie::attn::fa2::MaskMode::{mask}, \
+    let traits = format!(
+        "::pie::attn::fa2::{traits}<::pie::attn::fa2::MaskMode::{mask}, \
          {q}, {mmaq}, {kv}, {dqk}, {dvo}, {wq}, {wkv}, \
-         ::pie::attn::fa2::{variant}>, ::pie::attn::fa2::{params}>",
+         ::pie::attn::fa2::{variant}>",
         q = g.cta_tile_q,
         mmaq = g.num_mma_q,
         kv = g.num_mma_kv,
@@ -164,6 +164,15 @@ pub(crate) fn prefill_ragged_symbol(
         dvo = g.num_mma_d_vo,
         wq = g.num_warps_q,
         wkv = g.num_warps_kv,
+    );
+    let traits = if head_dim == g.head_dim {
+        traits
+    } else {
+        format!("::pie::attn::fa2::NarrowHead<{traits}, {head_dim}>")
+    };
+    Ok(format!(
+        "::pie::attn::fa2::BatchPrefillWithRaggedKVCacheKernel<\
+         {traits}, ::pie::attn::fa2::{params}>"
     ))
 }
 
@@ -238,6 +247,8 @@ pub(crate) fn prefill<P>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaggedPoint {
     pub head_dim: u32,
+    /// The width of the tile the head runs in, its own or the next stamped.
+    pub tile_dim: u32,
     pub cta_tile_q: u32,
     pub arm: RaggedArm,
     pub padded_batch_size: u32,
@@ -255,8 +266,8 @@ pub(crate) fn prefill_ragged<P>(
 ) -> Result<(), Error> {
     let geometry = PrefillGeometry::derive(
         op,
-        at.head_dim,
-        [at.head_dim; 2],
+        at.tile_dim,
+        [at.tile_dim; 2],
         at.cta_tile_q,
         KvWidth::BF16,
         &at.device,
@@ -265,7 +276,7 @@ pub(crate) fn prefill_ragged<P>(
         op,
         Fire::at(kernel(
             FILE,
-            &prefill_ragged_symbol(op, &geometry, at.arm, at.half)?,
+            &prefill_ragged_symbol(op, &geometry, at.head_dim, at.arm, at.half)?,
         ))
         .apply(
             Launch::grid(

@@ -110,6 +110,20 @@ pub fn run(
         }
         None => None,
     };
+    // The logits are CUDA's (and ROCm's) alone: a config naming another
+    // engine is refused, not answered by CUDA in its place.
+    if let Some(kind) = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(|e| e.get("type"))
+        .and_then(toml::Value::as_str)
+        .filter(|kind| !matches!(*kind, "cuda" | "rocm"))
+    {
+        bail!(
+            "`pie-doctor logits` runs on the CUDA and ROCm engines only, and this config names \
+             `{kind}`: serve it on `{kind}` with `pie-server` instead"
+        );
+    }
 
     if !models_dir_cli_set
         && let Some(dir) = cfg_doc
@@ -165,6 +179,15 @@ pub fn run(
             .exists()
             .then_some(default_profiles.as_path()),
     };
+    let memory: server::config::MemoryConfig = cfg_doc
+        .as_ref()
+        .and_then(|d| d.get("engine"))
+        .and_then(|e| e.get("memory"))
+        .cloned()
+        .map(toml::Value::try_into)
+        .transpose()
+        .context("reading `[engine.memory]`")?
+        .unwrap_or_default();
     let steps = tune::teacher_forced_logits(
         &artifact,
         &deployment,
@@ -172,6 +195,7 @@ pub fn run(
         args.prefill,
         args.top_k,
         args.device,
+        memory.residency().device,
         profiles,
         !args.no_measure,
         args.dump_logits.as_deref(),

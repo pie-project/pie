@@ -16,6 +16,7 @@ pub mod feeds;
 pub mod fire;
 pub mod law;
 pub mod profile;
+pub mod prologue;
 pub mod reload;
 pub mod sanitize;
 mod serves;
@@ -28,4 +29,4 @@ pub use dispatch::{
     DispatchGather, DispatchLinear, DispatchProbe, DispatchSampling, DispatchSsm,
 };
 pub use error::{Error, KernelError, Result};
-pub use serves::{Feature, admit};
+pub use serves::{Feature, admit, metal, unserved};

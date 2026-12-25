@@ -30,6 +30,8 @@ pub struct SpeechRequest {
     /// the request says): a model that cannot honour it refuses it.
     pub speed: f64,
     pub seed: Option<u64>,
+    /// How it is to be said: a model that reads none refuses them.
+    pub instructions: Option<String>,
 }
 
 /// The most characters `input` holds, as OpenAI's.
@@ -104,16 +106,6 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
             Some("speed"),
         ));
     }
-    if wire
-        .instructions
-        .as_deref()
-        .is_some_and(|i| !i.trim().is_empty())
-    {
-        return Err(ApiError::openai(
-            "instructions are not read by this model",
-            Some("instructions"),
-        ));
-    }
     match wire.stream_format.as_deref() {
         None | Some("audio") => {}
         Some("sse") => {
@@ -137,6 +129,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         language: wire.language.filter(|l| !l.trim().is_empty()),
         speed,
         seed: wire.seed,
+        instructions: wire.instructions.filter(|i| !i.trim().is_empty()),
     })
 }
 
@@ -169,10 +162,6 @@ mod tests {
         assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "speed": 9}"#),
             "speed"
-        );
-        assert_eq!(
-            param(r#"{"input": "Hi", "voice": "ryan", "instructions": "whisper"}"#),
-            "instructions"
         );
         assert_eq!(
             param(r#"{"input": "Hi", "voice": "ryan", "stream_format": "sse"}"#),

@@ -255,6 +255,8 @@ impl Linker {
         let process_ctx = ProcessCtx::new(process_id, output, &policy, main.script).await?;
         let mut store = Store::new(&engine, process_ctx);
         store.limiter(|ctx| ctx.limits());
+        // A guest may hand over in one call at most what it can hold.
+        store.set_hostcall_fuel(store.hostcall_fuel().max(policy.memory_limit));
 
         let pre = Self::pre(
             &engine,

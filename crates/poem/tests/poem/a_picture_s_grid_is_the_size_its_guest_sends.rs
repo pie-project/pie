@@ -2,7 +2,7 @@
 //! the grid must be the size its guest sends: at every size of every
 //! program stating one, the size its meta gives the guest (an `image`'s
 //! crop or resize, cut to its whole `patch`es where it states them, a
-//! `detection`'s `size`, a `frame`), or, where its meta names none, the
+//! `detection`'s `size`, a `frame`, a `gaussians`' `picture`), or, where its meta names none, the
 //! size its example resizes to (sam2's `SIDE`). A grid derived otherwise
 //! refuses every picture: siglip2 so400m's guest resizes to 384 and cuts
 //! the 6 pixels its stem never reads, sending 378.
@@ -63,6 +63,10 @@ fn sent(entry: &str, meta: &Json) -> [u32; 2] {
     }
     if let Some(frame) = meta.get("frame") {
         return [n(&frame[0]), n(&frame[1])];
+    }
+    if let Some(gaussians) = meta.get("gaussians") {
+        let side = n(&gaussians["picture"]["side"]);
+        return [side, side];
     }
     match entry {
         "sam2.poem" => {

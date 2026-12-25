@@ -164,6 +164,23 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// The planes a [`Expr::Coded`] reads, in its code's order, as `infer`
+/// types them.
+pub(crate) fn operand_types(
+    src: &Expr,
+    by: &[Expr],
+    mut infer: impl FnMut(&Expr) -> Result<TensorType, Error>,
+) -> Result<Vec<TensorType>, Error> {
+    if by.iter().any(|e| !matches!(e, Expr::Out(_))) {
+        return Err(Error::Contract(
+            "a coded weight's other planes must be declared tensors; declare \
+             them first and read them by those names"
+                .to_string(),
+        ));
+    }
+    std::iter::once(src).chain(by).map(&mut infer).collect()
+}
+
 fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
     match expr {
         Expr::Src(name) => {
@@ -252,6 +269,9 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
         Expr::Sum { src, axes } => {
             let ty = infer(src, scope)?;
             infer_sum(ty, axes)
+        }
+        Expr::Coded { src, by, code, to } => {
+            code.infer(&operand_types(src, by, |e| infer(e, scope))?, to)
         }
         Expr::Bias { src, by } => {
             let ty = infer(src, scope)?;
@@ -1069,7 +1089,7 @@ fn infer_cast(ty: &TensorType, to: &Encoding) -> Result<TensorType, Error> {
                 )));
             }
         }
-        (Encoding::Quant(from), Encoding::Quant(into)) if from.scheme.splits_to(into.scheme) => {
+        (Encoding::Quant(from), Encoding::Quant(into)) if from.splits_to(into) => {
             let group = i64::from(into.normalized_group_size());
             let width = ty.shape.last().copied().unwrap_or(0);
             if group <= 0 || width % group != 0 {

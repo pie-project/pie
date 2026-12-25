@@ -5,6 +5,16 @@
 constexpr constant int kMaskNone = 0;
 constexpr constant int kMaskBias = 1;
 constexpr constant int kMaskCustom = 2;
+// (3 is `ragged.metal`'s kDense)
+constexpr constant int kMaskGated = 4;
+
+constexpr bool biased(int mask) { return mask == kMaskBias || mask == kMaskGated; }
+
+// A gated bias' factor for (row, head), of `[rows, heads]` floats bound where a
+// custom mask's bits would be.
+inline float gate_of(const device uchar* bits, int row, int heads, int head) {
+  return reinterpret_cast<const device float*>(bits)[size_t(row) * size_t(heads) + size_t(head)];
+}
 
 // Segment s keeps (qi, ki), each within the segment, where bit qi * kv_len + ki of its
 // bits, from byte mask_indptr[s], is set.

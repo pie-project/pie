@@ -48,16 +48,66 @@ mod ssm {
         k: u32,
         y: Tensor,
     ) -> Result<(), Error> {
+        short_conv_taps(ctx, x, w, None, p, k, true, y)
+    }
+
+    /// The short conv, each row's own taps (`own`) added to the weight's.
+    pub fn short_conv_taps(
+        ctx: &Ctx<'_>,
+        x: Tensor,
+        w: Tensor,
+        own: Option<Tensor>,
+        p: &RecurrentPool,
+        k: u32,
+        adds_input: bool,
+        y: Tensor,
+    ) -> Result<(), Error> {
         lower(ctx, |l| {
             let (x, w, bank, slots) = (l.read(x)?, l.read(w)?, l.read(p.conv_state)?, l.slots(p)?);
+            let own = own.map(|o| l.read(o)).transpose()?;
             let (yv, next) = backend_xla::lower::stablehlo::ssm::short_conv(
                 l.f(),
                 x,
                 w,
+                own,
                 bank,
                 slots,
                 k,
-                true,
+                adds_input,
+                y.landing(),
+            )?;
+            l.land(y, yv)?;
+            l.land(p.new_conv_state, next)
+        })
+    }
+
+    /// [`short_conv_taps`] over a query CSR.
+    pub fn short_conv_taps_chunked(
+        ctx: &Ctx<'_>,
+        x: RaggedTensor,
+        w: Tensor,
+        own: Option<Tensor>,
+        p: &RecurrentPool,
+        k: u32,
+        adds_input: bool,
+        y: Tensor,
+    ) -> Result<(), Error> {
+        lower(ctx, |l| {
+            let data = l.read(x.data)?;
+            let w = l.read(w)?;
+            let own = own.map(|o| l.read(o)).transpose()?;
+            let bank = l.read(p.conv_state)?;
+            let indptr = l.read(x.indptr)?;
+            let slots = l.slots(p)?;
+            let (yv, next) = backend_xla::lower::stablehlo::ssm::short_conv_chunked(
+                l.f(),
+                backend_xla::lower::stablehlo::tensor::RaggedTensor { data, indptr },
+                w,
+                own,
+                bank,
+                slots,
+                k,
+                adds_input,
                 y.landing(),
             )?;
             l.land(y, yv)?;
@@ -382,6 +432,120 @@ fn a_wide_conv_decodes_what_its_prefill_reads() {
     }
     assert_close(&decoded, &prefill[..n * c], 0.0, 0.0);
     assert_close(&b.read_f32(bank)[hist * c..], &next, 0.0, 0.0);
+}
+
+/// Each row's own taps (Inkling 2's dynamic conv), a run of `k` for each of
+/// `groups` equal runs of channels, add to the weight's: the host's short
+/// conv (backend-cpu's `ssm.causal_conv1d` with `coeff`), plain and with
+/// its input added, a lane a row and over a prompt's lanes.
+#[test]
+fn a_conv_s_own_taps_add_to_its_weight_s() {
+    let (c, k, groups, slots) = (48usize, 4usize, 6usize, 3usize);
+    let hist = k;
+    let mut rng = Rng(23);
+    let ws = rng.bf16s(c * k, 0.5);
+    let bank0 = rng.f32s(slots * hist * c, -1.0, 1.0);
+    // One lane's rows from its kept rows `past`, each row its own taps.
+    let host = |xs: &[f32], own: &[f32], past: &[f32], residual: bool| -> (Vec<f32>, Vec<f32>) {
+        let n = xs.len() / c;
+        let at = |src: isize, ch: usize| {
+            if src < 0 {
+                past[(hist as isize + src) as usize * c + ch]
+            } else {
+                xs[src as usize * c + ch]
+            }
+        };
+        let mut y = vec![0.0; n * c];
+        for t in 0..n {
+            for ch in 0..c {
+                let g = ch / (c / groups);
+                let mut acc = 0.0;
+                for tap in 0..k {
+                    let src = t as isize - (k - 1 - tap) as isize;
+                    acc += at(src, ch) * (ws[ch * k + tap] + own[(t * groups + g) * k + tap]);
+                }
+                y[t * c + ch] = if residual { acc + xs[t * c + ch] } else { acc };
+            }
+        }
+        let next = (0..hist * c)
+            .map(|i| at(n as isize - hist as isize + (i / c) as isize, i % c))
+            .collect();
+        (y, next)
+    };
+
+    for residual in [false, true] {
+        // A decode: a lane a row.
+        let rows = 3usize;
+        let xs = rng.bf16s(rows * c, 1.0);
+        let own = rng.f32s(rows * groups * k, -0.5, 0.5);
+        let slot_of = [2, 0, 1];
+        let mut b = Bench::new();
+        let x = b.bf16(rows as u32, c as u32, &xs);
+        let w = b.bf16(c as u32, k as u32, &ws);
+        let o = b.f32(rows as u32, (groups * k) as u32, &own);
+        let bank = b.f32(slots as u32, (hist * c) as u32, &bank0);
+        let sl = b.i32(rows as u32, 1, &slot_of);
+        let y = b.zeros(Dtype::Bf16, rows as u32, c as u32);
+        let p = pool(bank, sl);
+        if !b
+            .run(|ctx| ssm::short_conv_taps(ctx, x, w, Some(o), &p, k as u32, residual, y))
+            .unwrap()
+        {
+            return;
+        }
+        let mut want_y = Vec::new();
+        let mut want_bank = bank0.clone();
+        for r in 0..rows {
+            let s = slot_of[r] as usize;
+            let past = &bank0[s * hist * c..(s + 1) * hist * c];
+            let row_own = &own[r * groups * k..(r + 1) * groups * k];
+            let (yr, next) = host(&xs[r * c..(r + 1) * c], row_own, past, residual);
+            want_y.extend(yr);
+            want_bank[s * hist * c..(s + 1) * hist * c].copy_from_slice(&next);
+        }
+        assert_close(&b.read_f32(y), &want_y, 2e-2, 1e-2);
+        assert_close(&b.read_f32(bank), &want_bank, 0.0, 0.0);
+
+        // A prompt's lanes: 5 rows then 2, each lane at its own slot.
+        let lens = [5usize, 2];
+        let rows: usize = lens.iter().sum();
+        let xs = rng.bf16s(rows * c, 1.0);
+        let own = rng.f32s(rows * groups * k, -0.5, 0.5);
+        let lane_slot = [1usize, 2];
+        let mut slot_of = Vec::new();
+        for (lane, n) in lens.iter().enumerate() {
+            slot_of.extend(std::iter::repeat_n(lane_slot[lane] as i32, *n));
+        }
+        let mut b = Bench::new();
+        let x = b.bf16(rows as u32, c as u32, &xs);
+        let ip = b.i32(3, 1, &[0, lens[0] as i32, rows as i32]);
+        let w = b.bf16(c as u32, k as u32, &ws);
+        let o = b.f32(rows as u32, (groups * k) as u32, &own);
+        let bank = b.f32(slots as u32, (hist * c) as u32, &bank0);
+        let sl = b.i32(rows as u32, 1, &slot_of);
+        let y = b.zeros(Dtype::Bf16, rows as u32, c as u32);
+        let p = pool(bank, sl);
+        let rt = RaggedTensor {
+            data: x,
+            indptr: ip,
+        };
+        b.run(|ctx| ssm::short_conv_taps_chunked(ctx, rt, w, Some(o), &p, k as u32, residual, y))
+            .unwrap();
+        let mut want_y = Vec::new();
+        let mut want_bank = bank0.clone();
+        let mut at = 0;
+        for (lane, n) in lens.iter().enumerate() {
+            let s = lane_slot[lane];
+            let past = &bank0[s * hist * c..(s + 1) * hist * c];
+            let lane_own = &own[at * groups * k..(at + n) * groups * k];
+            let (yl, next) = host(&xs[at * c..(at + n) * c], lane_own, past, residual);
+            want_y.extend(yl);
+            want_bank[s * hist * c..(s + 1) * hist * c].copy_from_slice(&next);
+            at += n;
+        }
+        assert_close(&b.read_f32(y), &want_y, 2e-2, 1e-2);
+        assert_close(&b.read_f32(bank), &want_bank, 0.0, 0.0);
+    }
 }
 
 // ------------------------------------------------------------ delta rules

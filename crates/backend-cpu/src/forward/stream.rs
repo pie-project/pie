@@ -7,8 +7,8 @@
 //! voxels (or patches) in (t, h, w) order.
 
 use poem_ir::{
-    Attn, BinaryOp, Conv, Def, Dim, Elemwise, Gather, GeomKind, InputAxis, Operands, Pooling,
-    RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
+    Attn, BinaryOp, Conv, Def, Dim, Dtype, Elemwise, Gather, GeomKind, InputAxis, Operands,
+    Pooling, RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
 };
 
 use super::{Forward, Held, Output, Run, Values, dot, dot_f64, sigmoid};
@@ -452,11 +452,17 @@ impl Forward {
                             v.len()
                         ));
                     }
-                    Some(Held::Floats {
-                        rows: want,
-                        width: width as usize,
-                        v: std::sync::Arc::new(v.clone()),
-                    })
+                    let whole =
+                        matches!(&decl.ty, Ty::Tensor { dtype, .. } if *dtype == Dtype::I32);
+                    if whole {
+                        ints(want, width as usize, v.iter().map(|&v| v as i32).collect())
+                    } else {
+                        Some(Held::Floats {
+                            rows: want,
+                            width: width as usize,
+                            v: std::sync::Arc::new(v.clone()),
+                        })
+                    }
                 }
                 // the rows read out: every row of the classes whose nodes read them out (a
                 // stream step reads out each of its rows)
@@ -1520,10 +1526,15 @@ impl Run<'_> {
             } => {
                 let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
                 // a relative bias: a key `d` rows past its query (in its group) reads the
-                // table's column `d + max_len - 1`
+                // table's column `d + max_len - 1`, times the query's gate for the head
                 let rel = match mask {
-                    RaggedMask::RelativeBias { table, max_len } => {
-                        Some((self.floats(table)?, max_len as i64))
+                    RaggedMask::RelativeBias {
+                        table,
+                        max_len,
+                        gate,
+                    } => {
+                        let gate = gate.map(|gate| self.floats(gate)).transpose()?;
+                        Some((self.floats(table)?, max_len as i64, gate))
                     }
                     _ => None,
                 };
@@ -1551,9 +1562,10 @@ impl Run<'_> {
                         let kh = h / group.max(1);
                         let scores: Vec<f32> = (k0..k1)
                             .map(|s| {
-                                let b = rel.as_ref().map_or(0.0, |(tb, ml)| {
+                                let b = rel.as_ref().map_or(0.0, |(tb, ml, gate)| {
                                     let d = (s - k0) as i64 - (t - q0) as i64;
-                                    tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize]
+                                    let b = tb.row(h)[(d + ml - 1).clamp(0, 2 * ml - 2) as usize];
+                                    gate.as_ref().map_or(b, |gate| b * gate.row(t)[h])
                                 });
                                 dot(qh, &ks.row(s)[kh * hd..(kh + 1) * hd]) * sm_scale + b
                             })
@@ -1601,6 +1613,8 @@ impl Run<'_> {
                 k,
                 stride,
                 pad,
+                pad_back,
+                causal_t,
                 dilation,
                 depthwise,
                 pad_mode,
@@ -1612,6 +1626,14 @@ impl Run<'_> {
                 let (xs, ws) = (self.floats(x)?, self.floats(w)?);
                 let b = self.opt_floats(bias)?;
                 let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                for clip in &ig {
+                    let extent = [clip.t, clip.h, clip.w].map(|n| u32::try_from(n).unwrap_or(0));
+                    if let Some(why) =
+                        poem_ir::PadMode::refusal(pad_mode, pad, pad_back, causal_t, extent)
+                    {
+                        return Err(format!("conv.conv3d: {why}"));
+                    }
+                }
                 let (cin, cout) = (xs.width, ws.rows);
                 let taps = (k[0] * k[1] * k[2]) as usize;
                 if depthwise && (ws.width != taps || ws.rows != cin) {
@@ -1653,17 +1675,8 @@ impl Run<'_> {
                         let at = |o: usize, s: u32, kk: usize, d: u32, p: u32| {
                             (o * s as usize + kk * d as usize) as i64 - i64::from(p)
                         };
-                        // Past an edge: the edge voxel where its axis
-                        // replicates, else nothing (a zero).
-                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| {
-                            if (0..n as i64).contains(&at) {
-                                Some(at as usize)
-                            } else if mode == poem_ir::PadMode::Replicate && n > 0 {
-                                Some(at.clamp(0, n as i64 - 1) as usize)
-                            } else {
-                                None
-                            }
-                        };
+                        // Past an edge: what its axis's mode reads there.
+                        let inside = |at: i64, n: usize, mode: poem_ir::PadMode| mode.read(at, n);
                         let (Some(it), Some(ih), Some(iw)) = (
                             inside(at(t, stride[0], kt, dilation[0], pad[0]), i.t, pad_mode[0]),
                             inside(at(h, stride[1], kh, dilation[1], pad[1]), i.h, pad_mode[1]),

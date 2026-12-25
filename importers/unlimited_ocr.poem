@@ -6,6 +6,7 @@
 
 load("../models/unlimited_ocr.poem", "config")
 load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -196,6 +197,9 @@ def checkpoints(b, s, m):
             "hf",
             told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.sam_model.neck.0.weight"),
+            # Unlimited-SVG's configuration is still that of the model it was
+            # trained from.
+            states = dict(computes(c.theta, c.eps), **{"model_type": telltale("unlimited_ocr" if c.adapter == "residual" else "deepseek_vl_v2")}),
             extra = lambda b, s: read_hf(b, s, c),
         ),
     ]

@@ -210,16 +210,9 @@ pub struct StateReport {
     /// What the worker policy published about this worker for the cluster
     /// plane, as `(name, JSON value)`; all of it, whenever any changes.
     pub published: Option<Vec<(String, String)>>,
-    /// Pages the persistent disk tier gained and lost a copy of since the
-    /// last report (all of it when `full`).
+    /// The tokens one kv page holds; sent with a full report.
     #[serde(default)]
-    pub disk_added: Vec<[u8; 32]>,
-    #[serde(default)]
-    pub disk_removed: Vec<[u8; 32]>,
-    /// The tokens one kv page holds, and whether the disk tier is kept
-    /// across runs; sent with a full report.
-    #[serde(default)]
-    pub disk_tier: Option<(u32, bool)>,
+    pub page_tokens: Option<u32>,
     /// The held pages that are off the device, by key, and the tier they
     /// are on; all of it, whenever any changes.
     #[serde(default)]
@@ -230,7 +223,7 @@ pub struct StateReport {
 pub type Key = [u8; 32];
 
 /// A run some worker keeps whole, by its last key: the workers (pools among
-/// them) that hold every page of it, and those whose persistent disk tier does.
+/// them) that hold every page of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupView {
     pub keys: Vec<Key>,
@@ -239,7 +232,6 @@ pub struct GroupView {
     /// any of its pages is on. A site not named here holds it on the device.
     #[serde(default)]
     pub site_tiers: Vec<(WorkerId, OffDevice)>,
-    pub disk_sites: Vec<WorkerId>,
 }
 
 /// Where a held page is, off the device.
@@ -263,10 +255,8 @@ pub struct DirectoryView {
     pub links: Vec<(WorkerId, String)>,
     /// What each worker's policy published about it, as `(name, JSON value)`.
     pub published: Vec<(WorkerId, Vec<(String, String)>)>,
-    /// Each worker's kv page in tokens, and whether its disk tier is kept.
-    pub disk_tiers: Vec<(WorkerId, (u32, bool))>,
-    /// The pages each worker's persistent disk tier keeps a copy of.
-    pub disk: Vec<(WorkerId, Vec<Key>)>,
+    /// Each worker's kv page, in tokens.
+    pub page_tokens: Vec<(WorkerId, u32)>,
 }
 
 /// How a process ended.

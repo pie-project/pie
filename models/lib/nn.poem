@@ -274,6 +274,28 @@ def causal_conv(channels, kernel, dtype = None, bias = False):
 
     return module(s, forward)
 
+def widened_heads(dim, heads, q_extra, k_extra):
+    """How `windowed_dense` widens each of the `heads` heads of `dim` columns
+    by `q_extra`'s and `k_extra`'s (as many each, a row's own in every head):
+    their product adds to a query's logit of a key what the extras state."""
+    hd = dim // heads
+    width = hd + q_extra.width
+    one = iota_like(q_extra, 1)
+    c = iota_like(q_extra, heads * width)
+    h = (c / float(width)).floor()
+    d = c - h * float(width)
+    oc = iota_like(q_extra, dim)
+    oh = (oc / float(hd)).floor()
+    return struct(
+        width = width,
+        q_extra = q_extra.cast(dtype.bf16),
+        k_extra = k_extra.cast(dtype.bf16),
+        v_extra = fill_like(one, 0.0).cast(dtype.bf16),
+        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd)),
+        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(one, float(dim))),
+        o_at = oh * float(width) + (oc - oh * float(hd)),
+    )
+
 def window_geometry(grid, dim, heads, window):
     """How a tower's windowed attention reads only a patch's window: the
     stills' patches at `grid` (`(t, row, col)`) tiled from the top left into
@@ -285,8 +307,6 @@ def window_geometry(grid, dim, heads, window):
     `-L ((wh - wh')^2 + (ww - ww')^2)` up to the query's constant and a key
     of another window weighs nothing. The query is scaled ahead of the
     widening, the attention at 1 (`windowed_dense`)."""
-    hd = dim // heads
-    width = hd + 6
     big = 32.0
     _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
     wh, ww = (ph / float(window)).floor(), (pw / float(window)).floor()
@@ -299,20 +319,7 @@ def window_geometry(grid, dim, heads, window):
     neg = fill_like(ph, -big)
     q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
     k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
-    c = iota_like(ph, heads * width)
-    h = (c / float(width)).floor()
-    d = c - h * float(width)
-    oc = iota_like(ph, dim)
-    oh = (oc / float(hd)).floor()
-    return struct(
-        width = width,
-        q_extra = q_extra.cast(dtype.bf16),
-        k_extra = k_extra.cast(dtype.bf16),
-        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
-        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd)),
-        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(dim))),
-        o_at = oh * float(width) + (oc - oh * float(hd)),
-    )
+    return widened_heads(dim, heads, q_extra, k_extra)
 
 def windowed_dense(q, k, v, segments, head_dim, sm_scale, windows = None):
     """A tower's attention over each still's patches (`segments`), within

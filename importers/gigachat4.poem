@@ -3,7 +3,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/gigachat4.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "read_weight", "notes_leaf", "told", "fp8_factors")
+load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "passes_draft", "read_weight", "notes_leaf", "told", "fp8_factors")
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`):
 # bf16, or (the releases) block FP8, widened to bf16 where the deployment
@@ -138,6 +138,7 @@ def read_hf(b, s, c):
     read_weight(b, s.embed, "model.embed_tokens.weight")
     read_gn(b, s.final_norm, "model.norm")
     read_weight(b, s.head, "lm_head.weight")
+    passes_draft(b, "model.layers.{}.".format(len(s.layers)))
     for l, w in enumerate(s.layers):
         n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
         read_gn(b, w.attn_norm, n("input_layernorm"))

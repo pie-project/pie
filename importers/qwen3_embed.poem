@@ -2,7 +2,9 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
+load("../models/qwen3_embed.poem", "config")
 load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read_hf(b, s, p):
     read_weight(b, s.embed, p + "embed_tokens.weight")
@@ -25,17 +27,23 @@ def read_hf(b, s, p):
 
 def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    # A reranker's template states the judgement it is asked for.
+    judged = "Judge whether the Document"
+    c = config(**m.args)
+    states = dict(computes(c.theta, c.norm_eps), **{"chat_template": wording(lacks = [judged]) if getattr(c, "format", None) != None else wording(has = [judged])})
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has("embed_tokens.weight") and has("layers.0.self_attn.q_norm.weight"),
+            states = states,
             extra = lambda b, s: read_hf(b, s, ""),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: plain_decoder(normed = True),
+            states = states,
             extra = lambda b, s: read_hf(b, s, "model."),
         ),
     ]

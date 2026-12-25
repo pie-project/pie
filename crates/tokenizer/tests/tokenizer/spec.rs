@@ -28,6 +28,7 @@ fn spec(kind: Kind, vocab: u32, specials: &[(&str, u32)]) -> TokenizerSpec {
             .collect::<BTreeMap<_, _>>(),
         roles: BTreeMap::new(),
         text: BTreeSet::new(),
+        shown: BTreeSet::new(),
         offset: 0,
     }
 }

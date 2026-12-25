@@ -32,6 +32,7 @@
 //! - [`demux`]: an answer read a token at a time into reasoning, content and
 //!   named tool calls; [`tools`]: tool calls as the releases spell them.
 //!
+//! - [`hear`]: a chat's clip, through the model's own audio readings.
 //! - [`seq2seq`]: an encoder-decoder's encode and its decode over the
 //!   encoder's rows held as the decoder's memory.
 //!
@@ -41,12 +42,14 @@ mod anthropic;
 pub mod args;
 mod chat;
 pub mod demux;
+pub mod detect;
 pub mod embeddings;
 pub mod error;
 pub mod fetch;
 pub mod formats;
 mod gemini;
 pub mod guide;
+pub mod hear;
 pub mod image;
 pub mod images;
 pub mod incoming;
@@ -64,6 +67,7 @@ pub mod tagged;
 pub mod tools;
 pub mod turn;
 pub mod vision;
+pub mod voices;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,

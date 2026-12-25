@@ -63,6 +63,8 @@ pub struct ProcessCtx {
     /// Whom its working sets share as (`working-set.share`): set from its
     /// arrival before it runs.
     keying: Option<Keying>,
+    /// The hash of the program it runs, set as [`Self::keying`] is.
+    program: Option<String>,
     /// This context's count among those a shutdown waits to see torn down
     /// ([`super::teardown::all_torn_down`]).
     live: Option<super::teardown::Live>,
@@ -293,6 +295,7 @@ impl ProcessCtx {
             client_id_slot: super::client_id_slot(id),
             cached_tokens: 0,
             keying: None,
+            program: None,
             live: Some(super::teardown::Live::new()),
             serve_sink: None,
             serve_opened: false,
@@ -381,6 +384,15 @@ impl ProcessCtx {
 
     pub(crate) fn set_keying(&mut self, keying: Keying) {
         self.keying = Some(keying);
+    }
+
+    pub(crate) fn set_program(&mut self, hash: String) {
+        self.program = Some(hash);
+    }
+
+    /// The hash of the program it runs.
+    pub(crate) fn program(&self) -> Option<&str> {
+        self.program.as_deref()
     }
 
     pub(crate) fn keying(&self) -> Option<&Keying> {

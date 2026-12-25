@@ -669,10 +669,17 @@ pub(crate) fn row_views(
     views
 }
 
+/// The count a role's rows are also stated as, where an op of the stage
+/// takes both forms as one shape. Only an op whose values share their rows
+/// says so: a gather's result has its index's rows and a broadcast's its
+/// target's, whatever their source has.
 pub(crate) fn row_alias(stage: &NormalizedStage, index: &StageIndex) -> Option<(u32, u64)> {
     let mut found: Option<(u32, u64)> = None;
     for node in (0..stage.ops.len() as u32).map(NodeIndex) {
         let op = &stage.ops[node.index()];
+        if !row_parallel_tag(op.tag()) || op.tag() == eta_ir::op::tags::BROADCAST {
+            continue;
+        }
         let base = index.base(node).unwrap_or_default();
         let mut symbolic: Option<u32> = None;
         let mut fixed: Option<u64> = None;

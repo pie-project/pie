@@ -46,6 +46,7 @@ pub enum EmitError {
     RegionOutputOutOfRange,
     RegionSinkOutOfRange,
     StreamedReferenceMalformed,
+    StreamedPlaneUndeclared,
     LibraryRegionAbiInvalid(RegionForm),
     ChannelRootBindingOutOfRange,
     ChannelSinkBindingOutOfRange,
@@ -144,6 +145,9 @@ impl fmt::Display for EmitError {
             EmitError::StreamedReferenceMalformed => {
                 f.write_str("a streamed region's value or parameter reference is malformed")
             }
+            EmitError::StreamedPlaneUndeclared => f.write_str(
+                "a streamed region splits a reduction in no step that declares its plane",
+            ),
             EmitError::LibraryRegionAbiInvalid(form) => match form {
                 RegionForm::GroupedFused => f.write_str("grouped library region ABI is invalid"),
                 RegionForm::GroupedNucleus => f.write_str("invalid grouped nucleus library region"),

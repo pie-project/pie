@@ -36,7 +36,7 @@ fn a_load_with_no_measurement_under_a_stated_bound_runs_no_frame_past_it() {
         profiles: Some(profiles.clone()),
         ..crate::gpu::device_boot()
     };
-    if backend::Context::bind(&boot, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&boot).is_none() {
         eprintln!("not asked: no device");
         return;
     }

@@ -1,3 +1,4 @@
+use crate::kernels_slang::attn::dense::RaggedMask;
 use crate::kernels_slang::attn::sdpa;
 use poem_exec::{DispatchAttn, KernelError};
 use poem_ir::{Attn, Dim, IndexScore, Operands, StructKind, Ty};
@@ -696,9 +697,9 @@ impl<B: GpuApi> Run<'_, B> {
                 if self.run_index() > 0 {
                     return Ok(());
                 }
-                let stated = match (mask, self.group_mask(*q_indptr, *kv_indptr)) {
+                let mask = match (mask, self.group_mask(*q_indptr, *kv_indptr)) {
                     (poem_ir::RaggedMask::Stated, Some(stated)) => {
-                        Some(crate::kernels_slang::attn::dense::CustomMask {
+                        RaggedMask::Custom(crate::kernels_slang::attn::dense::CustomMask {
                             bits: stated.bits,
                             indptr: stated.indptr,
                         })
@@ -708,7 +709,7 @@ impl<B: GpuApi> Run<'_, B> {
                         | poem_ir::RaggedMask::GroupBlockDiagonal
                         | poem_ir::RaggedMask::Stated,
                         None,
-                    ) => None,
+                    ) => RaggedMask::Segments,
                     (
                         poem_ir::RaggedMask::None | poem_ir::RaggedMask::GroupBlockDiagonal,
                         Some(_),
@@ -721,11 +722,29 @@ impl<B: GpuApi> Run<'_, B> {
                                 .to_string(),
                         });
                     }
-                    (poem_ir::RaggedMask::RelativeBias { .. }, _) => {
-                        return Err(crate::kernels_slang::Error::Unsupported { op: op.name() });
+                    (poem_ir::RaggedMask::RelativeBias { .. }, Some(_)) => {
+                        return Err(crate::kernels_slang::Error::Backend {
+                            op: "attn.ragged",
+                            detail: "a lane states an attention mask over an attention the \
+                                     model already biases (a relative bias); the two do not \
+                                     compose"
+                                .to_string(),
+                        });
                     }
+                    (
+                        poem_ir::RaggedMask::RelativeBias {
+                            table,
+                            max_len,
+                            gate,
+                        },
+                        None,
+                    ) => RaggedMask::Biased(crate::kernels_slang::attn::dense::Bias {
+                        table: self.tensor(*table),
+                        max_len: *max_len,
+                        gate: gate.map(|gate| self.uncut(gate)),
+                    }),
                 };
-                if stated.is_none() {
+                if matches!(mask, RaggedMask::Segments) {
                     let self_kv = self.uncut(*q_indptr) == self.uncut(*kv_indptr);
                     if self.try_attn_primitive(
                         "attn.ragged",
@@ -758,7 +777,7 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                     *kv_heads,
                     *sm_scale,
-                    stated,
+                    mask,
                     self.uncut(*o),
                 )
             }

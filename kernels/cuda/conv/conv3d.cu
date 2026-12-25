@@ -27,6 +27,8 @@ struct ConvGeom {
 
     // The axes padded with their edge voxel: bit 0 time, 1 height, 2 width.
     int replicate;
+    // The axes padded by reflection, the edge not repeated: bits as `replicate`'s.
+    int reflect;
     int lanes;
     int rows_out;
 
@@ -69,6 +71,16 @@ __device__ __forceinline__ OutRow out_row(
     return r;
 }
 
+// The index an axis of `n` reads at `at` past its edge: the edge voxel, or
+// (`reflect`) the voxel mirrored about the edge, the edge not repeated.
+// The host serves no clip with a reflected side as wide as its axis
+// (`PadMode::refusal`); the clamp after mirroring only keeps such a read
+// inside the plane.
+__device__ __forceinline__ int past_edge(int at, int n, int reflect) {
+    if (reflect) at = at < 0 ? -at : 2 * (n - 1) - at;
+    return min(max(at, 0), n - 1);
+}
+
 __device__ __forceinline__ int tap_row(
     const ConvGeom& g,
     const OutRow& r,
@@ -81,14 +93,15 @@ __device__ __forceinline__ int tap_row(
     from_cache = false;
     int hi = r.o.h * g.sh - g.ph + ih * g.dh;
     int wi = r.o.w * g.sw - g.pw + iw * g.dw;
-    // Past a spatial edge: the edge voxel where the axis replicates.
+    // Past a spatial edge: the edge voxel where the axis replicates, the
+    // voxels inside it mirrored where it reflects.
     if (hi < 0 || hi >= r.in.h) {
-        if (!(g.replicate & 2)) return -1;
-        hi = min(max(hi, 0), r.in.h - 1);
+        if (!((g.replicate | g.reflect) & 2)) return -1;
+        hi = past_edge(hi, r.in.h, g.reflect & 2);
     }
     if (wi < 0 || wi >= r.in.w) {
-        if (!(g.replicate & 4)) return -1;
-        wi = min(max(wi, 0), r.in.w - 1);
+        if (!((g.replicate | g.reflect) & 4)) return -1;
+        wi = past_edge(wi, r.in.w, g.reflect & 4);
     }
     int ti = r.o.t * g.st - g.pt + it * g.dt;
     if (ti < 0) {
@@ -96,13 +109,13 @@ __device__ __forceinline__ int tap_row(
             from_cache = true;
             return r.cache_base + ((ti + g.pt) * r.in.h + hi) * r.in.w + wi;
         }
-        if (!(g.replicate & 1)) return -1;
-        ti = 0;
+        if (!((g.replicate | g.reflect) & 1)) return -1;
+        ti = past_edge(ti, r.in.t, g.reflect & 1);
     }
     if (ti >= r.in.t) {
 
-        if (g.causal || !(g.replicate & 1)) return -1;
-        ti = r.in.t - 1;
+        if (g.causal || !((g.replicate | g.reflect) & 1)) return -1;
+        ti = past_edge(ti, r.in.t, g.reflect & 1);
     }
     return ravel(r.in, ti, hi, wi);
 }
@@ -555,10 +568,10 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_co
     const ::pie::bf16* __restrict__ x, const int* __restrict__ grid, const ::pie::bf16* __restrict__ w,
     const float* __restrict__ bias, const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate,
+    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_direct_impl<::pie::bf16, false>(x, grid, w, bias, cache, o, o_grid, g);
 }
@@ -567,10 +580,10 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_co
     const ::pie::f16* __restrict__ x, const int* __restrict__ grid, const ::pie::f16* __restrict__ w,
     const float* __restrict__ bias, const ::pie::f16* __restrict__ cache, ::pie::f16* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate,
+    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_direct_impl<::pie::f16, false>(x, grid, w, bias, cache, o, o_grid, g);
 }
@@ -579,11 +592,11 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kMmaThreads) void pie_conv3
     const ::pie::bf16* __restrict__ x, const int* __restrict__ grid, const ::pie::bf16* __restrict__ w,
     const float* __restrict__ bias, const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
     extern __shared__ __align__(16) unsigned char conv_smem[];
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate,
+    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_mma_impl<3>(x, grid, w, bias, cache, o, o_grid, g, conv_smem);
 }
@@ -592,10 +605,10 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_co
     const ::pie::bf16* __restrict__ x, const int* __restrict__ grid, const ::pie::bf16* __restrict__ w,
     const float* __restrict__ bias, const ::pie::bf16* __restrict__ cache, ::pie::bf16* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate,
+    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_depthwise_impl<::pie::bf16>(x, grid, w, bias, cache, o, o_grid, g);
 }
@@ -604,10 +617,10 @@ extern "C" __global__ __launch_bounds__(::pie::conv::kDirectThreads) void pie_co
     const ::pie::f16* __restrict__ x, const int* __restrict__ grid, const ::pie::f16* __restrict__ w,
     const float* __restrict__ bias, const ::pie::f16* __restrict__ cache, ::pie::f16* __restrict__ o,
     const int* __restrict__ o_grid, int c_in, int c_out, int kt, int kh, int kw, int st, int sh,
-    int sw, int pt, int ph, int pw, int causal, int replicate, int lanes, int rows_out,
+    int sw, int pt, int ph, int pw, int causal, int replicate, int reflect, int lanes, int rows_out,
     int x_base, int o_base, int dt, int dh, int dw)
 {
-    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate,
+    const ::pie::conv::ConvGeom g{c_in, c_out, kt, kh, kw, st, sh, sw, pt, ph, pw, causal, replicate, reflect,
                                   lanes, rows_out, x_base, o_base, dt, dh, dw};
     ::pie::conv::conv3d_depthwise_impl<::pie::f16>(x, grid, w, bias, cache, o, o_grid, g);
 }

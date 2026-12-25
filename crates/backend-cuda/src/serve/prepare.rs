@@ -48,12 +48,28 @@ impl FrameShell for Shell {
         let ahead = self.rs_ahead.clone();
         // Nor does it carry any set's written end.
         let written = self.written.clone();
+        // Its prologues run ahead began it (`resolve_step_control`).
+        if !self.skip_next_prologues {
+            self.prologues.begin();
+        }
         let built = crate::kernels_cuda::tally::counts().built;
         let prepared = self.prepare_step(step);
         self.count_built_in_fire(built);
-        if prepared.is_err() {
+        // The prologues run ahead were this step's, refused before it took
+        // them or not: the next step runs its own.
+        self.skip_next_prologues = false;
+        if let Err(fault) = &prepared {
             self.rs_ahead = ahead;
             self.written = written;
+            // Refused lanes are refused after the prologues ran: the passes
+            // beside them, submitted again, run theirs once; a prologue that
+            // did not commit runs again.
+            if let Some(refused) = fault.refused_lanes() {
+                for fault in &self.guest_faults {
+                    self.prologues.faulted(fault.instance);
+                }
+                self.prologues.refused(&refused);
+            }
         }
         prepared
     }
@@ -354,7 +370,13 @@ impl Shell {
         super::btrace::mark("reap");
         // A prologue that moves a channel runs before the ports resolve.
         if !std::mem::take(&mut self.skip_next_prologues) {
-            self.prologue(attachments)?;
+            self.prologue(attachments, |attached| {
+                attached.pass(|lane| {
+                    let seated = lanes.get(lane as usize)?;
+                    let lane = &seated.lane;
+                    Some((lane.slot, lane.tokens, seated.positions))
+                })
+            })?;
         }
         super::btrace::mark("prologue");
         let mut resolved: Vec<engine::ports::Envelope> = Vec::new();
@@ -901,6 +923,25 @@ impl Shell {
             }
         }
         let composition = compose_axes_at(&self.compiled, &self.budgets, &submitted, at)?;
+        // Before anything of the step is seated: a fire whose classes lie
+        // apart where a region asks one run refuses the lanes that break it.
+        // Tables a memo holds passed the same checks in `Windows::of`, and
+        // the last that passed here pass again.
+        let laid = [
+            composition.table(poem_ir::RowAxis::Tokens),
+            composition.table(poem_ir::RowAxis::Patches),
+            composition.table(poem_ir::RowAxis::Voxels),
+        ];
+        let same = |tables: &[poem_exec::fire::WindowTable; 3]| {
+            tables.iter().zip(laid).all(|(held, laid)| held == laid)
+        };
+        if !(self.laid_whole.as_ref().is_some_and(same)
+            || self.windows_memo.iter().any(|memo| same(&memo.tables)))
+        {
+            crate::window::lays_whole(&self.trace, &self.compiled, poem_ir::PerAxis::new(laid))
+                .map_err(|fault| fault.of_lanes(composition.lanes()))?;
+            self.laid_whole = Some(laid.map(Clone::clone));
+        }
         let mut readout_rows: Vec<i32> = Vec::with_capacity(lanes.len());
         let mut readout_first = vec![0u32; lanes.len()];
         let mut readout_count = vec![0u32; lanes.len()];
@@ -961,8 +1002,12 @@ impl Shell {
             .min()
             .unwrap_or_else(|| poem_compiler::arena::readouts_ceiling(&self.budget));
         let received = !self.compiled.expert.is_empty();
-        let launched =
-            super::launched_rows(self.pad, received, composition.rows(), composition.bucket());
+        let launched = super::launched_rows(
+            self.pads(),
+            received,
+            composition.rows(),
+            composition.bucket(),
+        );
         let readout_extent = readout_extent(composition.rows(), launched, readout_rows.len());
         if readout_extent > readouts_ceiling {
             return Err(Fault::Ceiling {
@@ -1169,7 +1214,7 @@ impl Shell {
 
         // The patch rows the fire launches over, the padded ones inert.
         let patch_rows = super::launched_rows(
-            self.pad,
+            self.pads(),
             false,
             composition.patch_rows(),
             composition.patch_bucket(),

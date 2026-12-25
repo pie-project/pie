@@ -14,6 +14,7 @@ SIZES["mini"] = struct(
     double_blocks = 2,
     single_blocks = 2,
     guidance_embeds = True,
+    guidance = "embedded",
     te_hidden = 192,
     te_vocab = 151936,
     te_q_heads = 2,

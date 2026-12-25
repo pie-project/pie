@@ -3,6 +3,7 @@
 
 use inferlet::eta::prelude::*;
 use inferlet::lane::{Lane, prefill_cuts};
+use std::collections::BTreeMap;
 
 /// A reading's KV, its slots reserved as its rows need them.
 pub struct Kv {
@@ -123,7 +124,9 @@ impl Kv {
 
 /// The rows a codec-frame model reads: each its token and the rows of the
 /// code table it sums, one a book, `weights` what each counts for; `scale`
-/// what its token does, for a model that scales it.
+/// what its token does, for a model that scales it; `given` the rows that are
+/// neither, by where they stand, each what it is of the model's input
+/// `given_as`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rows {
     books: usize,
@@ -131,6 +134,8 @@ pub struct Rows {
     scale: Vec<f32>,
     codes: Vec<i32>,
     weights: Vec<f32>,
+    given_as: String,
+    given: BTreeMap<usize, Vec<f32>>,
 }
 
 impl Rows {
@@ -142,6 +147,8 @@ impl Rows {
             scale: Vec::new(),
             codes: Vec::new(),
             weights: Vec::new(),
+            given_as: String::new(),
+            given: BTreeMap::new(),
         }
     }
 
@@ -166,6 +173,10 @@ impl Rows {
             scale: self.scale[from..to].to_vec(),
             codes: self.codes[b0..b1].to_vec(),
             weights: self.weights[b0..b1].to_vec(),
+            given_as: self.given_as.clone(),
+            given: (self.given.range(from..to))
+                .map(|(row, held)| (row - from, held.clone()))
+                .collect(),
         }
     }
 
@@ -207,6 +218,34 @@ impl Rows {
         self.weights.extend(vec![0.0; self.books - 1]);
         self.codes.push(row as i32);
         self.codes.extend(vec![0; self.books - 1]);
+    }
+
+    /// A row that is `held` of the model's input `name` alone, `token`
+    /// counting nothing; a model that weighs the input (`<name>_weight`)
+    /// reads it whole there.
+    pub fn given(&mut self, name: &str, held: Vec<f32>, token: u32) {
+        self.given_as = name.to_string();
+        self.given.insert(self.tokens.len(), held);
+        self.tokens.push(token as i32);
+        self.scale.push(0.0);
+        self.weights.extend(vec![0.0; self.books]);
+        self.codes.extend(vec![0; self.books]);
+    }
+
+    /// Its rows of the input `name`, `width` wide: those given, and nothing
+    /// elsewhere.
+    fn input(&self, name: &str, width: usize) -> Vec<f32> {
+        let mut out = vec![0f32; self.len() * width];
+        if name == self.given_as {
+            for (row, held) in &self.given {
+                out[row * width..][..width].copy_from_slice(held);
+            }
+        } else if name.strip_suffix("_weight") == Some(&self.given_as) {
+            for row in self.given.keys() {
+                out[row * width..][..width].fill(1.0);
+            }
+        }
+        out
     }
 }
 
@@ -260,10 +299,10 @@ impl Kv {
                 "codes" => Channel::from_shaped(of, rows.codes.as_slice()),
                 "code_weights" => Channel::from_shaped(of, rows.weights.as_slice()),
                 "embed_scale" => Channel::from_shaped(of, rows.scale.as_slice()),
-                _ if input.dtype == inferlet::types::Dtype::F32 => {
-                    Channel::from_shaped(of, vec![0f32; (n * input.width) as usize].as_slice())
+                _ if input.dtype == inferlet::types::Dtype::I32 => {
+                    Channel::from_shaped(of, vec![0i32; (n * input.width) as usize].as_slice())
                 }
-                _ => Channel::from_shaped(of, vec![0i32; (n * input.width) as usize].as_slice()),
+                _ => Channel::from_shaped(of, rows.input(name, input.width as usize).as_slice()),
             };
             inputs.push((name, held));
         }
@@ -337,5 +376,8 @@ mod tests {
         assert_eq!(rows.scale, [1.0, 1.0, 0.0]);
         assert_eq!(rows.codes, [0, 0, 0, 1, 12, 23, 42, 0, 0]);
         assert_eq!(rows.weights, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+        rows.given("clip", vec![0.5, 2.0], 5);
+        assert_eq!(rows.part(2..4).input("clip", 2), [0.0, 0.0, 0.5, 2.0]);
+        assert_eq!(rows.part(2..4).input("speaker", 2), [0.0; 4]);
     }
 }

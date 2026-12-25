@@ -152,6 +152,7 @@ fn reasoning_effort(
         }
     };
     req.effort_none = effort.is_none();
+    req.effort_minimal = stated == "minimal";
     req.thinking = if req.effort_none {
         Thinking::Disabled
     } else {

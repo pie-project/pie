@@ -447,7 +447,8 @@ pub(super) fn mask_rows(
 }
 
 /// The prompt rows one fire on `engine` carries: the prefill budget shared
-/// among the live lanes.
+/// among the live lanes, no wider than a piece beside them is, the engine's
+/// (`beside_rows`) where it states one.
 pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
     let live = crate::inferlet::process::live_count();
     crate::engine::get_spec(engine).map_or(u32::MAX, |spec| {
@@ -459,7 +460,10 @@ pub(super) fn prefill_share(page: u32, engine: usize) -> u32 {
             live,
             page as usize,
         );
-        share.min(mixed_piece(live, page))
+        share.min(match u32::try_from(spec.limits.beside_rows) {
+            Ok(rows) if rows > 0 && live > 1 => rows.next_multiple_of(page.max(1)),
+            _ => mixed_piece(live, page),
+        })
     })
 }
 

@@ -44,6 +44,8 @@ struct Params {
     int pw;
     int causal;
     int replicate;
+    // The axes padded by reflection: the same bits.
+    int reflect;
     int clips;
     int rows_out;
     uint has_bias;
@@ -64,36 +66,48 @@ groupshared int flat_n[STRIPS];
 groupshared int flat_l[STRIPS];
 #endif
 
+// Index `at` past an edge of an axis `n` long: mirrored about the edge, the
+// edge not repeated (torch's `reflect`), where `reflect` is set; else the
+// edge voxel. The host refuses a clip too small to mirror its pads; the
+// clamp keeps such a read inside the axis.
+int past_edge(int at, int n, int reflect) {
+    if (reflect != 0) {
+        at = at < 0 ? -at : 2 * (n - 1) - at;
+    }
+    return clamp(at, 0, n - 1);
+}
+
 // The input row tap `(it, ih, iw)` of output voxel `v` reads, or -1 for a
 // padded one.
 int tap_row(Clip in_, Voxel v, int it, int ih, int iw) {
     int hi = v.h * params.sh - params.ph + ih * params.dh;
     int wi = v.w * params.sw - params.pw + iw * params.dw;
-    // Past a spatial edge: the edge voxel where the axis replicates.
+    // Past a spatial edge: the edge voxel where the axis replicates, the
+    // voxel mirrored inside it where it reflects.
     if (hi < 0 || hi >= in_.h) {
-        if ((params.replicate & 2) == 0) {
+        if (((params.replicate | params.reflect) & 2) == 0) {
             return -1;
         }
-        hi = clamp(hi, 0, in_.h - 1);
+        hi = past_edge(hi, in_.h, params.reflect & 2);
     }
     if (wi < 0 || wi >= in_.w) {
-        if ((params.replicate & 4) == 0) {
+        if (((params.replicate | params.reflect) & 4) == 0) {
             return -1;
         }
-        wi = clamp(wi, 0, in_.w - 1);
+        wi = past_edge(wi, in_.w, params.reflect & 4);
     }
     int ti = v.t * params.st - params.pt + it * params.dt;
     if (ti < 0) {
-        if ((params.replicate & 1) == 0) {
+        if (((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = 0;
+        ti = past_edge(ti, in_.t, params.reflect & 1);
     }
     if (ti >= in_.t) {
-        if (params.causal != 0 || (params.replicate & 1) == 0) {
+        if (params.causal != 0 || ((params.replicate | params.reflect) & 1) == 0) {
             return -1;
         }
-        ti = in_.t - 1;
+        ti = past_edge(ti, in_.t, params.reflect & 1);
     }
     return ravel(in_, ti, hi, wi);
 }

@@ -526,6 +526,63 @@ impl pie::inferlet::working_set::HostWorkingSet for ProcessCtx {
         ))
     }
 
+    async fn hold(
+        &mut self,
+        this: Resource<WorkingSet>,
+        on: Resource<Pipeline>,
+        prefix: Vec<pie::inferlet::working_set::Run>,
+    ) -> Result<Result<u32, String>> {
+        use crate::store::kv::hash::Rows;
+        use pie::inferlet::working_set::Run;
+        crate::inferlet::process::gate::residency_gate(self).await?;
+        let program = self.program().unwrap_or_default().to_string();
+        let mut rows = Rows::default();
+        for run in prefix {
+            match run {
+                Run::Tokens(tokens) => rows.extend(&Rows::holding(&tokens, 0, &[])),
+                Run::Heard(heard) => {
+                    let clip = self.ctx().table.get(&heard.clip)?.digest();
+                    let name = crate::pipeline::fire::heard_name(
+                        &program,
+                        &clip,
+                        &heard.switches,
+                        &heard.how,
+                    );
+                    rows.extend(&Rows::of_run(heard.rows, 0, name, 0));
+                }
+            }
+        }
+        let scope = {
+            let pipeline = self.ctx().table.get(&on)?;
+            pipeline.scope.clone()
+        };
+        if scope.is_closed() {
+            return Ok(Err("pipeline is closed".to_string()));
+        }
+        let (kv_rep, rs_rep, cursor) = {
+            let ws = self.ctx().table.get(&this)?;
+            (ws.kv, ws.rs, ws.cursor.clone())
+        };
+        let kv = kv_of(self, kv_rep)?;
+        let rs = match rs_rep {
+            Some(rep) => {
+                let res: Resource<RsWorkingSet> = Resource::new_borrow(rep);
+                Some(self.ctx().table.get(&res)?.clone())
+            }
+            None => None,
+        };
+        let claimed = kv.claim_pipeline_scope(&scope).and_then(|()| match &rs {
+            Some(rs) => rs.claim_pipeline_scope(&scope),
+            None => Ok(()),
+        });
+        if let Err(refusal) = claimed {
+            return Ok(Err(format!("hold: working set {refusal}")));
+        }
+        let rs = rs.map(|rs| rs.id);
+        crate::pipeline::fire::hold_prefix(self, &kv, rs, &cursor, scope.scheduler_id(), &rows)
+            .await
+    }
+
     async fn drop(&mut self, this: Resource<WorkingSet>) -> Result<()> {
         crate::inferlet::process::gate::residency_gate(self).await?;
         let ws = self.ctx().table.delete(this)?;

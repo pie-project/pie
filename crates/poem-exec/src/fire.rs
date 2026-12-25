@@ -24,7 +24,7 @@ pub use packing::{
     groups_of, guest_rows, pack,
 };
 pub use sink::{At, Cursor, EagerSink, EventId, Sink};
-pub use walk::{Filter, Phases, Regions, Units, walk, walk_phases, walk_regions};
+pub use walk::{Filter, Phases, Regions, Units, walk, walk_nodes, walk_phases, walk_regions};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {

@@ -368,6 +368,15 @@ pub fn least_sequence_bytes(trace: &Trace, paging: Paging) -> Result<u64> {
     one_slot_bytes(trace, paging)
 }
 
+/// What the fires' voxel classes may take of the `after_weights` bytes the
+/// card has past the weights: `percent` of them, less than what one
+/// sequence's cache leaves. A windowed kv row holds its window of that
+/// sequence, not the context.
+pub fn voxel_room(trace: &Trace, paging: Paging, after_weights: u64, percent: u32) -> Result<u64> {
+    let cache = least_sequence_bytes(trace, paging.held(window_of(trace)?))?;
+    Ok((after_weights / 100 * u64::from(percent)).min(after_weights.saturating_sub(cache)))
+}
+
 pub fn admit_the_card(
     allowance: engine::Allowance,
     weights: u64,
@@ -1233,6 +1242,21 @@ mod tests {
     }
 
     const MIB: u64 = 1 << 20;
+
+    /// Two layers read through a window of 4096 tokens leave the voxel
+    /// classes the same room at a context of 262144 as at 32768; counted
+    /// whole, their rows would take all of it.
+    #[test]
+    fn a_windowed_kv_row_takes_its_window_of_the_voxel_room() {
+        let trace =
+            poem_compiler::testing::deployment("llama(layers=2,size=mistral_7b_v0p1)-bf16-kv-bf16")
+                .trace(poem_ir::Platform::Cuda);
+        let paging = |context| Paging::of(16, context, 4, 1).expect("the paging");
+        let whole = least_sequence_bytes(&trace, paging(262_144)).expect("its rows");
+        let room = |context| voxel_room(&trace, paging(context), whole, 90).expect("the room");
+        assert_eq!(room(262_144), whole / 100 * 90);
+        assert_eq!(room(262_144), room(32_768));
+    }
 
     /// A model of no kv rows whose tables take more than one chunk (an
     /// 82M-parameter speech model's voices and text encoder's: three 8 MiB

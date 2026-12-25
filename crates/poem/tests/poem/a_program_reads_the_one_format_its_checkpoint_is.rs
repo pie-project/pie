@@ -175,7 +175,7 @@ fn a_checkpoint_whose_configuration_disagrees_with_the_format_is_refused() {
     }
 
     // Refused when it is opened: its formats are probed then.
-    for states in [r#"{"rope_theta": "theta"}"#, "{1: 1.0}", "[1.0]"] {
+    for states in [r#"{"rope_theta": {}}"#, "{1: 1.0}", "[1.0]"] {
         let why = format!("{:#}", program(&stating(states)).unwrap_err());
         assert!(why.contains("format states"), "{why}");
     }

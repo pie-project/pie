@@ -123,6 +123,9 @@ pub struct Shell {
     /// Set by `resolve_step_control` when prologues for the upcoming step have
     /// already run ahead of `fire`.
     skip_next_prologues: bool,
+    /// The prologues a step refused other lanes after they ran holds back
+    /// for its retry ([`poem_exec::prologue::Held`]).
+    prologues: poem_exec::prologue::Held,
     /// The token bucket the next fire composes at, where its group agreed
     /// one: taken by that fire.
     forced_bucket: Option<u32>,
@@ -227,6 +230,12 @@ pub struct Shell {
     copies: bool,
     /// `engine.prefill_lanes`.
     prefill_lanes: u32,
+    /// The rows a prompt's piece takes beside other requests
+    /// ([`Shell::time_pieces`]); 0 where the program states no period.
+    beside_rows: u32,
+    /// How often a conversation with the program is served, in microseconds
+    /// (`engine::StepRules::period_us`).
+    period_us: u32,
     /// `engine.fire_lanes` (`Shell::fire_lanes`).
     fire_lanes: u32,
     pad: bool,
@@ -335,6 +344,9 @@ pub struct Shell {
     measured: Vec<String>,
     segments: std::collections::HashMap<record::BodyKey, Segmented>,
     windows_memo: Vec<prepare::WindowsMemo>,
+    /// The last tables a fire's classes laid whole (`window::lays_whole`):
+    /// a step laying the same asks no region again.
+    laid_whole: Option<[poem_exec::fire::WindowTable; 3]>,
     cache: GraphCache,
     runahead: engine::runahead::Runahead,
     programs: ProgramPlane,
@@ -738,37 +750,23 @@ impl Shell {
     /// Seats this rank's share of `budget` disk bytes under `dir`: disk
     /// chunks of a pool chunk each, any state shape's slots in any chunk,
     /// laid out as the device's, the division stated at
-    /// load. `persistent` keeps its slot file for the next run. Answers
-    /// the disk chunks it holds.
+    /// load. Answers the disk chunks it holds.
     pub fn seat_disk_kv(
         &mut self,
         budget: Option<u64>,
         dir: Option<&std::path::Path>,
-        persistent: bool,
         seats: u32,
         context: u32,
         world: crate::World,
     ) -> Result<u32> {
         let ranks = u64::from(world.size.max(1));
-        let keep =
-            persistent.then(|| format!("{} rank {}/{}", self.trace().name, world.rank, ranks));
-        let keep = keep.as_deref();
         let stated = match (budget, dir) {
             (Some(0), _) | (_, None) => None,
             (Some(bytes), Some(dir)) => {
-                self.pools.seat_disk(dir, world.rank, bytes / ranks, keep)?;
+                self.pools.seat_disk(dir, world.rank, bytes / ranks)?;
                 Some(bytes / ranks)
             }
             (None, Some(dir)) => {
-                // What kept files take already is theirs again, so a restart
-                // sizes the tier as the run that wrote it did.
-                let kept: u64 = if persistent {
-                    (0..world.size.max(1))
-                        .map(|rank| engine::disk::kept_bytes(dir, &crate::store::disk_file(rank)))
-                        .sum()
-                } else {
-                    0
-                };
                 // Derived on its own ([`engine::disk::derived_budget`]): the
                 // disk chunks `seats` sequences' kv pages at `context` and
                 // their state take, within this rank's share of the free
@@ -777,7 +775,7 @@ impl Shell {
                 // nor a quarter of the disk. One that cannot be seated is
                 // refused by name.
                 let room = engine::disk::room(dir);
-                let free = room.for_us().saturating_add(kept);
+                let free = room.for_us();
                 let paging = self.pools.paging();
                 let pages = u64::from(seats)
                     * u64::from(context).div_ceil(u64::from(paging.page_size.max(1)));
@@ -806,19 +804,14 @@ impl Shell {
                      {need} bytes ({seats} seats x {context} tokens: {pages} kv pages in {} \
                      chunks and {state} chunks of state ({} B a seat), and {guest} B of guest \
                      state the device holds live, chunks of {chunk} B), within {} bytes a rank \
-                     of {} under {}: {room}{}",
+                     of {} under {}: {room}",
                     pages.div_ceil(per_chunk),
                     self.state_row_bytes(),
                     free / ranks,
                     free,
                     dir.display(),
-                    if kept > 0 {
-                        format!(", and the {kept} bytes its kept files take")
-                    } else {
-                        String::new()
-                    },
                 );
-                self.pools.seat_disk(dir, world.rank, bytes, keep)?;
+                self.pools.seat_disk(dir, world.rank, bytes)?;
                 Some(bytes)
             }
         };
@@ -838,12 +831,6 @@ impl Shell {
             );
         }
         Ok(chunks)
-    }
-
-    /// The disk tier is kept, and holds what the last run left.
-    #[must_use]
-    pub fn disk_kv_kept(&self) -> bool {
-        self.pools.disk_kept()
     }
 
     #[must_use]
@@ -1392,6 +1379,18 @@ impl Shell {
         self.compiled
             .classes
             .adapted_word(&self.corrected, bit, word)
+    }
+
+    #[must_use]
+    pub fn beside_rows(&self) -> u32 {
+        self.beside_rows
+    }
+
+    /// Whether a fire launches its bucket's rows. A sizing walk's eager fire
+    /// launches its own ([`Self::size_force_eager`]), as a class does beside
+    /// one it shares no op with.
+    pub(crate) fn pads(&self) -> bool {
+        self.pad && !self.size_force_eager
     }
 
     #[must_use]
@@ -2245,6 +2244,16 @@ impl Shell {
         self.gpu_comm.as_ref()
     }
 
+    /// The engine refused `lanes` of a step before the shell was asked of
+    /// it: where its prologues ran ahead (`resolve_step_control`), the
+    /// passes beside the lanes, submitted again, run theirs once, and the
+    /// next step runs its own.
+    pub fn refused_lanes(&mut self, lanes: &[u32]) {
+        if std::mem::take(&mut self.skip_next_prologues) {
+            self.prologues.refused(lanes);
+        }
+    }
+
     /// Resolves Eta prologue/envelope token feeds into `control` ahead of a
     /// multi-shard wave so sibling shards without Eta receive concrete tokens.
     pub fn resolve_step_control(
@@ -2265,7 +2274,13 @@ impl Shell {
             engine::live::Tally::HostSyncUs,
             sync0.elapsed().as_micros() as u64,
         );
-        self.prologue(attachments)?;
+        self.prologues.begin();
+        self.prologue(attachments, |attached| {
+            attached.pass(|lane| {
+                let lane = lanes.get(lane as usize)?;
+                Some((lane.slot, &lane.tokens[..], &lane.positions[..]))
+            })
+        })?;
         self.skip_next_prologues = true;
         let sync1 = std::time::Instant::now();
         self.device.synchronize()?;

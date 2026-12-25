@@ -86,15 +86,16 @@ impl BpeTable {
         raw_byte_keys: bool,
     ) -> Result<Self> {
         ensure!(!vocab.is_empty(), "BPE vocabulary is empty");
-        let vocab_size = u32::try_from(vocab.len()).context("BPE vocabulary is too large")?;
-        let max_id = vocab.values().copied().max().unwrap();
+        let max_id = vocab.values().copied().max().unwrap() as usize;
+        // A trained vocabulary may leave ids unnamed; one past twice its
+        // entries is no vocabulary's.
         ensure!(
-            max_id.checked_add(1) == Some(vocab_size),
-            "token IDs must be contiguous from 0 ({} entries, max ID {max_id})",
+            max_id < 2 * vocab.len(),
+            "token IDs are not a vocabulary's ({} entries, max ID {max_id})",
             vocab.len()
         );
 
-        let mut id_to_bytes = vec![None; vocab.len()];
+        let mut id_to_bytes = vec![None; max_id + 1];
         let mut token_to_id: FxHashMap<Arc<[u8]>, TokenId> =
             FxHashMap::with_capacity_and_hasher(vocab.len(), Default::default());
         let mut merges = FxHashMap::with_capacity_and_hasher(merge_pairs.len(), Default::default());
@@ -114,6 +115,10 @@ impl BpeTable {
             let key: Arc<[u8]> = key.into();
             token_to_id.entry(key.clone()).or_insert(id);
             id_to_bytes[id as usize] = Some(key);
+        }
+        // An id no token names spells nothing.
+        for unnamed in id_to_bytes.iter_mut().filter(|bytes| bytes.is_none()) {
+            *unnamed = Some(Arc::from([]));
         }
 
         for (idx, (a, b)) in merge_pairs.iter().enumerate() {
@@ -277,16 +282,18 @@ impl BpeTable {
         let mut derived: FxHashMap<&[u8], TokenId> =
             FxHashMap::with_capacity_and_hasher(self.token_to_id.len(), Default::default());
         for (id, bytes) in self.id_to_bytes.iter().enumerate() {
-            let Some(bytes) = bytes.as_deref() else {
+            let Some(bytes) = bytes.as_deref().filter(|bytes| !bytes.is_empty()) else {
                 continue;
             };
             derived.entry(bytes).or_insert(id as TokenId);
         }
-        derived.len() == self.token_to_id.len()
-            && self
-                .token_to_id
-                .iter()
-                .all(|(bytes, &id)| derived.get(bytes.as_ref()) == Some(&id))
+        // No text encodes to a token that spells nothing.
+        let mut held = self
+            .token_to_id
+            .iter()
+            .filter(|(bytes, _)| !bytes.is_empty());
+        derived.len() == held.clone().count()
+            && held.all(|(bytes, &id)| derived.get(bytes.as_ref()) == Some(&id))
     }
 
     /// The table with every id `below.len()` higher, `below` the tokens

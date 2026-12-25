@@ -3,7 +3,7 @@
 //! driver makes one only through these constructors.
 
 pub use crate::pie::inferlet::blob::Blob;
-pub use crate::pie::inferlet::serve::{BodyStream, Method, Request, Response};
+pub use crate::pie::inferlet::serve::{Body, BodyStream, Message, Method, Request, Response};
 
 /// A header list as the WIT states it.
 pub type Headers = Vec<(String, String)>;
@@ -26,17 +26,20 @@ impl Request {
     }
 
     /// The whole body, copied into the guest.
-    #[must_use]
-    pub fn bytes(&self) -> Vec<u8> {
-        self.body.bytes()
+    ///
+    /// # Errors
+    /// The body is past the largest a request may be.
+    pub async fn bytes(&self) -> Result<Vec<u8>, Response> {
+        let body = self.body.whole().await;
+        Ok(body.map_err(|why| Response::text(413, &why))?.bytes())
     }
 
     /// The body read as JSON.
     ///
     /// # Errors
     /// The body is not JSON of the shape `T`.
-    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Response> {
-        serde_json::from_slice(&self.bytes()).map_err(|why| {
+    pub async fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Response> {
+        serde_json::from_slice(&self.bytes().await?).map_err(|why| {
             Response::text(
                 400,
                 &format!("the request body is not the JSON expected: {why}"),
@@ -181,7 +184,7 @@ impl SseStream {
             frame.push('\n');
         }
         frame.push('\n');
-        self.body.write(frame.as_bytes());
+        self.body.write(&Message::Text(frame));
     }
 
     /// One event whose data is `value` as JSON.
@@ -192,7 +195,7 @@ impl SseStream {
 
     /// A comment line, which a client ignores: a keep-alive.
     pub fn comment(&mut self, text: &str) {
-        self.body.write(format!(": {text}\n\n").as_bytes());
+        self.body.write(&Message::Text(format!(": {text}\n\n")));
     }
 
     /// The stream's end: the whole body is sent.

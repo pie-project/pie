@@ -11,14 +11,14 @@ use super::a_scattered_pool_serves_the_same_logits::{fixture_from, load_with};
 use super::the_served_logits_answer_the_cpu_oracle::floats;
 
 const PROGRAM: &str = r#"
-load("./lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_per_head", "standardize")
+load("./lib/norm.poem", "layernorm", "rmsnorm", "rmsnorm_grouped_plus_one", "rmsnorm_per_head", "standardize")
 
 def forward(s, inputs):
     x = standardize(s.embed(inputs.tokens()), s.bias, s.scale)
     x = ops.linear.matmul(layernorm(x, s.w, s.b, 1e-5), s.a)
     x = rmsnorm_per_head(ops.linear.matmul(rmsnorm(x, s.r, 1e-5), s.a), s.h, 64, 1e-5)
     y = ops.elemwise.add(x, ops.linear.matmul(x, s.a))
-    x = ops.linear.matmul(rmsnorm(y, s.r, 1e-5), s.a)
+    x = ops.linear.matmul(rmsnorm_grouped_plus_one(y, s.g, 128, 1e-5), s.a)
     output("logits", ops.linear.lm_head(ops.gather.rows(ops.elemwise.add(x, y), inputs.readout_rows()), s.head))
 
 def model():
@@ -30,6 +30,7 @@ def model():
         w = row(),
         b = row(),
         r = row(),
+        g = row(),
         h = weight([64], dtype.f32),
         a = weight([512, 512]),
         head = linear(512, 64),

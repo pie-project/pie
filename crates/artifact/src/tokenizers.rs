@@ -237,6 +237,7 @@ impl Place<'_> {
                     tokens: &tables.tokens,
                     token_types: &tables.token_types,
                     merges: &tables.merges,
+                    scores: &tables.scores,
                 }),
             )
             .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display())),
@@ -495,6 +496,7 @@ fn own_of(gguf: &Path) -> Result<Option<Tokenizer>> {
                 tokens: &tables.tokens,
                 token_types: &tables.token_types,
                 merges: &tables.merges,
+                scores: &tables.scores,
             })?
         }
     };
@@ -614,6 +616,7 @@ mod tests {
             specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
             roles: BTreeMap::new(),
             text: std::collections::BTreeSet::new(),
+            shown: std::collections::BTreeSet::new(),
             offset: 0,
         }
     }

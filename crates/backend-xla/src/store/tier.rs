@@ -98,67 +98,34 @@ pub struct Disk {
     path: PathBuf,
     slots: u32,
     slot_bytes: u64,
-    persistent: bool,
-    kept: bool,
-}
-
-/// The layout a kept slot file was written in.
-fn meta(slot_bytes: u64, slots: u32) -> String {
-    format!("pie-xla kv slots v1 slot_bytes={slot_bytes} slots={slots}\n")
 }
 
 impl Disk {
-    /// The slot file under `dir`, `budget` bytes of whole slots. A
-    /// persistent file whose meta names this layout is kept as it was.
-    pub fn open(
-        dir: &std::path::Path,
-        budget: u64,
-        slot_bytes: u64,
-        persistent: bool,
-    ) -> Result<Disk> {
+    /// The slot file under `dir`, `budget` bytes of whole slots.
+    pub fn open(dir: &std::path::Path, budget: u64, slot_bytes: u64) -> Result<Disk> {
         let slots = u32::try_from(budget / slot_bytes.max(1)).unwrap_or(u32::MAX);
         std::fs::create_dir_all(dir).map_err(|e| io(dir, &e))?;
         let path = dir.join("xla-kv.slots");
-        let meta_path = dir.join("xla-kv.meta");
-        let want = meta(slot_bytes, slots);
-        let kept = persistent
-            && std::fs::read_to_string(&meta_path).is_ok_and(|held| held == want)
-            && std::fs::metadata(&path).is_ok_and(|m| m.len() == u64::from(slots) * slot_bytes);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .truncate(!kept)
+            .truncate(true)
             .open(&path)
             .map_err(|e| io(&path, &e))?;
         file.set_len(u64::from(slots) * slot_bytes)
             .map_err(|e| io(&path, &e))?;
-        if persistent {
-            std::fs::write(&meta_path, want).map_err(|e| io(&meta_path, &e))?;
-        }
         Ok(Disk {
             file,
             path,
             slots,
             slot_bytes,
-            persistent,
-            kept,
         })
     }
 
     #[must_use]
     pub fn slots(&self) -> u32 {
         self.slots
-    }
-
-    #[must_use]
-    pub fn kept(&self) -> bool {
-        self.kept
-    }
-
-    #[must_use]
-    pub fn persistent(&self) -> bool {
-        self.persistent
     }
 
     fn at(&self, slot: u32) -> Result<u64> {
@@ -193,9 +160,7 @@ impl Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
-        if !self.persistent {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

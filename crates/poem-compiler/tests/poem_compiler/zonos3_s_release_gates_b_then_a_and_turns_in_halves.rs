@@ -22,6 +22,7 @@ SIZES["narrow"] = sized(
     kv_heads = 1,
     head_dim = 32,
     gdn_heads = 2,
+    gdn_v_heads = 2,
     gdn_dim = 32,
     dense_inter = 128,
     experts = 2,

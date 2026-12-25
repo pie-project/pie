@@ -30,7 +30,7 @@ pub const NAMES: &[&str] = &[
     "chatml/qwen38_max",
     "chatml/qwen3_coder",
     "chatml/qwen3_instruct",
-    "chatml/qwen3_next",
+    "chatml/qwen3_thinking",
     "chatml/qwen3_vl",
     "deepseek/r1",
     "deepseek/r1_distill",
@@ -62,6 +62,7 @@ pub const NAMES: &[&str] = &[
     "lfm/lfm2",
     "lfm/lfm25",
     "lfm/lfm3",
+    "llama/llama3",
     "llama/llama31",
     "llama/llama32",
     "llama/llama4",
@@ -72,6 +73,7 @@ pub const NAMES: &[&str] = &[
     "nemotron/nano",
     "nemotron/super",
     "nemotron/ultra",
+    "nemotron/cascade3",
     "turns/falcon",
     "turns/granite_docling",
     "turns/moondream2",
@@ -228,7 +230,10 @@ impl Format {
         match &self.family {
             Family::Chatml(_) => all(&CHATML_STOPS),
             Family::Deepseek(_) => (vec![DEEPSEEK_END_OF_SENTENCE], vec![DEEPSEEK_END_OF_TURN]),
-            Family::Turns(t) => (t.stops.iter().map(String::as_str).collect(), Vec::new()),
+            Family::Turns(t) => {
+                let stated = t.stop.iter().chain(&t.end);
+                (stated.map(String::as_str).collect(), Vec::new())
+            }
             Family::Gemma(v) => all(v.stops()),
             Family::Glm(_) => all(&glm::STOPS),
             Family::Inkling(_) => all(&inkling::STOPS),
@@ -561,8 +566,8 @@ mod tests {
             .collect()
     }
 
-    /// What the program `spelling` publishes of itself (its meta).
-    fn meta(spelling: &str) -> Value {
+    /// The program `spelling` names.
+    fn program(spelling: &str) -> poem::star::Program {
         let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
         let (stem, args) = spelling.split_once('(').unwrap_or((spelling, ")"));
         let args = args
@@ -574,9 +579,31 @@ mod tests {
             poem::Args::parse(args.split(',')).expect("a spelling's arguments parse")
         };
         let source = poem::star::Source::dir(models);
-        let program = poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
-            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"));
-        serde_json::from_str(&program.meta()).expect("meta is JSON")
+        poem::star::Program::open_with_args(&source, &format!("{stem}.poem"), &args)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e:#}"))
+    }
+
+    /// What the program `spelling` publishes of itself (its meta).
+    fn meta(spelling: &str) -> Value {
+        serde_json::from_str(&program(spelling).meta()).expect("meta is JSON")
+    }
+
+    /// A program the turns driver serves with no chat format states the
+    /// token its text ends on, its tokenizer's `eos`, where a route states
+    /// no `stop`: those that state none, named.
+    #[test]
+    fn every_base_program_states_its_eos() {
+        let unstated: Vec<String> = routes()
+            .into_iter()
+            .filter(|(program, driver)| driver == "turns" && meta(program).get("format").is_none())
+            .filter(|(spelling, _)| {
+                let program = program(spelling);
+                let mut specs = program.tokenizers().values();
+                !specs.any(|(spec, _)| spec.roles.contains_key("eos"))
+            })
+            .map(|(program, _)| program)
+            .collect();
+        assert!(unstated.is_empty(), "no `eos` stated: {unstated:?}");
     }
 
     /// Every program a format driver serves states the format it is
@@ -607,6 +634,36 @@ mod tests {
         let names: BTreeSet<String> = NAMES.iter().map(|n| (*n).to_string()).collect();
         assert_eq!(names.len(), NAMES.len(), "a name is listed twice");
         assert_eq!(names, stated);
+    }
+
+    /// Every size of a chat driver's families states a `sampling` a request
+    /// takes its unnamed values from, or none.
+    #[test]
+    fn every_size_states_a_sampling_a_request_reads() {
+        const OTHERS: [&str; 5] = ["asr", "embed", "latent", "marked", "tts"];
+        let models = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
+        let source = poem::star::Source::dir(models);
+        let families: BTreeSet<String> = routes()
+            .into_iter()
+            .filter(|(_, driver)| !OTHERS.contains(&driver.as_str()))
+            .filter_map(|(program, _)| program.split('(').next().map(str::to_string))
+            .collect();
+        let mut stated = 0;
+        for family in families {
+            let entry = format!("{family}.poem");
+            let args = poem::Args::new();
+            let program = poem::star::Program::open_with_args(&source, &entry, &args)
+                .unwrap_or_else(|e| panic!("`{family}`: {e:#}"));
+            for size in program.sizes() {
+                let meta = meta(&format!("{family}(size={size})"));
+                let mut sampling = crate::Sampling::default();
+                sampling
+                    .or_release(&meta)
+                    .unwrap_or_else(|why| panic!("`{family}` `{size}`: {why}"));
+                stated += usize::from(sampling != crate::Sampling::default());
+            }
+        }
+        assert!(stated > 0);
     }
 
     #[test]

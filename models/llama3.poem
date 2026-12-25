@@ -15,7 +15,7 @@
 load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
-load("./lib/sizes.poem", "sized", "published")
+load("./lib/sizes.poem", "amended", "sized", "published")
 
 # Llama 3's byte-level BPE: 128000 merges' ids then 256 reserved specials.
 LLAMA3_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -34,6 +34,22 @@ TOKENIZER = tokenizer.byte_bpe(
         "<|eom_id|>": 128008,
         "<|eot_id|>": 128009,
         "<|python_tag|>": 128010,
+    },
+)
+
+# Llama 3's own (its reference code's `llama/tokenizer.py`): the same
+# vocabulary, fewer of its specials named.
+LLAMA3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128256,
+    split = LLAMA3_SPLIT_REGEX,
+    prefer_whole_token = True,
+    roles = {"bos": "<|begin_of_text|>"},
+    specials = {
+        "<|begin_of_text|>": 128000,
+        "<|end_of_text|>": 128001,
+        "<|start_header_id|>": 128006,
+        "<|end_header_id|>": 128007,
+        "<|eot_id|>": 128009,
     },
 )
 
@@ -80,7 +96,7 @@ def llama3(c, drafter = None):
     # Drafting by itself keeps the rows a draft layer's keys and values
     # would take: the part `self`.
     fields["draft_kv"] = kv() if drafter == "self" else None
-    fields["tokenizer"] = TOKENIZER
+    fields["tokenizer"] = getattr(c, "tokenizer", TOKENIZER)
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -91,7 +107,7 @@ def llama3(c, drafter = None):
             "low_freq_factor": c.rope_low_freq_factor,
             "high_freq_factor": c.rope_high_freq_factor,
             "original_max_position_embeddings": c.rope_original_max_position,
-        })
+        } if c.rope_factor != None else None)
         d = getattr(s, "mtp", None)
         y = s.embed(inputs.tokens())
         fused = None
@@ -213,15 +229,24 @@ SIZES = {
     ),
 }
 
+# Llama 3 8B and 70B (`meta-llama/llama3`'s code): 3.1's dimensions, its rope
+# as it is, over 8192 tokens.
+for _size in ["8b", "70b"]:
+    SIZES["3_" + _size] = amended(SIZES[_size], rope_factor = None, mtp = False, tokenizer = LLAMA3_TOKENIZER)
+
 # The chat format each size's release writes its prompts in, by its name
 # among the chat formats; the model publishes it in its meta.
-FORMATS = {"1b": "llama32", "3b": "llama32"}
+FORMATS = {"1b": "llama32", "3b": "llama32", "3_8b": "llama3", "3_70b": "llama3"}
+
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 0.6, "top_p": 0.9}
 
 def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = FORMATS.get(size, "llama31"))
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = FORMATS.get(size, "llama31"))
 
 def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter

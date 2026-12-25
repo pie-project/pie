@@ -22,14 +22,15 @@ pub fn logprob(lp: step::Logprob) -> Logprob {
     }
 }
 
-/// What a step samples by, as the request asks: a seed drawn here where it
+/// What a step samples by, as the request asks: temperature 1 and nothing
+/// cut off where neither it nor the release says, a seed drawn here where it
 /// names none.
 #[must_use]
 pub fn sampling(s: &Sampling) -> step::Sampling {
     step::Sampling {
-        temperature: s.temperature,
-        top_p: s.top_p,
-        top_k: s.top_k,
+        temperature: s.temperature.unwrap_or(1.0),
+        top_p: s.top_p.unwrap_or(1.0),
+        top_k: s.top_k.unwrap_or(0),
         seed: s.seed.unwrap_or_else(step::fresh_seed),
         presence_penalty: s.presence_penalty,
         frequency_penalty: s.frequency_penalty,

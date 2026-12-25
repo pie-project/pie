@@ -203,7 +203,7 @@ fn run_ahead_stating(fires: u32, state: Option<u32>, finals: &[u32]) -> anyhow::
         let mut granted = kv.reserve_device_pages(4).expect("four free pages");
         kv::prepare_explicit_reserved(&mut kv, id, &[0, 1, 2, 3], &mut granted)
             .expect("publish the pages");
-        kv.log_rows(id, 0, &prompt).unwrap();
+        kv.log_rows(id, 0, &prompt[..].into()).unwrap();
         kv.fold(id, 20, false).unwrap();
         id
     };
@@ -246,7 +246,7 @@ fn run_ahead_stating(fires: u32, state: Option<u32>, finals: &[u32]) -> anyhow::
                         seq,
                         rows: LogRows::Known {
                             start,
-                            tokens: vec![5000 + at],
+                            rows: Rows::from(&[5000 + at][..]),
                         },
                     }),
                     lease: ws.fire_lease().expect("lease the set"),
@@ -300,7 +300,7 @@ impl RunAhead {
         let kv = self.stores.kv.lock();
         (
             kv.folded(self.ws.id).unwrap(),
-            kv.logged(self.ws.id).unwrap().len(),
+            kv.logged_len(self.ws.id).unwrap(),
             kv.mapped_len(self.ws.id).unwrap(),
         )
     }
@@ -370,7 +370,7 @@ async fn a_stop_takes_back_what_ran_ahead_once_it_lands() -> anyhow::Result<()> 
     let kept: Vec<u32> = (0..20).map(|t| 3000 + t).chain(5000..5003).collect();
     {
         let mut kv = run.stores.kv.lock();
-        assert_eq!(kv.logged(run.ws.id).unwrap(), &kept[..]);
+        assert_eq!(kv.logged_text(run.ws.id, 23).unwrap(), Some(kept));
         let child = kv.fork(run.ws.id).unwrap();
         assert_eq!(
             kv.folded(child).unwrap(),

@@ -3,7 +3,7 @@
 //! `base64` source, Gemini's `inlineData`), or an http(s) URL the server
 //! fetches ([`crate::fetch`]).
 
-/// A picture as a request gives it.
+/// A picture, or a clip, as a request gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picture {
     Bytes(Vec<u8>),
@@ -14,18 +14,27 @@ pub enum Picture {
 /// The picture an image URL names: a base64 `data:` URL's bytes, or an
 /// http(s) URL to fetch.
 pub fn url(url: &str) -> Result<Picture, String> {
+    named(url, "image")
+}
+
+/// The clip an audio URL names, as [`url`] reads a picture's.
+pub fn clip_url(url: &str) -> Result<Picture, String> {
+    named(url, "audio")
+}
+
+fn named(url: &str, what: &str) -> Result<Picture, String> {
     if crate::fetch::is_remote(url) {
         return Ok(Picture::Remote(url.into()));
     }
     let Some((head, body)) = url.strip_prefix("data:").and_then(|u| u.split_once(',')) else {
-        return Err("an image URL must be a `data:` or an http(s) URL".into());
+        return Err(format!("an {what} URL must be a `data:` or an http(s) URL"));
     };
     if !head.ends_with(";base64") {
-        return Err("an image `data:` URL must be base64".into());
+        return Err(format!("an {what} `data:` URL must be base64"));
     }
     base64(body)
         .map(Picture::Bytes)
-        .map_err(|_| "an image `data:` URL is not valid base64".into())
+        .map_err(|_| format!("an {what} `data:` URL is not valid base64"))
 }
 
 /// An image URL that must be fetched: http(s) only.

@@ -6,19 +6,19 @@ using namespace mpp::tensor_ops;
 #include "../prim/mpp.h"
 #include "moe/expert_at.h"
 
-// `act . w^T` for bf16 activations and a bf16 weight of `N` rows of `K`, on the Metal 4
-// tensor-op matmul: qmm_mpp's core with the weight read as it lies in place of the dequantize.
+// `act . w^T` for activations and a weight of `N` rows of `K`, both `T` (bf16 or f16), on the Metal
+// 4 tensor-op matmul: qmm_mpp's core with the weight read as it lies in place of the dequantize.
 // A threadgroup lands an `M` x `N` tile, its float sum walked over the contraction 64 at a time;
 // a row tail past `rows` is not written. The tile of product columns from `column` lands in `y`
 // at `at` of rows `pitch` wide: the product's own row, or a segment of it (`dense_gemm_mpp_split`).
-template <int M, int N, int S>
-inline void dense_mpp_tile(const device bfloat *act, const device bfloat *w, device bfloat *y,
-                           int pitch, uint at, int rows, int width, uint3 position) {
+template <typename T, int M, int N, int S>
+inline void dense_mpp_tile(const device T *act, const device T *w, device T *y, int pitch, uint at,
+                           int rows, int width, uint3 position) {
   const uint row = position.y * M, column = position.x * N;
   const int held = min(M, rows - int(row));
-  auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * width,
+  auto activations = tensor(const_cast<device T *>(act) + ulong(row) * width,
                             dextents<int, 2>{width, held}, array<int, 2>{1, width});
-  auto weights = tensor(const_cast<device bfloat *>(w) + ulong(column) * width,
+  auto weights = tensor(const_cast<device T *>(w) + ulong(column) * width,
                         dextents<int, 2>{width, N}, array<int, 2>{1, width});
   constexpr auto descriptor =
       matmul2d_descriptor(M, N, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -40,27 +40,27 @@ inline void dense_mpp_tile(const device bfloat *act, const device bfloat *w, dev
     mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) {
       auto index = total.get_multidimensional_index(i);
       if (index[1] < held)
-        y[ulong(row + index[1]) * pitch + at + index[0]] = bfloat(total[i]);
+        y[ulong(row + index[1]) * pitch + at + index[0]] = T(total[i]);
     });
     return;
   }
   auto converted =
-      multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), bfloat>();
+      multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), T>();
   mpp_for_each(total, valid_mask,
-               [&](ushort i) __attribute__((always_inline)) { converted[i] = bfloat(total[i]); });
+               [&](ushort i) __attribute__((always_inline)) { converted[i] = T(total[i]); });
   auto destination = tensor(y + ulong(row) * pitch + at, dextents<int, 2>{pitch, M},
                             array<int, 2>{1, pitch});
   converted.store(destination.template slice<N, M>(0, 0));
 }
 
-template <int M, int N, int S>
-[[kernel]] void dense_gemm_mpp(const device bfloat *act [[buffer(0)]],
-                               const device bfloat *w [[buffer(1)]],
-                               device bfloat *y [[buffer(2)]], constant int &rows [[buffer(3)]],
+template <typename T, int M, int N, int S>
+[[kernel]] void dense_gemm_mpp(const device T *act [[buffer(0)]],
+                               const device T *w [[buffer(1)]],
+                               device T *y [[buffer(2)]], constant int &rows [[buffer(3)]],
                                constant int &columns [[buffer(4)]],
                                constant int &width [[buffer(5)]],
                                uint3 position [[threadgroup_position_in_grid]]) {
-  dense_mpp_tile<M, N, S>(act, w, y, columns, position.x * N, rows, width, position);
+  dense_mpp_tile<T, M, N, S>(act, w, y, columns, position.x * N, rows, width, position);
 }
 
 // `dense_gemm_mpp` with the product's columns landed in two outputs, as a split of its rows at
@@ -79,15 +79,15 @@ template <int M, int N, int S>
                                      uint3 position [[threadgroup_position_in_grid]]) {
   const uint column = position.x * N;
   if (column < uint(cut))
-    dense_mpp_tile<M, N, S>(act, w, left, cut, column, rows, width, position);
+    dense_mpp_tile<bfloat, M, N, S>(act, w, left, cut, column, rows, width, position);
   else
-    dense_mpp_tile<M, N, S>(act, w, right, columns - cut, column - uint(cut), rows, width,
+    dense_mpp_tile<bfloat, M, N, S>(act, w, right, columns - cut, column - uint(cut), rows, width,
                             position);
 }
 
-#define PIE_DENSE_MPP_POINT(name, m, n, s)                                                         \
-  template [[host_name(name)]] [[kernel]] void dense_gemm_mpp<m, n, s>(                            \
-      const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
+#define PIE_DENSE_MPP_POINT(name, T, m, n, s)                                                      \
+  template [[host_name(name)]] [[kernel]] void dense_gemm_mpp<T, m, n, s>(                         \
+      const device T *, const device T *, device T *, constant int &,                              \
       constant int &, constant int &, uint3);
 
 #define PIE_DENSE_MPP_SPLIT_POINT(name, m, n, s)                                                   \
@@ -103,10 +103,10 @@ template <int M, int N, int S>
 // weight is the cost at these rows: small blocks over many threadgroups keep more of it in
 // flight than the 32-row tile above, which waits on each step's loads. As MLX lays its thin
 // tensor-op GEMM (mlx/backend/metal/kernels/steel/gemm/kernels/steel_gemm_thin_nax.h, MIT).
-template <int UM, int UN, int SN, int KS>
+template <typename T, int UM, int UN, int SN, int KS>
 [[kernel, max_total_threads_per_threadgroup(SN *KS * 32)]] void
-dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [[buffer(1)]],
-                device bfloat *y [[buffer(2)]], constant int &rows [[buffer(3)]],
+dense_gemm_thin(const device T *act [[buffer(0)]], const device T *w [[buffer(1)]],
+                device T *y [[buffer(2)]], constant int &rows [[buffer(3)]],
                 constant int &columns [[buffer(4)]], constant int &width [[buffer(5)]],
                 uint3 position [[threadgroup_position_in_grid]],
                 ushort sgid [[simdgroup_index_in_threadgroup]]) {
@@ -116,9 +116,9 @@ dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [
   const int k_group = sgid / SN, sg = sgid % SN;
   const int row = tile_m * TSM, column = (tile_n * SN + sg) * TSN;
   const int held = min(TSM, rows - row);
-  auto activations = tensor(const_cast<device bfloat *>(act) + ulong(row) * width,
+  auto activations = tensor(const_cast<device T *>(act) + ulong(row) * width,
                             dextents<int, 2>{width, held}, array<int, 2>{1, width});
-  auto weights = tensor(const_cast<device bfloat *>(w) + ulong(column) * width,
+  auto weights = tensor(const_cast<device T *>(w) + ulong(column) * width,
                         dextents<int, 2>{width, TSN}, array<int, 2>{1, width});
   constexpr auto descriptor = matmul2d_descriptor(TSM, TSN, BK, false, true, true,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
@@ -130,7 +130,7 @@ dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [
 #pragma unroll
   for (ushort i = 0; i < total.get_capacity(); ++i)
     total[i] = 0;
-  auto held_a = multiply.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto held_a = multiply.template get_left_input_cooperative_tensor<T, T, float>();
   const int steps = width / BK;
   const int iterations = (steps + KS - 1) / KS;
   for (int it = 0; it < iterations; ++it) {
@@ -179,23 +179,23 @@ dense_gemm_thin(const device bfloat *act [[buffer(0)]], const device bfloat *w [
         continue;
       auto at = total.get_multidimensional_index(i);
       if (at[1] < held)
-        y[ulong(row + at[1]) * columns + column + at[0]] = bfloat(total[i]);
+        y[ulong(row + at[1]) * columns + column + at[0]] = T(total[i]);
     }
     return;
   }
   auto converted =
-      multiply.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), bfloat>();
+      multiply.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), T>();
 #pragma unroll
   for (ushort i = 0; i < total.get_capacity(); ++i)
-    converted[i] = bfloat(total[i]);
+    converted[i] = T(total[i]);
   auto destination = tensor(y + ulong(row) * columns + column, dextents<int, 2>{columns, TSM},
                             array<int, 2>{1, columns});
   converted.store(destination.template slice<TSN, TSM>(0, 0));
 }
 
-#define PIE_DENSE_THIN_POINT(name, um, un, sn, ks)                                                 \
-  template [[host_name(name)]] [[kernel]] void dense_gemm_thin<um, un, sn, ks>(                    \
-      const device bfloat *, const device bfloat *, device bfloat *, constant int &,               \
+#define PIE_DENSE_THIN_POINT(name, T, um, un, sn, ks)                                              \
+  template [[host_name(name)]] [[kernel]] void dense_gemm_thin<T, um, un, sn, ks>(                 \
+      const device T *, const device T *, device T *, constant int &,                              \
       constant int &, constant int &, uint3, ushort);
 
 // A routed bank's dense (bf16) experts over a sorted stack of routed rows, on the tensor-op
@@ -259,7 +259,7 @@ template <int M, int N, int S>
   if (N > 32 && pieces > 0 &&
       column / uint(piece_rows) != (column + N - 1) / uint(piece_rows)) {
 #define PIE_ROUTED_PART(n, at)                                                                     \
-  dense_mpp_routed_tile<M, n, S>(w, act, y, K, columns, codes_at, pieces, piece_rows, uint(e),    \
+  dense_mpp_routed_tile<M, n, S>(w, act, y, K, columns, codes_at, pieces, piece_rows, uint(e),     \
                                  row, column + (at))
     // One edge inside a 128-wide tile (pieces of 128 rows or more): its two sides, each whole.
     const uint edge = uint(piece_rows) - column % uint(piece_rows);

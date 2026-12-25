@@ -251,27 +251,28 @@ impl Blocks {
     }
 }
 
-pub(crate) enum Hasher {
+/// A digest taken a run of bytes at a time.
+pub enum Hasher {
     Xxh3(Box<xxhash_rust::xxh3::Xxh3>),
     Sha256(sha2::Sha256),
 }
 
 impl Hasher {
-    pub(crate) fn new(algo: DigestAlgorithm) -> Self {
+    pub fn new(algo: DigestAlgorithm) -> Self {
         match algo {
             DigestAlgorithm::Xxh3 => Hasher::Xxh3(Box::default()),
             DigestAlgorithm::Sha256 => Hasher::Sha256(<sha2::Sha256 as sha2::Digest>::new()),
         }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) {
         match self {
             Hasher::Xxh3(h) => h.update(bytes),
             Hasher::Sha256(h) => sha2::Digest::update(h, bytes),
         }
     }
 
-    pub(crate) fn finish(self) -> Digest {
+    pub fn finish(self) -> Digest {
         match self {
             Hasher::Xxh3(h) => {
                 Digest::new(DigestAlgorithm::Xxh3, h.digest().to_be_bytes().to_vec())

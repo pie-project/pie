@@ -81,9 +81,11 @@ impl Kind {
     }
 }
 
+/// The file's first bytes, and how long it is.
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+    file_len: u64,
 }
 
 impl<'a> Cursor<'a> {
@@ -108,7 +110,7 @@ impl<'a> Cursor<'a> {
 
     fn string(&mut self) -> Result<String> {
         let len = self.u64()?;
-        if len > self.data.len() as u64 {
+        if len > self.file_len - self.pos as u64 {
             return Err(bad("string length exceeds file"));
         }
         String::from_utf8(self.take(len as usize)?.to_vec())
@@ -132,8 +134,7 @@ impl<'a> Cursor<'a> {
             9 => {
                 let elem_type = self.u32()?;
                 let count = self.u64()?;
-                let remaining = (self.data.len() - self.pos) as u64;
-                if count > remaining {
+                if count > self.file_len - self.pos as u64 {
                     return Err(bad("array length exceeds remaining bytes"));
                 }
                 let mut items = Vec::with_capacity(count.min(1 << 16) as usize);
@@ -176,7 +177,11 @@ pub(crate) fn project(store: &Store) -> Result<Projection> {
 }
 
 fn project_bytes(buf: &[u8], file_len: u64) -> Result<Projection> {
-    let mut c = Cursor { data: buf, pos: 0 };
+    let mut c = Cursor {
+        data: buf,
+        pos: 0,
+        file_len,
+    };
     if c.take(4)? != b"GGUF" {
         return Err(bad("bad magic"));
     }

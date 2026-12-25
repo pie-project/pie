@@ -142,75 +142,117 @@ fn find_hc_collapse_eps(nodes: &[Node]) -> f32 {
     1e-6
 }
 
-fn find_hc_gates_attrs(nodes: &[Node]) -> (u32, f32, f32, u32, bool) {
-    // Locate `pre_idx = iota(m)`, then scan structurally for `pre_sig + gate_eps`
-    // and `post_sig * alpha` (either `Act { scale }` or `Fill + Binary(Mul)`).
-    let mut stream_count = 4u32;
-    let mut gate_eps = 1e-6f32;
-    let mut alpha = 2.0f32;
-    for (i, node) in nodes.iter().enumerate() {
-        let Operation::Elemwise(Elemwise::Iota { width, .. }) = &node.op else {
-            continue;
-        };
-        let rest = &nodes[i + 1..];
-        let mut sigs = rest.iter().enumerate().filter_map(|(k, n)| {
-            matches!(
-                n.op,
-                Operation::Elemwise(Elemwise::Unary {
-                    op: poem_ir::UnaryOp::Sigmoid,
-                    ..
-                })
-            )
-            .then_some(k)
-        });
-        let (Some(sig1), Some(sig2)) = (sigs.next(), sigs.next()) else {
-            continue;
-        };
-        let Some(Operation::Elemwise(Elemwise::Fill { value: ge, .. })) =
-            rest.get(sig1 + 1).map(|n| &n.op)
-        else {
-            continue;
-        };
-        let Some((a, tail_start)) = (match rest.get(sig2 + 1).map(|n| &n.op) {
-            Some(Operation::Elemwise(Elemwise::Fill { value: a, .. })) => Some((*a, sig2 + 2)),
+/// A hyper-connection gate's `(streams, gate_eps, alpha, sinkhorn, comb)`,
+/// read off its nodes by what each reads, not by where it sits: the pre
+/// gate `sigmoid(..) + gate_eps` and the post gate `sigmoid(..) * alpha`,
+/// each constant the `Fill` its sum or product reads (a lib helper fills
+/// its eps before the gates, the Rust builder after the first), and `m`
+/// the width of the `iota(m)` the pre gate's logits gather their columns
+/// by. Past the post gate, up to the next gate's sigmoid, the identity
+/// combine's `Eq` marks the independent form; else its divisions count the
+/// Sinkhorn rounds. `None` where the nodes are no gate: the span is
+/// declined, never bound at a guess.
+fn find_hc_gates_attrs(nodes: &[Node]) -> Option<(u32, f32, f32, u32, bool)> {
+    let made = |v: ValueId| {
+        nodes.iter().find(|n| {
+            let mut outs = Vec::new();
+            poem_ir::Operands::outputs(&n.op, &mut outs);
+            outs.contains(&v)
+        })
+    };
+    let fill = |v: ValueId| match made(v).map(|n| &n.op) {
+        Some(Operation::Elemwise(Elemwise::Fill { value, .. })) => Some(*value),
+        _ => None,
+    };
+    // The constant `op` folds into `of`'s value, and the node's place.
+    let folded = |rest: &[Node], of: ValueId, op: poem_ir::BinaryOp| {
+        rest.iter().enumerate().find_map(|(k, n)| match n.op {
+            Operation::Elemwise(Elemwise::Binary { x, y, op: o, .. }) if o == op => {
+                let other = if x == of {
+                    y
+                } else if y == of {
+                    x
+                } else {
+                    return None;
+                };
+                fill(other).map(|c| (c, k))
+            }
             _ => None,
-        }) else {
+        })
+    };
+    // The width of the `iota` the logits `x` gather their columns by: back
+    // through the sums and products that make them to a `Peer` whose index
+    // an `Iota` makes (not into what it gathers from, whose own iotas are
+    // another op's).
+    let gathered_by = |x: ValueId| {
+        let mut todo = vec![x];
+        let mut seen = Vec::new();
+        while let Some(v) = todo.pop() {
+            if seen.contains(&v) {
+                continue;
+            }
+            seen.push(v);
+            match made(v).map(|n| &n.op) {
+                Some(Operation::Elemwise(Elemwise::Peer { at, .. })) => {
+                    if let Some(Operation::Elemwise(Elemwise::Iota { width, .. })) =
+                        made(*at).map(|n| &n.op)
+                    {
+                        return Some(*width);
+                    }
+                }
+                Some(Operation::Elemwise(Elemwise::Binary { x, y, .. })) => {
+                    todo.extend([*x, *y]);
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let sigmoids: Vec<(usize, ValueId, ValueId)> = (nodes.iter().enumerate())
+        .filter_map(|(k, n)| match n.op {
+            Operation::Elemwise(Elemwise::Unary {
+                op: poem_ir::UnaryOp::Sigmoid,
+                x,
+                y,
+                ..
+            }) => Some((k, x, y)),
+            _ => None,
+        })
+        .collect();
+    for (g, &(at_pre, logits, pre)) in sigmoids.iter().enumerate() {
+        let Some(&(at_post, _, post)) = sigmoids.get(g + 1) else {
+            break;
+        };
+        let rest = &nodes[at_pre + 1..];
+        let Some(m) = gathered_by(logits) else {
             continue;
         };
-        stream_count = *width;
-        gate_eps = *ge;
-        alpha = a;
-        let tail = &rest[tail_start..];
-        let has_eq = tail.iter().any(|n| {
-            matches!(
-                n.op,
-                Operation::Elemwise(Elemwise::Binary {
-                    op: poem_ir::BinaryOp::Eq,
-                    ..
+        let Some((gate_eps, _)) = folded(rest, pre, poem_ir::BinaryOp::Add) else {
+            continue;
+        };
+        let after_post = &nodes[at_post + 1..];
+        let Some((alpha, at)) = folded(after_post, post, poem_ir::BinaryOp::Mul) else {
+            continue;
+        };
+        // (the gate's own tail: up to the next gate's sigmoid)
+        let end = sigmoids.get(g + 2).map_or(nodes.len(), |&(k, _, _)| k);
+        let tail = &nodes[(at_post + 1 + at + 1).min(end)..end];
+        let binary = |op: poem_ir::BinaryOp| {
+            tail.iter()
+                .filter(|n| {
+                    matches!(n.op, Operation::Elemwise(Elemwise::Binary { op: o, .. }) if o == op)
                 })
-            )
-        });
-        if has_eq {
-            return (stream_count, gate_eps, alpha, 0, false);
+                .count()
+        };
+        if binary(poem_ir::BinaryOp::Eq) > 0 {
+            return Some((m, gate_eps, alpha, 0, false));
         }
-        let divs = tail
-            .iter()
-            .filter(|n| {
-                matches!(
-                    n.op,
-                    Operation::Elemwise(Elemwise::Binary {
-                        op: poem_ir::BinaryOp::Div,
-                        ..
-                    })
-                )
-            })
-            .count();
         // `gates(comb=true)` emits 1 softmax div + 1 col_norm div +
         // 2 * (sinkhorn - 1) divs = 2 * sinkhorn total divs.
-        let sinkhorn = (divs / 2).max(1) as u32;
-        return (stream_count, gate_eps, alpha, sinkhorn, true);
+        let sinkhorn = (binary(poem_ir::BinaryOp::Div) / 2).max(1) as u32;
+        return Some((m, gate_eps, alpha, sinkhorn, true));
     }
-    (stream_count, gate_eps, alpha, 20, true)
+    None
 }
 
 /// A Single-Pass mHC pre-mix's attrs, `[mix_eps, streams, gate_eps, alpha,
@@ -223,7 +265,7 @@ fn shifted_pre_attrs(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<Ve
         .iter()
         .position(|n| matches!(n.op, Operation::Linear(Linear::Matmul { .. })))?;
     let gates = &nodes[project + 1..];
-    let (streams, gate_eps, alpha, _, comb) = find_hc_gates_attrs(gates);
+    let (streams, gate_eps, alpha, _, comb) = find_hc_gates_attrs(gates)?;
     if !comb || streams == 0 {
         return None;
     }
@@ -253,7 +295,7 @@ fn shifted_pre_attrs(nodes: &[Node], values: &[poem_ir::ValueDecl]) -> Option<Ve
     // One softmax div and one column norm, then a row and a column norm a
     // further iteration (`find_hc_gates_attrs`).
     let sinkhorn = u32::try_from(divs / 2).ok().filter(|&s| s > 0)?;
-    let (prev_streams, prev_gate_eps, _, _, _) = find_hc_gates_attrs(&gates[prev..]);
+    let (prev_streams, prev_gate_eps, _, _, _) = find_hc_gates_attrs(&gates[prev..])?;
     if prev_streams != streams {
         return None;
     }
@@ -904,7 +946,7 @@ fn try_bind_builtin(
             )
         }
         "fused.hc_gates" => {
-            let (streams, gate_eps, alpha, sinkhorn, comb) = find_hc_gates_attrs(&nodes);
+            let (streams, gate_eps, alpha, sinkhorn, comb) = find_hc_gates_attrs(&nodes)?;
             build(
                 sym,
                 alt,
@@ -929,7 +971,7 @@ fn try_bind_builtin(
             )
         }
         "fused.hc_gates_norm" => {
-            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
+            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes)?;
             let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,
@@ -975,7 +1017,7 @@ fn try_bind_builtin(
             )
         }
         "fused.hc_pre" => {
-            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
+            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes)?;
             let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,
@@ -1006,7 +1048,7 @@ fn try_bind_builtin(
             )
         }
         "fused.hc_fold_pre" => {
-            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes);
+            let (streams, gate_eps, alpha, sinkhorn, _) = find_hc_gates_attrs(&nodes)?;
             let rm = all_rmsnorms(&nodes, values).pop()?;
             build(
                 sym,

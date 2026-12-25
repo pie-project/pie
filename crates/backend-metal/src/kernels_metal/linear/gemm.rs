@@ -21,6 +21,10 @@ const NARROW_GROUP: [u32; 3] = [32, 1, 2];
 
 const VECTOR_ENTRY: &str = "dense_gemv_t_bfloat16";
 
+/// The row tiles over f16 planes, their sums f32 as the bf16 tiles' are.
+const TILE_F16_ENTRY: &str = "dense_gemm_t_float16_bm_32_bk_32_bn_32";
+const NARROW_F16_ENTRY: &str = "dense_gemm_t_float16_bm_8_bk_64_bn_32";
+
 const KSPLIT_ENTRY: &str = "dense_gemv_t_ksplit_bfloat16";
 
 const KSPLIT_F32_ENTRY: &str = "dense_gemv_t_ksplit_bfloat16_float32";
@@ -178,8 +182,8 @@ impl Route {
     #[must_use]
     pub fn fire(self) -> Fire {
         match self {
-            Route::Thin(thin) => thin.fire(),
-            Route::Mpp { bm, bn } => mpp_fire(bm, bn, MPP_SIMDGROUPS),
+            Route::Thin(thin) => thin.fire(BF16),
+            Route::Mpp { bm, bn } => mpp_fire(bm, bn, MPP_SIMDGROUPS, BF16),
             Route::KsplitF32 => Fire::at(FILE, KSPLIT_F32_ENTRY),
             Route::Ksplit => Fire::at(FILE, KSPLIT_ENTRY),
             Route::Vector => Fire::at(FILE, VECTOR_ENTRY),
@@ -386,16 +390,24 @@ pub fn act_x_wt(
     w: Tensor,
     y: Tensor,
 ) -> Result<(), Error> {
-    dtype_dispatch!(op, act.dtype, { Bf16 => () });
+    let half = dtype_dispatch!(op, act.dtype, { Bf16 => false, F16 => true });
     let (rows, columns, contraction) = extent(op, act, y)?;
     if rows == 0 {
         return Ok(());
     }
-    let f32_out = y.dtype == dtype::Dtype::F32;
-    note_shape(rows, columns, contraction, f32_out);
-    let routed = route(tuning, rows, columns, contraction, f32_out);
+    let fire = if half {
+        fire_f16(tuning, op, [w, y], rows, columns, contraction)?
+    } else {
+        if w.dtype != dtype::Dtype::Bf16 {
+            return Err(Error::DtypeUnsupported { op, dtype: w.dtype });
+        }
+        let f32_out = y.dtype == dtype::Dtype::F32;
+        note_shape(rows, columns, contraction, f32_out);
+        let routed = route(tuning, rows, columns, contraction, f32_out);
+        routed.fire().apply(routed.grid(op, rows, columns)?)
+    };
     ctx.fire(
-        routed.fire().apply(routed.grid(op, rows, columns)?),
+        fire,
         &[
             act.arg(),
             w.arg(),
@@ -405,6 +417,36 @@ pub fn act_x_wt(
             stated(op, contraction)?.arg(),
         ],
     )
+}
+
+/// The fire of a product over f16 planes: the tensor-op blocks where bf16's
+/// takes them ([`route`]), else a row tile, fewer rows than it holds padded.
+fn fire_f16(
+    tuning: &Tuning,
+    op: &'static str,
+    planes: [Tensor; 2],
+    rows: u32,
+    columns: u32,
+    contraction: u32,
+) -> Result<Fire, Error> {
+    if let Some(t) = planes.into_iter().find(|t| t.dtype != dtype::Dtype::F16) {
+        return Err(Error::DtypeUnsupported { op, dtype: t.dtype });
+    }
+    let routed = route(tuning, rows, columns, contraction, false);
+    let tensor_op = match routed {
+        Route::Thin(thin) => Some(thin.fire(F16)),
+        Route::Mpp { bm, bn } => Some(mpp_fire(bm, bn, MPP_SIMDGROUPS, F16)),
+        _ => None,
+    };
+    if let Some(fire) = tensor_op {
+        return Ok(fire.apply(routed.grid(op, rows, columns)?));
+    }
+    let (entry, tile, group) = if rows < TILE_M {
+        (NARROW_F16_ENTRY, NARROW_M, NARROW_GROUP)
+    } else {
+        (TILE_F16_ENTRY, TILE_M, TILE_GROUP)
+    };
+    Ok(Fire::at(FILE, entry).apply(tile_grid(op, rows, columns, tile, group)?))
 }
 
 /// The tensor-op tile's rows where the columns are not whole 128-wide tiles
@@ -469,6 +511,24 @@ fn mpp_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Option
 /// column tiles.
 const MPP_WIDE_M: u32 = 64;
 
+/// The element of a tensor-op kernel's rows, weight and answer: how its
+/// entry's name ends, and Metal's word for it.
+#[derive(Clone, Copy)]
+pub(crate) struct Element {
+    pub suffix: &'static str,
+    pub name: &'static str,
+}
+
+pub(crate) const BF16: Element = Element {
+    suffix: "",
+    name: "bfloat",
+};
+
+pub(crate) const F16: Element = Element {
+    suffix: "_f16",
+    name: "half",
+};
+
 /// The thin tensor-op matmul (`dense_gemm_thin`): each simdgroup a `16 um` x
 /// `16 un` block over a `ks`-th of the contraction, `sn` column blocks a
 /// threadgroup.
@@ -488,10 +548,12 @@ impl Thin {
         )
     }
 
-    fn fire(self) -> Fire {
-        let entry = crate::kernels_metal::linear::qmm::symbol(&self.entry());
+    fn fire(self, element: Element) -> Fire {
+        let Element { suffix, name } = element;
+        let entry = format!("{}{suffix}", self.entry());
+        let entry = crate::kernels_metal::linear::qmm::symbol(&entry);
         let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
-            "PIE_DENSE_THIN_POINT(\"{entry}\",{},{},{},{})",
+            "PIE_DENSE_THIN_POINT(\"{entry}\",{name},{},{},{},{})",
             self.um, self.un, self.sn, self.ks
         ));
         Fire::at(MPP_FILE, entry).stamp(stamp)
@@ -528,12 +590,13 @@ fn thin_fit(tuning: &Tuning, rows: u32, columns: u32, contraction: u32) -> Optio
 
 /// The tensor-op tile's pipeline for a `bm` x `bn` tile over `simdgroups`
 /// simdgroups: what [`mpp`] fires and a load's walk builds.
-fn mpp_fire(bm: u32, bn: u32, simdgroups: u32) -> Fire {
+fn mpp_fire(bm: u32, bn: u32, simdgroups: u32, element: Element) -> Fire {
+    let Element { suffix, name } = element;
     let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
-        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}"
+        "dense_gemm_mpp_m{bm}_n{bn}_s{simdgroups}{suffix}"
     ));
     let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
-        "PIE_DENSE_MPP_POINT(\"{entry}\",{bm},{bn},{simdgroups})"
+        "PIE_DENSE_MPP_POINT(\"{entry}\",{name},{bm},{bn},{simdgroups})"
     ));
     Fire::at(MPP_FILE, entry).stamp(stamp)
 }
@@ -686,8 +749,7 @@ pub fn matmul_split(
     right: Tensor,
 ) -> Result<bool, Error> {
     const OP: &str = "linear.matmul";
-    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
-    if [left.dtype, right.dtype, w.dtype] != [dtype::Dtype::Bf16; 3] {
+    if [act.dtype, left.dtype, right.dtype, w.dtype] != [dtype::Dtype::Bf16; 4] {
         return Ok(false);
     }
     let cut = left.width;

@@ -363,10 +363,14 @@ fn scored_router(
     top_k: u32,
     renormalize: bool,
     scaling: f32,
+    groups: Option<Groups>,
     routes: Landing,
     weights: Landing,
 ) -> Result<(Val, Val), Error> {
     router(op, logits, experts, top_k, routes, weights)?;
+    if let Some(g) = groups {
+        g.check(op, experts, top_k)?;
+    }
     if let Some(b) = bias {
         expect(op, b, &[Dtype::F32])?;
         if b.elements() != u64::from(experts) {
@@ -391,6 +395,10 @@ fn scored_router(
         }
         None => s,
     };
+    let rank = match groups {
+        Some(g) => keep_best_groups(f, rank, g)?,
+        None => rank,
+    };
     let (_, i, w) = pick_top(f, rank, Some(s), k)?;
     let w = w.expect("the score rides the sort");
     let zero_f = f.const_f(Elem::F32, 0.0, &[]);
@@ -399,6 +407,104 @@ fn scored_router(
     let i = pad_cols(f, i, k, zero_i)?;
     let w = renorm(f, w, renormalize, scaling)?;
     Ok((i, w))
+}
+
+/// A route's pick limited to its best groups of experts: the experts split
+/// in `count` equal groups, each scored by the sum of its two best ranks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Groups {
+    pub count: u32,
+    pub kept: u32,
+}
+
+impl Groups {
+    fn check(self, op: &'static str, experts: u32, top_k: u32) -> Result<(), Error> {
+        let Self { count, kept } = self;
+        if count == 0 || !experts.is_multiple_of(count) || experts / count < 2 {
+            return Err(refuse(
+                op,
+                format!("{experts} experts do not split in {count} equal groups of two or more"),
+            ));
+        }
+        if kept == 0
+            || kept > count
+            || u64::from(kept) * u64::from(experts / count) < u64::from(top_k)
+        {
+            return Err(refuse(
+                op,
+                format!(
+                    "the {kept} best of {count} groups do not hold the {top_k} experts a row picks"
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `rank` (`[rows, experts]`) with every expert outside the `kept` best of
+/// the `count` groups ranked below any pick; a group is scored by its two
+/// best ranks, a tie going to the lower group (the host's
+/// `keep_best_groups`).
+fn keep_best_groups(f: &mut Func, rank: Val, g: Groups) -> Result<Val, Error> {
+    let dims = f.dims(rank).to_vec();
+    let (rows, n) = (dims[0], dims[1]);
+    let count = i64::from(g.count);
+    let size = n / count;
+    let by_group = f.reshape(rank, &[rows * count, size])?;
+    let (best, _, _) = pick_top(f, by_group, None, 2)?;
+    let score = f.reduce(best, &[1], Fold::Sum)?;
+    let score = f.reshape(score, &[rows, count])?;
+    let cube = [rows, count, count];
+    let mine = f.broadcast(score, &cube, &[0, 1])?;
+    let theirs = f.broadcast(score, &cube, &[0, 2])?;
+    let above = f.compare(Cmp::Gt, theirs, mine)?;
+    let level = f.compare(Cmp::Eq, theirs, mine)?;
+    let at = f.iota(Elem::I32, &cube, 1);
+    let other = f.iota(Elem::I32, &cube, 2);
+    let lower = f.compare(Cmp::Lt, other, at)?;
+    let tie = f.and(level, lower)?;
+    let ahead = f.or(above, tie)?;
+    let one = f.const_f(Elem::F32, 1.0, &cube);
+    let zero = f.const_f(Elem::F32, 0.0, &cube);
+    let ahead = f.select(ahead, one, zero)?;
+    let ahead = f.reduce(ahead, &[2], Fold::Sum)?;
+    let kept = f.const_f(Elem::F32, f64::from(g.kept), &[rows, count]);
+    let keep = f.compare(Cmp::Lt, ahead, kept)?;
+    let keep = f.broadcast(keep, &[rows, count, size], &[0, 1])?;
+    let keep = f.reshape(keep, &[rows, n])?;
+    let lo = f.const_f(Elem::F32, f64::NEG_INFINITY, &[rows, n]);
+    Ok(f.select(keep, rank, lo)?)
+}
+
+/// [`topk_sigmoid_biased`] (or [`topk_sigmoid`], `bias` absent) drawing
+/// its top-k only from the `groups.kept` best groups of experts
+/// (DeepSeek-V3's grouped pick). Reference: the host's `keep_best_groups`.
+pub fn topk_sigmoid_grouped(
+    f: &mut Func,
+    logits: Operand,
+    bias: Option<Operand>,
+    experts: u32,
+    top_k: u32,
+    renormalize: bool,
+    scaling: f32,
+    groups: Groups,
+    routes: Landing,
+    weights: Landing,
+) -> Result<(Val, Val), Error> {
+    scored_router(
+        f,
+        "linear.moe_route",
+        Score::Sigmoid,
+        logits,
+        bias,
+        experts,
+        top_k,
+        renormalize,
+        scaling,
+        Some(groups),
+        routes,
+        weights,
+    )
 }
 
 pub fn topk_sigmoid(
@@ -421,6 +527,7 @@ pub fn topk_sigmoid(
         top_k,
         renormalize,
         scaling,
+        None,
         routes,
         weights,
     )
@@ -447,6 +554,7 @@ pub fn topk_sigmoid_biased(
         top_k,
         renormalize,
         scaling,
+        None,
         routes,
         weights,
     )
@@ -473,6 +581,7 @@ pub fn topk_sqrt_softplus(
         top_k,
         renormalize,
         scaling,
+        None,
         routes,
         weights,
     )
@@ -497,6 +606,7 @@ pub fn predict_route(
         top_k,
         false,
         1.0,
+        None,
         routes,
         weights,
     )

@@ -1095,10 +1095,7 @@ impl<'c> Run<'c> {
         else {
             return None;
         };
-        if !matches!(
-            handle.dtype,
-            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k
-        ) {
+        if !matches!(handle.dtype, Dtype::U2g16k | Dtype::I3g16k) {
             return None;
         }
         Some(self.cut(id, handle))

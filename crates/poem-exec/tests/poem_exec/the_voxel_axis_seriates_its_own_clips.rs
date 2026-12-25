@@ -79,6 +79,7 @@ fn trunk_and_decoder() -> Trace {
         name: "latent".to_string(),
         rows: None,
         lanes: None,
+        default: None,
         grid: None,
     });
     let latent = b.value(

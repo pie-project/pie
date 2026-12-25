@@ -180,7 +180,31 @@ impl Run<'_> {
                 map,
                 ngram_ids,
             } => {
-                if self.is_step_window() {
+                let step = self.is_step_window();
+                let pool = self.recurrent_absolute(*state);
+                // A buffering fire's lanes read and land rows of their buffer,
+                // and a gated step stores no window its lane's gate holds back.
+                if self.rs_buffering() || (step && !pool.write_state_mask.is_absent()) {
+                    const OP: &str = "gather.ngram_ids";
+                    let planes: Vec<_> = self.rs_window(OP, *state)?.into_iter().collect();
+                    let carry = self.rs_carry(OP, &planes, &pool)?;
+                    let lanes = (!step).then(|| self.ragged_lanes(*ids));
+                    return crate::kernels_cuda::gather::ngram_ids_carried(
+                        self.ctx(),
+                        lanes.as_ref().map_or_else(|| self.tensor(*ids), |l| l.data),
+                        lanes.as_ref().map(|l| l.indptr),
+                        &pool,
+                        *eos,
+                        mults,
+                        primes,
+                        offsets,
+                        *heads_per_ngram,
+                        map.map(|id| self.tensor(id)),
+                        &mut self.tensor(*ngram_ids),
+                        &carry,
+                    );
+                }
+                if step {
                     if mults.len() >= 2
                         && mults.len() <= 4
                         && primes.len() == offsets.len()
@@ -338,6 +362,22 @@ impl Run<'_> {
                             .to_string(),
                     })
                 }
+                // GGUF's Q4_0 and Q8_0 tables as they land: offset-binary codes
+                // under f16 gains, no bias plane. Not routed on rocm, where the
+                // kernel has never run (its load refuses such a table).
+                #[cfg(not(feature = "rocm"))]
+                Some((codes, scales, None))
+                    if matches!(codes.dtype, poem_ir::Dtype::I4g32 | poem_ir::Dtype::I8g32) =>
+                {
+                    crate::kernels_cuda::gather::embed_offset_binary(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        codes,
+                        scales,
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
                 #[cfg(not(feature = "rocm"))]
                 Some((codes, scales, biases)) => {
                     let yt = self.tensor(*y);
@@ -405,6 +445,21 @@ impl Run<'_> {
                 #[cfg(not(feature = "rocm"))]
                 None if self.tensor(*table).dtype == poem_ir::Dtype::Ptq1_0 => {
                     crate::kernels_cuda::gather::embed_ptq1_0(
+                        self.ctx(),
+                        self.tensor(*ids),
+                        self.tensor(*table),
+                        *vocab,
+                        &mut self.tensor(*y),
+                    )
+                }
+                // A GGUF Q2_K or Q3_K table stored as it is (the tied one a
+                // head reads as stored), or a rank's band of it: its rows
+                // decoded as they land.
+                #[cfg(not(feature = "rocm"))]
+                None if crate::kernels_cuda::gather::k_quant_block(self.tensor(*table).dtype)
+                    .is_some() =>
+                {
+                    crate::kernels_cuda::gather::embed_kquant(
                         self.ctx(),
                         self.tensor(*ids),
                         self.tensor(*table),

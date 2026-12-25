@@ -1,0 +1,75 @@
+# How a release's MECT-B2 speaker encoder is read onto `models/lib/mect.poem`'s.
+
+load("./codec.poem", "flattened", "read_expr", "read_tensor")
+load("./conformer.poem", "read_bn_rstd")
+
+def read_mect(b, s, p, part):
+    """The encoder `s` from the tensors under `p`, of the part `part`."""
+    t = lambda w, name: read_tensor(b, w, p + name, part = part)
+    e = lambda w, name, expr: read_expr(b, w, p + name, expr, part = part)
+
+    def flat(w, name):
+        e(w, name, lambda: flattened(p + name, w.shape))
+
+    # A pointwise convolution is a projection with unit axes.
+    def wb(x, stem):
+        flat(x.w, stem + ".weight")
+        t(x.bias, stem + ".bias")
+
+    def norm(x, stem):
+        t(x.weight, stem + ".weight")
+        t(x.bias, stem + ".bias")
+        t(x.mean, stem + ".running_mean")
+        read_bn_rstd(b, x.rstd, p + stem + ".running_var", part = part)
+
+    # The release slides its 3x3 kernels over bands by frames, the program
+    # over frames by bands.
+    def conv(turns, name):
+        held = lambda w: [w.shape[0], 1, 3, 3]
+        for n, turn in enumerate(turns):
+            w = turn.w
+            one = lambda x: x.slice(1, n, 1) if len(turns) > 1 else x
+            e(w, name, lambda: one(src(p + name)).permute(held(w), [0, 1, 3, 2], stored(p + name)).transmute(w.shape, stored(p + name)))
+
+    f = "feature_extractor."
+    conv([s.stem], f + "head.0.weight")
+    t(s.stem.bias, f + "head.0.bias")
+    norm(s.stem_norm, f + "head.1")
+    for i, blocks in enumerate(s.stages):
+        for j, block in enumerate(blocks):
+            at = "{}mect_block{}.{}.".format(f, i + 1, j)
+            for n, x in enumerate(block.convs):
+                c = "{}cnn_block.{}.".format(at, n)
+                conv(x.conv1.turns, c + "conv1.weight")
+                wb(x.point1, c + "conv_pw1")
+                norm(x.norm1, c + "bn1")
+                conv(x.conv2.turns, c + "conv2.weight")
+                wb(x.point2, c + "conv_pw2")
+                norm(x.norm2, c + "bn2")
+                if x.shortcut != None:
+                    flat(x.shortcut, c + "shortcut.0.weight")
+                    norm(x.shortcut_norm, c + "shortcut.1")
+            if block.reduce != None:
+                wb(block.reduce, at + "reduce_conv.0")
+                norm(block.reduce_norm, at + "reduce_conv.1")
+            wb(block.down, at + "reduce_project.0")
+            wb(block.down_norm, at + "reduce_project.1")
+            wb(block.pos, at + "pos_conv.pos_conv.0")
+            norm(block.pos_norm, at + "pos_conv.pos_conv.1")
+            wb(block.pos_out, at + "pos_conv.pos_conv.3")
+            wb(block.up, at + "expansion_project.0")
+            layer, tf = block.layer, at + "transformer."
+            for x, leaf in [(layer.q, "q_proj"), (layer.k, "k_proj"), (layer.v, "v_proj"), (layer.o, "out_proj")]:
+                wb(x, tf + "attention." + leaf)
+            wb(layer.attn_norm, tf + "layer_norm")
+            wb(layer.mlp_norm, tf + "final_layer_norm")
+            t(layer.mlp.gate, tf + "feed_forward.intermediate_dense.token_moe.gate.weight")
+            t(layer.mlp.experts, tf + "feed_forward.intermediate_dense.token_moe.experts.weight")
+            wb(layer.mlp.out, tf + "feed_forward.output_dense")
+    shares = f + "dense3.inputs_weights"
+    for i, w in enumerate(s.shares):
+        e(w, shares, lambda: src(p + shares).slice(1, i, 1).transmute(w.shape, stored(p + shares)))
+    wb(s.score1, "encoding_layers.linear1")
+    wb(s.score2, "encoding_layers.linear2")
+    norm(s.pooled_norm, "bn")
+    t(s.voice, "linear.weight")

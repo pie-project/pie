@@ -13,15 +13,17 @@ use std::collections::HashSet;
 use super::iq_grid;
 use super::{Progress, Residency};
 use crate::codec::cast::{Elements, cast_elements, decode_values, encode_values};
+use crate::codec::coded::Operand;
 use crate::codec::e8m0::exp2_e8m0;
 use crate::codec::fp8::f32_to_fp8_e4m3;
 #[cfg(feature = "import")]
-use crate::codec::mlx::mlx_affine_group_params_bits;
+use crate::codec::mlx::encode_mlx_affine_group;
 use crate::codec::mxfp4::encode_mxfp4_group;
-use crate::codec::rows::{EncodeOperand, encode_rows, fp8_block_grid};
+use crate::codec::rows::{EncodeOperand, EncodeRow, Fp8Blocks, encode_rows, fp8_block_grid};
 use crate::consume::SourceLedger;
 use crate::error::Error;
 use crate::executor::arena::{ArenaBacking, ArenaSpan, TileMapOp};
+use crate::executor::digests::Digests;
 use crate::executor::sink::TensorSink;
 use crate::plan::index::{PlanIndex, instr_by_id};
 use crate::plan::{
@@ -234,6 +236,10 @@ pub(super) fn run(
             (file.id.0, path)
         })
         .collect::<HashMap<_, _>>();
+    let digests = files
+        .iter()
+        .filter_map(|(&id, path)| Some((id, Digests::of(path, planned_reads(plan, id))?)))
+        .collect();
     let arena_len = if stream {
         0
     } else {
@@ -258,6 +264,7 @@ pub(super) fn run(
         plan,
         index: PlanIndex::new(plan),
         files,
+        digests,
         arena,
         buffers: HashMap::new(),
         sink,
@@ -273,6 +280,9 @@ pub(super) fn run(
         blob_stats: super::BlobStats::default(),
     };
     executor.execute()?;
+    for digests in executor.digests.values() {
+        digests.finish()?;
+    }
     executor.arena.finish()?;
     if let Some(reads) = reads {
         *reads = executor.split.rates();
@@ -281,6 +291,22 @@ pub(super) fn run(
         *stats = executor.blob_stats;
     }
     Ok(())
+}
+
+/// What `plan` reads of file `id`.
+fn planned_reads(plan: &LoadPlan, id: u32) -> crate::file::serve::Reads {
+    let sources = plan.instrs.iter().filter_map(|instr| match instr {
+        StorageInstr::ExtentWrite { source, .. }
+        | StorageInstr::BulkExtentWrite { source, .. }
+        | StorageInstr::GatherWrite { source, .. } => Some(source),
+        StorageInstr::TileMap { source, .. } => source.as_ref(),
+        _ => None,
+    });
+    let runs = sources
+        .filter(|source| source.file_id.0 == id)
+        .filter_map(crate::consume::physical_range)
+        .map(|(start, end)| start..end);
+    crate::file::serve::Reads::of(runs.collect())
 }
 
 fn last_uses(plan: &LoadPlan) -> Result<HashMap<BufferId, usize>, Error> {
@@ -328,6 +354,17 @@ fn last_uses(plan: &LoadPlan) -> Result<HashMap<BufferId, usize>, Error> {
         }
     }
     Ok(last)
+}
+
+/// How a scheme codes one row: the bytes of its codes and of each plane
+/// beside them, and what writes them from the row's values, the planes one
+/// after another.
+struct RowCodec {
+    codes: usize,
+    beside: Vec<usize>,
+    /// Its values are read at bf16, not as they are held.
+    narrows: bool,
+    encode: Box<EncodeRow>,
 }
 
 /// How a read is split across threads, learned from the walk's own reads
@@ -421,6 +458,8 @@ struct Walk<'a, 'p> {
     plan: &'a LoadPlan,
     index: PlanIndex,
     files: HashMap<u32, PathBuf>,
+    /// What each file states of its blocks, where it states digests.
+    digests: HashMap<u32, Digests>,
     arena: &'p mut dyn ArenaBacking,
     buffers: HashMap<BufferId, BufferLoc>,
     sink: &'p mut dyn TensorSink,
@@ -623,7 +662,7 @@ fn decode_gguf_q3_k_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     }
 }
 
-fn gguf_k_scale_min(index: usize, scales: &[u8; 12]) -> (u8, u8) {
+pub(crate) fn gguf_k_scale_min(index: usize, scales: &[u8; 12]) -> (u8, u8) {
     if index < 4 {
         (scales[index] & 63, scales[index + 4] & 63)
     } else {
@@ -861,7 +900,10 @@ fn decode_gguf_iq3_s_block_into(block: &[u8; 110], values: &mut [f32; 256]) {
     }
 }
 
-fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32]) {
+/// One GGUF block of `scheme` decoded to the f32 weights it holds, as
+/// llama.cpp's `dequantize_row_*` decodes it: what a backend that reads the
+/// block as stored must land.
+pub fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32]) {
     let bad = "block and value lengths must match the scheme's layout";
     match scheme {
         QuantScheme::GgufQ4_0 => {
@@ -1070,8 +1112,8 @@ fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, E
 }
 
 /// `bytes`, whole blocks of `transform.from`, landed as the codes of
-/// `transform.to` and their f16 gains, one a block.
-fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<(Vec<u8>, Vec<u8>), Error> {
+/// `transform.to`, then each of their factors' planes, one factor a group.
+fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<Vec<u8>>, Error> {
     let (Some(from), Some(to)) = (transform.from, transform.to) else {
         return Err(invalid("host Split names no source and target scheme"));
     };
@@ -1089,15 +1131,19 @@ fn split_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<(Vec<u8>, Vec<
     }
     let blocks = bytes.len() / split.in_bytes;
     let mut codes = vec![0u8; blocks * split.code_bytes];
-    let mut gains = vec![0u8; blocks * 2];
-    for ((block, code), gain) in bytes
+    let mut planes = vec![Vec::with_capacity(blocks * split.groups * 2); split.factors];
+    let mut factors = vec![[0u8; 2]; split.factors * split.groups];
+    for (block, code) in bytes
         .chunks_exact(split.in_bytes)
         .zip(codes.chunks_exact_mut(split.code_bytes))
-        .zip(gains.as_chunks_mut::<2>().0)
     {
-        (split.block)(block, code, gain);
+        (split.block)(block, code, &mut factors);
+        for (plane, factors) in planes.iter_mut().zip(factors.chunks_exact(split.groups)) {
+            plane.extend_from_slice(factors.as_flattened());
+        }
     }
-    Ok((codes, gains))
+    planes.insert(0, codes);
+    Ok(planes)
 }
 
 impl Walk<'_, '_> {
@@ -1265,6 +1311,10 @@ impl Walk<'_, '_> {
             .ok_or_else(|| invalid(format!("plan references unknown file id {file_id}")))?;
         let len = out.len();
         let span = len as u64;
+        let digests = self.digests.get(&file_id);
+        if let Some(digests) = digests.filter(|_| ztensor::memfs::is_mounted(path)) {
+            return digests.read(offset, out, 1);
+        }
         if let Some(mounted) = ztensor::memfs::len(path) {
             ztensor::memfs::read(path, offset, out).ok_or_else(|| {
                 invalid(format!(
@@ -1283,8 +1333,17 @@ impl Walk<'_, '_> {
 
         let started = std::time::Instant::now();
         #[cfg(unix)]
+        let workers = self.split.workers(len);
+        #[cfg(not(unix))]
+        let workers = 1;
+        if let Some(digests) = digests {
+            digests.read(offset, out, workers)?;
+            self.split.observe(len, workers, started.elapsed());
+            self.release_if_spent(&file, path, offset, span);
+            return Ok(());
+        }
+        #[cfg(unix)]
         {
-            let workers = self.split.workers(len);
             if workers > 1 {
                 use std::os::unix::fs::FileExt;
                 let chunk = len.div_ceil(workers);
@@ -1453,6 +1512,9 @@ impl Walk<'_, '_> {
             self.arena.run_tile_map(&op)?;
             return Ok(());
         }
+        if kind == TileMapKind::Encode {
+            return self.encode(source, inputs, outputs, &transform, max_tile_bytes);
+        }
         let elementwise = matches!(
             kind,
             TileMapKind::Scale | TileMapKind::Bias | TileMapKind::Unary
@@ -1496,6 +1558,9 @@ impl Walk<'_, '_> {
                     out
                 }
                 TileMapKind::Sum => self.sum_bytes(source, inputs, &input, &transform)?,
+                TileMapKind::Coded => {
+                    self.coded_bytes(source.is_some(), inputs, &input, &transform)?
+                }
                 TileMapKind::Gather => permute(
                     &input,
                     transform
@@ -1508,51 +1573,26 @@ impl Walk<'_, '_> {
                 }
                 TileMapKind::Transcode => transcode_bytes(&input, &transform)?,
                 TileMapKind::Split => {
-                    let [codes, gains] = outputs[..] else {
+                    let planes = split_bytes(&input, &transform)?;
+                    drop(input);
+                    if planes.len() != outputs.len() {
                         return Err(invalid(format!(
-                            "a Split TileMap lands codes and gains, not {} outputs",
+                            "a Split TileMap lands codes and their factors, {} planes, not {} \
+                             outputs",
+                            planes.len(),
                             outputs.len()
                         )));
-                    };
-                    let (code_bytes, gain_bytes) = split_bytes(&input, &transform)?;
-                    drop(input);
-                    self.write_buffer(codes, 0, &code_bytes)?;
-                    self.write_buffer(gains, 0, &gain_bytes)?;
+                    }
+                    for (&buffer, plane) in outputs.iter().zip(&planes) {
+                        self.write_buffer(buffer, 0, plane)?;
+                    }
                     return Ok(());
                 }
                 TileMapKind::Repack => {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?
                 }
-                #[cfg(not(feature = "import"))]
-                TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
-                    return Err(Error::Unsupported(
-                        "quantizing to affine 4-bit codes is `ztensor import`'s; a `.zt` \
-                         stores the codes"
-                            .into(),
-                    ));
-                }
-                #[cfg(feature = "import")]
-                TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
-                    let written =
-                        self.encode_mlx_affine_u4(&input, source, inputs, outputs, &transform)?;
-                    drop(input);
-                    for (buffer, bytes) in written {
-                        self.write_buffer(buffer, 0, &bytes)?;
-                    }
-                    return Ok(());
-                }
-                TileMapKind::Encode => {
-                    let input = input.into_owned();
-                    return self.encode_bytes(
-                        source,
-                        inputs,
-                        outputs,
-                        &input,
-                        &transform,
-                        max_tile_bytes,
-                    );
-                }
+                TileMapKind::Encode => unreachable!("an Encode is run a range at a time"),
             }
         };
         let tile = if max_tile_bytes == 0 {
@@ -1566,7 +1606,7 @@ impl Walk<'_, '_> {
             // bytes than it reads: the output is the destination's size.
             if matches!(
                 kind,
-                TileMapKind::Cast | TileMapKind::Sum | TileMapKind::Transcode
+                TileMapKind::Cast | TileMapKind::Sum | TileMapKind::Transcode | TileMapKind::Coded
             ) {
                 let _ = source_stride;
                 require_cast_output_fits(output.len(), &dest.stride)?;
@@ -2007,6 +2047,7 @@ impl Walk<'_, '_> {
                     Some(QuantScheme::Mxfp4E2M1E8M0 | QuantScheme::Nvfp4E2M1E4M3),
                 ) => Elements::E2m1(bytes),
                 (TileMapKind::Scale, Some(QuantScheme::Int4B8)) => Elements::Int4B8(bytes),
+                (TileMapKind::Scale, Some(QuantScheme::Int8B128)) => Elements::Int8B128(bytes),
                 (TileMapKind::Scale, Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor)) => {
                     Elements::E4m3(bytes)
                 }
@@ -2140,110 +2181,6 @@ impl Walk<'_, '_> {
         })
     }
 
-    #[cfg(feature = "import")]
-    fn encode_mlx_affine_u4(
-        &self,
-        bytes: &[u8],
-        source: Option<&SourceExtent>,
-        inputs: &[BufferId],
-        outputs: &[BufferId],
-        transform: &TransformSpec,
-    ) -> Result<Vec<(BufferId, Vec<u8>)>, Error> {
-        let Some(scheme) = transform.to else {
-            return Err(invalid("Encode carries no destination scheme"));
-        };
-        if scheme != QuantScheme::MlxAffineU4 {
-            return Err(invalid(format!(
-                "host Encode does not implement {scheme:?}"
-            )));
-        }
-        let [weight, scales, biases] = outputs else {
-            return Err(invalid(format!(
-                "encoding to {scheme:?} writes a weight, its scales and its zero \
-                 points, but the instruction has {} outputs",
-                outputs.len()
-            )));
-        };
-        let shape = self.buffer_shape(*weight)?.to_vec();
-        let Some((rows, cols)) = crate::types::rectangle(&shape) else {
-            return Err(invalid(format!(
-                "encoding to {scheme:?} scales a [rows, cols] rectangle, not \
-                 {shape:?}"
-            )));
-        };
-        let (bits, group) = match &self.plan.buffer(*weight)?.ty.encoding {
-            Encoding::Quant(spec) => (u32::from(spec.bits_per_element), spec.group_size),
-            Encoding::Raw(_) => (4, scheme.default_group_size()),
-        };
-        if !matches!(bits, 2 | 4 | 8) {
-            return Err(invalid(format!(
-                "encoding to {scheme:?} at {bits} bits: the codec packs 2, 4 or 8"
-            )));
-        }
-        let codes_per_word = (32 / bits) as usize;
-        #[allow(clippy::cast_precision_loss)]
-        let top = ((1u32 << bits) - 1) as f32;
-        let group = i64::from(group);
-        if group <= 0 || cols % group != 0 {
-            return Err(invalid(format!(
-                "encoding to {scheme:?} groups {group} columns, which does not \
-                 divide the {cols} of {shape:?}"
-            )));
-        }
-        let operand_dtype = if let Some(input) = inputs.first() {
-            self.buffer_dtype(*input)?
-        } else if let Some(source) = source {
-            self.source_dtype(source.tensor_id)?
-        } else {
-            return Err(invalid("host Encode requires a source or input buffer"));
-        };
-        // a block-scaled FP8 source is read out through its factors, as the
-        // other encodes read it
-        let values = match (operand_dtype, inputs.first(), source) {
-            (DType::E4m3, None, Some(source)) => {
-                let (r, c) = (checked_usize_i64(rows)?, checked_usize_i64(cols)?);
-                let operand = self.fp8_block_operand(source, transform, bytes, r, c)?;
-                let mut row = vec![0.0f32; c];
-                let mut values = Vec::with_capacity(r * c);
-                for at in 0..r {
-                    operand.row_bf16(at, c, &mut row);
-                    values.extend(row.iter().map(|&v| f64::from(v)));
-                }
-                values
-            }
-            _ => decode_values(bytes, operand_dtype)?,
-        };
-        if values.len() as i64 != rows * cols {
-            return Err(invalid(format!(
-                "Encode was handed {} elements for the {shape:?} it must quantize",
-                values.len()
-            )));
-        }
-
-        let n_groups = (rows * cols / group) as usize;
-        let mut packed = Vec::with_capacity(values.len() / codes_per_word * 4);
-        let mut scale_values = Vec::with_capacity(n_groups);
-        let mut bias_values = Vec::with_capacity(n_groups);
-        for chunk in values.chunks(group as usize) {
-            let (scale, bias) = mlx_affine_group_params_bits(chunk, bits);
-            for word in chunk.chunks(codes_per_word) {
-                let mut out: u32 = 0;
-                for (k, &value) in word.iter().enumerate() {
-                    let code = (((value as f32) - bias) / scale).round().clamp(0.0, top) as u32;
-                    out |= code << (k as u32 * bits);
-                }
-                packed.extend_from_slice(&out.to_le_bytes());
-            }
-            scale_values.push(f64::from(scale));
-            bias_values.push(f64::from(bias));
-        }
-        Ok(vec![
-            (*weight, packed),
-            (*scales, encode_values(&scale_values, DType::Bf16)?),
-            (*biases, encode_values(&bias_values, DType::Bf16)?),
-        ])
-    }
-
     /// The input summed over the spec's axes, accumulated in f32 in the
     /// input's row-major order, each summed axis kept at extent 1.
     fn sum_bytes(
@@ -2266,6 +2203,36 @@ impl Walk<'_, '_> {
             .ok_or_else(|| invalid("a Sum transform names no axes"))?;
         let values = decode_values(bytes, dtype)?;
         encode_values(&summed(&values, spec)?, DType::F32)
+    }
+
+    fn coded_bytes(
+        &self,
+        from_source: bool,
+        inputs: &[BufferId],
+        bytes: &[u8],
+        transform: &TransformSpec,
+    ) -> Result<Vec<u8>, Error> {
+        let spec = transform
+            .coded
+            .as_ref()
+            .ok_or_else(|| invalid("a Coded transform names no code"))?;
+        // The first plane is `bytes`, read from the checkpoint or from the
+        // first input; the others are the inputs left.
+        let beside = (inputs.iter().skip(usize::from(!from_source)))
+            .map(|&plane| self.buffer_bytes(plane))
+            .collect::<Result<Vec<_>, _>>()?;
+        let held: Vec<&[u8]> = std::iter::once(bytes)
+            .chain(beside.iter().map(AsRef::as_ref))
+            .collect();
+        if held.len() != spec.planes.len() {
+            return Err(invalid(
+                "a Coded transform reads other planes than it names",
+            ));
+        }
+        let planes: Vec<Operand<'_>> = (spec.planes.iter().zip(held))
+            .map(|(ty, bytes)| Operand { ty, bytes })
+            .collect();
+        spec.code.read(&planes, &spec.to)
     }
 
     fn cast_bytes(
@@ -2339,11 +2306,16 @@ impl Walk<'_, '_> {
                 )));
             }
         };
-        let operand = self.fp8_block_operand(source, transform, bytes, rows, cols)?;
+        let blocks = self.fp8_blocks(source, transform, rows, cols)?;
+        let operand = EncodeOperand::BlockScaledFp8 {
+            bytes,
+            blocks: &blocks,
+            ahead: 0,
+        };
         let mut out = vec![0u8; rows * cols * width];
         let mut buf = vec![0.0f32; cols];
         for (row, dst) in out.chunks_exact_mut(cols * width).enumerate() {
-            operand.row_bf16(row, cols, &mut buf);
+            operand.row(row, cols, &mut buf)?;
             for (value, le) in buf.iter().zip(dst.chunks_exact_mut(width)) {
                 match to {
                     DType::Bf16 => {
@@ -2407,35 +2379,24 @@ impl Walk<'_, '_> {
         ))
     }
 
-    fn encode_bytes(
+    /// Encodes a weight a range of rows at a time, each range at most
+    /// `max_tile_bytes` of its input (0: all of it): read, encoded over the
+    /// host's threads and written before the next is read, so neither the
+    /// input nor its codes are held beside the weight's own buffer.
+    fn encode(
         &mut self,
         source: Option<&SourceExtent>,
         inputs: &[BufferId],
         outputs: &[BufferId],
-        bytes: &[u8],
         transform: &TransformSpec,
         max_tile_bytes: u64,
     ) -> Result<(), Error> {
         let Some(scheme) = transform.to else {
             return Err(invalid("host Encode names no target scheme"));
         };
-        // A weight and its scales, and (NVFP4) the f32 tensor scale of each row.
-        let (payload, scales, tensor) = match *outputs {
-            [payload, scales] => (payload, scales, None),
-            [payload, scales, tensor] => (payload, scales, Some(tensor)),
-            _ => return Err(invalid("host Encode expects weight and scale outputs")),
+        let Some((&payload, beside)) = outputs.split_first() else {
+            return Err(invalid("host Encode has no output buffer"));
         };
-        if tensor.is_some() != (scheme == QuantScheme::Nvfp4E2M1E4M3) {
-            return Err(invalid(format!(
-                "host Encode to {scheme:?} writes {} outputs, and this instruction has {}",
-                if scheme == QuantScheme::Nvfp4E2M1E4M3 {
-                    3
-                } else {
-                    2
-                },
-                outputs.len()
-            )));
-        }
         let shape = self.buffer_shape(payload)?.to_vec();
         let Some((rows, cols)) = crate::types::rectangle(&shape) else {
             return Err(invalid(format!(
@@ -2444,196 +2405,308 @@ impl Walk<'_, '_> {
             )));
         };
         let (rows, cols) = (checked_usize_i64(rows)?, checked_usize_i64(cols)?);
-        let scale_shape = self.buffer_shape(scales)?.to_vec();
-        let lead = &shape[..shape.len() - 1];
+        let codec = self.row_codec(scheme, payload, beside, cols)?;
+        for (&buffer, row) in outputs
+            .iter()
+            .zip(std::iter::once(codec.codes).chain(codec.beside.iter().copied()))
+        {
+            let (_, _, held) = self.resolve(buffer, 0, usize::MAX)?;
+            if held != rows * row {
+                return Err(invalid(format!(
+                    "host Encode to {scheme:?} writes {} bytes, and its buffer holds {held}",
+                    rows * row
+                )));
+            }
+        }
 
-        let dtype = if let Some(source) = source {
-            self.source_dtype(source.tensor_id)?
-        } else if let Some(input) = inputs.first() {
-            self.buffer_dtype(*input)?
-        } else {
-            return Err(invalid("host Encode requires a source or input buffer"));
+        let (dtype, held) = match (source, inputs.first()) {
+            (Some(source), _) => (
+                self.source_dtype(source.tensor_id)?,
+                extent_bytes(&source.stride)?,
+            ),
+            (None, Some(&input)) => (
+                self.buffer_dtype(input)?,
+                self.resolve(input, 0, usize::MAX)?.2,
+            ),
+            (None, None) => {
+                return Err(invalid("host Encode requires a source or input buffer"));
+            }
         };
-        if bytes.len() != rows * cols * dtype.bytes_ceil() as usize {
+        let row_bytes = cols * dtype.bytes_ceil() as usize;
+        if held != rows * row_bytes {
             return Err(invalid(format!(
-                "host Encode read {} bytes for a [{rows}, {cols}] {dtype:?} weight",
-                bytes.len()
+                "host Encode read {held} bytes for a [{rows}, {cols}] {dtype:?} weight"
             )));
         }
-        let operand = if dtype == DType::E4m3 {
-            let source = source.ok_or_else(|| {
-                invalid("host Encode of an FP8 operand requires a checkpoint source")
-            })?;
-            self.fp8_block_operand(source, transform, bytes, rows, cols)?
-        } else {
-            EncodeOperand::Widened { bytes, dtype }
+        // A block-scaled FP8 source is read out through its factors.
+        let blocks = match source {
+            Some(source) if dtype == DType::E4m3 => {
+                Some(self.fp8_blocks(source, transform, rows, cols)?)
+            }
+            _ => None,
         };
-        if let EncodeOperand::Widened { dtype, .. } = &operand
+        if codec.narrows
+            && blocks.is_none()
             && !matches!(dtype, DType::Bf16 | DType::F16 | DType::F32)
         {
             return Err(invalid(format!(
                 "host Encode reads BF16 (or F16/F32 narrowed to it, or \
-                 block-scaled F8E4M3), not {dtype:?}"
+                 block-scaled F8E4M3 of a checkpoint), not {dtype:?}"
             )));
         }
 
-        let mut tensor_out = Vec::new();
-        let (packed, scale_out) = match scheme {
-            QuantScheme::Nvfp4E2M1E4M3 => {
-                use crate::codec::nvfp4::{GROUP, encode};
-                if cols == 0 || !cols.is_multiple_of(GROUP) {
-                    return Err(invalid(format!(
-                        "host NVFP4 Encode cols must be a multiple of {GROUP}, got {cols}"
-                    )));
-                }
-                let groups = cols / GROUP;
-                let want = crate::types::grouped_shape(lead, groups as i64);
-                if scale_shape != want {
-                    return Err(invalid(format!(
-                        "host NVFP4 Encode scale must be {want:?}, got {scale_shape:?}"
-                    )));
-                }
-                // Each row's scale bytes are its e4m3 scales, then its f32
-                // tensor scale, split apart below.
-                let laid = groups + 4;
-                let mut packed = vec![0u8; rows * cols / 2];
-                let mut both = vec![0u8; rows * laid];
-                let failed = std::sync::atomic::AtomicBool::new(false);
-                let job = |row: usize, buf: &mut [f32], out: &mut [u8], scale: &mut [u8]| {
-                    operand.row_bf16(row, cols, buf);
-                    let Ok(planes) = encode(buf, 1, cols) else {
-                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return;
-                    };
-                    out.copy_from_slice(&planes.codes);
-                    scale[..groups].copy_from_slice(&planes.scales);
-                    scale[groups..].copy_from_slice(&planes.tensor[0].to_le_bytes());
-                };
-                encode_rows(rows, cols, cols / 2, laid, &mut packed, &mut both, &job);
-                if failed.into_inner() {
-                    return Err(invalid("host NVFP4 Encode could not encode a row"));
-                }
-                let mut scale_out = Vec::with_capacity(rows * groups);
-                tensor_out.reserve(rows * 4);
-                for row in both.chunks_exact(laid) {
-                    scale_out.extend_from_slice(&row[..groups]);
-                    tensor_out.extend_from_slice(&row[groups..]);
-                }
-                (packed, scale_out)
-            }
-            QuantScheme::Mxfp4E2M1E8M0 => {
-                if cols == 0 || !cols.is_multiple_of(32) {
-                    return Err(invalid(format!(
-                        "host MXFP4 Encode cols must be a multiple of 32, got {cols}"
-                    )));
-                }
-                let groups = cols / 32;
-                let want = crate::types::grouped_shape(lead, groups as i64);
-                if scale_shape != want {
-                    return Err(invalid(format!(
-                        "host MXFP4 Encode scale must be {want:?}, got {scale_shape:?}"
-                    )));
-                }
-                let mut packed = vec![0u8; rows * cols / 2];
-                let mut scale_out = vec![0u8; rows * groups];
-                let job = |row: usize, buf: &mut [f32], out: &mut [u8], scale: &mut [u8]| {
-                    operand.row_bf16(row, cols, buf);
-                    let (groups_in, _) = buf.as_chunks::<32>();
-                    let (groups_out, _) = out.as_chunks_mut::<16>();
-                    for ((group, packed), scale) in groups_in.iter().zip(groups_out).zip(scale) {
-                        *scale = encode_mxfp4_group(group, packed);
+        // A source whose rows do not lie apart is read whole.
+        let whole = max_tile_bytes == 0
+            || source.is_some_and(|source| run_of(&source.stride, 0, row_bytes).is_none());
+        let per = if whole {
+            rows.max(1)
+        } else {
+            (usize::try_from(max_tile_bytes).unwrap_or(usize::MAX) / row_bytes.max(1))
+                .clamp(1, rows.max(1))
+        };
+        let laid = codec.beside.iter().sum::<usize>();
+        let mut codes = vec![0u8; per * codec.codes];
+        let mut scales = vec![0u8; per * laid];
+        for first in (0..rows).step_by(per) {
+            let count = per.min(rows - first);
+            let codes = &mut codes[..count * codec.codes];
+            let scales = &mut scales[..count * laid];
+            {
+                let (at, len) = (first * row_bytes, count * row_bytes);
+                let bytes: Cow<'_, [u8]> = match (source, inputs.first()) {
+                    (Some(source), _) if whole => Cow::Owned(self.read_extent(source)?),
+                    (Some(source), _) => {
+                        let stride = run_of(&source.stride, at, len)
+                            .ok_or_else(|| invalid("an Encode's rows do not lie apart"))?;
+                        Cow::Owned(self.read_extent(&SourceExtent {
+                            stride,
+                            ..source.clone()
+                        })?)
                     }
+                    (None, Some(&input)) => self.buffer_range(input, at, len)?,
+                    (None, None) => {
+                        return Err(invalid("host Encode requires a source or input buffer"));
+                    }
+                };
+                let bytes = &*bytes;
+                let operand = match &blocks {
+                    Some(blocks) => EncodeOperand::BlockScaledFp8 {
+                        bytes,
+                        blocks,
+                        ahead: first,
+                    },
+                    None if codec.narrows => EncodeOperand::Widened { bytes, dtype },
+                    None => EncodeOperand::Exact { bytes, dtype },
                 };
                 encode_rows(
-                    rows,
+                    count,
                     cols,
-                    cols / 2,
-                    groups,
-                    &mut packed,
-                    &mut scale_out,
-                    &job,
-                );
-                (packed, scale_out)
+                    codec.codes,
+                    laid,
+                    codes,
+                    scales,
+                    &|row, buf, out, scale| {
+                        operand.row(row, cols, buf)?;
+                        (codec.encode)(buf, out, scale)
+                    },
+                )?;
             }
-            QuantScheme::Fp8E4M3 | QuantScheme::Int8Symmetric => {
-                if scale_shape != lead {
-                    return Err(invalid(format!(
-                        "host per-channel Encode scale must be {lead:?}, got {scale_shape:?}"
-                    )));
-                }
-                let int8 = scheme == QuantScheme::Int8Symmetric;
-                let code_max = if int8 { 127.0f32 } else { 448.0 };
-                let mut packed = vec![0u8; rows * cols];
-                let mut scale_out = vec![0u8; rows * 4];
-                let job = |row: usize, buf: &mut [f32], out: &mut [u8], scale: &mut [u8]| {
-                    operand.row_bf16(row, cols, buf);
-                    let mut absmax = 0.0f32;
-                    for &v in buf.iter() {
-                        let a = v.abs();
-                        if a > absmax {
-                            absmax = a;
-                        }
-                    }
-                    let (recip, factor) = if absmax > 0.0 {
-                        (code_max / absmax, absmax / code_max)
-                    } else {
-                        (1.0, 1.0)
-                    };
-                    scale.copy_from_slice(&factor.to_le_bytes());
-                    if int8 {
-                        for (value, out) in buf.iter().zip(out.iter_mut()) {
-                            let q = (value * recip).round_ties_even() as i32;
-                            *out = q.clamp(-128, 127) as i8 as u8;
-                        }
-                    } else {
-                        for (value, out) in buf.iter().zip(out.iter_mut()) {
-                            *out = f32_to_fp8_e4m3(value * recip);
-                        }
-                    }
-                };
-                encode_rows(rows, cols, cols, 4, &mut packed, &mut scale_out, &job);
-                (packed, scale_out)
+            self.write_buffer(payload, first * codec.codes, codes)?;
+            let mut at = 0;
+            for (&buffer, &width) in beside.iter().zip(&codec.beside) {
+                let plane: Vec<u8> = scales
+                    .chunks_exact(laid)
+                    .flat_map(|row| &row[at..at + width])
+                    .copied()
+                    .collect();
+                self.write_buffer(buffer, first * width, &plane)?;
+                at += width;
             }
-            other => {
-                return Err(invalid(format!(
-                    "no encode kernel writes {other:?}, so the host executor \
-                     does not either"
-                )));
-            }
-        };
-
-        if self.buffer_bytes(payload)?.len() != packed.len() {
-            return Err(invalid("host Encode payload buffer size mismatch"));
-        }
-        if self.buffer_bytes(scales)?.len() != scale_out.len() {
-            return Err(invalid("host Encode scale buffer size mismatch"));
-        }
-        let tile = if max_tile_bytes == 0 {
-            packed.len().max(1)
-        } else {
-            checked_usize(max_tile_bytes)?.max(1)
-        };
-        for (offset, chunk) in packed.chunks(tile).enumerate() {
-            self.write_buffer(payload, offset * tile, chunk)?;
-        }
-        self.write_buffer(scales, 0, &scale_out)?;
-        if let Some(tensor) = tensor {
-            if self.buffer_bytes(tensor)?.len() != tensor_out.len() {
-                return Err(invalid("host Encode tensor scale buffer size mismatch"));
-            }
-            self.write_buffer(tensor, 0, &tensor_out)?;
         }
         Ok(())
     }
 
-    fn fp8_block_operand<'b>(
+    /// How `scheme` codes a row of `cols` values into `payload` and the
+    /// planes `beside` it.
+    fn row_codec(
+        &self,
+        scheme: QuantScheme,
+        payload: BufferId,
+        beside: &[BufferId],
+        cols: usize,
+    ) -> Result<RowCodec, Error> {
+        let shape = self.buffer_shape(payload)?;
+        let lead = &shape[..shape.len() - 1];
+        let planes = |n: usize| {
+            if beside.len() == n {
+                return Ok(());
+            }
+            Err(invalid(format!(
+                "host Encode to {scheme:?} writes {} outputs, and this instruction has {}",
+                n + 1,
+                beside.len() + 1
+            )))
+        };
+        // The scales a scheme groups `group` columns under, and their count.
+        let grouped = |group: usize| {
+            if cols == 0 || !cols.is_multiple_of(group) {
+                return Err(invalid(format!(
+                    "host Encode to {scheme:?}: cols must be a multiple of {group}, got {cols}"
+                )));
+            }
+            let groups = cols / group;
+            let want = crate::types::grouped_shape(lead, groups as i64);
+            let held = self.buffer_shape(beside[0])?;
+            if held != want {
+                return Err(invalid(format!(
+                    "host Encode to {scheme:?}: its scales must be {want:?}, got {held:?}"
+                )));
+            }
+            Ok(groups)
+        };
+        match scheme {
+            #[cfg(not(feature = "import"))]
+            QuantScheme::MlxAffineU4 => Err(Error::Unsupported(
+                "quantizing to affine 4-bit codes is `ztensor import`'s; a `.zt` \
+                 stores the codes"
+                    .into(),
+            )),
+            #[cfg(feature = "import")]
+            QuantScheme::MlxAffineU4 => {
+                planes(2)?;
+                let (bits, group) = match &self.plan.buffer(payload)?.ty.encoding {
+                    Encoding::Quant(spec) => (u32::from(spec.bits_per_element), spec.group_size),
+                    Encoding::Raw(_) => (4, scheme.default_group_size()),
+                };
+                if !matches!(bits, 2 | 4 | 8) {
+                    return Err(invalid(format!(
+                        "encoding to {scheme:?} at {bits} bits: the codec packs 2, 4 or 8"
+                    )));
+                }
+                let group = usize::try_from(group).unwrap_or(0);
+                if group == 0 || cols == 0 || !cols.is_multiple_of(group) {
+                    return Err(invalid(format!(
+                        "encoding to {scheme:?} groups {group} columns, which does not \
+                         divide the {cols} of {shape:?}"
+                    )));
+                }
+                let groups = cols / group;
+                let code_bytes = group.div_ceil((32 / bits) as usize) * 4;
+                Ok(RowCodec {
+                    codes: groups * code_bytes,
+                    beside: vec![groups * 2, groups * 2],
+                    narrows: false,
+                    encode: Box::new(move |values, codes, beside| {
+                        let (scales, biases) = beside.split_at_mut(groups * 2);
+                        let scales = scales.as_chunks_mut::<2>().0;
+                        let biases = biases.as_chunks_mut::<2>().0;
+                        for (((values, codes), scale), bias) in values
+                            .chunks_exact(group)
+                            .zip(codes.chunks_exact_mut(code_bytes))
+                            .zip(scales)
+                            .zip(biases)
+                        {
+                            let (s, b) = encode_mlx_affine_group(values, bits, codes);
+                            *scale = bf16::from_f32(s).to_le_bytes();
+                            *bias = bf16::from_f32(b).to_le_bytes();
+                        }
+                        Ok(())
+                    }),
+                })
+            }
+            QuantScheme::Nvfp4E2M1E4M3 => {
+                use crate::codec::nvfp4::{GROUP, encode};
+                planes(2)?;
+                let groups = grouped(GROUP)?;
+                // Its e4m3 scales, then the f32 tensor scale of each row.
+                Ok(RowCodec {
+                    codes: cols / 2,
+                    beside: vec![groups, 4],
+                    narrows: true,
+                    encode: Box::new(move |values, codes, beside| {
+                        let planes = encode(values, 1, cols)
+                            .map_err(|_| invalid("host NVFP4 Encode could not encode a row"))?;
+                        codes.copy_from_slice(&planes.codes);
+                        beside[..groups].copy_from_slice(&planes.scales);
+                        beside[groups..].copy_from_slice(&planes.tensor[0].to_le_bytes());
+                        Ok(())
+                    }),
+                })
+            }
+            QuantScheme::Mxfp4E2M1E8M0 => {
+                planes(1)?;
+                Ok(RowCodec {
+                    codes: cols / 2,
+                    beside: vec![grouped(32)?],
+                    narrows: true,
+                    encode: Box::new(|values, codes, scales| {
+                        let (groups, _) = values.as_chunks::<32>();
+                        let (codes, _) = codes.as_chunks_mut::<16>();
+                        for ((group, codes), scale) in groups.iter().zip(codes).zip(scales) {
+                            *scale = encode_mxfp4_group(group, codes);
+                        }
+                        Ok(())
+                    }),
+                })
+            }
+            QuantScheme::Fp8E4M3 | QuantScheme::Int8Symmetric => {
+                planes(1)?;
+                let held = self.buffer_shape(beside[0])?;
+                if held != lead {
+                    return Err(invalid(format!(
+                        "host per-channel Encode scale must be {lead:?}, got {held:?}"
+                    )));
+                }
+                let int8 = scheme == QuantScheme::Int8Symmetric;
+                let code_max = if int8 { 127.0f32 } else { 448.0 };
+                Ok(RowCodec {
+                    codes: cols,
+                    beside: vec![4],
+                    narrows: true,
+                    encode: Box::new(move |values, codes, scale| {
+                        let mut absmax = 0.0f32;
+                        for &v in values {
+                            let a = v.abs();
+                            if a > absmax {
+                                absmax = a;
+                            }
+                        }
+                        let (recip, factor) = if absmax > 0.0 {
+                            (code_max / absmax, absmax / code_max)
+                        } else {
+                            (1.0, 1.0)
+                        };
+                        scale.copy_from_slice(&factor.to_le_bytes());
+                        if int8 {
+                            for (value, out) in values.iter().zip(codes) {
+                                let q = (value * recip).round_ties_even() as i32;
+                                *out = q.clamp(-128, 127) as i8 as u8;
+                            }
+                        } else {
+                            for (value, out) in values.iter().zip(codes) {
+                                *out = f32_to_fp8_e4m3(value * recip);
+                            }
+                        }
+                        Ok(())
+                    }),
+                })
+            }
+            other => Err(invalid(format!(
+                "no encode kernel writes {other:?}, so the host executor \
+                 does not either"
+            ))),
+        }
+    }
+
+    /// The factors a block-scaled FP8 `source` of `[rows, cols]` is read
+    /// under.
+    fn fp8_blocks(
         &self,
         source: &SourceExtent,
         transform: &TransformSpec,
-        bytes: &'b [u8],
         rows: usize,
         cols: usize,
-    ) -> Result<EncodeOperand<'b>, Error> {
+    ) -> Result<Fp8Blocks, Error> {
         let Some(metadata_source) = transform.metadata_source else {
             return Err(invalid(
                 "host Encode of an FP8 source needs the block-scale tensor its \
@@ -2744,13 +2817,10 @@ impl Walk<'_, '_> {
                 factors.len()
             )));
         }
-        Ok(EncodeOperand::BlockScaledFp8 {
-            bytes,
+        Ok(Fp8Blocks {
             factors,
             scale_cols,
-            group: grid.group,
-            chunk_rows: grid.chunk_rows,
-            chunk_blocks: grid.chunk_blocks,
+            grid,
             first_row,
             first_col,
         })
@@ -2779,7 +2849,12 @@ impl Walk<'_, '_> {
     }
 
     fn buffer_bytes(&self, id: BufferId) -> Result<Cow<'_, [u8]>, Error> {
-        let (root, offset, len) = self.resolve(id, 0, usize::MAX)?;
+        self.buffer_range(id, 0, usize::MAX)
+    }
+
+    /// `len` bytes of buffer `id` from `at` on (`usize::MAX`: the rest).
+    fn buffer_range(&self, id: BufferId, at: usize, len: usize) -> Result<Cow<'_, [u8]>, Error> {
+        let (root, offset, len) = self.resolve(id, at, len)?;
         match root {
             Root::Arena => self.arena.read(offset, len),
             Root::Owned(root) => match self.buffers.get(&root) {
@@ -2901,6 +2976,30 @@ fn permute(bytes: &[u8], gather: &GatherSpec) -> Result<Vec<u8>, Error> {
         }
     }
     Ok(out)
+}
+
+/// `len` of the bytes `extent` gathers, from `at` on: `None` where they are
+/// not whole steps of its outermost dimension.
+fn run_of(extent: &Extent, at: usize, len: usize) -> Option<Extent> {
+    let (at, len) = (i64::try_from(at).ok()?, i64::try_from(len).ok()?);
+    if extent.is_dense() {
+        return Some(Extent {
+            base_offset: extent.base_offset.checked_add(at as u64)?,
+            ..Extent::byte_run(len as u64)
+        });
+    }
+    let (outer, inner) = extent.dims.split_first()?;
+    let step = (inner.iter()).try_fold(i64::from(extent.element_bytes), |bytes, dim| {
+        bytes.checked_mul(dim.count)
+    })?;
+    if step <= 0 || at % step != 0 || len % step != 0 {
+        return None;
+    }
+    let mut run = extent.clone();
+    run.dims[0].count = len / step;
+    run.base_offset =
+        (run.base_offset).checked_add_signed((at / step).checked_mul(outer.src_stride)?)?;
+    Some(run)
 }
 
 fn gather_strided(raw: Vec<u8>, extent: &Extent) -> Result<Vec<u8>, Error> {

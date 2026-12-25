@@ -82,6 +82,7 @@ fn push_texts(message: &mut Message, value: &Value, what: &str) -> Result<(), Ap
     match value {
         Value::String(s) => message.push_text(s.as_str()),
         Value::Array(blocks) => {
+            message.listed = true;
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
@@ -320,13 +321,13 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
         }
     };
     if let Some(t) = body.temperature {
-        req.sampling.temperature = t;
+        req.sampling.temperature = Some(t);
     }
     if let Some(p) = body.top_p {
-        req.sampling.top_p = p;
+        req.sampling.top_p = Some(p);
     }
     if let Some(k) = body.top_k {
-        req.sampling.top_k = k;
+        req.sampling.top_k = Some(k);
     }
     req.sampling.validate().map_err(invalid)?;
     req.stop = body.stop_sequences.unwrap_or_default();

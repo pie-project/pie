@@ -91,9 +91,6 @@ class MemoryConfig:
     # and vulkan); omit for the engine's default. The tier is always on.
     budget_disk: Optional[str] = None
     disk_path: Optional[str] = None
-    # Keep the disk tier for the next run (cuda): a restart takes back the
-    # sealed pages it holds as cache.
-    disk_persistent: Optional[bool] = None
     # `yield` in [0, 1]: how much of the device budget goes back to the OS's
     # memory pressure (device target = floor + (budget - floor) *
     # (1 - yield * pressure)); 0 holds the whole budget. Written as `yield`.

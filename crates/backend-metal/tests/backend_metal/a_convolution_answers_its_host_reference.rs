@@ -1,7 +1,7 @@
 #![cfg(target_vendor = "apple")]
 //! A convolution answers a host reference over every way its taps reach its
-//! voxels: neighbours, strides, dilations, edges padded with zeros or their
-//! edge voxel, frames causal in time, pictures narrower than the kernel, and
+//! voxels: neighbours, strides, dilations, edges padded with zeros, their
+//! edge voxel or the voxels mirrored inside them, frames causal in time, pictures narrower than the kernel, and
 //! two clips of a fire.
 
 use crate::common::{bytes, f32s, vals};
@@ -88,6 +88,22 @@ fn a_convolution_answers_its_host_reference() {
             clips: &[[4, 6, 9], [1, 5, 5]],
             ..plain
         },
+        Case {
+            k: [3; 3],
+            pad: [2, 1, 1],
+            mode: PadMode::Reflect,
+            clips: &[[3, 6, 9], [4, 3, 2]],
+            ..plain
+        },
+        Case {
+            k: [2, 5, 3],
+            pad: [1, 2, 1],
+            causal: true,
+            mode: PadMode::Reflect,
+            channels: [6, 3],
+            clips: &[[2, 3, 9]],
+            ..plain
+        },
         // Channels no tile divides: the form of an element at a time.
         Case {
             channels: [6, 3],
@@ -130,10 +146,10 @@ fn a_convolution_answers_its_host_reference() {
                             + tapped[axis] * case.dilation[axis])
                             as i64
                             - i64::from(case.pad[axis]);
-                        let last = i64::from(clip[axis]) - 1;
-                        lies &= (0..=last).contains(&place) || case.mode == PadMode::Replicate;
+                        let read = case.mode.read(place, clip[axis] as usize);
+                        lies &= read.is_some();
                         stride /= clip[axis] as usize;
-                        from += place.clamp(0, last) as usize * stride;
+                        from += read.unwrap_or(0) * stride;
                     }
                     if lies {
                         for (n, sum) in sums.iter_mut().enumerate() {

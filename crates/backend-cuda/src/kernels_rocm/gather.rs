@@ -16,7 +16,8 @@ pub use embed_concat::{embed_concat, embed_concat_mlxu4, embed_mlx_affine};
 pub use embed_e4m3::embed_concat_mxfp8;
 pub use embed_weighted::embed_weighted;
 pub use fold::{merge_rows, pool_rows};
-pub use ngram::{ngram_ids, ngram_ids_chunked};
+pub(crate) use ngram::fold_kernel as ngram_fold_kernel;
+pub use ngram::{ngram_ids, ngram_ids_carried, ngram_ids_chunked, ngram_ids_fold};
 pub use pixels::{grid_taps, pixels};
 pub use rows::{
     embed, embed_scale_add, embed_scale_add_select, embed_tabled, embed_vocab_shard, gather_rows,

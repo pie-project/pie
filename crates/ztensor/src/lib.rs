@@ -8,8 +8,8 @@ pub mod write;
 
 pub use error::{Error, Result, Rule};
 pub use format::{
-    Blob, Blocks, Digest, DigestAlgorithm, Group, Leaf, Manifest, Object, Offset, Plane, Shard,
-    Term,
+    Blob, Blocks, Digest, DigestAlgorithm, Group, Hasher, Leaf, Manifest, Object, Offset, Plane,
+    Shard, Term,
 };
 pub use provide::{Location, Store, StoreId};
 pub use read::{Caps, Provenance, Source, Tensor, Verified};

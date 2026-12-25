@@ -767,7 +767,8 @@ pub fn emit_fused_region(
         // row's work (its first block's temporary area) and its meeting word.
         let row_index = if split { "ptir_row" } else { "lane_row" };
         if split {
-            let rows = match row_kinds.iter().position(|&k| k == 1) {
+            // (the value whose rows the launcher counts its blocks by)
+            let rows = match region.row_value {
                 Some(value) if narrowed => format!("descriptors[{value}u].rows"),
                 _ => "1u".to_string(),
             };

@@ -202,10 +202,11 @@ pub struct PrefillRaggedBiasParams {
     pub base: PrefillRaggedParams,
     pub bias: DevicePtr,
     pub max_len: u32,
+    pub gate: DevicePtr,
 }
 
 const _: () = assert!(
-    core::mem::size_of::<PrefillRaggedBiasParams>() == 328,
+    core::mem::size_of::<PrefillRaggedBiasParams>() == 336,
     "PrefillRaggedBiasParams: sizeof disagrees with ::pie::attn::fa2::RaggedBiasParams",
 );
 

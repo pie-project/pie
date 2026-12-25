@@ -179,12 +179,6 @@ pub struct ChunkFacts {
     /// disk chunk's bytes. The engine states the division at load.
     #[serde(default)]
     pub disk_chunks: u32,
-    /// The slot files are kept across runs.
-    #[serde(default)]
-    pub disk_persistent: bool,
-    /// And what they held when the last run left is there still.
-    #[serde(default)]
-    pub disk_kept: bool,
     /// One recurrent-state record's bytes as the model's state rows take
     /// them (not the slots or chunks a pool lays it in); 0 where the model
     /// holds no recurrent state. Where the engine serves windowed layers as

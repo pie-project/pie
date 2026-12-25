@@ -960,6 +960,25 @@ fn plan_with(
     profile: &DeviceProfile,
     ring: Option<&dyn RingLayout>,
 ) -> Result<ChunkRecipe, ChunkError> {
+    // A record whose least piece (a ring's grain of atoms) lies past the
+    // range's chunks is planned again with the range reaching that piece,
+    // within a binding and a segment; a plan that fits the range is as it
+    // was.
+    match plan_reaching(trace, budgets, profile, ring, 0) {
+        Err(ChunkError::Piece { bytes, .. }) if bytes <= profile.chunk.most() => {
+            plan_reaching(trace, budgets, profile, ring, bytes)
+        }
+        planned => planned,
+    }
+}
+
+fn plan_reaching(
+    trace: &Trace,
+    budgets: &Budgets,
+    profile: &DeviceProfile,
+    ring: Option<&dyn RingLayout>,
+    piece: u64,
+) -> Result<ChunkRecipe, ChunkError> {
     let device = profile.chunk;
     let align = device.align();
     let (lo, hi) = device.range();
@@ -1224,7 +1243,10 @@ fn plan_with(
     let first = least.div_ceil(unit).max(1);
     // A chunk holds a few rs-list slots of a token, where that is more than
     // the device's range allows.
-    let hi = hi.max(RS_SHARES * rs_token.unwrap_or(0)).min(device.most());
+    let hi = hi
+        .max(RS_SHARES * rs_token.unwrap_or(0))
+        .max(align_up(piece, fixed_align).div_ceil(unit) * unit)
+        .min(device.most());
     let last = (hi.max(least) / unit).max(first);
     let step = (last - first + 1).div_ceil(MOST_CANDIDATES).max(1);
     // And the whole multiples of each uncut expert slot in that range: an

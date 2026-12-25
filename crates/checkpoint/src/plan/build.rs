@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::contract::compile::{CopyList, GatherList, Leaf, Lowering, compile};
-use crate::contract::infer::{Resolver, repack_spec};
+use crate::contract::infer::{Resolver, operand_types, repack_spec};
 use crate::contract::{
     BiasBy, Expr, ModelContract, Partition, ScaleFactor, TensorContract, TensorType, Visibility,
 };
@@ -12,7 +12,7 @@ use crate::plan::geometry::{
     full_dest_extent, repack_stage_bytes, storage_extent_for_shape, strided_physical_source_bytes,
 };
 use crate::plan::{
-    BufferDecl, CheckpointFileDecl, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
+    BufferDecl, CheckpointFileDecl, CodedSpec, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
     SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, SumSpec, TileMapKind, TileSpec,
     TransformSpec,
 };
@@ -307,13 +307,44 @@ impl Builder<'_> {
                     self.transform_with(payload, &decl, TileMapKind::Sum, Vec::new(), spec)?;
                 (value, decl)
             }
+            Expr::Coded { src, by, code, to } => {
+                let planes = operand_types(src, by, |e| self.resolver.infer(e, &contract.name))?;
+                let (payload, _) = self.operand_bytes(src, &decl)?;
+                let by = (by.iter())
+                    .map(|plane| self.scale_factors(plane, &contract.name))
+                    .collect::<Result<_>>()?;
+                let spec = TransformSpec {
+                    coded: Some(Box::new(CodedSpec {
+                        code: code.as_ref().clone(),
+                        planes,
+                        to: to.clone(),
+                    })),
+                    ..TransformSpec::default()
+                };
+                let value = self.transform_with(payload, &decl, TileMapKind::Coded, by, spec)?;
+                (value, decl)
+            }
             Expr::Cast { src, to, chunks } => {
                 let operand = TensorDecl {
                     encoding: self.resolver.infer(src, &contract.name)?.encoding,
                     ..decl
                 };
-                let (value, _) = self.operand_bytes(src, &operand)?;
-                self.convert(value, operand, to, *chunks)?
+                match (src.as_ref(), &operand.encoding, to) {
+                    (Expr::Concat { axis, parts }, Encoding::Raw(_), Encoding::Quant(target))
+                        if axis.0 == 0 && operand.shape.len() > 1 && *chunks == 0 =>
+                    {
+                        let scheme = target.scheme;
+                        let out = TensorDecl {
+                            encoding: to.clone(),
+                            ..operand
+                        };
+                        (self.encode_joined(parts, &out, scheme)?, out)
+                    }
+                    _ => {
+                        let (value, _) = self.operand_bytes(src, &operand)?;
+                        self.convert(value, operand, to, *chunks)?
+                    }
+                }
             }
             Expr::Const { .. } => {
                 return Err(Error::Internal(
@@ -714,9 +745,7 @@ impl Builder<'_> {
                     },
                 )?
             }
-            (Encoding::Quant(source), Encoding::Quant(target))
-                if source.scheme.splits_to(target.scheme) =>
-            {
+            (Encoding::Quant(source), Encoding::Quant(target)) if source.splits_to(&target) => {
                 let metadata = self.quant_metadata_outputs(&out)?;
                 self.split(value, &out, source.scheme, target.scheme, &metadata)?
             }
@@ -846,7 +875,99 @@ impl Builder<'_> {
                 },
             );
         }
-        let out = self.allocate(decl, false)?;
+        let outputs = self.encoded_planes(decl, metadata)?;
+        self.encode_into(value, scheme, chunks, outputs.clone())?;
+        self.publish_encoded(metadata, &outputs)
+    }
+
+    /// The parts of a weight joined along its rows, each encoded into the
+    /// rows it takes of the weight's codes and of the planes beside them:
+    /// no more than one is read at a time, where a join of them would hold
+    /// the weight as it is stored.
+    fn encode_joined(
+        &mut self,
+        parts: &[Expr],
+        decl: &TensorDecl,
+        scheme: QuantScheme,
+    ) -> Result<Value> {
+        let metadata = self.quant_metadata_outputs(decl)?;
+        let outputs = self.encoded_planes(decl, &metadata)?;
+        let mut first = 0i64;
+        for part in parts {
+            let ty = self.resolver.infer(part, &decl.name)?;
+            let rows = *ty.shape.first().or_overflow("a joined part of no rows")?;
+            let operand = TensorDecl {
+                shape: ty.shape,
+                encoding: ty.encoding,
+                ..decl.clone()
+            };
+            let (value, _) = self.operand_bytes(part, &operand)?;
+            let planes = std::iter::once(decl).chain(&metadata).zip(&outputs);
+            let views = planes
+                .map(|(plane, &buffer)| self.rows_of(plane, buffer, first, rows))
+                .collect::<Result<_>>()?;
+            self.encode_into(value, scheme, 0, views)?;
+            first += rows;
+        }
+        self.publish_encoded(&metadata, &outputs)
+    }
+
+    /// A view of `rows` rows of `plane`, held in `buffer`, from `first` on.
+    fn rows_of(
+        &mut self,
+        plane: &TensorDecl,
+        buffer: BufferId,
+        first: i64,
+        rows: i64,
+    ) -> Result<BufferId> {
+        let window = |rows: i64| {
+            let mut shape = plane.shape.clone();
+            shape[0] = rows;
+            shape
+        };
+        let bytes = |rows: i64| {
+            encoding_nbytes(&window(rows), &plane.encoding).or_overflow("a view of a plane's rows")
+        };
+        let (offset, bytes) = (bytes(first)?, bytes(rows)?);
+        let decl = TensorDecl {
+            shape: window(rows),
+            ..plane.clone()
+        };
+        let view = self.view_buffer(&decl, false);
+        let instr = self.next_instr();
+        self.program.instrs.push(StorageInstr::CreateView {
+            id: instr,
+            input: buffer,
+            output: view,
+            view: DestExtent {
+                buffer: view,
+                offset,
+                stride: Extent::byte_run(bytes),
+            },
+        });
+        self.program.schedule.push(instr);
+        Ok(view)
+    }
+
+    /// The buffers of an encoded weight's codes and of the planes beside them.
+    fn encoded_planes(
+        &mut self,
+        decl: &TensorDecl,
+        metadata: &[TensorDecl],
+    ) -> Result<Vec<BufferId>> {
+        std::iter::once(decl)
+            .chain(metadata)
+            .map(|decl| self.allocate(decl, false))
+            .collect()
+    }
+
+    fn encode_into(
+        &mut self,
+        value: Value,
+        scheme: QuantScheme,
+        chunks: u32,
+        outputs: Vec<BufferId>,
+    ) -> Result<()> {
         let mut inputs = Vec::new();
         let source = match value {
             Value::Source(source) => Some(self.source_extent(&source)?),
@@ -863,19 +984,19 @@ impl Builder<'_> {
             },
             source.as_ref(),
         );
-        let mut outputs = Vec::with_capacity(metadata.len() + 1);
-        outputs.push(out);
-        for decl in metadata {
-            outputs.push(self.allocate(decl, false)?);
-        }
         self.tile_map(
             TileMapKind::Encode,
             source,
             None,
             inputs,
-            outputs.clone(),
+            outputs,
             transform,
         );
+        Ok(())
+    }
+
+    /// Publishes the planes beside an encoded weight, and answers its codes.
+    fn publish_encoded(&mut self, metadata: &[TensorDecl], outputs: &[BufferId]) -> Result<Value> {
         for (decl, buffer) in metadata.iter().zip(outputs.iter().skip(1)) {
             self.resolver.publish(
                 &decl.name,
@@ -890,11 +1011,11 @@ impl Builder<'_> {
                 self.finalize(*buffer, &decl.name)?;
             }
         }
-        Ok(Value::Buffer(out))
+        Ok(Value::Buffer(outputs[0]))
     }
 
     /// `value`'s blocks of `from` landed as the codes of `to` (`decl`) and
-    /// their gains (`metadata`), as an encode lands its codes and scales.
+    /// their factors (`metadata`), as an encode lands its codes and scales.
     fn split(
         &mut self,
         value: Value,
@@ -903,12 +1024,6 @@ impl Builder<'_> {
         to: QuantScheme,
         metadata: &[TensorDecl],
     ) -> Result<Value> {
-        let [gains] = metadata else {
-            return Err(Error::Internal(format!(
-                "a split to {to:?} lands one gains plane beside its codes, not {}",
-                metadata.len()
-            )));
-        };
         let out = self.allocate(decl, false)?;
         let mut inputs = Vec::new();
         let source = match value {
@@ -918,30 +1033,35 @@ impl Builder<'_> {
                 None
             }
         };
-        let gains_out = self.allocate(gains, false)?;
+        let mut outputs = vec![out];
+        for factors in metadata {
+            outputs.push(self.allocate(factors, false)?);
+        }
         self.tile_map(
             TileMapKind::Split,
             source,
             None,
             inputs,
-            vec![out, gains_out],
+            outputs.clone(),
             TransformSpec {
                 from: Some(from),
                 to: Some(to),
                 ..TransformSpec::default()
             },
         );
-        self.resolver.publish(
-            &gains.name,
-            TensorType {
-                shape: gains.shape.clone(),
-                encoding: gains.encoding.clone(),
-            },
-        );
-        self.values
-            .insert(gains.name.clone(), Value::Buffer(gains_out));
-        if gains.visibility == Visibility::Public {
-            self.finalize(gains_out, &gains.name)?;
+        for (decl, buffer) in metadata.iter().zip(outputs.iter().skip(1)) {
+            self.resolver.publish(
+                &decl.name,
+                TensorType {
+                    shape: decl.shape.clone(),
+                    encoding: decl.encoding.clone(),
+                },
+            );
+            self.values
+                .insert(decl.name.clone(), Value::Buffer(*buffer));
+            if decl.visibility == Visibility::Public {
+                self.finalize(*buffer, &decl.name)?;
+            }
         }
         Ok(Value::Buffer(out))
     }

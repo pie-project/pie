@@ -186,6 +186,30 @@ fn gather_of(runs: &[MaskSpan], indptr_host: &[i32], copies: Copies<'_>) -> Wind
 }
 
 impl Windows {
+    /// One region's window over a lane of one row and a clip of `voxels`.
+    pub(crate) fn one_row(voxels: u32) -> Windows {
+        let row = MaskSpan {
+            rows: 1,
+            lanes: 1,
+            ..MaskSpan::default()
+        };
+        Windows {
+            windows: vec![Window {
+                span: row,
+                indptr_host: vec![0, 1],
+                indptr: Tensor::new(NIL, 2, 1, Dtype::I32),
+                gathered: None,
+                patch: row,
+                voxel: MaskSpan {
+                    rows: voxels,
+                    ..row
+                },
+            }],
+            runs: vec![0],
+            of_region: vec![(0, 1)],
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn of(
         trace: &Trace,
@@ -208,36 +232,26 @@ impl Windows {
                 poem_ir::RowAxis::Patches => patches.spans_into(&region.mask, &mut spans),
                 poem_ir::RowAxis::Voxels => voxels.spans_into(&region.mask, &mut spans),
             }
-            let patch = match patches.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
-            let voxel = match voxels.span(&region.mask) {
-                Ok(span) => span.unwrap_or_default(),
-                Err(runs) => {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs,
-                        promised: None,
-                    });
-                }
-            };
-            if spans.len() > 1 {
-                // Keep this refusal before the cut: input reservation bounds cut spans by it.
-                let bound = fallback::bound(compiled, axis, &region.mask);
-                if fallback::promised(compiled, axis, region) || spans.len() > bound as usize {
-                    return Err(Fault::Fragmented {
-                        region: at as u32,
-                        runs: spans.len(),
-                        promised: fallback::promised(compiled, axis, region).then_some(bound),
-                    });
-                }
+            let patch = fallback::side_span(trace, patches, region, poem_ir::RowAxis::Patches)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
+            let voxel = fallback::side_span(trace, voxels, region, poem_ir::RowAxis::Voxels)
+                .map_err(|runs| Fault::Fragmented {
+                    region: at as u32,
+                    runs,
+                    promised: None,
+                })?;
+            // Keep this refusal before the cut: input reservation bounds cut spans by it.
+            if let Some(promised) = fallback::own_runs_refused(compiled, axis, region, spans.len())
+            {
+                return Err(Fault::Fragmented {
+                    region: at as u32,
+                    runs: spans.len(),
+                    promised,
+                });
             }
             if spans.is_empty() {
                 spans.push(MaskSpan::default());

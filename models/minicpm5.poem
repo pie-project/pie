@@ -175,11 +175,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95}
+
 def config(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "minicpm")
+    return sized("MiniCPM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "minicpm")
 
 def model(size = "15b_a2p5b", layers = None, kv_dtype = None, **overrides):
     """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where

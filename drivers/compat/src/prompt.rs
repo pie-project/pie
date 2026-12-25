@@ -18,6 +18,8 @@ pub struct Prompt<P = media::Picture> {
     pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// Each clip, where the first of its rows sits in `tokens`.
+    pub clips: Vec<(u32, crate::hear::Clip)>,
     /// How many tokens stand ahead of a completion's text (a bos the
     /// tokenizer opens it on): a completion's echo does not spell them.
     pub prefix: usize,
@@ -67,6 +69,7 @@ pub fn build_encoded(
         images: images.into_iter().map(media::Picture::from).collect(),
         at: encoded.media,
         ends: encoded.ends,
+        clips: Vec::new(),
         prefix,
     })
 }

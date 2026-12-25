@@ -210,5 +210,7 @@ def checkpoints_of(c):
 def checkpoints(b, s, m):
     """The formats a release is read in, onto the model `m` (`config(**m.args)` its
     dimensions)."""
+    # The text encoder is read up to the last hidden state the denoiser takes.
+    b.passes_over("te.")
     b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(config(**m.args))

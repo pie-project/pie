@@ -116,3 +116,55 @@ fn activations_and_binaries_answer_the_host() {
     let want: Vec<f32> = xs.iter().map(|&v| v * sigmoid(v)).collect();
     assert_close(&b.read_f32(of), &want, 1e-5, 1e-5);
 }
+
+/// A binary's operand spread over its result: `g` values a row each over
+/// its own `width / g` adjacent columns, and a vector declared `[width]`
+/// laid as an `[width, 1]` column (a weight's) over the columns, here at as
+/// many rows as columns, where its handle alone would read a value a row.
+#[test]
+fn a_binary_operand_spreads_by_groups_and_by_its_declared_columns() {
+    use backend_xla::lower::stablehlo::elemwise::spread::spread;
+    let (rows, width, g) = (8u32, 8u32, 2u32);
+    let xs = data((rows * width) as usize, 3);
+    let gs = data((rows * g) as usize, 4);
+    let cs = data(width as usize, 5);
+    let mut b = Bench::new();
+    let x = b.f32(rows, width, &xs);
+    let grouped = b.f32(rows, g, &gs);
+    let column = b.f32(width, 1, &cs);
+    let by_group = b.zeros(Dtype::F32, rows, width);
+    let by_column = b.zeros(Dtype::F32, rows, width);
+    let (r, w) = (i64::from(rows), i64::from(width));
+    if !b
+        .run(|ctx| {
+            backend_xla::lower::lower(ctx, |l| {
+                let x_v = l.read(x)?;
+                let g_v = l.read(grouped)?;
+                let s = spread(l.f(), g_v.val, r, w, None, "elemwise.binary")?;
+                let v = l.f().mul(x_v.val, s)?;
+                l.land(by_group, v)
+            })?;
+            backend_xla::lower::lower(ctx, |l| {
+                let x_v = l.read(x)?;
+                let c_v = l.read(column)?;
+                let s = spread(l.f(), c_v.val, r, w, Some(w), "elemwise.binary")?;
+                let v = l.f().sub(x_v.val, s)?;
+                l.land(by_column, v)
+            })
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let rep = (width / g) as usize;
+    let at = |i: usize| (i / width as usize, i % width as usize);
+    let want_group: Vec<f32> = (0..xs.len())
+        .map(|i| {
+            let (row, col) = at(i);
+            xs[i] * gs[row * g as usize + col / rep]
+        })
+        .collect();
+    let want_column: Vec<f32> = (0..xs.len()).map(|i| xs[i] - cs[at(i).1]).collect();
+    assert_close(&b.read_f32(by_group), &want_group, 1e-6, 1e-6);
+    assert_close(&b.read_f32(by_column), &want_column, 1e-6, 1e-6);
+}

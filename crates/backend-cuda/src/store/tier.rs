@@ -784,17 +784,8 @@ impl Pools {
     /// Opens `dir`'s slot file for this rank with `budget` bytes of disk
     /// chunks ([`Self::disk_chunk_bytes`]), any state shape's slots in any
     /// chunk, laid out as on the device; a budget short of one chunk seats
-    /// none. `keep` names the load when the file is kept for the next run
-    /// ([`engine::disk::SlotFile::open_kept`]): with the chunk and its
-    /// division, the layout its slots are read back by.
-    pub fn seat_disk(
-        &mut self,
-        dir: &std::path::Path,
-        rank: u32,
-        budget: u64,
-        keep: Option<&str>,
-    ) -> Result<()> {
-        let name = disk_file(rank);
+    /// none.
+    pub fn seat_disk(&mut self, dir: &std::path::Path, rank: u32, budget: u64) -> Result<()> {
         let chunk = self.disk_chunk_bytes();
         let widest = self
             .chunks
@@ -803,17 +794,8 @@ impl Pools {
             .map(|shape| shape.slot_bytes)
             .max()
             .unwrap_or(0);
-        let file = match keep {
-            None => engine::disk::SlotFile::open(dir, &name, chunk, budget),
-            Some(load) => {
-                let layout = format!(
-                    "cuda {load} chunk {chunk} division {:?}",
-                    self.disk_division()
-                );
-                engine::disk::SlotFile::open_kept(dir, &name, chunk, budget, &layout)
-            }
-        }
-        .map_err(slot_file)?;
+        let file = engine::disk::SlotFile::open(dir, &disk_file(rank), chunk, budget)
+            .map_err(slot_file)?;
         let room = cover_room(widest);
         self.disk = file
             .map(|file| {
@@ -833,12 +815,6 @@ impl Pools {
 
     pub fn unseat_disk(&mut self) {
         self.disk = None;
-    }
-
-    /// The slot file is kept, and holds what the last run left.
-    #[must_use]
-    pub fn disk_kept(&self) -> bool {
-        self.disk.as_ref().is_some_and(|disk| disk.file.kept())
     }
 
     /// Copies whole kv pages between the device pool and the host pages,

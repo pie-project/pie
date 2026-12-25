@@ -288,13 +288,13 @@ pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, Api
             return Err(invalid("`candidateCount` other than 1 is not supported"));
         }
         if let Some(t) = config.get("temperature").and_then(Value::as_f64) {
-            req.sampling.temperature = t as f32;
+            req.sampling.temperature = Some(t as f32);
         }
         if let Some(p) = field(config, "topP", "top_p").and_then(Value::as_f64) {
-            req.sampling.top_p = p as f32;
+            req.sampling.top_p = Some(p as f32);
         }
         if let Some(k) = field(config, "topK", "top_k").and_then(Value::as_u64) {
-            req.sampling.top_k = k as u32;
+            req.sampling.top_k = Some(k as u32);
         }
         if let Some(p) =
             field(config, "presencePenalty", "presence_penalty").and_then(Value::as_f64)

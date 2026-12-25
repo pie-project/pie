@@ -251,11 +251,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"temperature": 1e-6}
+
 def config(size = "3b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "qwen25_vl")
+    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "qwen25_vl")
 
 def model(size = "3b", layers = None, kv_dtype = None, **overrides):
     """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where

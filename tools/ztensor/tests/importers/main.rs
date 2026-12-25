@@ -9,6 +9,7 @@ mod common;
 mod audio_in;
 mod audio_out;
 mod diffusion;
+mod gguf;
 mod gpt;
 mod llama;
 mod moe;

@@ -24,12 +24,12 @@ def model():
 
 #[test]
 fn an_engine_without_f16_kernels_refuses_f16_compute() {
-    let refused = engine::load::refuse_f16_compute("metal", &trace("f16"))
+    let refused = engine::load::refuse_f16_compute("vulkan", &trace("f16"))
         .expect_err("an f16 program is refused");
     let why = refused.to_string();
     assert!(
-        why.contains("metal") && why.contains("`elemwise.cast`"),
+        why.contains("the vulkan engine") && why.contains("`elemwise.cast`"),
         "the refusal names the engine and the op: {why}"
     );
-    engine::load::refuse_f16_compute("metal", &trace("bf16")).expect("a bf16 program loads");
+    engine::load::refuse_f16_compute("vulkan", &trace("bf16")).expect("a bf16 program loads");
 }

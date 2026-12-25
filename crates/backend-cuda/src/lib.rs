@@ -702,9 +702,7 @@ mod tests {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
             }
-            let Ok(trace) = row.try_trace(platform) else {
-                continue;
-            };
+            let trace = row.trace(platform);
             let covered = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &empty);
             let mut i = 0usize;
             while i < covered.nodes.len() {

@@ -173,3 +173,42 @@ fn a_carve_for_smaller_clips_holds_a_fires_rows() {
         );
     }
 }
+
+/// A cross-attention lands a row a query, so its output is carved at its
+/// queries' rows, though it is its context's class's too: a load gives that
+/// class no voxel rows, and read as growing by nothing it had each of
+/// sd15's sixteen carved at the fire's widest, 32 times its queries'.
+#[test]
+fn a_cross_attention_is_carved_at_its_queries_rows() {
+    use poem_ir::{Attn, Dtype, Operation, Platform};
+    let differ: Vec<String> = poem_compiler::testing::over_traced(
+        &[(Dtype::Bf16, Dtype::Bf16)],
+        Platform::Cuda,
+        |row, trace| {
+            let classes = poem_ir::resolve_classes(trace).expect("the readings resolve");
+            // Each class its own rows, as a load fits them.
+            let own = (0..classes.classes.len())
+                .map(|at| 1 << (12 + at % 8))
+                .collect();
+            let growth = carve_growth(
+                &poem_compiler::arena::voxel_growth(trace, &classes),
+                Some(&VoxelLadder::new(0, 4).with_class_rows(own)),
+            );
+            let rows = poem_compiler::arena::value_rows(trace, &classes, &growth);
+            (trace.nodes.iter())
+                .filter_map(|node| match &node.op {
+                    Operation::Attn(Attn::Ragged { q, o, .. }) => {
+                        Some((rows[q.0 as usize], rows[o.0 as usize]))
+                    }
+                    _ => None,
+                })
+                .filter(|(q, o)| q != o)
+                .map(|(q, o)| format!("{}: {q:?} {o:?}", row.name))
+                .collect::<Vec<String>>()
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(differ.is_empty(), "{differ:#?}");
+}

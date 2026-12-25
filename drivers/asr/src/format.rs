@@ -1,10 +1,12 @@
 //! A transcript as OpenAI answers it, in each `response_format`, and the
 //! events of a streamed one.
 //!
-//! A model that states no timestamps is heard as one segment spanning the
-//! clip, so `srt`, `vtt` and `verbose_json` carry one cue: what is known,
-//! never an invented split.
+//! A transcript is one segment spanning the clip, so `srt`, `vtt` and
+//! `verbose_json` carry one cue: what is known, never an invented split.
+//! `verbose_json` times each word too where it is asked and the model does
+//! ([`crate::align`]).
 
+use crate::align::Word;
 use crate::request::{Format, Task};
 use serde_json::json;
 
@@ -20,6 +22,10 @@ pub struct Transcript {
     pub tokens: Vec<u32>,
     /// The temperature it was sampled at.
     pub temperature: f32,
+    /// Whether `verbose_json` states its segments.
+    pub segments: bool,
+    /// Its words' times, where they are asked.
+    pub words: Option<Vec<Word>>,
 }
 
 /// `seconds` as `HH:MM:SS<sep>mmm`.
@@ -90,19 +96,30 @@ pub fn body(task: Task, format: Format, t: &Transcript) -> (&'static str, Vec<u8
                     "temperature": t.temperature,
                 })]
             };
-            (
-                "application/json",
-                json!({
-                    "task": task.name(),
-                    "language": language,
-                    "duration": t.duration,
-                    "text": text,
-                    "segments": segments,
-                    "usage": usage(t),
-                })
-                .to_string()
-                .into_bytes(),
-            )
+            let mut body = json!({
+                "task": task.name(),
+                "language": language,
+                "duration": t.duration,
+                "text": text,
+            });
+            if let Some(words) = &t.words {
+                // Whole hundredths of a second: past them is float noise.
+                let hundredths = |s: f64| (s * 100.0).round() / 100.0;
+                body["words"] = (words.iter())
+                    .map(|w| {
+                        json!({
+                            "word": w.word,
+                            "start": hundredths(w.start),
+                            "end": hundredths(w.end),
+                        })
+                    })
+                    .collect();
+            }
+            if t.segments {
+                body["segments"] = segments.into();
+            }
+            body["usage"] = usage(t);
+            ("application/json", body.to_string().into_bytes())
         }
     }
 }
@@ -199,7 +216,7 @@ mod tests {
             language: Some("English".into()),
             duration: 3725.5,
             tokens: vec![9707, 1052],
-            temperature: 0.0,
+            ..Transcript::default()
         }
     }
 
@@ -243,9 +260,5 @@ mod tests {
         let event = failed(&error);
         assert_eq!(event["type"], "error");
         assert_eq!(event["error"], error.body["error"]);
-        assert_eq!(
-            event["error"]["message"],
-            "the pool has no room for the clip"
-        );
     }
 }

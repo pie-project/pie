@@ -200,6 +200,25 @@ fn clip_sampling(
     Ok((steps, req.guidance.or(stated.guidance).unwrap_or(1.0)))
 }
 
+/// Whether a clip runs its negative beside its prompt: where the model is
+/// guided beside its unconditional (`cfg`) and its guidance, or an expert's,
+/// is past 1, as a picture's is and as Wan's release guides
+/// (diffusers v0.43.0 `pipelines/wan/pipeline_wan.py`:363-364); below 1 it
+/// runs its prompt alone, as at 1. A model whose release samples unguided
+/// refuses a guidance but 1.
+fn clip_cfg(
+    space: model::Guidance,
+    guidance: f32,
+    by_expert: &[f32],
+) -> std::result::Result<bool, ApiError> {
+    match space {
+        model::Guidance::Embedded => Ok(false),
+        model::Guidance::Cfg => Ok(guidance > 1.0 || by_expert.iter().any(|&g| g > 1.0)),
+        model::Guidance::Unguided if guidance == 1.0 => Ok(false),
+        model::Guidance::Unguided => Err(crate::unguided(guidance)),
+    }
+}
+
 /// The latent cells of a clip of `lt` latent frames of `latents` (`size`
 /// pixels a frame): a 400 on `size` past what a `u32` counts.
 fn clip_cells(
@@ -304,6 +323,19 @@ impl FrameGrid {
     #[must_use]
     pub fn periods(&self, latents: u32) -> u32 {
         latents.saturating_sub(self.first_latents) / self.latent_period.max(1)
+    }
+
+    /// A run of `latents` latent frames as one pass decodes it, as
+    /// [`decode_passes`] decodes a whole clip: at least `least` latent
+    /// frames in (its last repeated past the run), and the pixel frames of
+    /// the run's own latents read out, the frames a longer pass decodes
+    /// past them not.
+    #[must_use]
+    pub fn run_pass(&self, latents: u32, least: u32) -> (u32, u32) {
+        (
+            latents.max(least),
+            self.first_frames + self.periods(latents) * self.frame_period,
+        )
     }
 }
 
@@ -485,6 +517,44 @@ pub fn within_decode(
     Ok(())
 }
 
+/// The rate a clip plays at: the request's, else its model's (`fps`),
+/// else [`DEFAULT_FPS`]. A release that plays at stated rates alone
+/// (`latent.fps_rates`) refuses another by name; one stating none takes
+/// any rate past 0.
+fn clip_fps(
+    asked: Option<f32>,
+    stated: Option<f32>,
+    rates: &[f32],
+) -> std::result::Result<f32, ApiError> {
+    if let Some(fps) = asked.filter(|fps| !rates.is_empty() && !rates.contains(fps)) {
+        let rates: Vec<String> = rates.iter().map(f32::to_string).collect();
+        return Err(invalid(
+            format!(
+                "this model plays its clips at {} fps alone, not {fps}",
+                rates.join(" or ")
+            ),
+            "fps",
+        ));
+    }
+    Ok(asked.or(stated).unwrap_or(DEFAULT_FPS))
+}
+
+/// The rates the model's release plays a clip at alone (`fps_rates`); none
+/// stated, any.
+fn stated_fps_rates() -> std::result::Result<Vec<f32>, String> {
+    let meta = inferlet::model::meta_value()?;
+    Ok((meta.get("latent").and_then(|l| l.get("fps_rates")))
+        .and_then(Value::as_array)
+        .map(|rates| {
+            rates
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|r| r as f32)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// What the clip is played at, as the model's latent states (`fps`).
 fn stated_fps() -> std::result::Result<Option<f32>, String> {
     let meta = inferlet::model::meta_value()?;
@@ -523,7 +593,9 @@ pub fn decode_passes(
 /// (`latent.sound`): the sample of the denoiser's stream `stream` is fired
 /// through the reading `reading` (on that stream), which reads it out as
 /// `hop` rows of `output` a row of it, each `channels` samples, one a
-/// channel, at `rate` Hz.
+/// channel, at `rate` Hz; `fewer` rows less in all where its decoder makes
+/// them (a causal one's first latent row decodes to fewer samples than
+/// the rest), 0 where the meta states none.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SoundDecode {
     pub stream: String,
@@ -532,6 +604,7 @@ pub struct SoundDecode {
     pub rate: u32,
     pub channels: u32,
     pub hop: u32,
+    pub fewer: u32,
 }
 
 impl SoundDecode {
@@ -559,7 +632,21 @@ impl SoundDecode {
             rate: count("rate")?,
             channels: count("channels")?,
             hop: count("hop")?,
+            fewer: match sound.get("fewer") {
+                None => 0,
+                Some(n) => (n.as_u64())
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        format!("this model's `latent.sound` states `fewer` of {n}, not a count")
+                    })?,
+            },
         }))
+    }
+
+    /// The samples a channel its decode of `rows` latent rows reads out.
+    #[must_use]
+    pub fn samples(&self, rows: u32) -> u32 {
+        (rows * self.hop).saturating_sub(self.fewer)
     }
 }
 
@@ -608,12 +695,24 @@ async fn decoded_sound(
     if decl.state {
         pass.state(&[&ws], StateGeometry::default())?;
     }
-    let latent = Channel::new([rows, width], dtype::f32).queued();
+    // (a decode of convolutions reads its rows as a clip of as many frames)
+    let voxels = (decl.inputs.iter()).any(|i| i.name == input && i.axis == InputAxis::Voxel);
+    let latent = if voxels {
+        Channel::new([rows, 1, 1, width], dtype::f32)
+    } else {
+        Channel::new([rows, width], dtype::f32)
+    }
+    .queued();
     pass.input(0, input, &latent)?;
     pass.prologue(move || {
-        latent.put(reshape(x.read(), [rows, width]));
+        let read = x.read();
+        latent.put(if voxels {
+            reshape(read, [rows, 1, 1, width])
+        } else {
+            reshape(read, [rows, width])
+        });
     });
-    let out = rows * sound.hop;
+    let out = sound.samples(rows);
     let wave = Channel::new([out, sound.channels], dtype::f32);
     let output = sound.output.clone();
     pass.epilogue(move || {
@@ -736,10 +835,13 @@ pub fn sample_of(
 /// The rows a stream's latent of a clip of `frames` frames at `fps` takes:
 /// `channels` packed one after another, each `rate` rows a second of the
 /// clip, rounded to the nearest (a stereo latent's two channels each of as
-/// many rows).
+/// many rows). As the releases count them: the clip's seconds times the
+/// rate, a half to the even row (Python's `round`, as LTX-2's
+/// `round(duration_s * audio_latents_per_second)`).
 #[must_use]
 pub fn stream_rows(rate: f64, channels: u32, frames: u32, fps: f32) -> u32 {
-    channels.max(1) * (rate * f64::from(frames) / f64::from(fps)).round() as u32
+    let seconds = f64::from(frames) / f64::from(fps);
+    channels.max(1) * (seconds * rate).round_ties_even() as u32
 }
 
 /// [`stream_rows`] as the model's latent states them for `stream`: its
@@ -766,6 +868,48 @@ fn stream_rows_of(meta: &Value, stream: &str, frames: u32, fps: f32) -> Option<u
     Some(stream_rows(rate, channels, frames, fps))
 }
 
+/// The 400 for a clip whose stream beside it takes more rows than a
+/// reading reads a lane: `rows` of `input` on `stream` past the `most` that
+/// `reading` states, the clip's `frames` at `fps` the request's to fix.
+/// `None` where they fit.
+#[must_use]
+pub fn stream_rows_refusal(
+    (reading, stream, input): (&str, &str, &str),
+    rows: u32,
+    most: u32,
+    (frames, fps): (u32, f32),
+) -> Option<ApiError> {
+    (rows > most).then(|| {
+        invalid(
+            format!(
+                "{frames} `frames` at {fps} `fps` make {rows} rows of `{input}` on the \
+                 stream `{stream}`; this model's `{reading}` reads at most {most}: ask for \
+                 fewer `frames` or a higher `fps`"
+            ),
+            "frames",
+        )
+    })
+}
+
+/// The first of [`stream_rows_refusal`] over `samples` of rows on
+/// `reading` (a stream's name, its sample, and the lane that reads it),
+/// each by its lane's `most` of the input it is bound as.
+fn samples_rows_refusal<'a>(
+    reading: &str,
+    samples: impl IntoIterator<Item = (&'a str, &'a Sample, &'a model::LaneDecl)>,
+    clip: (u32, f32),
+) -> Option<ApiError> {
+    samples.into_iter().find_map(|(stream, sample, decl)| {
+        let Shape::Rows([rows, _]) = sample.shape else {
+            return None;
+        };
+        let most = (decl.inputs.iter())
+            .find(|i| i.name == sample.input)
+            .and_then(|i| i.rows.and_then(model::RowCount::most))?;
+        stream_rows_refusal((reading, stream, &sample.input), rows, most, clip)
+    })
+}
+
 /// Whether the sampler leaves `stream` out: a stream that conditions (no
 /// sample of its own) on a value of its own name that nothing the request
 /// makes binds (`made`), as a reference frames' stream is to a clip asked
@@ -787,8 +931,9 @@ pub async fn generate(
         space.temporal_compression,
     );
     let (frames, lt) = grid.clip(req.frames)?;
-    let model_fps = stated_fps()?;
-    let fps = req.fps.or(model_fps).unwrap_or(DEFAULT_FPS);
+    // One rate the clip plays at, taken once: its `fps` input, its streams'
+    // rows and its MP4's all read it.
+    let fps = clip_fps(req.fps, stated_fps()?, &stated_fps_rates()?)?;
     // A clip naming no size is its release's (`sampling.size`), else the
     // API's default; one naming any of it is as asked.
     let stated = sampling()?;
@@ -809,14 +954,13 @@ pub async fn generate(
     let step = SizeStep::of(&inferlet::model::meta_value()?, sc)?;
 
     let (steps, guidance) = clip_sampling(req, stated)?;
-    let cfg = match space.guidance {
-        model::Guidance::Embedded => false,
-        model::Guidance::Cfg => guidance != 1.0,
-        model::Guidance::Unguided if guidance == 1.0 => false,
-        model::Guidance::Unguided => {
-            return Err(crate::unguided(guidance).into());
-        }
+    // (one guidance an expert where the meta states it so and the request
+    // names none; a request's one number guides every expert)
+    let by_expert = match req.guidance {
+        Some(_) => Vec::new(),
+        None => crate::guidance_by_expert(&inferlet::model::meta_value()?)?,
     };
+    let cfg = clip_cfg(space.guidance, guidance, &by_expert)?;
     if let Some(refused) = crate::steps_refusal(steps, inferlet::latent::most_steps()) {
         return Err(refused.into());
     }
@@ -824,19 +968,37 @@ pub async fn generate(
 
     // The denoiser's streams that bind inputs, those it conditions on first;
     // a stream that reads a latent of its own is a sample ([`sample_of`]).
-    // A stream beside the clip is as long as the clip at the model's rate.
-    let model_fps = model_fps.unwrap_or(DEFAULT_FPS);
+    // A stream beside the clip is as long as the clip at its rate.
     let lay = |frames: u32, lt: u32, (lw, lh): (u32, u32)| {
         sampler::streams(|name, decl| {
             let inputs: Vec<(&str, InputAxis, u32)> = (decl.inputs.iter())
                 .map(|i| (i.name.as_str(), i.axis, i.width))
                 .collect();
             let outputs: Vec<&str> = decl.outputs.iter().map(|o| o.name.as_str()).collect();
-            let rows = stated_stream_rows(name, frames, model_fps)?;
+            let rows = stated_stream_rows(name, frames, fps)?;
             sample_of(name, &inputs, &outputs, [lt, lh, lw], rows, BESIDE_A_CLIP)
         })
     };
     let streams = lay(frames, lt, (lw, lh))?;
+    // A stream beside the clip longer than its lane reads is the request's to
+    // fix, before any pass: its rows are the clip's seconds, whatever its size.
+    let sampled =
+        || (streams.iter()).filter_map(|s| Some((s.name.as_str(), s.sample.as_ref()?, &s.decl)));
+    if let Some(refused) = samples_rows_refusal("denoise", sampled(), (frames, fps)) {
+        return Err(refused.into());
+    }
+    // So is a sound longer than its decode reads, where the reply carries it.
+    if let Some(stated) = SoundDecode::of(&inferlet::model::meta_value()?)?
+        && req.reply == Reply::Mp4
+    {
+        let decode = lane(&stated.reading, &stated.stream)?;
+        let sound = sampled()
+            .filter(|(name, ..)| *name == stated.stream)
+            .map(|(name, sample, _)| (name, sample, &decode));
+        if let Some(refused) = samples_rows_refusal(&stated.reading, sound, (frames, fps)) {
+            return Err(refused.into());
+        }
+    }
     // The prompt's inputs, and its negative's under guidance.
     let pipe = Pipeline::new();
     let negative = crate::negative(
@@ -879,8 +1041,9 @@ pub async fn generate(
             sched: &sched,
             cells,
             guidance,
+            by_expert: by_expert.clone(),
             cfg,
-            constants: Vec::new(),
+            constants: vec![("fps", fps)],
             zeroed: Vec::new(),
         };
         for reading in &readings {
@@ -910,13 +1073,32 @@ pub async fn generate(
         .find(|i| i.name == "latents")
         .and_then(|i| i.rows.and_then(model::RowCount::most));
     let tiling = tile::Tiling::stated(&inferlet::model::meta_value()?, sc)?;
+    // A VAE without state its release reads frame-wise is read a run of
+    // latent frames at a time ([`tile::ClipTiling`]); one with state is
+    // read a period a pass whatever its release states.
+    // Of the runs it states, the first whose widest run one fire seats, a
+    // tile's latents a latent frame (a frame's where no tile is stated):
+    // the load chooses, not the clip.
+    let stated_runs = tile::ClipTiling::stated(
+        &inferlet::model::meta_value()?,
+        grid.frame_period / grid.latent_period.max(1),
+    )?;
+    let per = tiling.map_or(lh * lw, |t| t.latents());
+    let clip_tiling =
+        tile::ClipTiling::first_seated(&stated_runs, one_fire, per).filter(|_| !vae.state);
     let least = stated_count("decode_frames")?.unwrap_or(0);
-    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
-        let widest = (decode_passes(vae.state, l, f, grid, least).iter())
+    let widest_pass = |l: u32, f: u32| match clip_tiling {
+        Some(runs) => (runs.runs(l).iter())
+            .map(|&(_, n)| n.max(least))
+            .max()
+            .unwrap_or(1),
+        None => (decode_passes(vae.state, l, f, grid, least).iter())
             .map(|&(latent, _)| latent)
             .max()
-            .unwrap_or(1);
-        crate::decode_refusal(tiling, one_fire, widest, w * h)
+            .unwrap_or(1),
+    };
+    let unseated = |(f, l): (u32, u32), (w, h): (u32, u32)| {
+        crate::decode_refusal(tiling, one_fire, widest_pass(l, f), w * h)
     };
     let asked = grid.periods(lt);
     let mut check = |k: u32, (w, h): (u32, u32)| -> std::result::Result<Option<ApiError>, Failed> {
@@ -977,8 +1159,9 @@ pub async fn generate(
             sched: &sched,
             cells,
             guidance,
+            by_expert: by_expert.clone(),
             cfg,
-            constants: Vec::new(),
+            constants: vec![("fps", fps)],
             zeroed: Vec::new(),
         },
     )
@@ -1095,6 +1278,89 @@ pub async fn generate(
         Ok((pass, pixels))
     };
     let plan = decode_passes(vae.state, lt, frames, grid, least);
+    // A clip its release reads frame-wise, past one run: each run decoded
+    // as a clip of its own, a row of its tiles (where its meta tiles a
+    // frame past one fire) as many a fire as the fire seats, its frames
+    // stitched as the release stitches them.
+    if let Some(runs) = clip_tiling.filter(|runs| runs.runs(lt).len() > 1) {
+        let widest = widest_pass(lt, frames);
+        let space = tiling
+            .filter(|t| t.always || one_fire.is_some_and(|most| widest * lh * lw > most))
+            .map(|t| one_fire.map_or(t, |most| t.seated(most / widest, lh, lw)));
+        if let Some(refused) = crate::decode_refusal(space, one_fire, widest, lh * lw) {
+            return Err(refused.into());
+        }
+        let whole = tile::Tile {
+            top: 0,
+            left: 0,
+            height: lh,
+            width: lw,
+            blend_top: 0,
+            blend_left: 0,
+            keep_height: lh * sc,
+            keep_width: lw * sc,
+        };
+        // Each run handed on as its rows of tiles are decoded, the clip's
+        // frames finished as 8 bits; of a run only what the next blends
+        // from kept, and of a row of tiles only the rows the row below it
+        // blends from.
+        let shape = (height as usize, width as usize, 3);
+        let mut stitched = tile::Stitcher::new(runs, frames as usize, shape);
+        for (start, n) in runs.runs(lt) {
+            let (latent, pixel) = grid.run_pass(n, least);
+            stitched.begin(pixel as usize);
+            let rows = space.map_or_else(|| vec![vec![whole]], |t| t.tiles(lh, lw));
+            let mut above: Option<Vec<tile::Pixels>> = None;
+            for (i, row) in rows.iter().enumerate() {
+                let decoded = decode_run_row(
+                    &pipe,
+                    &clip.name,
+                    x,
+                    [lt, lh, lw, c],
+                    (start, latent, pixel),
+                    row,
+                    sc,
+                    (&appended, one_fire),
+                )
+                .await?;
+                match space {
+                    Some(space) => {
+                        let made = tile::blend_row_into(
+                            &space,
+                            row,
+                            above.as_deref(),
+                            decoded,
+                            (shape.0, shape.1),
+                            |tile, kept| stitched.put(tile, kept),
+                        );
+                        above = rows.get(i + 1).map(|below| {
+                            let blend = below.first().map_or(0, |t| t.blend_top as usize);
+                            made.iter().map(|t| t.last_rows(blend)).collect()
+                        });
+                    }
+                    None => {
+                        let run = decoded.first().ok_or("a run decoded no pixels")?;
+                        let kept = tile::Kept {
+                            top: 0,
+                            left: 0,
+                            rows: shape.0,
+                            cols: shape.1,
+                        };
+                        stitched.put(run, kept);
+                    }
+                }
+            }
+            stitched.end();
+        }
+        pipe.close();
+        let frames =
+            inferlet::frames::Frames::from_rgb8(&stitched.finish(), width, height, frames, fps)?;
+        return Ok(Clip {
+            frames,
+            sound,
+            reply: req.reply,
+        });
+    }
     // Past what one fire of the decode seats, a clip its meta states tiled
     // is decoded a tile at a time, as its release tiles it: at the
     // release's tile, not the largest the fire seats as a picture's is
@@ -1193,11 +1459,140 @@ pub async fn generate(
     })
 }
 
+/// A row of tiles (`row`) of one run of a clip's latent `x` (`[lt, lh, lw,
+/// c]`): its latent frames `start..start + latent`, the clip's last
+/// repeated past its end, read out as `pixel` frames a tile, as many tiles a
+/// fire of `vae.decode` (on the clip's `stream`) as the load seats it
+/// (`one_fire`, latents), each in its own group beside the rows its decode
+/// appends (`appended`). A run is a clip of its own: its causal start is its
+/// first latent frame. Each tile's pixels, `pixel` frames of its extent at
+/// `sc` pixels a latent.
+#[allow(clippy::too_many_arguments)]
+async fn decode_run_row(
+    pipe: &Pipeline,
+    stream: &str,
+    x: Channel,
+    [lt, lh, lw, c]: [u32; 4],
+    (start, latent, pixel): (u32, u32, u32),
+    row: &[tile::Tile],
+    sc: u32,
+    (appended, one_fire): (&[(String, u32)], Option<u32>),
+) -> std::result::Result<Vec<tile::Pixels>, Failed> {
+    let per = 1 + appended.len() as u32;
+    let beside: u32 = appended.iter().map(|(_, n)| n).sum();
+    let each = row
+        .first()
+        .map_or(1, |t| latent * t.height * t.width + beside);
+    let fits = one_fire.map_or(row.len() as u32, |most| (most / each).max(1));
+    let mut decoded = Vec::with_capacity(row.len());
+    for chunk in row.chunks(fits as usize) {
+        let pass = ForwardPass::new();
+        let (mut ids, mut indptr) = (Vec::new(), vec![0u32]);
+        let mut parts = Vec::with_capacity(chunk.len());
+        let mut outs = Vec::with_capacity(chunk.len());
+        for (k, t) in chunk.iter().enumerate() {
+            let first = k as u32 * per;
+            on(&pass, first, "vae.decode", stream)?;
+            if !appended.is_empty() {
+                pass.group(first, k as u32)?;
+                indptr.push(indptr[indptr.len() - 1]);
+                for (i, (name, n)) in appended.iter().enumerate() {
+                    let at = first + 1 + i as u32;
+                    on(&pass, at, "vae.decode", name)?;
+                    pass.group(at, k as u32)?;
+                    ids.extend(0..*n as i32);
+                    indptr.push(indptr[indptr.len() - 1] + n);
+                }
+            }
+            let (th, tw) = (t.height, t.width);
+            // The run's cells of the tile, by index: a seed the prologue
+            // reads.
+            let cells = Channel::from(
+                (0..latent)
+                    .flat_map(|f| {
+                        let at = (start + f).min(lt - 1);
+                        (t.top..t.top + th).flat_map(move |y| {
+                            (t.left..t.left + tw).map(move |x| (at * lh + y) * lw + x)
+                        })
+                    })
+                    .collect::<Vec<u32>>(),
+            );
+            let part = Channel::new([latent, th, tw, c], dtype::f32).queued();
+            pass.input(first, "latents", &part)?;
+            parts.push((part, cells, [th, tw]));
+            let rows = pixel * th * sc * tw * sc;
+            outs.push((first, rows, Channel::new([rows, 3], dtype::f32)));
+        }
+        if !appended.is_empty() {
+            pass.embed(&Channel::from(ids), &Channel::from(indptr))?;
+        }
+        let seeds = parts.clone();
+        pass.prologue(move || {
+            for (part, cells, [th, tw]) in &seeds {
+                part.put(reshape(
+                    gather(reshape(x.read(), [lt * lh * lw, c]), cells.read()),
+                    [latent, *th, *tw, c],
+                ));
+            }
+        });
+        let reads = outs.clone();
+        let taken: Vec<Channel> = parts.iter().map(|(part, _, _)| *part).collect();
+        pass.epilogue(move || {
+            for part in &taken {
+                part.take();
+            }
+            for (lane, rows, pixels) in &reads {
+                pixels.put(intrinsics::output_rows(*lane, "pixels", *rows));
+            }
+        });
+        pass.submit(pipe)?;
+        for ((_, _, pixels), (_, cells, [th, tw])) in outs.into_iter().zip(parts) {
+            let values = pixels.take_host::<Vec<f32>>().await?;
+            decoded.push(tile::Pixels {
+                frames: pixel as usize,
+                height: (th * sc) as usize,
+                width: (tw * sc) as usize,
+                colours: 3,
+                values,
+            });
+            pixels.release();
+            cells.release();
+        }
+    }
+    Ok(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A run shorter than the latents a pass decodes at the least is
+    /// decoded at that least, its last latent repeated, and reads out the
+    /// pixel frames of its own latents alone, as a whole clip's pass does.
+    #[test]
+    fn a_run_shorter_than_a_pass_reads_out_its_own_frames() {
+        let grid = FrameGrid {
+            first_frames: 1,
+            first_latents: 1,
+            frame_period: 4,
+            latent_period: 1,
+        };
+        assert_eq!(grid.run_pass(2, 4), (4, 5), "two latents in a pass of four");
+        assert_eq!(
+            grid.run_pass(5, 4),
+            (5, 17),
+            "a run past the least is its own"
+        );
+        assert_eq!(grid.run_pass(1, 0), (1, 1), "one latent, one frame");
+        let (latent, pixel) = grid.run_pass(2, 4);
+        assert_eq!(
+            decode_passes(false, 2, pixel, grid, 4),
+            vec![(latent, pixel)],
+            "the run is decoded as a clip of its latents is"
+        );
+    }
 
     /// A clip's sound is the meta's to state: none stated, none decoded;
     /// one stated without what decodes it, refused by the key it lacks.
@@ -1217,12 +1612,25 @@ mod tests {
                 rate: 24000,
                 channels: 2,
                 hop: 960,
+                fewer: 0,
             }))
+        );
+        // LTX-2's causal decoder: `4 L - 3` mel frames of 480 samples at
+        // 48 kHz, 1920 a latent row and 1440 fewer in all.
+        let mut causal = stated.clone();
+        causal["latent"]["sound"]["hop"] = json!(1920);
+        causal["latent"]["sound"]["fewer"] = json!(1440);
+        let causal = SoundDecode::of(&causal).unwrap().unwrap();
+        assert_eq!((causal.fewer, causal.samples(9)), (1440, 480 * (4 * 9 - 3)));
+        assert_eq!(
+            SoundDecode::of(&stated).unwrap().unwrap().samples(9),
+            9 * 960
         );
         for (key, bad) in [
             ("reading", json!(null)),
             ("rate", json!(0)),
             ("hop", json!("x")),
+            ("fewer", json!(-1)),
         ] {
             let mut meta = stated.clone();
             meta["latent"]["sound"][key] = bad;
@@ -1242,12 +1650,60 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_plays_at_one_rate_its_release_takes() {
+        // A release stating no rates takes any; one asked for none plays at
+        // the model's, else the default.
+        assert_eq!(clip_fps(Some(30.0), Some(24.0), &[]).ok(), Some(30.0));
+        assert_eq!(clip_fps(None, Some(25.0), &[]).ok(), Some(25.0));
+        assert_eq!(clip_fps(None, None, &[]).ok(), Some(DEFAULT_FPS));
+        // A release playing at 24 alone (minimax_h3): 24 and none pass,
+        // another is the request's to fix.
+        assert_eq!(clip_fps(Some(24.0), Some(24.0), &[24.0]).ok(), Some(24.0));
+        assert_eq!(clip_fps(None, Some(24.0), &[24.0]).ok(), Some(24.0));
+        let why = clip_fps(Some(30.0), Some(24.0), &[24.0]).unwrap_err();
+        assert_eq!(why.body["error"]["param"], "fps");
+        assert!(
+            why.body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("24 fps alone, not 30"))
+        );
+    }
+
+    #[test]
     fn a_stereo_stream_takes_whole_rows_a_channel_for_the_clips_duration() {
         // H3: 40 latents a second a channel at 24 fps, two channels packed
         // one after the other; 56 frames are 93.3 latents, 93 a channel.
         assert_eq!(stream_rows(40.0, 2, 56, 24.0), 186);
         assert_eq!(stream_rows(40.0, 0, 56, 24.0), 93, "one channel by default");
         assert_eq!(stream_rows(40.0, 2, 9, 24.0), 30);
+        // LTX-2: 25 latents a second at 24 fps; 9 frames are 9.375, 9.
+        assert_eq!(stream_rows(25.0, 1, 9, 24.0), 9);
+        assert_eq!(stream_rows(25.0, 1, 17, 24.0), 18);
+        // At a half, the even row, as the release's `round` takes it: 9
+        // frames at 10 fps are 22.5 latents, 22 (not 23).
+        assert_eq!(stream_rows(25.0, 1, 9, 10.0), 22);
+        assert_eq!(stream_rows(25.0, 1, 7, 10.0), 18, "17.5 is 18");
+    }
+
+    #[test]
+    fn a_stream_longer_than_its_lane_reads_is_a_400_naming_frames_and_fps() {
+        // LTX-2's longest clip at 24 fps: 257 frames are 267.7 latents, 268,
+        // within the 500 its lanes read; at 10 fps the same frames are 642.
+        let at = |fps| stream_rows(25.0, 1, 257, fps);
+        let named = ("denoise", "audio", "audio");
+        assert!(stream_rows_refusal(named, at(24.0), 500, (257, 24.0)).is_none());
+        assert_eq!(at(10.0), 642);
+        let refused = stream_rows_refusal(named, at(10.0), 500, (257, 10.0))
+            .expect("642 rows past 500 are refused");
+        assert_eq!((refused.status, refused.param()), (400, Some("frames")));
+        let why = refused.message();
+        for said in [
+            "257 `frames` at 10 `fps` make 642 rows of `audio`",
+            "`denoise` reads at most 500",
+            "fewer `frames` or a higher `fps`",
+        ] {
+            assert!(why.contains(said), "{why}");
+        }
     }
 
     #[test]
@@ -1280,6 +1736,14 @@ mod tests {
         assert_eq!(clip_sampling(&bare, stated).ok(), Some((8, 3.0)));
         assert_eq!(clip_size(&bare, crate::Sampling::default()), DEFAULT_SIZE);
         assert!(clip_sampling(&bare, crate::Sampling::default()).is_err());
+        // (a clip guided past 1 runs its negative beside it; at 0.5 its prompt
+        // alone, one pass, as at 1)
+        let cfg = model::Guidance::Cfg;
+        assert_eq!(clip_cfg(cfg, 0.5, &[]).ok(), Some(false));
+        assert_eq!(clip_cfg(cfg, 0.5, &[]).ok(), clip_cfg(cfg, 1.0, &[]).ok());
+        assert_eq!(clip_cfg(cfg, 1.5, &[]).ok(), Some(true));
+        assert_eq!(clip_cfg(cfg, 4.0, &[4.0, 3.0]).ok(), Some(true));
+        assert!(clip_cfg(model::Guidance::Unguided, 0.5, &[]).is_err());
         let plain = parse(&json!({"prompt": "an apple", "frames": 81})).unwrap();
         assert_eq!(
             (plain.width, plain.height, plain.sized),

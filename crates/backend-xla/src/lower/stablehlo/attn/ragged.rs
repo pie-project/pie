@@ -21,8 +21,13 @@ pub enum RaggedMask<T> {
     /// Segment `s`'s pair `(q, k)` is kept where bit `q · kv_len + k` from byte `indptr[s]` is set.
     Custom { bits: T, indptr: T },
     /// Adds `table[h, clamp(k − q + max_len − 1)]` (f32, `[q_heads, 2·max_len
-    /// − 1]`) to the scaled logit, `k`/`q` indexed within the segment.
-    RelativeBias { table: T, max_len: u32 },
+    /// − 1]`) to the scaled logit, `k`/`q` indexed within the segment, times
+    /// `gate[row, h]` (f32, `[rows, q_heads]`) where one is stated.
+    RelativeBias {
+        table: T,
+        max_len: u32,
+        gate: Option<T>,
+    },
 }
 
 impl<T> RaggedMask<T> {
@@ -35,9 +40,14 @@ impl<T> RaggedMask<T> {
                 bits: f(bits)?,
                 indptr: f(indptr)?,
             },
-            Self::RelativeBias { table, max_len } => RaggedMask::RelativeBias {
+            Self::RelativeBias {
+                table,
+                max_len,
+                gate,
+            } => RaggedMask::RelativeBias {
                 table: f(table)?,
                 max_len,
+                gate: gate.map(f).transpose()?,
             },
         })
     }
@@ -96,7 +106,19 @@ pub fn forward(
     let segments = entries as i64 - 1;
     nonzero(OP, "rows", q.rows)?;
     let span = match *mask {
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias {
+            table,
+            max_len,
+            gate,
+        } => {
+            if let Some(gate) = gate
+                && (gate.dtype != Dtype::F32 || gate.rows != q.rows || gate.width != qh)
+            {
+                return Err(refuse(
+                    OP,
+                    format!("the bias' gate is not {} f32 rows of {qh}", q.rows),
+                ));
+            }
             let max_len = nonzero(OP, "the bias table's reach", max_len)?;
             let span = 2 * u64::from(max_len) - 1;
             if table.dtype != Dtype::F32 || table.elements() < u64::from(qh) * span {
@@ -156,7 +178,7 @@ pub fn forward(
             let m = flat_i32(f, m)?;
             starts = Some(head(f, m, segments + 1)?);
         }
-        RaggedMask::RelativeBias { table, max_len } => {
+        RaggedMask::RelativeBias { table, max_len, .. } => {
             let t = table.val;
             let n = f.ty(t).elements();
             let t = f.reshape(t, &[n])?;
@@ -184,6 +206,12 @@ pub fn forward(
         let io = fq.iota(Elem::I32, &[r], 0);
         rows.qi = Some(fq.sub(io, qlo)?);
         rows.begin = Some(lo);
+    }
+    if let RaggedMask::RelativeBias {
+        gate: Some(gate), ..
+    } = mask
+    {
+        rows.gate = Some(fq.reshape(gate.val, &[r, i64::from(qh)])?);
     }
     if let Some(starts) = starts {
         // A row's first key stands at bit `8 · indptr[s] + qo · kv_len`.

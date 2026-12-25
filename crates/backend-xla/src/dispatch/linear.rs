@@ -337,8 +337,32 @@ impl Run<'_> {
                 },
             },
 
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let act_v = l.read(self.tensor(*act))?;
+                let w_v = l.read(self.tensor(*w))?;
+                let o_y = self.tensor(*y);
+                let v = linear::mix::mix_heads(
+                    l.f(),
+                    act_v,
+                    w_v,
+                    *heads,
+                    *n,
+                    *d,
+                    *w_transposed,
+                    o_y.landing(),
+                )?;
+                l.land(o_y, v)
+            }),
             // The forms no builder makes.
-            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } | Linear::MixHeads { .. } => {
+            Linear::Matmul { .. } | Linear::BatchedMatmul { .. } => {
                 Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() })
             }
             Linear::RelBias {
@@ -363,7 +387,49 @@ impl Run<'_> {
                 )?;
                 l.land(o_y, v)
             }),
-            // A pick limited to its best groups of experts no kernel here takes.
+            // A sigmoid pick limited to its best groups of experts.
+            Linear::MoeRoute {
+                ids: None,
+                table: None,
+                logits,
+                bias,
+                scale: None,
+                hint: None,
+                experts,
+                top_k,
+                score:
+                    poem_ir::RouteScore::Sigmoid {
+                        renormalize,
+                        scaling,
+                    },
+                groups: Some(groups),
+                routes,
+                weights,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let logits_v = l.read(self.tensor(*logits))?;
+                let bias_v = l.read_opt(bias.map(|b| self.tensor(b)))?;
+                let o_routes = self.tensor(*routes);
+                let o_weights = self.tensor(*weights);
+                let (v0, v1) = linear::moe::topk_sigmoid_grouped(
+                    l.f(),
+                    logits_v,
+                    bias_v,
+                    *experts,
+                    *top_k,
+                    *renormalize,
+                    *scaling,
+                    linear::moe::Groups {
+                        count: groups.count,
+                        kept: groups.kept,
+                    },
+                    o_routes.landing(),
+                    o_weights.landing(),
+                )?;
+                l.land(o_routes, v0)?;
+                l.land(o_weights, v1)?;
+                Ok(())
+            }),
+            // Any other pick limited to its best groups no kernel here takes.
             Linear::MoeRoute {
                 groups: Some(_), ..
             } => Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() }),

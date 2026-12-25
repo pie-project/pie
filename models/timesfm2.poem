@@ -19,6 +19,10 @@ load("./lib/elemwise.poem", "relu", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./lib/sizes.poem", "sized")
 
+def held(x, dt):
+    """`x` in `dt`: itself where it already is."""
+    return x if x.dtype == dt else x.cast(dt)
+
 def per_dim_scale(q, scaling, head_dim):
     """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
     # Of the weight itself: beside a fill it is a row's, and one of `head_dim`
@@ -94,15 +98,15 @@ def timesfm_layer(c, kv):
     )
 
     def forward(s, y, inputs, positions):
-        a = s.attn(s.pre_attn_norm(y), inputs, positions)
+        a = s.attn(held(s.pre_attn_norm(y), dtype.bf16), inputs, positions)
         if s.post_attn_norm != None:
             a = s.post_attn_norm(a)
-        y = residual_add(a, y)
-        h = s.fc1(s.pre_ff_norm(y))
+        y = residual_add(held(a, y.dtype), y)
+        h = s.fc1(held(s.pre_ff_norm(y), dtype.bf16))
         h = s.fc2(ops.elemwise.silu(h) if c.silu_mlp else relu(h))
         if s.post_ff_norm != None:
             h = s.post_ff_norm(h)
-        return residual_add(h, y)
+        return residual_add(held(h, y.dtype), y)
 
     return module(s, forward)
 
@@ -130,10 +134,12 @@ def timesfm2(c, layers = None):
         y = s.input_ff(patches)
         if s.freq_embed != None:
             freq = inputs.input("freq", dtype.i32, "row", 1)
-            y = residual_add(s.freq_embed(freq), y)
+            # 2.0's residual is held in f32: in bf16 its 50 layers' sums cost
+            # a forecast up to six times the error.
+            y = residual_add(s.freq_embed(freq), y).cast(dtype.f32)
         for layer in s.layers:
             y = layer(y, inputs, positions)
-        x = ops.gather.rows(y, inputs.readout_rows())
+        x = held(ops.gather.rows(y, inputs.readout_rows()), dtype.bf16)
         output("point_forecast", s.point_head(x))
         if s.quantile_head != None:
             output("quantile_forecast", s.quantile_head(x))
@@ -151,32 +157,42 @@ def timesfm2(c, layers = None):
     # each step's mean, then its levels. The quantile head spreads the levels
     # about the point head's medians, which the series goes on by past a
     # pass's `horizon`. The series and its longest forecast share the
-    # release's 16384 values. TimesFM 2.0 scales a series by its first patch,
-    # and states none.
-    meta = {}
+    # release's 16384 values. TimesFM 2.0's `freq` is a class of series: 0 up
+    # to daily, 1 weekly and monthly, 2 past that; its one pass reads out the
+    # 128 steps the release's does, scaled by the first patch of three values
+    # or more.
+    forecast = {
+        "patch": c.patch_len,
+        "horizon": c.horizon_len,
+        "least_spread": 1e-6,
+        "marks": {"given": 0, "padded": 1},
+        "levels": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+        "output": "point_forecast",
+        "lay": {"first": 1, "step": c.num_quantiles, "level": 1},
+    }
     if c.quantile_horizon_len > 0:
-        meta["forecast"] = {
-            "patch": c.patch_len,
-            "context": 16384 - c.quantile_horizon_len,
-            "horizon": c.horizon_len,
-            "most": c.quantile_horizon_len,
-            "scale": "running",
-            "least_spread": 1e-6,
-            "marks": {"given": 0, "padded": 1},
-            "levels": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
-            "output": "point_forecast",
-            "spread": "quantile_forecast",
-            "lay": {"first": 1, "step": c.num_quantiles, "level": 1},
-            "mirror": True,
-            "ordered": True,
-            "floor": True,
-        }
+        forecast.update(
+            context = 16384 - c.quantile_horizon_len,
+            most = c.quantile_horizon_len,
+            scale = "running",
+            spread = "quantile_forecast",
+            mirror = True,
+            ordered = True,
+            floor = True,
+        )
+    else:
+        forecast.update(
+            context = 2048,
+            most = c.horizon_len,
+            scale = {"first": 3},
+            classes = {"input": "freq", "count": c.freq_size},
+        )
 
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = meta,
+        meta = {"forecast": forecast},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

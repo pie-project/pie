@@ -361,6 +361,28 @@ pub fn identify_entry(
     Ok(found.served)
 }
 
+pub use poem_compiler::identify::whole;
+
+/// The arguments `program`, its size or a form of it untold by its own, reads
+/// the checkpoint at `checkpoint` under
+/// ([`poem_compiler::identify::args_told`]).
+///
+/// # Errors
+///
+/// Several of its sizes read it, and nothing it states tells which it is.
+pub fn args_told(
+    program: &poem::star::Program,
+    checkpoint: &Path,
+    source: &ztensor::Source,
+    metadata: &checkpoint::file::Metadata,
+) -> Result<Option<poem::Args>, Unidentified> {
+    let entry = program.entry();
+    let entry = entry.strip_suffix(".poem").unwrap_or(entry);
+    poem_compiler::identify::args_told(entry, program, source, metadata, |program| {
+        crate::tokenizers::refuses(program, checkpoint)
+    })
+}
+
 /// `why` no entry was found, with those of `shut` that did not open: the one
 /// that reads the checkpoint may be among them.
 fn unread(why: Unidentified, shut: &[(String, String)]) -> Unidentified {
@@ -463,6 +485,24 @@ fn importers() -> Vec<PathBuf> {
         .collect()
 }
 
+/// That the artifact at `artifact` was imported by other rules than the
+/// importer of `arch` holds now, said; None where they are the same, where it
+/// records none, and where there is no importer to compare with.
+#[must_use]
+pub fn rules_changed(arch: &crate::arch::Arch, artifact: &Path) -> Option<String> {
+    use checkpoint::file::{serve::RULES_KEY, zt::read_attributes};
+    let importer = arch.open().ok()?.importer()?;
+    let recorded = read_attributes(artifact).ok()?.remove(RULES_KEY)?;
+    let now = poem::star::rules::digest(&importer).ok()?;
+    (recorded != now).then(|| {
+        format!(
+            "it was imported by other rules than `{}` holds now, and its weights may be laid \
+             otherwise than this program reads them: import it again",
+            importer.display()
+        )
+    })
+}
+
 /// Serves the architecture `arch` names under its arguments over the
 /// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
 /// own: the deployment every lookup by its name finds from now on. A `.zt`
@@ -490,6 +530,9 @@ pub fn serve_program(
     let src = checkpoint::file::snapshot::open_read(checkpoint, program.checkpoint_files())
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
+        if let Some(changed) = rules_changed(arch, checkpoint) {
+            tracing::warn!("{}: {changed}", checkpoint.display());
+        }
         let formats = checkpoint::file::formats::artifact_formats(&src)
             .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
         let platform = platform.ok_or_else(|| {

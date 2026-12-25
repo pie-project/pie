@@ -12,10 +12,9 @@
 # them; its caches are kept at the `kv_dtype` it is given, else at the
 # deployment's kv dtype. Groups: the
 # attention projections, the embedding and the head (`proj`, 4-bit codes
-# where mlx-community's conversion stores them); the message gates
-# (`dense`), the routed experts (`experts`, widened from the release's
-# NVFP4 and MXFP8 codes) and the router (`router`), always at the compute
-# dtype. With `packed` the routed experts are kept as
+# where mlx-community's conversion stores them); the routed experts
+# (`experts`, widened from the release's codes); the message gates (`dense`)
+# and the router (`router`), always at the compute dtype. With `packed` the routed experts are kept as
 # mlx-community's 4-bit release packs them instead: NVFP4 before the layer
 # `c.mx_from`, MXFP8 from it on. A release is read onto it by
 # importers/inkling2.poem.
@@ -234,7 +233,8 @@ def decoder_layer(c, l, packed, route_scale):
     return module(s, forward)
 
 # A packed bank's format, the layer's: NVFP4 before `c.mx_from`, MXFP8
-# from it on.
+# from it on. The release quantizes these experts' activations likewise; here
+# they stay bf16.
 def packed_experts(c, l):
     return dtype.nvfp4 if l < c.mx_from else dtype.mxfp8
 
@@ -311,22 +311,25 @@ def inkling2(c, packed = False):
         x = s.final_norm(blend(c, normed(c, h), blocks, s.out_q, s.ones))
         output("logits", logit_softcap(ops.linear.lm_head(x, s.unembed), c.logit_cap))
 
-    # Imported to `target`: the message gates, the router and the experts
-    # (widened from the release's codes) at the compute dtype, packed experts
-    # in their layers' formats; the attention projections, the embedding and
-    # the head at the target.
+    # Imported to `target`: the message gates and the router at the compute
+    # dtype, packed experts in their layers' formats; the attention
+    # projections, the experts otherwise, the embedding and the head at the
+    # target.
     def precisions(target):
         held = compute(target)
-        # Packed banks are declared in the formats their layers state, and
-        # a declaration holds its weight: the group at the compute dtype
-        # lays none of them out at the target's codes.
-        return {"dense": held, "experts": held, "router": held}
+        stated = {"dense": held, "router": held}
+        if packed:
+            # Packed banks are declared in the formats their layers state,
+            # and a declaration holds its weight: the group at the compute
+            # dtype lays none of them out at the target's codes.
+            stated["experts"] = held
+        return stated
 
     return program(
         s,
         forward,
         precisions = precisions,
-        meta = published(c),
+        meta = published(c, getattr(c, "chat", {})),
     )
 
 # The sizes of the release, each its dimensions.
@@ -370,6 +373,26 @@ SIZES = {
     ),
 }
 
+# Neutrino 2 (FermionResearch/Neutrino-2): Inkling 2 Mini in codes of its own,
+# read out as values, so there is no packed bank to keep. It writes Inkling 2's
+# chat format with efforts and an identity of its own.
+SIZES["neutrino2"] = amended(
+    SIZES["mini"],
+    packs = False,
+    chat = {
+        "efforts": {"minimal": 0.1, "low": 0.2, "medium": 0.45, "high": 0.8, "xhigh": 0.95},
+        "default_effort": "medium",
+        "identity": "You are Neutrino-2, an AI assistant by Fermion Research.",
+        "identity_word": "neutrino",
+        "opens_answer": True,
+        # The maker's own chat program's (the `fermion` package's `chat.py`).
+        "sampling": {"temperature": 0.6, "top_p": 0.95},
+    },
+)
+
+# Its routed experts follow the release: packed where it holds them so.
+FORMS = {"packed": [True, False]}
+
 def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
@@ -379,6 +402,8 @@ def config(size = "mini", layers = None, experts = None, packed = False, kv_dtyp
         c = amended(c, loop_end = min(c.loop_end, layers))
     if experts != None:
         c = amended(c, experts = experts)
+    if packed and not getattr(c, "packs", True):
+        fail("Inkling 2: the size `{}` has no packed form: leave `packed` out".format(size))
     # Its importer reads the experts as they are held.
     return amended(c, packed = packed)
 
@@ -389,4 +414,5 @@ def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype
     end), its routed experts widened, or kept as mlx-community's 4-bit
     release packs them where `packed`; its caches at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    return inkling2(config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides), packed = packed)
+    c = config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides)
+    return inkling2(c, packed = c.packed)

@@ -22,6 +22,8 @@ struct Input {
     values: String,
     /// The steps to forecast; those of one pass if unstated.
     horizon: Option<usize>,
+    /// The series' class, of a model that states `classes`.
+    class: i32,
 }
 
 impl Default for Input {
@@ -30,6 +32,7 @@ impl Default for Input {
             series: "series".into(),
             values: String::new(),
             horizon: None,
+            class: 0,
         }
     }
 }
@@ -54,6 +57,8 @@ struct Spec {
     /// A series spread less than this is flat: centered alone.
     least_spread: f64,
     marks: Marks,
+    /// The input each row gives the series' class on, and how many there are.
+    classes: Option<Classes>,
     /// The quantiles read out, the median in their middle.
     levels: Vec<f32>,
     /// Where a step's level is in an output row.
@@ -83,6 +88,14 @@ enum Scale {
     Series,
     /// Each row by the series up to the row's end.
     Running,
+    /// Each row by the first row alone of this many values or more.
+    First(usize),
+}
+
+#[derive(Deserialize)]
+struct Classes {
+    input: String,
+    count: i32,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +131,12 @@ type Step = Vec<f64>;
 /// The `patches` rows of `series`, and the last one's mean and spread.
 fn rows(spec: &Spec, series: &[f64]) -> (Vec<f32>, f64, f64) {
     let pad = series.len().next_multiple_of(spec.patch) - series.len();
-    // The mean and spread at each row's end.
+    // The mean and spread at each row's end, of the series up to it or, up to
+    // the first row of enough values, of the row's own.
+    let least = match spec.scale {
+        Scale::First(least) => least,
+        _ => 0,
+    };
     let (mut n, mut mean, mut squares) = (0.0, 0.0, 0.0);
     let mut stats = Vec::new();
     for (i, &v) in series.iter().enumerate() {
@@ -128,11 +146,17 @@ fn rows(spec: &Spec, series: &[f64]) -> (Vec<f32>, f64, f64) {
         squares += off * (v - mean);
         if (pad + i + 1).is_multiple_of(spec.patch) {
             stats.push((mean, f64::sqrt(squares / n)));
+            if least > 0 {
+                if n >= least as f64 {
+                    break;
+                }
+                (n, mean, squares) = (0.0, 0.0, 0.0);
+            }
         }
     }
     let last = stats[stats.len() - 1];
-    if spec.scale == Scale::Series {
-        stats.fill(last);
+    if spec.scale != Scale::Running {
+        stats = vec![last; (pad + series.len()) / spec.patch];
     }
     let mut out = Vec::with_capacity(2 * (pad + series.len()));
     for (row, (mean, spread)) in stats.into_iter().enumerate() {
@@ -197,7 +221,7 @@ fn width_of(switches: &[(&str, &str)], output: &str) -> Result<u32> {
 
 /// The output rows of `n` `patches` rows: `output`'s, and `spread`'s where
 /// the model states one.
-async fn read(spec: &Spec, mut patches: Vec<f32>, n: u32) -> Result<Vec<Vec<f32>>> {
+async fn read(spec: &Spec, class: i32, mut patches: Vec<f32>, n: u32) -> Result<Vec<Vec<f32>>> {
     let wide = 2 * spec.patch as u32;
     let Some(encode) = &spec.encode else {
         let mut outputs = Vec::new();
@@ -215,6 +239,10 @@ async fn read(spec: &Spec, mut patches: Vec<f32>, n: u32) -> Result<Vec<Vec<f32>
                 let ids = Channel::from(vec![0i32; n as usize]);
                 pass.embed(&ids, &Channel::from(vec![0, n]))?;
                 pass.input(0, "patches", &Channel::from_shaped([n, wide], patches))?;
+                if let Some(classes) = &spec.classes {
+                    let class = Channel::from_shaped([n, 1], vec![class; n as usize]);
+                    pass.input(0, &classes.input, &class)?;
+                }
                 let positions = Channel::from((0..n).collect::<Vec<u32>>());
                 pass.state(
                     &[&ws],
@@ -271,14 +299,19 @@ async fn read(spec: &Spec, mut patches: Vec<f32>, n: u32) -> Result<Vec<Vec<f32>
 }
 
 /// `horizon` steps past `series`, or the whole passes that reach them.
-async fn forecast(spec: &Spec, mut series: Vec<f64>, horizon: usize) -> Result<Vec<Step>> {
+async fn forecast(
+    spec: &Spec,
+    class: i32,
+    mut series: Vec<f64>,
+    horizon: usize,
+) -> Result<Vec<Step>> {
     let mid = spec.levels.len() / 2;
     let mut out: Vec<Step> = Vec::new();
     let mut spread = Vec::new();
     while out.len() < horizon {
         let (patches, mean, by) = rows(spec, &series);
         let n = patches.len() / (2 * spec.patch);
-        let answer = read(spec, patches, n as u32).await?;
+        let answer = read(spec, class, patches, n as u32).await?;
         let steps = |row: &[f32], count: usize| -> Result<Vec<Step>> {
             let at = |s, l| spec.lay.first + s * spec.lay.step + l * spec.lay.level;
             (0..count)
@@ -319,6 +352,13 @@ async fn main(input: Input) -> Result<Output> {
     if horizon == 0 || horizon > spec.most {
         return Err(format!("the model forecasts 1 to {} steps", spec.most));
     }
+    let classes = spec.classes.as_ref().map_or(1, |c| c.count);
+    if !(0..classes).contains(&input.class) {
+        return Err(format!(
+            "the model's classes of series are 0 to {}",
+            classes - 1
+        ));
+    }
     let text = if input.values.is_empty() {
         let blob = inferlet::session::file(&input.series).ok_or_else(|| {
             let name = &input.series;
@@ -343,9 +383,9 @@ async fn main(input: Input) -> Result<Output> {
 
     let positive = spec.floor && series.iter().all(|&v| v >= 0.0);
     let negated = spec.mirror.then(|| series.iter().map(|v| -v).collect());
-    let mut steps = forecast(&spec, series, horizon).await?;
+    let mut steps = forecast(&spec, input.class, series, horizon).await?;
     if let Some(negated) = negated {
-        let other = forecast(&spec, negated, horizon).await?;
+        let other = forecast(&spec, input.class, negated, horizon).await?;
         for (step, other) in steps.iter_mut().zip(other) {
             for (v, o) in step.iter_mut().zip(other.iter().rev()) {
                 *v = (*v - o) / 2.0;

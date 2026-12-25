@@ -711,6 +711,71 @@ pub fn split_q_gate(
     Ok((qv, gv))
 }
 
+/// A packed row of `heads[0]` query heads and `heads[1]` key and value
+/// heads (`[q | k | v]`, each head's columns contiguous; queries and keys
+/// `widths[0]` wide, values `widths[1]`) cut into `q`, `k` and `v` of
+/// `head_dim`-wide heads, each head zero past its own width.
+#[allow(clippy::too_many_arguments)]
+pub fn split_qkv_padded(
+    f: &mut Func,
+    packed: Operand,
+    heads: [u32; 2],
+    widths: [u32; 2],
+    head_dim: u32,
+    q: Landing,
+    k: Landing,
+    v: Landing,
+) -> Result<(Val, Val, Val), Error> {
+    const OP: &str = "gather.split_qkv_padded";
+    nonzero(OP, "the head width", head_dim)?;
+    if widths.iter().any(|&w| w == 0 || w > head_dim) {
+        return Err(refuse(
+            OP,
+            format!("head widths {widths:?} are not within the {head_dim}-wide heads they fill"),
+        ));
+    }
+    let [qh, kvh] = heads.map(u64::from);
+    let [wk, wv] = widths.map(u64::from);
+    let keys = (qh + kvh) * wk;
+    if u64::from(packed.width) != keys + kvh * wv {
+        return Err(refuse(
+            OP,
+            format!(
+                "the packed row is {} wide, and {qh} query and {kvh} kv heads of {wk} (values \
+                 {wv}) are {}",
+                packed.width,
+                keys + kvh * wv
+            ),
+        ));
+    }
+    let d = u64::from(head_dim);
+    for (t, n) in [(q, qh), (k, kvh), (v, kvh)] {
+        same_dtype(OP, packed, t)?;
+        if u64::from(t.width) != n * d || t.rows != packed.rows {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a landing of {} rows by {} is not {n} heads of {d}",
+                    t.rows, t.width
+                ),
+            ));
+        }
+    }
+    let rows = i64::from(packed.rows);
+    let zero = f.const_f(elem_of(OP, packed.dtype)?, 0.0, &[]);
+    let cut = |f: &mut Func, at: u64, n: u64, w: u64| -> Result<Val, Error> {
+        let (at, n, w, d) = (at as i64, n as i64, w as i64, d as i64);
+        let block = f.slice_axis(packed.val, 1, at, at + n * w)?;
+        let block = f.reshape(block, &[rows, n, w])?;
+        let block = f.pad(block, zero, &[0, 0, 0], &[0, 0, d - w], &[0, 0, 0])?;
+        Ok(f.reshape(block, &[rows, n * d])?)
+    };
+    let qv = cut(f, 0, qh, wk)?;
+    let kv = cut(f, qh * wk, kvh, wk)?;
+    let vv = cut(f, keys, kvh, wv)?;
+    Ok((qv, kv, vv))
+}
+
 pub fn split_rows(
     f: &mut Func,
     x: Operand,

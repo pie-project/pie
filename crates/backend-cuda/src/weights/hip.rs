@@ -18,14 +18,12 @@ use crate::run::WeightRow;
 /// holds widened.
 pub(super) fn refuse_k_quants(trace: &Trace) -> Result<()> {
     match trace.params.iter().find(|param| {
-        matches!(
-            param.dtype,
-            Dtype::U2g16k | Dtype::I3g16k | Dtype::U4g32k | Dtype::U5g32k | Dtype::I6g16k
-        ) || crate::UNREAD_STORED.contains(&param.dtype)
+        matches!(param.dtype, Dtype::U2g16k | Dtype::I3g16k)
+            || crate::UNREAD_STORED.contains(&param.dtype)
     }) {
         Some(param) => Err(Fault::Param {
             name: param.name.clone(),
-            why: "is a GGUF K-quant (q2_k..q6_k) or PTQ1_0 bank, which rocm has no products for; \
+            why: "is a GGUF K-quant (q2_k or q3_k) or PTQ1_0 bank, which rocm has no products for; \
                   serve a bf16, u4g64 or mxfp4 deployment of this model",
         }),
         None => Ok(()),

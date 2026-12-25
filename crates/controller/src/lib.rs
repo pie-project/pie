@@ -219,9 +219,7 @@ impl ControllerHandle {
             && report.runs_added.is_empty()
             && report.runs_removed.is_empty()
             && report.published.is_none()
-            && report.disk_added.is_empty()
-            && report.disk_removed.is_empty()
-            && report.disk_tier.is_none()
+            && report.page_tokens.is_none()
             && report.off_device.is_none()
             && report.link.is_none();
         self.directory.report_state(worker, report);

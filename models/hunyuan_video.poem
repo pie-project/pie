@@ -300,10 +300,10 @@ def vae(c):
     top = c.vae_blocks[-1]
     # Every 3x3x3 conv pads time causally and height and width on both sides,
     # each by repeating its edge.
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
     shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
-    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], causal = "replicate", space_pad = "replicate")
+    shape_down_s = conv([3, 3, 3], [1, 2, 2], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
+    shape_down_st = conv([3, 3, 3], [2, 2, 2], [0, 1, 1], time_pad = "causal replicate", space_pad = "replicate")
 
     # The decoder doubles time on its second and third stages, the encoder
     # halves it on its second and third.
@@ -454,6 +454,24 @@ def hunyuan_video(c, kv = dtype.bf16):
                 "size_multiple": 8 * c.patch,
                 "temporal_compression": 4,
                 "first_frames": 1,
+                # A clip past what one run reads is decoded in time tiles,
+                # each run alone, its first frame dropped past the first run
+                # and blended into the run before, by the first of these
+                # whose run a fire seats: its maker's, runs of 17 latent
+                # frames every 12 blended over 16 (Tencent-Hunyuan/
+                # HunyuanVideo hyvideo/vae/autoencoder_kl_causal_3d.py:
+                # 500-527, vae/config.json sample_tsize 64, on by default
+                # hyvideo/config.py:75-79), else its diffusers port's, runs of
+                # 5 every 3 blended over 4 (autoencoder_kl_hunyuan_video.py:
+                # 711-722, :1014-1048).
+                "decode_clip_tile": [
+                    {"latents": 16, "stride": 12, "blend": 16},
+                    {"latents": 4, "stride": 3, "blend": 4},
+                ],
+                # And a frame in tiles of 256, 192 apart, blended over 64, as
+                # both read it (`enable_tiling`, autoencoder_kl_hunyuan_video.py:
+                # 725-762, :925-977), here only past what one fire seats.
+                "decode_tile": {"pixels": 256, "stride": 192, "blend": 64},
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "embedded" if c.guidance_embeds else "cfg",

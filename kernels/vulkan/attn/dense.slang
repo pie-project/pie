@@ -6,7 +6,9 @@
 // row's own (`segments`, a patch window's images) or, with `PIE_RAGGED`, the
 // keys `kv_segments` names for it. With `PIE_CUSTOM` too, segment `s`'s
 // (query, key) pair `(qo, kv)` (each within the segment) is kept where bit
-// `qo * kv_len + kv` of `mask_bits`, from byte `mask_indptr[s]`, is set. Four strips of 32 lanes walk the keys,
+// `qo * kv_len + kv` of `mask_bits`, from byte `mask_indptr[s]`, is set; with
+// `PIE_BIASED`, a pair's scaled score adds `bias[head, kv - qo + max_len - 1]`
+// (clamped to its row), times `gate[row, head]` where `gated`. Four strips of 32 lanes walk the keys,
 // each keeping an online softmax; the strips fold at the end. Rows are
 // `PIE_ACT` (bf16, or f32); a lane lands two head columns. No subgroup
 // operation: the dot products reduce through workgroup memory. A row of no
@@ -32,6 +34,10 @@
 [[vk::binding(6)]] StructuredBuffer<uint> mask_bits;
 [[vk::binding(7)]] StructuredBuffer<int> mask_indptr;
 #define PIE_PARAMS_AT 8
+#elif defined(PIE_BIASED)
+[[vk::binding(6)]] StructuredBuffer<float> bias;
+[[vk::binding(7)]] StructuredBuffer<float> gate;
+#define PIE_PARAMS_AT 8
 #else
 #define PIE_PARAMS_AT 6
 #endif
@@ -50,6 +56,10 @@ struct Params {
     // The row `segments` counts `q`'s row 0 at: a fire table counts the
     // fire's rows, `q` its window's.
     int seg_base;
+#ifdef PIE_BIASED
+    int max_len;
+    int gated;
+#endif
 };
 PIE_PARAMS(PIE_PARAMS_AT, Params, params);
 
@@ -184,6 +194,16 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
         if (live) {
             float score = dot * params.sm_scale;
+#ifdef PIE_BIASED
+            int apart = (j - begin) - (row - q_seg(uint(segment)));
+            int span = 2 * params.max_len - 1;
+            uint bias_at = uint(clamp(apart + params.max_len - 1, 0, span - 1));
+            float b = bias[uint(head) * uint(span) + bias_at];
+            if (params.gated != 0) {
+                b *= gate[uint(row) * uint(params.num_q_heads) + uint(head)];
+            }
+            score += b;
+#endif
             float widened = max(running_max, score);
             float rescale = exp(running_max - widened);
             float weight = exp(score - widened);
@@ -245,3 +265,9 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
 // pie:instantiate attn_dense_ragged_custom_f32_d_64 PIE_HEAD_DIM_MAX=64 PIE_RAGGED=1 PIE_CUSTOM=1 PIE_ACT_F32=1
 // pie:instantiate attn_dense_ragged_custom_f32_d_128 PIE_HEAD_DIM_MAX=128 PIE_RAGGED=1 PIE_CUSTOM=1 PIE_ACT_F32=1
 // pie:instantiate attn_dense_ragged_custom_f32_d_256 PIE_HEAD_DIM_MAX=256 PIE_RAGGED=1 PIE_CUSTOM=1 PIE_ACT_F32=1
+// pie:instantiate attn_dense_ragged_biased_bf16_d_64 PIE_HEAD_DIM_MAX=64 PIE_RAGGED=1 PIE_BIASED=1
+// pie:instantiate attn_dense_ragged_biased_bf16_d_128 PIE_HEAD_DIM_MAX=128 PIE_RAGGED=1 PIE_BIASED=1
+// pie:instantiate attn_dense_ragged_biased_bf16_d_256 PIE_HEAD_DIM_MAX=256 PIE_RAGGED=1 PIE_BIASED=1
+// pie:instantiate attn_dense_ragged_biased_f32_d_64 PIE_HEAD_DIM_MAX=64 PIE_RAGGED=1 PIE_BIASED=1 PIE_ACT_F32=1
+// pie:instantiate attn_dense_ragged_biased_f32_d_128 PIE_HEAD_DIM_MAX=128 PIE_RAGGED=1 PIE_BIASED=1 PIE_ACT_F32=1
+// pie:instantiate attn_dense_ragged_biased_f32_d_256 PIE_HEAD_DIM_MAX=256 PIE_RAGGED=1 PIE_BIASED=1 PIE_ACT_F32=1

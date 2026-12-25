@@ -262,12 +262,20 @@ def dit_backbone(c, dt):
         global_row = residual_add(gemb, temb)
 
         # The context: the text rows, then seconds_start's and seconds_total's.
+        # The unconditional's is zeros, its seconds' rows too (its `length` 0,
+        # a prompt's at least 1): with no negative its release guides beside a
+        # zeroed cross-attention conditioning, unmasked, the global row as the
+        # prompt's (stable-audio-tools@3241adba inference/generation.py:214-221,
+        # models/dit.py:417, :446, :494; diffusers@64e6f041
+        # pipelines/stable_audio/pipeline_stable_audio.py:631-640).
         on_ctx = lambda v: v.on(is_ctx)
         text = ctx_arm.input("context", dtype.bf16, "row", c.cond_dim, rows = c.prompt_tokens + 2)
+        said = ops.gather.reshape(ops.gather.rows(ctx_arm.input("length", dtype.f32, "lane", 1), ctx_arm.request_of_token()).ge(1.0), [1])
+        secs_of = lambda e: said.select(rows(e, on_ctx), rows(e, on_ctx) * 0.0)
         at = ctx_arm.positions().cast(dtype.f32)
         is_s0 = ops.gather.reshape(at.eq(float(c.prompt_tokens)), [1])
         is_s1 = ops.gather.reshape(at.eq(float(c.prompt_tokens + 1)), [1])
-        kv_raw = is_s0.select(rows(s0, on_ctx), is_s1.select(rows(s1, on_ctx), text.cast(dtype.f32)))
+        kv_raw = is_s0.select(secs_of(s0), is_s1.select(secs_of(s1), text.cast(dtype.f32)))
         ctx = s.cond_fc2(ops.elemwise.silu(s.cond_fc1(kv_raw.cast(dtype.bf16))))
 
         z = lat.input("latents", dtype.bf16, "row", c.latent_dim)
@@ -322,6 +330,10 @@ def stable_audio(c):
                 # (`embedded`: the denoiser reads `guidance`; `cfg`: it is guided
                 # beside the unconditional where `guidance` is past 1)
                 "guidance": "cfg",
+                # (its release's unconditional where a request names no
+                # negative: zeros where the prompt's rows go; one it names is
+                # encoded)
+                "negative": "zeros",
             },
             "audio": {"sample_rate": c.sample_rate, "channels": c.audio_ch},
             # The release's T5 tokenizer cuts a prompt at 128 tokens and pads

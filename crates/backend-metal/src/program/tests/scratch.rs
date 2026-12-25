@@ -303,6 +303,50 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     }
 }
 
+/// A reduction split over the pass another node of its length opened (a
+/// row scaled, its maximum, the row less that) keeps its partials in a
+/// plane of the temporary area: the pass's step says it splits one, so the
+/// area holds the plane.
+#[test]
+fn a_reduction_split_in_another_node_s_pass_has_its_plane() {
+    const WIDTH: u32 = 262_144;
+    let Ok(context) = Context::bind() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let input = Channel::seeded([WIDTH], dtype::f32);
+    input.note_host_put();
+    let scores = Channel::new([2], dtype::f32);
+    let mut builder = Builder::new(WIDTH, 256);
+    builder.stage(Stage::Epilogue, || {
+        let row = input.take() * 2.0f32;
+        let largest = reduce_max(&row);
+        scores.put(top_k(row - broadcast(largest, [WIDTH]), 2).0);
+    });
+    let trace = builder.build().unwrap();
+    let bound = bind(trace.container().clone(), vec![vec![]], Default::default()).unwrap();
+    let mut plane = Plane::new();
+    let id = register(&mut plane, &context, &bound);
+    let compiled = &plane.program(id).unwrap().compiled;
+    let plan = &compiled.plans[0];
+    let descs = eta_exec::describe_launched(plan, &Extents::default(), |_| true).unwrap();
+    let region = compiled.stages[0]
+        .regions
+        .iter()
+        .find(|region| {
+            region
+                .steps
+                .iter()
+                .any(|step| step.kind == StepKind::Partial)
+        })
+        .expect("the reduction's step says it splits one");
+    let steps = region.steps.iter().map(|step| (step.kind, step.input));
+    let needs = streamed_temporary_needs(plan, region.region_index as usize, steps);
+    let reserved = eta_exec::stage_temporaries(&descs, &needs).unwrap();
+    // A word a chunk of 32 elements.
+    assert!(reserved >= u64::from(WIDTH / 32) * 4, "{reserved} bytes");
+}
+
 /// A prompt's scoring epilogue, as the compat inferlet writes it: each
 /// row's log-softmax, the target's logprob and rank among the row, and the
 /// row's likeliest tokens. Every `[rows, vocab]` value of it is read where

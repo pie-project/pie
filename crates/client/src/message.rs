@@ -287,7 +287,46 @@ pub enum ClientMessage {
 #[serde(rename_all = "snake_case")]
 pub enum ServeBody {
     Inline(serde_bytes::ByteBuf),
-    Blob { hash: String, size: u64 },
+    Blob {
+        hash: String,
+        size: u64,
+    },
+    /// Comes a [`BodyPart`] at a time beside the request, as its client
+    /// sends it: a body of no stated length, or a WebSocket's messages.
+    Open {
+        websocket: bool,
+        /// Where the runtime reads it: set by the worker, never on the wire.
+        #[serde(skip)]
+        id: u64,
+    },
+}
+
+/// The next of an open body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyPart {
+    /// A WebSocket's text message.
+    Text(String),
+    /// A WebSocket's binary message, or bytes of a body that has no messages.
+    Binary(serde_bytes::ByteBuf),
+    End,
+}
+
+impl BodyPart {
+    /// The bytes it carries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            BodyPart::Text(text) => text.len(),
+            BodyPart::Binary(bytes) => bytes.len(),
+            BodyPart::End => 0,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 impl ServeBody {
@@ -417,12 +456,18 @@ pub enum ServerMessage {
         headers: Vec<(String, String)>,
     },
 
-    /// The next bytes of a served response's body.
+    /// The next bytes of a served response's body; over a WebSocket one
+    /// message, unless `more` of it follows.
     #[serde(rename = "serve_chunk")]
     ServeChunk {
         corr_id: u32,
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+        /// Text, where the response is a WebSocket's.
+        #[serde(default)]
+        text: bool,
+        #[serde(default)]
+        more: bool,
     },
 
     /// A served response is whole.

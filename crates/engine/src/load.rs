@@ -198,12 +198,6 @@ pub struct Residency {
     pub disk_kv_budget: Option<u64>,
     #[serde(default)]
     pub disk_kv_dir: Option<PathBuf>,
-    /// Keeps the slot files under `disk_kv_dir` for the next run, beside a
-    /// meta naming the layout they were written in, instead of unlinking
-    /// them: a persistent tier. Which slots mean anything is the runtime's
-    /// to remember.
-    #[serde(default)]
-    pub disk_kv_persistent: bool,
     /// Hands the kv planes to other workers to read in place
     /// ([`crate::Peers::export`]): the engine commits them whole
     /// at load and keeps them mapped for its life.
@@ -248,7 +242,6 @@ impl Residency {
             kv_seats: None,
             disk_kv_budget: Some(0),
             disk_kv_dir: None,
-            disk_kv_persistent: false,
             kv_export: false,
             weights_held: false,
         }
@@ -336,6 +329,29 @@ pub fn refuse_unserved_products(
     }
 }
 
+/// Refuses, by the op's name, a route drawing its top-k only from its best
+/// groups of experts (`linear.moe_route` with `groups`, DeepSeek-V3's) on an
+/// engine `kind` with no kernel for it: refused at load, not at the fire
+/// that would dispatch it.
+pub fn refuse_grouped_routes(kind: &str, trace: &poem_ir::Trace) -> crate::Result<()> {
+    let grouped = trace.nodes.iter().position(|node| {
+        matches!(
+            node.op,
+            poem_ir::Operation::Linear(poem_ir::Linear::MoeRoute {
+                groups: Some(_),
+                ..
+            })
+        )
+    });
+    match grouped {
+        Some(at) => Err(crate::Error::Load(format!(
+            "the {kind} engine has no `linear.moe_route` drawing its top-k from the best groups \
+             of experts, which node {at} states"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Refuses, by the op's name, a program that computes in f16 (`dtype.f16`
 /// compute, `poem_ir::Trace::computes_f16`) on an engine `kind` with no f16
 /// kernels: its rows are never read at another width.
@@ -343,7 +359,7 @@ pub fn refuse_f16_compute(kind: &str, trace: &poem_ir::Trace) -> crate::Result<(
     match trace.computes_f16() {
         Some(op) => Err(crate::Error::Load(format!(
             "the {kind} engine has no f16 compute and `{op}` lands f16 rows; a program \
-             computing in f16 runs on the cuda, rocm or cpu engine"
+             computing in f16 runs on the cuda, rocm, metal or cpu engine"
         ))),
         None => Ok(()),
     }

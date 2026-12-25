@@ -1,9 +1,10 @@
-//! How a flow decoder hears a reference voice: the natural log of each
-//! frame's mel magnitudes (torchaudio's `MelSpectrogram` at `power = 1`,
-//! `center = True`, its HTK bank unnormalized, floored), over the STFT
-//! [`inferlet::vocoder::Stft`] computes, as the model's meta states the bank.
+//! How a model hears a reference voice, as its meta states the bank: a flow
+//! decoder the natural log of each frame's mel magnitudes (torchaudio's
+//! `MelSpectrogram` at `power = 1`, `center = True`, its HTK bank
+//! unnormalized, floored), over the STFT [`inferlet::vocoder::Stft`]
+//! computes; a speaker encoder Kaldi's filterbank ([`Fbank`]).
 
-use inferlet::vocoder::Stft;
+use inferlet::vocoder::{Dft, Stft};
 use serde::Deserialize;
 
 /// A model's mel, as its meta states it.
@@ -79,6 +80,76 @@ pub fn log_mel(samples: &[f32], rate: u32, spec: MelSpec) -> Result<(Vec<f32>, u
         }
     }
     Ok((out, spectrum.frames))
+}
+
+/// Kaldi's log filterbank: frames of `window` samples every `hop`, none
+/// reaching past the clip, each with its own mean taken off, then
+/// emphasized, under a symmetric Hamming window; the bank's triangles even
+/// in mel from `low` Hz to half the `rate`, over an FFT of `n_fft`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Fbank {
+    pub rate: u32,
+    pub bins: usize,
+    pub window: usize,
+    pub hop: usize,
+    pub n_fft: usize,
+    pub preemphasis: f64,
+    pub low: f64,
+    /// What a sample of one counts for.
+    pub scale: f64,
+}
+
+impl Fbank {
+    /// The rows of `samples` at its rate, a frame a row (`[frames][bins]`),
+    /// each band's mean over the clip taken off, and the frame count: none
+    /// for a clip shorter than a window.
+    #[must_use]
+    pub fn rows(&self, samples: &[f32]) -> (Vec<f32>, usize) {
+        let top = f64::from(self.rate) / 2.0;
+        let (lo, hi) = (hz_to_mel(self.low), hz_to_mel(top));
+        let step = (hi - lo) / (self.bins + 1) as f64;
+        let freqs = self.n_fft / 2 + 1;
+        // Where each bin of the FFT stands among the bands, in bands.
+        let at: Vec<f64> = (0..freqs)
+            .map(|k| (hz_to_mel(top * k as f64 / (freqs - 1) as f64) - lo) / step)
+            .collect();
+        let taps = (self.window - 1) as f64;
+        let window: Vec<f64> = (0..self.window)
+            .map(|i| 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / taps).cos())
+            .collect();
+        let dft = Dft::new(self.n_fft);
+        let mut out = Vec::new();
+        for frame in samples.windows(self.window).step_by(self.hop) {
+            let mean = frame.iter().map(|&x| f64::from(x)).sum::<f64>() / frame.len() as f64;
+            let mut before = f64::from(frame[0]) - mean;
+            let mut re = vec![0.0; self.n_fft];
+            let mut im = vec![0.0; self.n_fft];
+            for ((re, &x), by) in re.iter_mut().zip(frame).zip(&window) {
+                let x = f64::from(x) - mean;
+                *re = (x - self.preemphasis * before) * self.scale * by;
+                before = x;
+            }
+            dft.run(&mut re, &mut im, false);
+            for band in 0..self.bins {
+                let e: f64 = (at.iter().zip(re.iter().zip(&im)))
+                    .map(|(at, (re, im))| {
+                        let weight = 1.0 - (at - (band + 1) as f64).abs();
+                        weight.max(0.0) * (re * re + im * im)
+                    })
+                    .sum();
+                out.push(e.max(f64::from(f32::EPSILON)).ln() as f32);
+            }
+        }
+        let frames = out.len() / self.bins;
+        for band in 0..self.bins {
+            let of = || (0..frames).map(|f| f * self.bins + band);
+            let mean = of().map(|i| f64::from(out[i])).sum::<f64>() / frames as f64;
+            for i in of() {
+                out[i] -= mean as f32;
+            }
+        }
+        (out, frames)
+    }
 }
 
 #[cfg(test)]

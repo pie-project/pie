@@ -14,7 +14,7 @@ load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
@@ -235,7 +235,8 @@ def ergo(c):
     return program(
         s,
         forward,
-        )
+        meta = published(c),
+    )
 
 # The sizes `model(size)` names, each the dimensions `ergo(c)` is made of.
 SIZES = {
@@ -263,11 +264,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.99}
+
 def config(size = "1p1t", layers = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Ergo", SIZES, size, layers = layers, overrides = overrides)
+    return sized("Ergo", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING)
 
 def model(size = "1p1t", layers = None, **overrides):
     """Ergo of the size `size` names (`SIZES`), `layers` deep where given

@@ -370,6 +370,14 @@ pub(crate) fn refuse(op: &'static str, detail: impl Into<String>) -> Error {
     }
 }
 
+/// A refusal of the shape or storage itself: no fire of it has a kernel.
+pub(crate) fn unstamped(op: &'static str, detail: impl Into<String>) -> Error {
+    Error::Unstamped {
+        op,
+        detail: detail.into(),
+    }
+}
+
 pub(crate) fn nonzero(op: &'static str, axis: &'static str, v: u32) -> Result<u32, Error> {
     if v == 0 {
         return Err(refuse(op, format!("`{axis}` is zero")));

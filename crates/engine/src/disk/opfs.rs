@@ -24,7 +24,6 @@ impl SlotFile {
             file,
             stride,
             slots,
-            kept: false,
         }))
     }
 }

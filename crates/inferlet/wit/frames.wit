@@ -62,10 +62,10 @@ interface frames {
     // sequence any decoder reads, which is what makes an mp4 regression
     // provable rather than merely visible.
     //
-    // `mp4-h264` is the real video format: H.264 High profile from NVENC,
-    // muxed into ISO base media (avc1 + avcC). It needs an NVIDIA encoder on
-    // the machine and a runtime built with the CUDA shell; without either it
-    // refuses by name, saying which half is missing.
+    // `mp4-h264` is the real video format: H.264 High profile, muxed into ISO
+    // base media (avc1 + avcC). The engine's host encodes it: NVENC on a
+    // server built with the CUDA shell, VideoToolbox on a Metal server under
+    // macOS. Any other refuses by name.
     enum image-format {
         png,
         jpeg,

@@ -1062,6 +1062,11 @@ impl Run<'_> {
                 }) if first(*state) => {
                     self.conv1d_group_fold(*x, *state, *conv_width, *dilation)?;
                 }
+                Operation::Gather(poem_ir::Gather::NgramIds { state, mults, .. })
+                    if first(*state) =>
+                {
+                    self.ngram_group_fold(*state, mults.len())?;
+                }
                 Operation::Ssm(Ssm::GatedDelta {
                     gates,
                     state,
@@ -1177,6 +1182,27 @@ impl Run<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The beam groups' folds of an n-gram window before the step reads it.
+    fn ngram_group_fold(
+        &self,
+        state: ValueId,
+        ngram: usize,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        const OP: &str = "gather.ngram_ids";
+        let planes: Vec<_> = self.rs_window(OP, state)?.into_iter().collect();
+        let Some((carry, folds, groups)) = self.rs_group_folds(OP, &planes)? else {
+            return Ok(());
+        };
+        crate::kernels_cuda::gather::ngram_ids_fold(
+            self.ctx(),
+            &one_token(self.recurrent_whole(state)),
+            u32::try_from(ngram).unwrap_or(u32::MAX).saturating_sub(1),
+            &carry,
+            folds,
+            groups,
+        )
     }
 
     /// The beam groups' conv window folds before the layer's step.
@@ -1936,6 +1962,7 @@ pub(crate) fn group_folds(trace: &poem_ir::Trace) -> Vec<crate::kernels_cuda::ss
                 epilogue: poem_ir::ConvOut::Silu,
                 ..
             }) => add(FoldKernel::Conv1d),
+            Operation::Gather(poem_ir::Gather::NgramIds { .. }) => add(FoldKernel::NgramIds),
             Operation::Ssm(Ssm::GatedDelta {
                 state, householder, ..
             }) if *householder > 1 => {

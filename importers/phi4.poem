@@ -3,7 +3,10 @@
 # `qkv_proj` and `gate_up_proj` fused. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
+load("../models/phi4.poem", "config")
+load("./lib/chat.poem", "UNTHINKING")
 load("./lib/codec.poem", "read_fused", "read_weight", "told")
+load("./lib/rope.poem", "computes")
 
 def read_hf(b, s):
     """Transformers' Phi3ForCausalLM, under `model.`: each layer's
@@ -22,7 +25,9 @@ def read_hf(b, s):
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
 
 def checkpoints(b, s, m):
-    """The formats a Phi-4 release is read in, onto the model `m`."""
+    """The formats a Phi-4 release is read in, onto the model `m`
+    (`config(**m.args)` its dimensions)."""
+    c = config(**m.args)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
@@ -33,6 +38,7 @@ def checkpoints(b, s, m):
                 and has("model.layers.0.self_attn.qkv_proj.weight")
                 and has("model.layers.0.mlp.gate_up_proj.weight")
             ),
+            states = dict(computes(c.theta, c.norm_eps), **{"chat_template": UNTHINKING}),
             extra = read_hf,
         ),
     ]

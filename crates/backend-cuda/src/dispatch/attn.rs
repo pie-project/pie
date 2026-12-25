@@ -2334,12 +2334,18 @@ impl Run<'_> {
                                 .to_string(),
                         });
                     }
-                    (poem_ir::RaggedMask::RelativeBias { table, max_len }, None) => {
-                        crate::kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
-                            table: self.tensor(*table),
-                            max_len: *max_len,
-                        }
-                    }
+                    (
+                        poem_ir::RaggedMask::RelativeBias {
+                            table,
+                            max_len,
+                            gate,
+                        },
+                        None,
+                    ) => crate::kernels_cuda::attn::ragged::RaggedMask::RelativeBias {
+                        table: self.tensor(*table),
+                        max_len: *max_len,
+                        gate: gate.map(|gate| self.fire_wide(gate)),
+                    },
                 };
                 crate::kernels_cuda::attn::ragged::ragged(
                     self.ctx(),

@@ -578,6 +578,22 @@ impl Shell {
         Ok(())
     }
 
+    /// How long a prompt fire of `rows` rows of `class` takes on the device:
+    /// its second, the first making what it finds made.
+    pub(in crate::serve) fn time_prompt(
+        &mut self,
+        class: usize,
+        rows: u32,
+    ) -> Result<std::time::Duration> {
+        let lane = self.synthetic_lanes_with(&[(class, rows)], &[]);
+        self.fire_synthetic(&lane)?;
+        self.device.synchronize()?;
+        let started = std::time::Instant::now();
+        self.fire_synthetic(&lane)?;
+        self.device.synchronize()?;
+        Ok(started.elapsed())
+    }
+
     /// Deterministically resolves every instantiation reachable across the
     /// load's stated `(lanes, rung)` space and built-in fallback arms under
     /// `crate::sizing` (no GPU launches, no hardcoded kernel lists).
@@ -642,7 +658,23 @@ impl Shell {
                         .any(engine::load::armed::drafts_only)
             })
             .collect();
-        if decoders.is_empty() && prefillers.is_empty() && drafters.is_empty() {
+        // Every other class a request lands (a reading a switch names, a
+        // speech model's depth or codec; one that hears a clip): its ops run
+        // on its own rows, at any count of them. One that sees a picture
+        // fires with one, as the tower's targets do.
+        let others: Vec<usize> = (0..classes)
+            .filter(|class| {
+                textual(*class)
+                    && !self.landing[*class].is_empty()
+                    && ![&decoders, &prefillers, &drafters]
+                        .iter()
+                        .any(|of| of.contains(class))
+            })
+            .collect();
+        if [&decoders, &prefillers, &drafters, &others]
+            .iter()
+            .all(|of| of.is_empty())
+        {
             return Ok(());
         }
 
@@ -732,6 +764,24 @@ impl Shell {
                         dry_walk(shell, &spec, true, false)?;
                         dry_walk(shell, &spec, false, true)?;
                         dry_walk(shell, &spec, true, true)?;
+                    }
+                }
+            }
+            // 1b. The classes no pairing below names, a row a lane where they
+            //     decode, else a lane. (One no such fire holds, its clips past
+            //     the seat's, is one no request makes either.)
+            if full {
+                for &class in &others {
+                    for &rows in &plan.primary_decode_lanes {
+                        let spec = match shell.decoding.contains(class) {
+                            true => vec![(class, 1u32); rows as usize],
+                            false => vec![(class, rows)],
+                        };
+                        for bypass in [false, true] {
+                            if let Err(why) = dry_walk(shell, &spec, true, bypass) {
+                                tracing::debug!("class {class} at {rows} row(s): {why}");
+                            }
+                        }
                     }
                 }
             }
@@ -896,10 +946,20 @@ impl Shell {
             if inputs.is_empty() {
                 continue;
             }
-            let Some((boxes, rows)) = self
-                .seat_patches(class)
-                .and_then(|(patches, clips)| self.clips_of(class, patches, clips))
-            else {
+            let Some((patches, clips)) = self.seat_patches(class) else {
+                continue;
+            };
+            let Some((boxes, rows)) = self.clips_of(class, patches, clips) else {
+                // The most the seat lays too small for a conv reflecting its
+                // pads to mirror: no fire of the class is one it serves.
+                if let Some(why) = self.unmirrored(class, patches, clips) {
+                    return Err(Fault::Unbound {
+                        what: format!(
+                            "class {class}: the largest clips its seat lays, {patches} \
+                             patch(es) in at most {clips} clip(s): {why}"
+                        ),
+                    });
+                }
                 continue;
             };
             let payloads: Vec<Vec<u8>> = (inputs.iter())

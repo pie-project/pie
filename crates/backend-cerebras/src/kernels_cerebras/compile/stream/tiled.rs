@@ -379,10 +379,24 @@ impl L<'_> {
                 causal_t,
                 dilation,
                 depthwise,
+                pad_mode,
                 cache,
                 y,
                 ..
             }) => {
+                // (its taps past an edge read zeros: a conv padded any other way answers otherwise)
+                if let Some(padded) = pad_mode.iter().find(|m| **m != poem_ir::PadMode::Zero) {
+                    let how = match padded {
+                        poem_ir::PadMode::Replicate => "with its edge voxels",
+                        poem_ir::PadMode::Reflect => "by reflection",
+                        poem_ir::PadMode::Zero => unreachable!("a zero pad is no refusal"),
+                    };
+                    return Err(refuse(
+                        t,
+                        at,
+                        format!("a convolution padded {how}: zeros alone"),
+                    ));
+                }
                 // (a sequence's frames along w: its taps, strides and paddings turned too)
                 let turn = |a: [u32; 3]| if self.temporal { [a[1], a[2], a[0]] } else { a };
                 let (k, stride, pad, pad_back, dilation) = (
@@ -1845,4 +1859,60 @@ pub fn compile(
     let p = program_upto(trace, reading, clip, round16, pin, bounds, upto)?;
     compile_program(&p, out)?;
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::ops::conv::{self, ConvShape};
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
+    use poem_ir::{InputAxis, PadMode};
+
+    /// A 3 x 3 conv at stride 1, its grid kept: the tiled regime's own shape, its space padded
+    /// `pad`.
+    struct Same(PadMode);
+
+    impl ForwardHybrid for Same {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+        fn forward(&self, inputs: Input) {
+            let g = inputs.grid();
+            let x = inputs.input("x", Dtype::Bf16, InputAxis::Voxel, 8, None);
+            let w = Weight::sym("w", [8, 72], Dtype::Bf16).conv_taps_major(8, 9);
+            let shape = ConvShape::conv3d([1, 3, 3], [1, 1, 1], [0, 1, 1])
+                .pad_back([0, 1, 1])
+                .space_pad(self.0);
+            let (y, to) = conv::conv3d(&x, &g, &w, None, shape, None);
+            poem::output("y", &y, Some(&to));
+        }
+    }
+
+    use super::*;
+
+    #[test]
+    fn an_edge_padded_or_reflecting_conv_is_refused_by_name_and_a_zero_padded_one_lowers() {
+        let lowered = |pad| {
+            lower(
+                &trace_hybrid("same", &Same(pad), Platform::Cerebras),
+                "decode",
+                [1, 8, 8],
+                false,
+            )
+        };
+        let Err(refused) = lowered(PadMode::Replicate) else {
+            panic!("an edge-padded conv is refused");
+        };
+        assert!(
+            refused.contains("padded with its edge voxels: zeros alone"),
+            "{refused}"
+        );
+        let Err(refused) = lowered(PadMode::Reflect) else {
+            panic!("a reflecting conv is refused");
+        };
+        assert!(
+            refused.contains("padded by reflection: zeros alone"),
+            "{refused}"
+        );
+        lowered(PadMode::Zero).expect("a zero-padded conv lowers");
+    }
 }

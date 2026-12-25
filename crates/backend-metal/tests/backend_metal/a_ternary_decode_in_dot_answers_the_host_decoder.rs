@@ -22,10 +22,11 @@
 //!      f32 accumulation order differs from the f64 reference); the dispatched
 //!      bf16-out path is held to a bf16-output bound.
 
-use crate::common::{bf16, noise};
+use crate::common::{bf16, bf16_nearest, noise};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::encode::{Arg, Encode, Fire, Grid};
+use backend_metal::kernels_metal::gather;
 use backend_metal::kernels_metal::linear::{qmm, qmv};
 use backend_metal::kernels_metal::{Bank, Tensor};
 use poem_ir::Dtype;
@@ -61,6 +62,56 @@ fn a_ternary_decode_in_dot_answers_the_host_decoder_every_case() {
 
     the_one_hot_probe_reads_back_the_host_decoder_bit_exact(&device, &handles, &pipelines);
     a_random_activation_answers_the_host_decoded_weights(&device, &handles, &pipelines);
+    a_gathered_row_is_its_blocks_decoded(&device, &handles, &pipelines);
+}
+
+/// Rows of two blocks gathered by id: each weight the host's, in bf16.
+fn a_gathered_row_is_its_blocks_decoded(
+    device: &Context,
+    handles: &Handles,
+    pipelines: &Pipelines,
+) {
+    let rows = FORK_BLOCKS.len() / 2;
+    let codes: Vec<u8> = (FORK_BLOCKS[..rows * 2].iter())
+        .flat_map(|block| block.bytes)
+        .collect();
+    let ids: Vec<usize> = (0..rows).rev().chain([1]).collect();
+    let id_bytes: Vec<u8> = (ids.iter())
+        .flat_map(|&id| i32::try_from(id).unwrap().to_le_bytes())
+        .collect();
+    let mut table = Buffer::zeroed(device, codes.len() as u64).expect("a table");
+    table.write(0, &codes).expect("its blocks");
+    let mut named = Buffer::zeroed(device, id_bytes.len() as u64).expect("ids");
+    named.write(0, &id_bytes).expect("the ids");
+    let y = Buffer::zeroed(device, (ids.len() * 2 * BLOCK * 2) as u64).expect("y");
+    let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("a handle");
+    let landed = bind(&y);
+    let count = |n: usize| u32::try_from(n).unwrap();
+    let wide = count(2 * BLOCK);
+
+    let frame = device.frame().expect("a frame");
+    let sink = Sink::new(device, &frame, pipelines, handles);
+    gather::embed_ptq1_0(
+        &sink,
+        Tensor::new(bind(&named), count(ids.len()), 1, Dtype::I32),
+        Tensor::new(bind(&table), count(rows), wide, Dtype::Ptq1_0),
+        count(rows),
+        Tensor::new(landed, count(ids.len()), wide, Dtype::Bf16),
+    )
+    .expect("the gather");
+    frame.commit().expect("commit");
+
+    let y = handles.read(landed, y.bytes()).expect("read y");
+    for (at, &id) in ids.iter().enumerate() {
+        for e in 0..2 * BLOCK {
+            let want = f32::from_bits(FORK_BLOCKS[id * 2 + e / BLOCK].expect_bits[e % BLOCK]);
+            assert_eq!(
+                bf16_at(&y, at * 2 * BLOCK + e),
+                bf16_at(&bf16_nearest(want), 0),
+                "row {id} element {e}"
+            );
+        }
+    }
 }
 
 /// Check 1: one block per row (K = 128), identity activation. `y[i*N + r]` is the

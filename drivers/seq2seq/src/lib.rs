@@ -21,7 +21,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> std::result::Result<inferlet::Response, inferlet::Response> {
-    let (mut call, model) = compat::turn::open(&req, &args, false, Seq2seq::load)?;
+    let (mut call, model) = compat::turn::open(&req, &args, false, Seq2seq::load).await?;
     let text = match (&call.req.raw_prompt, &call.req.prompt_tokens) {
         (Some(raw), _) => raw.clone(),
         (None, Some(_)) => {
@@ -50,9 +50,10 @@ async fn serve(
         },
     };
     let sampling = &call.req.sampling;
-    let pick = if sampling.temperature > 0.0 {
+    let temperature = sampling.temperature.unwrap_or(1.0);
+    let pick = if temperature > 0.0 {
         Pick::Draw {
-            temperature: sampling.temperature,
+            temperature,
             seed: sampling.seed.unwrap_or(0),
         }
     } else {

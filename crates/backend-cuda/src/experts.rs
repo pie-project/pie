@@ -658,7 +658,7 @@ pub struct Tier {
     wholes: Vec<Whole>,
     /// The spill the mapped planes point into, held mapped for the tier's
     /// life.
-    _source: Option<Spill>,
+    source: Option<Spill>,
     mapped: Vec<Mapped>,
 }
 
@@ -766,9 +766,16 @@ impl Tier {
             plan,
             host,
             wholes,
-            _source: source,
+            source,
             mapped,
         })
+    }
+
+    /// What checks the planes left in the file as they are copied out.
+    #[must_use]
+    pub fn first_reads(&self) -> Option<checkpoint::file::serve::FirstReads> {
+        let source = self.source.as_ref()?;
+        Some(source.0.first_reads())
     }
 
     /// Where `param` lies in the pinned image, from its start.

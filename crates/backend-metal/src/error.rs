@@ -167,6 +167,9 @@ pub enum Fault {
         why: String,
     },
 
+    /// The readings no kernel here serves, and what each lacks.
+    Unserved(String),
+
     Unbound {
         what: String,
     },
@@ -500,6 +503,7 @@ impl fmt::Display for Fault {
                 f,
                 "two compositions do not walk the same template at slot {slot}: {why}"
             ),
+            Self::Unserved(why) => write!(f, "this model asks for what no kernel runs: {why}"),
             Self::Unbound { what } => write!(
                 f,
                 "the plan names {what}, which this shell binds no seat for"
@@ -591,6 +595,9 @@ pub fn kernel(error: crate::kernels_metal::Error) -> KernelError {
         crate::kernels_metal::Error::Unsupported { op } => KernelError::Unsupported { op },
         crate::kernels_metal::Error::DtypeUnsupported { op, dtype } => {
             KernelError::DtypeUnsupported { op, dtype }
+        }
+        crate::kernels_metal::Error::Unstamped { op, detail } => {
+            KernelError::Unstamped { op, detail }
         }
         crate::kernels_metal::Error::Backend { op, detail } => KernelError::Backend { op, detail },
     }

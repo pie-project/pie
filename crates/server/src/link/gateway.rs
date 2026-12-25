@@ -277,6 +277,8 @@ struct WorkerControlServer {
 struct SessionRegistry {
     sessions: Mutex<HashMap<SessionId, SessionHandle>>,
     active: Mutex<HashMap<ReqId, SessionId>>,
+    /// Where each running request's open body goes in.
+    bodies: Mutex<HashMap<ReqId, Arc<runtime::server::body::BodyIn>>>,
 }
 
 struct SessionHandle {
@@ -371,6 +373,16 @@ impl WorkerControl for WorkerControlServer {
         Ok(u32::try_from(pages).unwrap_or(u32::MAX))
     }
 
+    async fn feed(
+        self,
+        _: tarpc::context::Context,
+        req_id: ReqId,
+        part: client::BodyPart,
+    ) -> Result<(), String> {
+        let body = self.sessions.bodies.lock().unwrap().get(&req_id).cloned();
+        body.ok_or("the request has ended")?.feed(part).await
+    }
+
     async fn cancel(self, _: tarpc::context::Context, req_id: ReqId) {
         let session = self.sessions.active.lock().unwrap().get(&req_id).copied();
         if let Some(session) = session
@@ -459,10 +471,21 @@ impl WorkerControlServer {
         let turns = self
             .session_turns(req.session, &req.tenant, &req.user)
             .await?;
-        turns
-            .send(req)
-            .await
-            .map_err(|_| anyhow!("session driver gone"))?;
+        let req_id = req.req_id;
+        if let ClientMessage::Serve {
+            body: client::ServeBody::Open { id, .. },
+            ..
+        } = &mut req.message
+        {
+            let body = runtime::server::body::BodyIn::open();
+            *id = body.id();
+            let mut bodies = self.sessions.bodies.lock().unwrap();
+            bodies.insert(req_id, Arc::new(body));
+        }
+        if turns.send(req).await.is_err() {
+            self.sessions.bodies.lock().unwrap().remove(&req_id);
+            return Err(anyhow!("session driver gone"));
+        }
         Ok(())
     }
 
@@ -643,6 +666,7 @@ async fn session_driver(
             cancels.lock().unwrap().remove(&req_id);
             if let Some(reg) = registry.upgrade() {
                 reg.active.lock().unwrap().remove(&req_id);
+                reg.bodies.lock().unwrap().remove(&req_id);
             }
             if let TurnEnd::LinkGone = outcome {
                 let _ = link_gone_tx.send(());
@@ -657,6 +681,11 @@ async fn session_driver(
     runtime::server::close_session(client_id);
     if let Some(reg) = registry.upgrade() {
         reg.sessions.lock().unwrap().remove(&session);
+        // The turns shut down above did not end themselves.
+        for req_id in cancels.lock().unwrap().keys() {
+            reg.active.lock().unwrap().remove(req_id);
+            reg.bodies.lock().unwrap().remove(req_id);
+        }
     }
     tracing::debug!(%session, "session driver exited");
 }
@@ -828,8 +857,21 @@ async fn run_turn(
                 break;
             }
         }
+        let sizes: Vec<(u32, usize)> = batch
+            .iter()
+            .filter_map(|token| match token {
+                Tokens::Chunk(ServerMessage::ServeChunk { corr_id, data, .. }) => {
+                    Some((*corr_id, data.len()))
+                }
+                _ => None,
+            })
+            .collect();
         match gateway.push_batch(req_id, batch).await {
-            Ok(Control::Continue) => {}
+            Ok(Control::Continue) => {
+                for (corr_id, bytes) in sizes {
+                    runtime::server::unsent::took(client_id, corr_id, bytes);
+                }
+            }
             Ok(Control::Abort) => {
                 tracing::debug!(%req_id, "gateway piggybacked abort");
                 if !terminal {

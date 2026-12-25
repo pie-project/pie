@@ -111,7 +111,10 @@ impl UnitKernel for Attention {
                 ..
             }) => {
                 let bias = match mask {
-                    poem_ir::RaggedMask::RelativeBias { table, max_len } => {
+                    poem_ir::RaggedMask::RelativeBias { gate: Some(_), .. } => {
+                        return Err(refuse(at, "a relative bias a gate multiplies".into()));
+                    }
+                    poem_ir::RaggedMask::RelativeBias { table, max_len, .. } => {
                         Some((*table, *max_len))
                     }
                     _ => None,

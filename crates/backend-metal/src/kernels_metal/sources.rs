@@ -181,6 +181,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/gather/embed_gather.metal")),
     ),
     (
+        "gather/embed_ptq1_0.metal",
+        include_str!(concat!(source_root!(), "/gather/embed_ptq1_0.metal")),
+    ),
+    (
         "gather/embed_weighted.metal",
         include_str!(concat!(source_root!(), "/gather/embed_weighted.metal")),
     ),

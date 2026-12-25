@@ -312,7 +312,7 @@ pub(super) fn loaded_flight(
     frames: u8,
 ) -> Option<Loaded> {
     let tokens = (lanes * ROWS).next_power_of_two().max(16);
-    if backend::Context::bind(&boot, backend::ALLOWANCE).is_err() {
+    if crate::gpu::bound(&boot).is_none() {
         eprintln!("not asked: no device");
         return None;
     }

@@ -56,6 +56,15 @@ fn strings(value: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// The request's body, held by the host.
+///
+/// # Errors
+/// It is past the largest a request may be: a 413 in OpenAI's shape.
+pub async fn whole(req: &inferlet::Request) -> Result<inferlet::serve::Blob, ApiError> {
+    let body = req.body.whole().await;
+    body.map_err(|why| ApiError::openai(why, None).with_status(413))
+}
+
 impl Incoming {
     /// Whether the request asks for `path`, the one API a driver serves: a
     /// 404 for one that came by another route. The API routes all launch the
@@ -89,9 +98,9 @@ impl Incoming {
     /// arriving now.
     ///
     /// # Errors
-    /// The body is not JSON: a 400 in OpenAI's shape.
-    pub fn of(req: &inferlet::Request) -> Result<Self, ApiError> {
-        let bytes = req.bytes();
+    /// The body is not JSON, a 400 in OpenAI's shape, or too large, a 413.
+    pub async fn of(req: &inferlet::Request) -> Result<Self, ApiError> {
+        let bytes = whole(req).await?.bytes();
         let body = if bytes.iter().all(u8::is_ascii_whitespace) {
             Value::Object(serde_json::Map::new())
         } else {

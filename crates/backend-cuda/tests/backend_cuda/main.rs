@@ -4,6 +4,7 @@ pub use common::POOL;
 
 mod a_group_first_run_over_another_stream_s_rows_reads_its_packed_rows;
 mod a_merge_arm_computed_over_every_row_keeps_to_its_own;
+mod a_narrow_head_attends_at_its_own_width;
 mod a_selection_s_dense_attention_keeps_to_its_own_lanes_past_another_stream_s;
 mod a_selection_s_mean_pools_its_own_rows_past_another_stream_s;
 #[cfg(feature = "cuda")]
@@ -41,6 +42,7 @@ mod a_cut_leaving_an_empty_half_answers_the_host;
 mod a_declined_mega_moe_answers_what_its_legs_answer;
 mod a_declined_unaliased_cover_writes_its_residual_output;
 mod a_decode_envelope_packs_its_device_mask_into_each_lane;
+mod a_depthwise_conv_replicating_both_ends_of_time_answers_its_reference;
 mod a_double_block_fires_two_streams_through_the_engine;
 mod a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s;
 mod a_dropped_shell_takes_its_queues_with_it;
@@ -57,6 +59,7 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 mod a_gated_delta_product_answers_the_host_reference;
 mod a_grid_tap_answers_the_host_reference;
 mod a_group_norm_of_more_groups_than_a_block_s_threads;
+mod a_group_past_its_pairs_lanes_flies_in_flights;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 #[cfg(feature = "cuda")]
@@ -85,6 +88,7 @@ mod a_module_that_spills_past_the_device_is_refused_by_name;
 mod a_muse_glimmer_miniature_decodes_as_it_prefills;
 mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_padded_row_writes_nothing;
+mod a_pass_beside_a_refused_lane_runs_its_prologue_once;
 mod a_patch_over_f32_columns_moves_them_exactly;
 #[cfg(feature = "cuda")]
 mod a_peft_cover_and_many_adapters_match_cpu;
@@ -96,7 +100,9 @@ mod a_port_describing_a_neighbours_lane_is_refused;
 mod a_prefill_past_the_gemvs_grid_is_served;
 mod a_prologue_that_does_not_commit_folds_no_state;
 #[cfg(feature = "cuda")]
+mod a_qwen4_miniature_s_ngram_window_reads_the_rows_a_lane_holds;
 mod a_ragged_attention_leaves_the_rows_of_no_group_alone;
+mod a_reflect_padded_conv_answers_what_torch_answers;
 mod a_regions_own_values_outlive_its_last_pass;
 #[cfg(feature = "cuda")]
 mod a_repacked_projection_serves_what_the_row_major_one_serves;
@@ -120,6 +126,7 @@ mod a_state_step_behind_another_class_keeps_to_its_own_lane;
 mod a_stated_group_mask_reads_only_the_rows_it_admits;
 mod a_stored_k_quant_row_serves_as_stored;
 mod a_synthesized_region_serves_the_logits_of_its_ops;
+mod a_table_format_said_to_be_gathered_is_served_by_the_gather;
 mod a_table_made_of_a_selections_group_bounds_is_not_sliced_by_its_lanes;
 mod a_tapped_fire_reads_each_layer_out_as_the_pool_holds_it;
 #[cfg(feature = "cuda")]

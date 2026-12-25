@@ -2,6 +2,7 @@ interface working-set {
 
     use types.{error};
     use pipeline.{pipeline};
+    use media.{audio};
 
     // A working set is one sequence's model state: slot `i` holds what the
     // model keeps for the `i`-th token. It names no pages; the runtime owns
@@ -34,6 +35,30 @@ interface working-set {
         /// map, wait on, fetch and resume from what that scope holds. Unasked:
         /// private. Asked before the set's first pass; refused after it.
         share: func(scope: share-scope) -> result<_, error>;
+
+        /// Maps in, frozen, what the set's scope holds of the sequence
+        /// `prefix` begins, and answers how many of its rows the set now
+        /// holds: the program goes on from there, and neither encodes nor
+        /// reads what lies before. Never the last row, nor a part of a
+        /// clip; on a model with a recurrent state, up to a slot one was
+        /// kept at (`forward-pass.checkpoints`). 0, with nothing mapped,
+        /// where the scope holds none of it and on a set that shares
+        /// nothing. Asked before the set's first pass; refused after it.
+        hold: func(on: borrow<pipeline>, prefix: list<run>) -> result<u32, error>;
+    }
+
+    /// Rows of a sequence: tokens a pass embeds, or a clip's as
+    /// `forward-pass.heard` stated them.
+    variant run { tokens(list<u32>), heard(heard-run) }
+
+    /// `rows` rows of `clip` from its first, heard on a lane set to
+    /// `switches` (a switch at its default may be left out), `how` as the
+    /// pass stated it.
+    record heard-run {
+        clip: borrow<audio>,
+        rows: u32,
+        switches: list<tuple<string, string>>,
+        how: list<u8>,
     }
 
     /// Who a working set shares its frozen slots with. Each is within the

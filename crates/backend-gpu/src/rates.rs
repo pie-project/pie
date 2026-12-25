@@ -703,6 +703,15 @@ struct Rig<'a, B: Serve> {
     /// each a frame of its own, by the device's span where it writes one;
     /// no frame lengthened or warmed until its rate settles.
     quick: bool,
+    /// Where a first start's step stops lengthening and warming its frames
+    /// ([`STEP_BUDGET`] past its start): every point from there is taken
+    /// as [`Self::quick`] takes it, and a frame a point was settling
+    /// answers as its last did. `None`, no end.
+    deadline: Option<crate::Instant>,
+    /// The points timed past [`Self::deadline`], said once.
+    overdue: std::cell::RefCell<Vec<String>>,
+    /// What a busy device cut short besides (`engine::rates::Measured::contended`).
+    contended: std::cell::RefCell<Option<String>>,
     /// The most weight planes a matmul's fires rotate through, where a
     /// reading needs none read cold ([`resident_for_skip`]: a compute-bound
     /// matmul against one workgroup of it, its operands' place in the cache
@@ -760,6 +769,12 @@ impl crate::kernels_slang::Encode for Recording<'_, '_> {
 }
 
 impl<'a, B: Serve> Rig<'a, B> {
+    /// Whether the step is past its [`Self::deadline`].
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|end| crate::Instant::now() >= end)
+    }
+
     /// The kernels fired since the last take.
     fn take_fired(&self) -> std::collections::BTreeSet<crate::naming::Kernel> {
         std::mem::take(&mut *self.fired.borrow_mut())
@@ -791,6 +806,9 @@ impl<'a, B: Serve> Rig<'a, B> {
             drift: std::cell::Cell::new(1.0),
             fired: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             quick: false,
+            deadline: None,
+            overdue: std::cell::RefCell::new(Vec::new()),
+            contended: std::cell::RefCell::new(None),
             planes_most: None,
         }
     }
@@ -1316,11 +1334,19 @@ impl<'a, B: Serve> Rig<'a, B> {
         };
         // A frame asked of `n` fires holds as many as fit the bound
         // (halved until they do, `Rig::fitting`), its time carried to `n`
-        // at the rate it ran.
+        // at the rate it ran. Past the step's deadline, a frame answers as
+        // the point's last did, at its rate: its frames settle at once.
+        let last = std::cell::Cell::new(None::<f64>);
         let fitted = |n: u32| -> Result<f64> {
+            if let Some(per) = last.get().filter(|_| self.past_deadline()) {
+                return Ok(per * f64::from(n));
+            }
             let m = self.fitting(n)?;
-            self.frame(timer, m, fire, &nothing)
-                .map(|(_, w)| w as f64 * f64::from(n) / f64::from(m))
+            let wall = self
+                .frame(timer, m, fire, &nothing)
+                .map(|(_, w)| w as f64 * f64::from(n) / f64::from(m))?;
+            last.set(Some(wall / f64::from(n.max(1))));
+            Ok(wall)
         };
         // Its sets touched once, by the first point over them.
         engine::rates::touch_once(
@@ -1330,7 +1356,15 @@ impl<'a, B: Serve> Rig<'a, B> {
             &mut |n| fitted(n),
         )?;
         self.frame(timer, 1, fire, &nothing)?;
-        if self.quick {
+        let overdue = !self.quick && self.past_deadline();
+        if overdue {
+            let step = self.step.borrow();
+            let mut points = self.overdue.borrow_mut();
+            if points.last() != Some(&*step) {
+                points.push(step.clone());
+            }
+        }
+        if self.quick || overdue {
             let fires = (0..ROUNDS)
                 .map(|_| {
                     self.frame(timer, 1, fire, &nothing)
@@ -2356,6 +2390,19 @@ impl Wanted {
     }
 }
 
+/// The longest a step lengthens and warms its frames: past it, every point
+/// is timed by [`ROUNDS`] single frames, and a warm-up ends at its last
+/// rotation (a busy card's frames that never agree ran a first start's
+/// rates from 143 to 478 s).
+pub const STEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The swing of like frames past which a step's device is taken as shared
+/// with other work: an unsettled phone clock swings to 1.75x (the Adreno
+/// 840's fire ran 182 to 318 ms), a card busy with another process's work
+/// to 68x. A step cut short on a device that swings less is a slow device's
+/// own, and its rates are stored, its quick points with them.
+const CONTENDED_SWING: f64 = 2.0;
+
 /// [`measure`], saying how the warm-up ended and what each shape reached.
 pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     device: &B::Context,
@@ -2375,8 +2422,10 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
     // rates are this load's alone where the after read is slower than the
     // warmed before read.
     let reference = tactics.gemm(tier, crate::submit::PROBE.0);
+    let deadline = crate::Instant::now() + STEP_BUDGET;
     let clock_before = clock_warmed::<B>(device, reference)?;
     let mut rig = Rig::<B>::new(device, max_submit);
+    rig.deadline = Some(deadline);
     // Under a stated bound, the probe first: every estimate grows from it.
     rig.lay_probe(tactics.gemm(tier, crate::submit::PROBE.0))?;
     // The launch first: every rate below takes its dispatches' launches off.
@@ -2840,8 +2889,32 @@ pub fn measure_saying<B: Serve, T: Tactics + ?Sized>(
             why: format!("measured `[rates] {key}` {why}"),
         });
     }
+    let overdue = rig.overdue.take();
+    let swing = rig.swing.get().max(rig.drift.get());
+    let mut contended = rig.contended.take().filter(|_| swing >= CONTENDED_SWING);
+    if !overdue.is_empty() {
+        let points = overdue.join("; ");
+        tracing::warn!(
+            budget_s = STEP_BUDGET.as_secs(),
+            swing,
+            points = %points,
+            "rates: the step ran past its budget; these points were timed by single frames, \
+             unwarmed (a start on an idle device measures them in full)"
+        );
+        say(&format!(
+            "[rates]: past the step's {} s: timed by single frames: {points}",
+            STEP_BUDGET.as_secs()
+        ));
+        if swing >= CONTENDED_SWING {
+            contended.get_or_insert(format!(
+                "past the step's {} s, its like frames {swing:.1}x apart",
+                STEP_BUDGET.as_secs()
+            ));
+        }
+    }
     Ok(engine::rates::Measured {
         rates,
+        contended,
         unsettled: rig.unsettled.get(),
         throttled: {
             drop(rig);
@@ -3107,7 +3180,7 @@ fn warm_at<B: Serve>(
         })
     };
     let shrunk = std::cell::Cell::new(false);
-    let warmed = engine::rates::warm_up(|| {
+    let warmed = warm_up_by(rig, || {
         let mut wall = 0u64;
         let mut left = planes;
         while left > 0 {
@@ -3147,6 +3220,23 @@ fn warm_at<B: Serve>(
         Err(_) if shrunk.get() => Ok(None),
         warmed => warmed.map(Some),
     }
+}
+
+/// `engine::rates::warm_up` over `rotation`, which past the rig's step
+/// deadline answers as its last rotation did: the warm-up ends there.
+fn warm_up_by<B: Serve>(
+    rig: &Rig<'_, B>,
+    mut rotation: impl FnMut() -> Result<f64>,
+) -> Result<engine::rates::Warmed> {
+    let mut last = None;
+    engine::rates::warm_up(|| {
+        if let Some(rate) = last.filter(|_| rig.past_deadline()) {
+            return Ok(rate);
+        }
+        let rate = rotation()?;
+        last = Some(rate);
+        Ok(rate)
+    })
 }
 
 /// The version of [`matmul`]'s method as `[rates] gemm_tflops_by_rows`
@@ -3266,8 +3356,23 @@ fn resident_workgroups<B: Serve, T: Tactics + ?Sized>(
             )));
         }
     }
-    let one = matmul(rig, tactic, timer, (m, n, w), launch)?;
-    let flops = gemm_flops(m, n, w);
+    // The one workgroup's fire over the peak's depth, or over half of it
+    // again where a busy device's ratio of frames to their estimates puts
+    // even that one fire past the bound: its rate is the workgroup's at any
+    // depth it stays compute-bound over.
+    let mut k = w;
+    let one = loop {
+        match matmul(rig, tactic, timer, (m, n, k), launch) {
+            Err(_) if k > RESIDENT_DEPTH_LEAST && rig.past_bound.borrow_mut().take().is_some() => {
+                k /= 2;
+                *rig.contended.borrow_mut() = Some(format!(
+                    "one workgroup of the {peak_rows}-row matmul timed over {k} of its {w} deep"
+                ));
+            }
+            one => break one?,
+        }
+    };
+    let flops = gemm_flops(m, n, k);
     engine::rates::workgroups_per_core(1, 1, flops / one, flops / peak).ok_or_else(|| {
         refused(format!(
             "one workgroup of the {peak_rows}-row matmul ({m} x {n} x {w}) ran at {one} against {peak} at full width: no count of workgroups is made of it"
@@ -3700,7 +3805,7 @@ fn copy_after<B: Serve>(
             bytes: tiny_work.bytes + 2.0 * copy as f64,
         },
     );
-    engine::rates::warm_up(|| {
+    warm_up_by(rig, || {
         let (span, wall) = rig.frame(timer, 1, tiny, &|f| f.copy(&from, 0, &into, 0, copy))?;
         Ok::<f64, Fault>(1.0 / (span.unwrap_or(wall) as f64).max(1.0))
     })?;
@@ -3948,6 +4053,10 @@ pub const RESIDENT_SHAPE: u32 = engine::rates::GEMM_WIDTH;
 /// The rows of the full-width matmul [`resident_for_skip`] reads the kernel's
 /// rate at: a thousand rows fill every device served many times over.
 pub const RESIDENT_ROWS: u32 = 1024;
+
+/// The least depth [`resident_workgroups`]' one workgroup is timed over
+/// where a busy device's bound cuts it.
+const RESIDENT_DEPTH_LEAST: u32 = 256;
 
 /// `[rates] resident_workgroups` where a load skips measuring
 /// (`engine::rates::Measuring::Skip`) and no layer states it: a device fact

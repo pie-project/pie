@@ -7,6 +7,8 @@ use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
 use inferlet::pieces::{Pieces, Span};
 
+use crate::hear::{Clip, Ear};
+
 use super::{Template, ToolSyntax};
 
 pub struct Prompt<P = media::Picture> {
@@ -17,6 +19,8 @@ pub struct Prompt<P = media::Picture> {
     pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// Each clip, where the first of its rows sits in `tokens`.
+    pub clips: Vec<(u32, Clip)>,
     /// It ends inside a thinking block the cue opened.
     pub thinking: bool,
     /// How many tokens stand ahead of a completion's text.
@@ -40,16 +44,28 @@ fn effort(req: &ChatRequest, t: &Template) -> Option<Effort> {
     thinks(req, t).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
-/// The prompt, each picture read as the variant's vision reads it: a model
-/// that reads none refuses one.
+/// The prompt, each picture read as the variant's vision reads it and each
+/// clip as the model's meta states it hears one: a model that reads or hears
+/// none refuses one.
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let vision = t.variant.vision.as_ref();
-    build_with(req, t, |bytes| {
-        let (span, image) = vision
-            .ok_or("this model reads no pictures")?
-            .picture(bytes)?;
-        Ok((span, image.into()))
-    })
+    let sounds = req.messages.iter().any(|m| !m.clips.is_empty());
+    let ear = if sounds { Ear::of_model()? } else { None };
+    write(
+        req,
+        t,
+        |bytes| {
+            let (span, image) = vision
+                .ok_or("this model reads no pictures")?
+                .picture(bytes)?;
+            Ok((span, image.into()))
+        },
+        |bytes| {
+            ear.as_ref()
+                .ok_or("this model hears no audio")?
+                .listen(bytes)
+        },
+    )
 }
 
 /// The prompt, each picture read by `see`: its span and its handle.
@@ -58,8 +74,23 @@ pub fn build_with<P>(
     t: &Template,
     see: impl Fn(&[u8]) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
+    write(req, t, see, |_| Err("no clip is heard here".into()))
+}
+
+/// What a span of the prompt holds.
+enum Held<P> {
+    Picture(P),
+    Clip(Clip),
+}
+
+fn write<P>(
+    req: &ChatRequest,
+    t: &Template,
+    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
+    listen: impl Fn(&[u8]) -> Result<(Span, Clip), String>,
+) -> Result<Prompt<P>, String> {
     let mut p = Pieces::new();
-    let mut images = Vec::new();
+    let mut held = Vec::new();
     let mut thinking = false;
     let mut prefix = 0;
     if let Some(ids) = &req.prompt_tokens {
@@ -120,7 +151,12 @@ pub fn build_with<P>(
                             Run::Picture(bytes) => {
                                 let (span, image) = see(bytes)?;
                                 p.span(span);
-                                images.push(image);
+                                held.push(Held::Picture(image));
+                            }
+                            Run::Clip(bytes) => {
+                                let (span, clip) = listen(bytes)?;
+                                p.span(span);
+                                held.push(Held::Clip(clip));
                             }
                         }
                     }
@@ -147,25 +183,37 @@ pub fn build_with<P>(
         thinking = t.cue_opens(thinks(req, t));
     }
     let encoded = crate::prompt::nonempty(t.encode(&p)?, || t.bos)?;
+    let (mut images, mut at, mut clips) = (Vec::new(), Vec::new(), Vec::new());
+    for (held, start) in held.into_iter().zip(encoded.media) {
+        match held {
+            Held::Picture(image) => {
+                images.push(image);
+                at.push(start);
+            }
+            Held::Clip(clip) => clips.push((start, clip)),
+        }
+    }
     Ok(Prompt {
         tokens: encoded.tokens,
         images,
-        at: encoded.media,
+        at,
+        clips,
         ends: encoded.ends,
         thinking,
         prefix,
     })
 }
 
-/// What a user turn holds, in order: a picture's bytes, or the text between
-/// two of them, joined as the template joins it.
+/// What a user turn holds, in order: a picture's or a clip's bytes, or the
+/// text between two of them, joined as the template joins it.
 enum Run<'a> {
     Text(String),
     Picture(&'a [u8]),
+    Clip(&'a [u8]),
 }
 
 /// The runs of `m`, without the outer spaces of the whole where the template
-/// trims a message: those beside a picture stay.
+/// trims a message: those beside a picture or a clip stay.
 fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
     let mut runs: Vec<Run> = Vec::new();
     for part in &m.parts {
@@ -173,6 +221,7 @@ fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
             (Part::Text(text), Some(Run::Text(run))) => run.push_str(text),
             (Part::Text(text), _) => runs.push(Run::Text(text.clone())),
             (Part::Image(i), _) => runs.push(Run::Picture(&m.images[*i])),
+            (Part::Audio(i), _) => runs.push(Run::Clip(&m.clips[*i])),
         }
     }
     if trims {

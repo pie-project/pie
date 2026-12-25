@@ -151,7 +151,7 @@ mod tests {
         store
             .ensure_backed_reserved(ws, pages, &mut granted)
             .unwrap();
-        store.log_rows(ws, 0, tokens).unwrap();
+        store.log_rows(ws, 0, &tokens.into()).unwrap();
         assert_eq!(store.fold(ws, u64::from(page), false).unwrap(), 1);
     }
 }

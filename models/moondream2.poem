@@ -172,6 +172,87 @@ def phi_layer(c):
 
     return module(s, forward)
 
+# The release's region model (`region.py`): a coordinate or a box's size
+# read off the decoder's last hidden row, before its final norm, and written
+# back as the embedding of the row that carries it (the `coord_id` and
+# `size_id` tokens, 5 and 6, `config.py`:50-51). A coordinate is one of 1024
+# bins over [0, 1] (`argmax / 1024`, `moondream.py`:672-673); a size, a
+# width's and a height's of 1024 log-scale bins (`2^(bin / 1023 · 10 - 10)`,
+# :700-701), the release's asymmetry kept as it is.
+COORD_TOKEN = 5
+SIZE_TOKEN = 6
+PI = 3.141592653589793
+
+def fourier(x, rows, n):
+    """`region.py`:13-30's features of `x` (`[rows, k]` f32, k a column a
+    weight of `rows`, each `[n]`) as the release computes them in bf16:
+    `2 * math.pi * x @ w` binding left to right, `x` scaled and rounded
+    first; then its cosines and its sines."""
+    cols = [x] if len(rows) == 1 else ops.gather.split_cols(x, [1] * len(rows))
+    f = None
+    for xi, w in zip(cols, rows):
+        scaled = (xi.cast(dtype.bf16).cast(dtype.f32) * (2.0 * PI)).cast(dtype.bf16)
+        term = ops.elemwise.mul(iota_like(xi, n) * 0.0 + scaled.cast(dtype.f32), w.cast(dtype.f32))
+        f = term if f == None else f + term
+    f = f.cast(dtype.bf16).cast(dtype.f32)
+    return ops.gather.concat_cols([f.cos(), f.sin()]).cast(dtype.bf16)
+
+def places(r):
+    """What a guest asking for places reads: each task's prompt opening
+    before the object's text (` ` and the object, as `encode(" " + object)`
+    spells it) and its close (`config.py`:54-63); which tasks read a box's
+    size beside its centre (`detect`'s `include_size`, `moondream.py`:772-779);
+    the tokens a coordinate's and a size's rows carry (`config.py`:50-51);
+    how a bin is a place: a coordinate `bin / coord_bins`, a size
+    `2^(log2[0] + bin / size_steps · (log2[1] - log2[0]))`, the release's
+    1024 and 1023 as they are (`moondream.py`:672-673, 700-701); and the
+    most places a task reads (`DEFAULT_MAX_OBJECTS`, `moondream.py`:53)."""
+    return {
+        "tasks": {"detect": [1, 7235, 476, 2], "point": [1, 2581, 2]},
+        "close": [3],
+        "sized": ["detect"],
+        "coord_token": COORD_TOKEN,
+        "size_token": SIZE_TOKEN,
+        "coord_bins": r.coord_bins,
+        "size_steps": r.coord_bins - 1,
+        "size_log2": [-10.0, 0.0],
+        "most": 50,
+    }
+
+def region(c):
+    r = c.region
+    linear_r = lambda i, o: linear(i, o, bias = True, group = "region")
+    s = struct(
+        coord_features = weight([r.coord_feat // 2]),
+        coord_encoder = linear_r(r.coord_feat, c.hidden),
+        coord_fc1 = linear_r(c.hidden, r.inner),
+        coord_fc2 = linear_r(r.inner, r.coord_bins),
+        size_features = [weight([r.size_feat // 2]) for _ in range(2)],
+        size_encoder = linear_r(r.size_feat, c.hidden),
+        size_fc1 = linear_r(c.hidden, r.inner),
+        size_fc2 = linear_r(r.inner, 2 * r.coord_bins),
+    )
+
+    def forward(s, embedded, tokens, spatial, hidden):
+        """The rows' embeddings, those carrying a coordinate or a size
+        written from `spatial` (`[rows, 2]`: a coordinate in its first
+        column, a width and a height); and the coordinate's and the size's
+        bins off the decoder's raw `hidden` rows."""
+        if embedded != None:
+            at = tokens.cast(dtype.f32)
+            coord = at.eq(float(COORD_TOKEN))
+            size = at.eq(float(SIZE_TOKEN))
+            x, _ = ops.gather.split_cols(spatial, [1, 1])
+            ec = s.coord_encoder(fourier(x, [s.coord_features], r.coord_feat // 2)).cast(dtype.f32)
+            es = s.size_encoder(fourier(spatial, s.size_features, r.size_feat // 2)).cast(dtype.f32)
+            kept = embedded.cast(dtype.f32) * (fill_like(coord, 1.0) - coord - size)
+            return (kept + ec * coord + es * size).cast(embedded.dtype)
+        coords = s.coord_fc2(gelu_tanh(s.coord_fc1(hidden)))
+        sizes = s.size_fc2(gelu_tanh(s.size_fc1(hidden)))
+        return coords, sizes
+
+    return module(s, forward)
+
 def moondream2(c):
     """The Moondream 2 model of dimensions `c`, its vision tower the part
     `vision`."""
@@ -181,12 +262,22 @@ def moondream2(c):
         post_ln = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True, group = "head"),
         tower = vision_tower(c.vision, c.hidden),
+        region = region(c),
         tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
+        # (`spatial`: the rows carry the region model's coordinates and
+        # sizes, and read out its bins beside the logits)
+        if s.region != None:
+            switch("places", ["none", "spatial"])
+        spatial_rows = fact.switch("places", "spatial") if s.region != None else None
+        placed = inputs.on(spatial_rows) if s.region != None else None
         towered = s.tower(inputs) if s.tower != None else None
         y = s.embed(inputs.tokens())
+        if placed != None:
+            spatial = placed.input("spatial", dtype.f32, "row", 2)
+            y = merge([s.region(y.on(spatial_rows), placed.tokens(), spatial, None), y.on(~spatial_rows)])
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
@@ -195,19 +286,23 @@ def moondream2(c):
             y = layer(y, inputs, positions)
         x = ops.gather.rows(s.post_ln(y), inputs.readout_rows())
         output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
+        if placed != None:
+            coords, sizes = s.region(None, None, None, ops.gather.rows(y.on(spatial_rows), placed.readout_rows()))
+            output("coord", coords)
+            output("size", sizes)
 
     # Imported to `target`: the decoder's projections at the target; the
     # table, the head and the tower at the compute dtype.
     def precisions(target):
-        return {"table": compute(target), "head": compute(target), "tower": compute(target)}
+        return {"table": compute(target), "head": compute(target), "tower": compute(target), "region": compute(target)}
 
     return program(
         s,
         forward,
-        parts = {"vision": "tower"},
+        parts = {"vision": "tower", "region": "region"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
-        meta = published(c),
+        meta = published(c, {"places": places(c.region)}),
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -230,15 +325,21 @@ SIZES = {
         inter = 8192,
         theta = 10000.0,
         eps = 1e-5,
+        # Its region model (`config.py`:34-41).
+        region = struct(coord_feat = 256, coord_bins = 1024, size_feat = 512, inner = 8192),
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, grid_side = 27, margin = 4, proj_inner = 8192, eps = 1e-5),
     ),
 }
+
+# What the release samples by where a request says nothing
+# (the defaults of its own `moondream.py`).
+SAMPLING = {"temperature": 0.5, "top_p": 0.3}
 
 def config(size = "2b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, format = "moondream2")
+    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING, format = "moondream2")
 
 def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where

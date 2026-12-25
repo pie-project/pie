@@ -91,7 +91,7 @@ pub struct Variant {
     /// What the system turn gives as today's date: `"today"` for the
     /// request's (Llama 3.1, 3.2 and 3.3), a date as it is (`"26 Jul 2024"`,
     /// what 3.1's and 3.3's templates write given none), or `""` for no
-    /// dates, and then no system turn but the request's own (Llama 4).
+    /// dates, and then no system turn but the request's own (Llama 3, Llama 4).
     pub date: String,
     /// Tools are described in the system turn and called as Python
     /// (Llama 4); otherwise in the first user turn, and called with JSON.
@@ -103,6 +103,15 @@ type Named = (&'static str, fn() -> Variant);
 
 /// What a model's `format` names.
 const FORMATS: &[Named] = &[
+    // Llama 3: no dates, and a turn no tool's message ends.
+    ("llama3", || Variant {
+        markers: Markers {
+            stops: &["<|eot_id|>", "<|end_of_text|>"],
+            ..START_HEADER_ID
+        },
+        date: String::new(),
+        pythonic_tools: false,
+    }),
     // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
     // request's is written, as 3.2's writes it.
     ("llama31", || Variant {

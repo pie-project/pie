@@ -18,7 +18,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu", "window_geometry", "windowed_dense")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "published", "sized")
 load("./lib/text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
 # The tower's patches: 14 pixels, two frames deep (a still's one frame twice,
@@ -182,12 +182,13 @@ def muse_glimmer(c):
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
     if vision == None:
-        return program(s, forward)
+        return program(s, forward, meta = published(c))
     return program(
         s,
         forward,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
+        meta = published(c),
         precisions = lambda target: {"tower": compute(target)},
     )
 
@@ -236,11 +237,15 @@ SIZES = {
     ),
 }
 
+# What the release samples by where a request says nothing
+# (`generation_config.json`).
+SAMPLING = {"top_p": 0.95, "top_k": 64}
+
 def config(size = "30b", layers = None, kv_dtype = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, sampling = SAMPLING)
 
 def model(size = "30b", layers = None, kv_dtype = None, **overrides):
     """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where

@@ -12,8 +12,10 @@
 #   ornith1p5_397b  ornith-ai/Ornith-1.5-397B@ce1e106d
 
 load("../models/qwen35.poem", "config")
+load("./lib/chat.poem", "QWEN3", "templated")
 load("./lib/codec.poem", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed", "told")
 load("./lib/gguf.poem", "v_head_order")
+load("./lib/rope.poem", "computes")
 
 def read_attn(b, a, n, norm):
     read_weight(b, a.qg_proj, n("self_attn.q_proj.weight"), quantized = "read")
@@ -154,6 +156,17 @@ def read_dflash(b, s, hidden, variants):
         tensor(sel.pred, "aux.markov_head.markov_w1.weight")
         tensor(sel.succ, "aux.markov_head.markov_w2.weight")
 
+def read_routed_head(b, f, n, part):
+    """A draft head's routed experts (`f`, None where the part is cut), each
+    stored apart, and their shared one."""
+    tensor = lambda path, leaf: read_tensor(b, at_path(f, path), n(leaf), part = part)
+    tensor("router", "mlp.gate.weight")
+    tensor("shared_gate", "mlp.shared_expert_gate.weight")
+    count = shape(n("mlp.gate.weight"))[0] if f == None else f.gate.shape[0]
+    for leg in ["gate", "up", "down"]:
+        tensor("shared." + leg, "mlp.shared_expert.{}_proj.weight".format(leg))
+        read_bank(b, at_path(f, leg), [[n("mlp.experts.{}.{}_proj.weight".format(i, leg))] for i in range(count)], part = part)
+
 def read_head(b, d, part, p, mtp, hidden):
     """A draft head read as the part `part` from the tensors under `p`:
     MTP's (`mtp`), with its pre-fc norms and final norm, or EAGLE's."""
@@ -178,11 +191,14 @@ def read_head(b, d, part, p, mtp, hidden):
         ("attn.q_norm.w", "self_attn.q_norm.weight"),
         ("attn.k_norm.w", "self_attn.k_norm.weight"),
         ("mlp_norm.w", "post_attention_layernorm.weight"),
-        ("mlp.gate", "mlp.gate_proj.weight"),
-        ("mlp.up", "mlp.up_proj.weight"),
-        ("mlp.down", "mlp.down_proj.weight"),
     ]:
         tensor(path, n(leaf))
+    if has(n("mlp.gate.weight")):
+        read_routed_head(b, at_path(d, "mlp"), n, part)
+    else:
+        tensor("mlp.gate", n("mlp.gate_proj.weight"))
+        tensor("mlp.up", n("mlp.up_proj.weight"))
+        tensor("mlp.down", n("mlp.down_proj.weight"))
     if mtp:
         tensor("norm.w", p + ".norm.weight")
 
@@ -436,29 +452,39 @@ def checkpoints(b, s, m):
     variants = dflash_variants(c)
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
     eagle = "eagle" in getattr(c, "drafters", [])
+    states = dict(computes(c.theta, c.norm_eps), **templated(c, dict(QWEN3, **{
+        "qwen35": wording(has = ["loop.index0 > ns.last_query_index"], lacks = ["reasoning_effort"]),
+        "qwen38": wording(has = ["reasoning_effort"]),
+        # Ornith's shows every past turn's reasoning.
+        "ornith15": wording(lacks = ["loop.index0 > ns.last_query_index"]),
+    })))
     return [
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: recurs("model.language_model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: recurs("model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants, eagle = eagle),
         ),
         checkpoint(
             "mlx",
             told = told,
             recognizes = lambda ckpt: recurs("language_model.model."),
+            states = states,
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
             told = told,
             recognizes = lambda ckpt: has(NEXT_QKVZ),
+            states = states,
             extra = lambda b, s: read_qwen3_next(b, s, c),
         ),
         checkpoint(
@@ -467,6 +493,7 @@ def checkpoints(b, s, m):
             # A Bonsai GGUF is Hadamard-rotated (`prism.hadamard.*`): read
             # plainly it serves noise, so its own package reads it.
             recognizes = lambda ckpt: text_attribute("general.architecture") in GGUF_ARCHITECTURES and attribute_value("prism.hadamard.sign_values") == None,
+            states = states,
             extra = lambda b, s: read_gguf(b, s, c),
         ),
     ]

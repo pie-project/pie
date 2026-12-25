@@ -806,6 +806,11 @@ pub struct Measured {
     /// (`Some(ratio)`, its reference kernel's time over its fastest seen):
     /// the rates are this load's alone, never stored, and said so.
     pub throttled: Option<f64>,
+    /// The step ran on a contended device (`Some(why)`: past its budget, or
+    /// a fire cut to fit the bound at the ratio contention left): its
+    /// rates err toward smaller fires and serve this load alone, never
+    /// stored, and said so.
+    pub contended: Option<String>,
 }
 
 /// The order a rates step times `len` points in: a fixed stride through
@@ -1375,6 +1380,7 @@ pub fn resolve_at_load(
         rates: measured,
         unsettled,
         throttled,
+        contended,
     } = measure(max_submit, &stated)?;
     if let Some((key, why)) = unmeasured(&measured) {
         return Err(format!(
@@ -1391,7 +1397,15 @@ pub fn resolve_at_load(
     }
     // The user's file is this load's own output (`save_rates`): rates
     // timed on a device whose clock sagged during them serve this load alone.
+    if let Some(why) = &contended {
+        tracing::warn!(
+            why = %why,
+            "rates: timed on a busy device: served this load, not stored; a start on an idle \
+             device measures them faster and plans larger fires"
+        );
+    }
     let saved_to = match throttled {
+        None if contended.is_some() => None,
         None => save
             .map(|save| save_rates(&save, &rates.only(&lacked)))
             .transpose()?,
@@ -1408,6 +1422,9 @@ pub fn resolve_at_load(
     tuned.rates = rates;
     tuned.measured_this_load = true;
     tuned.timed.push(match throttled {
+        None if contended.is_some() => {
+            format!("rates ({}; device busy: not stored)", lacked.join(", "))
+        }
         None => format!("rates ({})", lacked.join(", ")),
         Some(ratio) => format!(
             "rates ({}; device {ratio:.2}x slower at the end than the start: not stored)",
@@ -1644,6 +1661,7 @@ mod tests {
                 rates: all(),
                 unsettled: false,
                 throttled: None,
+                contended: None,
             })
         })
         .unwrap_err();
@@ -1722,6 +1740,7 @@ mod tests {
                         rates: zero,
                         unsettled: false,
                         throttled: None,
+                        contended: None,
                     })
                 },
             )

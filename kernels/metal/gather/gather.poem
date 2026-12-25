@@ -501,7 +501,8 @@ def _metal_embed(call, dev):
         bits = bank_bits if bank_bits > 0 else call.attr("code_bits", 0)
         group = call.tuning("bank_group", call.attr("group", 0))
         affine = call.tuning("bank_affine", 1 if mode == 2 else 0)
-        if affine == 0 or (bits != 4 and bits != 8) or (group != 32 and group != 64 and group != 128):
+        # (a bool is no number here: `False == 0` does not hold)
+        if not affine or (bits != 4 and bits != 8) or (group != 32 and group != 64 and group != 128):
             return None
         if vocab <= 0 or call.rows("ids") != rows:
             return None

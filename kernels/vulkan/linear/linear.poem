@@ -359,7 +359,7 @@ def _vk_matmul(call, dev):
         )
     # GGUF K-quant stored weight
     scheme = call.tuning("stored_scheme", "")
-    if w_dt == dtype.u8 and scheme in ("q2k", "q3k", "q4k", "q5k", "q6k"):
+    if w_dt == dtype.u8 and scheme in ("q2k", "q3k"):
         if act_dt != dtype.bf16 or y_dt != dtype.bf16 or k % 256 != 0 or n % 2 != 0:
             return None
         slices = call.tuning("kquant_slices", 2)

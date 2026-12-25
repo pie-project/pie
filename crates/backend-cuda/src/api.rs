@@ -283,7 +283,7 @@ impl Cuda {
     }
 }
 
-fn fault(fault: Fault) -> Error {
+pub(crate) fn fault(fault: Fault) -> Error {
     // A fault one lane earns refuses that lane alone; the step's other
     // lanes are the runtime's to submit again (`engine::Error::Lanes`).
     if let Some(lane) = fault.lane() {
@@ -309,6 +309,23 @@ fn fault(fault: Fault) -> Error {
                 .map(|lane| engine::LaneFault {
                     lane,
                     instance: Some(*instance),
+                    reason: reason.clone(),
+                })
+                .collect(),
+        );
+    }
+    // A fire laying a region's classes apart refuses the lanes that break
+    // its run; the rest are submitted again without them.
+    if let Fault::Fragmented { lanes, .. } = &fault
+        && !lanes.is_empty()
+    {
+        let reason = fault.to_string();
+        return Error::Lanes(
+            lanes
+                .iter()
+                .map(|&lane| engine::LaneFault {
+                    lane,
+                    instance: None,
                     reason: reason.clone(),
                 })
                 .collect(),
@@ -813,6 +830,10 @@ impl Engine for Cuda {
         // A product computing in f16 reads f16 weights only: there is no
         // kernel dequantizing another storage to f16.
         engine::load::refuse_unserved_products("cuda", &trace, engine::load::f16_reads_f16)?;
+        // ROCm has no kernel drawing a route's top-k from its best groups of
+        // experts: refused here, by name, not at the fire that dispatches it.
+        #[cfg(feature = "rocm")]
+        engine::load::refuse_grouped_routes("rocm", &trace)?;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
         // only in a trace lowered for that many ranks.
@@ -989,7 +1010,6 @@ impl Engine for Cuda {
             .seat_disk_kv(
                 residency.disk_kv_budget,
                 residency.disk_kv_dir.as_deref(),
-                residency.disk_kv_persistent,
                 residency.kv_seats.unwrap_or(budgets.max_lanes),
                 context,
                 self.boot.world,
@@ -1003,9 +1023,8 @@ impl Engine for Cuda {
             );
         }
 
-        let mut chunk_facts = shell.chunk_facts().map_err(fault)?;
+        let chunk_facts = shell.chunk_facts().map_err(fault)?;
         let windowed_state = !chunk_facts.windowed.is_empty();
-        chunk_facts.disk_persistent = residency.disk_kv_persistent && chunk_facts.disk_chunks > 0;
         chunk_facts.validate()?;
         let trace_name = shell.trace().name.clone();
         let (weight_bytes, arena_bytes, pool_bytes, input_bytes) = shell.footprint();
@@ -1047,6 +1066,7 @@ impl Engine for Cuda {
                     .saturating_mul(shell.budget().max_lanes),
                 max_context: paging.admits(budgets.max_context),
                 prefill_rows: 0,
+                beside_rows: shell.beside_rows(),
                 prefill_lanes: shell.prefill_lanes(),
                 max_readouts: u32::try_from(poem_compiler::arena::readouts_ceiling(shell.budget()))
                     .unwrap_or(u32::MAX),
@@ -2107,6 +2127,10 @@ impl Cuda {
                 Some(vocab) => step.refuse_out_of_range_tokens(vocab),
                 None => Ok(()),
             };
+            if let (Err(Error::Lanes(refused)), Some(shell)) = (&checked, self.shell.as_mut()) {
+                let lanes: Vec<u32> = refused.iter().map(|fault| fault.lane).collect();
+                shell.refused_lanes(&lanes);
+            }
             let split = self
                 .replay
                 .zip(self.shell.as_ref())

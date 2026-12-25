@@ -4,11 +4,12 @@
 //! covers, `temporal_compression`).
 //!
 //! The request (JSON): `prompt`; `negative_prompt` (by default the empty
-//! one, under guidance); `seconds`, the clip's length (by default 10);
-//! `seconds_start`, where in a longer piece it starts (0); `steps` and
-//! `guidance` (by default the model's `sampling`); `seed` (0); and
-//! `response_format`, `wav` (the default) or `pcm` (raw little-endian f32,
-//! interleaved).
+//! one, under guidance; zeros where the prompt's inputs go, where the
+//! latent space says `negative = "zeros"`); `seconds`, the clip's length
+//! (by default 10); `seconds_start`, where in a longer piece it starts (0);
+//! `steps` and `guidance` (by default the model's `sampling`); `seed` (0);
+//! and `response_format`, `wav` (the default) or `pcm` (raw little-endian
+//! f32, interleaved).
 //!
 //! The latent is `ceil(seconds · rate / hop)` frames, one row each. The
 //! `denoise` reading is fired over every stream its model states, a lane
@@ -210,11 +211,15 @@ pub async fn generate(
         guidance,
         cfg,
     )?;
+    // (zeros stand for no negative where its latent space says so: one
+    // named is its text's)
+    let zeros = cfg && space.zero_negative && negative.is_empty();
     let mut texts = vec![req.prompt.as_str()];
-    if cfg {
+    if cfg && !zeros {
         texts.push(negative);
     }
     let made = sampler::prompted(&pipe, &streams, template, &texts, &mut None)?;
+    let (made, zeroed) = crate::beside_zeros(made, zeros);
     let denoised = sampler::denoise(
         &pipe,
         sampler::Denoise {
@@ -225,12 +230,13 @@ pub async fn generate(
             sched: &sched,
             cells: frames,
             guidance,
+            by_expert: Vec::new(),
             cfg,
             constants: vec![
                 ("seconds_start", req.seconds_start),
                 ("seconds_total", req.seconds_start + req.seconds),
             ],
-            zeroed: Vec::new(),
+            zeroed,
         },
     )
     .await?;

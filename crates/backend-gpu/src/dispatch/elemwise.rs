@@ -109,10 +109,46 @@ impl<B: GpuApi> Run<'_, B> {
 
     fn elemwise(&mut self, op: &Elemwise) -> Result<(), crate::kernels_slang::Error> {
         match op {
-            // A rotation at its own frequencies (a checkpoint's rope scaling) is
-            // served on CUDA.
-            Elemwise::Rope { freqs: Some(_), .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
+            // A rotation at its own frequencies (a checkpoint's rope scaling).
+            Elemwise::Rope {
+                q,
+                k,
+                positions,
+                head_dim,
+                freqs: Some(freqs),
+                turn,
+                ..
+            } => {
+                let (span, interleaved, sections) = match turn {
+                    poem_ir::Turn::Full { interleaved, .. } => (*head_dim / 2, *interleaved, None),
+                    poem_ir::Turn::Partial { span, .. } => (*span, false, None),
+                    poem_ir::Turn::Mrope {
+                        sections,
+                        form: MropeForm::Interleaved,
+                        rotary_dim,
+                        ..
+                    } if k.is_some() => (*rotary_dim / 2, false, Some(*sections)),
+                    _ => return Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
+                };
+                let (positions_t, pos0, _) = self.rowed(*positions);
+                let turned: Vec<poem_ir::ValueId> = std::iter::once(*q).chain(*k).collect();
+                for x in turned {
+                    let ([x_t], window) = self.windowed([x]);
+                    crate::kernels_slang::elemwise::rope::table(
+                        self.ctx,
+                        x_t,
+                        positions_t,
+                        window,
+                        pos0,
+                        *head_dim,
+                        span,
+                        interleaved,
+                        sections,
+                        &freqs.inv_freq,
+                        freqs.mscale,
+                    )?;
+                }
+                Ok(())
             }
             Elemwise::Unary { x, op: uop, y } => {
                 let xt = self.tensor(*x);
@@ -493,9 +529,22 @@ impl<B: GpuApi> Run<'_, B> {
                     *head_dim,
                 )
             }
-            Elemwise::RelativeBucketBias { .. } => {
-                Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
-            }
+            Elemwise::RelativeBucketBias {
+                embedding,
+                max_len,
+                num_buckets,
+                max_distance,
+                bidirectional,
+                y,
+            } => crate::kernels_slang::elemwise::posenc::relative_bucket_bias(
+                self.ctx,
+                self.tensor(*embedding),
+                *max_len,
+                *num_buckets,
+                *max_distance,
+                *bidirectional,
+                self.tensor(*y),
+            ),
 
             Elemwise::Rope {
                 q,

@@ -552,6 +552,27 @@ fn observed(trace: &Trace, value: ValueId) -> Option<u32> {
     }
 }
 
+/// The token patch each class cuts its clips by, `None` for one that reads
+/// no token grid. A program's readings each have their own: a denoiser's
+/// patches beside its decoder's single latents.
+#[must_use]
+pub fn token_patches(trace: &Trace, classes: &poem_ir::ClassTable) -> Vec<Option<[u32; 3]>> {
+    let mut patches = vec![None; classes.classes.len()];
+    let mut reads = Vec::new();
+    for (node, mask) in trace.nodes.iter().zip(&classes.node_mask) {
+        reads.clear();
+        node.op.inputs(&mut reads);
+        for read in &reads {
+            if let Def::Input(RuntimeInput::TokenGrid { p }) = trace.values[read.0 as usize].def {
+                for class in mask.iter() {
+                    patches[class].get_or_insert(p);
+                }
+            }
+        }
+    }
+    patches
+}
+
 #[must_use]
 pub fn lane_classes(
     trace: &Trace,
@@ -579,22 +600,7 @@ pub fn lane_classes(
             poem_ir::Operation::Attn(poem_ir::Attn::Paged { causal: false, .. })
         )
     });
-    let patches: Vec<([u32; 3], ClassSet)> = trace
-        .values
-        .iter()
-        .filter_map(|decl| match decl.def {
-            Def::Input(RuntimeInput::TokenGrid { p }) => Some(p),
-            _ => None,
-        })
-        .map(|p| {
-            let readers = classes_reading(
-                trace,
-                compiled,
-                |def| matches!(def, Def::Input(RuntimeInput::TokenGrid { p: read }) if *read == p),
-            );
-            (p, readers)
-        })
-        .collect();
+    let patches = token_patches(trace, &compiled.classes);
     // Each position table and the classes reading it: what bounds a pass
     // its class reads whole (plbert's 512 rows).
     let positions: Vec<(u32, ClassSet)> = (trace.nodes.iter())
@@ -657,10 +663,7 @@ pub fn lane_classes(
                     .filter(|out| out.classes.contains(class))
                     .map(|out| out.decl.clone())
                     .collect(),
-                patch: patches
-                    .iter()
-                    .find(|(_, readers)| readers.contains(class))
-                    .map(|(p, _)| *p),
+                patch: patches[class],
                 voxel_rows: voxel_rows.get(class).copied().flatten(),
                 whole: {
                     let stated = (trace.whole_tokens.iter())
@@ -1166,4 +1169,121 @@ fn derive<T: Copy>(
             break;
         }
     }
+}
+
+/// Why a clip of `extent` a lane of `class` lays is refused by a conv of
+/// `trace` reflecting its pads: a side of the clip that conv reads (the box
+/// the grid rules making its grid from the fire's map the clip to) reflected
+/// as wide as its axis has no voxels to mirror ([`poem_ir::PadMode::refusal`]).
+/// None where every reflecting conv the class runs mirrors its clip.
+#[must_use]
+pub fn reflect_refusal(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    extent: [u32; 3],
+) -> Option<String> {
+    reflect_short(trace, classes, class, extent).map(|(_, why)| why)
+}
+
+/// The least clip of whole `steps` (a plan's token patch) that every conv
+/// reflecting its pads over `class`'s lanes mirrors where it reads it
+/// ([`reflect_refusal`]): a step longer on each axis read too short.
+#[must_use]
+pub fn reflect_least(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    steps: [u32; 3],
+) -> [u32; 3] {
+    let steps = steps.map(|step| step.max(1));
+    let mut extent = steps;
+    // Each rule is monotone along each axis, so a conv's read too short
+    // grows with its clip; the bound only stops a rule that never grows.
+    for _ in 0..1 << 12 {
+        let Some((axis, _)) = reflect_short(trace, classes, class, extent) else {
+            break;
+        };
+        extent[axis] += steps[axis];
+    }
+    extent
+}
+
+/// [`reflect_refusal`], with the clip's axis too short.
+fn reflect_short(
+    trace: &Trace,
+    classes: &poem_ir::ClassTable,
+    class: usize,
+    extent: [u32; 3],
+) -> Option<(usize, String)> {
+    use poem_ir::{Conv, Operation, PadMode};
+
+    let runs = |node: &poem_ir::Node| {
+        classes
+            .classes
+            .get(class)
+            .is_none_or(|class| class.words.iter().any(|&word| node.guard.holds(word)))
+    };
+    // The box a clip of `extent` is in `grid`: the rules making it from the
+    // fire's grid applied in turn; none where another op made it or a rule
+    // maps the clip to nothing.
+    let boxed = |grid: ValueId| -> Option<[u32; 3]> {
+        let mut rules = Vec::new();
+        let mut at = grid;
+        while !matches!(
+            trace.values.get(at.0 as usize)?.def,
+            Def::Input(RuntimeInput::Grid)
+        ) {
+            let (from, rule) = trace.nodes.iter().find_map(|node| match &node.op {
+                Operation::Conv(Conv::Grid { grid, rule, y }) if *y == at => Some((*grid, *rule)),
+                _ => None,
+            })?;
+            rules.push(rule);
+            at = from;
+            if rules.len() > trace.values.len() {
+                return None;
+            }
+        }
+        rules
+            .iter()
+            .rev()
+            .try_fold(extent, |e, rule| rule.out_extent(e))
+    };
+    trace
+        .nodes
+        .iter()
+        .filter(|node| runs(node))
+        .find_map(|node| {
+            let Operation::Conv(Conv::Conv3d {
+                grid,
+                pad,
+                pad_back,
+                causal_t,
+                pad_mode,
+                ..
+            }) = &node.op
+            else {
+                return None;
+            };
+            if !pad_mode.contains(&PadMode::Reflect) {
+                return None;
+            }
+            // A box with no voxels has nothing to read, mirrored or not.
+            let read = boxed(*grid).filter(|read| !read.contains(&0))?;
+            let why = PadMode::refusal(*pad_mode, *pad, *pad_back, *causal_t, read)?;
+            let (axis, _) = PadMode::short(*pad_mode, *pad, *pad_back, *causal_t, read)?;
+            let side = |e: [u32; 3]| format!("{}x{}x{}", e[0], e[1], e[2]);
+            Some((
+                axis,
+                if read == extent {
+                    format!("a {} clip: {why}", side(extent))
+                } else {
+                    format!(
+                        "a {} clip, {} where that conv reads it: {why}",
+                        side(extent),
+                        side(read)
+                    )
+                },
+            ))
+        })
 }

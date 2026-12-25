@@ -166,6 +166,7 @@ impl Shell {
             .chain(p.ring_work.refills.iter().copied())
             .collect();
         self.copy_ring_runs(&fills)?;
+        let pad = self.pads();
         let mut fire = FireCtx {
             live: &self.live,
             tapping: tapping.as_ref(),
@@ -196,7 +197,7 @@ impl Shell {
             inputs: &mut self.inputs,
             facts: &self.facts,
             graphs: self.graphs,
-            pad: self.pad,
+            pad,
             arming: self.arming,
             arm_cold: self.arm_cold,
             size_bypass_packs: self.size_bypass_packs,
@@ -353,10 +354,20 @@ struct Staged {
 
 impl Shell {
     /// Runs before the fire resolves its ports, which may read what a prologue put.
-    pub(super) fn prologue(&mut self, attachments: &[super::Attached]) -> Result<()> {
-        let runs =
-            |a: &&super::Attached| !a.adapter_only && self.programs.prologue_runs(a.instance);
-        let prologues: Vec<super::Attached> = attachments.iter().filter(runs).copied().collect();
+    /// `pass` is what each attached pass is ([`super::Attached::pass`]).
+    pub(super) fn prologue(
+        &mut self,
+        attachments: &[super::Attached],
+        pass: impl Fn(&super::Attached) -> u64,
+    ) -> Result<()> {
+        // A pass whose prologue ran for the step before, refused other
+        // lanes, runs it once ([`poem_exec::prologue::Held`]).
+        let held = &mut self.prologues;
+        let prologues: Vec<super::Attached> = (attachments.iter())
+            .filter(|a| !a.adapter_only && self.programs.prologue_runs(a.instance))
+            .filter(|a| held.runs(a.instance, pass(a), a.span()))
+            .copied()
+            .collect();
         // A batch a step that never settled left owed tells no sink.
         for batch in self.owed.iter_mut().filter(|batch| batch.told.is_none()) {
             batch.told = Some(false);
@@ -717,8 +728,7 @@ impl FireCtx<'_> {
         ));
         // A fire that runs the side streams carves the arena laid out for
         // them (`CompiledModel::arena_forked`); the rest the one in order.
-        let forks = !self.device.side_ctx().is_empty()
-            && record::forks(self.compiled, p.composition.bucket(), &p.key.islands);
+        let forks = !self.device.side_ctx().is_empty() && record::forks(self.compiled, &p.key);
         let (map, forked) = match &self.compiled.arena_forked {
             Some(forked) if forks => (forked, true),
             _ => (&self.compiled.arena, false),
@@ -1182,7 +1192,7 @@ impl FireCtx<'_> {
         );
         let walked = if records && crate::sizing::active() {
             let schedules = match forked {
-                Some(_) => record::walked_schedules(self.compiled, p.composition.bucket()),
+                Some(_) => record::walked_schedules(self.compiled, &p.key),
                 None => &[false],
             };
             schedules.iter().try_for_each(|&across| {
@@ -1218,9 +1228,7 @@ impl FireCtx<'_> {
                     stream: self.device.stream(),
                     // Side streams for the fires narrow enough to leave the
                     // card room for them (`compiler.dag_streams_until`).
-                    lanes: forked.filter(|_| {
-                        record::forks(self.compiled, p.composition.bucket(), &p.key.islands)
-                    }),
+                    lanes: forked.filter(|_| record::forks(self.compiled, &p.key)),
                     conditionals,
                     ceilings,
                     key: &p.key,

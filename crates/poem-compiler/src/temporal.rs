@@ -125,7 +125,8 @@ pub fn plan_with_order(
 
     // Side streams only up to `forked_until` rows: the arena in order for
     // every fire, and one under the streams' concurrency at those rows' budgets
-    // for the fires that fork.
+    // for the fires that fork. A fire holding voxel or patch rows never
+    // forks (`backend_cuda::record::forks`), so that arena lays neither ladder.
     let (arena, arena_forked) = if lanes.is_some() && streams.forked_until > 0 {
         let until = streams.forked_until;
         let serial = Concurrency::sequential(&regions, trace.nodes.len());
@@ -134,6 +135,8 @@ pub fn plan_with_order(
         narrow.tokens.max_tokens = narrow.tokens.max_tokens.min(until);
         narrow.tokens.max_lanes = narrow.tokens.max_lanes.min(until);
         narrow.tokens.buckets.retain(|&b| b <= until);
+        narrow.voxels = None;
+        narrow.patches = None;
         let forked = match carves {
             Some(carves) => carves.carve(trace, &narrow, &classes, &concurrency)?,
             None => arena::carve(trace, &narrow, &classes, &concurrency)?,

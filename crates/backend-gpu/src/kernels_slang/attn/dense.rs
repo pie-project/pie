@@ -133,6 +133,24 @@ pub struct CustomMask {
     pub indptr: Tensor,
 }
 
+/// What a scaled score adds: `table[head, kv - q]` (f32, `[q_heads, 2 *
+/// max_len - 1]`, each within its segment), times `gate[q row, head]` where
+/// one is stated.
+#[derive(Clone, Copy, Debug)]
+pub struct Bias {
+    pub table: Tensor,
+    pub max_len: u32,
+    pub gate: Option<Tensor>,
+}
+
+/// What a ragged attention reads besides its segments.
+#[derive(Clone, Copy, Debug)]
+pub enum RaggedMask {
+    Segments,
+    Custom(CustomMask),
+    Biased(Bias),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ragged(
     ctx: &Ctx<'_>,
@@ -144,7 +162,7 @@ pub fn ragged(
     head_dim: u32,
     kv_heads: u32,
     sm_scale: f32,
-    mask: Option<CustomMask>,
+    mask: RaggedMask,
     o: Tensor,
 ) -> Result<(), Error> {
     const OP: &str = "attn.ragged";
@@ -174,7 +192,7 @@ pub fn ragged(
         .checked_sub(1)
         .filter(|s| *s > 0)
         .ok_or_else(|| refuse(OP, format!("a CSR of {entries} entries names no segment")))?;
-    if let Some(mask) = mask
+    if let RaggedMask::Custom(mask) = mask
         && (mask.bits.dtype != Dtype::U8
             || mask.indptr.dtype != Dtype::I32
             || mask.indptr.rows * mask.indptr.width < segments + 1)
@@ -190,10 +208,26 @@ pub fn ragged(
             ),
         ));
     }
-    let custom = mask.is_some();
     let rows = nonzero(OP, "query rows", q.rows)?;
+    if let RaggedMask::Biased(bias) = mask {
+        let span = 2 * nonzero(OP, "the bias table's reach", bias.max_len)? - 1;
+        let each =
+            |t: Tensor, rows, width| t.dtype == Dtype::F32 && t.rows >= rows && t.width == width;
+        if !each(bias.table, q_heads, span) || bias.gate.is_some_and(|g| !each(g, rows, q_heads)) {
+            return Err(refuse(
+                OP,
+                format!(
+                    "a relative bias is {q_heads} f32 rows of {span}, and its gate {rows} of \
+                     {q_heads}; these are {:?} and {:?}",
+                    bias.table, bias.gate
+                ),
+            ));
+        }
+    }
+    let custom = matches!(mask, RaggedMask::Custom(_));
+    let biased = matches!(mask, RaggedMask::Biased(_));
     let (file, entry, grid) = match (q.dtype, head_dim) {
-        (Dtype::Bf16, 64 | 128) => (
+        (Dtype::Bf16, 64 | 128) if !biased => (
             DENSE_TILED,
             match (head_dim, custom) {
                 (64, false) => "attn_dense_tiled_ragged_bf16_d_64",
@@ -209,6 +243,16 @@ pub fn ragged(
         (dtype, _) => {
             let at = stamp_for(OP, head_dim)?;
             let entry = match (dtype, custom) {
+                (Dtype::Bf16, _) if biased => [
+                    "attn_dense_ragged_biased_bf16_d_64",
+                    "attn_dense_ragged_biased_bf16_d_128",
+                    "attn_dense_ragged_biased_bf16_d_256",
+                ][at],
+                (Dtype::F32, _) if biased => [
+                    "attn_dense_ragged_biased_f32_d_64",
+                    "attn_dense_ragged_biased_f32_d_128",
+                    "attn_dense_ragged_biased_f32_d_256",
+                ][at],
                 (Dtype::Bf16, false) => [
                     "attn_dense_ragged_bf16_d_64",
                     "attn_dense_ragged_bf16_d_128",
@@ -258,8 +302,13 @@ pub fn ragged(
             kv_indptr.arg()
         },
     ];
-    if let Some(mask) = mask {
-        args.extend([mask.bits.arg(), mask.indptr.arg()]);
+    match mask {
+        RaggedMask::Segments => {}
+        RaggedMask::Custom(mask) => args.extend([mask.bits.arg(), mask.indptr.arg()]),
+        RaggedMask::Biased(bias) => args.extend([
+            bias.table.arg(),
+            bias.gate.map_or_else(|| ctx.absent(), |g| Ok(g.arg()))?,
+        ]),
     }
     args.extend([
         stated(OP, segments)?.arg(),
@@ -272,6 +321,10 @@ pub fn ragged(
     if file == DENSE {
         // (the query CSR counts `q`'s rows: the ragged binds them whole)
         args.push(0u32.arg());
+    }
+    if let RaggedMask::Biased(bias) = mask {
+        args.push(stated(OP, bias.max_len)?.arg());
+        args.push(u32::from(bias.gate.is_some()).arg());
     }
     ctx.fire(Fire::at(file, entry).apply(grid), &args)
 }

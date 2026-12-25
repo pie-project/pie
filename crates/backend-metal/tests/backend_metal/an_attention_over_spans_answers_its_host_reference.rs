@@ -84,6 +84,8 @@ fn an_attention_over_spans_answers_its_host_reference() {
     for (at, (dim, heads, kv_heads, mask)) in [
         (128usize, 6usize, 6usize, "none"),
         (64, 4, 2, "bias"),
+        (64, 4, 2, "gated"),
+        (40, 3, 3, "gated"),
         (40, 8, 8, "none"),
         (40, 2, 2, "custom"),
         (80, 3, 3, "none"),
@@ -100,6 +102,7 @@ fn an_attention_over_spans_answers_its_host_reference() {
         let scale = 1.0 / (dim as f32).sqrt();
         let span = 2 * REACH - 1;
         let bias = vals(heads * span, 13);
+        let gate = vals(rows * heads, 17);
         let mut starts = vec![0i32];
         for s in 0..4 {
             let cells = (q_at[s + 1] - q_at[s]) * (k_at[s + 1] - k_at[s]);
@@ -131,6 +134,10 @@ fn an_attention_over_spans_answers_its_host_reference() {
                             let reach = (key - from + REACH - 1).saturating_sub(qi).min(span - 1);
                             Some(bias[head * span + reach])
                         }
+                        "gated" => {
+                            let reach = (key - from + REACH - 1).saturating_sub(qi).min(span - 1);
+                            Some(bias[head * span + reach] * gate[row * heads + head])
+                        }
                         "custom" => {
                             let cell = qi * (to - from) + key - from;
                             let byte = bits[starts[s] as usize + cell / 8];
@@ -141,14 +148,20 @@ fn an_attention_over_spans_answers_its_host_reference() {
                 ));
             }
         }
-        let floats: Vec<u8> = bias.iter().flat_map(|n| n.to_le_bytes()).collect();
+        let floats = |v: &[f32]| v.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
         let (qb, kb, vb) = (upload(&bytes(&q)), upload(&bytes(&k)), upload(&bytes(&v)));
         let (qi, ki) = (upload(&words(&q_at)), upload(&words(&k_at)));
-        let (tb, bb, sb) = (upload(&floats), upload(&bits), upload(&words(&starts)));
+        let (tb, bb, sb) = (
+            upload(&floats(&bias)),
+            upload(&bits),
+            upload(&words(&starts)),
+        );
+        let gb = upload(&floats(&gate));
         let mask = match mask {
-            "bias" => ragged::RaggedMask::RelativeBias {
+            "bias" | "gated" => ragged::RaggedMask::RelativeBias {
                 table: tensor(&tb, heads, span, Dtype::F32),
                 max_len: REACH as u32,
+                gate: (mask == "gated").then(|| tensor(&gb, rows, heads, Dtype::F32)),
             },
             "custom" => ragged::RaggedMask::Custom {
                 bits: tensor(&bb, 1, bits.len(), Dtype::U8),

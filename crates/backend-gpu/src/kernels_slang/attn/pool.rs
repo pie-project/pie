@@ -92,6 +92,8 @@ pub fn boundary_decode(
             request_of_token.arg(),
             n.arg(),
             ratio.arg(),
+            // Its own cut of every row-shaped value: row 0 of each.
+            0u32.arg(),
         ],
     )
 }
@@ -123,6 +125,8 @@ pub fn boundary_prefill(
             request_of_token.arg(),
             n.arg(),
             ratio.arg(),
+            // Its own cut of every row-shaped value: row 0 of each.
+            0u32.arg(),
         ],
     )
 }

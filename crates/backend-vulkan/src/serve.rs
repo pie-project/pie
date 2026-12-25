@@ -50,6 +50,9 @@ pub struct Shelf {
     /// lay-only pass's fill is a fill of; `None` where two families pick
     /// alike, which no pass then fills.
     by_picks: std::collections::HashMap<u64, Option<crate::record::Key>>,
+    /// The kernels of each walked family on its arm and rung, without the
+    /// scalars they push ([`crate::device::Frame::pick_kernel`]).
+    by_kernels: std::collections::HashSet<u64>,
 
     /// A fill a lay-only pass laid, which the fire's own fill walk is held
     /// to (`DeviceBoot::verify_fills`).
@@ -84,8 +87,10 @@ fn picked(arm: usize, rung: usize, picks: u64) -> u64 {
     h.finish()
 }
 
-/// Notes `family` as the one walked fires picking `picks` fill.
-fn note_picks(shell: &mut Shell<Api>, picks: u64, family: crate::record::Key) {
+/// Notes `family` as the one walked fires picking `picks` fill, its
+/// kernels `kernels`.
+fn note_picks(shell: &mut Shell<Api>, picks: u64, kernels: u64, family: crate::record::Key) {
+    shell.shelf.by_kernels.insert(kernels);
     shell
         .shelf
         .by_picks
@@ -548,6 +553,7 @@ impl Serve for Api {
             verified: Verified::default(),
             image_bytes: (0, 0),
             by_picks: std::collections::HashMap::new(),
+            by_kernels: std::collections::HashSet::new(),
             pending_check: None,
         })
     }
@@ -585,6 +591,12 @@ impl Serve for Api {
                 lay_ms = shell.lay_walk_ns / 1_000_000,
                 image_bytes = ?shell.shelf.image_bytes,
                 "vulkan arm walk: fills laid from the first arm's"
+            );
+        }
+        if shell.eager_unlaid {
+            tracing::info!(
+                "stated eager at load: a prompt of a row count the arm walk recorded no body \
+                 of, since kernels of this load push their row count (walked, never recorded)"
             );
         }
         shell.shelf.derived = None;
@@ -868,6 +880,14 @@ impl Serve for Api {
         }
         let picks = picked(prepared.arm, prepared.rung, fill.picks);
         let Some(Some(family)) = shell.shelf.by_picks.get(&picks).copied() else {
+            // The kernels of a walked family that push other scalars here (a
+            // row count): no recording serves this composition, nor a fire of
+            // a row count the walk records no family of. The load states such
+            // fires eager ([`Shell::eager_unlaid`]).
+            let kernels = picked(prepared.arm, prepared.rung, fill.kernels);
+            if shell.arming && shell.shelf.by_kernels.contains(&kernels) {
+                shell.eager_unlaid = true;
+            }
             return Ok(false);
         };
         let Some(held) = shell.shelf.recorder.family(family) else {
@@ -942,6 +962,7 @@ impl Serve for Api {
             note_picks(
                 shell,
                 picked(prepared.arm, prepared.rung, fill.picks),
+                picked(prepared.arm, prepared.rung, fill.kernels),
                 family,
             );
         }
@@ -1066,6 +1087,7 @@ impl Serve for Api {
                 // not repeat, so such a fire is not kept.
                 let image = std::sync::Arc::new(kept.image().sealed());
                 let picks = picked(prepared.arm, prepared.rung, kept.picks());
+                let kernels = picked(prepared.arm, prepared.rung, kept.kernels());
                 if kept.cuts() != cuts.len() {
                     kept.stage(&image)?;
                     return kept.replay(Some(on_done));
@@ -1169,7 +1191,7 @@ impl Serve for Api {
                 };
                 let room_pasts = std::sync::Arc::new(room_pasts);
                 if uncut && !alone {
-                    note_picks(shell, picks, family);
+                    note_picks(shell, picks, kernels, family);
                     note_fill(
                         shell,
                         prepared.arm,

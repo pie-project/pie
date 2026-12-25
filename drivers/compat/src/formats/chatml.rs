@@ -92,12 +92,13 @@ pub struct Variant {
     /// instruction, and an empty system message writes no turn (Qwen3.8).
     pub reasoning_effort: bool,
     /// A thinking request's cue ends inside an open `<think>\n`; without it
-    /// (Qwen3-Next) the model opens its own block.
+    /// (Qwen 3) the model opens its own block.
     pub think_cue: bool,
     /// A request that says neither thinks (not Qwen 3.5's smallest, which
     /// think only where asked to).
     pub think_default: bool,
-    /// The template refuses a request that asks not to think (Qwen3.8 Max).
+    /// The model thinks whatever a request asks, and one that asks not to is
+    /// refused (Qwen3.8 Max, Qwen 3's Thinkings).
     pub always_thinks: bool,
     /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
     /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
@@ -143,7 +144,14 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen3", || Variant {
         trims: false,
-        ..qwen3_next()
+        ..qwen3()
+    }),
+    // Qwen 3's 2507 Thinkings and Qwen3-Next's: the block is always open.
+    ("qwen3_thinking", || Variant {
+        think_cue: true,
+        always_thinks: true,
+        trims: false,
+        ..qwen3()
     }),
     ("qwen3_instruct", qwen3_instruct),
     ("qwen3_coder", || Variant {
@@ -156,7 +164,6 @@ const FORMATS: &[Named] = &[
         vision: Some(Vision::qwen()),
         ..qwen3_instruct()
     }),
-    ("qwen3_next", qwen3_next),
     // Qwen 3.6's too.
     ("qwen35", || Variant {
         vision: Some(Vision::qwen()),
@@ -212,7 +219,7 @@ fn qwen38() -> Variant {
     }
 }
 
-fn qwen3_next() -> Variant {
+fn qwen3() -> Variant {
     Variant {
         tools: ToolSyntax::Json,
         think_cue: false,
@@ -220,12 +227,12 @@ fn qwen3_next() -> Variant {
     }
 }
 
-/// Qwen 3's 2507 Instructs.
+/// Qwen 3's 2507 Instructs, and Qwen3-Next's.
 fn qwen3_instruct() -> Variant {
     Variant {
         thinks: false,
         trims: false,
-        ..qwen3_next()
+        ..qwen3()
     }
 }
 

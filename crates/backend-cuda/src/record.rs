@@ -240,11 +240,18 @@ pub fn widen(compiled: &CompiledModel, admits: &[Admit]) -> Vec<Admit> {
 }
 
 /// Whether a fire of `bucket` rows runs its side streams: one wider than
-/// `compiler.dag_streams_until`, or with an island inside a fork group, runs
-/// in order on the main stream, so a graph holds all but its islands.
-fn forks_by(compiled: &CompiledModel, bucket: u32, island: impl Fn(usize) -> bool) -> bool {
+/// `compiler.dag_streams_until`, one holding voxel or patch rows (`media`:
+/// the side streams' arena is carved with neither ladder, `temporal::plan`), or one
+/// with an island inside a fork group, runs in order on the main stream, so
+/// a graph holds all but its islands.
+fn forks_by(
+    compiled: &CompiledModel,
+    bucket: u32,
+    media: bool,
+    island: impl Fn(usize) -> bool,
+) -> bool {
     let until = compiled.streams.forked_until;
-    if until != 0 && bucket > until {
+    if media || until != 0 && bucket > until {
         return false;
     }
     let n = compiled.template().len();
@@ -255,7 +262,7 @@ fn forks_by(compiled: &CompiledModel, bucket: u32, island: impl Fn(usize) -> boo
     !(0..n).any(|at| island(at) && (open[at] || open.get(at + 1) == Some(&true)))
 }
 
-/// The schedules a size-only walk of a `bucket`-row composition walks, in
+/// The schedules a size-only walk of a fire of `key` walks, in
 /// order (`true`: across the side streams). A fire forks by [`forks`], on
 /// its islands as well as its bucket, and a fire of the bucket may hold
 /// other islands than the walk's composition: one lane where the walk lays
@@ -264,27 +271,30 @@ fn forks_by(compiled: &CompiledModel, bucket: u32, island: impl Fn(usize) -> boo
 /// bucket forks onto a side stream, the walk walks both schedules, so each
 /// stream's slabs are asked for at the rows a fire takes them at.
 #[must_use]
-pub fn walked_schedules(compiled: &CompiledModel, bucket: u32) -> &'static [bool] {
+pub fn walked_schedules(compiled: &CompiledModel, key: &BodyKey) -> &'static [bool] {
     let sided = compiled.template().iter().any(|region| region.stream != 0);
-    if sided && forks_by(compiled, bucket, |_| false) {
+    if sided && forks_by(compiled, key.bucket, key.media, |_| false) {
         &[false, true]
     } else {
         &[false]
     }
 }
 
-/// [`forks_by`] for a fire whose islands are [`BodyKey::islands`] bits.
+/// [`forks_by`] for a fire of `key`: its bucket, whether it holds voxel
+/// or patch rows, its islands' bits.
 #[must_use]
-pub fn forks(compiled: &CompiledModel, bucket: u32, islands: &[u8]) -> bool {
-    forks_by(compiled, bucket, |at| {
-        islands
+pub fn forks(compiled: &CompiledModel, key: &BodyKey) -> bool {
+    forks_by(compiled, key.bucket, key.media, |at| {
+        key.islands
             .get(at / 8)
             .is_some_and(|bits| bits >> (at % 8) & 1 == 1)
     })
 }
 
-fn fork_open(compiled: &CompiledModel, bucket: u32, table: &[Admit]) -> Vec<bool> {
-    if !forks_by(compiled, bucket, |at| table.get(at) == Some(&Admit::Island)) {
+fn fork_open(compiled: &CompiledModel, bucket: u32, media: bool, table: &[Admit]) -> Vec<bool> {
+    if !forks_by(compiled, bucket, media, |at| {
+        table.get(at) == Some(&Admit::Island)
+    }) {
         return vec![false; compiled.template().len()];
     }
     fork_groups(compiled)
@@ -360,6 +370,7 @@ pub fn cuts(
     compiled: &CompiledModel,
     admits: &[Admit],
     bucket: u32,
+    media: bool,
 ) -> core::result::Result<Vec<Stretch>, Uncut> {
     let template = compiled.template();
     let table = widen(compiled, admits);
@@ -391,7 +402,7 @@ pub fn cuts(
         }
     }
 
-    let open_fork = fork_open(compiled, bucket, &table);
+    let open_fork = fork_open(compiled, bucket, media, &table);
     let mut cuts: Vec<Stretch> = Vec::new();
     for (index, region) in template.iter().enumerate() {
         let at = index as u32;
@@ -479,7 +490,7 @@ impl RsBody {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct BodyKey {
     pub bucket: u32,
     pub classes: Ladder,
@@ -493,6 +504,9 @@ pub struct BodyKey {
     /// mask, a group's too, is no part of the key: it is data each fire
     /// stages and one body reads.)
     pub rs: RsBody,
+    /// Whether the fire holds voxel or patch rows: such a fire never forks
+    /// onto the side streams ([`forks`]), so its body is recorded in order.
+    pub media: bool,
 }
 
 impl BodyKey {
@@ -511,14 +525,16 @@ impl BodyKey {
             patch: patch.map(|(classes, bucket)| AxisKey::of(classes, bucket)),
             islands: Box::default(),
             rs: RsBody::Folds,
+            media: false,
         }
     }
 
     /// The key a fire of `composition` records and replays under: its
     /// token axis's classes and bucket (and its patch axis's, where the
     /// load is towered) under the lane ceiling, its lanes' treatment of
-    /// their recurrent rows. Prepare derives it once (`serve::prepare`) and
-    /// hands it down; the body map and arming read that one.
+    /// their recurrent rows, whether it holds voxel or patch rows. Prepare
+    /// derives it once (`serve::prepare`) and hands it down; the body map
+    /// and arming read that one.
     #[must_use]
     pub fn for_fire(
         composition: &poem_exec::fire::Composition,
@@ -539,6 +555,15 @@ impl BodyKey {
             towered.then_some((&patches.classes, patches.bucket)),
         )
         .with_rs(rs)
+        .with_media(composition.voxel_rows() > 0 || composition.patch_rows() > 0)
+    }
+
+    /// The same key, for a fire that holds voxel or patch rows or holds
+    /// neither.
+    #[must_use]
+    pub fn with_media(mut self, media: bool) -> BodyKey {
+        self.media = media;
+        self
     }
 
     /// The same key, for a fire whose lanes treat their recurrent rows so.
@@ -664,6 +689,9 @@ impl core::fmt::Display for BodyKey {
             for byte in self.islands.iter().rev() {
                 write!(f, "{byte:02x}")?;
             }
+        }
+        if self.media {
+            f.write_str("~m")?;
         }
         match self.rs {
             RsBody::Folds => {}
@@ -1114,7 +1142,12 @@ impl Bodies {
         if replays && let Some(body) = self.map.bodies.get_mut(&key) {
             debug_assert!(
                 {
-                    let asked = cuts(at.compiled, at.ceilings.admits, at.descriptor.bucket);
+                    let asked = cuts(
+                        at.compiled,
+                        at.ceilings.admits,
+                        at.descriptor.bucket,
+                        at.key.media,
+                    );
                     let asked = asked.as_deref().unwrap_or(&[]);
                     let mut at_cut = asked.iter();
                     body.script
@@ -1256,7 +1289,12 @@ impl Bodies {
             return Ok(());
         }
 
-        let Ok(script) = cuts(at.compiled, at.ceilings.admits, at.descriptor.bucket) else {
+        let Ok(script) = cuts(
+            at.compiled,
+            at.ceilings.admits,
+            at.descriptor.bucket,
+            at.key.media,
+        ) else {
             return Ok(());
         };
         // An arming expert-parallel group captures and instantiates its
@@ -1980,8 +2018,117 @@ mod tests {
             patch: None,
             islands: Box::default(),
             rs: RsBody::Folds,
+            media: false,
         };
         assert_eq!(armed, fired, "the armed key must be the fired key");
+    }
+
+    /// A fire holding voxel rows runs in order on the main stream, however
+    /// few its tokens, and the side streams' arena is carved with no voxel
+    /// ladder: a fire of the widest clip finds its rows in the arena in order.
+    #[test]
+    fn a_fire_of_few_tokens_and_the_widest_clip_never_takes_the_forked_arena() {
+        let source = poem_compiler::testing::sized_source("hunyuan_video.poem")
+            .expect("the miniature's sizes");
+        let trace = poem_compiler::catalog::open_spelled(&source, "hunyuan_video(size=mini)")
+            .unwrap_or_else(|why| panic!("{}", why.0))
+            .trace(
+                "hunyuan_video_mini",
+                poem::Platform::Cuda,
+                &poem::star::Knobs::default(),
+            )
+            .unwrap_or_else(|why| panic!("{why:#}"));
+        let profile = poem_compiler::DeviceProfile {
+            dag_streams: true,
+            dag_streams_until: 64,
+            ..poem_compiler::DeviceProfile::default()
+        };
+        let plan = |clip: u32| {
+            let ladder = poem_compiler::VoxelLadder::of(&trace, Some(clip), None, LANES)
+                .expect("the program reads voxels");
+            let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(LANES, 2048))
+                .with_voxels(ladder);
+            poem_compiler::compile_axes(&trace, &budgets, &profile).expect("the plan bakes")
+        };
+        let (narrow, widest) = (plan(4096), plan(1 << 20));
+        let forked = |plan: &CompiledModel| {
+            plan.arena_forked
+                .as_ref()
+                .expect("the plan carves for the side streams")
+                .bytes
+        };
+        assert_eq!(
+            forked(&narrow),
+            forked(&widest),
+            "the side streams' arena lays no voxel row, whatever clip the load seats"
+        );
+        assert!(widest.arena.bytes > narrow.arena.bytes);
+
+        let text = BodyKey {
+            bucket: 8,
+            ..BodyKey::default()
+        };
+        assert!(
+            forks(&widest, &text),
+            "a fire of 8 tokens and no voxel forks"
+        );
+        let clip = text.clone().with_media(true);
+        assert!(
+            !forks(&widest, &clip),
+            "a fire of 8 tokens and the widest clip runs in order"
+        );
+        assert_eq!(
+            walked_schedules(&widest, &clip),
+            &[false],
+            "its walk lays the main stream alone"
+        );
+        assert_ne!(
+            clip.to_string(),
+            text.to_string(),
+            "its body is keyed apart"
+        );
+    }
+
+    /// A fire holding voxel or patch rows runs in order, so its body is cut
+    /// as one that runs in order: no fork group bars a cut of it, at a bucket
+    /// where a fire of text alone forks and takes no cut inside one.
+    #[test]
+    fn a_fire_of_pictures_is_cut_as_one_in_order() {
+        let source = poem_compiler::testing::sized_source("hunyuan_video.poem")
+            .expect("the miniature's sizes");
+        let trace = poem_compiler::catalog::open_spelled(&source, "hunyuan_video(size=mini)")
+            .unwrap_or_else(|why| panic!("{}", why.0))
+            .trace(
+                "hunyuan_video_mini",
+                poem::Platform::Cuda,
+                &poem::star::Knobs::default(),
+            )
+            .unwrap_or_else(|why| panic!("{why:#}"));
+        let profile = poem_compiler::DeviceProfile {
+            dag_streams: true,
+            dag_streams_until: 64,
+            ..poem_compiler::DeviceProfile::default()
+        };
+        let ladder = poem_compiler::VoxelLadder::of(&trace, Some(4096), None, LANES)
+            .expect("the program reads voxels");
+        let budgets =
+            poem_compiler::Budgets::of(poem_compiler::Budget::new(LANES, 2048)).with_voxels(ladder);
+        let sided =
+            poem_compiler::compile_axes(&trace, &budgets, &profile).expect("the plan bakes");
+        let table = vec![Admit::Captured; sided.template().len()];
+        assert!(
+            fork_open(&sided, 64, false, &table).contains(&true),
+            "a fire of text alone forks at 64 rows: its fork groups hold no cut"
+        );
+        assert!(
+            !fork_open(&sided, 64, true, &table).contains(&true),
+            "a fire of pictures runs in order: no fork group bars a cut of it"
+        );
+        assert_eq!(
+            cuts(&sided, &table, 64, true),
+            cuts(&sided, &table, 64 + 1, false),
+            "a fire of pictures is cut as a fire past the side streams' rows"
+        );
     }
 
     fn rung(bucket: u32) -> BodyKey {
@@ -1991,6 +2138,7 @@ mod tests {
             patch: None,
             islands: Box::default(),
             rs: RsBody::Folds,
+            media: false,
         }
     }
 

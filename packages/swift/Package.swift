@@ -25,6 +25,10 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("Security"),
                 .linkedFramework("IOKit"),
+                // The host's H.264 encoder, which macOS alone has.
+                .linkedFramework("CoreMedia", .when(platforms: [.macOS])),
+                .linkedFramework("CoreVideo", .when(platforms: [.macOS])),
+                .linkedFramework("VideoToolbox", .when(platforms: [.macOS])),
                 .linkedLibrary("iconv"),
             ]
         ),

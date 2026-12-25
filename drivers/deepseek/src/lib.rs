@@ -22,7 +22,7 @@ async fn serve(
     req: inferlet::Request,
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
-    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load).await?;
     let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
@@ -116,6 +116,7 @@ impl Model {
                 images: Vec::new(),
                 at: Vec::new(),
                 ends: prompt.ends,
+                clips: Vec::new(),
                 prefix: prompt.prefix,
             },
             guide: matcher,

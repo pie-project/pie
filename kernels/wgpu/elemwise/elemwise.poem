@@ -9,7 +9,6 @@ load(
     "clamp",
     "clamp_learned",
     "gate_sigmoid_mul",
-    "gate_sigmoid_mul_heads",
     "gated_residual_add",
     "modulate",
     "ple_gate",
@@ -164,12 +163,6 @@ def _pat_gate_sigmoid_plain(p):
     x = p.rows("x", W)
     gate = p.rows("gate", W)
     p.export("y", gate_sigmoid_mul(x, gate))
-
-def _pat_gate_sigmoid_heads(p):
-    p.free("value")
-    x = p.rows("x", 4 * W)
-    gate = p.rows("gate", W)
-    p.export("y", gate_sigmoid_mul_heads(x, gate, 4, 1.0))
 
 def _pat_modulate(form, slices, by_lane):
     def trace(p):
@@ -454,7 +447,7 @@ pattern_def(
 
 pattern_def(
     symbol = "fused.gate_sigmoid_mul",
-    patterns = [_pat_gate_sigmoid_plain, _pat_gate_sigmoid_heads],
+    patterns = [_pat_gate_sigmoid_plain],
     ins = ["x", "gate"],
     outs = ["y"],
     attrs = ["per_head", "scale"],

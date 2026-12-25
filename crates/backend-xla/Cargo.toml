@@ -37,6 +37,8 @@ serde_json = "1"
 zstd = "0.14"
 
 [dev-dependencies]
+# Readout programs run against the host's forward.
+backend-cpu = { path = "../backend-cpu" }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import", "testkit"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }

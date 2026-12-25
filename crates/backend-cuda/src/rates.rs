@@ -181,6 +181,7 @@ fn ensure_by(
                 rates: keys.stamp(measure(&measure_chip)?),
                 unsettled: false,
                 throttled: None,
+                contended: None,
             })
         },
     )

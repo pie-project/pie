@@ -237,11 +237,15 @@ SIZES["27b_loyal"] = amended(SIZES["27b_2p5"], signs_after = True, plain_ends = 
 # among the chat formats; the model publishes it in its meta.
 FORMATS = {"27b_2p5": "qwen38"}
 
+# What each release samples by where a request says nothing, of the sizes
+# whose release says (its card, for its thinking mode).
+SAMPLING = {"27b_2p5": {"top_p": 0.95, "top_k": 20}}
+
 def config(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """The dimensions `model` is built of, of its arguments: what its
     importer reads a release by (`config(**m.args)`), each field of the size
     stated over by an argument of its name (`hidden = 256`)."""
-    return sized("Ternary-Bonsai", SIZES, size, layers = layers, overrides = overrides, format = FORMATS.get(size))
+    return sized("Ternary-Bonsai", SIZES, size, layers = layers, overrides = overrides, sampling = SAMPLING.get(size), format = FORMATS.get(size))
 
 def model(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """Ternary-Bonsai of the size `size` names (`SIZES`), `layers` deep where
