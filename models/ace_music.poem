@@ -145,7 +145,8 @@ def composer(c):
             y = causal(s.layers[l], c, y, arm, keeps)
         # A lane's last row, a lane axis of its own: over the rows a fire
         # reads out, this table's width would bound the denoiser's frames.
-        x = ops.gather.segment_pool(s.final_norm(y), arm.lane_indptr(), "last").cast(dtype.bf16)
+        rows = ops.gather.pack_rows(s.final_norm(y), arm.row_permutation())
+        x = ops.gather.segment_pool(rows, arm.lane_indptr(), "last").cast(dtype.bf16)
         output("logits", ops.linear.lm_head(x, s.embed))
 
     return module(s, forward)
