@@ -465,16 +465,15 @@ pub fn resolve_extents(requested: &[i64], total: i64) -> Result<Vec<i64>, Error>
 impl Expr {
     /// Whether this reads its source's bytes as they are stored: a plane, or
     /// a run of one (a slice, a rank's share, an expert's slots), never a
-    /// re-encoding, a repack or a value the contract derives. A load maps
-    /// such a tensor out of the file; every other one lands through the
-    /// contract.
+    /// re-encoding, a repack, its rows gathered in another order or a value
+    /// the contract derives. A load maps such a tensor out of the file; every
+    /// other one lands through the contract.
     #[must_use]
     pub fn reads_as_stored(&self) -> bool {
         match self {
             Expr::Src(_) | Expr::SrcIndexed(_) => true,
             Expr::Slice { src, .. }
             | Expr::Stride { src, .. }
-            | Expr::Gather { src, .. }
             | Expr::Shard { src, .. }
             | Expr::Experts { src, .. }
             | Expr::Select { src, .. } => src.reads_as_stored(),
@@ -956,6 +955,7 @@ mod as_stored_tests {
                 tensor("renamed", Expr::src("stored")),
                 tensor("share", Expr::src("share").shard(0)),
                 tensor("cast", Expr::src("cast").transmute(to)),
+                tensor("turned", Expr::src("turned").gather(0, vec![0, 2, 1, 3])),
             ],
             ..ModelContract::default()
         };
@@ -967,5 +967,6 @@ mod as_stored_tests {
         assert!(contract.reads_as_stored("share"));
         assert!(contract.reads_as_stored("undeclared"));
         assert!(!contract.reads_as_stored("cast"));
+        assert!(!contract.reads_as_stored("turned"));
     }
 }
