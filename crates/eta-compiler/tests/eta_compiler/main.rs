@@ -3,6 +3,7 @@
 #[path = "common/msl_corpus.rs"]
 mod msl_corpus;
 
+mod a_lanes_own_rows_keep_their_count;
 mod a_whole_read_is_one_view_of_its_region;
 mod an_integer_scatter_add_runs_on_every_thread;
 mod extern_direction;
