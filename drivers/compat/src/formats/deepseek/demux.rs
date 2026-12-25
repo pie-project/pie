@@ -30,7 +30,8 @@ pub struct Demux {
 
 impl Demux {
     /// `think` is the block's opening tokens and its closing one, none where
-    /// the tokenizer has none; `inside` whether the cue opened one; `tools`
+    /// the tokenizer has none: a block the model opens itself (R1 past a
+    /// tool's result, whose cue writes none) opens on the first alone; `inside` whether the cue opened one; `tools`
     /// whether the request's tools can be called, and `calls` whether the
     /// model calls any (where it does not, no call is read, but the content
     /// is held back as the host's demux held it).
@@ -46,7 +47,7 @@ impl Demux {
         // With no tokens to open a block, none is ever closed either.
         let think = think.unwrap_or_default();
         let protocol = Protocol {
-            think_open: think.0,
+            think_open: think.0.into_iter().take(1).collect(),
             think_close: think.1,
             starts_inside: inside,
             call_open: TOOL_CALL_BEGIN.into(),
@@ -120,5 +121,38 @@ impl crate::turn::Read for Demux {
 
     fn tool_calls(&mut self, _sent: Vec<ToolCall>) -> Vec<ToolCall> {
         std::mem::take(&mut self.tool_calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the cue left no block open, the model's own `<think>` is no part
+    /// of its answer.
+    #[test]
+    fn a_block_the_model_opens_itself_is_all_reasoning() {
+        let text = || {
+            Text::new(|token| match token {
+                1 => b"<think>".to_vec(),
+                2 => b"</think>".to_vec(),
+                byte => vec![u8::try_from(byte).unwrap()],
+            })
+        };
+        let open = vec![1, u32::from(b'\n')];
+        let mut demux = Demux::new(text, Some((open, 2)), false, String::new(), 0, true, true);
+        let bytes = |text: &'static str| text.bytes().map(u32::from);
+        let answer = (std::iter::once(1).chain(bytes("\nhm\n")))
+            .chain([2])
+            .chain(bytes("\n\nYes"));
+        let mut events: Vec<Event> = answer.flat_map(|token| demux.feed(token)).collect();
+        events.extend(demux.finish());
+        let content: String = (events.iter())
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!((&*demux.reasoning_text, &*content), ("hm", "Yes"));
     }
 }
