@@ -55,6 +55,99 @@ pub fn upsample_nearest(
     Ok(rows)
 }
 
+/// Each frame's plane resampled bilinearly onto its output box, torch's
+/// `interpolate`: along an axis of `n_in` voxels, output `o` of `n_out` reads
+/// at `(o + 1/2) n_in / n_out - 1/2` (0 at least), or, the corners aligned,
+/// at `o (n_in - 1) / (n_out - 1)`. kernels-cuda
+/// `conv::resample::resize_bilinear`.
+pub fn resize_bilinear(
+    f: &mut Func,
+    x: Operand,
+    grid: Operand,
+    align_corners: bool,
+    y: Landing,
+    y_grid: Operand,
+    bases: [u32; 2],
+) -> Result<Val, Error> {
+    let grid = rebased(f, grid, bases[0])?;
+    let y_grid = rebased(f, y_grid, bases[1])?;
+    const OP: &str = "conv.resize_bilinear";
+    movable(OP, x, y)?;
+    lane_pair(OP, grid, y_grid)?;
+    if y.width != x.width {
+        return Err(refuse(OP, "a resize keeps the channel width"));
+    }
+    let ib = boxes(f, grid.val)?;
+    let o = place(f, y_grid.val, i64::from(y.rows))?;
+    let i = ib.at(f, o.lane)?;
+    // A frame the input lacks, or an empty plane, is read as zeros.
+    let plane = i.plane(f)?;
+    let held = cmp_k(f, Cmp::Gt, plane, 0)?;
+    let framed = f.compare(Cmp::Lt, o.v.t, i.t)?;
+    let valid = f.and(o.valid, held)?;
+    let valid = f.and(valid, framed)?;
+    let i = unit_where_invalid(f, i, valid)?;
+    let (h0, h1, a) = bilinear_taps(f, i.h, o.b.h, o.v.h, align_corners)?;
+    let (w0, w1, b) = bilinear_taps(f, i.w, o.b.w, o.v.w, align_corners)?;
+    let dims = [i64::from(y.rows), i64::from(y.width)];
+    let b = spread(f, b, &dims, &[0])?;
+    let a = spread(f, a, &dims, &[0])?;
+    let row = |f: &mut Func, h: Val| -> Result<Val, Error> {
+        let at = |f: &mut Func, w: Val| -> Result<Val, Error> {
+            let src = ravel(f, &i, o.v.t, h, w)?;
+            let v = take_rows_or_zero(f, x.val, src, valid)?;
+            Ok(f.convert(v, Elem::F32))
+        };
+        let (near, far) = (at(f, w0)?, at(f, w1)?);
+        lerp(f, near, far, b)
+    };
+    let (top, bottom) = (row(f, h0)?, row(f, h1)?);
+    lerp(f, top, bottom, a)
+}
+
+/// `near + (far - near) * by`.
+fn lerp(f: &mut Func, near: Val, far: Val, by: Val) -> Result<Val, Error> {
+    let step = f.sub(far, near)?;
+    let step = f.mul(step, by)?;
+    Ok(f.add(near, step)?)
+}
+
+/// The two voxels output `o` of `n_out` reads along an axis of `n_in`, and
+/// the far one's weight.
+fn bilinear_taps(
+    f: &mut Func,
+    n_in: Val,
+    n_out: Val,
+    o: Val,
+    align_corners: bool,
+) -> Result<(Val, Val, Val), Error> {
+    let last = add_k(f, n_in, -1)?;
+    let src = if align_corners {
+        let over = add_k(f, n_out, -1)?;
+        let one = k(f, over, 1);
+        let over = f.max(over, one)?;
+        let [o, last, over] = [o, last, over].map(|v| f.convert(v, Elem::F32));
+        let src = f.mul(o, last)?;
+        f.div(src, over)?
+    } else {
+        let [o, n_in, n_out] = [o, n_in, n_out].map(|v| f.convert(v, Elem::F32));
+        let half = f.like_f(o, 0.5);
+        let src = f.add(o, half)?;
+        let src = f.mul(src, n_in)?;
+        let src = f.div(src, n_out)?;
+        let src = f.sub(src, half)?;
+        let zero = f.like_f(src, 0.0);
+        f.max(src, zero)?
+    };
+    let lo = f.convert(src, Elem::I32);
+    let lo = f.min(lo, last)?;
+    let hi = add_k(f, lo, 1)?;
+    let hi = f.min(hi, last)?;
+    let at = f.convert(lo, Elem::F32);
+    let by = f.sub(src, at)?;
+    Ok((lo, hi, by))
+}
+
 /// Per-row source coordinates for the shuffles, `[rows]`.
 struct Mapped {
     o: Placed,

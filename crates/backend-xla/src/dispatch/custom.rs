@@ -1373,8 +1373,27 @@ impl Run<'_> {
                 let v = conv::rule::cells(l.f(), tgrid_v, positions_v, *axis, o_y.landing(), base)?;
                 l.land(o_y, v)
             }),
-            Conv::ResizeBilinear { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
-                op: "conv.resize_bilinear",
+            Conv::ResizeBilinear {
+                x,
+                grid,
+                align_corners,
+                y_grid,
+                y,
+            } => crate::lower::lower(self.ctx(), |l| {
+                let y_grid_v = l.read(self.tensor(*y_grid))?;
+                let grid_v = l.read(self.tensor(*grid))?;
+                let x_v = l.read(self.tensor(*x))?;
+                let o_y = self.tensor(*y);
+                let v = conv::resample::resize_bilinear(
+                    l.f(),
+                    x_v,
+                    grid_v,
+                    *align_corners,
+                    o_y.landing(),
+                    y_grid_v,
+                    [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)],
+                )?;
+                l.land(o_y, v)
             }),
             Conv::MaxDown { .. } => Err(crate::lower::stablehlo::Error::Unsupported {
                 op: "conv.max_down",

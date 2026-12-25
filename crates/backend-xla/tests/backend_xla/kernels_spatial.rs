@@ -506,3 +506,72 @@ fn a_channel_attends_its_group_within_its_clip() {
         assert_close(&b.read_f32(o), &want, 1e-3, 8e-3);
     }
 }
+
+/// Planes resized to a larger and a smaller extent, and one row to one, the
+/// corners aligned and not: the host's bilinear answer, a row of no clip zero.
+#[test]
+fn a_plane_resized_answers_the_host_s_bilinear() {
+    let clips: Vec<Clip> = vec![[2, 4, 5, 3], [1, 6, 3, 43], [1, 3, 1, 61]];
+    let sized: Vec<Clip> = vec![[2, 7, 3, 0], [1, 1, 8, 42], [1, 5, 2, 50]];
+    let (rows, y_rows, c) = (66usize, 63usize, 6usize);
+    let x = data(rows * c, 21);
+    let mut b = Bench::new();
+    let xt = b.bf16(rows as u32, c as u32, &x);
+    let (gt, yt) = (b.i32(3, 4, &flat(&clips)), b.i32(3, 4, &flat(&sized)));
+    let outs = [true, false].map(|align| {
+        let y = b.bf16(y_rows as u32, c as u32, &vec![7.0; y_rows * c]);
+        (align, y)
+    });
+    if !b
+        .run(|ctx| {
+            for (align, y) in outs {
+                backend_xla::lower::lower(ctx, |l| {
+                    let (xv, gv, yv) = (l.read(xt)?, l.read(gt)?, l.read(yt)?);
+                    let v = conv::resample::resize_bilinear(
+                        l.f(),
+                        xv,
+                        gv,
+                        align,
+                        y.landing(),
+                        yv,
+                        [0, 0],
+                    )?;
+                    l.land(y, v)
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    {
+        return;
+    }
+    let taps = |n_in: i32, n_out: i32, o: i32, align: bool| -> (i32, i32, f64) {
+        let (n, m, at) = (f64::from(n_in), f64::from(n_out), f64::from(o));
+        let src = match align {
+            true if n_out > 1 => at * (n - 1.0) / (m - 1.0),
+            true => 0.0,
+            false => ((at + 0.5) * n / m - 0.5).max(0.0),
+        };
+        let lo = (src as i32).min(n_in - 1);
+        (lo, (lo + 1).min(n_in - 1), src - f64::from(lo))
+    };
+    for (align, y) in outs {
+        let mut want = vec![0.0f32; y_rows * c];
+        for m in 0..y_rows as i32 {
+            let Some((l, og)) = lane_of(&sized, m) else {
+                continue;
+            };
+            let ig = clips[l];
+            let (t, h, w) = unravel(og, m - og[3]);
+            let (h0, h1, a) = taps(ig[1], og[1], h, align);
+            let (w0, w1, by) = taps(ig[2], og[2], w, align);
+            for col in 0..c {
+                let at = |h, w| f64::from(x[ravel(ig, t, h, w) as usize * c + col]);
+                let top = at(h0, w0) + (at(h0, w1) - at(h0, w0)) * by;
+                let bottom = at(h1, w0) + (at(h1, w1) - at(h1, w0)) * by;
+                want[m as usize * c + col] = round_bf16((top + (bottom - top) * a) as f32);
+            }
+        }
+        assert_close(&b.read_f32(y), &want, 1e-3, 8e-3);
+    }
+}
